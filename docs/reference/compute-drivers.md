@@ -121,7 +121,7 @@ The base also includes the existing image builder's 26 explicit Ubuntu packages:
 
 The base also holds the nested Incus packages, so a task VM [runs a topology](#prepare-the-topology) without an install:
 
-- `incus`, pinned to 6.0.5, whose recovery API adopts the [topology seed](#build-the-base-image).
+- The exact Incus 7.0 LTS package set, whose recovery API adopts the [topology seed](#build-the-base-image).
 - `qemu-system-x86`, `ovmf`, `qemu-system-modules-spice`, `qemu-utils`, `virtiofsd`, and `dnsmasq-base`, which Incus VMs need but the Incus package only recommends.
 - `btrfs-progs`, for the pool of the topology seed.
 - `nftables`, for the isolation table.
@@ -698,6 +698,44 @@ When the launch fails and the project has no `orbit-task-base` alias, create fai
 Create, start, stop, and delete are idempotent by name. A running VM counts as created and started, a stopped or absent VM counts as stopped, and an absent VM counts as deleted. Stop waits up to 120 seconds for the guest to shut down, and then stops the VM with force.
 
 Create starts a VM that exists but is stopped, and fails with the `incus start` error when it cannot. A launch that reports an error counts only when the VM runs afterwards. Otherwise create fails with the launch error. A delete that reports an error counts when the VM is gone. The claim checks `task_vms.enabled` before it allocates a VM. The jobs of an existing row use the provider whatever `enabled` says, so Orbit still destroys task VMs after you turn them off.
+
+### Incus LTS packages and upgrades
+
+Incus uses Zabbly's signed `lts-7.0` repository for Ubuntu 26.04. Each Incus artifact also records its exact Debian `version`, because architecture build timestamps differ. The tool `version` names their shared 7.0.x point release. The recipe pins all three packages (`incus`, `incus-base`, and `incus-client`) to the same 7.0.x build on amd64 and arm64. Zabbly supplies the agent and QEMU inside `incus`; it publishes no separate `incus-agent` package. The installer removes Ubuntu’s separate `incus-agent` 6.0.5 package. It preserves its udev activation rule, drive and certificate setup script in `/opt/incus/agent/orbit-agent-setup` and writes a systemd unit that runs the bundled 7.0 agent. The base image verifies that agent’s version.
+
+`bin/php-build bump-incus` verifies Zabbly's signing key against its recorded SHA-256, verifies `InRelease` with `gpgv`, checks both package indexes against that signature, and selects the newest complete 7.0.x build. Review the [7.0 release notes](https://discuss.linuxcontainers.org/t/incus-7-0-lts-has-been-released/26641) and [7.0.1 fixes](https://discuss.linuxcontainers.org/t/incus-7-0-1-lts-has-been-released/26942) when bumping. Download and hash every artifact before accepting it. The existing [recipe artifact mirror](#the-recipe-artifact-mirror) retains these Debian files; there is no rolling Zabbly APT source on managed machines. Exact pins need explicit security updates. The 7.0 line is supported until June 2031.
+
+Configured task VM hosts add the same Incus package set to their role-selected recipe tools. `node:converge-recipe NODE --dry-run` reports the change; `node:converge-recipe NODE` checks the Debian files against their digests, installs them together, and verifies their versions. Zabbly's package hooks restart the Incus daemon directly, even with `policy-rc.d` present. That starts its one-way database migration. A package downgrade alone is not a rollback.
+
+Incus 7.0 requires Linux 6.12, cgroup v2, QEMU 8.2, nftables 1.0, dnsmasq 2.90, and ZFS 2.1 when using ZFS. Ubuntu 26.04 uses kernel 7.0 and cgroup v2. Incus removed its xtables backend; its bridges and ACLs use nftables. The harness's separate iptables rules use Ubuntu's nft backend; the earlier nftables isolation hook still runs before either filter chain. Orbit uses neither storage buckets (whose MinIO data migrates in 7.0) nor OVN.
+
+CLI argument parsing is stricter. Orbit uses complete command names and explicit archive destinations. The 7.0 file copy changes do not affect those regular archives. Existing Ubuntu VMs retain their NVRAM filenames. The installer adds aliases for those names in Zabbly’s firmware directory so its AppArmor profile permits the matching firmware. It leaves VM NVRAM and disk contents intact.
+
+Roll out in this order:
+
+| Step | Action |
+| --- | --- |
+| 1 | Before deploying this Gateway release, set `ORBIT_TASK_VMS_ENABLED=false` in `shared/gateway.env` and apply it with `gateway:release:configure`. This pauses admission, automatic builds, and maintenance. Then deploy the release and wait for the artifact mirror. |
+| 2 | Drain Shark’s task VMs and image builders. Confirm no task VM runs. Record projects, instance configs, pools, custom volumes, topology seeds, and ZFS snapshots and clones. |
+| 3 | Check the kernel, cgroup version, and firewall driver. Stop Incus, back up its database, configuration, overrides, and old packages, and snapshot its ZFS dataset recursively. |
+| 4 | Start Incus 6 again. From the Gateway, run `php artisan node:converge-recipe shark --dry-run`, inspect its plan, then run `php artisan node:converge-recipe shark`. |
+| 5 | Confirm both Incus versions are 7.0.1. Compare the inventory with the backup. Check the project restrictions, healthy ZFS pool, custom volumes, and retained seed clones. |
+| 6 | Start a disposable VM. Check agent exec, stop and start, bridge isolation, and ACL egress. The package hooks can stop guests during this migration, so draining is required. |
+| 7 | Run `php artisan task-vms:build-image shark` on the Gateway. Wait for the new base and seed to pass verification and promotion. Keep automatic maintenance paused while validating the image. |
+| 8 | After both hosts are drained, save Beast’s complete `settings.task_vms` and temporarily clear it with `orbit node:settings beast --setting=task_vms:`. Re-enable task VMs; only Shark admits builds and placements. |
+| 9 | Run one complete topology task group on Shark. Verify seed adoption, Node copies, enrollment, checks, teardown, and clone removal. Then upgrade Beast as described below. |
+
+Beast currently skips convergence until its Docker CE to `docker.io` migration lands ([#1350](https://github.com/nckrtl/orbit/pull/1350)). Complete that migration first. After Shark’s task group passes, pause admission again, restore Beast’s saved settings, and repeat the backup, convergence, image build, and task group on Beast. Use `beast` in both commands.
+
+Do not clear host settings while it has task VMs. Existing lifecycle jobs still need that configuration. Keep admission paused when restoring Beast until its upgrade and new image pass, then re-enable it.
+
+The inventory checks include `incus version`, `incus project show orbit-tasks`, `incus storage show POOL`, `incus storage volume list POOL --project orbit-tasks`, `zpool status`, and `zfs list -t all -r DATASET`. Check the prerequisites with `uname -r`, `stat -fc %T /sys/fs/cgroup`, and `incus info`. Compare the inventories before and after convergence. Keep image builds and placement paused during backup and migration; follow the existing [host settings](/reference/node-settings#configure-a-task-vm-host) and [nightly maintenance](#nightly-recipe-maintenance) controls.
+
+For an offline backup, first stop guests and confirm no QEMU process uses their storage. Stop `incus-startup.service`, `incus-user.socket`, `incus.socket`, `incus-user.service`, and `incus.service`. Archive `/var/lib/incus` without crossing its storage mounts, `/etc/default/incus`, and any `/etc/incus` or systemd overrides. Retain the exact old packages and a recursive ZFS snapshot from that same stopped state. Restart the sockets, daemon, and startup service before convergence.
+
+For rollback, stop admission and all builders first. Stop every affected guest cleanly, then stop the Incus sockets and services. Restore the old Debian packages with service startup blocked, restore the offline 6.0.5 database and configuration, and restore its matching storage snapshot only after checking which data written since the backup would be lost. Never start 6.0.5 against the migrated database.
+
+Restore the prior Gateway release, including its loader code and recipe, and select its retained image and seed before resuming placement. Reverting only the recipe fails because the new loader cannot decode the old Ubuntu Incus pins. Restore the backed-up agent unit and udev rule; remove generated overrides that were absent in that backup. Remove the new Incus APT preference and receipt before restoring Ubuntu packages. A new 7.0 image or seed must not be adopted by a 6.0 daemon. Prefer a forward fix when restoring storage would discard work.
 
 ### Prepare an Incus host
 

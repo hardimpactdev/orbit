@@ -69,13 +69,16 @@ final readonly class NodeRecipeProgram
             }
             $names = [...$names, ...$recipe->profile($role->role->value, $architecture)];
         }
+        if (is_array($node->settings['task_vms'] ?? null)) {
+            $names = [...$names, ...RecipeLoader::IncusPackages];
+        }
         $tools = [];
         foreach (array_unique($names) as $name) {
             $pin = $recipe->tools[$name] ?? throw new ResourceOperationException('node.recipe_pin_missing', "The recipe has no pin for role prerequisite [{$name}]. Nothing was changed.", 422);
             if ($pin->source !== 'ubuntu' && ! isset($pin->artifacts[$architecture])) {
                 throw new ResourceOperationException('node.recipe_artifact_missing', "The recipe has no {$architecture} artifact for [{$name}].", 422);
             }
-            $tools[$name] = $pin;
+            $tools[$name] = $pin->forArchitecture($architecture);
         }
         ksort($tools);
 
@@ -111,7 +114,7 @@ final readonly class NodeRecipeProgram
         }
 
         $actions = $report['_actions'] ?? [];
-        if (! is_array($actions) || ! array_is_list($actions) || array_diff($actions, ['repair_ubuntu_sources', 'retire_git_source', 'pin_git']) !== []) {
+        if (! is_array($actions) || ! array_is_list($actions) || array_diff($actions, ['repair_ubuntu_sources', 'retire_git_source', 'pin_git', 'retire_incus_source', 'pin_incus']) !== []) {
             throw new RuntimeException('Recipe inspection returned invalid planned actions.');
         }
 
@@ -243,6 +246,12 @@ final readonly class NodeRecipeProgram
         $data = json_decode($recipe->json, true, flags: JSON_THROW_ON_ERROR);
         if (! is_array($data) || ! is_array($data['tools'] ?? null)) {
             throw new RuntimeException('The recipe document is invalid.');
+        }
+        foreach ($tools as $name => $pin) {
+            if (! is_array($data['tools'][$name] ?? null)) {
+                throw new RuntimeException('A selected recipe tool is invalid.');
+            }
+            $data['tools'][$name]['version'] = $pin->version;
         }
         $payload = [
             'snapshot' => $recipe->snapshot,

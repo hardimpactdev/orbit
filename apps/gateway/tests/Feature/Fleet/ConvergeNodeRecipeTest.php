@@ -490,3 +490,20 @@ it('shows a source repair and an unsupported newer Ubuntu build as planned actio
         ->and($node->refresh()->settings['machine_recipe']['version'])->toBe('previous');
     expect(array_filter($ssh->lines(), static fn (string $line): bool => str_contains($line, ' apply ')))->toBe([]);
 })->with([null, 'dpkg-log-missing', 'snapshot-unavailable', 'snapshot-unproved', 'snapshot-lookup-limit']);
+
+it('includes the exact native Incus package set only on configured task VM hosts', function (string $architecture, string $version): void {
+    $node = FleetFixtures::node('recipe-incus-host', [RoleName::AppDev]);
+    $node->update(['architecture' => $architecture, 'settings' => ['task_vms' => ['capacity' => 1]]]);
+    $recipe = new RecipeLoader()->load();
+
+    $tools = app(NodeRecipeProgram::class)->tools($node, $recipe);
+
+    foreach (RecipeLoader::IncusPackages as $name) {
+        expect($tools[$name]->version)->toBe($version);
+    }
+    $node->update(['settings' => []]);
+    expect(array_keys(app(NodeRecipeProgram::class)->tools($node, $recipe)))->not->toContain('incus');
+})->with([
+    ['x86_64', '1:7.0.1-ubuntu26.04-202609250211'],
+    ['aarch64', '1:7.0.1-ubuntu26.04-202609250512'],
+]);

@@ -28,11 +28,12 @@ def image_install_packages(payload, options):
     publish(POLICY, b'#!/bin/sh\nexit 101\n', 0o755)
     try:
         installed = packages()
-        tools = {name: pin for name, pin in payload['tools'].items() if pin['source'] == 'ubuntu' or name in git_packages(payload)}
+        tools = {name: pin for name, pin in payload['tools'].items() if pin['source'] == 'ubuntu' or name in git_packages(payload) or name in incus_packages(payload)}
         check_git_siblings(payload)
         assessment = assess(tools, {name: installed.get(pin.get('package', name)) for name, pin in tools.items()}, options, git_names=git_packages(payload))
         supported(assessment)
         configure_git(payload, apply=True)
+        configure_incus(payload, apply=True)
         if payload['profile'] == 'base':
             run(['apt-get', 'full-upgrade', '--yes', *options], env=environment)
         # full-upgrade may have installed a newer same-release version; inspect again with the same options.
@@ -63,10 +64,13 @@ def image_install_packages(payload, options):
                 debs.append(str(deb))
             if debs:
                 install_exact_debs(debs, payload['tools'], packages(), options, environment)
+        configure_incus_runtime(payload)
         run(['apt-get', 'check'], env=environment)
         audit_packages(environment)
         record_git(payload, packages())
+        record_git(payload, packages(), incus_packages(payload), 'incus')
         pin_git(payload)
+        pin_incus(payload)
     finally:
         POLICY.unlink()
     if payload.get('php') and php_install(payload) not in ('applied', 'current'):
@@ -188,6 +192,10 @@ def image_verify(payload):
             raise RecipeFailure()
     if 'incus' in payload['tools'] and 'incus-admin' not in run(['id', '-nG', 'orbit']).stdout.split():
         raise RecipeFailure()
+    if incus_packages(payload):
+        expected = payload['tools']['incus']['version'].split(':', 1)[-1].split('-', 1)[0]
+        if binary_version(incus_agent_binary(payload)) != expected:
+            raise RecipeFailure('incus:agent-version')
     for name, path in [('pi', '/home/orbit/.local/bin/pi-server'), ('orbit-agent', '/usr/local/bin/orbit-agent')]:
         if name in payload['tools']:
             artifact = payload['tools'][name]['artifacts'][payload['architecture']]

@@ -6,6 +6,7 @@
   bin/php-build mirror --directory DIR # download external pinned Debian files for the php-build-mirror release
   bin/php-build key [--all]            # digest of the pins, for a download cache key
   bin/php-build describe               # the upstream PHP releases the recipe pins
+  bin/php-build bump-incus [--dry-run] # authenticate and pin the latest complete Zabbly 7.0 LTS build
   bin/php-build bump [--dry-run]       # move every Sury PHP pin to Sury's newest build
 
 `install` runs apps/gateway/resources/remote/php/install-build.py, the one installer that Nodes and images run too.
@@ -35,6 +36,9 @@ CACHE = Path('/var/cache/orbit/php-packages')
 SURY = 'https://packages.sury.org/php/'
 # The Sury signing key, pinned as in apps/gateway/app/Infrastructure/Nodes and docs/reference/node-provisioning.md.
 SURY_KEY_SHA256 = 'b486fd5488185c4c46467960fa69c53d5085fec492cf76b9eaf3db33561c9d7c'
+ZABBLY = 'https://pkgs.zabbly.com/incus/lts-7.0/'
+ZABBLY_KEY_SHA256 = 'f1adb44fdf82083f983a392b5b406d34e473dce3d66a51de3118cdc1f51d3f87'
+INCUS_PACKAGES = ('incus', 'incus-base', 'incus-client')
 CODENAMES = {'26.04': 'resolute'}
 COMPOSER_VERSION = '2.10.3'
 COMPOSER_SHA256 = '7a2d379d5b8ffdaa028580ef26494c36d2feef4b178d3dd1473a4dbc5e17c8d6'
@@ -425,10 +429,77 @@ def bump(path, dry_run):
         Path(path).write_text(json.dumps(recipe, indent=4) + '\n')
 
 
+def bump_incus_recipe(recipe, indexes):
+    """Select one complete LTS build across both architectures before changing any pin."""
+    selected = {}
+    for arch, text in indexes.items():
+        for fields in stanzas(text):
+            name, version = fields['Package'], fields['Version']
+            if name not in INCUS_PACKAGES or fields.get('Architecture') != arch:
+                continue
+            if not re.fullmatch(r'1:7\.0\.[0-9]+-ubuntu' + re.escape(recipe['ubuntu']['release']) + r'-[0-9]+', version):
+                continue
+            key = (arch, name)
+            if key not in selected or newer(version, selected[key]['Version']):
+                selected[key] = fields
+    required = [(arch, name) for arch in recipe['architectures'] for name in INCUS_PACKAGES]
+    if any(key not in selected for key in required) or len({selected[key]['Version'].rsplit('-', 1)[0] for key in required}) != 1 or any(len({selected[arch, name]['Version'] for name in INCUS_PACKAGES}) != 1 for arch in recipe['architectures']):
+        raise BuildError('Zabbly does not publish one complete Incus 7.0 LTS build for every architecture.')
+    changes = []
+    pins = {}
+    for arch, name in required:
+        fields = selected[arch, name]
+        version = fields['Version']
+        filename = f'pool/main/i/incus/{name}_{version.split(":", 1)[-1]}_{arch}.deb'
+        if fields['Filename'] != filename or not re.fullmatch('[a-f0-9]{64}', fields['SHA256']):
+            raise BuildError('Unexpected Incus package path or SHA-256 digest.')
+        pin = pins.setdefault(name, {'source': 'artifact', 'version': upstream(version), 'artifacts': {}})
+        pin['artifacts'][arch] = {'url': ZABBLY + filename, 'sha256': fields['SHA256'], 'version': version}
+    for name, pin in pins.items():
+        if recipe['tools'].get(name) != pin:
+            changes.append(f'{name}: {recipe["tools"].get(name, {}).get("version", "missing")} -> {pin["version"]}')
+    recipe['tools'].update(pins)
+    return changes
+
+
+def bump_incus(path, dry_run):
+    recipe = load(path)
+    codename = CODENAMES[recipe['ubuntu']['release']]
+    with tempfile.TemporaryDirectory(prefix='orbit-incus-bump-') as directory:
+        work = Path(directory)
+        key = fetch('https://pkgs.zabbly.com/key.asc')
+        if hashlib.sha256(key).hexdigest() != ZABBLY_KEY_SHA256:
+            raise BuildError('The Zabbly signing key does not match its pinned digest.')
+        result = subprocess.run(['gpg', '--batch', '--dearmor'], input=key, capture_output=True)
+        if result.returncode:
+            raise BuildError('Cannot decode the Zabbly signing key.')
+        (work / 'zabbly.gpg').write_bytes(result.stdout)
+        release = work / 'InRelease'
+        release.write_bytes(fetch(f'{ZABBLY}dists/{codename}/InRelease'))
+        result = subprocess.run(['gpgv', '--keyring', str(work / 'zabbly.gpg'), '--output', '-', str(release)], capture_output=True)
+        if result.returncode:
+            raise BuildError('The Zabbly InRelease signature does not verify.')
+        hashes = release_hashes(result.stdout.decode())
+        indexes = {}
+        for arch in recipe['architectures']:
+            name = f'main/binary-{arch}/Packages'
+            data = fetch(f'{ZABBLY}dists/{codename}/{name}')
+            if name not in hashes or hashlib.sha256(data).hexdigest() != hashes[name]:
+                raise BuildError(f'{name} does not match the signed Zabbly InRelease.')
+            indexes[arch] = data.decode()
+        changes = bump_incus_recipe(recipe, indexes)
+        for name in INCUS_PACKAGES:
+            for arch, artifact in recipe['tools'][name]['artifacts'].items():
+                download(artifact['url'], work / f'{name}_{arch}.deb', artifact['sha256'])
+    print('\n'.join(changes) if changes else 'The recipe pins Zabbly\'s newest Incus 7.0 LTS build.')
+    if changes and not dry_run:
+        Path(path).write_text(json.dumps(recipe, indent=4) + '\n')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('verify', 'install', 'key', 'describe', 'bump', 'mirror'):
+    for name in ('verify', 'install', 'key', 'describe', 'bump', 'bump-incus', 'mirror'):
         command = commands.add_parser(name)
         command.add_argument('--recipe', default=str(RECIPE))
         if name in ('verify', 'install', 'key'):
@@ -444,10 +515,13 @@ def main(argv=None):
     commands.choices['install'].add_argument('--no-composer', action='store_true')
     commands.choices['key'].add_argument('--all', action='store_true')
     commands.choices['bump'].add_argument('--dry-run', action='store_true')
+    commands.choices['bump-incus'].add_argument('--dry-run', action='store_true')
     arguments = parser.parse_args(argv)
     try:
         recipe = load(arguments.recipe)
-        if arguments.command == 'verify':
+        if arguments.command == 'bump-incus':
+            bump_incus(arguments.recipe, arguments.dry_run)
+        elif arguments.command == 'verify':
             verify(recipe, arguments.version, arguments.profile)
         elif arguments.command == 'install':
             install(recipe, arguments.version, arguments.ci, arguments.coverage, not arguments.no_composer, arguments.purge_extras, arguments.profile)
