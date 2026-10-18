@@ -21,7 +21,7 @@ final readonly class RecipeLoader
             'dnsmasq', 'ca-certificates', 'curl', 'gnupg', 'libnss-resolve', 'openssh-client', 'sudo', 'ufw', 'wireguard',
             'acl', 'attr', 'composer', 'containerd', 'docker.io', 'openssl', 'php-curl', 'php-xml', 'unzip', 'dpkg-repack',
             'openssh-server', 'rsync', 'bind9-dnsutils', 'gcc', 'libc6-dev',
-            'qemu-system-x86', 'ovmf', 'qemu-system-modules-spice', 'qemu-utils', 'virtiofsd', 'dnsmasq-base', 'btrfs-progs', 'nftables',
+            'dnsmasq-base', 'btrfs-progs', 'nftables',
             'libasound2t64', 'libatk-bridge2.0-0t64', 'libatk1.0-0t64', 'libatspi2.0-0t64', 'libcairo2',
             'libcups2t64', 'libdbus-1-3', 'libdrm2', 'libgbm1', 'libglib2.0-0t64', 'libnspr4', 'libnss3',
             'libpango-1.0-0', 'libx11-6', 'libxcb1', 'libxcomposite1', 'libxdamage1', 'libxext6',
@@ -114,8 +114,9 @@ final readonly class RecipeLoader
                 $artifact = $this->object($rawArtifact, $field);
                 $algorithm = isset($artifact->sha256) ? 'sha256' : 'sha512';
                 $locationKey = $source === 'internal' ? 'filename' : 'url';
-                $this->object($artifact, $field, [$locationKey, $algorithm, ...(in_array($name, self::IncusPackages, true) ? ['version'] : [])]);
-                $artifactVersion = in_array($name, self::IncusPackages, true) ? $this->text($artifact->version, "{$field}.version") : null;
+                $this->object($artifact, $field, [$locationKey, $algorithm, ...(isset($artifact->version) ? ['version'] : [])]);
+                $artifactVersion = isset($artifact->version) ? $this->text($artifact->version, "{$field}.version") : null;
+                $this->require($artifactVersion === null || preg_match('/^[0-9][0-9A-Za-z.+:~_-]*$/D', $artifactVersion) === 1, "{$field}.version: expected an exact version.");
                 $this->require($source !== 'internal' || $algorithm === 'sha256', "{$field}: internal pins require sha256.");
                 $digest = $this->text($artifact->{$algorithm}, "{$field}.{$algorithm}");
                 $length = $algorithm === 'sha256' ? 64 : 128;
@@ -126,7 +127,7 @@ final readonly class RecipeLoader
                 } else {
                     $url = parse_url($location);
                     $this->require(is_array($url) && ($url['scheme'] ?? '') === 'https' && isset($url['host']) && ! isset($url['user']) && ! isset($url['pass']) && ! isset($url['fragment']), "{$field}.url: expected an HTTPS release URL.");
-                    $this->require(preg_match('~(?:latest|stable|/lts(?:/|$)|/install(?:[./]|$))~i', $location) !== 1 && preg_match('~(?:^|[/_-])v?'.preg_quote(str_ends_with($location, '.deb') ? (preg_replace('/^[0-9]+:/', '', $artifactVersion ?? $version) ?? $version) : $version, '~').'(?=$|[/_]|-(?:linux|x86_64|aarch64)(?:[-./]|$)|\\.tar\\.|\\.tgz$|\\.zip$|\\.deb$)~D', rawurldecode($location)) === 1, "{$field}.url: expected the exact version in an immutable release URL, not an installer/channel.");
+                    $this->require(preg_match('~(?:latest|stable|/lts(?:/|$)|/install(?:[./]|$))~i', $location) !== 1 && preg_match('~(?:^|[/_-])v?'.preg_quote(str_ends_with($location, '.deb') ? (preg_replace('/^[0-9]+:/', '', $artifactVersion ?? $version) ?? $version) : ($artifactVersion ?? $version), '~').'(?=$|[/_]|-(?:linux|x86_64|aarch64)(?:[-./]|$)|\\.tar\\.|\\.tgz$|\\.zip$|\\.deb$)~D', rawurldecode($location)) === 1, "{$field}.url: expected the exact version in an immutable release URL, not an installer/channel.");
                 }
                 $artifacts[$architecture] = new ArtifactPin($location, $algorithm, $digest, $artifactVersion);
             }

@@ -8,6 +8,7 @@ use App\Data\Fleet\NodeRecipePlan;
 use App\Domain\Fleet\FleetNodeVerification;
 use App\Domain\Nodes\ManagedNodeEligibility;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\TaskVms\TaskVmState;
 use App\Domain\Tools\DebianVersionNormalizer;
 use App\Domain\Tools\ToolInspector;
 use App\Domain\Tools\ToolManagerName;
@@ -20,6 +21,7 @@ use App\Infrastructure\Nodes\NodeAgentFootprint;
 use App\Infrastructure\Nodes\NodeUpdateLock;
 use App\Infrastructure\Nodes\Roles\NodeRoleConvergeLock;
 use App\Models\Node;
+use App\Models\TaskVm;
 use App\Models\Tool;
 use Closure;
 use Throwable;
@@ -40,20 +42,32 @@ final readonly class ConvergeNodeRecipeAction
     ) {}
 
     /** @return array{plan: NodeRecipePlan, applied: bool, changes: array<string, mixed>} */
-    public function execute(Node $node, MachineRecipe $recipe, bool $dryRun = false, ?string $profile = null): array
+    public function execute(Node $node, MachineRecipe $recipe, bool $dryRun = false, ?string $profile = null, bool $automatic = false): array
     {
         $this->eligible($node);
         if ($dryRun) {
             return ['plan' => $this->plan($node, $recipe, $this->program->profile($node, $profile)), 'applied' => false, 'changes' => []];
         }
 
-        return $this->lock->run($node, fn (): array => $this->withToolLocks($node, function () use ($node, $recipe, $profile): array {
+        return $this->lock->run($node, fn (): array => $this->withToolLocks($node, function () use ($node, $recipe, $profile, $automatic): array {
             $node->refresh();
             $this->eligible($node);
             $profile = $this->program->profile($node, $profile);
             $plan = $this->plan($node, $recipe, $profile);
 
-            return $this->updateLock->run($node, function () use ($node, $recipe, $plan, $profile): array {
+            if ($plan->changesIncus()) {
+                if ($automatic) {
+                    throw new ResourceOperationException('node.recipe_incus_manual', 'incus:manual-convergence: Incus changes require an explicit drained-host convergence. Nothing was changed.', 409);
+                }
+                $vms = TaskVm::query()->where('host_node_id', $node->id)->where('state', '!=', TaskVmState::Destroyed)->orderBy('id')->get();
+                if ($vms->isNotEmpty()) {
+                    throw new ResourceOperationException('node.recipe_incus_busy', 'Incus changes require draining live task VMs: '.implode(', ', $vms->map(static fn (TaskVm $vm): string => $vm->name.' ('.$vm->state->value.')')->all()).'. Nothing was changed.', 409);
+                }
+            }
+
+            $this->program->incusPreflight($node, $recipe, $this->program->tools($node, $recipe, $profile), $automatic);
+
+            return $this->updateLock->run($node, function () use ($node, $recipe, $plan, $profile, $automatic): array {
                 // A Node that may end partly changed must not appear converged, so the success marker goes first. The
                 // profile is the Node's selection, not part of that marker, so a failed run keeps it.
                 $settings = $node->settings ?? [];
@@ -62,7 +76,7 @@ final readonly class ConvergeNodeRecipeAction
                     $settings['machine_recipe'] = ['profile' => $profile];
                 }
                 $node->update(['settings' => $settings]);
-                $changes = $this->program->apply($node, $recipe, $this->program->tools($node, $recipe, $profile), $profile);
+                $changes = $this->program->apply($node, $recipe, $this->program->tools($node, $recipe, $profile), $profile, $automatic);
                 $this->verifyTools($node);
                 $report = $this->verifier->verify($node, [], NodeAgentFootprint::Version);
                 if (! $report['passed']) {

@@ -11,13 +11,15 @@ use App\Domain\GitHub\GitHubAppStore;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\RepositoryPullRequestAccess;
 use App\Domain\GitHub\RequiredCheckState;
+use App\Infrastructure\MachineSoftware\RecipeArtifactsBump;
+use App\Infrastructure\MachineSoftware\RecipeLoader;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Throwable;
 use UnexpectedValueException;
 
-/** A narrow exception to manual PR review: only the App's one-commit snapshot bump may merge on green. */
+/** Merge only the App's verified snapshot or authenticated artifact update on green. */
 final readonly class MergeNightlyRecipePullRequestsAction
 {
     public function __construct(
@@ -26,6 +28,8 @@ final readonly class MergeNightlyRecipePullRequestsAction
         private GitHubAppStore $store,
         private RecipeMaintenanceAlerts $alerts,
         private NightlyRecipeContents $contents,
+        private RecipeArtifactsBump $artifacts,
+        private RecipeLoader $loader,
     ) {}
 
     public function execute(): void
@@ -44,7 +48,8 @@ final readonly class MergeNightlyRecipePullRequestsAction
             return;
         }
         foreach ($pulls as $pull) {
-            if (preg_match('/\Anightly\/recipe-[0-9]{8}\z/', $pull->headRef) !== 1) {
+            $artifactUpdate = preg_match('/\Anightly\/artifacts-[0-9a-f]{12}\z/', $pull->headRef) === 1;
+            if (! $artifactUpdate && preg_match('/\Anightly\/recipe-[0-9]{8}\z/', $pull->headRef) !== 1) {
                 continue;
             }
             try {
@@ -52,7 +57,7 @@ final readonly class MergeNightlyRecipePullRequestsAction
                     ->withToken($token)->acceptJson()->timeout(15)->connectTimeout(5);
                 $path = '/pulls/'.$pull->number;
                 $author = $credentials->slug.'[bot]';
-                $this->metadata($http->get($path)->throw()->json(), $pull->headSha, $pull->headRef, $repository, $author);
+                $this->metadata($http->get($path)->throw()->json(), $pull->headSha, $pull->headRef, $repository, $author, $artifactUpdate);
                 $checksToken = $this->access->checksToken($repository);
                 $check = config()->string('orbit.gateway_releases.check');
                 if ($checksToken === null || RequiredCheckState::of($this->github->checkRuns($checksToken, $repository, $pull->headSha, $check), $pull->headSha, $check) !== RequiredCheckState::Passed) {
@@ -68,8 +73,12 @@ final readonly class MergeNightlyRecipePullRequestsAction
                 if (! is_array($parents) || count($parents) !== 1 || ! $this->contents->isSha($parent)) {
                     throw new UnexpectedValueException('Expected a single-parent snapshot commit.');
                 }
-                $this->patch($http, $files, $parent, $pull->headSha, substr($pull->headRef, -8).'T000000Z');
-                $this->metadata($http->get($path)->throw()->json(), $pull->headSha, $pull->headRef, $repository, $author);
+                if ($artifactUpdate) {
+                    $this->artifactPatch($http, $files, $parent, $pull->headSha, $pull->headRef);
+                } else {
+                    $this->patch($http, $files, $parent, $pull->headSha, substr($pull->headRef, -8).'T000000Z');
+                }
+                $this->metadata($http->get($path)->throw()->json(), $pull->headSha, $pull->headRef, $repository, $author, $artifactUpdate);
                 $merged = $this->github->mergePullRequest($token, $repository, $pull->number, $pull->headSha);
                 $this->require($merged->merged, 'GitHub refused the expected-head merge; recheck the PR and branch protection.');
             } catch (Throwable $error) {
@@ -79,7 +88,7 @@ final readonly class MergeNightlyRecipePullRequestsAction
         }
     }
 
-    private function metadata(mixed $pr, string $sha, string $branch, GitHubRepository $repository, string $author): void
+    private function metadata(mixed $pr, string $sha, string $branch, GitHubRepository $repository, string $author, bool $artifactUpdate): void
     {
         $name = $repository->owner.'/'.$repository->name;
         $this->require(data_get($pr, 'state') === 'open' && data_get($pr, 'draft') === false
@@ -88,8 +97,22 @@ final readonly class MergeNightlyRecipePullRequestsAction
             'The open PR target or head changed.');
         $this->require(data_get($pr, 'user.login') === $author && data_get($pr, 'user.type') === 'Bot', 'The PR author is not the Gateway App.');
         $this->require(data_get($pr, 'commits') === 1, 'Extra commits block automatic merge.');
-        $this->require(data_get($pr, 'changed_files') === 1 && data_get($pr, 'additions') === 1 && data_get($pr, 'deletions') === 1,
+        $this->require(data_get($pr, 'changed_files') === 1 && ($artifactUpdate || (data_get($pr, 'additions') === 1 && data_get($pr, 'deletions') === 1)),
             'Only one snapshot line may change.');
+    }
+
+    private function artifactPatch(PendingRequest $http, mixed $files, string $parent, string $head, string $branch): void
+    {
+        $this->require(is_array($files) && array_is_list($files) && count($files) === 1
+            && data_get($files, '0.filename') === OpenNightlyRecipePullRequestAction::Path && data_get($files, '0.status') === 'modified',
+            'Artifact updates may change only the recipe.');
+        $before = $this->contents->read($http, $parent);
+        $after = $this->contents->read($http, $head);
+        $this->loader->decode($before);
+        $this->loader->decode($after);
+        $this->artifacts->validateChange($before, $after);
+        $this->require($branch === OpenRecipeArtifactsPullRequestAction::BranchPrefix.$this->artifacts->fingerprint($after), 'The artifact branch does not name its pins.');
+        $this->require($this->artifacts->bump($before) === $after, 'The artifact contents do not match the authenticated upstream update.');
     }
 
     private function patch(PendingRequest $http, mixed $files, string $parent, string $head, string $snapshot): void

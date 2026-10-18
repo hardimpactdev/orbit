@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Actions\Fleet\MergeNightlyRecipePullRequestsAction;
 use App\Domain\Releases\ReleaseAlertNotifier;
+use App\Infrastructure\MachineSoftware\RecipeArtifactsBump;
 use App\Infrastructure\MachineSoftware\RecipeLoader;
 use App\Jobs\MaintainMachineRecipe;
 use Illuminate\Http\Client\Request;
@@ -172,3 +173,101 @@ it('ignores task-group PRs and does not mint merge requests for them', function 
 
     Http::assertNotSent(static fn (Request $request): bool => str_contains($request->url(), '/pulls/99'));
 });
+
+function nightlyArtifactEvidence(string $provider = 'incus'): array
+{
+    $evidence = nightlyMergeEvidence();
+    $document = json_decode($evidence['before'], true, flags: JSON_THROW_ON_ERROR);
+    if (in_array($provider, ['incus', 'both'], true)) {
+        foreach (RecipeLoader::IncusPackages as $name) {
+            $pin = &$document['tools'][$name];
+            $next = preg_replace_callback('/[0-9]+$/', static fn (array $match): string => (string) ((int) $match[0] + 1), $pin['version']);
+            foreach ($pin['artifacts'] as &$artifact) {
+                $artifact['url'] = str_replace($pin['version'], $next, $artifact['url']);
+                $artifact['version'] = str_replace($pin['version'], $next, $artifact['version']);
+                $artifact['sha256'] = str_repeat('d', 64);
+            }
+            unset($artifact);
+            $pin['version'] = $next;
+            unset($pin);
+        }
+    }
+    if (in_array($provider, ['sury', 'both'], true)) {
+        $current = new RecipeLoader()->load()->php('8.5')->phpVersion;
+        $next = preg_replace_callback('/[0-9]+$/', static fn (array $match): string => (string) ((int) $match[0] + 1), $current);
+        foreach ($document['tools'] as &$pin) {
+            if ($pin['source'] !== 'artifact' || ! str_starts_with($pin['version'], $current.'-')) {
+                continue;
+            }
+            $pin['version'] = str_replace($current.'-', $next.'-', $pin['version']);
+            foreach ($pin['artifacts'] as &$artifact) {
+                $artifact['url'] = str_replace($current.'-', $next.'-', $artifact['url']);
+                $artifact['sha256'] = str_repeat('d', 64);
+            }
+            unset($artifact);
+        }
+        unset($pin);
+    }
+    $evidence['after'] = json_encode($document, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n";
+    $evidence['pr']['head']['ref'] = 'nightly/artifacts-'.new RecipeArtifactsBump()->fingerprint($evidence['after']);
+    $evidence['pr']['additions'] = $evidence['pr']['deletions'] = 20;
+    $evidence['final'] = $evidence['pr'];
+    $evidence['files'][0]['additions'] = $evidence['files'][0]['deletions'] = 20;
+    $evidence['files'][0]['changes'] = 40;
+
+    return $evidence;
+}
+
+function authenticatedArtifactBump(string $updated): void
+{
+    app()->instance(RecipeArtifactsBump::class, new class($updated) extends RecipeArtifactsBump
+    {
+        public function __construct(private readonly string $updated) {}
+
+        public function bump(string $recipe): string
+        {
+            return $this->updated;
+        }
+    });
+}
+
+it('merges signed Sury and Incus updates under one authenticated artifact policy', function (string $provider): void {
+    $evidence = nightlyArtifactEvidence($provider);
+    $alerts = nightlyMergeHttp($evidence);
+    authenticatedArtifactBump($evidence['after']);
+
+    app(MergeNightlyRecipePullRequestsAction::class)->execute();
+
+    Http::assertSent(fn (Request $request): bool => str_ends_with($request->url(), '/merge') && $request['sha'] === str_repeat('b', 40));
+    expect($alerts->alerts)->toBe([]);
+})->with(['incus', 'sury', 'both']);
+
+it('blocks artifact PRs with edits outside signed pins or mismatching authenticated results', function (string $case): void {
+    $evidence = nightlyArtifactEvidence();
+    $authenticated = $evidence['after'];
+    $document = json_decode($evidence['after'], true, flags: JSON_THROW_ON_ERROR);
+    match ($case) {
+        'snapshot' => $document['ubuntu']['snapshot'] = '20261020T000000Z',
+        'role' => $document['roles']['operator'][] = 'rust',
+        'git' => $document['tools']['git']['artifacts']['amd64']['sha256'] = str_repeat('e', 64),
+        'unsigned digest' => $document['tools']['incus']['artifacts']['amd64']['sha256'] = str_repeat('e', 64),
+        'wrong branch' => $evidence['pr']['head']['ref'] = 'nightly/artifacts-'.str_repeat('0', 12),
+        'unsigned commit' => $evidence['commits'][0]['commit']['verification']['verified'] = false,
+        'human author' => $evidence['pr']['user']['login'] = 'nick',
+        'extra commit' => $evidence['commits'][] = $evidence['commits'][0],
+        'extra file' => $evidence['files'][] = $evidence['files'][0],
+        'changed head' => $evidence['final']['head']['sha'] = str_repeat('c', 40),
+    };
+    if (in_array($case, ['snapshot', 'role', 'git', 'unsigned digest'], true)) {
+        $evidence['after'] = json_encode($document, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n";
+        $evidence['pr']['head']['ref'] = 'nightly/artifacts-'.new RecipeArtifactsBump()->fingerprint($evidence['after']);
+        $evidence['final'] = $evidence['pr'];
+    }
+    $alerts = nightlyMergeHttp($evidence);
+    authenticatedArtifactBump($authenticated);
+
+    app(MergeNightlyRecipePullRequestsAction::class)->execute();
+
+    Http::assertNotSent(fn (Request $request): bool => str_ends_with($request->url(), '/merge'));
+    expect($alerts->alerts)->toHaveCount(1);
+})->with(['snapshot', 'role', 'git', 'unsigned digest', 'wrong branch', 'unsigned commit', 'human author', 'extra commit', 'extra file', 'changed head']);

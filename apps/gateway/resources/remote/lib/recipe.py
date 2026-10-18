@@ -322,7 +322,7 @@ def assess(tools, versions=None, options=None, snapshots=None, git_names=()):
         reason = ''
         if name in git_names and pin['source'] == 'artifact' and installed is not None and installed != pin['version']:
             try:
-                if not git_owned(name, installed, git_names) and not ubuntu_origin(name, installed, options, snapshots):
+                if not artifact_owned(name, installed, git_names, 'git') and not ubuntu_origin(name, installed, options, snapshots):
                     status = 'unsupported_newer'
             except RecipeInterrupted:
                 raise
@@ -331,7 +331,7 @@ def assess(tools, versions=None, options=None, snapshots=None, git_names=()):
                 reason = ':' + str(error)
         if name in INCUS_PACKAGES and pin['source'] == 'artifact' and installed is not None and installed != pin['version']:
             names = {key: value for key, value in tools.items() if key in INCUS_PACKAGES}
-            if (not git_owned(name, installed, names, 'incus') and not ubuntu_origin(name, installed, options, snapshots)) or run(['dpkg', '--compare-versions', installed, 'gt', pin['version']], required=False).returncode == 0:
+            if (not artifact_owned(name, installed, names, 'incus') and not ubuntu_origin(name, installed, options, snapshots)) or run(['dpkg', '--compare-versions', installed, 'gt', pin['version']], required=False).returncode == 0:
                 status = 'unsupported_newer'
         if pin['source'] == 'ubuntu' and installed is not None and installed != pin['version']:
             comparison = run(['dpkg', '--compare-versions', installed, 'gt', pin['version']], required=False)
@@ -437,7 +437,7 @@ def repair_ubuntu_sources(architecture):
     return True
 
 
-def git_owned(name, version, names, owner='git'):
+def artifact_owned(name, version, names, owner):
     """Only root's receipt of a verified recipe install can carry ownership across a later pin bump."""
     path = APT_ETC / ('orbit-' + owner + '.json')
     if path.is_symlink() or not path.is_file() or path.stat().st_uid != 0 or path.stat().st_mode & 0o022:
@@ -454,8 +454,7 @@ def git_owned(name, version, names, owner='git'):
     return receipt[name] == version and len(set(receipt.values())) == 1
 
 
-def record_git(payload, versions, tools=None, owner='git'):
-    tools = git_packages(payload) if tools is None else tools
+def record_artifact_receipt(tools, versions, owner):
     if not tools:
         return
     if any(versions.get(name) != pin['version'] for name, pin in tools.items()):
@@ -523,7 +522,7 @@ def docker_sources():
                             r'[a-z][a-z0-9-]*', ['stable'], 'docker')
 
 
-def git_preferences(tools):
+def artifact_preferences(tools):
     return ''.join(f'Package: {name}\nPin: version {tools[name]["version"]}\nPin-Priority: 1001\n\n'
                    f'Package: {name}\nPin: version *\nPin-Priority: -1\n\n' for name in tools).encode()
 
@@ -536,7 +535,7 @@ def configure_git(payload, *, apply=False):
     preference = APT_ETC / 'preferences.d/orbit-git'
     if preference.is_symlink():
         raise RecipeFailure('apt-source', detail=f'Git preference [{preference}] is a symlink; refusing to replace it.')
-    expected = git_preferences(tools)
+    expected = artifact_preferences(tools)
     pin_changed = not preference.is_file() or preference.read_bytes() != expected
     actions = (['retire_git_source'] if changes else []) + (['pin_git'] if pin_changed else [])
     if apply:
@@ -557,7 +556,7 @@ def retire_sources(changes, owner):
 def pin_git(payload):
     tools = git_packages(payload)
     if tools:
-        publish(APT_ETC / 'preferences.d/orbit-git', git_preferences(tools))
+        publish(APT_ETC / 'preferences.d/orbit-git', artifact_preferences(tools))
 
 
 def incus_packages(payload):
@@ -570,16 +569,13 @@ def configure_incus(payload, *, apply=False):
         return []
     if set(tools) != set(INCUS_PACKAGES):
         raise RecipeFailure('incus:incomplete')
-    agent = packages().get('incus-agent')
-    if agent is not None and (agent != '6.0.5-8' or not ubuntu_origin('incus-agent', agent)):
-        raise RecipeFailure('origin:incus-agent')
     changes = provider_sources(r'pkgs\.zabbly\.com/incus', {'https://pkgs.zabbly.com/incus/lts-7.0'},
                                'resolute', ['main'], 'incus')
     preference = APT_ETC / 'preferences.d/orbit-incus'
     if preference.is_symlink():
         raise RecipeFailure('apt-source', detail='Incus preference is a symlink.')
-    actions = (['retire_incus_source'] if changes else [])
-    if not preference.is_file() or preference.read_bytes() != git_preferences(tools):
+    actions = (['retire_incus_source'] if changes else []) + (['remove_incus_agent'] if 'incus-agent' in packages() else [])
+    if not preference.is_file() or preference.read_bytes() != artifact_preferences(tools):
         actions.append('pin_incus')
     if apply:
         retire_sources(changes, 'incus')
@@ -589,16 +585,11 @@ def configure_incus(payload, *, apply=False):
 def pin_incus(payload):
     tools = incus_packages(payload)
     if tools:
-        publish(APT_ETC / 'preferences.d/orbit-incus', git_preferences(tools))
+        publish(APT_ETC / 'preferences.d/orbit-incus', artifact_preferences(tools))
 
 
-def incus_agent_binary(payload):
-    architecture = {'amd64': 'x86_64', 'arm64': 'aarch64'}[payload['architecture']]
-    return '/opt/incus/agent/incus-agent.linux.' + architecture
-
-
-def configure_incus_runtime(payload, root=Path('/')):
-    """Keep Ubuntu VM NVRAM names usable and retire its separate, obsolete agent package."""
+def configure_incus_firmware(payload, root=Path('/')):
+    """Host-only aliases until upstream firmware selection and AppArmor agree on old NVRAM names."""
     if not incus_packages(payload):
         return
     firmware = root / 'opt/incus/share/qemu'
@@ -619,37 +610,44 @@ def configure_incus_runtime(payload, root=Path('/')):
         if path.exists() or path.is_symlink() or not (firmware / target).is_file():
             raise RecipeFailure('incus:firmware')
         path.symlink_to(target)
-    installed = packages()
-    if 'incus-agent' not in installed:
+
+
+def remove_incus_agent(payload):
+    if incus_packages(payload) and 'incus-agent' in packages():
+        run(['dpkg', '--remove', 'incus-agent'])
+
+
+def incus_change(payload, versions):
+    tools = incus_packages(payload)
+    return bool(tools) and (any(versions.get(name) != pin['version'] for name, pin in tools.items())
+                            or bool(configure_incus(payload)) or 'incus-agent' in packages())
+
+
+def incus_preflight(payload):
+    """Refuse before any mutation; an automatic visit can never change Incus, even after a stale plan."""
+    tools = incus_packages(payload)
+    if not tools or not incus_change(payload, packages()):
         return
-    if installed['incus-agent'] != '6.0.5-8' or not ubuntu_origin('incus-agent', installed['incus-agent']):
-        raise RecipeFailure('origin:incus-agent')
-    binary = incus_agent_binary(payload)
-    expected = payload['tools']['incus']['version'].split(':', 1)[-1].split('-', 1)[0]
-    if binary_version(binary) != expected:
-        raise RecipeFailure('incus:agent-version')
-    # Preserve Ubuntu's drive/certificate setup, but replace its ELF and unit with
-    # the agent shipped in the same digest-checked deb as the server.
-    setup = root / 'usr/libexec/incus/incus-agent-setup'
-    unit = root / 'usr/lib/systemd/system/incus-agent.service'
-    rule = root / 'usr/lib/udev/rules.d/60-incus-agent.rules'
-    if any(path.is_symlink() or not path.is_file() for path in (setup, unit, rule)):
-        raise RecipeFailure('incus:agent-setup')
-    content = unit.read_text()
-    if ('ExecStart=/usr/libexec/incus/incus-agent\n' not in content
-            or 'ExecStartPre=/usr/libexec/incus/incus-agent-setup\n' not in content):
-        raise RecipeFailure('incus:agent-setup')
-    helper = root / 'opt/incus/agent/orbit-agent-setup'
-    publish(helper, setup.read_bytes(), 0o755)
-    content = content.replace('ExecStartPre=/usr/libexec/incus/incus-agent-setup',
-                              'ExecStartPre=/opt/incus/agent/orbit-agent-setup')
-    content = content.replace('ExecStart=/usr/libexec/incus/incus-agent', 'ExecStart=' + binary)
-    publish(root / 'etc/systemd/system/incus-agent.service', content.encode())
-    rules = safe_directory(root / 'etc/udev/rules.d')
-    publish(rules / '60-incus-agent.rules', rule.read_bytes())
-    # dpkg removes exactly one now-unneeded package; it cannot select other removals.
-    run(['dpkg', '--remove', 'incus-agent'])
-    run(['systemctl', 'daemon-reload'])
+    if payload.get('automatic', False):
+        raise RecipeFailure('incus:manual-convergence')
+    if 'incus' not in packages():
+        return
+    result = run(['incus', 'list', '--all-projects', '--format=json'])
+    try:
+        instances = json.loads(result.stdout)
+        if not isinstance(instances, list):
+            raise ValueError('Expected an instance list')
+        active = []
+        for instance in instances:
+            if (not isinstance(instance, dict) or not all(isinstance(instance.get(key), str)
+                    and instance[key] for key in ('project', 'name', 'type', 'status'))):
+                raise ValueError('Invalid instance')
+            if instance['status'] != 'Stopped':
+                active.append(instance['project'] + '/' + instance['name'] + ' (' + instance['type'] + ', ' + instance['status'] + ')')
+    except (ValueError, TypeError) as error:
+        raise RecipeFailure('incus:inventory', detail=str(error)) from error
+    if active:
+        raise RecipeFailure('incus:running', detail='Drain active instances: ' + ', '.join(sorted(active)))
 
 
 def plan(payload):
@@ -1041,6 +1039,7 @@ def apply(payload):
 def apply_recipe(payload, snapshots):
     stage = 'preflight'
     try:
+        incus_preflight(payload)
         tools = payload['tools']
         configure_git(payload)
         configure_incus(payload)
@@ -1095,7 +1094,8 @@ def apply_recipe(payload, snapshots):
                                      '-o', 'Dpkg::Options::=--force-confold', *apt_options, '--', *ubuntu], ubuntu, env=environment)
                 if debs:
                     install_exact_debs(debs, tools, packages(), apt_options, environment)
-                configure_incus_runtime(payload)
+                remove_incus_agent(payload)
+                configure_incus_firmware(payload)
                 if ubuntu or debs:
                     package_command(['apt-get', 'check'], ubuntu + [Path(deb).stem for deb in debs], env=environment)
                     audit_packages(environment)
@@ -1123,8 +1123,8 @@ def apply_recipe(payload, snapshots):
             for service in sorted(active):
                 stage = 'health:' + service
                 run(['systemctl', 'is-active', '--quiet', service])
-            record_git(payload, after_versions)
-            record_git(payload, after_versions, incus_packages(payload), 'incus')
+            record_artifact_receipt(git_packages(payload), after_versions, 'git')
+            record_artifact_receipt(incus_packages(payload), after_versions, 'incus')
             return {'changed_packages': changed, 'restarted_services': restarted,
                     'changed_tools': sorted(name for name in tools if versions[name] != after_versions[name]),
                     'newer_than_recipe': newer_packages(after_assessment), 'healthy': True}
@@ -1149,7 +1149,11 @@ def main():
         stage = 'inventory'
         if 'docker-ce' in packages():
             raise RecipeFailure('docker-provider:docker-ce')
-        result = plan(payload) if mode == 'inspect' else apply(payload)
+        if mode == 'incus-preflight':
+            incus_preflight(payload)
+            result = {}
+        else:
+            result = plan(payload) if mode == 'inspect' else apply(payload)
         print(json.dumps(result))
         return 0
     except Exception as error:

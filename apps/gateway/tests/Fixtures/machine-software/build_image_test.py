@@ -42,7 +42,7 @@ class ImageRecipeTest(unittest.TestCase):
     def packages(self, command=None):
         with patch.object(recipe, 'POLICY', self.policy), \
              patch.object(recipe, 'packages', return_value={'curl': '1.0'}), \
-             patch.object(recipe, 'configure_incus_runtime'), \
+             patch.object(recipe, 'remove_incus_agent'), \
              patch.object(recipe, 'publish', side_effect=self.publish), \
              patch.object(recipe, 'run', side_effect=command or self.run_command):
             recipe.image_packages(self.payload)

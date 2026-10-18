@@ -356,11 +356,6 @@
                 }
             }
         },
-        "ovmf": {
-            "source": "ubuntu",
-            "package": "ovmf",
-            "version": "2025.11-3ubuntu7.3"
-        },
         "php-common": {
             "source": "artifact",
             "version": "2:101~+0~20260503.72+ubuntu26.04~1.gbp7da167",
@@ -956,21 +951,6 @@
                 }
             }
         },
-        "qemu-system-modules-spice": {
-            "source": "ubuntu",
-            "package": "qemu-system-modules-spice",
-            "version": "1:10.2.1+ds-1ubuntu3.2"
-        },
-        "qemu-system-x86": {
-            "source": "ubuntu",
-            "package": "qemu-system-x86",
-            "version": "1:10.2.1+ds-1ubuntu3.2"
-        },
-        "qemu-utils": {
-            "source": "ubuntu",
-            "package": "qemu-utils",
-            "version": "1:10.2.1+ds-1ubuntu3.2"
-        },
         "rsync": {
             "source": "ubuntu",
             "package": "rsync",
@@ -1032,11 +1012,6 @@
             "source": "ubuntu",
             "package": "unzip",
             "version": "6.0-29ubuntu1"
-        },
-        "virtiofsd": {
-            "source": "ubuntu",
-            "package": "virtiofsd",
-            "version": "1.13.2-6ubuntu0.1"
         },
         "vp": {
             "source": "artifact",
@@ -1424,11 +1399,6 @@
         "incus",
         "incus-base",
         "incus-client",
-        "qemu-system-x86",
-        "ovmf",
-        "qemu-system-modules-spice",
-        "qemu-utils",
-        "virtiofsd",
         "dnsmasq-base",
         "btrfs-progs",
         "nftables",

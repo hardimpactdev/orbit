@@ -87,7 +87,7 @@ final readonly class ConvergeFleetRecipeAction
             foreach ($nodes as $node) {
                 $visited = is_array($progress['nodes'] ?? null) ? $progress['nodes'] : [];
                 $previous = is_array($visited[$node->id] ?? null) ? $visited[$node->id] : [];
-                if (($previous['reason'] ?? null) === 'docker-provider:docker-ce') {
+                if (in_array($previous['reason'] ?? null, ['docker-provider:docker-ce', 'incus:manual-convergence'], true)) {
                     continue;
                 }
                 $verified = $node->settings['machine_recipe'] ?? null;
@@ -107,16 +107,16 @@ final readonly class ConvergeFleetRecipeAction
                 $progress['node_id'] = $node->id;
                 $record->forceFill(['fleet_convergence' => $progress])->save();
                 try {
-                    $result = $this->converge->execute($node, $recipe);
+                    $result = $this->converge->execute($node, $recipe, automatic: true);
                     $completed = is_array($progress['nodes'] ?? null) ? $progress['nodes'] : [];
                     $completed[$node->id] = ['name' => $node->name, 'changes' => $result['changes'], 'finished_at' => now()->toIso8601String()];
                     $progress['nodes'] = $completed;
                     $progress['status'] = 'ready';
                     $record->forceFill(['fleet_convergence' => $progress])->save();
                 } catch (Throwable $error) {
-                    if ($error instanceof ResourceOperationException && $error->errorCode === 'node.recipe_docker_provider') {
+                    if ($error instanceof ResourceOperationException && in_array($error->errorCode, ['node.recipe_docker_provider', 'node.recipe_incus_manual'], true)) {
                         $completed = is_array($progress['nodes'] ?? null) ? $progress['nodes'] : [];
-                        $completed[$node->id] = ['name' => $node->name, 'status' => 'skipped', 'reason' => 'docker-provider:docker-ce', 'finished_at' => now()->toIso8601String()];
+                        $completed[$node->id] = ['name' => $node->name, 'status' => 'skipped', 'reason' => $error->errorCode === 'node.recipe_incus_manual' ? 'incus:manual-convergence' : 'docker-provider:docker-ce', 'finished_at' => now()->toIso8601String()];
                         $record->forceFill(['fleet_convergence' => [...$progress, 'nodes' => $completed, 'status' => 'ready']])->save();
 
                         return;

@@ -223,7 +223,7 @@ describe('machine recipe structure and identity', function (): void {
         $development = [...$production, ...$php];
         // The nested Incus packages of the topology seed (ADR 0222), pinned in the recipe document itself.
         $document = json_decode((string) file_get_contents(resource_path('machine-software/recipe.json')), true, flags: JSON_THROW_ON_ERROR);
-        $topology = [...RecipeLoader::IncusPackages, 'qemu-system-x86', 'ovmf', 'qemu-system-modules-spice', 'qemu-utils', 'virtiofsd', 'dnsmasq-base', 'btrfs-progs', 'nftables'];
+        $topology = [...RecipeLoader::IncusPackages, 'dnsmasq-base', 'btrfs-progs', 'nftables'];
         expect(array_values(array_intersect($document['base'], $topology)))->toBe($topology)
             ->and($document['tools']['incus']['version'])->toBe('7.0.1');
         $imagePackages = ['openssh-server', ...TaskVmCloudInit::WorkspaceTools, ...$topology, ...TaskVmCloudInit::ChromiumLibraries];
@@ -662,4 +662,17 @@ describe('machine recipe command', function (): void {
         $this->artisan('orbit:machine-recipe', ['--role' => 'operator', '--validate' => true])
             ->expectsOutputToContain('unavailable fixture snapshot')->assertFailed();
     });
+});
+
+it('accepts a native artifact version for any artifact package and rejects a channel', function (): void {
+    $document = json_decode(file_get_contents(resource_path('machine-software/recipe.json')), true, flags: JSON_THROW_ON_ERROR);
+    foreach ($document['tools']['git']['artifacts'] as &$artifact) {
+        $artifact['version'] = $document['tools']['git']['version'];
+    }
+    unset($artifact);
+    $recipe = new RecipeLoader()->decode(json_encode($document, JSON_THROW_ON_ERROR));
+
+    expect($recipe->tools['git']->forArchitecture('amd64')->version)->toBe($document['tools']['git']['version']);
+    $document['tools']['git']['artifacts']['amd64']['version'] = 'stable';
+    expect(fn () => new RecipeLoader()->decode(json_encode($document, JSON_THROW_ON_ERROR)))->toThrow(InvalidArgumentException::class, 'expected an exact version');
 });

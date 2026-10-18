@@ -88,7 +88,7 @@ Exact Git pins block automatic Ubuntu and PPA security updates. Orbit owns the d
 
 Review each notice even when its Ubuntu version differs from the PPA build; the check does not claim that Ubuntu version ordering proves a PPA fix. Close the issue only after reviewing the fixes and rolling out the pin. Advance `git.usn_since` explicitly after reviewing the covered notices.
 
-Git bumps stay separate from the nightly snapshot and PHP build pull requests. The snapshot flow changes only its date; the PHP bump authenticates Sury's indexes and knows PHP's package sets. No automated flow verifies Launchpad's signed indexes, so a maintainer bumps Git by hand. To bump Git, verify the PPA's signed `resolute` indexes, change both package versions, URLs, and SHA-256 digests together for amd64 and arm64, download and hash all three distinct files, and validate the recipe. After merge, the mirror workflow retains the files and normal recipe convergence rolls out the build.
+Git bumps stay separate from the nightly snapshot and artifact pull requests. The snapshot flow changes only its date; the artifact bump authenticates Sury and Zabbly indexes and updates their package sets. No automated flow verifies Launchpad's signed indexes, so a maintainer bumps Git by hand. To bump Git, verify the PPA's signed `resolute` indexes, change both package versions, URLs, and SHA-256 digests together for amd64 and arm64, download and hash all three distinct files, and validate the recipe. After merge, the mirror workflow retains the files and normal recipe convergence rolls out the build.
 
 The loader has a closed catalog of supported tool identifiers and their source kinds. Each `php<version>-<name>` pin of a declared PHP version is an `artifact` tool; the [PHP build](#php-build) decides which of them exist. A new tool needs a catalog change and validation tests as well as a recipe entry. Every profile reference must resolve to a catalogued entry in `tools`; an unused entry, a missing tool, or an incompatible source is an error. The recipe must record a concrete version, including for an Ubuntu floor: `latest`, `stable`, `lts`, version ranges, and unversioned installer URLs are not pins.
 
@@ -122,11 +122,11 @@ The base also includes the existing image builder's 26 explicit Ubuntu packages:
 The base also holds the nested Incus packages, so a task VM [runs a topology](#prepare-the-topology) without an install:
 
 - The exact Incus 7.0 LTS package set, whose recovery API adopts the [topology seed](#build-the-base-image).
-- `qemu-system-x86`, `ovmf`, `qemu-system-modules-spice`, `qemu-utils`, `virtiofsd`, and `dnsmasq-base`, which Incus VMs need but the Incus package only recommends.
+- `dnsmasq-base`, for the nested bridge.
 - `btrfs-progs`, for the pool of the topology seed.
 - `nftables`, for the isolation table.
 
-The recipe installs packages without recommended packages, so QEMU's GUI stack stays out. The `base` profile is amd64 only, because Pi is, so the amd64 QEMU packages suffice. The topology Nodes start from the same base and carry these packages unused.
+Zabbly bundles QEMU, qemu-img, virtiofsd, and firmware with Incus. No separate Ubuntu packages provide them. The recipe installs packages without recommended packages. The `base` profile is amd64 only, because Pi is. The topology Nodes start from the same base and carry these packages unused.
 
 After the packages, the image build adds `orbit` to `incus-admin`, because cloud-init adds groups only to a user it creates. Software verification checks the membership. `base-image-clean.sh` stops Incus and empties `/var/lib/incus`, and fails when it is not empty. So every VM and topology Node from the image creates its own Incus server certificate and database.
 
@@ -237,7 +237,7 @@ The `Recipe artifact mirror` workflow, `.github/workflows/php-build-mirror.yml`,
 
 `bin/php-build mirror` downloads every external Debian artifact of every architecture and checks its recipe digest. The workflow lists published assets before downloading, skips those files, and uploads each missing file to the `php-build-mirror` release, named `<package>_<digest>.deb`. It retains the existing release URL. That release is a prerelease and never the latest release.
 
-Sury and Launchpad delete superseded builds. The mirror keeps rollbacks, new Nodes, images, and CI on the exact build after that.
+Sury, Launchpad, and Zabbly can delete superseded builds. The mirror keeps rollbacks, new Nodes, images, and CI on the exact build after that.
 
 #### Bump Vite+
 
@@ -247,9 +247,9 @@ Change both `vp` and `vp-cli` versions, URLs, and integrity pins together. Regen
 
 Sury keeps only its newest build in its pool, so keep the recipe on Sury's newest patch. One pull request changes every pin of a version together, with each URL, SHA-256 digest, and version. A partial change fails the loader.
 
-`bin/php-build bump` makes that change. It downloads Sury's signing key and refuses it unless it matches the pinned SHA-256 digest. It verifies the signed `InRelease` file of the recipe's Ubuntu release with `gpgv`, and checks each package index against it. For every architecture, it then moves each pin of every PHP set, `php-common` and `libgd3` included, to the newest version in the index, with its URL and digest. It stops without writing when Sury is between builds, so that two core pins of one version differ. `--dry-run` prints the changes and writes nothing.
+`bin/recipe-artifacts bump` makes that change. It downloads Sury's signing key and refuses it unless it matches the pinned SHA-256 digest. It verifies the signed `InRelease` file of the recipe's Ubuntu release with `gpgv`, and checks each package index against it. For every architecture, it then moves each pin of every PHP set, `php-common` and `libgd3` included, to the newest version in the index, with its URL and digest. It stops without writing when Sury is between builds, so that two core pins of one version differ. `--dry-run` prints the changes and writes nothing.
 
-[Nightly recipe maintenance](#nightly-recipe-maintenance) runs it every night, in the same job that opens the snapshot pull request. When the pins change, the Gateway opens one pull request through its GitHub App on the branch `nightly/php-build-<digest>`, named after the new pins and titled with the new PHP releases. It opens no second pull request for the same pins, and never reopens a closed one. The nightly auto-merge takes only date branches, so a maintainer reviews and merges the PHP build pull request. The Gateway needs `python3` and `gpgv` for the bump. Run `php artisan orbit:machine-recipe --validate` to check a bump by hand. After merge:
+[Nightly recipe maintenance](#nightly-recipe-maintenance) runs it every night, with the snapshot pull request. One `nightly/artifacts-<digest>` pull request holds all authenticated Sury and Incus pin changes. The digest names those pins; later nights reuse the PR, and a closed PR is never reopened. The Gateway App merges after green Required checks and verifies its signed single commit, the exact recipe-only change, the branch digest, and a fresh authenticated update from the parent recipe. Any other edit blocks automatic merge. The Gateway needs `python3`, `gpg`, and `gpgv`. Run `php artisan orbit:machine-recipe --validate` to check a bump by hand. After merge:
 
 1. The [mirror](#the-recipe-artifact-mirror) workflow publishes the new files.
 2. Each task VM host [builds a new base image](#build-the-base-image).
@@ -701,41 +701,101 @@ Create starts a VM that exists but is stopped, and fails with the `incus start` 
 
 ### Incus LTS packages and upgrades
 
-Incus uses Zabbly's signed `lts-7.0` repository for Ubuntu 26.04. Each Incus artifact also records its exact Debian `version`, because architecture build timestamps differ. The tool `version` names their shared 7.0.x point release. The recipe pins all three packages (`incus`, `incus-base`, and `incus-client`) to the same 7.0.x build on amd64 and arm64. Zabbly supplies the agent and QEMU inside `incus`; it publishes no separate `incus-agent` package. The installer removes Ubuntu’s separate `incus-agent` 6.0.5 package. It preserves its udev activation rule, drive and certificate setup script in `/opt/incus/agent/orbit-agent-setup` and writes a systemd unit that runs the bundled 7.0 agent. The base image verifies that agent’s version.
+Incus uses Zabbly's signed `lts-7.0` repository for Ubuntu 26.04. Each artifact records its exact Debian `version`, because architecture build timestamps differ. The tool `version` names their shared 7.0.x point release. The recipe pins `incus`, `incus-base`, and `incus-client` for amd64 and arm64. Zabbly bundles QEMU, qemu-img, virtiofsd, firmware, and the agent. Hosts remove the obsolete separate Ubuntu `incus-agent` package. Rebuilt images start from stock; their stock agent unit runs `/run/incus_agent/incus-agent`, supplied by the outer host. The installer does not replace that unit.
 
-`bin/php-build bump-incus` verifies Zabbly's signing key against its recorded SHA-256, verifies `InRelease` with `gpgv`, checks both package indexes against that signature, and selects the newest complete 7.0.x build. Review the [7.0 release notes](https://discuss.linuxcontainers.org/t/incus-7-0-lts-has-been-released/26641) and [7.0.1 fixes](https://discuss.linuxcontainers.org/t/incus-7-0-1-lts-has-been-released/26942) when bumping. Download and hash every artifact before accepting it. The existing [recipe artifact mirror](#the-recipe-artifact-mirror) retains these Debian files; there is no rolling Zabbly APT source on managed machines. Exact pins need explicit security updates. The 7.0 line is supported until June 2031.
+`bin/recipe-artifacts bump` authenticates Sury and Zabbly indexes and updates their complete package sets together. It verifies the pinned signing key digests, `InRelease` signatures, package index hashes, and Incus Debian file digests. The nightly job opens one artifact bump PR; the Gateway App merges it only after green Required checks and verification of its signed App commit and the expected artifact-only contents. The existing [artifact mirror](#the-recipe-artifact-mirror) retains the same content-addressed Debian files used by Git and Sury. Managed machines have no rolling Zabbly APT source. Review the [7.0 release notes](https://discuss.linuxcontainers.org/t/incus-7-0-lts-has-been-released/26641) and [7.0.1 fixes](https://discuss.linuxcontainers.org/t/incus-7-0-1-lts-has-been-released/26942) for new requirements. The 7.0 line is supported until June 2031.
 
-Configured task VM hosts add the same Incus package set to their role-selected recipe tools. `node:converge-recipe NODE --dry-run` reports the change; `node:converge-recipe NODE` checks the Debian files against their digests, installs them together, and verifies their versions. Zabbly's package hooks restart the Incus daemon directly, even with `policy-rc.d` present. That starts its one-way database migration. A package downgrade alone is not a rollback.
+Configured task VM hosts add Incus to their role-selected recipe tools. Fleet convergence skips a Node with an Incus change and records `incus:manual-convergence`; it does not upgrade that host automatically. The operator drains the host, inspects `php artisan node:converge-recipe NODE --dry-run`, then explicitly runs `php artisan node:converge-recipe NODE`. An Incus change refuses before package mutation when any project has active instances; the error names them. Live task VM rows also refuse convergence. Zabbly hooks restart the daemon directly despite `policy-rc.d`, starting its one-way database migration. A package downgrade alone is not a rollback.
 
-Incus 7.0 requires Linux 6.12, cgroup v2, QEMU 8.2, nftables 1.0, dnsmasq 2.90, and ZFS 2.1 when using ZFS. Ubuntu 26.04 uses kernel 7.0 and cgroup v2. Incus removed its xtables backend; its bridges and ACLs use nftables. The harness's separate iptables rules use Ubuntu's nft backend; the earlier nftables isolation hook still runs before either filter chain. Orbit uses neither storage buckets (whose MinIO data migrates in 7.0) nor OVN.
+Incus 7.0 requires Linux 6.12, cgroup v2, QEMU 8.2, nftables 1.0, dnsmasq 2.90, and ZFS 2.1 when using ZFS. Ubuntu 26.04 uses kernel 7.0 and cgroup v2. Incus 6.0.5 already uses nftables; 7.0 removes the alternative xtables backend. Orbit's bridge and ACL setup continues to use nftables. The harness's separate iptables rules use Ubuntu's nft backend; its isolation hook precedes either filter chain. Orbit uses neither storage buckets nor OVN.
 
-CLI argument parsing is stricter. Orbit uses complete command names and explicit archive destinations. The 7.0 file copy changes do not affect those regular archives. Existing Ubuntu VMs retain their NVRAM filenames. The installer adds aliases for those names in Zabbly’s firmware directory so its AppArmor profile permits the matching firmware. It leaves VM NVRAM and disk contents intact.
+Orbit uses complete CLI command names and explicit archive destinations, compatible with 7.0's stricter argument parsing. Its regular image archives do not use the changed file-copy behavior. Existing Ubuntu VMs retain their NVRAM filenames. On hosts only, the installer adds firmware aliases in Zabbly's bundled firmware directory. Incus 7.0.1 searches `INCUS_EDK2_PATH` then `/usr/share/OVMF`, while its AppArmor profile permits only `INCUS_EDK2_PATH` when set ([firmware selection](https://github.com/lxc/incus/blob/v7.0.1/internal/server/device/edk2/driver_edk2.go), [AppArmor](https://github.com/lxc/incus/blob/v7.0.1/internal/server/apparmor/instance.go)). Remove the aliases after an upstream release fixes selection and confinement and a VM created on Ubuntu Incus boots without them. Rebuilt images and new VMs do not need these aliases.
 
-Roll out in this order:
+Roll out Shark first, then Beast. Merging this release does not require pausing task VMs or clearing host settings: the fleet guard holds the Incus change for explicit convergence.
 
-| Step | Action |
-| --- | --- |
-| 1 | Before deploying this Gateway release, set `ORBIT_TASK_VMS_ENABLED=false` in `shared/gateway.env` and apply it with `gateway:release:configure`. This pauses admission, automatic builds, and maintenance. Then deploy the release and wait for the artifact mirror. |
-| 2 | Drain Shark’s task VMs and image builders. Confirm no task VM runs. Record projects, instance configs, pools, custom volumes, topology seeds, and ZFS snapshots and clones. |
-| 3 | Check the kernel, cgroup version, and firewall driver. Stop Incus, back up its database, configuration, overrides, and old packages, and snapshot its ZFS dataset recursively. |
-| 4 | Start Incus 6 again. From the Gateway, run `php artisan node:converge-recipe shark --dry-run`, inspect its plan, then run `php artisan node:converge-recipe shark`. |
-| 5 | Confirm both Incus versions are 7.0.1. Compare the inventory with the backup. Check the project restrictions, healthy ZFS pool, custom volumes, and retained seed clones. |
-| 6 | Start a disposable VM. Check agent exec, stop and start, bridge isolation, and ACL egress. The package hooks can stop guests during this migration, so draining is required. |
-| 7 | Run `php artisan task-vms:build-image shark` on the Gateway. Wait for the new base and seed to pass verification and promotion. Keep automatic maintenance paused while validating the image. |
-| 8 | After both hosts are drained, save Beast’s complete `settings.task_vms` and temporarily clear it with `orbit node:settings beast --setting=task_vms:`. Re-enable task VMs; only Shark admits builds and placements. |
-| 9 | Run one complete topology task group on Shark. Verify seed adoption, Node copies, enrollment, checks, teardown, and clone removal. Then upgrade Beast as described below. |
+First converge Shark with the prior Gateway release and its prior recipe, as a separate maintenance operation. Shark has never converged and has no `machine_recipe` record. Resolve unrelated changes from its dry run, converge, and verify Doctor. The new release's dry run must then isolate the Incus upgrade and deliberate pin removals.
 
-Beast currently skips convergence until its Docker CE to `docker.io` migration lands ([#1350](https://github.com/nckrtl/orbit/pull/1350)). Complete that migration first. After Shark’s task group passes, pause admission again, restore Beast’s saved settings, and repeat the backup, convergence, image build, and task group on Beast. Use `beast` in both commands.
+1. Drain Shark. Pause admissions, image builds, CI dispatch, and automatic resumes. Inventory every project with `incus list --all-projects`.
+2. Stop all instances and finish live task VM rows through normal lifecycle operations. Take the stopped-state backup below.
+3. Restart Incus 6 with guests stopped. Inspect `php artisan node:converge-recipe shark --dry-run`, then run `php artisan node:converge-recipe shark`.
+4. Verify client and server 7.0.1. Compare project, VM, ZFS, custom volume, and seed inventories with the backup.
+5. Boot an old-image guest and a new disposable guest. Check agent exec, stop/start, bridge isolation, and ACL egress.
+6. Run `php artisan task-vms:build-image shark`. Require base and seed verification and promotion before the topology gate.
+7. Run one complete topology task group explicitly on Shark. Require seed adoption, Node copies, enrollment, checks, teardown, and clone removal.
+8. Upgrade Beast only after Shark passes. Complete Beast's Docker CE → `docker.io` migration first ([#1350](https://github.com/nckrtl/orbit/pull/1350)); its recipe convergence currently skips it.
 
-Do not clear host settings while it has task VMs. Existing lifecycle jobs still need that configuration. Keep admission paused when restoring Beast until its upgrade and new image pass, then re-enable it.
+The Shark topology group is the **go/no-go point**. The full host 7.0.1 → task VM 7.0.1 → topology Node chain remains unverified until it passes. Failure stops rollout and invokes the rehearsed rollback below before normal admission resumes.
 
-The inventory checks include `incus version`, `incus project show orbit-tasks`, `incus storage show POOL`, `incus storage volume list POOL --project orbit-tasks`, `zpool status`, and `zfs list -t all -r DATASET`. Check the prerequisites with `uname -r`, `stat -fc %T /sys/fs/cgroup`, and `incus info`. Compare the inventories before and after convergence. Keep image builds and placement paused during backup and migration; follow the existing [host settings](/reference/node-settings#configure-a-task-vm-host) and [nightly maintenance](#nightly-recipe-maintenance) controls.
+The drain includes `orbit-ci/ci-shark-1`, task VMs, builders, and parked task VMs. Preserve parked guest data and configurations before finishing their rows; retain an offline representative old-image guest for compatibility checks. Do not delete unrelated workloads. Beast's drain additionally includes `orbit-ci/ci-beast-1`, `orbit-ci/ci-beast-2`, and all `adr0223-memory-20261019` VMs. Never clear Beast's task VM settings for this upgrade.
 
-For an offline backup, first stop guests and confirm no QEMU process uses their storage. Stop `incus-startup.service`, `incus-user.socket`, `incus.socket`, `incus-user.service`, and `incus.service`. Archive `/var/lib/incus` without crossing its storage mounts, `/etc/default/incus`, and any `/etc/incus` or systemd overrides. Retain the exact old packages and a recursive ZFS snapshot from that same stopped state. Restart the sockets, daemon, and startup service before convergence.
+Use the [maintenance controls](#nightly-recipe-maintenance) to pause admission and builds during the drain and rollback, and stop runner dispatch before shutting down runner containers. Inventory with `incus project list`, `incus list --all-projects --format=json`, `incus project show orbit-tasks`, `incus storage show POOL`, `incus storage volume list POOL --project orbit-tasks`, and `zfs list -t all -r DATASET`. Compare the before and after records.
 
-For rollback, stop admission and all builders first. Stop every affected guest cleanly, then stop the Incus sockets and services. Restore the old Debian packages with service startup blocked, restore the offline 6.0.5 database and configuration, and restore its matching storage snapshot only after checking which data written since the backup would be lost. Never start 6.0.5 against the migrated database.
+For an offline backup, first stop every instance and confirm no QEMU process uses its storage. Stop and mask `incus-startup.service`, `incus-user.socket`, `incus.socket`, `incus-user.service`, and `incus.service`. Archive `/var/lib/incus` without crossing storage mounts, `/etc/default/incus`, `/etc/incus` when present, and systemd overrides. Retain exact old Debian files for `incus`, `incus-base`, `incus-client`, and `incus-agent` with `apt-get download PACKAGE=VERSION` while available, or repack the installed versions with `dpkg-repack`. Take a recursive ZFS snapshot from the same stopped state.
 
-Restore the prior Gateway release, including its loader code and recipe, and select its retained image and seed before resuming placement. Reverting only the recipe fails because the new loader cannot decode the old Ubuntu Incus pins. Restore the backed-up agent unit and udev rule; remove generated overrides that were absent in that backup. Remove the new Incus APT preference and receipt before restoring Ubuntu packages. A new 7.0 image or seed must not be adopted by a 6.0 daemon. Prefer a forward fix when restoring storage would discard work.
+Unmask and start the daemon and sockets before explicit convergence, with all guests still stopped.
+
+Rollback must keep the migrated database inaccessible to Incus 6. Pause admissions, builders, CI dispatch, and resumes; stop all guests. Check which later writes the storage rollback would lose. The following sequence was rehearsed as root in a disposable Ubuntu 26.04 VM. Set `backup` and `dataset` to the stopped-state backup and the host's Incus ZFS dataset. Never use these example paths on a live host.
+
+```bash
+set -euo pipefail
+backup=/root/rollback
+dataset=i7pool/incus
+units=(incus-startup.service incus-user.socket incus.socket incus-user.service incus.service)
+systemctl stop "${units[@]}"
+systemctl mask "${units[@]}"
+zfs list -H -t snapshot -o name -r "$dataset" > "$backup/rollback-snapshots.all"
+sed -n '/@pre7$/p' "$backup/rollback-snapshots.all" > "$backup/rollback-snapshots"
+grep -Fx "$dataset@pre7" "$backup/rollback-snapshots"
+if pgrep -x incusd; then echo "Incus is still running" >&2; exit 1; fi
+
+# Remove only the aliases this installer created, with their expected targets.
+for pair in \
+  OVMF_CODE_4M.ms.fd:OVMF_CODE.4MB.fd \
+  OVMF_CODE_4M.secboot.fd:OVMF_CODE.4MB.fd \
+  OVMF_CODE_4M.fd:OVMF_CODE.4MB.fd \
+  OVMF_VARS_4M.ms.fd:OVMF_VARS.4MB.ms.fd \
+  OVMF_VARS_4M.fd:OVMF_VARS.4MB.fd \
+  OVMF_VARS_4M.secboot.fd:OVMF_VARS.4MB.ms.fd; do
+  link=/opt/incus/share/qemu/${pair%%:*}
+  if [ -L "$link" ]; then
+    test "$(readlink "$link")" = "${pair#*:}"
+    rm -- "$link"
+  fi
+done
+rm -f /etc/apt/preferences.d/orbit-incus /etc/apt/orbit-incus.json
+DEBIAN_FRONTEND=noninteractive apt-get install --yes --allow-downgrades \
+  --no-install-recommends "$backup"/debs/*.deb
+
+# Package hooks and either socket must remain unable to start Incus 6.
+if systemctl start "${units[@]}"; then exit 1; fi
+for unit in "${units[@]}"; do
+  test "$(systemctl is-enabled "$unit" || true)" = masked
+done
+if pgrep -x incusd; then echo "Incus is still running" >&2; exit 1; fi
+if timeout 10 incus query /1.0; then exit 1; fi
+if pgrep -x incusd; then echo "Incus is still running" >&2; exit 1; fi
+
+# Replace the migrated database; do not overlay it with the old files.
+rm -rf /var/lib/incus/database
+tar -xpf "$backup/incus6.tar" -C /
+while IFS= read -r snapshot; do
+  zfs rollback -r "$snapshot"
+done < "$backup/rollback-snapshots"
+
+# An overlay restore leaves Incus 7's compiled AppArmor policy behind.
+rm -rf /var/lib/incus/security/apparmor/cache
+install -d -m 0700 /var/lib/incus/security/apparmor/cache
+systemctl daemon-reload
+systemctl unmask "${units[@]}"
+systemctl start incus.socket incus.service incus-user.socket
+incus version
+```
+
+The retained files must include `incus`, `incus-base`, `incus-client`, and `incus-agent` at `6.0.5-8`. `--allow-downgrades` crosses Zabbly's `1:` epoch. This release creates no agent override, udev rule, or copied helper. Compare these paths with the backup and restore any pre-existing unit overrides before unmasking. Restore the recorded unit activation state after verification.
+
+The rehearsal upgraded to 7.0.1, then downgraded to 6.0.5 with all five units masked. Package hooks, explicit starts, and an API query could not start the old daemon; the migrated database files stayed byte-identical. Restoring the database and recursive ZFS snapshot recovered the project, VM, and custom volume. The VM booted and read both original data markers; writes made after the upgrade were absent. Clearing the AppArmor cache is required: an overlay restore alone left a compiled 7.0 policy that denied the old QEMU binary. Repeat these inventory, boot, agent, and data checks on the real host before resuming admission.
+
+Restore the prior Gateway release with its loader and recipe, and select its retained image and seed before resuming admission. The new loader cannot decode the old Ubuntu Incus recipe. Never adopt a 7.0 image or seed with a 6.0 daemon. Prefer a forward fix if restoring storage would discard work. The exact disposable rollback commands and results are recorded with the PR's rehearsal evidence.
 
 ### Prepare an Incus host
 
@@ -815,19 +875,21 @@ Pruning also removes the unused gateway, app-dev, app-prod, and operator aliases
 
 At 03:00 Europe/Amsterdam (01:00 UTC in summer, 02:00 UTC in winter), the Gateway opens a PR against main through its existing GitHub App. It reads main and advances only `ubuntu.snapshot` to the current date at UTC midnight. Exact package versions and Sury artifact URLs and hashes stay pinned; there is no separate Sury snapshot field. An unchanged or newer date creates no PR.
 
-The job runs every five minutes from 03:00 through the end of the Amsterdam date until both nightly PR checks finish. If main has recipe definitions other than the snapshot date that the serving release does not yet carry, it logs a deployment wait without an alert and tries again on the same date. It never decodes that recipe with an older catalog. A date branch makes repeated submissions reuse the same PR. The same job also opens the [PHP build](#bump-the-php-build) pull request when Sury publishes a newer PHP build.
+The job runs every five minutes from 03:00 through the end of the Amsterdam date until both nightly PR checks finish. If main has recipe definitions other than the snapshot date that the serving release does not yet carry, it logs a deployment wait without an alert and tries again on the same date. It never decodes that recipe with an older catalog. A date branch makes repeated submissions reuse the same PR. The same job opens the authenticated [artifact update](#bump-the-php-build) pull request for newer Sury PHP or Incus LTS builds.
 
 Before opening tonight's PR, the nightly job checks every open `nightly/recipe-*` PR. If Required checks failed and main advanced beyond the commit's parent, it closes an untouched older-date App PR so tonight's PR replaces it. For today's date it rebuilds the PR as one fresh Gateway App commit on current main, using an expected-head force update so a concurrent push cannot be overwritten.
 
 Recovery is one-shot per PR: any previous force push or close/reopen blocks it. Before writing, it verifies App authorship, the single date-only commit, the PR timeline, and body edit history, then rechecks the PR head. It leaves green, pending, or closed PRs unchanged, as well as PRs modified by a person. Other bots' reviews and edits also block recovery; only cross-references are ignored.
 
-A short recovery comment is best-effort. GitHub recovery errors raise an alert without stopping tonight's snapshot or PHP build PR.
+A short recovery comment is best-effort. GitHub recovery errors raise an alert without stopping tonight's snapshot or artifact PR.
 
 A cross-reference from another issue or PR is not a modification and does not block refresh; unknown or truncated history still blocks it.
 
 Keeping a same-date PR preserves its URL and CI history; rerunning CI alone would reuse the stale merge commit. Closing an older failed PR instead avoids keeping both that PR and tonight's replacement open.
 
-Each minute the Gateway merges its date PRs after Required checks pass on the exact head. It re-reads the PR files and patch at merge time and requires one App-authored commit with GitHub’s verified web-flow signature, its App as PR author, and only the single `ubuntu.snapshot` line change. Any extra change, commit, or different author blocks the merge and raises the existing alert; the merge uses the expected head SHA. This reuses the existing App and PR API without Actions secrets or a second publisher.
+Each minute the Gateway checks its date and artifact PRs for green Required checks on the exact head. Date PRs use the following proof; artifact PRs use the authenticated update proof described above.
+
+It re-reads the PR files and patch at merge time and requires one App-authored commit with GitHub’s verified web-flow signature, its App as PR author, and only the single `ubuntu.snapshot` line change. Any extra change, commit, or different author blocks the merge and raises the existing alert; the merge uses the expected head SHA. This reuses the existing App and PR API without Actions secrets or a second publisher.
 
 The jobs run only from the serving release while task VMs are enabled. Merge and deployment have no fixed time. The existing release handoff and per-minute image reconcile build, smoke-test, and promote the base on each configured host. Maintenance adds no build trigger or composed-topology smoke run. Every host must promote the deployed identity and generation before fleet convergence starts. A failed build halts and alerts the operator.
 

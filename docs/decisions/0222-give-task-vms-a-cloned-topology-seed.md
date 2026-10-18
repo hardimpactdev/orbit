@@ -43,7 +43,7 @@ The host builds the topology seed, the VM boots with a clone, and preparation ad
 
 ### The image carries Incus
 
-The recipe's `base` tool set gets the eight packages above and `nftables`, which the isolation table needs, with exact pins. Ubuntu 26.04 pins Incus 6.0.5-8, the version that the spike ran in the VM. The `base` profile is amd64 only, because Pi is, so the amd64 QEMU packages suffice. The recipe installs without recommended packages, so QEMU's GUI stack stays out.
+The recipe's `base` tool set pins the complete Zabbly Incus 7.0.1 LTS package set, `dnsmasq-base`, `btrfs-progs`, and `nftables`. Zabbly bundles QEMU, qemu-img, virtiofsd, and firmware, so the image needs no separate Ubuntu pins for them. The historical spike above used 6.0.5. The `base` profile remains amd64 only because Pi is.
 
 After the packages, the image build runs `usermod -aG incus-admin orbit`, so `orbit`, who runs `acquire`, can use Incus. `base-image-clean.sh` stops `incus.socket` and `incus.service`, empties `/var/lib/incus`, and fails when it is not empty. Otherwise every VM and Node from the image would share one Incus server certificate and database.
 

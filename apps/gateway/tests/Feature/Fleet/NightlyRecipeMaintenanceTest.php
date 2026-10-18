@@ -355,3 +355,32 @@ it('records accepted newer Ubuntu security builds in nightly convergence without
         ->and($changes['newer_than_recipe']['curl'])->toBe(['installed' => '8.18.0-1ubuntu2.8', 'version' => '8.18.0-1ubuntu2.7'])
         ->and($alerts->alerts)->toBe([]);
 });
+
+it('records an Incus maintenance skip and continues to the next node on the next tick', function (): void {
+    [$record, $other, $doctor, $alerts] = nightlyRecipeFleet();
+    $node = $record->hostNode;
+    $node->update(['settings' => ['task_vms' => []]]);
+    $ssh = new ScriptedSshExecutor;
+    $ssh->on('/^python3 - inspect$/', static function (RemoteCommand $command): CommandResult {
+        $payload = RecipeProgramPayload::read($command->input);
+        $tools = [];
+        foreach ($payload['tools'] as $name => $pin) {
+            $changed = $name === 'incus';
+            $tools[$name] = ['source' => $pin['source'], 'version' => $pin['version'], 'installed' => $changed ? '6.0.5-8' : $pin['version'], 'changed' => $changed, 'status' => $changed ? 'different' : 'current'];
+        }
+
+        return ScriptedSshExecutor::ok(json_encode($tools, JSON_THROW_ON_ERROR));
+    });
+    $ssh->on('/^sudo timeout .* python3 - apply$/', ScriptedSshExecutor::ok('{"healthy":true}'));
+    app()->instance(NodeShell::class, FleetTestSsh::shell($ssh));
+    app()->instance(NodeUpdateLock::class, new NodeUpdateLock(FleetTestSsh::shell($ssh)));
+
+    app(ConvergeFleetRecipeAction::class)->execute();
+
+    expect($record->refresh()->fleet_convergence['nodes'][$node->id])->toMatchArray(['name' => $node->name, 'status' => 'skipped', 'reason' => 'incus:manual-convergence']);
+    expect($doctor->visited)->toBe([]);
+    expect($ssh->lines())->toBe(['python3 - inspect']);
+    app(ConvergeFleetRecipeAction::class)->execute();
+    expect($doctor->visited)->toBe([$other->host_node_id]);
+    expect($alerts->alerts)->toBe([]);
+});

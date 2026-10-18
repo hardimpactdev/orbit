@@ -1,6 +1,9 @@
 """Exact Incus Debian artifacts use the recipe installer and mirror, on Nodes and images."""
 import copy
 import json
+import io
+import sys
+from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 import runpy
 import subprocess
@@ -11,7 +14,7 @@ from unittest.mock import patch
 from test_recipe_versions import recipe, image
 
 ROOT = Path(__file__).resolve().parents[4]
-build = runpy.run_path(str(ROOT / 'bin/php-build'))
+build = runpy.run_path(str(ROOT / 'bin/recipe-artifacts'))
 DOCUMENT = json.loads((ROOT / 'apps/gateway/resources/machine-software/recipe.json').read_text())
 PIN = DOCUMENT['tools']['incus']['artifacts']['amd64']['version']
 
@@ -41,7 +44,9 @@ class IncusRecipeTest(unittest.TestCase):
         if argv[:2] == ['dpkg', '--compare-versions']:
             return subprocess.run(argv, capture_output=True, text=True)
         output = ''
-        if argv[:2] == ['dpkg-deb', '-f']:
+        if argv[:2] == ['incus', 'list']:
+            output = '[]'
+        elif argv[:2] == ['dpkg-deb', '-f']:
             output = '\n'.join([Path(argv[2]).stem, PIN, 'amd64'])
         elif argv[:2] == ['apt-get', 'install'] and '--simulate' not in argv:
             self.installed.update(dict.fromkeys(self.tools, PIN))
@@ -56,7 +61,7 @@ class IncusRecipeTest(unittest.TestCase):
                      patch.object(module, 'run', side_effect=self.command), \
                      patch.object(module, 'ubuntu_origin', return_value=True), \
                      patch.object(module, 'active_services', return_value=set()), \
-                     patch.object(module, 'configure_incus_runtime'), \
+                     patch.object(module, 'configure_incus_firmware'), \
                      patch.object(module.pwd, 'getpwnam', return_value=None), \
                      patch.object(module, 'publish', side_effect=lambda path, data, *args: Path(path).write_bytes(data)), \
                      patch.object(module, 'download', side_effect=lambda pin, arch, path: path):
@@ -93,48 +98,67 @@ class IncusRecipeTest(unittest.TestCase):
                     (firmware / name).write_bytes(b'pinned firmware')
                 payload = dict(self.payload, architecture=architecture)
                 with patch.object(recipe, 'packages', return_value={}):
-                    recipe.configure_incus_runtime(payload, root)
-                    recipe.configure_incus_runtime(payload, root)
+                    recipe.configure_incus_firmware(payload, root)
+                    recipe.configure_incus_firmware(payload, root)
                 legacy = 'OVMF_CODE_4M.ms.fd' if architecture == 'amd64' else 'AAVMF_CODE.fd'
                 self.assertEqual((firmware / legacy).resolve(), (firmware / 'OVMF_CODE.4MB.fd').resolve())
                 (firmware / legacy).unlink()
                 (firmware / legacy).write_bytes(b'foreign firmware')
                 with patch.object(recipe, 'packages', return_value={}), self.assertRaisesRegex(recipe.RecipeFailure, 'incus:firmware'):
-                    recipe.configure_incus_runtime(payload, root)
+                    recipe.configure_incus_firmware(payload, root)
 
-    def test_removes_only_the_obsolete_agent_and_uses_the_pinned_binary(self):
-        root = self.apt / 'root'
-        firmware = root / 'opt/incus/share/qemu'
-        firmware.mkdir(parents=True)
-        for name in ('OVMF_CODE.4MB.fd', 'OVMF_VARS.4MB.fd', 'OVMF_VARS.4MB.ms.fd'):
-            (firmware / name).touch()
-        (root / 'opt/incus/agent').mkdir(parents=True)
-        setup = root / 'usr/libexec/incus/incus-agent-setup'
-        setup.parent.mkdir(parents=True)
-        setup.write_bytes(b'#!/bin/sh\n# drive setup\n')
-        unit = root / 'usr/lib/systemd/system/incus-agent.service'
-        unit.parent.mkdir(parents=True)
-        unit.write_text('[Service]\nWorkingDirectory=-/run/incus_agent\nExecStartPre=/usr/libexec/incus/incus-agent-setup\nExecStart=/usr/libexec/incus/incus-agent\n')
-        (root / 'etc/systemd/system').mkdir(parents=True)
-        (root / 'etc/udev/rules.d').mkdir(parents=True)
-        rule = root / 'usr/lib/udev/rules.d/60-incus-agent.rules'
-        rule.parent.mkdir(parents=True)
-        rule.write_text('SYMLINK=="virtio-ports/org.linuxcontainers.incus", TAG+="systemd", ENV{SYSTEMD_WANTS}+="incus-agent.service"\n')
-        with patch.object(recipe, 'packages', return_value={'incus-agent': '6.0.5-8'}), \
-             patch.object(recipe, 'ubuntu_origin', return_value=True), \
-             patch.object(recipe, 'binary_version', return_value='7.0.1'), \
+    def test_removes_only_the_obsolete_agent_without_replacing_stock_units(self):
+        with patch.object(recipe, 'packages', return_value={'incus-agent': 'distro-version'}), \
+             patch.object(recipe, 'run', side_effect=self.command):
+            recipe.remove_incus_agent(self.payload)
+        self.assertEqual(self.commands, [['dpkg', '--remove', 'incus-agent']])
+
+    def test_automatic_change_is_refused_before_any_mutation(self):
+        self.payload['automatic'] = True
+        with patch.object(recipe, 'packages', return_value=self.installed), \
              patch.object(recipe, 'run', side_effect=self.command), \
-             patch.object(recipe.os, 'chown'), \
-             patch.object(recipe, 'safe_directory', side_effect=Path):
-            recipe.configure_incus_runtime(self.payload, root)
-        self.assertEqual((root / 'opt/incus/agent/orbit-agent-setup').read_bytes(), setup.read_bytes())
-        service = (root / 'etc/systemd/system/incus-agent.service').read_text()
-        self.assertIn('ExecStart=/opt/incus/agent/incus-agent.linux.x86_64\n', service)
-        self.assertIn('WorkingDirectory=-/run/incus_agent', service)
-        self.assertEqual((root / 'etc/udev/rules.d/60-incus-agent.rules').read_bytes(), rule.read_bytes())
-        self.assertIn(['dpkg', '--remove', 'incus-agent'], self.commands)
-        with patch.object(recipe, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')):
-            self.assertEqual(recipe.services_for(['incus-agent'], {'incus-agent.service'}), ['incus-agent.service'])
+             patch.object(recipe, 'repair_ubuntu_sources') as repair:
+            with self.assertRaisesRegex(recipe.RecipeFailure, 'incus:manual-convergence'):
+                recipe.apply(self.payload)
+        repair.assert_not_called()
+        self.assertEqual(self.commands, [])
+
+    def test_explicit_change_names_active_instances_in_every_project(self):
+        instances = [{'project': project, 'name': name, 'type': kind, 'status': status}
+                     for project, name, kind, status in [
+                         ('orbit-tasks', 'builder', 'virtual-machine', 'Running'),
+                         ('orbit-ci', 'ci-shark-1', 'container', 'Running'),
+                         ('memory', 'experiment', 'virtual-machine', 'Frozen'),
+                         ('orbit-tasks', 'parked', 'virtual-machine', 'Stopped')]]
+        def command(argv, **kwargs):
+            self.commands.append(argv)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(instances), '')
+        with patch.object(recipe, 'packages', return_value=self.installed), \
+             patch.object(recipe, 'run', side_effect=command), \
+             patch.object(recipe, 'repair_ubuntu_sources') as repair:
+            with self.assertRaises(recipe.RecipeFailure) as raised:
+                recipe.apply(self.payload)
+        self.assertEqual(str(raised.exception), 'incus:running')
+        for name in ('orbit-tasks/builder', 'orbit-ci/ci-shark-1', 'memory/experiment'):
+            self.assertIn(name, raised.exception.detail)
+        self.assertNotIn('parked', raised.exception.detail)
+        self.assertEqual(self.commands, [['incus', 'list', '--all-projects', '--format=json']])
+        repair.assert_not_called()
+
+    def test_unchanged_incus_allows_other_convergence_without_a_drain(self):
+        self.payload['automatic'] = True
+        installed = dict.fromkeys(self.tools, PIN)
+        (self.apt / 'preferences.d/orbit-incus').write_bytes(recipe.artifact_preferences(self.tools))
+        with patch.object(recipe, 'packages', return_value=installed), \
+             patch.object(recipe, 'run', side_effect=self.command):
+            recipe.incus_preflight(self.payload)
+        self.assertEqual(self.commands, [])
+
+    def test_malformed_instance_inventory_fails_closed(self):
+        with patch.object(recipe, 'packages', return_value=self.installed), \
+             patch.object(recipe, 'run', return_value=subprocess.CompletedProcess([], 0, '[{}]', '')):
+            with self.assertRaisesRegex(recipe.RecipeFailure, 'incus:inventory'):
+                recipe.incus_preflight(self.payload)
 
 
 class IncusBumpTest(unittest.TestCase):
@@ -165,6 +189,35 @@ class IncusBumpTest(unittest.TestCase):
             with self.assertRaises(build['BuildError']):
                 build['bump_incus_recipe'](document, indexes)
             self.assertEqual(document, DOCUMENT)
+
+
+class ArtifactUpdateTest(unittest.TestCase):
+    def test_one_update_publishes_both_providers_atomically_and_dry_run_writes_nothing(self):
+        for dry_run, fail in [(False, False), (True, False), (False, True)]:
+            with self.subTest(dry_run=dry_run, fail=fail), tempfile.TemporaryDirectory() as directory:
+                target = Path(directory) / 'recipe.json'
+                original = '{"providers": []}\n'
+                target.write_text(original)
+                def sury(path, unused):
+                    data = json.loads(Path(path).read_text())
+                    data['providers'].append('sury')
+                    Path(path).write_text(json.dumps(data))
+                def incus(path, unused):
+                    if fail:
+                        raise build['BuildError']('signature rejected')
+                    data = json.loads(Path(path).read_text())
+                    data['providers'].append('incus')
+                    Path(path).write_text(json.dumps(data))
+                arguments = ['recipe-artifacts', 'bump', '--recipe', str(target)] + (['--dry-run'] if dry_run else [])
+                with patch.object(sys, 'argv', arguments), \
+                     patch.dict(build['main'].__globals__, {'bump': sury, 'bump_incus': incus}), \
+                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    status = build['main']()
+                self.assertEqual(status, 1 if fail else 0)
+                if dry_run or fail:
+                    self.assertEqual(target.read_text(), original)
+                else:
+                    self.assertEqual(json.loads(target.read_text()), {'providers': ['sury', 'incus']})
 
 
 if __name__ == '__main__':

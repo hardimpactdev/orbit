@@ -64,11 +64,11 @@ def image_install_packages(payload, options):
                 debs.append(str(deb))
             if debs:
                 install_exact_debs(debs, payload['tools'], packages(), options, environment)
-        configure_incus_runtime(payload)
+        remove_incus_agent(payload)
         run(['apt-get', 'check'], env=environment)
         audit_packages(environment)
-        record_git(payload, packages())
-        record_git(payload, packages(), incus_packages(payload), 'incus')
+        record_artifact_receipt(git_packages(payload), packages(), 'git')
+        record_artifact_receipt(incus_packages(payload), packages(), 'incus')
         pin_git(payload)
         pin_incus(payload)
     finally:
@@ -192,10 +192,6 @@ def image_verify(payload):
             raise RecipeFailure()
     if 'incus' in payload['tools'] and 'incus-admin' not in run(['id', '-nG', 'orbit']).stdout.split():
         raise RecipeFailure()
-    if incus_packages(payload):
-        expected = payload['tools']['incus']['version'].split(':', 1)[-1].split('-', 1)[0]
-        if binary_version(incus_agent_binary(payload)) != expected:
-            raise RecipeFailure('incus:agent-version')
     for name, path in [('pi', '/home/orbit/.local/bin/pi-server'), ('orbit-agent', '/usr/local/bin/orbit-agent')]:
         if name in payload['tools']:
             artifact = payload['tools'][name]['artifacts'][payload['architecture']]

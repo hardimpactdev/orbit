@@ -19,6 +19,7 @@ use App\Infrastructure\Ssh\RemoteCommand;
 use App\Models\Cluster;
 use App\Models\Node;
 use App\Models\NodeRole;
+use App\Models\TaskVm;
 use App\Models\Tool;
 use App\Models\ToolManagerRecord;
 use Illuminate\Support\Facades\Artisan;
@@ -507,3 +508,55 @@ it('includes the exact native Incus package set only on configured task VM hosts
     ['x86_64', '1:7.0.1-ubuntu26.04-202609250211'],
     ['aarch64', '1:7.0.1-ubuntu26.04-202609250512'],
 ]);
+
+function incusRecipeInspection(RemoteCommand $command): CommandResult
+{
+    $payload = RecipeProgramPayload::read($command->input);
+    $tools = [];
+    foreach ($payload['tools'] as $name => $pin) {
+        $changed = in_array($name, RecipeLoader::IncusPackages, true);
+        $tools[$name] = ['source' => $pin['source'], 'version' => $pin['version'], 'installed' => $changed ? '6.0.5-8' : $pin['version'], 'changed' => $changed, 'status' => $changed ? 'different' : 'current'];
+    }
+
+    return ScriptedSshExecutor::ok(json_encode($tools, JSON_THROW_ON_ERROR));
+}
+
+it('refuses automatic Incus changes before remote mutation or settings writes', function (): void {
+    $node = FleetFixtures::node('incus-automatic');
+    $settings = ['task_vms' => [], 'machine_recipe' => ['version' => 'previous']];
+    $node->update(['settings' => $settings]);
+    $ssh = recipeSsh(inspection: incusRecipeInspection(...));
+
+    expect(fn () => app(ConvergeNodeRecipeAction::class)->execute($node, new RecipeLoader()->load(), automatic: true))
+        ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('node.recipe_incus_manual'));
+
+    expect($node->refresh()->settings)->toBe($settings)
+        ->and($ssh->lines())->toBe(['python3 - inspect']);
+});
+
+it('names active instances in other projects and preserves settings on explicit refusal', function (): void {
+    $node = FleetFixtures::node('incus-active');
+    $settings = ['task_vms' => [], 'machine_recipe' => ['version' => 'previous']];
+    $node->update(['settings' => $settings]);
+    $ssh = recipeSsh(inspection: incusRecipeInspection(...));
+    $ssh->on('/^sudo timeout .* python3 - incus-preflight$/', ScriptedSshExecutor::fail(stdout: json_encode([
+        'failure' => ['stage' => 'recipe-stage:incus:running', 'reason' => 'Drain active instances: orbit-ci/ci-shark-1 (container, Running), memory/normal (virtual-machine, Running)'],
+    ], JSON_THROW_ON_ERROR)));
+
+    expect(fn () => app(ConvergeNodeRecipeAction::class)->execute($node, new RecipeLoader()->load()))
+        ->toThrow(ResourceOperationException::class, 'orbit-ci/ci-shark-1');
+
+    expect($node->refresh()->settings)->toBe($settings);
+    expect(collect($ssh->commands)->filter(fn (RemoteCommand $command): bool => in_array('apply', $command->arguments, true)))->toBeEmpty();
+});
+
+it('refuses an Incus change while a task VM row can still resume or provision', function (string $state): void {
+    $node = FleetFixtures::node('incus-live-row');
+    $node->update(['settings' => ['task_vms' => []]]);
+    $vm = TaskVm::query()->create(['host_node_id' => $node->id, 'provider' => 'incus', 'name' => 'live-test-vm', 'wireguard_ip' => '10.99.0.1', 'state' => $state]);
+    $ssh = recipeSsh(inspection: incusRecipeInspection(...));
+
+    expect(fn () => app(ConvergeNodeRecipeAction::class)->execute($node, new RecipeLoader()->load()))
+        ->toThrow(ResourceOperationException::class, $vm->name.' ('.$state.')');
+    expect($ssh->lines())->toBe(['python3 - inspect']);
+})->with(['provisioning', 'ready', 'parked', 'destroying', 'failed']);
