@@ -2,6 +2,7 @@
 import copy
 import json
 import io
+import os
 import sys
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
@@ -38,6 +39,9 @@ class IncusRecipeTest(unittest.TestCase):
                 fake = patch.object(module, key, value)
                 fake.start()
                 self.addCleanup(fake.stop)
+        image_apt = patch.object(image, 'IMAGE_APT', self.apt / 'image-apt')
+        image_apt.start()
+        self.addCleanup(image_apt.stop)
 
     def command(self, argv, **kwargs):
         self.commands.append(argv)
@@ -57,15 +61,23 @@ class IncusRecipeTest(unittest.TestCase):
             with self.subTest(module=module.__name__):
                 self.installed = dict.fromkeys(self.tools, '6.0.5-8')
                 self.commands = []
+                def command(argv, **kwargs):
+                    if module is image and argv[0] == 'apt-get':
+                        self.assertEqual(os.environ['APT_CONFIG'], str(image.IMAGE_APT / 'apt.conf'))
+                    return self.command(argv, **kwargs)
                 with patch.object(module, 'packages', side_effect=lambda: self.installed.copy()), \
-                     patch.object(module, 'run', side_effect=self.command), \
+                     patch.object(module, 'run', side_effect=command), \
                      patch.object(module, 'ubuntu_origin', return_value=True), \
                      patch.object(module, 'active_services', return_value=set()), \
                      patch.object(module, 'configure_incus_firmware'), \
                      patch.object(module.pwd, 'getpwnam', return_value=None), \
                      patch.object(module, 'publish', side_effect=lambda path, data, *args: Path(path).write_bytes(data)), \
                      patch.object(module, 'download', side_effect=lambda pin, arch, path: path):
-                    module.apply(self.payload) if module is recipe else module.image_packages(self.payload)
+                    if module is recipe:
+                        module.apply(self.payload)
+                    else:
+                        module.image_apt_source(self.payload)
+                        module.image_packages(self.payload)
                 installs = [argv for argv in self.commands if argv[:2] == ['apt-get', 'install'] and '--simulate' not in argv]
                 self.assertEqual(len(installs), 1)
                 self.assertEqual({Path(arg).stem for arg in installs[0] if arg.endswith('.deb')}, set(self.tools))
