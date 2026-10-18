@@ -145,6 +145,14 @@ class IncusRecipeTest(unittest.TestCase):
         self.assertEqual(self.commands, [['incus', 'list', '--all-projects', '--format=json']])
         repair.assert_not_called()
 
+    def test_server_without_the_meta_package_still_requires_a_drain(self):
+        del self.installed['incus']
+        instance = {'project': 'orbit-ci', 'name': 'runner', 'type': 'container', 'status': 'Running'}
+        with patch.object(recipe, 'packages', return_value=self.installed), \
+             patch.object(recipe, 'run', return_value=subprocess.CompletedProcess([], 0, json.dumps([instance]), '')):
+            with self.assertRaisesRegex(recipe.RecipeFailure, 'incus:running'):
+                recipe.incus_preflight(self.payload)
+
     def test_unchanged_incus_allows_other_convergence_without_a_drain(self):
         self.payload['automatic'] = True
         installed = dict.fromkeys(self.tools, PIN)

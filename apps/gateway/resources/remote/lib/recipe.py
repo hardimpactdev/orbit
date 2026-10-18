@@ -626,11 +626,14 @@ def incus_change(payload, versions):
 def incus_preflight(payload):
     """Refuse before any mutation; an automatic visit can never change Incus, even after a stale plan."""
     tools = incus_packages(payload)
-    if not tools or not incus_change(payload, packages()):
+    if not tools:
+        return
+    installed = packages()
+    if not incus_change(payload, installed):
         return
     if payload.get('automatic', False):
         raise RecipeFailure('incus:manual-convergence')
-    if 'incus' not in packages():
+    if not {'incus', 'incus-base'} & installed.keys():
         return
     result = run(['incus', 'list', '--all-projects', '--format=json'])
     try:
