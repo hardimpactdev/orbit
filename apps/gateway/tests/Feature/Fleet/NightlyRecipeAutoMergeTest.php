@@ -40,7 +40,7 @@ function nightlyMergeEvidence(): array
     ];
 }
 
-function nightlyMergeHttp(array $evidence): RecordingReleaseAlertNotifier
+function nightlyMergeHttp(array $evidence, bool $repeat = false): RecordingReleaseAlertNotifier
 {
     FleetFixtures::inPlace();
     FleetFixtures::adopt(FleetFixtures::Commit);
@@ -54,7 +54,7 @@ function nightlyMergeHttp(array $evidence): RecordingReleaseAlertNotifier
         $base.'/installation' => Http::response(['id' => 33]),
         'https://api.github.com/app/installations/33/access_tokens' => Http::response(['token' => 'ghs_nightly_merge']),
         $base.'/pulls?*' => Http::response([$evidence['pr']]),
-        $base.'/pulls/99' => Http::sequence()->push($evidence['pr'])->push($evidence['final']),
+        $base.'/pulls/99' => $repeat ? Http::response($evidence['pr']) : Http::sequence()->push($evidence['pr'])->push($evidence['final']),
         $base.'/pulls/99/commits?*' => Http::response($evidence['commits']),
         $base.'/pulls/99/files?*' => Http::response($evidence['files']),
         $base.'/commits/'.str_repeat('b', 40).'/check-runs?*' => Http::response(['total_count' => count($evidence['runs']), 'check_runs' => $evidence['runs']]),
@@ -274,9 +274,8 @@ it('blocks artifact PRs with edits outside signed pins or mismatching authentica
 it('closes a superseded authenticated artifact PR even when runner checks are red', function (): void {
     $evidence = nightlyArtifactEvidence();
     $evidence['runs'][0]['conclusion'] = 'failure';
-    $alerts = nightlyMergeHttp($evidence);
+    $alerts = nightlyMergeHttp($evidence, repeat: true);
     authenticatedArtifactBump($evidence['before']);
-    Http::fake(['https://api.github.com/repos/nckrtl/orbit/pulls/99' => Http::response($evidence['pr'])]);
 
     app(MergeNightlyRecipePullRequestsAction::class)->execute();
 
@@ -288,8 +287,7 @@ it('closes a superseded authenticated artifact PR even when runner checks are re
 it('reuses index proof and cools down failed proofs for one hour', function (bool $fail): void {
     $evidence = nightlyArtifactEvidence();
     $evidence['runs'][0]['conclusion'] = 'failure';
-    nightlyMergeHttp($evidence);
-    Http::fake(['https://api.github.com/repos/nckrtl/orbit/pulls/99' => Http::response($evidence['pr'])]);
+    nightlyMergeHttp($evidence, repeat: true);
     $updater = new class($evidence['after'], $fail) extends RecipeArtifactsBump
     {
         public int $calls = 0;

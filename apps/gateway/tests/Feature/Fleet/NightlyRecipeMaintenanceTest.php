@@ -378,7 +378,7 @@ it('converges non-Incus pins and alerts once per held version across fleet gener
 
     app(ConvergeFleetRecipeAction::class)->execute();
 
-    expect($record->refresh()->fleet_convergence['nodes'][$node->id]['changes'])->toBe(['healthy' => true]);
+    expect($record->refresh()->fleet_convergence['nodes'][$node->id]['changes'])->toMatchArray(['healthy' => true, 'changed_packages' => []]);
     expect($doctor->visited)->toBe([$node->id]);
     expect($node->refresh()->settings['machine_recipe'])->toHaveKey('partial_version', $record->recipe_identity)->not->toHaveKey('version');
     expect($node->settings['machine_recipe_incus_hold']['pins'])->toHaveKeys(RecipeLoader::IncusPackages);
