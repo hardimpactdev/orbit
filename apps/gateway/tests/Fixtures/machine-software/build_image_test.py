@@ -312,12 +312,15 @@ print(json.dumps({'outcome': 'current'}))
                 self.commands.append(argv)
                 name = Path(argv[2]).stem
                 return subprocess.CompletedProcess(argv, 0, '\n'.join([name, self.payload['tools'][name]['version'], 'amd64']), '')
-            if argv[:2] == ['apt-get', 'install'] and any(arg.endswith('.deb') for arg in argv):
+            if argv[:2] == ['apt-get', 'install'] and '--simulate' not in argv and any(arg.endswith('.deb') for arg in argv):
                 inventory.update({name: self.payload['tools'][name]['version'] for name in recipe.INCUS_PACKAGES})
+            if argv[:2] == ['usermod', '--append']:
+                for name in recipe.INCUS_PACKAGES:
+                    self.assertEqual(inventory.get(name), self.payload['tools'][name]['version'])
             return self.run_command(argv, **kwargs)
         with patch.object(recipe, 'download_deb', side_effect=lambda name, pin, payload, path: path):
             self.packages(command, inventory=inventory)
-        install = next(i for i, c in enumerate(self.commands) if c[:2] == ['apt-get', 'install'] and any(arg.endswith('.deb') for arg in c))
+        install = next(i for i, c in enumerate(self.commands) if c[:2] == ['apt-get', 'install'] and '--simulate' not in c and any(arg.endswith('.deb') for arg in c))
         for name in recipe.INCUS_PACKAGES:
             self.assertTrue(any(arg.endswith(f'/{name}.deb') for arg in self.commands[install]))
         self.assertGreater(self.commands.index(['usermod', '--append', '--groups', 'incus-admin', 'orbit']), install)
