@@ -158,6 +158,32 @@ class IncusRecipeTest(unittest.TestCase):
         self.assertEqual(self.commands, [['incus', 'list', '--all-projects', '--format=json']])
         repair.assert_not_called()
 
+    def test_instance_started_during_download_refuses_before_package_installation(self):
+        active = False
+        def command(argv, **kwargs):
+            if argv[:2] == ['incus', 'list']:
+                self.commands.append(argv)
+                instances = [{'project': 'orbit-ci', 'name': 'late-runner', 'type': 'container', 'status': 'Running'}] if active else []
+                return subprocess.CompletedProcess(argv, 0, json.dumps(instances), '')
+            return self.command(argv, **kwargs)
+        def download(pin, arch, path):
+            nonlocal active
+            active = True
+            return path
+        with patch.object(recipe, 'packages', side_effect=lambda: self.installed.copy()), \
+             patch.object(recipe, 'run', side_effect=command), \
+             patch.object(recipe, 'ubuntu_origin', return_value=True), \
+             patch.object(recipe, 'active_services', return_value=set()), \
+             patch.object(recipe.pwd, 'getpwnam', return_value=None), \
+             patch.object(recipe, 'publish', side_effect=lambda path, data, *args: Path(path).write_bytes(data)), \
+             patch.object(recipe, 'download', side_effect=download):
+            with self.assertRaisesRegex(recipe.RecipeFailure, 'incus:running') as raised:
+                recipe.apply(self.payload)
+        self.assertIn('orbit-ci/late-runner', raised.exception.detail)
+        self.assertEqual(self.commands.count(['incus', 'list', '--all-projects', '--format=json']), 2)
+        self.assertFalse(any(argv[:2] == ['apt-get', 'install'] for argv in self.commands))
+        self.assertFalse(recipe.POLICY.exists())
+
     def test_server_without_the_meta_package_still_requires_a_drain(self):
         del self.installed['incus']
         instance = {'project': 'orbit-ci', 'name': 'runner', 'type': 'container', 'status': 'Running'}
