@@ -64,7 +64,7 @@ final readonly class MergeNightlyRecipePullRequestsAction
                 if (! $artifactUpdate && ! $green) {
                     continue;
                 }
-                // Read the evidence after green, immediately before the head-fenced merge.
+                // Authenticate artifact PRs before the green gate so superseded builds can close even on red checks.
                 $commits = $http->get($path.'/commits', ['per_page' => 2])->throw()->json();
                 $files = $http->get($path.'/files', ['per_page' => 2])->throw()->json();
                 $this->require($this->contents->appCommit($commits, $pull->headSha, $author),

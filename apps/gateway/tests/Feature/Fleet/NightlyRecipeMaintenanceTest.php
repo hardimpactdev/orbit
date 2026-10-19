@@ -366,8 +366,8 @@ it('converges non-Incus pins and alerts once per held version across fleet gener
         $payload = RecipeProgramPayload::read($command->input);
         $tools = [];
         foreach ($payload['tools'] as $name => $pin) {
-            $changed = $name === 'incus';
-            $tools[$name] = ['source' => $pin['source'], 'version' => $pin['version'], 'installed' => $changed ? '6.0.5-8' : $pin['version'], 'changed' => $changed, 'status' => $changed ? 'different' : 'current'];
+            $changed = in_array($name, ['incus', 'php8.5-cli'], true);
+            $tools[$name] = ['source' => $pin['source'], 'version' => $pin['version'], 'installed' => $changed ? 'previous-build' : $pin['version'], 'changed' => $changed, 'status' => $changed ? 'different' : 'current'];
         }
 
         return ScriptedSshExecutor::ok(json_encode($tools, JSON_THROW_ON_ERROR));
@@ -375,10 +375,14 @@ it('converges non-Incus pins and alerts once per held version across fleet gener
     $ssh->on('/^sudo timeout .* python3 - apply$/', ScriptedSshExecutor::ok('{"healthy":true}'));
     app()->instance(NodeShell::class, FleetTestSsh::shell($ssh));
     app()->instance(NodeUpdateLock::class, new NodeUpdateLock(FleetTestSsh::shell($ssh)));
+    $php = new FakePhpBuildRunner(['apply' => ['applied', ['changed' => ['php8.5-cli']]]]);
+    app()->instance(RemoteProgramRunner::class, $php);
 
     app(ConvergeFleetRecipeAction::class)->execute();
 
-    expect($record->refresh()->fleet_convergence['nodes'][$node->id]['changes'])->toMatchArray(['healthy' => true, 'changed_packages' => []]);
+    expect($record->refresh()->fleet_convergence['nodes'][$node->id]['changes'])->toMatchArray(['healthy' => true, 'changed_packages' => ['php8.5-cli']]);
+    expect(array_column($php->inputs, 'mode'))->toBe(['plan', 'plan', 'apply']);
+    expect(array_column($php->inputs[2]['versions']['8.5']['packages'], 'name'))->toContain('php8.5-cli');
     expect($doctor->visited)->toBe([$node->id]);
     expect($node->refresh()->settings['machine_recipe'])->toHaveKey('partial_version', $record->recipe_identity)->not->toHaveKey('version');
     expect($node->settings['machine_recipe_incus_hold']['pins'])->toHaveKeys(RecipeLoader::IncusPackages);

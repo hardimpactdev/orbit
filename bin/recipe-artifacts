@@ -156,7 +156,7 @@ def bump_recipe(recipe, indexes):
     return changes
 
 
-def bump(path, dry_run):
+def bump(path):
     recipe = load(path)
     codename = CODENAMES[recipe['ubuntu']['release']]
     with tempfile.TemporaryDirectory(prefix='orbit-artifact-bump-') as directory:
@@ -167,7 +167,7 @@ def bump(path, dry_run):
         print(change)
     if not changes:
         print('The recipe pins Sury\'s newest PHP build.')
-    elif not dry_run:
+    else:
         Path(path).write_text(json.dumps(recipe, indent=4) + '\n')
 
 
@@ -204,7 +204,7 @@ def bump_incus_recipe(recipe, indexes):
     return changes
 
 
-def bump_incus(path, dry_run, *, indexes_only=False):
+def bump_incus(path, *, indexes_only=False):
     recipe = load(path)
     codename = CODENAMES[recipe['ubuntu']['release']]
     with tempfile.TemporaryDirectory(prefix='orbit-incus-bump-') as directory:
@@ -236,7 +236,7 @@ def bump_incus(path, dry_run, *, indexes_only=False):
                 if not indexes_only and previous.get(name, {}).get('artifacts', {}).get(arch) != artifact:
                     download(artifact['url'], work / f'{name}_{arch}.deb', artifact['sha256'])
     print('\n'.join(changes) if changes else 'The recipe pins Zabbly\'s newest Incus 7.0 LTS build.')
-    if changes and not dry_run:
+    if changes:
         Path(path).write_text(json.dumps(recipe, indent=4) + '\n')
 
 
@@ -252,11 +252,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix='orbit-artifact-bump-') as directory:
             candidate = Path(directory) / 'recipe.json'
             candidate.write_text(original)
-            bump(candidate, False)
-            if arguments.indexes_only:
-                bump_incus(candidate, False, indexes_only=True)
-            else:
-                bump_incus(candidate, False)
+            bump(candidate)
+            bump_incus(candidate, indexes_only=arguments.indexes_only)
             updated = candidate.read_text()
         if not arguments.dry_run and updated != original:
             arguments.recipe.write_text(updated)

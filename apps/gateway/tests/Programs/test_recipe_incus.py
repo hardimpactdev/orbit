@@ -126,16 +126,6 @@ class IncusRecipeTest(unittest.TestCase):
             recipe.remove_incus_agent(self.payload)
         self.assertEqual(self.commands, [['dpkg', '--remove', 'incus-agent']])
 
-    def test_automatic_change_is_refused_before_any_mutation(self):
-        self.payload['automatic'] = True
-        with patch.object(recipe, 'packages', return_value=self.installed), \
-             patch.object(recipe, 'run', side_effect=self.command), \
-             patch.object(recipe, 'repair_ubuntu_sources') as repair:
-            with self.assertRaisesRegex(recipe.RecipeFailure, 'incus:manual-convergence'):
-                recipe.apply(self.payload)
-        repair.assert_not_called()
-        self.assertEqual(self.commands, [])
-
     def test_explicit_change_names_active_instances_in_every_project(self):
         instances = [{'project': project, 'name': name, 'type': kind, 'status': status}
                      for project, name, kind, status in [
@@ -193,7 +183,6 @@ class IncusRecipeTest(unittest.TestCase):
                 recipe.incus_preflight(self.payload)
 
     def test_unchanged_incus_allows_other_convergence_without_a_drain(self):
-        self.payload['automatic'] = True
         installed = dict.fromkeys(self.tools, PIN)
         (self.apt / 'preferences.d/orbit-incus').write_bytes(recipe.artifact_preferences(self.tools))
         with patch.object(recipe, 'packages', return_value=installed), \

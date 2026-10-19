@@ -122,10 +122,10 @@ final readonly class NodeRecipeProgram
     }
 
     /** @param array<string, ToolPin> $tools */
-    public function incusPreflight(Node $node, MachineRecipe $recipe, array $tools, bool $automatic): void
+    public function incusPreflight(Node $node, MachineRecipe $recipe, array $tools): void
     {
         if (isset($tools['incus'])) {
-            $this->run($node, $recipe, $tools, 'incus-preflight', $automatic);
+            $this->run($node, $recipe, $tools, 'incus-preflight');
         }
     }
 
@@ -154,13 +154,13 @@ final readonly class NodeRecipeProgram
      * @param  array<string, ToolPin>  $tools
      * @return array<string, mixed>
      */
-    public function apply(Node $node, MachineRecipe $recipe, array $tools, ?string $profile = null, bool $automatic = false): array
+    public function apply(Node $node, MachineRecipe $recipe, array $tools, ?string $profile = null): array
     {
         $this->phpPreflight($node, $recipe, $tools, $profile);
         $versions = self::phpVersions($recipe, $tools);
         // The PHP build has one installer, php.install-build (ADR 0216); the recipe program installs the rest.
         $others = array_diff_key($tools, array_flip(self::phpPackages($recipe, $versions)));
-        $report = $this->run($node, $recipe, $others, 'apply', $automatic);
+        $report = $this->run($node, $recipe, $others, 'apply');
         if (($report['healthy'] ?? false) !== true) {
             throw new ResourceOperationException('node.recipe_health_failed', 'Recipe convergence did not return a successful health check. No automatic rollback was attempted.', 502);
         }
@@ -244,7 +244,7 @@ final readonly class NodeRecipeProgram
      * @param  array<string, ToolPin>  $tools
      * @return array<string, mixed>
      */
-    private function run(Node $node, MachineRecipe $recipe, array $tools, string $mode, bool $automatic = false): array
+    private function run(Node $node, MachineRecipe $recipe, array $tools, string $mode): array
     {
         $program = file_get_contents(resource_path('remote/lib/recipe.py'));
         if ($program === false) {
@@ -262,7 +262,7 @@ final readonly class NodeRecipeProgram
             $data['tools'][$name]['version'] = $pin->version;
         }
         $payload = [
-            'snapshot' => $recipe->snapshot, 'automatic' => $automatic,
+            'snapshot' => $recipe->snapshot,
             'git_packages' => $recipe->gitPackages, 'artifact_mirror' => $recipe->artifactMirror,
             'architecture' => in_array($node->architecture, ['x86_64', 'amd64'], true) ? 'amd64' : 'arm64',
             'tools' => array_intersect_key($data['tools'], $tools),
@@ -287,9 +287,6 @@ final readonly class NodeRecipeProgram
                 throw new ResourceOperationException('node.recipe_failed', 'Recipe convergence stopped at '.$failure['stage'].'. '.mb_substr($detail, 0, 30000).' The Node may be partly changed. No automatic rollback was attempted; inspect the Node before retrying.', 502);
             }
             $stage = trim($result->stdout);
-            if ($stage === 'recipe-stage:incus:manual-convergence') {
-                throw new ResourceOperationException('node.recipe_incus_manual', 'incus:manual-convergence: Incus changes require an explicit drained-host convergence. Nothing was changed.', 409);
-            }
             if ($stage === 'recipe-stage:docker-provider:docker-ce') {
                 throw new ResourceOperationException('node.recipe_docker_provider', 'docker-provider:docker-ce: Docker CE requires an explicit planned-window migration. Run php artisan node:migrate-docker '.$node->id.' --dry-run on the Gateway. Nothing was changed by recipe convergence.', 409);
             }

@@ -87,7 +87,7 @@ final readonly class ConvergeFleetRecipeAction
             foreach ($nodes as $node) {
                 $visited = is_array($progress['nodes'] ?? null) ? $progress['nodes'] : [];
                 $previous = is_array($visited[$node->id] ?? null) ? $visited[$node->id] : [];
-                if (in_array($previous['reason'] ?? null, ['docker-provider:docker-ce'], true)) {
+                if (($previous['reason'] ?? null) === 'docker-provider:docker-ce') {
                     continue;
                 }
                 $verified = $node->settings['machine_recipe'] ?? null;

@@ -624,15 +624,13 @@ def incus_change(payload, versions):
 
 
 def incus_preflight(payload):
-    """Refuse before any mutation; an automatic visit can never change Incus, even after a stale plan."""
+    """Refuse an Incus change while any project has a non-stopped instance."""
     tools = incus_packages(payload)
     if not tools:
         return
     installed = packages()
     if not incus_change(payload, installed):
         return
-    if payload.get('automatic', False):
-        raise RecipeFailure('incus:manual-convergence')
     if not {'incus', 'incus-base'} & installed.keys():
         return
     result = run(['incus', 'list', '--all-projects', '--format=json'])

@@ -265,7 +265,7 @@ class BumpTest(unittest.TestCase):
             with patch.object(artifacts, 'signed_release', return_value=''), \
                  patch.object(artifacts, 'index', return_value=index), \
                  redirect_stdout(io.StringIO()) as out:
-                artifacts.bump(str(path), dry_run=False)
+                artifacts.bump(str(path))
             self.assertEqual(path.read_text(), json.dumps(same, indent=4) + '\n')
             self.assertIn("pins Sury's newest PHP build", out.getvalue())
 
