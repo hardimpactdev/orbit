@@ -521,17 +521,23 @@ function incusRecipeInspection(RemoteCommand $command): CommandResult
     return ScriptedSshExecutor::ok(json_encode($tools, JSON_THROW_ON_ERROR));
 }
 
-it('refuses automatic Incus changes before remote mutation or settings writes', function (): void {
-    $node = FleetFixtures::node('incus-automatic');
-    $settings = ['task_vms' => [], 'machine_recipe' => ['version' => 'previous']];
-    $node->update(['settings' => $settings]);
+it('applies other pins automatically and records the held Incus pins without a full identity', function (): void {
+    $node = FleetFixtures::node('incus-automatic', [RoleName::AppDev]);
+    $node->update(['settings' => ['task_vms' => [], 'machine_recipe' => ['version' => 'previous']]]);
     $ssh = recipeSsh(inspection: incusRecipeInspection(...));
+    app()->instance(FleetNodeVerification::class, new RecipeVerification);
+    $recipe = new RecipeLoader()->load();
 
-    expect(fn () => app(ConvergeNodeRecipeAction::class)->execute($node, new RecipeLoader()->load(), automatic: true))
-        ->toThrow(fn (ResourceOperationException $error) => expect($error->errorCode)->toBe('node.recipe_incus_manual'));
+    $result = app(ConvergeNodeRecipeAction::class)->execute($node, $recipe, automatic: true);
 
-    expect($node->refresh()->settings)->toBe($settings)
-        ->and($ssh->lines())->toBe(['python3 - inspect']);
+    expect($result['changes']['changed_packages'])->toBe(['curl'])
+        ->and($node->refresh()->settings['machine_recipe'])->toHaveKey('partial_version', $recipe->identity)->not->toHaveKey('version')
+        ->and($node->settings['machine_recipe_incus_hold']['pins'])->toHaveKeys(RecipeLoader::IncusPackages);
+    foreach ($ssh->commands as $command) {
+        if (in_array('apply', $command->arguments, true)) {
+            expect(RecipeProgramPayload::read($command->input)['tools'])->toHaveKey('curl')->not->toHaveKeys(RecipeLoader::IncusPackages);
+        }
+    }
 });
 
 it('names active instances in other projects and preserves settings on explicit refusal', function (): void {

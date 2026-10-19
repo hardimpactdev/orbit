@@ -106,7 +106,6 @@ def image_install_packages(payload):
                 debs.append(str(deb))
             if debs:
                 install_exact_debs(debs, payload['tools'], packages(), [], environment)
-        remove_incus_agent(payload)
         run(['apt-get', 'check'], env=environment)
         audit_packages(environment)
         record_artifact_receipt(git_packages(payload), packages(), 'git')

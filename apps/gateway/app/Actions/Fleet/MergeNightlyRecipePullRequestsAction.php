@@ -60,7 +60,8 @@ final readonly class MergeNightlyRecipePullRequestsAction
                 $this->metadata($http->get($path)->throw()->json(), $pull->headSha, $pull->headRef, $repository, $author, $artifactUpdate);
                 $checksToken = $this->access->checksToken($repository);
                 $check = config()->string('orbit.gateway_releases.check');
-                if ($checksToken === null || RequiredCheckState::of($this->github->checkRuns($checksToken, $repository, $pull->headSha, $check), $pull->headSha, $check) !== RequiredCheckState::Passed) {
+                $green = $checksToken !== null && RequiredCheckState::of($this->github->checkRuns($checksToken, $repository, $pull->headSha, $check), $pull->headSha, $check) === RequiredCheckState::Passed;
+                if (! $artifactUpdate && ! $green) {
                     continue;
                 }
                 // Read the evidence after green, immediately before the head-fenced merge.
@@ -74,7 +75,19 @@ final readonly class MergeNightlyRecipePullRequestsAction
                     throw new UnexpectedValueException('Expected a single-parent snapshot commit.');
                 }
                 if ($artifactUpdate) {
-                    $this->artifactPatch($http, $files, $parent, $pull->headSha, $pull->headRef);
+                    $current = $this->artifactPatch($http, $files, $parent, $pull->headSha, $pull->headRef);
+                    if ($current === null) {
+                        continue;
+                    }
+                    if (! $current) {
+                        $this->metadata($http->get($path)->throw()->json(), $pull->headSha, $pull->headRef, $repository, $author, true);
+                        $http->patch($path, ['state' => 'closed'])->throw();
+
+                        continue;
+                    }
+                    if (! $green) {
+                        continue;
+                    }
                 } else {
                     $this->patch($http, $files, $parent, $pull->headSha, substr($pull->headRef, -8).'T000000Z');
                 }
@@ -101,7 +114,7 @@ final readonly class MergeNightlyRecipePullRequestsAction
             'Only one snapshot line may change.');
     }
 
-    private function artifactPatch(PendingRequest $http, mixed $files, string $parent, string $head, string $branch): void
+    private function artifactPatch(PendingRequest $http, mixed $files, string $parent, string $head, string $branch): ?bool
     {
         $this->require(is_array($files) && array_is_list($files) && count($files) === 1
             && data_get($files, '0.filename') === OpenNightlyRecipePullRequestAction::Path && data_get($files, '0.status') === 'modified',
@@ -112,7 +125,22 @@ final readonly class MergeNightlyRecipePullRequestsAction
         $this->loader->decode($after);
         $this->artifacts->validateChange($before, $after);
         $this->require($branch === OpenRecipeArtifactsPullRequestAction::BranchPrefix.$this->artifacts->fingerprint($after), 'The artifact branch does not name its pins.');
-        $this->require($this->artifacts->bump($before) === $after, 'The artifact contents do not match the authenticated upstream update.');
+        $key = 'machine-recipe:artifact-proof:'.hash('sha256', $parent.$head.$before.$after);
+        $latest = Cache::get($key);
+        if (! is_string($latest)) {
+            // Failures cool down too; network outages and incomplete builds must not rerun each minute.
+            if (! Cache::add($key.':attempt', true, 3600)) {
+                return null;
+            }
+            $latest = $this->artifacts->indexes($before);
+            $this->loader->decode($latest);
+            if ($latest !== $before) {
+                $this->artifacts->validateChange($before, $latest);
+            }
+            Cache::put($key, $latest, 3600);
+        }
+
+        return $latest === $after;
     }
 
     private function patch(PendingRequest $http, mixed $files, string $parent, string $head, string $snapshot): void

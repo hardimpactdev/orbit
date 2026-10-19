@@ -1,5 +1,6 @@
 """Exact Incus Debian artifacts use the recipe installer and mirror, on Nodes and images."""
 import copy
+import hashlib
 import json
 import io
 import os
@@ -61,7 +62,7 @@ class IncusRecipeTest(unittest.TestCase):
             with self.subTest(module=module.__name__):
                 self.installed = dict.fromkeys(self.tools, '6.0.5-8')
                 self.commands = []
-                def command(argv, **kwargs):
+                def command(argv, module=module, **kwargs):
                     if module is image and argv[0] == 'apt-get':
                         self.assertEqual(os.environ['APT_CONFIG'], str(image.IMAGE_APT / 'apt.conf'))
                     return self.command(argv, **kwargs)
@@ -210,6 +211,32 @@ class IncusBumpTest(unittest.TestCase):
                 build['bump_incus_recipe'](document, indexes)
             self.assertEqual(document, DOCUMENT)
 
+    def test_signed_indexes_download_only_changed_artifacts_and_never_for_merge_proof(self):
+        indexes = self.indexes()
+        key = b'pinned test signing key'
+        hashes = 'SHA256:\n' + ''.join(f' {hashlib.sha256(data.encode()).hexdigest()} {len(data)} main/binary-{arch}/Packages\n'
+                                          for arch, data in indexes.items())
+        def fetch(url):
+            if url.endswith('/key.asc'):
+                return key
+            if url.endswith('/InRelease'):
+                return b'signed release'
+            return indexes['amd64' if 'binary-amd64/' in url else 'arm64'].encode()
+        for changed, indexes_only, expected in [(False, False, 0), (True, False, 1), (True, True, 0)]:
+            with self.subTest(changed=changed, indexes_only=indexes_only), tempfile.TemporaryDirectory() as directory:
+                document = copy.deepcopy(DOCUMENT)
+                if changed:
+                    document['tools']['incus']['artifacts']['amd64']['sha256'] = '0' * 64
+                path = Path(directory) / 'recipe.json'
+                path.write_text(json.dumps(document))
+                with patch.dict(build['bump_incus'].__globals__, {'fetch': fetch, 'ZABBLY_KEY_SHA256': hashlib.sha256(key).hexdigest()}), \
+                     patch.object(build['subprocess'], 'run', return_value=subprocess.CompletedProcess([], 0, hashes.encode(), b'')), \
+                     patch.dict(build['bump_incus'].__globals__, download=unittest.mock.Mock()) as globals_, \
+                     redirect_stdout(io.StringIO()):
+                    build['bump_incus'](path, False, indexes_only=indexes_only)
+                    self.assertEqual(globals_['download'].call_count, expected)
+                self.assertEqual(json.loads(path.read_text()), DOCUMENT)
+
 
 class ArtifactUpdateTest(unittest.TestCase):
     def test_one_update_publishes_both_providers_atomically_and_dry_run_writes_nothing(self):
@@ -222,7 +249,7 @@ class ArtifactUpdateTest(unittest.TestCase):
                     data = json.loads(Path(path).read_text())
                     data['providers'].append('sury')
                     Path(path).write_text(json.dumps(data))
-                def incus(path, unused):
+                def incus(path, unused, fail=fail):
                     if fail:
                         raise build['BuildError']('signature rejected')
                     data = json.loads(Path(path).read_text())

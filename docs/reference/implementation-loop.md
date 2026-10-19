@@ -120,12 +120,12 @@ A self-hosted runner never installs packages in a job. The action only runs `bin
 
 #### Merge a PHP build change
 
-A pull request that changes the PHP build runs its CI on the self-hosted runners too, and they only verify. So the runners must hold the new build before that CI runs. With the maintainer's approval, an operator runs from the pull request branch:
+A pull request that changes the PHP build runs its CI on the self-hosted runners too, and they only verify. So the runners must hold the new build before that CI runs. For a nightly artifact PR, a red runner check holds the PR until an operator runs these updates from its branch:
 
 1. On Sabre: `sudo bin/php-build install --profile=ci-runner --ci --purge-extras`.
 2. On Beast and Shark: `tools/ci-runners/setup.sh container NAME` for each shard container.
 
-Then the pull request's CI runs, and `main` stays green after the merge. After the merge, converge Sabre with the `ci-runner` profile so that Orbit manages it.
+Rerun the PR's CI after updating the runners. The [shared artifact update policy](/reference/compute-drivers#bump-the-php-build) defines automatic merge and the coupled PHP and Incus gate. After the merge, converge Sabre with the `ci-runner` profile so that Orbit manages it.
 
 [Nightly recipe maintenance](/reference/compute-drivers#bump-the-php-build) opens a pull request when Sury publishes a newer build, and converges Sabre in its overnight service tier after merge. `setup-php` is not used. It cannot pin a patch release, and a hosted runner gets a new patch on its own schedule. It also loads about 26 extensions that Orbit does not use, such as `amqp`, `apcu`, `mongodb`, and `soap`.
 

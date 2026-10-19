@@ -159,7 +159,7 @@ def bump_recipe(recipe, indexes):
 def bump(path, dry_run):
     recipe = load(path)
     codename = CODENAMES[recipe['ubuntu']['release']]
-    with tempfile.TemporaryDirectory(prefix='orbit-php-bump-') as directory:
+    with tempfile.TemporaryDirectory(prefix='orbit-artifact-bump-') as directory:
         hashes = release_hashes(signed_release(codename, Path(directory)))
         indexes = {arch: index(codename, arch, hashes, Path(directory)) for arch in recipe['architectures']}
     changes = bump_recipe(recipe, indexes)
@@ -204,7 +204,7 @@ def bump_incus_recipe(recipe, indexes):
     return changes
 
 
-def bump_incus(path, dry_run):
+def bump_incus(path, dry_run, *, indexes_only=False):
     recipe = load(path)
     codename = CODENAMES[recipe['ubuntu']['release']]
     with tempfile.TemporaryDirectory(prefix='orbit-incus-bump-') as directory:
@@ -229,10 +229,12 @@ def bump_incus(path, dry_run):
             if name not in hashes or hashlib.sha256(data).hexdigest() != hashes[name]:
                 raise BuildError(f'{name} does not match the signed Zabbly InRelease.')
             indexes[arch] = data.decode()
+        previous = json.loads(json.dumps(recipe['tools']))
         changes = bump_incus_recipe(recipe, indexes)
         for name in INCUS_PACKAGES:
             for arch, artifact in recipe['tools'][name]['artifacts'].items():
-                download(artifact['url'], work / f'{name}_{arch}.deb', artifact['sha256'])
+                if not indexes_only and previous.get(name, {}).get('artifacts', {}).get(arch) != artifact:
+                    download(artifact['url'], work / f'{name}_{arch}.deb', artifact['sha256'])
     print('\n'.join(changes) if changes else 'The recipe pins Zabbly\'s newest Incus 7.0 LTS build.')
     if changes and not dry_run:
         Path(path).write_text(json.dumps(recipe, indent=4) + '\n')
@@ -243,6 +245,7 @@ def main():
     parser.add_argument('command', choices=['bump'])
     parser.add_argument('--recipe', type=Path, default=RECIPE)
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--indexes-only', action='store_true', help='Authenticate candidate pins without downloading Debian files.')
     arguments = parser.parse_args()
     try:
         original = arguments.recipe.read_text()
@@ -250,7 +253,10 @@ def main():
             candidate = Path(directory) / 'recipe.json'
             candidate.write_text(original)
             bump(candidate, False)
-            bump_incus(candidate, False)
+            if arguments.indexes_only:
+                bump_incus(candidate, False, indexes_only=True)
+            else:
+                bump_incus(candidate, False)
             updated = candidate.read_text()
         if not arguments.dry_run and updated != original:
             arguments.recipe.write_text(updated)

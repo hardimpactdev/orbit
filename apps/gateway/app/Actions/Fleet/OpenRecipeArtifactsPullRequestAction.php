@@ -73,8 +73,8 @@ final readonly class OpenRecipeArtifactsPullRequestAction
             $http->put('/contents/'.OpenNightlyRecipePullRequestAction::Path, ['branch' => $branch, 'sha' => $file['sha'], 'message' => $title, 'content' => base64_encode($updated)])->throw();
         }
         $body = "Updates complete Sury PHP and Incus LTS package sets from authenticated signed indexes. URLs, native versions and digests move together.\n\n"
-            .'The Gateway App merges on green Required checks only after checking its signed single commit, the recipe-only change, the pin-derived branch name, and a fresh authenticated bump from the parent recipe. '
-            .'Image builds gate fleet convergence. Incus changes always require explicit convergence on a drained host; fleet convergence records a skip.';
+            .'The Gateway App merges on green Required checks only after checking its signed single commit, the recipe-only change, the pin-derived branch name, and a signed-index proof from the parent recipe. '
+            .'Image builds gate fleet convergence. Incus changes always require explicit convergence on a drained host; fleet convergence holds only Incus, records the held pins and alerts once per Node per held version while applying all other changes.';
 
         return $this->github->openPullRequest($token, $repository, new GitHubPullRequestDraft($branch, 'main', $title, $body))->url;
     }

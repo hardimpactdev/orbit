@@ -9,7 +9,7 @@ use Symfony\Component\Process\Process;
 
 /**
  * Updates the complete authenticated Sury and Incus artifact sets. It runs the repository's `bin/recipe-artifacts bump`,
- * the one implementation that checks Sury's signed index (ADR 0216), on a temporary copy.
+ * the shared signed-index implementation for both providers, on a temporary copy.
  */
 class RecipeArtifactsBump
 {
@@ -64,8 +64,19 @@ class RecipeArtifactsBump
         }
     }
 
-    /** @return string The recipe document with new pins, or the same bytes when Sury has no newer build. */
+    /** @return string The recipe document with new pins, or the same bytes when neither provider has a newer build. */
     public function bump(string $recipe): string
+    {
+        return $this->update($recipe, false);
+    }
+
+    /** Authenticate the newest pins using signed indexes, without fetching Debian files. */
+    public function indexes(string $recipe): string
+    {
+        return $this->update($recipe, true);
+    }
+
+    private function update(string $recipe, bool $indexesOnly): string
     {
         $file = tempnam(sys_get_temp_dir(), 'orbit-artifact-bump-');
         if ($file === false) {
@@ -73,7 +84,7 @@ class RecipeArtifactsBump
         }
         try {
             file_put_contents($file, $recipe);
-            $process = new Process(['python3', base_path('../../bin/recipe-artifacts'), 'bump', '--recipe', $file]);
+            $process = new Process(['python3', base_path('../../bin/recipe-artifacts'), 'bump', '--recipe', $file, ...($indexesOnly ? ['--indexes-only'] : [])]);
             $process->setTimeout(600);
             $process->run();
             if (! $process->isSuccessful()) {

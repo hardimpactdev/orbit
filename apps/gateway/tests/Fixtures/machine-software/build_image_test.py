@@ -42,7 +42,6 @@ class ImageRecipeTest(unittest.TestCase):
         with patch.object(recipe, 'POLICY', self.policy), \
              patch.object(recipe, 'IMAGE_APT', Path(self.work.name) / 'apt'), \
              patch.object(recipe, 'packages', return_value={'curl': '1.0'}), \
-             patch.object(recipe, 'remove_incus_agent'), \
              patch.object(recipe, 'publish', side_effect=self.publish), \
              patch.object(recipe, 'run', side_effect=command or self.run_command):
             recipe.image_apt_source(self.payload)
@@ -300,20 +299,32 @@ print(json.dumps({'outcome': 'current'}))
         self.assertNotIn(['usermod', '--append', '--groups', 'incus-admin', 'orbit'], self.commands)
 
         self.commands = []
-        self.payload['tools']['incus'] = {'source': 'ubuntu', 'version': '6.0.5-8', 'package': 'incus'}
-        self.packages()
-        install = next(i for i, c in enumerate(self.commands) if c[:2] == ['apt-get', 'install'])
-        self.assertIn('incus=6.0.5-8', self.commands[install])
+        document = json.loads((Path(image).parent / 'recipe.json').read_text())
+        pin = document['tools']['incus']
+        version = pin['artifacts']['amd64']['version']
+        self.payload['tools']['incus'] = {**pin, 'version': version}
+        def command(argv, **kwargs):
+            if argv[:2] == ['dpkg-deb', '-f']:
+                self.commands.append(argv)
+                return subprocess.CompletedProcess(argv, 0, '\n'.join(['incus', version, 'amd64']), '')
+            return self.run_command(argv, **kwargs)
+        with patch.object(recipe, 'download_deb', side_effect=lambda name, pin, payload, path: path):
+            self.packages(command)
+        install = next(i for i, c in enumerate(self.commands) if c[:2] == ['apt-get', 'install'] and any(arg.endswith('.deb') for arg in c))
+        self.assertTrue(any(arg.endswith('/incus.deb') for arg in self.commands[install]))
         self.assertGreater(self.commands.index(['usermod', '--append', '--groups', 'incus-admin', 'orbit']), install)
 
     def verify_incus_admin(self, groups):
-        self.payload.update({'identity': 'sha256:current', 'tools': {'incus': {'source': 'ubuntu', 'version': '6.0.5-8', 'package': 'incus'}}})
+        document = json.loads((Path(image).parent / 'recipe.json').read_text())
+        pin = document['tools']['incus']
+        version = pin['artifacts']['amd64']['version']
+        self.payload.update({'identity': 'sha256:current', 'tools': {'incus': {**pin, 'version': version}}})
 
         def command(argv, **kwargs):
             self.commands.append(argv)
             return subprocess.CompletedProcess(argv, 0, groups + '\n' if argv == ['id', '-nG', 'orbit'] else '', '')
         with self.verification(), \
-             patch.object(recipe, 'inspect', return_value={'incus': '6.0.5-8'}), \
+             patch.object(recipe, 'inspect', return_value={'incus': version}), \
              patch.object(recipe, 'assess', return_value={'incus': {'status': 'current'}}), \
              patch.object(recipe.Path, 'exists', return_value=False), \
              patch.object(recipe, 'run', side_effect=command):

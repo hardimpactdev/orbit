@@ -224,7 +224,7 @@ function authenticatedArtifactBump(string $updated): void
     {
         public function __construct(private readonly string $updated) {}
 
-        public function bump(string $recipe): string
+        public function indexes(string $recipe): string
         {
             return $this->updated;
         }
@@ -250,7 +250,6 @@ it('blocks artifact PRs with edits outside signed pins or mismatching authentica
         'snapshot' => $document['ubuntu']['snapshot'] = '20261020T000000Z',
         'role' => $document['roles']['operator'][] = 'rust',
         'git' => $document['tools']['git']['artifacts']['amd64']['sha256'] = str_repeat('e', 64),
-        'unsigned digest' => $document['tools']['incus']['artifacts']['amd64']['sha256'] = str_repeat('e', 64),
         'wrong branch' => $evidence['pr']['head']['ref'] = 'nightly/artifacts-'.str_repeat('0', 12),
         'unsigned commit' => $evidence['commits'][0]['commit']['verification']['verified'] = false,
         'human author' => $evidence['pr']['user']['login'] = 'nick',
@@ -258,7 +257,7 @@ it('blocks artifact PRs with edits outside signed pins or mismatching authentica
         'extra file' => $evidence['files'][] = $evidence['files'][0],
         'changed head' => $evidence['final']['head']['sha'] = str_repeat('c', 40),
     };
-    if (in_array($case, ['snapshot', 'role', 'git', 'unsigned digest'], true)) {
+    if (in_array($case, ['snapshot', 'role', 'git'], true)) {
         $evidence['after'] = json_encode($document, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n";
         $evidence['pr']['head']['ref'] = 'nightly/artifacts-'.new RecipeArtifactsBump()->fingerprint($evidence['after']);
         $evidence['final'] = $evidence['pr'];
@@ -270,4 +269,51 @@ it('blocks artifact PRs with edits outside signed pins or mismatching authentica
 
     Http::assertNotSent(fn (Request $request): bool => str_ends_with($request->url(), '/merge'));
     expect($alerts->alerts)->toHaveCount(1);
-})->with(['snapshot', 'role', 'git', 'unsigned digest', 'wrong branch', 'unsigned commit', 'human author', 'extra commit', 'extra file', 'changed head']);
+})->with(['snapshot', 'role', 'git', 'wrong branch', 'unsigned commit', 'human author', 'extra commit', 'extra file', 'changed head']);
+
+it('closes a superseded authenticated artifact PR even when runner checks are red', function (): void {
+    $evidence = nightlyArtifactEvidence();
+    $evidence['runs'][0]['conclusion'] = 'failure';
+    $alerts = nightlyMergeHttp($evidence);
+    authenticatedArtifactBump($evidence['before']);
+    Http::fake(['https://api.github.com/repos/nckrtl/orbit/pulls/99' => Http::response($evidence['pr'])]);
+
+    app(MergeNightlyRecipePullRequestsAction::class)->execute();
+
+    Http::assertSent(fn (Request $request): bool => $request->method() === 'PATCH' && $request['state'] === 'closed');
+    Http::assertNotSent(fn (Request $request): bool => str_ends_with($request->url(), '/merge'));
+    expect($alerts->alerts)->toBe([]);
+});
+
+it('reuses index proof and cools down failed proofs for one hour', function (bool $fail): void {
+    $evidence = nightlyArtifactEvidence();
+    $evidence['runs'][0]['conclusion'] = 'failure';
+    nightlyMergeHttp($evidence);
+    Http::fake(['https://api.github.com/repos/nckrtl/orbit/pulls/99' => Http::response($evidence['pr'])]);
+    $updater = new class($evidence['after'], $fail) extends RecipeArtifactsBump
+    {
+        public int $calls = 0;
+
+        public function __construct(private readonly string $updated, private readonly bool $fail) {}
+
+        public function indexes(string $recipe): string
+        {
+            $this->calls++;
+            if ($this->fail) {
+                throw new RuntimeException('Upstream is between builds.');
+            }
+
+            return $this->updated;
+        }
+    };
+    app()->instance(RecipeArtifactsBump::class, $updater);
+    $action = app(MergeNightlyRecipePullRequestsAction::class);
+
+    $action->execute();
+    $action->execute();
+    expect($updater->calls)->toBe(1);
+    $this->travel(61)->minutes();
+    $action->execute();
+    expect($updater->calls)->toBe(2);
+    Http::assertNotSent(fn (Request $request): bool => str_ends_with($request->url(), '/merge') || $request->method() === 'PATCH');
+})->with([false, true]);

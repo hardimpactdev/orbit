@@ -873,8 +873,6 @@ def services_for(changed, before_active):
         php = re.match(r'php([0-9]+\.[0-9]+)-', package)
         if php:
             services.add('php' + php.group(1) + '-fpm.service')
-    if 'incus-agent' in changed:
-        services.add('incus-agent.service')
     return sorted(services & before_active)
 
 
@@ -1089,6 +1087,7 @@ def apply_recipe(payload, snapshots):
             ubuntu = [pin['package'] + '=' + pin['version'] for name, pin in tools.items()
                       if pin['source'] == 'ubuntu' and assessment[name]['changed']]
             environment = dict(os.environ, DEBIAN_FRONTEND='noninteractive', NEEDRESTART_SUSPEND='1')
+            incus_preflight(payload)
             # This is temporary restart suppression, not a package/configuration rollback.
             publish(policy, b'#!/bin/sh\nexit 101\n', 0o755)
             try:

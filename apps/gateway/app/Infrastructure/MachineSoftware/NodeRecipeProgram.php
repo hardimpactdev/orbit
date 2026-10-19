@@ -283,9 +283,6 @@ final readonly class NodeRecipeProgram
                 if ($failure['stage'] === 'recipe-stage:incus:running') {
                     throw new ResourceOperationException('node.recipe_incus_busy', 'Incus changes require a drained host. '.new CommandActivityInputSanitizer()->redactText(is_string($failure['reason'] ?? null) ? $failure['reason'] : '').' Nothing was changed.', 409);
                 }
-                if ($failure['stage'] === 'recipe-stage:incus:manual-convergence') {
-                    throw new ResourceOperationException('node.recipe_incus_manual', 'incus:manual-convergence: Incus changes require an explicit drained-host convergence. Nothing was changed.', 409);
-                }
                 $detail = new CommandActivityInputSanitizer()->redactText(json_encode($failure, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE));
                 throw new ResourceOperationException('node.recipe_failed', 'Recipe convergence stopped at '.$failure['stage'].'. '.mb_substr($detail, 0, 30000).' The Node may be partly changed. No automatic rollback was attempted; inspect the Node before retrying.', 502);
             }

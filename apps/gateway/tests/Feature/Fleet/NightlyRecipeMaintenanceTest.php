@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Actions\Fleet\ConvergeFleetRecipeAction;
+use App\Actions\Fleet\ConvergeNodeRecipeAction;
 use App\Domain\Fleet\FleetNodeVerification;
 use App\Domain\Gateway\GatewayServingHost;
 use App\Domain\Nodes\RoleName;
@@ -356,7 +357,7 @@ it('records accepted newer Ubuntu security builds in nightly convergence without
         ->and($alerts->alerts)->toBe([]);
 });
 
-it('records an Incus maintenance skip and continues to the next node on the next tick', function (): void {
+it('converges non-Incus pins and alerts once per held version across fleet generations', function (): void {
     [$record, $other, $doctor, $alerts] = nightlyRecipeFleet();
     $node = $record->hostNode;
     $node->update(['settings' => ['task_vms' => []]]);
@@ -377,10 +378,29 @@ it('records an Incus maintenance skip and continues to the next node on the next
 
     app(ConvergeFleetRecipeAction::class)->execute();
 
-    expect($record->refresh()->fleet_convergence['nodes'][$node->id])->toMatchArray(['name' => $node->name, 'status' => 'skipped', 'reason' => 'incus:manual-convergence']);
-    expect($doctor->visited)->toBe([]);
-    expect($ssh->lines())->toBe(['python3 - inspect']);
+    expect($record->refresh()->fleet_convergence['nodes'][$node->id]['changes'])->toBe(['healthy' => true]);
+    expect($doctor->visited)->toBe([$node->id]);
+    expect($node->refresh()->settings['machine_recipe'])->toHaveKey('partial_version', $record->recipe_identity)->not->toHaveKey('version');
+    expect($node->settings['machine_recipe_incus_hold']['pins'])->toHaveKeys(RecipeLoader::IncusPackages);
+    $apply = collect($ssh->commands)->first(fn (RemoteCommand $command): bool => in_array('apply', $command->arguments, true));
+    expect(RecipeProgramPayload::read($apply->input)['tools'])->toHaveKey('curl')->not->toHaveKeys(RecipeLoader::IncusPackages);
     app(ConvergeFleetRecipeAction::class)->execute();
-    expect($doctor->visited)->toBe([$other->host_node_id]);
-    expect($alerts->alerts)->toBe([]);
+    expect($doctor->visited)->toBe([$node->id, $other->host_node_id]);
+    expect($alerts->alerts)->toHaveCount(1);
+    expect($alerts->alerts[0]->summary)->toContain($node->name, 'Drain', 'explicit node:converge-recipe', 'Other recipe changes continue');
+
+    $action = app(ConvergeNodeRecipeAction::class);
+    $recipe = new RecipeLoader()->load();
+    $action->execute($node, $recipe, automatic: true);
+    expect($alerts->alerts)->toHaveCount(1);
+    $document = json_decode($recipe->json, true, flags: JSON_THROW_ON_ERROR);
+    foreach (RecipeLoader::IncusPackages as $name) {
+        foreach ($document['tools'][$name]['artifacts'] as &$artifact) {
+            $artifact['version'] = str_replace('2026', '2027', $artifact['version']);
+            $artifact['url'] = str_replace('2026', '2027', $artifact['url']);
+        }
+        unset($artifact);
+    }
+    $action->execute($node, new RecipeLoader()->decode(json_encode($document, JSON_THROW_ON_ERROR)), automatic: true);
+    expect($alerts->alerts)->toHaveCount(2);
 });
