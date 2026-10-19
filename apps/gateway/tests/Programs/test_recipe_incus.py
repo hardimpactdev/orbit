@@ -248,7 +248,7 @@ class IncusBumpTest(unittest.TestCase):
                      patch.object(build['subprocess'], 'run', return_value=subprocess.CompletedProcess([], 0, hashes.encode(), b'')), \
                      patch.dict(build['bump_incus'].__globals__, download=unittest.mock.Mock()) as globals_, \
                      redirect_stdout(io.StringIO()):
-                    build['bump_incus'](path, False, indexes_only=indexes_only)
+                    build['bump_incus'](path, indexes_only=indexes_only)
                     self.assertEqual(globals_['download'].call_count, expected)
                 self.assertEqual(json.loads(path.read_text()), DOCUMENT)
 
@@ -260,11 +260,11 @@ class ArtifactUpdateTest(unittest.TestCase):
                 target = Path(directory) / 'recipe.json'
                 original = '{"providers": []}\n'
                 target.write_text(original)
-                def sury(path, unused):
+                def sury(path):
                     data = json.loads(Path(path).read_text())
                     data['providers'].append('sury')
                     Path(path).write_text(json.dumps(data))
-                def incus(path, unused, fail=fail):
+                def incus(path, *, indexes_only=False, fail=fail):
                     if fail:
                         raise build['BuildError']('signature rejected')
                     data = json.loads(Path(path).read_text())
