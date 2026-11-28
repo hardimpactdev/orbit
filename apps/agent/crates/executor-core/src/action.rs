@@ -6,137 +6,222 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// Every action the executor can run. Nothing else is accepted.
-///
-/// Slice 1 of ADR 0266 has one no-op action, `proof.noop`, that proves the order path end to end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "the binary's dispatcher must fail to build when an action is added"
-)]
-pub enum Action {
-    /// Does nothing and reports `done`. Its target is the Node itself.
-    ProofNoop,
-    /// Hibernate the entire Instance container.
-    Sleep,
-    /// Restore and resume a sleeping Instance container.
-    Wake,
-    /// Drop a stopped or replaced Instance's prepared state.
-    Discard,
-    /// Converge one ufw rule to its desired state (ADR 0271). Its target is the Node itself, so the Node's firewall
-    /// changes run one at a time.
-    UfwEnsureRule,
-    /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.
-    TlsEnsureCsr,
-    /// Place one Node's part of a Route: access, environment, PHP-FPM pools, certificates and the Caddyfile (ADR 0271).
-    /// Its target is the Node, so the Node's Route publications run one at a time.
-    RoutePublishSite,
-    /// Withdraw one Node's part of a Route: pools and Caddyfile without it, its leaf folders removed, read back from Caddy
-    /// (ADR 0271). Its target is the Node, so it runs one at a time with the Node's Route publications.
-    RouteWithdrawSite,
-    /// Place a VPN Node's private DNS records and catalog, then restart dnsmasq and the listener (ADR 0271). Its target
-    /// is the Node, so the Node's DNS publications run one at a time.
-    DnsPublishRecords,
-    /// Make an Instance container from its default's seed: its ACL, the seed copy and the T3 proxy (ADR 0271). Its target
-    /// is the Node, because the container does not exist yet.
-    InstanceClone,
-    /// Place a stopped copy's files before its first start (ADR 0271). Its target is the copy.
-    InstancePrepare,
-    /// Start a prepared copy and give it its names (ADR 0271). Its target is the copy.
-    InstanceStart,
-    /// Fetch an Instance's branch into the Node's mirror of its repository (ADR 0271). Its target is the Node.
-    InstanceFetchBranch,
-    /// Check the copy's workspace out on its branch and merge its `.env` (ADR 0271). Its target is the copy.
-    InstanceCheckout,
-    /// Start the copy's T3, issue its two sessions sealed to the Gateway, and add its workspace as a project (ADR 0271).
-    /// Its target is the copy.
-    InstanceT3,
-    /// Write a nested-fleet copy's Club key into its `/run` and tell the nested Gateway's serve (ADR 0271). Its target is
-    /// the Node's part for that copy, so it runs beside checkout and T3.
-    InstanceClubKey,
-    /// Copy a nested-fleet copy's own inner volume from its default's volume seed (ADR 0271). Its target is the Node.
-    InstanceCopyVolume,
-    /// Stop a copy whose create failed, and keep it (ADR 0271). Its target is the copy.
-    InstanceStop,
-    /// Make the one spare of a default's inner volume from its current seed, beside a create (ADR 0271). Its target is the
-    /// Node's part for that default.
-    InstanceSpareVolume,
-    /// Wait until a nested-fleet copy's inner fleet runs and is ready, beside its checkout (ADR 0271). Its target is the
-    /// Node's part for that copy.
-    InstanceFleetReady,
-    /// Give a reserved copy its final name and branch, and restart its T3 for its label (docs/reference/conn.md#reserve-a-clone).
-    /// Its target is the copy.
-    InstanceNames,
-    /// Force stops and removes a development clone and its admitted Node resources (ADR 0271).
-    InstanceDestroy,
-    /// Import the default head from the Node mirror into a task copy and move only its `refs/remotes/origin/<default>`
-    /// (docs/reference/tasks.md#bring-main-into-a-copy). Its target is the copy.
-    InstanceSyncBase,
-    /// Remove what a task copy's sync left on the Node and in the copy. Its target is the copy.
-    InstanceClearBase,
-    /// Read a copy's workspace Git state beyond its baseline (docs/reference/development-containers.md#workspace-work-state).
-    /// Read-only: no journal record and no target lock. Its target is the copy.
-    InstanceWorkRead,
-    /// Converge one host Process, a systemd unit or a Docker container, to running or stopped and
-    /// its boot policy, and read it back (ADR 0271). Its target is the Node's part for that Process (`<node>:process-<id>`).
-    ProcessEnsureState,
-    /// Read the run a Process restart replaces: a unit's `InvocationID` or a container's ID and start time (ADR 0271).
-    /// Its target is the Node's part for that Process (`<node>:process-<id>`).
-    ProcessReadInstance,
-    /// Restart one host Process at most once per order, only while it still runs the pinned run, and read a new run back
-    /// (ADR 0271). Its target is the Node's part for that Process (`<node>:process-<id>`).
-    ProcessRestart,
-    /// Enable and start a Schedule's own Node timer and read it back (ADR 0271). Its target is the Node's part for that
-    /// Schedule (`<node>:schedule-<uuid>`).
-    ScheduleEnsureTimer,
-    /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
-    FileEnsure,
-    /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
-    DotenvEnsure,
-    /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
-    PosixAclEnsure,
-    /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
-    CaTrustEnsure,
-    /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
-    SystemdUnitEnsure,
-    /// Apply one set of configuration files that share a lock: guard, write, validate, load, and roll back on failure
-    /// (ADR 0271 N3). Its target is the Node, so the Node's sets apply one at a time.
-    ConfigApply,
-    /// Read one HTTP answer with a bounded wait and a typed expectation (ADR 0271 N3). Read-only. Its target is the Node.
-    HttpProbe,
-    /// Read the digest, type, owner and mode of one path without following a final link (ADR 0271 N3). Read-only. Its
-    /// target is the Node.
-    FileRead,
-    /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
-    AccountRead,
+/// Declares every action in one table: one sorted line per action gives its variant, wire name, family and target kind,
+/// and at most one of `fenced` ([`Action::receipt_fenced`]), `read_only` ([`Action::read_only`]) and `issues_once`
+/// ([`Action::issues_once`]). The enum, [`Action::ALL`], its names, their parse and each property come from it, so an added
+/// action is one inserted line here (docs/reference/executor.md#where-a-new-action-goes).
+macro_rules! actions {
+    ($($(#[$doc:meta])* $variant:ident = $name:literal, $family:ident, $target:ident $(, $flag:ident)?;)*) => {
+        /// Every action the executor can run. Nothing else is accepted.
+        ///
+        /// Slice 1 of ADR 0266 has one no-op action, `proof.noop`, that proves the order path end to end.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        #[expect(
+            clippy::exhaustive_enums,
+            reason = "the binary's dispatcher must fail to build when an action is added"
+        )]
+        pub enum Action {
+            $($(#[$doc])* $variant,)*
+        }
+
+        impl Action {
+            /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
+            pub const ALL: &[Self] = &[$(Self::$variant,)*];
+
+            /// The family whose crate holds this action, and which a role enables.
+            pub fn family(self) -> Family {
+                match self {
+                    $(Self::$variant => Family::$family,)*
+                }
+            }
+
+            /// Whether the action changes nothing: it runs outside the journal and the target lock, and a repeat is a fresh read.
+            pub fn read_only(self) -> bool {
+                match self {
+                    $(Self::$variant => flag!(read_only $($flag)?),)*
+                }
+            }
+
+            /// Whether the action makes one new item per order, such as a session: crash recovery never runs it again.
+            pub fn issues_once(self) -> bool {
+                match self {
+                    $(Self::$variant => flag!(issues_once $($flag)?),)*
+                }
+            }
+
+            /// What the action's target names.
+            pub fn target_kind(self) -> TargetKind {
+                match self {
+                    $(Self::$variant => TargetKind::$target,)*
+                }
+            }
+
+            /// Whether a lost receipt keeps the Gateway's target fenced (ADR 0271): only a terminal result settles the step, so an
+            /// expiry before the target lock is not journaled as one, and a result goes back only once its `done` record is durable.
+            /// A Route withdrawal's DNS and site steps are fenced too: they run inside a receipt-bound removal. The Route actions are
+            /// fenced for an engine-run Route update (route.update), whose target stays fenced until each receipt. The host primitives
+            /// that change a resource replace them in the Route flows (ADR 0271, Actions that predate the rule), so they are fenced too.
+            pub fn receipt_fenced(self) -> bool {
+                match self {
+                    $(Self::$variant => flag!(fenced $($flag)?),)*
+                }
+            }
+
+            /// The action's name on the wire.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+
+        impl FromStr for Action {
+            type Err = UnknownActionError;
+
+            fn from_str(raw: &str) -> Result<Self, Self::Err> {
+                match raw {
+                    $($name => Ok(Self::$variant),)*
+                    _ => Err(UnknownActionError),
+                }
+            }
+        }
+    };
+}
+
+/// Whether an action's flag in the [`actions!`] table is the one asked for. Any other word fails the build.
+macro_rules! flag {
+    (fenced fenced) => { true };
+    (read_only read_only) => { true };
+    (issues_once issues_once) => { true };
+    ($asked:ident) => { false };
+    ($asked:ident fenced) => { false };
+    ($asked:ident read_only) => { false };
+    ($asked:ident issues_once) => { false };
+}
+
+actions! {
     /// Converge one user account and its primary group, present with its uid, gid, home and shell or absent (ADR 0271 N3).
     /// Its target is the Node.
-    AccountEnsure,
-    /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
-    GitFetch,
+    AccountEnsure = "account.ensure", Host, Node, fenced;
+    /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
+    AccountRead = "account.read", Host, Node, read_only;
+    /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
+    CaTrustEnsure = "ca.trust.ensure", Host, Node, fenced;
+    /// Apply one set of configuration files that share a lock: guard, write, validate, load, and roll back on failure
+    /// (ADR 0271 N3). Its target is the Node, so the Node's sets apply one at a time.
+    ConfigApply = "config.apply", Host, Node, fenced;
+    /// Issue one pairing link of a Conn Server, its code sealed to the Gateway (ADR 0271 N3). Its target is the Node.
+    ConnPairingIssue = "conn.pairing.issue", Host, Node, issues_once;
+    /// Make one folder a project of a Conn Server (ADR 0271 N3). Its target is the Node.
+    ConnProjectEnsure = "conn.project.ensure", Host, Node;
+    /// Issue one session of a Conn Server, its token sealed to the Gateway (ADR 0271 N3). Its target is the Node.
+    ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
+    /// Drop a stopped or replaced Instance's prepared state.
+    Discard = "discard", Power, Instance;
+    /// Place a VPN Node's private DNS records and catalog, then restart dnsmasq and the listener (ADR 0271). Its target
+    /// is the Node, so the Node's DNS publications run one at a time.
+    DnsPublishRecords = "dns.publish_records", Dns, Node, fenced;
+    /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
+    DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
+    /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
+    FileEnsure = "file.ensure", Host, Node, fenced;
+    /// Read the digest, type, owner and mode of one path without following a final link (ADR 0271 N3). Read-only. Its
+    /// target is the Node.
+    FileRead = "file.read", Host, Node, read_only;
     /// Put one work tree on its branch: checked out, renamed, reset or cleaned (ADR 0271 N3). Its target is the Node.
-    GitCheckout,
+    GitCheckout = "git.checkout", Git, Node, fenced;
+    /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
+    GitFetch = "git.fetch", Git, Node, fenced;
     /// Set one ref only from its expected old value, or delete it (ADR 0271 N3). Its target is the Node.
-    GitRefEnsure,
+    GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
-    GitWorktreeRead,
+    GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
+    /// Read one HTTP answer with a bounded wait and a typed expectation (ADR 0271 N3). Read-only. Its target is the Node.
+    HttpProbe = "http.probe", Host, Node, read_only;
+    /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusAclEnsure = "incus.acl.ensure", Incus, Node;
+    /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusDeviceEnsure = "incus.device.ensure", Incus, Node;
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
-    IncusInstanceEnsure,
-    /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
-    IncusAclEnsure,
-    /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
-    IncusDeviceEnsure,
+    IncusInstanceEnsure = "incus.instance.ensure", Incus, Node, fenced;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
-    IncusVolumeEnsure,
-    /// Issue one session of a Conn Server, its token sealed to the Gateway (ADR 0271 N3). Its target is the Node.
-    ConnSessionIssue,
-    /// Make one folder a project of a Conn Server (ADR 0271 N3). Its target is the Node.
-    ConnProjectEnsure,
-    /// Issue one pairing link of a Conn Server, its code sealed to the Gateway (ADR 0271 N3). Its target is the Node.
-    ConnPairingIssue,
+    IncusVolumeEnsure = "incus.volume.ensure", Incus, Node;
+    /// Check the copy's workspace out on its branch and merge its `.env` (ADR 0271). Its target is the copy.
+    InstanceCheckout = "instance.checkout", Instance, Instance;
+    /// Remove what a task copy's sync left on the Node and in the copy. Its target is the copy.
+    InstanceClearBase = "instance.clear_base", Instance, Instance, fenced;
+    /// Make an Instance container from its default's seed: its ACL, the seed copy and the T3 proxy (ADR 0271). Its target
+    /// is the Node, because the container does not exist yet.
+    InstanceClone = "instance.clone", Instance, Node;
+    /// Write a nested-fleet copy's Club key into its `/run` and tell the nested Gateway's serve (ADR 0271). Its target is
+    /// the Node's part for that copy, so it runs beside checkout and T3.
+    InstanceClubKey = "instance.club_key", Instance, Node;
+    /// Copy a nested-fleet copy's own inner volume from its default's volume seed (ADR 0271). Its target is the Node.
+    InstanceCopyVolume = "instance.copy_volume", Instance, Node;
+    /// Force stops and removes a development clone and its admitted Node resources (ADR 0271).
+    InstanceDestroy = "instance.destroy", Instance, Instance, fenced;
+    /// Fetch an Instance's branch into the Node's mirror of its repository (ADR 0271). Its target is the Node.
+    InstanceFetchBranch = "instance.fetch_branch", Instance, Node, fenced;
+    /// Wait until a nested-fleet copy's inner fleet runs and is ready, beside its checkout (ADR 0271). Its target is the
+    /// Node's part for that copy.
+    InstanceFleetReady = "instance.fleet_ready", Instance, Node;
+    /// Give a reserved copy its final name and branch, and restart its T3 for its label (docs/reference/conn.md#reserve-a-clone).
+    /// Its target is the copy.
+    InstanceNames = "instance.names", Instance, Instance;
+    /// Place a stopped copy's files before its first start (ADR 0271). Its target is the copy.
+    InstancePrepare = "instance.prepare", Instance, Instance;
+    /// Make the one spare of a default's inner volume from its current seed, beside a create (ADR 0271). Its target is the
+    /// Node's part for that default.
+    InstanceSpareVolume = "instance.spare_volume", Instance, Node;
+    /// Start a prepared copy and give it its names (ADR 0271). Its target is the copy.
+    InstanceStart = "instance.start", Instance, Instance;
+    /// Stop a copy whose create failed, and keep it (ADR 0271). Its target is the copy.
+    InstanceStop = "instance.stop", Instance, Instance;
+    /// Import the default head from the Node mirror into a task copy and move only its `refs/remotes/origin/<default>`
+    /// (docs/reference/tasks.md#bring-main-into-a-copy). Its target is the copy.
+    InstanceSyncBase = "instance.sync_base", Instance, Instance, fenced;
+    /// Start the copy's T3, issue its two sessions sealed to the Gateway, and add its workspace as a project (ADR 0271).
+    /// Its target is the copy.
+    InstanceT3 = "instance.t3", Instance, Instance;
+    /// Read a copy's workspace Git state beyond its baseline (docs/reference/development-containers.md#workspace-work-state).
+    /// Read-only: no journal record and no target lock. Its target is the copy.
+    InstanceWorkRead = "instance.work_read", Instance, Instance, read_only;
+    /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
+    PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
+    /// Converge one host Process, a systemd unit or a Docker container, to running or stopped and
+    /// its boot policy, and read it back (ADR 0271). Its target is the Node's part for that Process (`<node>:process-<id>`).
+    ProcessEnsureState = "process.ensure_state", Process, Node, fenced;
+    /// Read the run a Process restart replaces: a unit's `InvocationID` or a container's ID and start time (ADR 0271).
+    /// Its target is the Node's part for that Process (`<node>:process-<id>`).
+    ProcessReadInstance = "process.read_instance", Process, Node, fenced;
+    /// Restart one host Process at most once per order, only while it still runs the pinned run, and read a new run back
+    /// (ADR 0271). Its target is the Node's part for that Process (`<node>:process-<id>`).
+    ProcessRestart = "process.restart", Process, Node, fenced;
+    /// Does nothing and reports `done`. Its target is the Node itself.
+    ProofNoop = "proof.noop", Proof, Node;
+    /// Place one Node's part of a Route: access, environment, PHP-FPM pools, certificates and the Caddyfile (ADR 0271).
+    /// Its target is the Node, so the Node's Route publications run one at a time.
+    RoutePublishSite = "route.publish_site", Route, Node, fenced;
+    /// Withdraw one Node's part of a Route: pools and Caddyfile without it, its leaf folders removed, read back from Caddy
+    /// (ADR 0271). Its target is the Node, so it runs one at a time with the Node's Route publications.
+    RouteWithdrawSite = "route.withdraw_site", Route, Node, fenced;
+    /// Enable and start a Schedule's own Node timer and read it back (ADR 0271). Its target is the Node's part for that
+    /// Schedule (`<node>:schedule-<uuid>`).
+    ScheduleEnsureTimer = "schedule.ensure_timer", Process, Node, fenced;
+    /// Hibernate the entire Instance container.
+    Sleep = "sleep", Power, Instance;
+    /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
+    SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
+    /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.
+    TlsEnsureCsr = "tls.ensure_csr", Route, Node, fenced;
+    /// Converge one ufw rule to its desired state (ADR 0271). Its target is the Node itself, so the Node's firewall
+    /// changes run one at a time.
+    UfwEnsureRule = "ufw.ensure_rule", Firewall, Node;
+    /// Restore and resume a sleeping Instance container.
+    Wake = "wake", Power, Instance;
 }
 
 /// How the executor proves that an action's target exists on this Node.
@@ -149,325 +234,10 @@ pub enum TargetKind {
     Instance,
 }
 
-impl Action {
-    /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 50] = [
-        Self::ProofNoop,
-        Self::Sleep,
-        Self::Wake,
-        Self::Discard,
-        Self::UfwEnsureRule,
-        Self::TlsEnsureCsr,
-        Self::RoutePublishSite,
-        Self::RouteWithdrawSite,
-        Self::DnsPublishRecords,
-        Self::InstanceClone,
-        Self::InstancePrepare,
-        Self::InstanceStart,
-        Self::InstanceFetchBranch,
-        Self::InstanceCheckout,
-        Self::InstanceT3,
-        Self::InstanceClubKey,
-        Self::InstanceCopyVolume,
-        Self::InstanceStop,
-        Self::InstanceSpareVolume,
-        Self::InstanceFleetReady,
-        Self::InstanceNames,
-        Self::InstanceDestroy,
-        Self::InstanceSyncBase,
-        Self::InstanceClearBase,
-        Self::InstanceWorkRead,
-        Self::ProcessEnsureState,
-        Self::ProcessReadInstance,
-        Self::ProcessRestart,
-        Self::ScheduleEnsureTimer,
-        Self::FileEnsure,
-        Self::DotenvEnsure,
-        Self::PosixAclEnsure,
-        Self::CaTrustEnsure,
-        Self::SystemdUnitEnsure,
-        Self::ConfigApply,
-        Self::HttpProbe,
-        Self::FileRead,
-        Self::AccountRead,
-        Self::AccountEnsure,
-        Self::GitFetch,
-        Self::GitCheckout,
-        Self::GitRefEnsure,
-        Self::GitWorktreeRead,
-        Self::IncusInstanceEnsure,
-        Self::IncusAclEnsure,
-        Self::IncusDeviceEnsure,
-        Self::IncusVolumeEnsure,
-        Self::ConnSessionIssue,
-        Self::ConnProjectEnsure,
-        Self::ConnPairingIssue,
-    ];
-
-    /// The family whose crate holds this action, and which a role enables.
-    pub fn family(self) -> Family {
-        match self {
-            Self::ProofNoop => Family::Proof,
-            Self::Sleep | Self::Wake | Self::Discard => Family::Power,
-            Self::UfwEnsureRule => Family::Firewall,
-            Self::TlsEnsureCsr | Self::RoutePublishSite | Self::RouteWithdrawSite => Family::Route,
-            Self::DnsPublishRecords => Family::Dns,
-            Self::InstanceClone
-            | Self::InstancePrepare
-            | Self::InstanceStart
-            | Self::InstanceFetchBranch
-            | Self::InstanceCheckout
-            | Self::InstanceT3
-            | Self::InstanceClubKey
-            | Self::InstanceCopyVolume
-            | Self::InstanceStop
-            | Self::InstanceSpareVolume
-            | Self::InstanceFleetReady
-            | Self::InstanceNames
-            | Self::InstanceDestroy
-            | Self::InstanceSyncBase
-            | Self::InstanceClearBase
-            | Self::InstanceWorkRead => Family::Instance,
-            Self::ProcessEnsureState | Self::ProcessReadInstance | Self::ProcessRestart | Self::ScheduleEnsureTimer => Family::Process,
-            Self::FileEnsure
-            | Self::DotenvEnsure
-            | Self::PosixAclEnsure
-            | Self::CaTrustEnsure
-            | Self::SystemdUnitEnsure
-            | Self::ConfigApply
-            | Self::HttpProbe
-            | Self::FileRead
-            | Self::AccountRead
-            | Self::AccountEnsure
-            | Self::ConnSessionIssue
-            | Self::ConnProjectEnsure
-            | Self::ConnPairingIssue => Family::Host,
-            Self::GitFetch | Self::GitCheckout | Self::GitRefEnsure | Self::GitWorktreeRead => Family::Git,
-            Self::IncusInstanceEnsure | Self::IncusAclEnsure | Self::IncusDeviceEnsure | Self::IncusVolumeEnsure => Family::Incus,
-        }
-    }
-
-    /// Whether the action changes nothing: it runs outside the journal and the target lock, and a repeat is a fresh read.
-    pub fn read_only(self) -> bool {
-        matches!(self, Self::InstanceWorkRead | Self::HttpProbe | Self::FileRead | Self::AccountRead | Self::GitWorktreeRead)
-    }
-
-    /// Whether the action makes one new item per order, such as a session: crash recovery never runs it again.
-    pub fn issues_once(self) -> bool {
-        matches!(self, Self::ConnSessionIssue | Self::ConnPairingIssue)
-    }
-
-    /// What the action's target names.
-    pub fn target_kind(self) -> TargetKind {
-        match self {
-            Self::ProofNoop
-            | Self::UfwEnsureRule
-            | Self::TlsEnsureCsr
-            | Self::RoutePublishSite
-            | Self::RouteWithdrawSite
-            | Self::DnsPublishRecords
-            | Self::InstanceClone
-            | Self::InstanceFetchBranch
-            | Self::InstanceClubKey
-            | Self::InstanceCopyVolume
-            | Self::InstanceSpareVolume
-            | Self::InstanceFleetReady
-            | Self::ProcessEnsureState
-            | Self::ProcessReadInstance
-            | Self::ProcessRestart
-            | Self::ScheduleEnsureTimer
-            | Self::FileEnsure
-            | Self::DotenvEnsure
-            | Self::PosixAclEnsure
-            | Self::CaTrustEnsure
-            | Self::SystemdUnitEnsure
-            | Self::ConfigApply
-            | Self::HttpProbe
-            | Self::FileRead
-            | Self::AccountRead
-            | Self::AccountEnsure
-            | Self::GitFetch
-            | Self::GitCheckout
-            | Self::GitRefEnsure
-            | Self::GitWorktreeRead
-            | Self::IncusInstanceEnsure
-            | Self::IncusAclEnsure
-            | Self::IncusDeviceEnsure
-            | Self::IncusVolumeEnsure
-            | Self::ConnSessionIssue
-            | Self::ConnProjectEnsure
-            | Self::ConnPairingIssue => TargetKind::Node,
-            Self::Sleep
-            | Self::Wake
-            | Self::Discard
-            | Self::InstancePrepare
-            | Self::InstanceStart
-            | Self::InstanceCheckout
-            | Self::InstanceT3
-            | Self::InstanceStop
-            | Self::InstanceNames
-            | Self::InstanceDestroy
-            | Self::InstanceSyncBase
-            | Self::InstanceClearBase
-            | Self::InstanceWorkRead => TargetKind::Instance,
-        }
-    }
-
-    /// Whether a lost receipt keeps the Gateway's target fenced (ADR 0271): only a terminal result settles the step, so an
-    /// expiry before the target lock is not journaled as one, and a result goes back only once its `done` record is durable.
-    /// A Route withdrawal's DNS and site steps are fenced too: they run inside a receipt-bound removal.
-    pub fn receipt_fenced(self) -> bool {
-        // The Route actions are fenced for an engine-run Route update (route.update), whose target stays fenced until each receipt.
-        // The host primitives that change a resource replace them in the Route flows (ADR 0271, Actions that predate the rule), so they are fenced too.
-        matches!(
-            self,
-            Self::InstanceDestroy
-                | Self::InstanceFetchBranch
-                | Self::InstanceSyncBase
-                | Self::InstanceClearBase
-                | Self::TlsEnsureCsr
-                | Self::RoutePublishSite
-                | Self::DnsPublishRecords
-                | Self::RouteWithdrawSite
-                | Self::ProcessEnsureState
-                | Self::ProcessReadInstance
-                | Self::ProcessRestart
-                | Self::ScheduleEnsureTimer
-                | Self::FileEnsure
-                | Self::DotenvEnsure
-                | Self::PosixAclEnsure
-                | Self::CaTrustEnsure
-                | Self::SystemdUnitEnsure
-                | Self::ConfigApply
-                | Self::AccountEnsure
-                | Self::GitFetch
-                | Self::GitCheckout
-                | Self::GitRefEnsure
-                | Self::IncusInstanceEnsure
-        )
-    }
-
-    /// The action's name on the wire.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::ProofNoop => "proof.noop",
-            Self::Sleep => "sleep",
-            Self::Wake => "wake",
-            Self::Discard => "discard",
-            Self::UfwEnsureRule => "ufw.ensure_rule",
-            Self::TlsEnsureCsr => "tls.ensure_csr",
-            Self::RoutePublishSite => "route.publish_site",
-            Self::RouteWithdrawSite => "route.withdraw_site",
-            Self::DnsPublishRecords => "dns.publish_records",
-            Self::InstanceClone => "instance.clone",
-            Self::InstancePrepare => "instance.prepare",
-            Self::InstanceStart => "instance.start",
-            Self::InstanceFetchBranch => "instance.fetch_branch",
-            Self::InstanceCheckout => "instance.checkout",
-            Self::InstanceT3 => "instance.t3",
-            Self::InstanceClubKey => "instance.club_key",
-            Self::InstanceCopyVolume => "instance.copy_volume",
-            Self::InstanceStop => "instance.stop",
-            Self::InstanceDestroy => "instance.destroy",
-            Self::InstanceSpareVolume => "instance.spare_volume",
-            Self::InstanceFleetReady => "instance.fleet_ready",
-            Self::InstanceNames => "instance.names",
-            Self::InstanceSyncBase => "instance.sync_base",
-            Self::InstanceClearBase => "instance.clear_base",
-            Self::InstanceWorkRead => "instance.work_read",
-            Self::ProcessEnsureState => "process.ensure_state",
-            Self::ProcessReadInstance => "process.read_instance",
-            Self::ProcessRestart => "process.restart",
-            Self::ScheduleEnsureTimer => "schedule.ensure_timer",
-            Self::FileEnsure => "file.ensure",
-            Self::DotenvEnsure => "dotenv.ensure",
-            Self::PosixAclEnsure => "posix.acl.ensure",
-            Self::CaTrustEnsure => "ca.trust.ensure",
-            Self::SystemdUnitEnsure => "systemd.unit.ensure",
-            Self::ConfigApply => "config.apply",
-            Self::HttpProbe => "http.probe",
-            Self::FileRead => "file.read",
-            Self::AccountRead => "account.read",
-            Self::AccountEnsure => "account.ensure",
-            Self::GitFetch => "git.fetch",
-            Self::GitCheckout => "git.checkout",
-            Self::GitRefEnsure => "git.ref.ensure",
-            Self::GitWorktreeRead => "git.worktree.read",
-            Self::IncusInstanceEnsure => "incus.instance.ensure",
-            Self::IncusAclEnsure => "incus.acl.ensure",
-            Self::IncusDeviceEnsure => "incus.device.ensure",
-            Self::IncusVolumeEnsure => "incus.volume.ensure",
-            Self::ConnSessionIssue => "conn.session.issue",
-            Self::ConnProjectEnsure => "conn.project.ensure",
-            Self::ConnPairingIssue => "conn.pairing.issue",
-        }
-    }
-}
-
 /// The action name is not on the allowlist.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown action")]
 pub struct UnknownActionError;
-
-impl FromStr for Action {
-    type Err = UnknownActionError;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            "proof.noop" => Ok(Self::ProofNoop),
-            "sleep" => Ok(Self::Sleep),
-            "wake" => Ok(Self::Wake),
-            "discard" => Ok(Self::Discard),
-            "ufw.ensure_rule" => Ok(Self::UfwEnsureRule),
-            "tls.ensure_csr" => Ok(Self::TlsEnsureCsr),
-            "route.publish_site" => Ok(Self::RoutePublishSite),
-            "route.withdraw_site" => Ok(Self::RouteWithdrawSite),
-            "dns.publish_records" => Ok(Self::DnsPublishRecords),
-            "instance.clone" => Ok(Self::InstanceClone),
-            "instance.prepare" => Ok(Self::InstancePrepare),
-            "instance.start" => Ok(Self::InstanceStart),
-            "instance.fetch_branch" => Ok(Self::InstanceFetchBranch),
-            "instance.checkout" => Ok(Self::InstanceCheckout),
-            "instance.t3" => Ok(Self::InstanceT3),
-            "instance.club_key" => Ok(Self::InstanceClubKey),
-            "instance.copy_volume" => Ok(Self::InstanceCopyVolume),
-            "instance.stop" => Ok(Self::InstanceStop),
-            "instance.destroy" => Ok(Self::InstanceDestroy),
-            "instance.spare_volume" => Ok(Self::InstanceSpareVolume),
-            "instance.fleet_ready" => Ok(Self::InstanceFleetReady),
-            "instance.names" => Ok(Self::InstanceNames),
-            "instance.sync_base" => Ok(Self::InstanceSyncBase),
-            "instance.clear_base" => Ok(Self::InstanceClearBase),
-            "instance.work_read" => Ok(Self::InstanceWorkRead),
-            "process.ensure_state" => Ok(Self::ProcessEnsureState),
-            "process.read_instance" => Ok(Self::ProcessReadInstance),
-            "process.restart" => Ok(Self::ProcessRestart),
-            "schedule.ensure_timer" => Ok(Self::ScheduleEnsureTimer),
-            "file.ensure" => Ok(Self::FileEnsure),
-            "dotenv.ensure" => Ok(Self::DotenvEnsure),
-            "posix.acl.ensure" => Ok(Self::PosixAclEnsure),
-            "ca.trust.ensure" => Ok(Self::CaTrustEnsure),
-            "systemd.unit.ensure" => Ok(Self::SystemdUnitEnsure),
-            "config.apply" => Ok(Self::ConfigApply),
-            "http.probe" => Ok(Self::HttpProbe),
-            "file.read" => Ok(Self::FileRead),
-            "account.read" => Ok(Self::AccountRead),
-            "account.ensure" => Ok(Self::AccountEnsure),
-            "git.fetch" => Ok(Self::GitFetch),
-            "git.checkout" => Ok(Self::GitCheckout),
-            "git.ref.ensure" => Ok(Self::GitRefEnsure),
-            "git.worktree.read" => Ok(Self::GitWorktreeRead),
-            "incus.instance.ensure" => Ok(Self::IncusInstanceEnsure),
-            "incus.acl.ensure" => Ok(Self::IncusAclEnsure),
-            "incus.device.ensure" => Ok(Self::IncusDeviceEnsure),
-            "incus.volume.ensure" => Ok(Self::IncusVolumeEnsure),
-            "conn.session.issue" => Ok(Self::ConnSessionIssue),
-            "conn.project.ensure" => Ok(Self::ConnProjectEnsure),
-            "conn.pairing.issue" => Ok(Self::ConnPairingIssue),
-            _ => Err(UnknownActionError),
-        }
-    }
-}
 
 impl TryFrom<String> for Action {
     type Error = UnknownActionError;
@@ -601,6 +371,15 @@ mod tests {
         assert_eq!("PROOF.NOOP".parse::<Action>(), Err(UnknownActionError));
         // The proof's `unknown_action` order (tools/swamp-proof-guest/executor-order.php) relies on this name staying unknown.
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));
+    }
+
+    #[test]
+    fn all_lists_each_action_once_in_enum_order_and_each_name_parses_back() {
+        // The enum is sorted, so `ALL` in enum order is sorted too: an added action is one inserted line in each list.
+        assert!(Action::ALL.windows(2).all(|pair| pair[0] < pair[1]), "ALL follows the enum's sorted order");
+        for action in Action::ALL {
+            assert_eq!(action.name().parse(), Ok(*action), "{action}");
+        }
     }
 
     #[test]

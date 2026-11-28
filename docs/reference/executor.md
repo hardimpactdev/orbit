@@ -181,7 +181,18 @@ Compose the Operation from the catalogue first. Add a primitive only for a resou
 3. State in the pull request which resource it is and how the primitive meets the five conditions.
 4. Never add a primitive for an Operation, for one step of one Operation, or to port a Swamp phase or script as a whole.
 
-`bin/check-executor-actions` holds the catalogue and the code together. Every action in the Rust enum has a row marked Built, or a line in `docs/reference/executor-actions-predating.txt` until its rewrite deletes it. That list only shrinks: CI fails a line that the base commit lacks. The check also fails a new action whose name starts with an Orbit concept, such as `instance` or `route`.
+`bin/check-executor-actions` holds the catalogue and the code together. Every action in the Rust enum has a row marked Built, or a line in `docs/reference/executor-actions-predating.txt` until its rewrite deletes it. That list only shrinks: CI fails a line that the base commit lacks. The Gateway's `ExecutorOrderSigner::Actions` must name exactly the actions of the `actions!` table. The check also fails a new action whose name starts with an Orbit concept, such as `instance` or `route`.
+
+#### Where a new action goes
+
+Each list of actions holds one entry per line, sorted by name and ending in its separator, so two pull requests that add actions insert separate lines and merge without a conflict. The enum, `Action::ALL`, the wire name, its parse, the family, the target kind and the three flags all come from the action's one line in the `actions!` table.
+
+| Place | The one line to insert |
+| --- | --- |
+| The `actions!` table in `apps/agent/crates/executor-core/src/action.rs` | `Variant = "wire.name", Family, Target;` under its doc comment, with `fenced`, `read_only` or `issues_once` after the target |
+| The dispatch in `apps/agent/crates/executor/src/lib.rs` | `Action::Variant => family(order),` in the sorted arms of `Families::run`, and an arm in the family's function when it tells actions apart |
+| `ExecutorOrderSigner::Actions` in the Gateway | `'wire.name',` |
+| `NodeExecutorInput::RoleFamilies` and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
 
 A new primitive ships in an agent release and reaches a Node through the pin. A flow that uses only existing primitives ships in a Gateway release alone.
 

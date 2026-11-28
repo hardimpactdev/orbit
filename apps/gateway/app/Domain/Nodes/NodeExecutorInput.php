@@ -38,9 +38,27 @@ final readonly class NodeExecutorInput
      *
      * @var array<string, list<string>>
      */
-    public const array RoleFamilies = [RoleName::AppDev->value => ['firewall', 'git', 'host', 'incus', 'instance', 'power', 'process', 'proof', 'route'], RoleName::Vpn->value => ['dns', 'host'],
+    public const array RoleFamilies = [
+        RoleName::AppDev->value => [
+            'firewall',
+            'git',
+            'host',
+            'incus',
+            'instance',
+            'power',
+            'process',
+            'proof',
+            'route',
+        ],
         // The Gateway's own Node runs the executor too: it joins the bus and reports its clock (ADR 0271 N7).
-        RoleName::Gateway->value => ['proof']];
+        RoleName::Gateway->value => [
+            'proof',
+        ],
+        RoleName::Vpn->value => [
+            'dns',
+            'host',
+        ],
+    ];
 
     /**
      * The first agent delivery whose executor knows each newer family. An older executor refuses to start on an unknown family,
@@ -48,7 +66,16 @@ final readonly class NodeExecutorInput
      *
      * @var array<string, string>
      */
-    public const array FamilySince = ['firewall' => '0.16.0', 'route' => '0.17.0', 'dns' => '0.18.0', 'instance' => '0.19.0', 'process' => '0.31.0', 'host' => '0.36.0', 'incus' => '0.39.0', 'git' => '0.41.0'];
+    public const array FamilySince = [
+        'dns' => '0.18.0',
+        'firewall' => '0.16.0',
+        'git' => '0.41.0',
+        'host' => '0.36.0',
+        'incus' => '0.39.0',
+        'instance' => '0.19.0',
+        'process' => '0.31.0',
+        'route' => '0.17.0',
+    ];
 
     /** @return array<string,mixed>|null */
     public static function for(Node $node): ?array

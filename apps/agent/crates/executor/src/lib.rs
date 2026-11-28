@@ -57,10 +57,9 @@ impl Run for Families {
         }
         self.0.target_exists(target.as_str())
     }
-    #[expect(clippy::too_many_lines, reason = "one arm per action, so the dispatcher fails to build when an action is added")]
+    #[expect(clippy::too_many_lines, clippy::match_same_arms, reason = "one arm per action, so the dispatcher fails to build when an action is added and an added action is one sorted line")]
     fn run(&self, order: &VerifiedOrder) -> Outcome {
         match order.action() {
-            Action::ProofNoop => Outcome::Done,
             Action::Sleep => {
                 let started = std::time::Instant::now();
                 let target = order.target().as_str();
@@ -149,19 +148,53 @@ impl Run for Families {
                     Outcome::failed(failure.code)
                 }
             },
-            Action::TlsEnsureCsr | Action::RoutePublishSite | Action::RouteWithdrawSite => route(order),
+            // The arms with their own body come first; every other action is one sorted line.
+            Action::AccountEnsure => host(order),
+            Action::AccountRead => host_read(order),
+            Action::CaTrustEnsure => host(order),
+            Action::ConfigApply => host(order),
+            Action::ConnPairingIssue => conn(order),
+            Action::ConnProjectEnsure => conn(order),
+            Action::ConnSessionIssue => conn(order),
             Action::DnsPublishRecords => dns(order),
-            Action::FileEnsure | Action::DotenvEnsure | Action::PosixAclEnsure | Action::CaTrustEnsure | Action::SystemdUnitEnsure
-            | Action::ConfigApply | Action::HttpProbe | Action::AccountEnsure | Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue => host(order),
-            Action::FileRead | Action::AccountRead => host_read(order),
-            Action::GitFetch | Action::GitCheckout | Action::GitRefEnsure | Action::GitWorktreeRead => git(order),
-            Action::IncusInstanceEnsure | Action::IncusAclEnsure | Action::IncusDeviceEnsure | Action::IncusVolumeEnsure => incus(order),
+            Action::DotenvEnsure => host(order),
+            Action::FileEnsure => host(order),
+            Action::FileRead => host_read(order),
+            Action::GitCheckout => git(order),
+            Action::GitFetch => git(order),
+            Action::GitRefEnsure => git(order),
+            Action::GitWorktreeRead => git(order),
+            Action::HttpProbe => host(order),
+            Action::IncusAclEnsure => incus(order),
+            Action::IncusDeviceEnsure => incus(order),
+            Action::IncusInstanceEnsure => incus(order),
+            Action::IncusVolumeEnsure => incus(order),
+            Action::InstanceCheckout => instance(order),
+            Action::InstanceClearBase => instance(order),
+            Action::InstanceClone => instance(order),
+            Action::InstanceClubKey => instance(order),
+            Action::InstanceCopyVolume => instance(order),
             Action::InstanceDestroy => self.destroy(order),
+            Action::InstanceFetchBranch => instance(order),
+            Action::InstanceFleetReady => instance(order),
+            Action::InstanceNames => instance(order),
+            Action::InstancePrepare => instance(order),
+            Action::InstanceSpareVolume => instance(order),
+            Action::InstanceStart => instance(order),
+            Action::InstanceStop => instance(order),
+            Action::InstanceSyncBase => instance(order),
+            Action::InstanceT3 => instance(order),
             Action::InstanceWorkRead => work_read(order),
-            Action::InstanceClone | Action::InstancePrepare | Action::InstanceStart | Action::InstanceFetchBranch | Action::InstanceCheckout | Action::InstanceT3
-            | Action::InstanceClubKey | Action::InstanceCopyVolume | Action::InstanceStop | Action::InstanceSpareVolume
-            | Action::InstanceFleetReady | Action::InstanceNames | Action::InstanceSyncBase | Action::InstanceClearBase => instance(order),
-            Action::ProcessEnsureState | Action::ProcessReadInstance | Action::ProcessRestart | Action::ScheduleEnsureTimer => process(order),
+            Action::PosixAclEnsure => acl_ensure(order),
+            Action::ProcessEnsureState => process(order),
+            Action::ProcessReadInstance => process(order),
+            Action::ProcessRestart => process(order),
+            Action::ProofNoop => Outcome::Done,
+            Action::RoutePublishSite => route(order),
+            Action::RouteWithdrawSite => route(order),
+            Action::ScheduleEnsureTimer => process(order),
+            Action::SystemdUnitEnsure => host(order),
+            Action::TlsEnsureCsr => route(order),
         }
     }
 }
@@ -366,20 +399,14 @@ fn dns(order: &VerifiedOrder) -> Outcome {
 /// The host family (ADR 0271 N3): one host resource per order, every path, name, lock and digest from the input. A failure's
 /// code goes to the Gateway, its detail only to the log.
 fn host(order: &VerifiedOrder) -> Outcome {
-    if order.action() == Action::PosixAclEnsure {
-        return acl_ensure(order);
-    }
-    if matches!(order.action(), Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue) {
-        return conn(order);
-    }
     let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
     let primitive: fn(&orbit_executor_host::NodeSystem, &serde_json::Value) -> Result<u32, orbit_executor_host::Failure> = match order.action() {
-        Action::FileEnsure => orbit_executor_host::file_ensure,
-        Action::DotenvEnsure => orbit_executor_host::dotenv_ensure,
-        Action::CaTrustEnsure => orbit_executor_host::trust_ensure,
-        Action::SystemdUnitEnsure => orbit_executor_host::unit_ensure,
-        Action::ConfigApply => orbit_executor_host::config_apply,
         Action::AccountEnsure => orbit_executor_host::account_ensure,
+        Action::CaTrustEnsure => orbit_executor_host::trust_ensure,
+        Action::ConfigApply => orbit_executor_host::config_apply,
+        Action::DotenvEnsure => orbit_executor_host::dotenv_ensure,
+        Action::FileEnsure => orbit_executor_host::file_ensure,
+        Action::SystemdUnitEnsure => orbit_executor_host::unit_ensure,
         _ => orbit_executor_host::probe,
     };
     primitive(&system, order.input()).map_or_else(
@@ -445,8 +472,8 @@ fn git(order: &VerifiedOrder) -> Outcome {
     let system = orbit_executor_git::NodeSystem::new(bus::BLOBS_PATH);
     let input = order.input();
     let answer = match order.action() {
-        Action::GitFetch => orbit_executor_git::fetch(&system, input).map(|fetched| serde_json::json!(fetched)),
         Action::GitCheckout => orbit_executor_git::checkout(&system, input).map(|checked| serde_json::json!(checked)),
+        Action::GitFetch => orbit_executor_git::fetch(&system, input).map(|fetched| serde_json::json!(fetched)),
         Action::GitRefEnsure => orbit_executor_git::ref_ensure(&system, input).map(|ensured| serde_json::json!(ensured)),
         _ => orbit_executor_git::worktree_read(&system, input).map(|read| serde_json::json!(read)),
     };

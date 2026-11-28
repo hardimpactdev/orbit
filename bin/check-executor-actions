@@ -10,6 +10,7 @@ const root = resolve(__dirname, '..')
 const ENUM = 'apps/agent/crates/executor-core/src/action.rs'
 const PAGE = 'docs/reference/executor.md'
 const LIST = 'docs/reference/executor-actions-predating.txt'
+const SIGNER = 'apps/gateway/app/Domain/Executor/ExecutorOrderSigner.php'
 const CONCEPTS = ['instance', 'route', 'process', 'schedule', 'task', 'project', 'node', 'orbit', 't3']
 // The first word of a name, also in the plural: `instances.rename` and `route_publish` name a concept too.
 const concept = (action) => { const word = action.split(/[._]/)[0]; return CONCEPTS.includes(word) || CONCEPTS.includes(word.replace(/s$/, '')) }
@@ -18,14 +19,18 @@ let bad = 0
 const fail = (message) => { bad++; console.log(message) }
 const list = (text) => text.split('\n').map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('#'))
 
-// The enum's names: the arms of `Action::name`.
+// The enum's names: the lines of the `actions!` table, one per action.
 const source = readFileSync(`${root}/${ENUM}`, 'utf8')
-const names = source.slice(source.indexOf('pub fn name(self)'))
-const actions = [...names.slice(0, names.indexOf('\n    }\n')).matchAll(/Self::\w+\s*=>\s*"([^"]*)"/g)].map((match) => match[1])
+const table = source.slice(source.indexOf('\nactions! {\n'), source.indexOf('\n}\n', source.indexOf('\nactions! {\n')))
+const actions = [...table.matchAll(/^    \w+ = "([^"]*)", \w+, \w+(?:, \w+)?;$/gm)].map((match) => match[1])
+const rows = table.split('\n').filter((line) => /^    \w/.test(line))
+if (rows.length !== actions.length) fail(`${ENUM}: ${rows.length - actions.length} line(s) of the actions! table do not read as \`Variant = "name", Family, Target[, flag];\``)
 for (const action of actions) if (!/^[a-z0-9_.]+$/.test(action)) fail(`${action}: an action name holds only lower-case letters, digits, "_" and "."`)
-// `ALL` counts the enum's variants, so an arm this parse missed shows as a difference.
-const count = Number((source.match(/ALL: \[Self; (\d+)\]/) ?? [])[1])
-if (actions.length !== count) fail(`${ENUM}: Action::name has ${actions.length} names, but ALL has ${count} actions`)
+// The Gateway signs exactly the actions the executor knows.
+const signer = readFileSync(`${root}/${SIGNER}`, 'utf8')
+const signed = [...signer.slice(signer.indexOf('const array Actions = ['), signer.indexOf('];', signer.indexOf('const array Actions = ['))).matchAll(/'([^']*)'/g)].map((match) => match[1])
+for (const action of actions) if (!signed.includes(action)) fail(`${SIGNER}: Actions lacks ${action}`)
+for (const action of signed) if (!actions.includes(action)) fail(`${SIGNER}: Actions names ${action}, which the executor lacks`)
 
 // The catalogue: the first table under "### The catalogue". A row's first cell names its primitives, its third cell its state.
 const page = readFileSync(`${root}/${PAGE}`, 'utf8')

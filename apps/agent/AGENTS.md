@@ -4,7 +4,7 @@
 
 ## Executor actions
 
-The executor mode runs primitives, never Operations. Before you add or change an action, read [Primitives](../../docs/reference/executor.md#primitives): an action acts on one host resource, takes every name, path and content from the Gateway's order, and knows no Orbit concept. Compose the Operation from the catalogue in the Gateway's flow first, and add a primitive only for a resource the catalogue lacks. The actions listed as predating the rule are not a pattern to copy.
+The executor mode runs primitives, never Operations. Before you add or change an action, read [Primitives](../../docs/reference/executor.md#primitives): an action acts on one host resource, takes every name, path and content from the Gateway's order, and knows no Orbit concept. Compose the Operation from the catalogue in the Gateway's flow first, and add a primitive only for a resource the catalogue lacks. The actions listed as predating the rule are not a pattern to copy. A new action is one sorted line in each list: one line of the `actions!` table in `executor-core/src/action.rs`, one dispatch arm in `executor/src/lib.rs`, and one entry in the Gateway's signer list ([Where a new action goes](../../docs/reference/executor.md#where-a-new-action-goes)).
 
 ## Checks
 
