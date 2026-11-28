@@ -54,7 +54,7 @@ use serde::Deserialize;
 
 pub use account::{account_read, Account};
 pub use account_ensure::account_ensure;
-pub use acl::{acl_ensure, Acl};
+pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
@@ -173,6 +173,20 @@ pub trait System {
     fn group(&self, name: &str) -> Result<u32, String> {
         let line = self.run(10, &strings(&["/usr/bin/getent", "group", name]))?;
         line.trim().split(':').nth(2).and_then(|gid| gid.parse().ok()).ok_or_else(|| format!("no group {name}"))
+    }
+
+    /// Every group id a user is in: its primary group and each supplementary group.
+    ///
+    /// # Errors
+    ///
+    /// A message when the user does not exist.
+    fn groups(&self, name: &str) -> Result<Vec<u32>, String> {
+        let line = self.run(10, &strings(&["/usr/bin/getent", "passwd", name]))?;
+        let primary = line.trim().split(':').nth(3).and_then(|gid| gid.parse().ok()).ok_or_else(|| format!("no user {name}"))?;
+        let listed = self.run(10, &strings(&["/usr/bin/getent", "initgroups", name]))?;
+        let mut groups: Vec<u32> = listed.split_whitespace().skip(1).map(str::parse).collect::<Result<_, _>>().map_err(|_| format!("no groups for {name}"))?;
+        groups.push(primary);
+        Ok(groups)
     }
 
     /// Changes the owner of a path without following a final link.
