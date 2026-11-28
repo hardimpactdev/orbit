@@ -382,7 +382,20 @@ fn orders_outside_the_shape_are_refused_before_any_call() {
 fn instance_and_project_names_follow_the_incus_rules() {
     let incus = Incus::new();
     let read = |project: &str, name: &str| account_read(&incus, &json!({"user": "agent", "at": {"instance": {"project": project, "name": name}}})).map_err(|failure| failure.code);
-    for (project, name) in [("copies", "1ab"), ("copies", &"a".repeat(63)), (&"p".repeat(64), "copy-1"), ("a.b", "a--b"), ("a@b~c", "A1"), ("1", "x")] {
+    // The rule Incus 7.0.2 applies: `:`, control characters and DEL are admitted in a project name.
+    for (project, name) in [
+        ("copies", "1ab"),
+        ("copies", &"a".repeat(63)),
+        ("copies", &"9".repeat(21)),
+        (&"p".repeat(64), "copy-1"),
+        ("a.b", "a--b"),
+        ("a@b~c", "A1"),
+        ("1", "x"),
+        ("a:b", "x"),
+        ("a\u{1}b", "x"),
+        ("a\u{7f}b", "x"),
+        ("aéb", "x"),
+    ] {
         assert_eq!(read(project, name), Err("account.read_failed"), "{project} {name}");
     }
     let calls = incus.calls().len();
@@ -402,8 +415,20 @@ fn instance_and_project_names_follow_the_incus_rules() {
         ("a+b", "x"),
         ("a/b", "x"),
         ("a\tb", "x"),
+        ("a\u{a0}b", "x"),
+        ("a\u{2003}b", "x"),
+        ("a$b", "x"),
+        ("a?b", "x"),
+        ("a&b", "x"),
+        ("a\"b", "x"),
+        ("a'b", "x"),
+        ("a`b", "x"),
+        ("a*b", "x"),
+        ("éa", "x"),
         (&"p".repeat(65), "x"),
         ("", "x"),
+        // No argument can carry a NUL: refused apart from the naming rule.
+        ("a\0b", "x"),
     ] {
         assert_eq!(read(project, name), Err("host.input_invalid"), "{project} {name}");
     }

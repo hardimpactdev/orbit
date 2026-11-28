@@ -16,8 +16,8 @@ const INCUS: &str = "/usr/bin/incus";
 const SECONDS: u32 = 300;
 /// Where a pulled copy is read on the Node, in a private folder of its own that is removed again.
 const SCRATCH: &str = "/tmp";
-/// The characters Incus refuses inside a project name, besides control characters and `_`.
-const PROJECT_REFUSED: &str = "\"$&'*+/:?` ";
+/// The characters Incus 7.0.2 refuses anywhere in a project name, besides Unicode white space.
+const PROJECT_REFUSED: &str = "_/$?&+\"'`*";
 
 /// `{"instance": {"project": "…", "name": "…"}}`.
 #[derive(Debug, Clone, Deserialize)]
@@ -85,25 +85,9 @@ pub(crate) fn objects(input: &Value, members: &[&[&str]]) -> bool {
 }
 
 impl At {
-    /// Whether the project and instance names are names Incus admits.
-    ///
-    /// An instance name is a host name label, as Incus checks it: 1 to 63 ASCII letters, digits and `-`, neither first nor
-    /// last a `-`, and not a decimal number that fits 64 bits. A project name is 1 to 64 bytes whose first and last are ASCII
-    /// letters or digits, with no `_`, no control character and none of `"$&'*+/:?` or space.
+    /// Whether the project and instance names are names Incus admits, and can travel as one argument each.
     pub(crate) fn valid(&self) -> bool {
-        let name = &self.instance.name;
-        let instance = (1..=63).contains(&name.len())
-            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            && !name.starts_with('-')
-            && !name.ends_with('-')
-            && name.parse::<u64>().is_err();
-        let project = &self.instance.project;
-        let ends = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
-        let valid_project = (1..=64).contains(&project.len())
-            && ends(project.as_bytes().first())
-            && ends(project.as_bytes().last())
-            && !project.chars().any(|c| c == '_' || c.is_control() || PROJECT_REFUSED.contains(c));
-        instance && valid_project
+        instance_name(&self.instance.name) && project_name(&self.instance.project) && !self.instance.project.contains('\0')
     }
 
     /// `incus --project <project> file <args…>`.
@@ -214,6 +198,27 @@ impl At {
             Err(error) => Err(format!("{}: {error}", self.instance.name)),
         }
     }
+}
+
+/// Whether Incus 7.0.2 admits `name` as an instance name: 1 to 63 ASCII letters, digits or `-`; no `-` at either end; not a
+/// decimal number that fits u64.
+pub(crate) fn instance_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name.parse::<u64>().is_err()
+}
+
+/// Whether Incus 7.0.2 admits `name` as a project name: 1 to 64 bytes; ASCII alphanumeric first and last byte; no Unicode
+/// white space anywhere; none of `_`, `/`, `$`, `?`, `&`, `+`, `"`, `'`, a backtick or `*`. `:`, control characters and DEL
+/// are admitted.
+pub(crate) fn project_name(name: &str) -> bool {
+    let alphanumeric = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
+    (1..=64).contains(&name.len())
+        && alphanumeric(name.as_bytes().first())
+        && alphanumeric(name.as_bytes().last())
+        && !name.chars().any(|c| c.is_whitespace() || PROJECT_REFUSED.contains(c))
 }
 
 /// A folder only root can enter, removed with what it holds when dropped.

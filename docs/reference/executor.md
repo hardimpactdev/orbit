@@ -344,9 +344,11 @@ So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one a
 
 Only an omitted `at` selects the Node. An `at` of `null`, and a positional array for `at`, `instance`, `owner`, `content` or `blob`, fails `host.input_invalid` before any lookup or write. The names must be ones Incus admits.
 
-An instance name is a host name label. It holds 1 to 63 ASCII letters, digits and `-`. Its first and last character is not a `-`, and it is not a decimal number that fits 64 bits.
+An instance name, as Incus 7.0.2 admits it, holds 1 to 63 ASCII letters, digits or `-`. It has no `-` at either end, and it is not a decimal number that fits u64.
 
-A project name holds 1 to 64 bytes. Its first and last byte is an ASCII letter or digit. It holds no `_`, no control character, no space and none of `"$&'*+/:?`.
+A project name, as Incus 7.0.2 admits it, holds 1 to 64 bytes. Its first and last byte is ASCII alphanumeric. It holds no Unicode white space anywhere, and none of `_`, `/`, `$`, `?`, `&`, `+`, `"`, `'`, `*` or a backtick. `:`, control characters and DEL are admitted.
+
+Apart from the naming rule, a project name with a NUL fails too, because no command argument can carry one. The executor passes each name as one argument of `incus`.
 
 Each state first reads what the entry at the path is, itself, without following a final link ([how](#how-the-entry-is-read)).
 
@@ -380,7 +382,8 @@ A missing path answers 0. A file or a link is removed itself with `incus file de
 
 Known limits of `incus file`, which no subcommand can lift:
 
-- A device or a pipe reads as a plain file. The client opens it as one, and `--archive` copies it as an empty file. A device in a file's place is written through.
+- A device or a pipe reads as a plain file. The client opens it as one, and `--archive` copies it as an empty file.
+- So a device or a pipe at the destination can satisfy a matching `file` order, which then answers 0, or receive a push.
 - No subcommand reads the link count. A file with another hard link cannot be told from one without, and a write changes every name of the file.
 - `incus file push` truncates and writes the file in place. No subcommand renames, so an interrupted push can leave a partial file.
 - After a partial push, the next run reads a digest that differs and writes the file again.
