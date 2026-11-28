@@ -12,6 +12,7 @@ use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Routes\RouteDestroyEngineFlow;
 use App\Domain\Routes\RouteFileGuards;
+use App\Domain\Routes\RouteWithdrawalSteps;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -182,6 +183,17 @@ it('removes a link in a file\'s place without following it, then writes the file
         ->and($flow->input(routeDestroyOperation(), 'caddyunlink-3', $run))->toBe(['state' => 'absent', 'path' => '/etc/caddy/Caddyfile'])
         ->and(array_column($flow->input(routeDestroyOperation(), 'dns-0', $run)['files'], 'from_sha256'))->toBe([null, hash('sha256', "{\"shop\":1}\n")])
         ->and($flow->input(routeDestroyOperation(), 'withdraw-3', $run)['files'][0]['from_sha256'])->toBeNull();
+});
+
+it('passes a link in the Caddyfile\'s place with pools to converge, and its unlink step removes it, as on main', function (): void {
+    $link = ['state' => 'present', 'type' => 'symlink', 'uid' => 0, 'gid' => 0, 'mode' => '0777'];
+    $run = destroyRun(['caddyread-3' => $link, 'poolread-3-0' => ['state' => 'absent'], 'account-3' => DestroyAccount]);
+    $flow = app(RouteDestroyEngineFlow::class);
+
+    expect($flow->local(leafAndPoolOperation(), 'guard-3', $run))->toContain('a link')
+        ->and($flow->needed(leafAndPoolOperation(), 'caddyunlink-3', $run))->toBeTrue()
+        ->and($flow->input(leafAndPoolOperation(), 'caddyunlink-3', $run))->toBe(['state' => 'absent', 'path' => '/etc/caddy/Caddyfile'])
+        ->and($flow->input(leafAndPoolOperation(), 'withdraw-3', $run)['files'][0]['from_sha256'])->toBeNull();
 });
 
 it('refuses any other kind in a DNS file\'s place', function (): void {
@@ -414,12 +426,12 @@ it('accepts each pool form the writers produce from the recorded scopes, and ref
     // Written by Swamp's mergePhp (sections.ts) from the Gateway's render.
     $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-pool-forms.json')), true, 512, JSON_THROW_ON_ERROR);
     foreach ($fixture['cases'] as $case) {
-        expect(RouteDestroyEngineFlow::forms($case['gateway_render'], ['1001', 'staff']))->toContain($case['written']);
+        expect(RouteWithdrawalSteps::forms($case['gateway_render'], ['1001', 'staff']))->toContain($case['written']);
     }
     // route.withdraw_site's output in route/src/tests.rs (a_withdrawal_keeps_a_sibling_scope_byte_for_byte_across_the_render_separator):
     // the removed scope's separator stays after the scope that is now last.
-    expect(RouteDestroyEngineFlow::forms("[seven]\ngroup = __ORBIT_NODE_GROUP__\n", ['1001', 'staff']))->toContain("[seven]\ngroup = staff\n\n")
-        ->and(RouteDestroyEngineFlow::forms("[seven]\ngroup = __ORBIT_NODE_GROUP__\n", ['1001', 'staff']))->not->toContain("[seven]\ngroup = staff\nchanged = 1\n");
+    expect(RouteWithdrawalSteps::forms("[seven]\ngroup = __ORBIT_NODE_GROUP__\n", ['1001', 'staff']))->toContain("[seven]\ngroup = staff\n\n")
+        ->and(RouteWithdrawalSteps::forms("[seven]\ngroup = __ORBIT_NODE_GROUP__\n", ['1001', 'staff']))->not->toContain("[seven]\ngroup = staff\nchanged = 1\n");
 });
 
 it('puts the captured Caddyfile back only after a pool failed, guarded by the withdrawal it wrote', function (): void {
@@ -431,8 +443,12 @@ it('puts the captured Caddyfile back only after a pool failed, guarded by the wi
     $failed = (new OperationEngineStep)->forceFill(['name' => 'pools-3', 'status' => 'failed', 'error_code' => 'config.validate_failed', 'on_failure' => false, 'optional' => false]);
     $done = (new OperationEngineStep)->forceFill(['name' => 'pools-3', 'status' => 'done']);
 
-    expect($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed], 0, null)))->toBeTrue()
-        ->and($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $done], 0, null)))->toBeFalse()
+    $read = static fn (string $caddy): OperationEngineStep => (new OperationEngineStep)->forceFill(['name' => 'caddyread-3', 'status' => 'done', 'output' => json_encode(plainFile($caddy))]);
+
+    expect($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed, 'caddyread-3' => $read(DestroyBefore)], 0, null)))->toBeTrue()
+        ->and($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $done, 'caddyread-3' => $read(DestroyBefore)], 0, null)))->toBeFalse()
+        // As on main, any failed pool convergence restores the captured Caddyfile, whatever the read found before the withdrawal.
+        ->and($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed, 'caddyread-3' => $read(DestroyAfter)], 0, null)))->toBeTrue()
         ->and($flow->input($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed], 0, null))['files'])->toBe([[
             'path' => '/etc/caddy/Caddyfile', 'content' => ['blob' => ['content' => DestroyBefore]], 'from_sha256' => hash('sha256', DestroyAfter),
             'owner' => ['user' => 'root', 'group' => 'caddy', 'mode' => '0640']]])

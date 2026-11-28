@@ -1,6 +1,6 @@
 sequenceDiagram
   %% A container clone's removal on the Gateway engine (ADR 0271, docs/reference/gateway-engine.md#instancedestroy, docs/reference/instance-removal.md): what #4211 shipped, InstanceDestroyEngineFlow with one step `remove` running the executor's `instance.destroy` (apps/agent/crates/instance/src/destroy.rs). Every other removal is instance/destroy.mmd on Swamp.
-  %% Built, proof pending: a clone that owns private Routes withdraws them on the engine first, with the primitives of route/engine/destroy.mmd.
+  %% A clone that owns private Routes withdraws them on the engine first, with engine route.destroy's composition of host primitives (RouteWithdrawalSteps, route/engine/destroy.mmd) and no DNS grace.
   %% status: built
   %% command: instance:destroy
   %% kind: instance.destroy
@@ -9,10 +9,12 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane EN icon=workflow pill=engine tone=purple
   %% lane N icon=server pill=executor tone=amber
+  %% lane V icon=server pill=executor tone=amber
   participant CLI as CLI / MCP<br/>orbit · MCP tools
   participant GW as Gateway<br/>Laravel API
   participant EN as Engine<br/>Gateway and NATS
   participant N as app-dev Node<br/>executor
+  participant V as VPN Node<br/>executor
   CLI->>GW: instance:destroy 42<br/>--yes --force
   Note over GW: Validate, capture the set<br/>Instance 42 · task #5132
   %%> Same admission as instance/destroy.mmd: consent, captures, Schedule trigger removal, then the removal intent in one transaction that marks Instance 42 removing
@@ -24,20 +26,37 @@ sequenceDiagram
     %%> - development, `--force`, not the default name; a positive clone source that is not the Instance itself
     %%> - no `after_operation_id` (no wait for a create or completion) and no CI hold
     %%> - exactly one member, and it is this Instance, with `run_teardown: false`; the plan's Routes are an empty list
-    %%> - a member `route_id` or `additional_route_ids` only for private Routes with no LAN rule or Ingress edge, whose whole after-state the admission rendered (`route_engine`: each Node's Caddyfile, changed shared pools and DNS files without the Routes, with the digests of the files they replace); a PHP version whose pool empties refuses; each changed pool carries its rendered-from state; any order over the signer's 4 KB limit refuses; every VPN Node with a DNS change reports `dns.guarded_records` and each serving Node `route.withdraw_site`
+    %%> - a member `route_id` or `additional_route_ids` only for private Routes with no LAN rule or Ingress edge, whose whole after-state the admission rendered (`route_engine`: each Node's Caddyfile, changed shared pools and DNS files without the Routes) and whose files it captured (`route_guards`, RouteFileGuards::capture: the digests route.destroy's guards read, the Caddyfile it puts back after a failed pool, the pools' PHP versions before and after); a PHP version whose pool empties refuses, as does a shared pool with more scopes than the guard renders; an account or leaf outside the executor's shape refuses; any order over the signer's 4 KB limit refuses; every Node with a step reports the host primitives it runs (`file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read`)
     %%> - exactly one teardown entry, for this Instance, with no steps; no Processes, Schedules, database connections, database servers or SQLite files
     %%> - the saved identity is the signed contract: container and ACL `instance-42`, project `orbit-instances` or `orbit-instances-nested`, pool `orbit-instances`, mirror `/var/lib/orbit/instance-repositories/42.git`, firewall prefix `orbit:instance-42-`, the asleep marker, inner volume `inner-42` when present
-    %%> - else `EngineUnsupported`, and the whole removal runs on Swamp
+    %%> - with a Route: the clone's Node has an active `app-dev` role and each DNS Node an active `vpn` role (route.destroy's production gate, checked again at the bind); each Node with a step reports the host primitives it runs (`file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read` for pools or leaves); never `dns.publish_records`, `route.publish_site` or `route.withdraw_site`
+    %%> - else `EngineUnsupported`, and the whole removal runs on Swamp before any write
     Note over GW: Bind remove, take the lock<br/>commit, publish the start
     %%> The Gateway binds step `remove` (budget 600 s, resend 15 s) and the Instance's Operation lock in one transaction before it publishes the start
     %%> Cancel still works during order preparation, deadline scheduling and the Node consumer's setup; just before the first publish the Gateway checks cancel and records the first order's signed expiry under the same lock
     GW-->>CLI: 202 Accepted<br/>task #5132
     opt clone owns a Route
-      EN->>N: Withdraw the Route first<br/>route/engine/destroy steps
-      %%> `dns-node` (guarded `dns.publish_records`), then `withdraw-node` (`route.withdraw_site`) and `sibling-node` (a TLS probe of another Route on that Node), with no DNS grace (a destroyed name has no new target, as instance/destroy.mmd decides)
-      %%> Every step is receipt-bound like `remove`: a lost receipt resends the same step, the Node's journal answers its stored result, and the Instance stays fenced until a terminal receipt; a `blob.*` content failure comes before the journal, so it never ends a step
+      EN->>N: Read the account<br/>account.read
+      %%> `account-node` (a fresh read: no Node journal, no replay) and Gateway step `identity-node` (Gateway-local), only when the clone's Node has pools or leaves that change: an absent account refuses (`account.absent`) before any file changes
+      EN->>V: Write the DNS files<br/>file.read · config.apply
+      %%> Fresh reads on each VPN Node with a change: `dnsread-i-records` and `dnsread-i-catalog` (`file.read`, no journal, read again on a resend)
+      %%> Journaled writes: `dnsunlink-i-*` (`file.ensure` absent) only for a link in a file's place, then `dns-i`: `config.apply` of both files under the DNS lock, tested by dnsmasq, both DNS services restarted
+      %%> route.destroy's guard (main's): the read digest passes only as the admitted state, by the canonical `catalog` digest, the Gateway render (`catalog_file`) or main's Swamp form (`catalog_swamp`), or as the desired file; Swamp's writers now write every catalog in the canonical form, so a file they left passes, and one already desired is written byte for byte (0 changes); anything else refuses (`owned_revision_conflict`)
+      %%> No DNS grace: a destroyed name has no new target, as instance/destroy.mmd decides; the Caddyfile is read once every DNS write holds
+      EN->>N: Withdraw the sites<br/>config.apply · http.probe
+      %%> Fresh reads: `caddyread-node` and `poolread-node-i` (`file.read`); then Gateway-local step `guard-node`: a Caddyfile holding neither the admission render nor the desired one refuses (`owned_revision_conflict`), as a changed shared pool does
+      %%> Journaled writes: `caddyunlink-node` only for a link in the Caddyfile's place, which the guard passes; `withdraw-node`: `config.apply` of the Caddyfile under the publication lock, validated by Caddy and reloaded
+      %%> `poll-node`: the executor's local `http.probe` of Caddy's admin API until it names no withdrawn name, a fresh probe with no journal
+      %%> Journaled writes: `pools-node` converges the shared pools with the account's gid and home; a failed pool goes back, and any failed `pools-node` runs `caddyback-node`, which puts the Caddyfile captured at admission back, so the Route keeps serving
+      %%> Journaled writes: `leaf-node-i` and `leafhome-node-i` remove both leaf copies
+      Note over EN: Probe a sibling Route<br/>Gateway TLS · sibling-node
+      %%> Gateway-local: the Gateway's TLS handshake with another private Route on the Node, by its WireGuard address; with no other Route there, nothing to probe
+      %%> Any withdrawal step failing fails the Operation as before: `route.withdrawal_failed` at "Withdraw the Route"; `withdrawal_error_code` is main's code (RouteWithdrawalSteps::mainCode): `dns.check_failed`, `dns.restart_failed`, `dns.write_failed`, `dns.publish_busy`, `dns.publish_lock_invalid`, `dns.publish_lock_failed` for the DNS files; `route.pool_failed` for the pools; `route.withdraw_unverified` for the Caddy read-back; `caddy.publish_busy`, `route.publish_lock_invalid`, `route.publish_lock_failed` for the publication lock; `route.withdraw_failed` for the other site steps; `owned_revision_conflict` for a guard; the journal keeps the primitive's code
+      %%> Every journaled write is receipt-bound like `remove`: a lost receipt resends the same step, the Node's journal answers its stored result, and the Instance stays fenced until a terminal receipt; a `blob.*` content failure comes before the journal, so it never ends a step
+      %%> The fresh reads and probes (`file.read`, `account.read`, `http.probe`) keep no journal entry: a resend reads again, and its Gateway receipt is the evidence; the Gateway-local steps (`identity`, `guard`, `sibling`, `release`) run on the Gateway and never reach a Node
       %%> Admitted only when every Route is served by the clone's own Node; the removal takes every Node whose whole files it replaces, its DNS Nodes too, alone from admission (an exclusive hold, not a shared withdrawal slot), so a second removal there waits; a removal that waited and was promoted, or that shares its Nodes, runs on Swamp, which merges from the live files
       %%> A retry of a removal whose earlier run withdrew the Route (`route_withdrawn`) has none of these steps, as the Swamp run skips its withdraw
+      %%> An Operation bound before this release still has main's steps (`dns-node` on `dns.publish_records`, `withdraw-node` on `route.withdraw_site`): while one is pending or sent, the engine fails it first (Engine::retire), before any receipt, deadline or retry settles or resends it, so it is never signed or published again and `remove` never unlocks; it fails `route.withdrawal_failed`, the Operation fails at "Withdraw the Route", and the Route and the clone stay, so the destroy runs again on the composed steps; a step that already ended keeps its outcome, and a published `remove` ends the Operation by its own receipt or deadline, as on main
       Note over EN: Record the withdrawal<br/>free the Route Nodes
       %%> Gateway step `release`, as the Swamp run's release step: `route_withdrawn_at` on the removal, then every Route Node hold of the removal is freed and the waiting writes are woken; `route_hold_released` is true only when a hold row was freed; the Instance's own lock stays until the removal's receipt; a refused release never fails the removal, and its line (`route_hold_released`, `route_hold_release_status`) is in the result, also after a later container failure
       %%> `remove` waits for it; a failed withdrawal fails the Operation as `route.withdrawal_failed` at "Withdraw the Route" (removal step `route_target_clear`) before the container is touched
@@ -72,7 +91,7 @@ sequenceDiagram
     end
   else the engine does not admit it
     Note over GW: Start the Swamp run<br/>operation-instance-destroy
-    %%> The kind is not enabled, the Node lacks `instance.destroy`, `$KV.NODES` is unreadable, or the flow throws `EngineUnsupported`: the whole removal runs instance/destroy.mmd; an Operation never splits across engines
+    %%> The kind is not enabled, the Node lacks `instance.destroy`, `$KV.NODES` is unreadable, a Node with a Route step lacks a host primitive, or the flow throws `EngineUnsupported` (LAN rule, Ingress edge, emptied PHP version, missing render or digests, a Route on another Node, an inactive app-dev or vpn role, a shared or promoted hold): the whole removal runs instance/destroy.mmd; an Operation never splits across engines
   end
   loop every 2 s until terminal
     CLI->>GW: operation:show TASK

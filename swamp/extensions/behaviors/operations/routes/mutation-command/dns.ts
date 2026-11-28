@@ -72,7 +72,10 @@ function catalog(
                 maps[2][key],
                 maps.slice(3).map((row) => row[key]),
             );
-            if (value !== undefined) result[key] = value;
+            // A nested map the merge leaves empty, such as a requester's overrides after its last answer goes, is dropped as the
+            // Gateway's render omits it: an empty map answers nothing, so DNS answers are unchanged and only the bytes normalise.
+            // A top-level section stays, empty or not.
+            if (value !== undefined && (top || !(object(value) && Object.keys(value).length === 0))) result[key] = value;
         }
         return result;
     }
@@ -113,12 +116,33 @@ function withdrawRetired(
             if (name in keep || left[name] !== address) continue;
             delete left[name];
         }
-        if (Object.keys(left).length === 0 && !(key in wanted)) {
+        // A map left empty answers nothing, even one the desired state names (a withdrawal's after state keeps the requester
+        // with no answer): it goes, as the merge drops it and the Gateway's render omits it.
+        if (Object.keys(left).length === 0) {
             delete result[key];
         } else result[key] = left;
     }
     return { ...merged, overrides: result };
 }
+/**
+ * The catalog as the Gateway's canonical render (RouteFileGuards::catalogDigest): every object's keys in byte order, an empty array
+ * as an empty map, compact, unescaped, and one newline, as orbit_route_withdraw.canonical_catalog writes it. The bytes no longer
+ * depend on the order of the file merged into, so the engine's guard finds the admitted state; DNS answers are unchanged.
+ */
+export function canonicalCatalog(value: unknown): string {
+    const encode = (item: unknown): string => {
+        if (Array.isArray(item)) {
+            return item.length === 0 ? "{}" : `[${item.map(encode).join(",")}]`;
+        }
+        if (object(item)) {
+            const keys = Object.keys(item).sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+            return `{${keys.map((key) => `${JSON.stringify(key)}:${encode(item[key])}`).join(",")}}`;
+        }
+        return JSON.stringify(item);
+    };
+    return encode(value) + "\n";
+}
+
 export function mergeDns(
     before: { records: string; catalog: string },
     after: { records: string; catalog: string; retired?: unknown },
@@ -136,7 +160,7 @@ export function mergeDns(
     return {
         records: "# Managed by Orbit.\n" +
             [...values.values()].sort().join("\n") + "\n",
-        catalog: JSON.stringify(
+        catalog: canonicalCatalog(
             withdrawRetired(
                 catalog(
                     JSON.parse(before.catalog),
@@ -148,6 +172,6 @@ export function mergeDns(
                 desired,
                 after.retired,
             ),
-        ) + "\n",
+        ),
     };
 }
