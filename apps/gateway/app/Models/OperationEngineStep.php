@@ -20,6 +20,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property list<string> $after
  * @property bool $on_failure whether the step runs only after another step failed
  * @property bool $optional whether its Operation neither waits for the step nor fails by it
+ * @property string|null $success the receipt status that settles the fenced step, when not its action's own
  * @property string $status pending, sent, done, failed or skipped
  * @property int $sends
  * @property int $budget_ms
@@ -35,7 +36,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  */
 final class OperationEngineStep extends Model
 {
-    protected $fillable = ['operation_id', 'name', 'node_id', 'action', 'target', 'after', 'on_failure', 'optional', 'status', 'sends', 'budget_ms', 'resend_ms',
+    protected $fillable = ['operation_id', 'name', 'node_id', 'action', 'target', 'after', 'on_failure', 'optional', 'success', 'status', 'sends', 'budget_ms', 'resend_ms',
         'first_sent_ms', 'first_order_expires_ms', 'resend_at_ms', 'done_ms', 'output', 'error_code', 'error_detail', 'late'];
 
     /** @return BelongsTo<Operation, $this> */
