@@ -1486,10 +1486,14 @@ fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
         ]
     );
     assert!(
-        status[15..git - 2].iter().all(|part| part.contains('=')),
+        status[15..git - 3].iter().all(|part| part.contains('=')),
         "only the fixed environment: {status:?}"
     );
-    assert_eq!(status[git - 2], "/usr/bin/timeout");
+    // Under a budget `timeout` kills its whole group where it runs, inside the instance.
+    assert_eq!(
+        status[git - 3..git - 1],
+        ["/usr/bin/timeout", "--signal=KILL"]
+    );
     // The budget's remainder to the millisecond, so `timeout` stops the guest's Git at the deadline itself.
     assert!(
         status[git - 1]
@@ -1530,6 +1534,10 @@ fn at_refuses_bad_names_and_root_before_anything_runs() {
         json!({"instance": {"project": "a+b", "name": "instance-12"}, "user": "agent"}),
         json!({"instance": {"project": "a b", "name": "instance-12"}, "user": "agent"}),
         json!({"instance": {"project": "a/b", "name": "instance-12"}, "user": "agent"}),
+        // Unicode white space Incus refuses, and NUL, which no argument list carries.
+        json!({"instance": {"project": "a\u{a0}b", "name": "instance-12"}, "user": "agent"}),
+        json!({"instance": {"project": "a\u{2003}b", "name": "instance-12"}, "user": "agent"}),
+        json!({"instance": {"project": "a\u{0}b", "name": "instance-12"}, "user": "agent"}),
         json!(null),
         json!({"instance": {"project": "orbit-instances", "name": "a;b"}, "user": "agent"}),
         json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "root"}),
@@ -1602,6 +1610,22 @@ fn names_incus_admits_pass_and_reach_the_instance_query() {
             "a#b~c@d".to_owned(),
             "x",
             "/1.0/instances/x/state?project=a%23b~c%40d".to_owned(),
+        ),
+        // Incus 7.0.2 admits `:`, U+0001 and DEL in a project name.
+        (
+            "a:b".to_owned(),
+            "x",
+            "/1.0/instances/x/state?project=a%3Ab".to_owned(),
+        ),
+        (
+            "a\u{1}b".to_owned(),
+            "x",
+            "/1.0/instances/x/state?project=a%01b".to_owned(),
+        ),
+        (
+            "a\u{7f}b".to_owned(),
+            "x",
+            "/1.0/instances/x/state?project=a%7Fb".to_owned(),
         ),
     ] {
         let system = recording(&[("incus query", Some(0), r#"{"status": "Stopped"}"#, "")]);
@@ -1693,18 +1717,31 @@ fn the_budget_kills_the_process_group_at_its_deadline() {
     let mut system = s.system.clone();
     system.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
     let started = std::time::Instant::now();
-    // A child that would outlive the bound: the whole group goes at the deadline.
-    let ran = system.exec(
-        &[
-            "/bin/sh".to_owned(),
-            "-c".to_owned(),
-            "sleep 5 & sleep 5".to_owned(),
-        ],
-        &[],
-        &[],
+    // A descendant that ignores TERM and would outlive the bound: the whole group goes at the deadline, and the process
+    // itself is gone, not only the answer.
+    let pid_file = s.at("descendant.pid");
+    let script = format!(
+        "trap '' TERM; (trap '' TERM; exec sleep 30) & echo $! > {}; wait",
+        pid_file.display()
     );
+    let ran = system.exec(&["/bin/sh".to_owned(), "-c".to_owned(), script], &[], &[]);
     assert_eq!(code(ran), "git.read_timeout");
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    let pid = std::fs::read_to_string(&pid_file)
+        .expect("pid")
+        .trim()
+        .to_owned();
+    let gone = (0..200).any(|_| {
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let alive = state
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z'));
+        if alive {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        !alive
+    });
+    assert!(gone, "the descendant {pid} outlived the answer");
     // A read whose budget is spent answers the same code.
     let spent = s.system.targeted(None, Some(1)).expect("budget");
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2073,8 +2110,8 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
         "%y%Y".to_owned()
     ]));
     assert!(
-        probe[..probe.len() - 8].ends_with(&["/usr/bin/env".to_owned(), "-i".to_owned()])
-            && probe[probe.len() - 8] == "/usr/bin/timeout",
+        probe[..probe.len() - 9].ends_with(&["/usr/bin/env".to_owned(), "-i".to_owned()])
+            && probe[probe.len() - 9..probe.len() - 7] == ["/usr/bin/timeout", "--signal=KILL"],
         "find takes no environment and runs under the bound: {probe:?}"
     );
 
@@ -2236,4 +2273,85 @@ fn history_lists_share_the_bound_in_query_order_and_a_linked_work_tree_root_is_a
         )),
         "git.read_failed"
     );
+}
+
+#[test]
+fn a_repository_below_a_file_or_through_a_link_loop_is_missing_as_on_the_base() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let file = s.at("main.bundle");
+    bundle_ensure(&s.system, &bundle_input(&tree, &file, &[])).expect("bundle");
+    std::fs::write(s.at("plain"), "x").expect("file");
+    std::os::unix::fs::symlink(s.at("loop-b"), s.at("loop-a")).expect("link");
+    std::os::unix::fs::symlink(s.at("loop-a"), s.at("loop-b")).expect("link");
+    for repository in [s.at("plain").join("r.git"), s.at("loop-a")] {
+        let input = |reference: &str, create: bool| {
+            json!({"repository": repository.display().to_string(), "ref": reference, "into": "refs/heads/main",
+                "create": create, "source": {"bundle": {"path": file.display().to_string()}}})
+        };
+        assert_eq!(
+            code(fetch(&s.system, &input("refs/heads/main", false))),
+            "git.repository_missing",
+            "{repository:?}"
+        );
+        let fetched =
+            fetch(&s.system, &input("refs/heads/gone", true)).expect("a source without the ref");
+        assert_eq!((fetched.commit, fetched.changes), (None, 0));
+    }
+}
+
+#[test]
+fn a_refused_key_that_moves_the_top_still_refuses_as_itself() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    std::fs::create_dir(s.at("elsewhere")).expect("folder");
+    git(
+        &tree,
+        &[
+            "config",
+            "core.worktree",
+            s.at("elsewhere").to_str().expect("path"),
+        ],
+    );
+    let tree = tree.display().to_string();
+    assert_eq!(
+        code(worktree_read(&s.system, &json!({"worktree": tree}))),
+        "git.repository_refused"
+    );
+    assert_eq!(
+        code(history_read(
+            &s.system,
+            &json!({"repository": tree, "budget_ms": 10_000, "queries": [{"holds": []}]})
+        )),
+        "git.repository_refused"
+    );
+    assert_eq!(
+        code(ref_ensure(
+            &s.system,
+            &json!({"repository": tree, "ref": "refs/heads/x", "state": "absent", "expect": null})
+        )),
+        "git.repository_refused"
+    );
+}
+
+#[test]
+fn a_folder_whose_name_ends_in_a_space_is_its_own_top() {
+    let s = scratch();
+    let tree = s.at("work ");
+    std::fs::create_dir(&tree).expect("work");
+    git(&tree, &["init", "--quiet"]);
+    std::fs::write(tree.join("a.txt"), "a\n").expect("file");
+    git(&tree, &["add", "a.txt"]);
+    git(&tree, &["commit", "--quiet", "-m", "a"]);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    let name = tree.display().to_string();
+    let read =
+        serde_json::to_value(worktree_read(&s.system, &json!({"worktree": name})).expect("read"))
+            .expect("json");
+    assert_eq!(read["head"], json!(head));
+    let history = history(&s, &tree, &json!([{"holds": [head]}])).expect("history");
+    assert_eq!(history["answers"][0], json!([head]));
+    let ensured = ref_ensure(&s.system, &json!({"repository": name, "ref": "refs/heads/kept", "state": "present", "commit": head, "expect": null}))
+        .expect("ref");
+    assert_eq!(ensured.changes, 1);
 }

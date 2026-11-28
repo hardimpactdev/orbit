@@ -43,6 +43,10 @@ const INCUS: &str = "/usr/bin/incus";
 const RUNUSER: &str = "/usr/sbin/runuser";
 const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
+/// `timeout`'s signal under a budget: it goes to `timeout`'s whole process group where the work runs.
+const KILL: &str = "--signal=KILL";
+/// How long the Node waits past the deadline for `incus exec` to end once the guest's own `timeout` has killed its group.
+const GUEST_GRACE: Duration = Duration::from_secs(2);
 /// A local call's bound; a remote call has its own.
 const LOCAL_SECONDS: u32 = 60;
 const REMOTE_SECONDS: u32 = 120;
@@ -133,14 +137,17 @@ pub(crate) struct Guest {
     user: String,
 }
 
-/// An Incus project name as Incus admits it (`IsAPIName` and the project rules): 1 to 64 bytes that start and end with an
-/// ASCII letter or digit, with no white space, no `_`, no quote or backquote, and none of `$ ? & + * /`.
+/// An Incus project name as Incus 7.0.2 admits it (`IsAPIName` and `projectValidateName`): at most 64 bytes that start
+/// and end with an ASCII letter or digit, with no Unicode white space (so no U+00A0 or U+2003), no `_`, and none of
+/// `$ ? & + * /`, quote or backquote. Any other byte passes as Incus lets it, `:`, U+0001 and DEL included. NUL alone is refused for
+/// another reason: an argument list cannot carry it.
 fn project_name(value: &str) -> bool {
     let edge = |byte: Option<u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric());
     value.len() <= 64
         && edge(value.bytes().next())
         && edge(value.bytes().last())
-        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !value.contains('\0')
+        && !value.chars().any(char::is_whitespace)
         && !value.contains(['_', '$', '?', '&', '+', '"', '\'', '`', '*', '/'])
 }
 
@@ -351,12 +358,13 @@ impl NodeSystem {
         // Discovery stops at the named folder, so a path that is no repository never resolves to one above it.
         let ceiling = at.parent().unwrap_or(at).display().to_string();
         let bound = self.bound(seconds)?;
-        let mut git: Vec<String> = vec![
-            TIMEOUT.to_owned(),
-            bound,
-            GIT.to_owned(),
-            "--no-optional-locks".to_owned(),
-        ];
+        let mut git: Vec<String> = vec![TIMEOUT.to_owned()];
+        // Under a budget `timeout` kills, so no descendant in its process group, such as a filter the repository's own
+        // configuration starts inside an instance, ignores the stop.
+        if self.deadline.is_some() {
+            git.push(KILL.to_owned());
+        }
+        git.extend([bound, GIT.to_owned(), "--no-optional-locks".to_owned()]);
         for setting in FIXED
             .iter()
             .map(|setting| (*setting).to_owned())
@@ -422,12 +430,16 @@ impl NodeSystem {
         ))
     }
 
-    /// Under a budget, `timeout`'s own exit (124) is the deadline, and a call that ends after the deadline answers nothing.
+    /// Under a budget, `timeout`'s own exits (124, or 137 when its group is killed with it) are the deadline, and a call
+    /// that ends after the deadline answers nothing.
     fn expired(&self, ran: Ran) -> Result<Ran, Failure> {
         match self.deadline {
-            Some(deadline) if ran.code == Some(124) || Instant::now() >= deadline => Err(
-                Failure::new("git.read_timeout", "stopped at the order's budget"),
-            ),
+            Some(deadline) if matches!(ran.code, Some(124 | 137)) || Instant::now() >= deadline => {
+                Err(Failure::new(
+                    "git.read_timeout",
+                    "stopped at the order's budget",
+                ))
+            }
             _ => Ok(ran),
         }
     }
@@ -489,6 +501,7 @@ impl NodeSystem {
             Path::new("/"),
             [
                 TIMEOUT,
+                KILL,
                 &bound,
                 FIND,
                 &path.display().to_string(),
@@ -511,9 +524,29 @@ impl NodeSystem {
                 },
                 !matches!(followed, b'N' | b'L'),
             )),
-            (Some(1), _) if ran.stderr.contains("No such file") => Ok((Entry::Missing, false)),
+            // As on the Node: a path below a file, or through a link loop, holds nothing.
+            (Some(1), _)
+                if [
+                    "No such file",
+                    "Not a directory",
+                    "Too many levels of symbolic links",
+                ]
+                .iter()
+                .any(|reason| ran.stderr.contains(reason)) =>
+            {
+                Ok((Entry::Missing, false))
+            }
             _ => Err(Failure::new(code, format!("find: {}", ran.stderr.trim()))),
         }
+    }
+
+    /// Whether a path resolves, following links, to anything, as `Path::exists` answers it on the Node: a path below a regular
+    /// file, a dangling link or a link loop does not.
+    pub(crate) fn exists(&self, code: &'static str, path: &Path) -> Result<bool, Failure> {
+        if self.guest.is_none() {
+            return Ok(path.exists());
+        }
+        Ok(self.probe(code, path)?.1)
     }
 
     /// Inside an instance, whether a Git folder holds a `sharedindex.*` file, read by the guest's `find` alone.
@@ -530,6 +563,7 @@ impl NodeSystem {
             Path::new("/"),
             [
                 TIMEOUT,
+                KILL,
                 &bound,
                 FIND,
                 &folder.display().to_string(),
@@ -571,6 +605,7 @@ impl NodeSystem {
             Path::new("/"),
             [
                 TIMEOUT,
+                KILL,
                 &bound,
                 FIND,
                 &top,
@@ -674,6 +709,14 @@ impl NodeSystem {
             }
         };
         let Some(status) = status else {
+            // Killing the `incus exec` client stops nothing inside the instance: there the guest's own `timeout`, bound to
+            // the same deadline, kills its group. So the answer waits, for a short grace, until the exec has ended with it.
+            if program == INCUS && self.guest.is_some() {
+                let until = Instant::now() + GUEST_GRACE;
+                while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
             if let Ok(group) = libc::pid_t::try_from(child.id()) {
                 // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
@@ -948,46 +991,49 @@ pub(crate) fn require_repository(
     at: &Path,
     kind: Kind,
 ) -> Result<(), Failure> {
+    // The refused keys are read before the top is compared, so a key such as `core.worktree`, which moves the top, still
+    // refuses as itself. A non-root user in its own instance runs Git under the repository's own configuration, as Git
+    // there always does: the refused keys protect root on the Node.
+    if !system.in_guest() {
+        refuse_configuration(system, code, at)?;
+    }
     let work_tree = kind == Kind::WorkTree;
-    let flag = if work_tree {
-        "--show-toplevel"
-    } else {
-        "--absolute-git-dir"
-    };
-    let top = PathBuf::from(system.text(code, at, &["rev-parse", flag])?.trim());
-    // Inside an instance the guest's Git resolves the path; a named path that is a link reads as another folder and refuses.
-    let named = if system.in_guest() {
-        at.to_path_buf()
-    } else {
-        std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?
-    };
     let bare = !work_tree
         && system
             .text(code, at, &["rev-parse", "--is-bare-repository"])?
             .trim()
             == "true";
     // A work tree, a linked work tree's root included, is its own top; a bare repository is its own Git folder.
-    let top = if work_tree || bare {
-        top
+    let flag = if bare {
+        "--absolute-git-dir"
     } else {
-        PathBuf::from(
-            system
-                .text(code, at, &["rev-parse", "--show-toplevel"])?
-                .trim(),
-        )
+        "--show-toplevel"
     };
-    let held = top == named;
-    if !held {
+    let top = line_path(&system.bytes(code, at, &["rev-parse", flag])?);
+    // Inside an instance the guest's Git resolves the path; a named path that is a link reads as another folder and refuses.
+    let named = if system.in_guest() {
+        at.to_path_buf()
+    } else {
+        std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?
+    };
+    // Paths compare as their exact bytes: a folder whose name ends in a space is its own top.
+    if top.as_os_str().as_encoded_bytes() != named.as_os_str().as_encoded_bytes() {
         return Err(Failure::new(
             code,
             format!("{} is not a repository's own folder", at.display()),
         ));
     }
-    // A non-root user in its own instance runs Git under the repository's own configuration, as Git there always does: the
-    // refused keys protect root on the Node.
-    if system.in_guest() {
-        return Ok(());
-    }
+    Ok(())
+}
+
+/// A path Git printed on one line: only its line terminator is dropped, every other byte is kept.
+pub(crate) fn line_path(printed: &[u8]) -> PathBuf {
+    let printed = printed.strip_suffix(b"\n").unwrap_or(printed);
+    PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(printed))
+}
+
+/// Refuses (`git.repository_refused`) a repository whose own configuration sets a refused key.
+fn refuse_configuration(system: &NodeSystem, code: &'static str, at: &Path) -> Result<(), Failure> {
     let listed = system.bytes(
         code,
         at,

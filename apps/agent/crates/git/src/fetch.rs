@@ -153,8 +153,8 @@ fn converge(
     into: &str,
     missing: Missing,
 ) -> Result<Fetched, Failure> {
-    // As `Path::exists`: a link is followed, so a dangling one is a missing repository.
-    let exists = system.probe(CODE, repository)?.1;
+    // As `Path::exists`: a link is followed, so a dangling one, a loop or a path below a file is a missing repository.
+    let exists = system.exists(CODE, repository)?;
     if !exists && missing == Missing::Refuse {
         return Err(Failure::new(
             "git.repository_missing",

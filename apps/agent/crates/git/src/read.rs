@@ -233,11 +233,12 @@ fn named(paths: &[&[u8]]) -> Result<Vec<String>, Failure> {
 /// file's header and extensions in Rust, so the check runs no Git command that could touch the repository. A missing index
 /// is not split, and on the Node a leftover `sharedindex.*` file beside an ordinary index does not count.
 fn split_index(system: &NodeSystem, tree: &Path) -> Result<bool, Failure> {
-    let folder = system.text(CODE, tree, &["rev-parse", "--absolute-git-dir"])?;
+    let folder =
+        crate::line_path(&system.bytes(CODE, tree, &["rev-parse", "--absolute-git-dir"])?);
     if system.in_guest() {
         // The guest's index is not on the Node's disk, and any Git command that reads a split index freshens the shared
         // one. So inside an instance a `sharedindex.*` file in the Git folder refuses, found by `find` alone.
-        return system.shared_index(CODE, Path::new(folder.trim()));
+        return system.shared_index(CODE, &folder);
     }
     let hash = match system
         .text(CODE, tree, &["rev-parse", "--show-object-format"])?
@@ -246,7 +247,7 @@ fn split_index(system: &NodeSystem, tree: &Path) -> Result<bool, Failure> {
         "sha256" => 32,
         _ => 20,
     };
-    match std::fs::read(Path::new(folder.trim()).join("index")) {
+    match std::fs::read(folder.join("index")) {
         Ok(index) => linked(&index, hash)
             .ok_or_else(|| Failure::new(CODE, "the index file cannot be parsed")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
