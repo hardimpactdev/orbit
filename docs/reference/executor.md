@@ -371,7 +371,9 @@ Before anything changes, the account must have search on the system root and eve
 
 A root it cannot reach, such as one below its own `0600` folder, changes nothing and answers one skip with reason `unreachable`, as `find` and `setfacl` run as it change nothing there. A typed skip, not a failure, so the caller refuses on the count as for every other skip.
 
-The walk lists a folder only when that account, with its primary and supplementary groups, may read it and may search it after the change. Read and search are checked on their own, each in the kernel's order: owner, named user, then the owning and named groups, where any matching group that holds the bit under the mask grants it, then other. So a foreign folder it reads through one group and searches through another is walked.
+The walk lists a folder only when that account, with its primary and supplementary groups, may read it and may search it after the change.
+
+Read and search are checked on their own, each as the kernel's `acl_permission_check` decides it for an account without capabilities. The owner gets the owner bits. A list whose mask, the mode's group bits, is empty is not read: the owning group's bits, or else other's, decide, so `user:orbit:--x` under `mask::---` grants nothing and `other::--x` grants search. Otherwise the order is named user, then the owning and named groups, where any matching group that holds the bit under the mask grants it, then other. So a foreign folder it reads through one group and searches through another is walked.
 
 A folder it cannot open, such as a foreign `0700` folder or its own `0000` or `0111` folder, may itself change, and is reported with reason `inaccessible`; nothing below it changes. Where the account is not in a changed path's group, the access write clears setgid, as the kernel does for that account, so `2644` becomes `0644` and `2755` becomes `0755`. Without `owner`, a privileged order such as passage changes any path and keeps setgid.
 

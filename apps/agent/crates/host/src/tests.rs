@@ -1736,6 +1736,24 @@ fn acl_ensure_owner_guard_reads_the_mode_of_an_ancestor_without_acls() {
 }
 
 #[test]
+fn acl_ensure_owner_guard_searches_as_the_kernel_does_under_an_empty_mask() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    reachable_root(&fake);
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "other"});
+    // 0701 with `user:other:--x` and `mask::---`: the empty group bits make the kernel check the mode, and `other` searches.
+    put(&fake, "/srv", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 1), (4, NONE, 0), (0x10, NONE, 0), (0x20, NONE, 1)]);
+    assert_eq!(mode_of(&fake, "/srv"), 0o701);
+    let held = acl_ensure(&fake, &input).expect("answered");
+    assert_eq!((held.skipped_unreachable, held.skipped_foreign_owner), (0, 6), "the root is reached");
+    // The control: `mask::r--` makes the kernel read the list, and the masked named entry denies search.
+    put(&fake, "/srv", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 1), (4, NONE, 0), (0x10, NONE, 4), (0x20, NONE, 1)]);
+    assert_eq!(mode_of(&fake, "/srv"), 0o741);
+    let held = acl_ensure(&fake, &input).expect("answered");
+    assert_eq!((held.changes, held.skipped_unreachable, held.skipped_foreign_owner), (0, 1, 0));
+}
+
+#[test]
 fn acl_ensure_tree_walks_a_large_tree_in_bounded_time() {
     let fake = Fake::new();
     for folder in 0..40 {

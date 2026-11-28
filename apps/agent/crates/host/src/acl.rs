@@ -193,11 +193,18 @@ struct Account {
 }
 
 impl Account {
-    /// Whether the kernel's access check grants the account `need` on a path of `stat` whose access list is `list`.
+    /// Whether the kernel's access check grants the account `need` on a path of `stat` whose access list is `list`, as
+    /// `acl_permission_check` in the kernel's `fs/namei.c` decides it for an account without capabilities.
     fn may(&self, list: &List, stat: &Stat, need: u16) -> bool {
         let held = |perm: u16| perm & need == need;
+        let mode = |shift: u32| u16::try_from((stat.st_mode >> shift) & 7).unwrap_or(0);
         if self.uid == stat.st_uid {
-            return list.get(USER_OBJ, UNDEFINED).is_some_and(held);
+            return held(mode(6));
+        }
+        // The kernel reads the list only when the mode's group bits, the mask, are not empty; else the mode alone decides,
+        // so with `mask::---` a named entry counts for nothing and `other` still grants.
+        if list.mask().is_none() || mode(3) == 0 {
+            return held(if self.groups.contains(&stat.st_gid) { mode(3) } else { mode(0) });
         }
         let mask = list.mask().unwrap_or(7);
         if let Some(perm) = list.get(USER, self.uid) {
