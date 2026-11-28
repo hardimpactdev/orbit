@@ -425,7 +425,7 @@ An executor reports it in its actions from agent 0.39.0, so the Gateway admits a
 
 1. `GET /1.0/instances/<name>?project=<project>` answers the status and the configuration.
 2. `GET /1.0/instances/<name>/snapshots?project=<project>` lists the snapshot URLs.
-3. `GET /1.0/instances/<name>/snapshots/<snapshot>?project=<project>` answers each snapshot's creation time, one snapshot at a time. The name goes back percent-encoded.
+3. `GET /1.0/instances/<name>/snapshots/<snapshot>?project=<project>` answers each snapshot's creation time, one snapshot at a time. Incus unescapes the name in this path twice, so the read percent-encodes it twice, and the answer must name the same snapshot.
 
 A recursive read would carry every snapshot's configuration in one answer. That answer grows with the snapshot history past the 4 MB the client reads from Incus, while the read keeps only names and times. One snapshot whose own answer passes 4 MB still fails.
 

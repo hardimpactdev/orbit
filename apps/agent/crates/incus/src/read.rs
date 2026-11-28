@@ -97,7 +97,9 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
     };
     let mut snapshots = Vec::with_capacity(names.len());
     for name in names {
-        let one = format!("{prefix}{}?project={}", encode(&name), input.project);
+        // Incus unescapes the snapshot name in the path twice (its router, then the handler), so the name is encoded twice:
+        // `seed%41` goes as `seed%252541`, which a single encoding would turn into `seedA`. The answer must name it back.
+        let one = format!("{prefix}{}?project={}", encode(&encode(&name)), input.project);
         let created_at = match incus.request("GET", &one, None)? {
             Answer::Sync(snapshot) if snapshot.get("name").and_then(Value::as_str) != Some(name.as_str()) => {
                 return Err(malformed(&one, "another snapshot's name"))
