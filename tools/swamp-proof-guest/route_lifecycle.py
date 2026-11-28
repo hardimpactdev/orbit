@@ -102,9 +102,8 @@ class RouteLane(CloneLane):
             raise ProofInfrastructure(f'the guest helper {args[0]} answered no JSON (exit {result.returncode})') from None
 
     def set_dns(self, enabled, host=True):
-        """The VPN Node's DNS work: `dns` for a clone's Route steps and route.update, and `host` for route.destroy's reads and
-        writes. Without `host` it reports only what an executor before the primitives did."""
-        host = enabled and host
+        """The VPN Node's DNS work: `dns` for every Route kind's guarded dns.publish_records, and `host` for the catalogue
+        primitives. Each family is switched on its own."""
         if self.dns != (enabled, host):
             self.put('gateway', '/etc/orbit/executor/enabled', ('dns\n' if enabled else '') + ('host\n' if host else '') + 'proof\n')
             self.guest('gateway', 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
@@ -262,8 +261,8 @@ class RouteLane(CloneLane):
                 and (fault is None or (fault == 'feature') == (via == 'swamp')), 'invalid route destroy case')
         route, domain = self.routes_made[name]['route'], self.routes_made[name]['domain']
         sibling_before = self.healthy(sibling)
-        # A Swamp case either lacks the DNS work (dns family off) or keeps `dns` and lacks only the host primitives (`feature`).
-        self.set_dns(via == 'engine' or fault == 'feature', host=via == 'engine')
+        # A Swamp case lacks the DNS work: the dns family off, with the host primitives kept for `feature`.
+        self.set_dns(via == 'engine', host=via == 'engine' or fault == 'feature')
         scope = self.routes_made[name]['scope']
         before = self.state(domain, scope)
         require(self.present(before), f'Route {domain} is not live before its removal')
@@ -304,9 +303,9 @@ class RouteLane(CloneLane):
         if via == 'engine':
             # A failure step (`caddyback-<node>`, the Caddyfile put back after a pool failure) runs only after a failure.
             steps = {step['name']: step for step in summary['steps'] if not step['on_failure']}
-            require(all(step['status'] == 'done' for step in steps.values()) and {'dnsread-0-records', 'dnsread-0-catalog', 'dns-0', 'grace', f'caddyread-{self.node_id}',
-                    f'guard-{self.node_id}', f'withdraw-{self.node_id}', f'poll-{self.node_id}', f'sibling-{self.node_id}'} <= set(steps),
-                    f'route.destroy {operation} did not finish its engine steps')
+            require(all(step['status'] == 'done' for step in steps.values()) and {'dns-0', 'grace', f'caddyread-{self.node_id}',
+                    f'guard-{self.node_id}', f'withdraw-{self.node_id}', f'poll-{self.node_id}', f'sibling-{self.node_id}'} <= set(steps)
+                    and steps['dns-0']['action'] == 'dns.publish_records', f'route.destroy {operation} did not finish its engine steps')
             # From the last DNS receipt to the real withdrawal dispatch, the Caddyfile write; the read before it waits the grace too.
             last_dns = max(step['done_ms'] for name, step in steps.items() if name.startswith('dns-'))
             grace_ms = steps[f'withdraw-{self.node_id}']['first_sent_ms'] - last_dns
@@ -426,11 +425,11 @@ class RouteLane(CloneLane):
         return {'args': answer['args'], 'rc': answer['rc'], 'secs': answer['secs'], 'operation': data.get('id'), 'status': data.get('status')}
 
     def without_feature(self, path, key):
-        """The VPN Node reports dns.publish_records but not the host primitives (an executor before them): admission must take the
-        whole removal to Swamp."""
-        report = self.set_dns(True, host=False)
-        require('dns.publish_records' in report['actions'] and 'file.read' not in report['actions'] and 'config.apply' not in report['actions'],
-                'the VPN Node report still lists the host primitives')
+        """The VPN Node reports the host primitives but not the guarded dns.publish_records the DNS step needs: admission must take
+        the whole removal to Swamp."""
+        report = self.set_dns(False, host=True)
+        require('dns.publish_records' not in report['actions'] and 'file.read' in report['actions'] and 'config.apply' in report['actions'],
+                'the VPN Node report still lists dns.publish_records')
         return self.admitted('DELETE', path, {}, key), None, report
 
     def served_names(self, withdrawn):
@@ -630,9 +629,9 @@ print("\\n".join(sorted(names)))'''
             # route.destroy's composition without the grace: the reads, guards, DNS and Caddyfile writes and the poll, then the release.
             steps = {step['name']: step for step in summary['steps'] if not step['on_failure']}
             require(all(step['status'] == 'done' for step in steps.values())
-                    and {'dnsread-0-records', 'dnsread-0-catalog', 'dns-0', f'caddyread-{self.node_id}', f'guard-{self.node_id}', f'withdraw-{self.node_id}',
+                    and {'dns-0', f'caddyread-{self.node_id}', f'guard-{self.node_id}', f'withdraw-{self.node_id}',
                          f'poll-{self.node_id}', f'sibling-{self.node_id}', 'release', 'remove'} <= set(steps) and 'grace' not in steps
-                    and all(step['action'] not in ('route.withdraw_site', 'dns.publish_records') for step in steps.values()),
+                    and steps['dns-0']['action'] == 'dns.publish_records' and all(step['action'] != 'route.withdraw_site' for step in steps.values()),
                     f'Destroy {operation} did not run the Route withdrawal on host primitives before the signed removal')
             require(steps['remove']['first_sent_ms'] >= steps[f'withdraw-{self.node_id}']['done_ms'], f'Destroy {operation} removed the container before the withdrawal')
             result['journal'] = self.engine_receipts(summary, operation)
