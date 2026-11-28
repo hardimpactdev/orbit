@@ -49,6 +49,14 @@ pub(crate) fn read(dest: &Path) -> std::io::Result<Option<(Vec<u8>, Ids)>> {
 
 /// [`read`] with the identity of the file it read: owner, mode and identity come from the opened file, not its name.
 pub(crate) fn read_held(dest: &Path) -> std::io::Result<Option<(Vec<u8>, Ids, Identity)>> {
+    Ok(read_linked(dest)?.map(|(content, ids, identity, _)| (content, ids, identity)))
+}
+
+/// A plain file's bytes, owner and mode, identity, and count of hard links.
+pub(crate) type Linked = (Vec<u8>, Ids, Identity, u64);
+
+/// [`read_held`] with the opened file's count of hard links.
+pub(crate) fn read_linked(dest: &Path) -> std::io::Result<Option<Linked>> {
     let meta = match fs::symlink_metadata(dest) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -64,7 +72,12 @@ pub(crate) fn read_held(dest: &Path) -> std::io::Result<Option<(Vec<u8>, Ids, Id
     }
     let mut content = Vec::new();
     stream.read_to_end(&mut content)?;
-    Ok(Some((content, Ids { uid: held.uid(), gid: held.gid(), mode: held.mode() & 0o7777 }, (held.dev(), held.ino()))))
+    Ok(Some((content, Ids { uid: held.uid(), gid: held.gid(), mode: held.mode() & 0o7777 }, (held.dev(), held.ino()), held.nlink())))
+}
+
+/// Makes the rename of a file beside `dest` durable: syncs the folder that holds it.
+pub(crate) fn sync_parent(dest: &Path) -> std::io::Result<()> {
+    File::open(dest.parent().unwrap_or_else(|| Path::new("/")))?.sync_all()
 }
 
 /// Writes a file only when its bytes differ, and repairs owner and mode on an unchanged one. Answers whether it changed.

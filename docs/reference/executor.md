@@ -129,7 +129,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `ufw.ensure_rule` | One ufw rule, port or route | Built for port rules; route rules planned | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `file.ensure` | One file, folder or link: content from a blob or from another plain file on the same host, owner, mode, an optional digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy` and `instance.clear_base` |
-| `file.line.ensure` | One line or one marked block of lines in a file | Planned | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
+| `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
 | `file.read` | The digest, type, owner and mode of one path, read only; never its content | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `json.ensure` | Keys of one JSON file | Planned | The JSON merges of `instance.prepare` |
@@ -226,6 +226,7 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | Primitive | Input | Work |
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; and `scope` `path` (the default) or `tree` | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}` as output. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
@@ -257,6 +258,42 @@ The input is exactly `{"user": "<name>"}`, and the name must be a plain user nam
 `getent` is a command, but a fixed one chosen in the Rust code, as `setfacl` is for `posix.acl.ensure` and `update-ca-certificates` for `ca.trust.ensure`. The order supplies only the checked name, as one separate argument after `--` and the database. So `account.read` stays within the [five conditions](#what-a-primitive-may-be): one account, no Orbit name or path, the name from the Gateway, read-only, and typed input with no command from the order.
 
 An executor reports `account.read` in its actions from agent 0.37.0, so the Gateway admits a flow that reads an account only on Nodes that report it.
+
+#### One line of a file
+
+`file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. Every other byte stays as it was: the other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
+
+| Input | Present | Absent |
+| --- | --- | --- |
+| `line` | Appends the exact line unless a line equals it | Removes every line that equals it |
+| `line` and `key` | The one line whose first field is `key` becomes `line`, keeping its line ending; with no such line, `line` is appended | Refused |
+| `key` alone | Refused | Removes every line whose first field is `key` |
+| `block`: `begin`, `end` and `lines` | Replaces the lines from `begin` to `end` with `begin`, `lines` and `end`; with no markers, the block is appended | `begin` and `end` only: removes the block from `begin` to `end` |
+
+A line's first field is its bytes after any leading spaces and tabs, up to the next space or tab, such as `127.0.1.1` in `/etc/hosts` or `hosts:` in `/etc/nsswitch.conf`. With a key, the line's own first field must be the key. Lines and markers match whole lines, byte for byte, without the `\n`. Appended lines each end with `\n`. A last line without one gains it first, so it stays its own line. The end marker of a replaced block keeps the ending it had.
+
+Every value is one line: a `\n`, `\r` or NUL refuses. The line, key and markers must not be empty, the markers must differ, and no line of a block may be a marker. An unknown field or any other combination refuses `host.input_invalid`. Content outside UTF-8 stays byte for byte.
+
+It refuses before any write:
+
+- `file.line_ambiguous`: two lines with the key for a present `line` and `key`. Also markers that do not make exactly one block: a marker named twice, a begin marker without an end marker or the reverse, or the end before the begin.
+- `file.line_link`: a link at the path. The file opens with `O_NOFOLLOW`, so a link swapped in later fails too.
+- `file.line_not_file`: a folder or anything else that is not a plain file.
+- `file.line_shared`: a file with more than one hard link. The new file moves in place of the old one, so the other names would keep the old bytes.
+- `file.line_missing`: a missing file for `present`. For `absent`, a missing file holds no line and answers `0`.
+- `owned_revision_conflict`: `from_sha256`, as for `file.ensure`. The live file must hold that digest or already the result. The file must also still hold the bytes, owner, mode and inode it was read with when its replacement is ready.
+
+It uses `file.ensure`'s write. The new bytes go to a file it creates beside the old one, with the old owner and mode, synced and moved in place. It then syncs the folder and reads the file back through `O_NOFOLLOW`: the bytes, owner and mode it wrote, and one link. Any failed read, write, sync or read-back answers `file.line_failed`. The new file carries no extended attribute of the old one, such as an access list.
+
+It meets the [five conditions](#what-a-primitive-may-be):
+
+- One resource: one line or one marked block of one file.
+- No Orbit concept: the Rust code holds no path, marker or line.
+- Explicit input: the Gateway sends the path, the line, key or markers, and the content.
+- Desired state: it reads the file, changes only the named line or block, reads it back, and a repeat answers `0`.
+- Typed input: it runs no command.
+
+It joins the host family and the Gateway's signable actions. No flow sends it yet. The Gateway admits it only on Nodes that report it.
 
 #### The Conn Server primitives
 

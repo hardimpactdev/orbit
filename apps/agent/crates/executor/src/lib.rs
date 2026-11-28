@@ -152,7 +152,7 @@ impl Run for Families {
             Action::TlsEnsureCsr | Action::RoutePublishSite | Action::RouteWithdrawSite => route(order),
             Action::DnsPublishRecords => dns(order),
             Action::FileEnsure | Action::DotenvEnsure | Action::PosixAclEnsure | Action::CaTrustEnsure | Action::SystemdUnitEnsure
-            | Action::ConfigApply | Action::HttpProbe | Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue => host(order),
+            | Action::ConfigApply | Action::HttpProbe | Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue | Action::FileLineEnsure => host(order),
             Action::FileRead | Action::AccountRead => host_read(order),
             Action::GitFetch | Action::GitCheckout | Action::GitRefEnsure | Action::GitWorktreeRead => git(order),
             Action::IncusInstanceEnsure | Action::IncusAclEnsure | Action::IncusDeviceEnsure | Action::IncusVolumeEnsure => incus(order),
@@ -375,6 +375,7 @@ fn host(order: &VerifiedOrder) -> Outcome {
     let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
     let primitive: fn(&orbit_executor_host::NodeSystem, &serde_json::Value) -> Result<u32, orbit_executor_host::Failure> = match order.action() {
         Action::FileEnsure => orbit_executor_host::file_ensure,
+        Action::FileLineEnsure => orbit_executor_host::line_ensure,
         Action::DotenvEnsure => orbit_executor_host::dotenv_ensure,
         Action::CaTrustEnsure => orbit_executor_host::trust_ensure,
         Action::SystemdUnitEnsure => orbit_executor_host::unit_ensure,

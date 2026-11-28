@@ -1,0 +1,214 @@
+use std::fs;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::Path;
+
+use serde_json::json;
+
+use super::*;
+
+/// A scratch root and nothing else: `file.line.ensure` runs no command and reads no blob, so each would fail.
+struct Root(tempfile::TempDir);
+
+impl System for Root {
+    fn root(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn run(&self, _: u32, argv: &[String]) -> Result<String, String> {
+        Err(format!("file.line.ensure ran {argv:?}"))
+    }
+
+    fn status(&self, _: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+        Err(format!("file.line.ensure ran {argv:?}"))
+    }
+
+    fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        Err(format!("file.line.ensure read blob {sha256}"))
+    }
+}
+
+const HOSTS: &str = "127.0.0.1\tlocalhost\n  ::1   localhost ip6-localhost\n\n# The following lines are desirable for IPv6\n127.0.1.1 old-name\nff02::1 ip6-allnodes";
+const NSSWITCH: &str = "# /etc/nsswitch.conf\npasswd:         files systemd\ngroup:          files systemd\nhosts:          files dns\nnetworks:       files\n";
+
+fn root(path: &str, content: &str) -> Root {
+    let root = Root(tempfile::tempdir().expect("a scratch root"));
+    let dest = root.path(path);
+    fs::create_dir_all(dest.parent().expect("a parent")).expect("parent");
+    fs::write(&dest, content).expect("write");
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).expect("mode");
+    root
+}
+
+fn text(root: &Root, path: &str) -> String {
+    String::from_utf8(fs::read(root.path(path)).expect("read")).expect("utf-8")
+}
+
+/// The run, then its repeat, which must change nothing.
+fn twice(root: &Root, input: &serde_json::Value) -> u32 {
+    let changes = line_ensure(root, input).expect("first run");
+    let after = fs::read(root.path(input["path"].as_str().expect("path"))).expect("read");
+    assert_eq!(line_ensure(root, input), Ok(0), "a repeat changes nothing");
+    assert_eq!(fs::read(root.path(input["path"].as_str().expect("path"))).expect("read"), after, "a repeat writes nothing");
+    changes
+}
+
+#[test]
+fn a_keyed_hosts_line_is_replaced_in_place_and_every_other_byte_stays() {
+    let root = root("/etc/hosts", HOSTS);
+    let before = fs::metadata(root.path("/etc/hosts")).expect("meta");
+    let input = json!({"path": "/etc/hosts", "state": "present", "key": "127.0.1.1", "line": "127.0.1.1\tfix-login.orbit fix-login instance-12"});
+    assert_eq!(twice(&root, &input), 1);
+    assert_eq!(text(&root, "/etc/hosts"), HOSTS.replace("127.0.1.1 old-name", "127.0.1.1\tfix-login.orbit fix-login instance-12"));
+    let after = fs::metadata(root.path("/etc/hosts")).expect("meta");
+    assert_eq!((after.uid(), after.gid(), after.mode() & 0o7777), (before.uid(), before.gid(), 0o640), "owner and mode stay");
+}
+
+#[test]
+fn a_keyed_line_that_is_missing_is_appended_after_a_last_line_without_a_newline() {
+    let root = root("/etc/hosts", "127.0.0.1 localhost");
+    let input = json!({"path": "/etc/hosts", "state": "present", "key": "127.0.1.1", "line": "127.0.1.1 box"});
+    assert_eq!(twice(&root, &input), 1);
+    assert_eq!(text(&root, "/etc/hosts"), "127.0.0.1 localhost\n127.0.1.1 box\n");
+}
+
+#[test]
+fn a_replaced_last_line_keeps_its_missing_newline() {
+    let root = root("/etc/hosts", HOSTS);
+    let input = json!({"path": "/etc/hosts", "state": "present", "key": "ff02::1", "line": "ff02::1 ip6-allnodes ip6-mcast"});
+    assert_eq!(twice(&root, &input), 1);
+    assert_eq!(text(&root, "/etc/hosts"), HOSTS.replace("ff02::1 ip6-allnodes", "ff02::1 ip6-allnodes ip6-mcast"));
+}
+
+#[test]
+fn an_nsswitch_line_changes_alone() {
+    let root = root("/etc/nsswitch.conf", NSSWITCH);
+    let input = json!({"path": "/etc/nsswitch.conf", "state": "present", "key": "hosts:", "line": "hosts:          files resolve [!UNAVAIL=return] dns"});
+    assert_eq!(twice(&root, &input), 1);
+    assert_eq!(text(&root, "/etc/nsswitch.conf"), NSSWITCH.replace("hosts:          files dns", "hosts:          files resolve [!UNAVAIL=return] dns"));
+}
+
+#[test]
+fn an_exact_line_is_appended_once_and_removed_with_every_copy() {
+    let root = root("/etc/nsswitch.conf", NSSWITCH);
+    let present = json!({"path": "/etc/nsswitch.conf", "state": "present", "line": "sudoers: files"});
+    assert_eq!(twice(&root, &present), 1);
+    assert_eq!(text(&root, "/etc/nsswitch.conf"), format!("{NSSWITCH}sudoers: files\n"));
+    fs::write(root.path("/etc/nsswitch.conf"), format!("sudoers: files\n{NSSWITCH}sudoers: files\n")).expect("two copies");
+    let absent = json!({"path": "/etc/nsswitch.conf", "state": "absent", "line": "sudoers: files"});
+    assert_eq!(twice(&root, &absent), 1);
+    assert_eq!(text(&root, "/etc/nsswitch.conf"), NSSWITCH);
+}
+
+#[test]
+fn an_absent_key_removes_every_line_it_starts_and_only_those() {
+    let root = root("/etc/hosts", "10.0.0.1 a\n10.0.0.10 b\n 10.0.0.1 c\n");
+    let input = json!({"path": "/etc/hosts", "state": "absent", "key": "10.0.0.1"});
+    assert_eq!(twice(&root, &input), 1);
+    assert_eq!(text(&root, "/etc/hosts"), "10.0.0.10 b\n");
+}
+
+#[test]
+fn a_block_is_appended_replaced_between_its_markers_and_removed() {
+    let root = root("/etc/hosts", HOSTS);
+    let block = |lines: &[&str]| json!({"path": "/etc/hosts", "state": "present", "block": {"begin": "# BEGIN orbit", "end": "# END orbit", "lines": lines}});
+    assert_eq!(twice(&root, &block(&["10.1.0.2 db", "10.1.0.3 cache"])), 1);
+    assert_eq!(text(&root, "/etc/hosts"), format!("{HOSTS}\n# BEGIN orbit\n10.1.0.2 db\n10.1.0.3 cache\n# END orbit\n"));
+    // A line after the block stays after it.
+    let mut held = text(&root, "/etc/hosts");
+    held.push_str("10.9.9.9 after");
+    fs::write(root.path("/etc/hosts"), &held).expect("a line after");
+    assert_eq!(twice(&root, &block(&["10.1.0.4 queue"])), 1);
+    assert_eq!(text(&root, "/etc/hosts"), format!("{HOSTS}\n# BEGIN orbit\n10.1.0.4 queue\n# END orbit\n10.9.9.9 after"));
+    let absent = json!({"path": "/etc/hosts", "state": "absent", "block": {"begin": "# BEGIN orbit", "end": "# END orbit"}});
+    assert_eq!(twice(&root, &absent), 1);
+    assert_eq!(text(&root, "/etc/hosts"), format!("{HOSTS}\n10.9.9.9 after"));
+}
+
+#[test]
+fn a_block_at_the_end_keeps_the_last_byte_it_had() {
+    let root = root("/etc/hosts", "a\n# B\nold\n# E");
+    let input = json!({"path": "/etc/hosts", "state": "present", "block": {"begin": "# B", "end": "# E", "lines": ["new"]}});
+    assert_eq!(twice(&root, &input), 1);
+    assert_eq!(text(&root, "/etc/hosts"), "a\n# B\nnew\n# E");
+}
+
+#[test]
+fn markers_that_do_not_make_one_block_refuse_before_any_write() {
+    for held in ["# B\nx\n", "x\n# E\n", "# E\n# B\n", "# B\n# E\n# B\n# E\n", "# B\n# B\n# E\n"] {
+        let root = root("/etc/hosts", held);
+        for state in ["present", "absent"] {
+            let mut input = json!({"path": "/etc/hosts", "state": state, "block": {"begin": "# B", "end": "# E"}});
+            if state == "present" {
+                input["block"]["lines"] = json!(["y"]);
+            }
+            assert_eq!(line_ensure(&root, &input).map_err(|failure| failure.code), Err("file.line_ambiguous"), "{held:?} {state}");
+            assert_eq!(text(&root, "/etc/hosts"), held, "{held:?} {state}: nothing changes");
+        }
+    }
+}
+
+#[test]
+fn two_lines_with_the_key_refuse_a_present_line() {
+    let root = root("/etc/hosts", "127.0.1.1 a\n127.0.1.1 b\n");
+    let input = json!({"path": "/etc/hosts", "state": "present", "key": "127.0.1.1", "line": "127.0.1.1 c"});
+    assert_eq!(line_ensure(&root, &input).map_err(|failure| failure.code), Err("file.line_ambiguous"));
+    assert_eq!(text(&root, "/etc/hosts"), "127.0.1.1 a\n127.0.1.1 b\n");
+}
+
+#[test]
+fn a_link_a_shared_inode_a_folder_and_a_missing_file_refuse() {
+    let root = root("/etc/real", "a\n");
+    std::os::unix::fs::symlink(root.path("/etc/real"), root.path("/etc/hosts")).expect("link");
+    let input = |path: &str| json!({"path": path, "state": "present", "line": "b"});
+    assert_eq!(line_ensure(&root, &input("/etc/hosts")).map_err(|failure| failure.code), Err("file.line_link"));
+    fs::hard_link(root.path("/etc/real"), root.path("/etc/other")).expect("hard link");
+    assert_eq!(line_ensure(&root, &input("/etc/real")).map_err(|failure| failure.code), Err("file.line_shared"));
+    assert_eq!(text(&root, "/etc/real"), "a\n", "a shared inode never changes");
+    assert_eq!(line_ensure(&root, &input("/etc")).map_err(|failure| failure.code), Err("file.line_not_file"));
+    assert_eq!(line_ensure(&root, &input("/etc/none")).map_err(|failure| failure.code), Err("file.line_missing"));
+    assert_eq!(line_ensure(&root, &json!({"path": "/etc/none", "state": "absent", "line": "b"})), Ok(0), "a missing file holds no line");
+}
+
+#[test]
+fn a_guard_digest_refuses_a_changed_file_and_admits_the_result() {
+    let root = root("/etc/hosts", "a\n");
+    let input = |from: &str| json!({"path": "/etc/hosts", "state": "present", "line": "b", "from_sha256": from});
+    assert_eq!(line_ensure(&root, &input(&sha256(b"other"))).map_err(|failure| failure.code), Err("owned_revision_conflict"));
+    assert_eq!(text(&root, "/etc/hosts"), "a\n");
+    assert_eq!(line_ensure(&root, &input(&sha256(b"a\n"))), Ok(1));
+    assert_eq!(line_ensure(&root, &input(&sha256(b"a\n"))), Ok(0), "a file that holds the result answers 0 under its old digest");
+}
+
+#[test]
+fn input_outside_the_shape_refuses() {
+    let root = root("/etc/hosts", "a\n");
+    for input in [
+        json!({"path": "etc/hosts", "state": "present", "line": "b"}),
+        json!({"path": "/etc/hosts", "state": "present", "line": "b\nc"}),
+        json!({"path": "/etc/hosts", "state": "present", "line": ""}),
+        json!({"path": "/etc/hosts", "state": "present", "key": "x"}),
+        json!({"path": "/etc/hosts", "state": "present", "key": "x", "line": "y 1"}),
+        json!({"path": "/etc/hosts", "state": "absent", "key": "x", "line": "x 1"}),
+        json!({"path": "/etc/hosts", "state": "absent", "key": "x y"}),
+        json!({"path": "/etc/hosts", "state": "present", "line": "b", "block": {"begin": "B", "end": "E", "lines": []}}),
+        json!({"path": "/etc/hosts", "state": "present", "block": {"begin": "B", "end": "B", "lines": []}}),
+        json!({"path": "/etc/hosts", "state": "present", "block": {"begin": "B", "end": "E", "lines": ["E"]}}),
+        json!({"path": "/etc/hosts", "state": "present", "block": {"begin": "B", "end": "E"}}),
+        json!({"path": "/etc/hosts", "state": "absent", "block": {"begin": "B", "end": "E", "lines": []}}),
+        json!({"path": "/etc/hosts", "state": "present", "line": "b", "from_sha256": "nope"}),
+        json!({"path": "/etc/hosts", "state": "present", "line": "b", "mode": "0644"}),
+        json!({"path": "/etc/hosts", "state": "kept", "line": "b"}),
+    ] {
+        assert_eq!(line_ensure(&root, &input).map_err(|failure| failure.code), Err("host.input_invalid"), "{input}");
+    }
+    assert_eq!(text(&root, "/etc/hosts"), "a\n");
+}
+
+#[test]
+fn bytes_that_are_not_utf8_stay_as_they_are() {
+    let root = root("/etc/hosts", "");
+    fs::write(root.path("/etc/hosts"), b"\xff\xfe raw\r\nkeep\n").expect("raw");
+    let input = json!({"path": "/etc/hosts", "state": "present", "line": "added"});
+    assert_eq!(twice(&root, &input), 1);
+    assert_eq!(fs::read(root.path("/etc/hosts")).expect("read"), b"\xff\xfe raw\r\nkeep\nadded\n");
+}

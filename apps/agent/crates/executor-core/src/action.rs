@@ -134,6 +134,8 @@ pub enum Action {
     ConnProjectEnsure,
     /// Issue one pairing link of a Conn Server, its code sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnPairingIssue,
+    /// One line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
+    FileLineEnsure,
 }
 
 /// How the executor proves that an action's target exists on this Node.
@@ -148,7 +150,7 @@ pub enum TargetKind {
 
 impl Action {
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 50] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -198,6 +200,7 @@ impl Action {
         Self::ConnSessionIssue,
         Self::ConnProjectEnsure,
         Self::ConnPairingIssue,
+        Self::FileLineEnsure,
     ];
 
     /// The family whose crate holds this action, and which a role enables.
@@ -236,7 +239,8 @@ impl Action {
             | Self::AccountRead
             | Self::ConnSessionIssue
             | Self::ConnProjectEnsure
-            | Self::ConnPairingIssue => Family::Host,
+            | Self::ConnPairingIssue
+            | Self::FileLineEnsure => Family::Host,
             Self::GitFetch | Self::GitCheckout | Self::GitRefEnsure | Self::GitWorktreeRead => Family::Git,
             Self::IncusInstanceEnsure | Self::IncusAclEnsure | Self::IncusDeviceEnsure | Self::IncusVolumeEnsure => Family::Incus,
         }
@@ -290,7 +294,8 @@ impl Action {
             | Self::IncusVolumeEnsure
             | Self::ConnSessionIssue
             | Self::ConnProjectEnsure
-            | Self::ConnPairingIssue => TargetKind::Node,
+            | Self::ConnPairingIssue
+            | Self::FileLineEnsure => TargetKind::Node,
             Self::Sleep
             | Self::Wake
             | Self::Discard
@@ -328,6 +333,7 @@ impl Action {
                 | Self::ProcessRestart
                 | Self::ScheduleEnsureTimer
                 | Self::FileEnsure
+                | Self::FileLineEnsure
                 | Self::DotenvEnsure
                 | Self::PosixAclEnsure
                 | Self::CaTrustEnsure
@@ -392,6 +398,7 @@ impl Action {
             Self::ConnSessionIssue => "conn.session.issue",
             Self::ConnProjectEnsure => "conn.project.ensure",
             Self::ConnPairingIssue => "conn.pairing.issue",
+            Self::FileLineEnsure => "file.line.ensure",
         }
     }
 }
@@ -455,6 +462,7 @@ impl FromStr for Action {
             "conn.session.issue" => Ok(Self::ConnSessionIssue),
             "conn.project.ensure" => Ok(Self::ConnProjectEnsure),
             "conn.pairing.issue" => Ok(Self::ConnPairingIssue),
+            "file.line.ensure" => Ok(Self::FileLineEnsure),
             _ => Err(UnknownActionError),
         }
     }
@@ -498,7 +506,7 @@ pub enum Family {
     Instance,
     /// A Process's run state and a Schedule's Node timer (ADR 0271).
     Process,
-    /// Host-resource primitives: files, dotenv keys, access lists, trust, units, configuration sets, HTTP probes, file and account reads, Conn Server sessions, projects and pairing links (ADR 0271 N3).
+    /// Host-resource primitives: files, lines of a file, dotenv keys, access lists, trust, units, configuration sets, HTTP probes, file and account reads, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
     /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read (ADR 0271 N3).
     Git,
