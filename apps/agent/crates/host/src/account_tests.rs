@@ -119,6 +119,10 @@ impl System for Db {
         Err(format!("account.ensure runs no plain command: {argv:?}"))
     }
 
+    fn run_clean(&self, _limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        Err(format!("account.ensure runs no plain command: {argv:?}"))
+    }
+
     #[expect(clippy::panic_in_result_fn, reason = "an argv without `--` before the name fails the test")]
     fn change(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
         self.changed.borrow_mut().push(argv.to_vec());
@@ -383,6 +387,10 @@ impl System for LocalMismatch {
 
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
         self.db.change(seconds, argv)
+    }
+
+    fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        self.db.run_clean(limit, argv)
     }
 
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {

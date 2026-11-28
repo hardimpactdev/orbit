@@ -12,6 +12,8 @@
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
 //! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped.
+//! - [`unit_restart`] (`systemd.unit.restart`) and [`unit_signal`] (`systemd.unit.signal`): one run of one unit, restarted
+//!   or signalled at most once per order.
 //! - [`config_apply`] (`config.apply`): one set of configuration files that share a lock, validated by a fixed validator,
 //!   loaded by a reload or restart, and put back on failure.
 //! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation.
@@ -33,6 +35,7 @@ mod probe;
 mod read;
 mod trust;
 mod unit;
+mod unit_once;
 
 #[cfg(test)]
 mod conn_tests;
@@ -61,6 +64,7 @@ pub use probe::probe;
 pub use read::{file_read, Read};
 pub use trust::trust_ensure;
 pub use unit::unit_ensure;
+pub use unit_once::{unit_restart, unit_signal};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
@@ -113,6 +117,14 @@ pub trait System {
     ///
     /// The command's standard error when it fails or cannot start.
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String>;
+
+    /// Runs a command as [`System::run`] does, with an empty environment, so nothing the executor inherited reaches it, and a
+    /// time limit in milliseconds. A zero limit is the caller's to refuse: `timeout 0` would wait forever.
+    ///
+    /// # Errors
+    ///
+    /// The command's standard error when it fails or cannot start.
+    fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String>;
 
     /// Runs a command with a time limit, an empty environment and `stdin` on its standard input, and returns how it exited.
     ///
@@ -284,6 +296,17 @@ impl System for NodeSystem {
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         let output = Command::new(TIMEOUT).arg(seconds.to_string()).args(argv).output().map_err(|error| error.to_string())?;
         Ok((output.status.code(), output.stdout))
+    }
+
+    fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
+        let millis = limit.as_millis();
+        let limit = format!("{}.{:03}", millis / 1000, millis % 1000);
+        let output = Command::new(TIMEOUT).env_clear().arg(limit).args(argv).output().map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
     }
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
