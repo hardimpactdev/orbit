@@ -266,6 +266,10 @@ impl orbit_executor_core::executor::Run for Runner {
         order: &orbit_executor_core::order::VerifiedOrder,
     ) -> orbit_executor_core::journal::Outcome {
         match order.action() {
+            orbit_executor_core::action::Action::Discard => self
+                .power
+                .discard(order.target().as_str())
+                .expect("discard"),
             orbit_executor_core::action::Action::Sleep => {
                 self.power
                     .sleep_with(
@@ -275,69 +279,12 @@ impl orbit_executor_core::executor::Run for Runner {
                     )
                     .expect("power sleep");
             }
-            orbit_executor_core::action::Action::Discard => self
-                .power
-                .discard(order.target().as_str())
-                .expect("discard"),
             orbit_executor_core::action::Action::Wake => {
                 self.power
                     .wake_with(self.api.as_ref(), order.target().as_str())
                     .expect("power wake");
             }
-            orbit_executor_core::action::Action::ProofNoop
-            | orbit_executor_core::action::Action::UfwEnsureRule
-            | orbit_executor_core::action::Action::TlsEnsureCsr
-            | orbit_executor_core::action::Action::RoutePublishSite
-            | orbit_executor_core::action::Action::RouteWithdrawSite
-            | orbit_executor_core::action::Action::DnsPublishRecords
-            | orbit_executor_core::action::Action::InstanceClone
-            | orbit_executor_core::action::Action::InstancePrepare
-            | orbit_executor_core::action::Action::InstanceStart
-            | orbit_executor_core::action::Action::InstanceFetchBranch
-            | orbit_executor_core::action::Action::InstanceCheckout
-            | orbit_executor_core::action::Action::InstanceT3
-            | orbit_executor_core::action::Action::InstanceClubKey
-            | orbit_executor_core::action::Action::InstanceCopyVolume
-            | orbit_executor_core::action::Action::InstanceStop
-            | orbit_executor_core::action::Action::InstanceSpareVolume
-            | orbit_executor_core::action::Action::InstanceFleetReady
-            | orbit_executor_core::action::Action::InstanceDestroy
-            | orbit_executor_core::action::Action::InstanceSyncBase
-            | orbit_executor_core::action::Action::InstanceClearBase
-            | orbit_executor_core::action::Action::InstanceNames
-            | orbit_executor_core::action::Action::InstanceWorkRead
-            | orbit_executor_core::action::Action::ProcessEnsureState
-            | orbit_executor_core::action::Action::ProcessReadInstance
-            | orbit_executor_core::action::Action::ProcessRestart
-            | orbit_executor_core::action::Action::ScheduleEnsureTimer
-            | orbit_executor_core::action::Action::FileEnsure
-            | orbit_executor_core::action::Action::DotenvEnsure
-            | orbit_executor_core::action::Action::JsonEnsure
-            | orbit_executor_core::action::Action::PosixAclEnsure
-            | orbit_executor_core::action::Action::CaTrustEnsure
-            | orbit_executor_core::action::Action::SystemdUnitEnsure
-            | orbit_executor_core::action::Action::ConfigApply
-            | orbit_executor_core::action::Action::HttpProbe
-            | orbit_executor_core::action::Action::FileRead
-            | orbit_executor_core::action::Action::AccountRead
-            | orbit_executor_core::action::Action::AccountEnsure
-            | orbit_executor_core::action::Action::GitFetch
-            | orbit_executor_core::action::Action::GitCheckout
-            | orbit_executor_core::action::Action::GitRefEnsure
-            | orbit_executor_core::action::Action::GitWorktreeRead
-            | orbit_executor_core::action::Action::IncusInstanceEnsure
-            | orbit_executor_core::action::Action::SystemdUnitRestart
-            | orbit_executor_core::action::Action::SystemdUnitSignal
-            | orbit_executor_core::action::Action::IncusInstanceRead
-            | orbit_executor_core::action::Action::IncusAclEnsure
-            | orbit_executor_core::action::Action::IncusDeviceEnsure
-            | orbit_executor_core::action::Action::IncusVolumeEnsure
-            | orbit_executor_core::action::Action::HostnameEnsure
-            | orbit_executor_core::action::Action::ConnSessionIssue
-            | orbit_executor_core::action::Action::ConnProjectEnsure
-            | orbit_executor_core::action::Action::ConnPairingIssue
-            | orbit_executor_core::action::Action::DockerContainerEnsure
-            | orbit_executor_core::action::Action::DockerContainerRestart => {
+            _ => {
                 panic!("power actions only")
             }
         }
