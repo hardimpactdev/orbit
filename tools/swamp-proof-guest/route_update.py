@@ -92,7 +92,8 @@ class UpdateLane(RouteLane):
         phase at a deterministic boundary while the executor stays alive."""
         writes = [row for row in self.steps(operation) if row['name'].startswith(f'final-{self.node_id}-') and row['action'] == 'config.apply']
         require(writes, f'route.update {operation} has no lasting config.apply')
-        return min(writes, key=lambda row: row['id'])['name']
+        # The rows come in step order (`steps` orders them by id) and carry no id of their own.
+        return writes[0]['name']
 
     def hold_after_publication(self, operation):
         """Holds the publication lock once the side-by-side Caddyfile is written, so the lasting phase waits on it."""
