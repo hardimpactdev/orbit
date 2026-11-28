@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
@@ -131,7 +131,8 @@ impl System for Fake {
             }
             Some(&"/usr/sbin/update-ca-certificates") => {
                 // Name links `<stem>.pem`, subject-hash links `<hash>.0` (the fake hash is the content's), and the bundle built
-                // from every name link. `--fresh` drops every link first.
+                // from every name link. `--fresh` drops every link first. As the real script, it rehashes only when it adds a
+                // name link: a source rewritten under a linked name keeps its old hash link.
                 let store = self.path("/usr/local/share/ca-certificates");
                 let links = self.path("/etc/ssl/certs");
                 fs::create_dir_all(&links).expect("links");
@@ -141,17 +142,35 @@ impl System for Fake {
                     if is_link && (words.contains(&"--fresh") || fs::metadata(&link).is_err()) { fs::remove_file(&link).expect("stale link"); }
                 }
                 let mut bundle = Vec::new();
+                let mut added = false;
                 let mut certs: Vec<_> = fs::read_dir(&store).expect("store").map(|cert| cert.expect("cert").path()).collect();
                 certs.sort();
                 for cert in certs {
                     let name = cert.file_name().expect("name").to_string_lossy().into_owned();
                     if let Some(stem) = name.strip_suffix(".crt").filter(|stem| !stem.starts_with('.')) {
-                        let bytes = fs::read(&cert).expect("cert");
                         let link = links.join(format!("{stem}.pem"));
-                        if fs::symlink_metadata(&link).is_err() { std::os::unix::fs::symlink(&cert, &link).expect("link"); }
-                        let hashed = links.join(format!("{}.0", &sha256(&bytes)[..8]));
-                        if fs::symlink_metadata(&hashed).is_err() { std::os::unix::fs::symlink(&link, &hashed).expect("hash link"); }
-                        bundle.extend_from_slice(&bytes);
+                        if fs::read_link(&link).ok().as_ref() != Some(&cert) {
+                            let _ = fs::remove_file(&link);
+                            std::os::unix::fs::symlink(&cert, &link).expect("link");
+                            added = true;
+                        }
+                        bundle.extend_from_slice(&fs::read(&cert).expect("cert"));
+                    }
+                }
+                if added {
+                    // `openssl rehash`: a hash link that no longer names its certificate's hash goes, a missing one comes.
+                    let hash_of = |path: &Path| fs::read(path).ok().map(|bytes| sha256(&bytes)[..8].to_owned());
+                    for entry in fs::read_dir(&links).expect("links") {
+                        let path = entry.expect("entry").path();
+                        let file = path.file_name().expect("name").to_string_lossy().into_owned();
+                        if file.ends_with(".0") && file.len() == 10 && hash_of(&path).as_deref() != Some(&file[..8]) { fs::remove_file(&path).expect("stale hash link"); }
+                    }
+                    for entry in fs::read_dir(&links).expect("links") {
+                        let path = entry.expect("entry").path();
+                        if path.extension().is_some_and(|ext| ext == "pem") {
+                            let hashed = links.join(format!("{}.0", hash_of(&path).expect("a linked certificate")));
+                            if fs::symlink_metadata(&hashed).is_err() { std::os::unix::fs::symlink(&path, &hashed).expect("hash link"); }
+                        }
                     }
                 }
                 fs::write(links.join("ca-certificates.crt"), bundle).expect("bundle");
@@ -808,6 +827,64 @@ fn trust_ensure_reads_back_the_bundle_and_hash_links_after_rotation_and_removal(
     assert_eq!(trust_ensure(&fake, &absent), Ok(1));
     assert!(!bundle(&fake).contains("SECOND"));
     assert_eq!(trust_ensure(&fake, &absent), Ok(0));
+}
+
+/// Where the fake update links a certificate by its subject hash.
+fn hash_link(fake: &Fake, bytes: &[u8]) -> PathBuf {
+    fake.path(&format!("/etc/ssl/certs/{}.0", &sha256(bytes)[..8]))
+}
+
+#[test]
+fn trust_ensure_converges_the_hash_link_of_a_same_name_rotation() {
+    let mut fake = Fake::new();
+    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    let a = b"-----BEGIN CERTIFICATE-----\nROOTA\n-----END CERTIFICATE-----\n";
+    let b = b"-----BEGIN CERTIFICATE-----\nROOTB\n-----END CERTIFICATE-----\n";
+    let other = b"-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----\n";
+    fake.write("/usr/local/share/ca-certificates/other.crt", other);
+    let present = |fake: &mut Fake, bytes: &[u8]| json!({"state": "present", "name": "r.crt", "certificate": fake.put(bytes), "owner": owner()});
+    let bundle = |fake: &Fake| String::from_utf8(fake.read("/etc/ssl/certs/ca-certificates.crt")).expect("text");
+    let (to_a, to_b) = (present(&mut fake, a), present(&mut fake, b));
+    assert_eq!(trust_ensure(&fake, &to_a), Ok(1));
+    let other_link = fs::read_link(hash_link(&fake, other)).expect("the unrelated root's hash link");
+    // A→B under the same name: the old hash link goes, the new one comes, and a repeat is a repeat.
+    assert_eq!(trust_ensure(&fake, &to_b), Ok(1));
+    assert!(hash_link(&fake, b).exists() && fs::symlink_metadata(hash_link(&fake, a)).is_err());
+    assert!(bundle(&fake).contains("ROOTB") && !bundle(&fake).contains("ROOTA"));
+    let updates = fake.ran("/usr/sbin/update-ca-certificates");
+    assert_eq!(trust_ensure(&fake, &to_b), Ok(0));
+    assert_eq!(fake.ran("/usr/sbin/update-ca-certificates"), updates);
+    // B→A.
+    assert_eq!(trust_ensure(&fake, &to_a), Ok(1));
+    assert!(hash_link(&fake, a).exists() && fs::symlink_metadata(hash_link(&fake, b)).is_err());
+    assert_eq!(trust_ensure(&fake, &to_a), Ok(0));
+    // The unrelated root keeps its source, name link and hash link.
+    assert_eq!(fake.read("/usr/local/share/ca-certificates/other.crt"), other);
+    assert_eq!(fs::read_link(fake.path("/etc/ssl/certs/other.pem")).expect("name link"), fake.path("/usr/local/share/ca-certificates/other.crt"));
+    assert_eq!(fs::read_link(hash_link(&fake, other)).expect("hash link"), other_link);
+}
+
+#[test]
+fn trust_ensure_repairs_a_matching_source_without_its_hash_link() {
+    let mut fake = Fake::new();
+    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    let a = b"-----BEGIN CERTIFICATE-----\nROOTA\n-----END CERTIFICATE-----\n";
+    let b = b"-----BEGIN CERTIFICATE-----\nROOTB\n-----END CERTIFICATE-----\n";
+    let other = b"-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----\n";
+    fake.write("/usr/local/share/ca-certificates/other.crt", other);
+    fake.write("/usr/local/share/ca-certificates/r.crt", a);
+    assert_eq!(fake.run(60, &strings(&["/usr/sbin/update-ca-certificates"])), Ok(String::new()));
+    // Another writer rotated the root to B under the same name and ran the plain update: the old hash link stays.
+    fake.write("/usr/local/share/ca-certificates/r.crt", b);
+    assert_eq!(fake.run(60, &strings(&["/usr/sbin/update-ca-certificates"])), Ok(String::new()));
+    assert!(fs::symlink_metadata(hash_link(&fake, a)).is_ok() && fs::symlink_metadata(hash_link(&fake, b)).is_err());
+    let other_link = fs::read_link(hash_link(&fake, other)).expect("the unrelated root's hash link");
+    let input = json!({"state": "present", "name": "r.crt", "certificate": fake.put(b), "owner": owner()});
+    assert_eq!(trust_ensure(&fake, &input), Ok(1), "matching bytes without their hash link are a repair");
+    assert!(hash_link(&fake, b).exists() && fs::symlink_metadata(hash_link(&fake, a)).is_err());
+    assert_eq!(trust_ensure(&fake, &input), Ok(0));
+    assert_eq!(fs::read_link(hash_link(&fake, other)).expect("hash link"), other_link);
+    assert!(fake.ran.borrow().iter().all(|argv| !argv.contains(&"--fresh".to_owned())));
 }
 
 #[test]

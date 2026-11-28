@@ -29,8 +29,9 @@ const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 /// Places or removes the certificate, runs the plain `update-ca-certificates` after a change (never `--fresh`, which would
 /// rebuild every consumer's links), and verifies the effect with `openssl verify -CAfile <bundle>`: trusted, with a
-/// subject-hash link to a file that holds it, for `present`; not trusted for `absent`. Answers `1` on a change and `0` on
-/// a repeat.
+/// subject-hash link to a file that holds it, for `present`; not trusted for `absent`. Before a `present` update it removes
+/// the source's own name link, so the update rehashes: after a same-name replacement, and after a repair of a source that
+/// holds the bytes without their subject-hash link. Answers `1` on a change or repair and `0` on a repeat.
 ///
 /// # Errors
 ///
@@ -86,11 +87,12 @@ fn converge(system: &impl System, input: &Input, dest: &std::path::Path, candida
     match input {
         Input::Present { owner, .. } => {
             let ids = owner.ids(system, "trust.ensure_failed")?;
-            let changed = fs::ensure(dest, bytes, ids).map_err(|error| failed(error.to_string()))?;
             let held = || Ok::<bool, Failure>(trusted()? && hashed());
+            let changed = fs::ensure(dest, bytes, ids).map_err(|error| failed(error.to_string()))?;
             if !changed && held()? {
                 return Ok(0);
             }
+            unlink_name(system, dest).map_err(|error| failed(error.to_string()))?;
             update()?;
             if !held()? {
                 return Err(unconverged("the update left the certificate untrusted or without its subject-hash link"));
@@ -116,6 +118,21 @@ fn converge(system: &impl System, input: &Input, dest: &std::path::Path, candida
             }
             Ok(1)
         }
+    }
+}
+
+/// Removes this source's own name link, `<stem>.pem` when it points at `dest`; any other file under that name stays.
+/// `update-ca-certificates` rehashes only when a name link comes or goes, so a source rewritten under the same name keeps
+/// its old subject-hash link and gains none: without the name link, the plain update adds it again and rehashes, which
+/// drops the stale hash link and adds the new one. Other certificates' links stay as they are.
+fn unlink_name(system: &impl System, dest: &std::path::Path) -> std::io::Result<()> {
+    let Some(stem) = dest.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".crt")) else { return Ok(()) };
+    let link = system.path(&format!("{TRUSTED}{stem}.pem"));
+    match std::fs::read_link(&link) {
+        Ok(target) if target == dest => std::fs::remove_file(&link),
+        Ok(_) => Ok(()),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
