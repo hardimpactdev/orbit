@@ -7,6 +7,7 @@
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
+//! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
 //! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped.
 //! - [`config_apply`] (`config.apply`): one set of configuration files that share a lock, validated by a fixed validator,
 //!   loaded by a reload or restart, and put back on failure.
@@ -21,6 +22,7 @@ mod config;
 mod dotenv;
 mod file;
 mod fs;
+mod hostname;
 mod lock;
 mod probe;
 mod read;
@@ -43,6 +45,7 @@ pub use acl::{acl_ensure, Acl};
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
+pub use hostname::hostname_ensure;
 pub use probe::probe;
 pub use read::{file_read, Read};
 pub use trust::trust_ensure;
@@ -143,6 +146,24 @@ pub trait System {
     ///
     /// A message when the blob is not in the local cache.
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String>;
+
+    /// The kernel's host name (`uname`).
+    ///
+    /// # Errors
+    ///
+    /// A message when the name is not UTF-8.
+    fn hostname(&self) -> Result<String, String> {
+        rustix::system::uname().nodename().to_str().map(str::to_owned).map_err(|error| error.to_string())
+    }
+
+    /// Sets the kernel's host name (`sethostname`).
+    ///
+    /// # Errors
+    ///
+    /// The system error.
+    fn set_hostname(&self, name: &str) -> Result<(), String> {
+        rustix::system::sethostname(name.as_bytes()).map_err(|error| error.to_string())
+    }
 
     /// The monotonic time a probe's budget is measured on.
     fn now(&self) -> Instant {
