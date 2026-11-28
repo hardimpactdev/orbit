@@ -77,13 +77,42 @@ pub(crate) struct Entry {
 
 /// `account.read`'s lookup: `getent -- passwd <user>`, then `getent -- group <gid>`; `None` only when the first exits 2.
 pub(crate) fn user(system: &impl System, user: &str) -> Result<Option<Entry>, String> {
-    let Some(line) = getent(system, "passwd", user)? else {
+    let Some(Passwd { user: name, uid, gid, home, shell }) = passwd_entry(system, user)? else {
         return Ok(None);
     };
-    let (name, uid, gid, home, shell) = passwd(&line).ok_or_else(|| "an unreadable passwd entry".to_owned())?;
     let line = getent(system, "group", &gid.to_string())?.ok_or_else(|| format!("no group {gid}"))?;
     let (group, _) = group(&line).filter(|(_, id)| *id == gid).ok_or_else(|| "an unreadable group entry".to_owned())?;
     Ok(Some(Entry { user: name, uid, gid, group, home, shell }))
+}
+
+/// One passwd entry as NSS resolves it, before its primary group is looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Passwd {
+    pub(crate) user: String,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) home: String,
+    pub(crate) shell: String,
+}
+
+/// `getent -- passwd <key>` alone; `None` when it exits 2.
+pub(crate) fn passwd_entry(system: &impl System, key: &str) -> Result<Option<Passwd>, String> {
+    let Some(line) = getent(system, "passwd", key)? else {
+        return Ok(None);
+    };
+    let (user, uid, gid, home, shell) = passwd(&line).ok_or_else(|| "an unreadable passwd entry".to_owned())?;
+    Ok(Some(Passwd { user, uid, gid, home, shell }))
+}
+
+/// The names of every account NSS enumerates whose primary group is `gid`: `getent -- passwd` with no key. A source that
+/// does not enumerate, such as sss by default, lists none of its accounts.
+pub(crate) fn primaries(system: &impl System, gid: u32) -> Result<Vec<String>, String> {
+    let (code, out) = system.status(10, &strings(&[GETENT, "--", "passwd"]))?;
+    if code != Some(0) {
+        return Err(format!("getent passwd enumeration exited {code:?}"));
+    }
+    let out = String::from_utf8(out).map_err(|_| "getent passwd answered bytes that are not UTF-8".to_owned())?;
+    Ok(out.lines().map(|line| line.split(':').collect::<Vec<_>>()).filter(|fields| fields.len() == 7 && fields[3].parse() == Ok(gid)).map(|fields| fields[0].to_owned()).collect())
 }
 
 /// The canonical name and gid of one group by name or gid, `getent -- group <key>`; `None` when it exits 2.

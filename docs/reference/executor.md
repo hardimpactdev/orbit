@@ -234,7 +234,7 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks` | Reads the URL with `curl` until an answer meets the expectation, within the budget. Reads only, outside the journal. |
 | `file.read` | `path`, absolute | Opens the path without following a final link and answers what it holds as JSON (`output`). Reads only, outside the journal, and runs no command. |
 | `account.read` | `{"user": name}`, a user name | Resolves the user through the host's NSS via `getent` (fixed argv) and answers it as JSON (`output`). Reads only, outside the journal. |
-| `account.ensure` | `present`: user, uid, group, gid, home, shell, `create_home`, `allow_id_change`. `absent`: user, group, `remove_home` | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
+| `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 
 `file.read` answers `{"state": "absent"}` only when nothing is at the path. Otherwise it answers `{"state": "present", "type", "sha256", "uid", "gid", "mode"}`: `type` is `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`, `mode` the octal permission bits such as `0644`, and `sha256` the digest of a plain file's bytes, absent for any other type.
 
@@ -258,23 +258,34 @@ The input is exactly `{"user": "<name>"}`, and the name must be a plain user nam
 
 An executor reports `account.read` in its actions from agent 0.37.0, so the Gateway admits a flow that reads an account only on Nodes that report it.
 
-`account.ensure` converges one account and its primary group, and answers the number of changes. The input is typed and refuses unknown fields. `user` and `group` match the same name pattern as `account.read`, so a leading `-` is refused. `home` and `shell` are absolute paths without `:`, and `uid` and `gid` are below 4294967295. A refused input runs nothing.
+`account.ensure` converges one account and its primary group, and answers the number of changes. The input is typed and refuses unknown fields. `user` and `group` match the same name pattern as `account.read`, so a leading `-` is refused. `uid` and `gid` are below 4294967295. A refused input runs nothing.
+
+`home` and `shell` are passwd fields, not folders. Each starts with `/` and holds no `:`, line break or NUL; `/` and a trailing `/` are accepted and kept byte for byte.
 
 | Answer | When |
 | --- | --- |
 | `0` | The account and the group already hold the input, including an account another NSS source holds |
-| A count | One per group added or re-numbered, account added, field `usermod` changed, and account or group removed |
-| `account.not_local` | An account or group to change that is not in `/etc/passwd` or `/etc/group`, such as an LDAP or systemd dynamic user, or an alias of another name |
-| `account.id_change_refused` | An existing account's uid or primary gid, or its group's gid, differs and `allow_id_change` is not `true`. `usermod --uid` and `--gid` re-own the files in the home folder. |
+| A count | One per group added or renumbered, account added, field `usermod` changed, and account or group removed |
+| `account.unresolved` | NSS answers no entry for an account or group that `/etc/passwd` or `/etc/group` holds, before a change or at the read-back |
+| `account.not_local` | An account or group to change whose `/etc/passwd` or `/etc/group` record lacks the name, uid and gid NSS resolves, or an alias of another name |
+| `account.id_change_refused` | An existing account's uid or primary gid, or its group's gid, differs and `allow_id_change` is not `true` |
+| `account.home_exists` | An allowed uid or gid change while the old or new home folder exists, because `usermod` would re-own it |
 | `account.id_taken` | Another account holds the uid, or another group holds the gid |
-| `account.in_use` | `absent` for an account that a process in `/proc` runs as, by real, effective, saved or file-system uid |
-| `account.group_in_use` | `absent` for a group that is another local user's primary group or lists another member |
+| `account.group_in_use` | A group to renumber or remove that is another account's primary group, in `/etc/passwd` or in NSS's enumeration; or, for removal, that lists another member |
 | `account.group_conflict` | `absent` for an account whose primary group is not `group` |
-| `account.ensure_failed` | A lookup, a change command or the read-back fails |
+| `account.in_use` | `absent` for an account that a process in `/proc` runs as, by real, effective, saved or file-system uid |
+| `account.ensure_failed` | A lookup, a change command or the read-back fails, or `useradd` changed `/etc/subuid` or `/etc/subgid` |
 
-`present` runs `groupadd --gid <gid> -- <group>` or `groupmod --gid <gid> -- <group>` first. It then runs `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home -- <user>`, or `--create-home` only when `create_home` is `true`. An existing account takes one `usermod` with the fields that differ. `usermod --home` never moves or makes the folder. `absent` runs `userdel -- <user>`, with `--remove` only when `remove_home` is `true`. It runs `groupdel -- <group>` when the group is still there, because `userdel` removes it only by its `USERGROUPS_ENAB` setting.
+It runs only these fixed commands, built in Rust:
 
-Every change command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
+- `groupadd --gid <gid> -- <group>` for a missing group, also when the account already holds that gid.
+- `groupmod --gid <gid> -- <group>` to renumber it.
+- `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home --key SUB_UID_COUNT=0 --key SUB_GID_COUNT=0 -- <user>`. It grants no subordinate ids, and both files are compared before and after.
+- `usermod` with the fields that differ, `--uid`, `--gid`, `--home` and `--shell`, never `--move-home`.
+- `userdel -- <user>`, never `--remove`.
+- `groupdel -- <group>` when the group is still there, because `userdel` removes it only by its `USERGROUPS_ENAB` setting.
+
+It manages the home field only. It never makes, fills, re-owns or removes a home folder. Each command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order. An executor reports it from agent 0.46.0.
 
