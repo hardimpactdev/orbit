@@ -84,3 +84,33 @@ it('uses Node apt settings for role prerequisites and exporters regardless of th
     'a Node on the network of its host' => ['10.251.78.178'],
     'a Node with a public address' => ['85.9.211.193'],
 ]);
+
+it('keeps app-prod and database converges from undoing each other on one Node', function (): void {
+    Http::preventStrayRequests();
+    $node = Node::withoutEvents(static fn (): Node => Node::query()->create([
+        'name' => 'services', 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
+        'wireguard_ip' => '10.44.0.2', 'public_ssh_host' => '10.44.0.2', 'user' => 'orbit',
+        'ssh_host_fingerprint' => 'SHA256:fixture', 'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'fixture-public-key',
+    ]));
+    $production = $node->roles()->create(['role' => RoleName::AppProd, 'status' => 'active']);
+    $database = $node->roles()->create(['role' => RoleName::Database, 'status' => 'active']);
+    $snapshot = ['gateway_dns' => null, 'prerequisites' => ['releases' => []], 'certificates' => ['leaves' => [], 'withdrawals' => []], 'metrics_fleet' => null];
+    $capture = fn ($assignment): array => app(NativeNodeRoleAddInput::class)->capture($node->refresh(), $assignment, $snapshot, [], new Operation)['intent'];
+    $comments = static fn (array $commands): array => array_map(static fn (array $command): string => $command[array_key_last($command)], $commands);
+
+    $db = $capture($database);
+    $prod = $capture($production);
+
+    // The database converge ensures Docker only: no Caddy, no publication, no release host, and no app-prod rule removed.
+    expect($db['packages'])->toBe(['docker.io'])
+        ->and($db['caddy_package'])->toBeNull()
+        ->and($db['publications'])->toBe([])
+        ->and($db['runtime'])->not->toHaveKeys(['production_releases', 'instances'])
+        ->and($comments($db['firewall']['remove']))->toBe(['orbit:public-ssh-recovery', 'orbit:vpn-ssh']);
+    // The app-prod converge keeps Docker in its own packages and removes only its retired rules.
+    expect($prod['packages'])->toContain('docker.io')
+        ->and($prod['caddy_package'])->not->toBeNull()
+        ->and($comments($prod['firewall']['remove']))->toBe(['orbit:public-ssh-recovery', 'orbit:vpn-ssh', 'orbit:app-prod-http', 'orbit:app-prod-https'])
+        ->and($comments($prod['firewall']['desired']))->toBe($comments($db['firewall']['desired']));
+    Http::assertNothingSent();
+});

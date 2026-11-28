@@ -21,7 +21,7 @@ Retry a failed or active assignment with `--converge`. Convergence requires a Wi
 
 ## Shared Nodes
 
-`database` shares a Node with `app-dev`, `router`, `metrics`, `websocket`, `analytics`, `ci-runner`, and `swamp` in any order. It conflicts with `gateway`, `vpn`, `ingress`, and `app-prod` (`validation.failed`). See [Role compatibility](/reference/node-provisioning#role-compatibility).
+`database` shares a Node with `app-dev`, `app-prod`, `router`, `metrics`, `websocket`, `analytics`, `ci-runner`, and `swamp` in any order. It conflicts with `gateway`, `vpn`, and `ingress` (`validation.failed`). See [Role compatibility](/reference/node-provisioning#role-compatibility).
 
 ## Remove
 
@@ -35,4 +35,10 @@ Keeping container lifecycles in Node Processes avoids giving shared databases tw
 
 ### The remaining conflicts
 
-`gateway`, `vpn`, `ingress`, and `app-prod` are dedicated control-plane, network, public-edge, or production roles where shared database hosts do not belong.
+`gateway`, `vpn`, and `ingress` are dedicated control-plane, network, or public-edge roles where shared database hosts do not belong.
+
+### Production apps beside a database
+
+`app-prod` shares a Node with `database` because the two roles own nothing in common on the host. The `database` role only ensures Docker; it adds no firewall rules, Caddy sites, Incus pools, or bridges, and its removal changes nothing on the Node. `app-prod` already installs the same Docker package itself.
+
+The `app-prod` role owns the `orbit-releases` Incus pool and project, the release bridge with its egress proxy and lease rule, the memory-reclaim service, and its Caddy sites. A release container reaches the outside only through the egress proxy and reaches its databases through listeners that connect from the host, so Docker's forwarding rules do not affect it. The `app-prod` role opens no public port of its own, so a private service can run in production next to its database.
