@@ -16,8 +16,10 @@ use LogicException;
 
 /**
  * `schedule:enable` of a retained host Node timer on the state machine (ADR 0271; docs/cli/schedule/engine/enable.mmd). One
- * step: `schedule.ensure_timer` on the Schedule's Node enables and starts the Schedule's own timer and reads back its
- * enablement, state and next elapse, as Swamp's `Check the timer` did. The end records through the Schedule's own projection.
+ * step: the catalogue primitive `systemd.unit.ensure`, strict and reporting, on the Schedule's Node enables and starts the
+ * Schedule's own timer, which the Gateway names, and reads back its enablement, state and next elapse, as Swamp's `Check the
+ * timer` did. The end records through the Schedule's own projection. A Node that does not report the primitive with
+ * `systemd.unit.strict` keeps the whole Operation on Swamp (EngineKinds::routes).
  *
  * A native cron Schedule never reaches here (NativeSchedules sets its Swamp trigger and records the Operation); a timer in a
  * production release (`production_control`) or one that requests a run inside an Instance container (`container`) stays on
@@ -27,7 +29,10 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
 {
     public const string Kind = 'schedule.enable';
 
-    public const string Action = 'schedule.ensure_timer';
+    public const string Action = 'systemd.unit.ensure';
+
+    /** The strict input of systemd.unit.ensure, which carries `report`. */
+    public const string StrictFeature = 'systemd.unit.strict';
 
     private const string Step = 'timer';
 
@@ -39,7 +44,8 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
         $id = ValidatedData::string($operation->input['id']);
 
         // The target is the Node's part for this Schedule.
-        return [new StepSpec(self::Step, $node, self::Action, "{$node}:schedule-{$id}", budgetMs: 60_000, resendMs: 10_000)];
+        return [new StepSpec(self::Step, $node, self::Action, "{$node}:schedule-{$id}", budgetMs: 60_000, resendMs: 10_000,
+            features: [self::StrictFeature], success: 'output')];
     }
 
     public function input(Operation $operation, string $step, EngineRun $run): array
@@ -50,7 +56,8 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
         self::admitted($operation);
         $id = ValidatedData::string($operation->input['id']);
 
-        return ['schedule_id' => $id, 'unit' => "orbit-schedule-{$id}.timer"];
+        // As Swamp's `enabled: true, ensure: running`, with the read-back the timer answers (`report`).
+        return ['unit' => "orbit-schedule-{$id}.timer", 'enabled' => true, 'state' => 'running', 'budget_ms' => 30_000, 'strict' => true, 'report' => true];
     }
 
     /**
@@ -81,8 +88,8 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
         $data = match (true) {
             $failed !== null => ['status' => 'failed', 'error_code' => 'operation.native_failed',
                 'failure' => ['failed_step' => match ($failed->error_code) {
-                    'schedule.state_mismatch' => 'Check the timer',
-                    'schedule.read_failed' => 'check_timer',
+                    'unit.state_mismatch' => 'Check the timer',
+                    'unit.read_failed' => 'check_timer',
                     default => 'timer',
                 }, 'detail' => self::Action.' '.$failed->error_code, 'stderr_recorded' => false]],
             $run->succeeded() => ['status' => 'succeeded', 'error_code' => null],

@@ -20,16 +20,17 @@ use LogicException;
 
 /**
  * `process:start`, `process:stop` and `process:restart` on the state machine (ADR 0271; docs/cli/process/engine/start.mmd, stop.mmd
- * and restart.mmd), for a host systemd unit or a host Docker container on the Process's Node, composed of catalogue primitives
- * (docs/reference/executor.md#the-catalogue). A start or stop is one desired-state step: `systemd.unit.ensure` in its strict form
- * (a loaded unit, exact states, a code per phase, and a stop's final plain stop) or `docker.container.ensure`. A restart is not a
- * desired state: a unit first gets its boot policy alone (`systemd.unit.ensure` without a state, as Swamp's `Set boot policy`),
- * then `systemd.unit.restart`; a container is one `docker.container.restart`. Each restart primitive binds its run to its order,
- * so a lost receipt or a resend never restarts twice. The Gateway sends every name and budget. The end records through the
- * Process's own projection, as a Swamp run's end did.
+ * and restart.mmd), for a host systemd unit or a host Docker container on the Process's Node. A unit's start or stop is one
+ * desired-state step on the catalogue primitive `systemd.unit.ensure` in its strict form (a loaded unit, exact states, a code
+ * per phase, and a stop's final plain stop), with the unit name, boot policy and budget the Gateway sends. A container's start
+ * or stop is still one `process.ensure_state`. A restart is not a desired state, so it is two: `process.read_instance` reads the
+ * run it replaces, and `process.restart` carries that run in its order, acts only while the Process still runs it, and records
+ * its attempt before it calls the runtime, so a lost receipt or a resend never restarts twice. The container branches and the
+ * restart move to the docker and `systemd.unit.restart` primitives once those keep today's read-backs and failed steps (ADR 0271
+ * row 5). The end records through the Process's own projection, as a Swamp run's end did.
  *
- * A Node that does not report a step's primitive, or the strict unit input (`systemd.unit.strict`), keeps the whole Operation
- * on Swamp (EngineKinds::routes).
+ * A Node that does not report a step's action, or for a unit the strict input (`systemd.unit.strict`), keeps the whole
+ * Operation on Swamp (EngineKinds::routes).
  *
  * Eligibility comes from the Process and its placement, for both verbs, so one Process never splits its lifecycle across
  * engines. These stay on Swamp (EngineUnsupported): a dev-server Process (`vp-dev`, `vite`: dev route, listener, awake marker),
@@ -49,21 +50,21 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
 
     public const string UnitAction = 'systemd.unit.ensure';
 
-    public const string UnitRestartAction = 'systemd.unit.restart';
-
-    public const string ContainerAction = 'docker.container.ensure';
-
-    public const string ContainerRestartAction = 'docker.container.restart';
-
-    /** The strict input of systemd.unit.ensure: loaded unit, exact states, phase codes, final stop and boot policy alone. */
+    /** The strict input of systemd.unit.ensure: loaded unit, exact states, phase codes and the final stop. */
     public const string StrictFeature = 'systemd.unit.strict';
 
-    /** How long a unit or container may take to settle, within its step's budget. */
+    public const string Action = 'process.ensure_state';
+
+    public const string ReadAction = 'process.read_instance';
+
+    public const string RestartAction = 'process.restart';
+
+    /** How long a unit may take to settle, within its step's budget. */
     private const int SettleMs = 60_000;
 
     private const string Step = 'converge';
 
-    private const string BootStep = 'boot';
+    private const string ReadStep = 'read';
 
     private const string RestartStep = 'restart';
 
@@ -75,69 +76,79 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
 
         // The target is the Node's part for this Process: two orders for one Process run one after the other.
         $target = "{$node}:process-{$operation->target_id}";
-        $docker = $operation->input['runtime'] === ProcessRuntime::Docker->value;
-        $strict = [self::StrictFeature];
         if ($operation->kind === 'process.restart') {
-            return $docker ? [new StepSpec(self::RestartStep, $node, self::ContainerRestartAction, $target, budgetMs: 120_000, resendMs: 15_000)]
-                : [new StepSpec(self::BootStep, $node, self::UnitAction, $target, budgetMs: 120_000, resendMs: 15_000, features: $strict),
-                    new StepSpec(self::RestartStep, $node, self::UnitRestartAction, $target, after: [self::BootStep], budgetMs: 120_000, resendMs: 15_000)];
+            return [new StepSpec(self::ReadStep, $node, self::ReadAction, $target, budgetMs: 60_000, resendMs: 15_000),
+                new StepSpec(self::RestartStep, $node, self::RestartAction, $target, after: [self::ReadStep], budgetMs: 120_000, resendMs: 15_000)];
         }
 
-        return [$docker ? new StepSpec(self::Step, $node, self::ContainerAction, $target, budgetMs: 120_000, resendMs: 15_000)
-            : new StepSpec(self::Step, $node, self::UnitAction, $target, budgetMs: 120_000, resendMs: 15_000, features: $strict)];
+        return [self::unit($operation) ? new StepSpec(self::Step, $node, self::UnitAction, $target, budgetMs: 120_000, resendMs: 15_000, features: [self::StrictFeature])
+            : new StepSpec(self::Step, $node, self::Action, $target, budgetMs: 120_000, resendMs: 15_000)];
     }
 
     public function input(Operation $operation, string $step, EngineRun $run): array
     {
         $restart = $operation->kind === 'process.restart';
-        $input = $operation->input;
-        $docker = $input['runtime'] === ProcessRuntime::Docker->value;
-        $steps = match (true) {
-            ! $restart => [self::Step],
-            $docker => [self::RestartStep],
-            default => [self::BootStep, self::RestartStep],
-        };
-        if (! in_array($step, $steps, true)) {
+        if (! in_array($step, $restart ? [self::ReadStep, self::RestartStep] : [self::Step], true)) {
             throw new LogicException("Unknown Process step [{$step}].");
         }
         self::admitted($operation);
-        $name = ValidatedData::string($input['name']);
+        $input = $operation->input;
         $running = $operation->kind !== 'process.stop';
-        if ($docker) {
-            $image = ValidatedData::string($input['image']);
+        // As Swamp's `Set boot policy`: enabled at boot only while running and not on demand.
+        $enabled = $running && $input['on_demand'] !== true;
+        if (! $restart && self::unit($operation)) {
+            // A stop ends with Swamp's plain `Stop the unit`, on every run.
+            $unit = ['unit' => ValidatedData::string($input['name']), 'enabled' => $enabled, 'budget_ms' => self::SettleMs, 'strict' => true];
 
-            return $restart ? ['name' => $name, 'image' => $image, 'budget_ms' => self::SettleMs]
-                : ['name' => $name, 'state' => $running ? 'running' : 'exited', 'image' => $image];
+            return $running ? [...$unit, 'state' => 'running'] : [...$unit, 'state' => 'stopped', 'final_stop' => true];
         }
-        if ($step === self::RestartStep) {
-            return ['unit' => $name, 'budget_ms' => self::SettleMs];
+        $process = ['process_id' => $operation->target_id, 'runtime' => $input['runtime'], 'name' => $input['name']];
+        if ($step === self::ReadStep) {
+            return $process;
         }
-        // As Swamp's `Set boot policy`: enabled at boot only while running and not on demand. A restart's boot step sets the
-        // policy alone; a stop ends with Swamp's plain `Stop the unit`.
-        $unit = ['unit' => $name, 'enabled' => $running && $input['on_demand'] !== true, 'budget_ms' => self::SettleMs, 'strict' => true];
+        // A restart's order carries the run its read answered; every send of the step reads the same recorded output.
+        $order = $restart ? [...$process, 'instance' => self::instance((string) $run->output(self::ReadStep))]
+            : [...$process, 'state' => $running ? 'running' : 'stopped'];
+        if ($input['runtime'] === ProcessRuntime::Docker->value) {
+            return [...$order, 'image' => ValidatedData::string($input['image'])];
+        }
 
-        return match (true) {
-            $restart => $unit,
-            $running => [...$unit, 'state' => 'running'],
-            default => [...$unit, 'state' => 'stopped', 'final_stop' => true],
-        };
+        return [...$order, 'boot' => $enabled ? 'enabled' : 'disabled'];
     }
 
-    /**
-     * A restart answers the new run and how it restarted, never an empty run: a unit's InvocationID, a container's
-     * `<ID>@<State.StartedAt>`. Member order is free. An ensure answers `applied` with its count, read back inside the primitive.
-     */
+    /** A read answers `{"instance": <run>}`; a restart also says how it restarted, and never answers an empty run. Member order is free. */
     public function evidence(Operation $operation, string $step, string $output): bool
     {
         $answer = json_decode($output, true);
-        $run = $operation->input['runtime'] === ProcessRuntime::Docker->value ? 'instance' : 'invocation';
-        if ($step !== self::RestartStep || ! is_array($answer) || ! is_string($answer[$run] ?? null)) {
+        if (! is_array($answer) || array_is_list($answer) || ! is_string($answer['instance'] ?? null)) {
             return false;
         }
         $keys = array_keys($answer);
         sort($keys);
 
-        return $keys === [$run, 'restarted'] && $answer[$run] !== '' && in_array($answer['restarted'], ['now', 'already', 'recovered'], true);
+        return match ($step) {
+            self::ReadStep => $keys === ['instance'],
+            self::RestartStep => $keys === ['instance', 'restarted'] && $answer['instance'] !== ''
+                && in_array($answer['restarted'], ['now', 'already', 'recovered'], true),
+            default => true,
+        };
+    }
+
+    /** The run a read answered, which its evidence check already accepted. */
+    private static function instance(string $output): string
+    {
+        $answer = json_decode($output, true);
+        if (! is_array($answer) || ! is_string($answer['instance'] ?? null)) {
+            throw new LogicException('The restart has no read run to pin.');
+        }
+
+        return $answer['instance'];
+    }
+
+    /** Whether the Process is a host systemd unit, whose start and stop compose the strict unit primitive. */
+    private static function unit(Operation $operation): bool
+    {
+        return $operation->input['runtime'] === ProcessRuntime::Systemd->value;
     }
 
     public function local(Operation $operation, string $step, EngineRun $run): string
@@ -164,8 +175,9 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
 
     /**
      * The step of operation-process-start, -stop or -control whose failure the primitive's phase stands for: the change, a stop's
-     * plain `Stop the unit`, the check that reads the state back, or the assert on what it read. A restart's boot step is
-     * Swamp's `Set boot policy`.
+     * plain `Stop the unit`, the check that reads the state back, or the assert on what it read. A restart's read stands for
+     * the first step Swamp runs on the Process: a unit's `Set boot policy`, a container's restart. The strict unit primitive's
+     * codes stand for the same phases as the process family's.
      */
     private static function swampStep(Operation $operation, string $step, string $code): string
     {
@@ -177,11 +189,10 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         };
 
         return match (true) {
-            $step === self::BootStep => 'Set boot policy',
-            in_array($code, ['unit.state_mismatch', 'unit.restart_unverified', 'container.state_mismatch', 'container.restart_unverified'], true) => 'Verify the state',
-            $code === 'unit.read_failed' => 'Check the unit',
-            $code === 'container.read_failed' => 'Check the container',
-            $code === 'unit.stop_failed' => 'Stop the unit',
+            $step === self::ReadStep, $code === 'process.boot_failed' => $docker ? 'Restart the container' : 'Set boot policy',
+            in_array($code, ['process.state_mismatch', 'process.restart_unverified', 'unit.state_mismatch'], true) => 'Verify the state',
+            in_array($code, ['process.read_failed', 'unit.read_failed'], true) => $docker ? 'Check the container' : 'Check the unit',
+            in_array($code, ['process.unit_stop_failed', 'unit.stop_failed'], true) => 'Stop the unit',
             $docker => "{$verb} the container",
             default => "{$verb} the Process",
         };

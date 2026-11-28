@@ -21,8 +21,11 @@ class ProcessLane(CloneLane):
     """Disposable Processes and Schedules on app-dev. Every fixture is created by this lane and removed by it; nothing that existed
     before the case is touched."""
     KINDS = ('process.start', 'process.stop', 'schedule.enable')
-    FAMILY, PRESENT, ABSENT = 'process', 'process.ensure_state', 'schedule.ensure_timer'
-    ALSO = ()
+    # A unit's start and stop and a Node timer compose the host family's strict systemd.unit.ensure; a container's start and stop
+    # still send the process family's action. The family lines of the executor's `enabled` file.
+    FAMILY, PRESENT, ABSENT = 'host\nprocess', 'systemd.unit.ensure', 'schedule.ensure_timer'
+    ALSO = ('process.ensure_state',)
+    UNIT_ACTION, CONTAINER_ACTION = 'systemd.unit.ensure', 'process.ensure_state'
 
     def __init__(self, run, fleet_contract):
         super().__init__(run, fleet_contract)
@@ -209,7 +212,8 @@ class ProcessLane(CloneLane):
                     f'{name}: Process projection or result after {verb}: {row} {public}')
             if via == 'engine':
                 steps = summary['steps']
-                require(len(steps) == 1 and steps[0]['action'] == self.PRESENT and steps[0]['status'] == 'done'
+                action = self.CONTAINER_ACTION if fixture['runtime'] == 'docker' else self.UNIT_ACTION
+                require(len(steps) == 1 and steps[0]['action'] == action and steps[0]['status'] == 'done'
                         and steps[0]['target'] == f'{self.node_id}:process-{fixture["id"]}', f'{name}: engine step {steps}')
                 require(sum(item['record'] == 'open' for item in summary['journal']) == 1, f'{name}: executor did not run once')
             results[verb] = operation
@@ -277,7 +281,8 @@ class ProcessLane(CloneLane):
                     and found.get('instance_destroy', 'operation.target_busy') == 'operation.target_busy', f'{name}: fence while outstanding {found}')
             return found
 
-        operation, result = self.dropped(path + '/stop', f'replay-stop-{name}', 'converge', self.PRESENT, f'{self.node_id}:process-{fixture["id"]}', probe)
+        operation, result = self.dropped(path + '/stop', f'replay-stop-{name}', 'converge', self.CONTAINER_ACTION if fixture['runtime'] == 'docker' else self.UNIT_ACTION,
+                                         f'{self.node_id}:process-{fixture["id"]}', probe)
         if instance:
             # After the terminal receipt the parent's destroy is no longer fenced by the Process. The proof's host Instance is a
             # fixture row, so the removal contract refuses it after the fence; the answer is recorded, not a removal.
@@ -304,7 +309,7 @@ class ProcessLane(CloneLane):
             operation, summary, half, answer, public = self.control(name, 'start', 'engine', f'{name}-start-failed', expect='failed')
             step = summary['steps'][0]
             require(answer['rc'] != 0 and public['error_code'] == 'operation.native_failed' and step['status'] == 'failed'
-                    and step['error_code'] == 'process.apply_failed' and half['node']['UnitFileState'] == 'enabled'
+                    and step['error_code'] == 'unit.apply_failed' and half['node']['UnitFileState'] == 'enabled'
                     and half['node']['ActiveState'] in ('failed', 'inactive') and half['row']['error_code'] == 'operation.native_failed',
                     f'{name}: half-applied start {step} {half}')
         finally:
@@ -328,7 +333,7 @@ class ProcessLane(CloneLane):
                 require(found['schedule_destroy'] == 'operation.target_busy', f'{name}: fence while outstanding {found}')
                 return found
 
-            operation, result = self.dropped(f'schedules/{fixture["id"]}/activate', f'replay-enable-{name}', 'timer', self.ABSENT,
+            operation, result = self.dropped(f'schedules/{fixture["id"]}/activate', f'replay-enable-{name}', 'timer', self.UNIT_ACTION,
                                              f'{self.node_id}:schedule-{fixture["id"]}', probe)
             summary, answer_rc, elapsed = result['operation'], 0, result['request_through_terminal_ms']
         else:
@@ -347,7 +352,7 @@ class ProcessLane(CloneLane):
                 and after['NextElapseUSecRealtime'] not in ('', '0', 'n/a') and row['status'] == 'active' and row['desired_timer_state'] == 'enabled',
                 f'{name}: timer read back {after} {row}')
         if via == 'engine':
-            require(len(summary['steps']) == 1 and summary['steps'][0]['action'] == self.ABSENT and summary['steps'][0]['status'] == 'done'
+            require(len(summary['steps']) == 1 and summary['steps'][0]['action'] == self.UNIT_ACTION and summary['steps'][0]['status'] == 'done'
                     and sum(item['record'] == 'open' for item in summary['journal']) == 1, f'{name}: engine step {summary["steps"]}')
         self.record(f'enable-{name}-{via}' + (f'-{fault}' if fault else ''), {**result, 'before': before, 'after': after, 'row': row})
         self.timings[f'enable-{name}-{via}' + (f'-{fault}' if fault else '')] = elapsed
@@ -451,8 +456,8 @@ class ProductionLane(ProcessLane):
     """The non-production limit: the executor runs on app-dev and on app-prod, and both report every process action. A Process on
     app-dev runs on the engine; one on app-prod, the Node the Gateway's roles place in production, runs wholly on Swamp."""
     KINDS = ('process.start', 'process.stop', 'process.restart')
-    FAMILY, PRESENT, ABSENT = 'process', 'process.ensure_state', 'schedule.ensure_timer'
-    ALSO = ('process.read_instance', 'process.restart')
+    FAMILY, PRESENT, ABSENT = 'host\nprocess', 'process.ensure_state', 'schedule.ensure_timer'
+    ALSO = ('process.read_instance', 'process.restart', 'systemd.unit.ensure')
     PROD = 'app-prod'
     PROD_IP = '10.45.0.3'
     PROD_PATHS = ('/etc/orbit/executor', '/var/lib/orbit/executor', EXECUTOR, '/etc/systemd/system/' + EXECUTOR_UNIT)
