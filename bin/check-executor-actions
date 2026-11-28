@@ -10,6 +10,7 @@ const root = resolve(__dirname, '..')
 const ENUM = 'apps/agent/crates/executor-core/src/action.rs'
 const PAGE = 'docs/reference/executor.md'
 const LIST = 'docs/reference/executor-actions-predating.txt'
+const SIGNER = 'apps/gateway/app/Domain/Executor/ExecutorOrderSigner.php'
 const CONCEPTS = ['instance', 'route', 'process', 'schedule', 'task', 'project', 'node', 'orbit', 't3']
 // The first word of a name, also in the plural: `instances.rename` and `route_publish` name a concept too.
 const concept = (action) => { const word = action.split(/[._]/)[0]; return CONCEPTS.includes(word) || CONCEPTS.includes(word.replace(/s$/, '')) }
@@ -18,14 +19,35 @@ let bad = 0
 const fail = (message) => { bad++; console.log(message) }
 const list = (text) => text.split('\n').map((line) => line.trim()).filter((line) => line !== '' && !line.startsWith('#'))
 
-// The enum's names: the arms of `Action::name`.
+// The enum's names: the rows of the `actions!` table, one per action. Every line of the table is a doc comment or a row in its
+// one written form, so a row this parse cannot read fails instead of passing unseen.
 const source = readFileSync(`${root}/${ENUM}`, 'utf8')
-const names = source.slice(source.indexOf('pub fn name(self)'))
-const actions = [...names.slice(0, names.indexOf('\n    }\n')).matchAll(/Self::\w+\s*=>\s*"([^"]*)"/g)].map((match) => match[1])
+const open = source.indexOf('\nactions! {\n')
+if (open < 0 || source.indexOf('\nactions! {\n', open + 1) >= 0) fail(`${ENUM}: no single \`actions! {\` table`)
+const lines = open < 0 ? [] : source.slice(open + '\nactions! {\n'.length, source.indexOf('\n}\n', open)).split('\n')
+const actions = []
+for (const [index, line] of lines.entries()) {
+  const row = line.match(/^    [A-Z][A-Za-z0-9]* = "([^"]*)", [A-Z][A-Za-z]*, (?:Node|Instance)(?:, (?:fenced|read_only|issues_once|at_most_once|once_per_order))*;$/)
+  if (row) actions.push(row[1])
+  else if (!/^    \/\/\/( |$)/.test(line)) fail(`${ENUM}: line ${index + 1} of the actions! table reads as neither a doc comment nor \`    Variant = "name", Family, Node|Instance[, fenced|read_only|issues_once|at_most_once|once_per_order ...];\``)
+}
 for (const action of actions) if (!/^[a-z0-9_.]+$/.test(action)) fail(`${action}: an action name holds only lower-case letters, digits, "_" and "."`)
-// `ALL` counts the enum's variants, so an arm this parse missed shows as a difference.
-const count = Number((source.match(/ALL: \[Self; (\d+)\]/) ?? [])[1])
-if (actions.length !== count) fail(`${ENUM}: Action::name has ${actions.length} names, but ALL has ${count} actions`)
+for (const [index, action] of actions.entries()) if (index > 0 && actions[index - 1] >= action) fail(`${ENUM}: ${action} is not in wire-name order after ${actions[index - 1]}`)
+// The macro makes the enum's lists from the table; a hand-written list could drift from it. The Rust test
+// every_generated_list_matches_the_table_rows compares each generated value with the rows.
+const macro = source.slice(source.indexOf('macro_rules! actions'), open)
+for (const expansion of ['$($(#[$doc])* $variant,)*', 'pub const ALL: &[Self] = &[$(Self::$variant,)*];', '$(Self::$variant => $name,)*', '$($name => Ok(Self::$variant),)*']) {
+  if (!macro.includes(expansion)) fail(`${ENUM}: the actions! macro no longer expands \`${expansion}\` from the table`)
+}
+// The Gateway signs exactly the actions the executor knows. PHP reads the constant, so a comment or a quoting style counts as PHP counts it.
+const signer = readFileSync(`${root}/${SIGNER}`, 'utf8')
+let signed = []
+try {
+  signed = JSON.parse(execFileSync('php', [], { input: `${signer}\necho json_encode(\\App\\Domain\\Executor\\ExecutorOrderSigner::Actions);\n`, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }))
+} catch (error) { fail(`${SIGNER}: PHP could not read ExecutorOrderSigner::Actions: ${String(error.stderr || error.message).trim()}`) }
+for (const action of actions) if (!signed.includes(action)) fail(`${SIGNER}: Actions lacks ${action}`)
+for (const action of signed) if (!actions.includes(action)) fail(`${SIGNER}: Actions names ${action}, which the executor lacks`)
+for (const [index, action] of signed.entries()) if (signed.indexOf(action) !== index) fail(`${SIGNER}: Actions names ${action} twice`)
 
 // The catalogue: the first table under "### The catalogue". A row's first cell names its primitives, its third cell its state.
 const page = readFileSync(`${root}/${PAGE}`, 'utf8')
@@ -33,10 +55,15 @@ const start = page.indexOf('\n### The catalogue\n')
 if (start < 0) fail(`${PAGE}: no "### The catalogue" section`)
 const built = new Set()
 const planned = new Set()
+const rows = []
 for (const line of (start < 0 ? '' : page.slice(start + 1, page.indexOf('\n### ', start + 1))).split('\n')) {
   const cells = line.split('|').map((cell) => cell.trim())
   if (cells.length < 5 || cells[1] === 'Primitive' || cells[1].startsWith('---')) continue
-  for (const match of cells[1].matchAll(/`([a-z0-9_.]+)`/g)) (cells[3].startsWith('Built') ? built : planned).add(match[1])
+  const named = [...cells[1].matchAll(/`([a-z0-9_.]+)`/g)].map((match) => match[1])
+  if (named.length !== 1 || cells[1] !== `\`${named[0]}\``) { fail(`${PAGE}: a catalogue row names one primitive: ${cells[1]}`); continue }
+  if (rows.length > 0 && rows[rows.length - 1] >= named[0]) fail(`${PAGE}: the catalogue row ${named[0]} is not in name order after ${rows[rows.length - 1]}`)
+  rows.push(named[0])
+  ;(cells[3].startsWith('Built') ? built : planned).add(named[0])
 }
 
 const predating = list(readFileSync(`${root}/${LIST}`, 'utf8'))

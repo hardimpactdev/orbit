@@ -815,20 +815,45 @@ mod tests {
 
     #[test]
     fn only_fenced_actions_keep_an_expiry_out_of_the_journal() {
-        assert!(Action::InstanceDestroy.receipt_fenced() && Action::InstanceSyncBase.receipt_fenced() && Action::InstanceClearBase.receipt_fenced()
-            && Action::InstanceFetchBranch.receipt_fenced() && Action::ProcessEnsureState.receipt_fenced() && Action::ScheduleEnsureTimer.receipt_fenced()
-            && Action::ProcessReadInstance.receipt_fenced() && Action::ProcessRestart.receipt_fenced());
-        assert!(Action::TlsEnsureCsr.receipt_fenced() && Action::RoutePublishSite.receipt_fenced() && Action::DnsPublishRecords.receipt_fenced()
-            && Action::RouteWithdrawSite.receipt_fenced());
+        // One line per action, sorted: the Route actions and the host primitives that change a resource are fenced, and the
+        // read-only probe and reads are not.
+        let fenced = |action: Action| action.receipt_fenced() && !action.read_only();
+        let reads = |action: Action| action.read_only() && !action.receipt_fenced();
+        assert!(fenced(Action::AccountEnsure), "AccountEnsure is fenced");
+        assert!(fenced(Action::CaTrustEnsure), "CaTrustEnsure is fenced");
+        assert!(fenced(Action::ConfigApply), "ConfigApply is fenced");
+        assert!(fenced(Action::DnsPublishRecords), "DnsPublishRecords is fenced");
+        assert!(fenced(Action::DockerContainerEnsure), "DockerContainerEnsure is fenced");
+        assert!(fenced(Action::DockerContainerRestart), "DockerContainerRestart is fenced");
+        assert!(fenced(Action::DotenvEnsure), "DotenvEnsure is fenced");
+        assert!(fenced(Action::FileEnsure), "FileEnsure is fenced");
+        assert!(fenced(Action::GitCheckout), "GitCheckout is fenced");
+        assert!(fenced(Action::GitFetch), "GitFetch is fenced");
+        assert!(fenced(Action::GitRefEnsure), "GitRefEnsure is fenced");
+        assert!(fenced(Action::HostnameEnsure), "HostnameEnsure is fenced");
+        assert!(fenced(Action::IncusInstanceEnsure), "IncusInstanceEnsure is fenced");
+        assert!(fenced(Action::InstanceClearBase), "InstanceClearBase is fenced");
+        assert!(fenced(Action::InstanceDestroy), "InstanceDestroy is fenced");
+        assert!(fenced(Action::InstanceFetchBranch), "InstanceFetchBranch is fenced");
+        assert!(fenced(Action::InstanceSyncBase), "InstanceSyncBase is fenced");
+        assert!(fenced(Action::PosixAclEnsure), "PosixAclEnsure is fenced");
+        assert!(fenced(Action::ProcessEnsureState), "ProcessEnsureState is fenced");
+        assert!(fenced(Action::ProcessReadInstance), "ProcessReadInstance is fenced");
+        assert!(fenced(Action::ProcessRestart), "ProcessRestart is fenced");
+        assert!(fenced(Action::RoutePublishSite), "RoutePublishSite is fenced");
+        assert!(fenced(Action::RouteWithdrawSite), "RouteWithdrawSite is fenced");
+        assert!(fenced(Action::ScheduleEnsureTimer), "ScheduleEnsureTimer is fenced");
+        assert!(fenced(Action::SystemdUnitEnsure), "SystemdUnitEnsure is fenced");
+        assert!(fenced(Action::SystemdUnitRestart), "SystemdUnitRestart is fenced");
+        assert!(fenced(Action::SystemdUnitSignal), "SystemdUnitSignal is fenced");
+        assert!(fenced(Action::TlsEnsureCsr), "TlsEnsureCsr is fenced");
         assert!(!Action::Sleep.receipt_fenced() && !Action::InstanceCheckout.receipt_fenced());
-        // The host primitives that change a resource are fenced as the Route actions they replace; the read-only probe and reads are not.
-        for action in [Action::FileEnsure, Action::DotenvEnsure, Action::PosixAclEnsure, Action::CaTrustEnsure, Action::SystemdUnitEnsure, Action::ConfigApply, Action::AccountEnsure, Action::HostnameEnsure,
-            Action::GitFetch, Action::GitCheckout, Action::GitRefEnsure, Action::IncusInstanceEnsure, Action::SystemdUnitRestart, Action::SystemdUnitSignal, Action::DockerContainerEnsure, Action::DockerContainerRestart] {
-            assert!(action.receipt_fenced() && !action.read_only(), "{action} is fenced");
-        }
-        for action in [Action::HttpProbe, Action::FileRead, Action::AccountRead, Action::GitWorktreeRead, Action::IncusInstanceRead] {
-            assert!(action.read_only() && !action.receipt_fenced(), "{action} reads only");
-        }
+        assert!(reads(Action::AccountRead), "AccountRead reads only");
+        assert!(reads(Action::FileRead), "FileRead reads only");
+        assert!(reads(Action::GitWorktreeRead), "GitWorktreeRead reads only");
+        assert!(reads(Action::HttpProbe), "HttpProbe reads only");
+        assert!(reads(Action::IncusInstanceRead), "IncusInstanceRead reads only");
+        assert!(reads(Action::InstanceWorkRead), "InstanceWorkRead reads only");
     }
 
     #[test]
