@@ -46,6 +46,8 @@
     state: directory
     owner: "{{ rt.swamp.user }}"
     group: "{{ ansible_facts.getent_passwd[rt.swamp.user][2] }}"
+    # Symbolic, so an existing folder keeps the access it has; only group and other write is removed.
+    mode: 'u=rwx,go-w'
 - name: Write the Swamp credential env when missing
   vars: { swamp_config: "{{ ansible_facts.getent_passwd[rt.swamp.user][4] }}/.config/swamp" }
   ansible.builtin.copy:
