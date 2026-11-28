@@ -193,22 +193,28 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
     }
 }
 
-fn invalid(detail: &str) -> Failure {
+pub(crate) fn invalid(detail: &str) -> Failure {
     Failure::new("incus.input_invalid", detail)
 }
 
-fn validate(input: &Input) -> Result<(), Failure> {
-    if let Some(socket) = &input.socket {
+/// Checks what every order of the family names: an absolute socket, one project, one instance and a budget within bounds.
+pub(crate) fn validate_target(socket: Option<&str>, project: &str, name: &str, timeout_seconds: u64) -> Result<(), Failure> {
+    if let Some(socket) = socket {
         if !socket.starts_with('/') || socket.split('/').any(|part| part == "..") {
             return Err(invalid("socket"));
         }
     }
-    if !NAME.is_match(&input.project) || !INSTANCE.is_match(&input.name) {
+    if !NAME.is_match(project) || !INSTANCE.is_match(name) {
         return Err(invalid("project or name"));
     }
-    if input.timeout_seconds == 0 || input.timeout_seconds > MAX_SECONDS {
+    if timeout_seconds == 0 || timeout_seconds > MAX_SECONDS {
         return Err(invalid("timeout_seconds"));
     }
+    Ok(())
+}
+
+fn validate(input: &Input) -> Result<(), Failure> {
+    validate_target(input.socket.as_deref(), &input.project, &input.name, input.timeout_seconds)?;
     match (&input.source, &input.profiles) {
         (None, None) => Ok(()),
         (Some(_), _) if input.state == State::Absent => Err(invalid("source with absent")),
@@ -258,7 +264,7 @@ fn read(incus: &NodeSystem, url: &str) -> Result<Option<Found>, Failure> {
     }
 }
 
-fn unexpected(url: &str, answer: &Answer) -> Failure {
+pub(crate) fn unexpected(url: &str, answer: &Answer) -> Failure {
     Failure::new(API_FAILED, format!("{url}: {answer:?}"))
 }
 

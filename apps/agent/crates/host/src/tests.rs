@@ -42,11 +42,27 @@ struct Fake {
     /// What `getent -- <database> <key>` answers, by `<database> <key>`: its exit code and output bytes. A key it does not hold
     /// exits 2.
     getent: RefCell<BTreeMap<String, Answer>>,
+    /// The kernel's host name, the `set_hostname` calls made, and whether the next one fails or is ignored.
+    kernel: RefCell<String>,
+    hostname_sets: std::cell::Cell<usize>,
+    hostname_fault: std::cell::Cell<Option<HostnameFault>>,
+    /// Whether user and group lookups fail, as with no NSS, and the folders synced.
+    lookups_down: std::cell::Cell<bool>,
+    synced: RefCell<Vec<std::path::PathBuf>>,
+}
+
+/// How the fake's next `set_hostname` misbehaves.
+#[derive(Debug, Clone, Copy)]
+enum HostnameFault {
+    /// It fails, as a missing `CAP_SYS_ADMIN` would.
+    Fail,
+    /// It answers success and changes nothing.
+    Ignore,
 }
 
 impl Fake {
     fn new() -> Self {
-        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default() }
+        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default() }
     }
 
     fn put(&mut self, content: &[u8]) -> serde_json::Value {
@@ -168,6 +184,9 @@ impl System for Fake {
             fs::remove_file(&dest).expect("remove the destination");
             fs::hard_link(source, dest).expect("relink");
         }
+        if self.lookups_down.get() {
+            return Err("lookups unavailable".to_owned());
+        }
         Ok(match name {
             "ghost" => return Err("no user ghost".to_owned()),
             "web" => WEB,
@@ -177,6 +196,9 @@ impl System for Fake {
     }
 
     fn group(&self, name: &str) -> Result<u32, String> {
+        if self.lookups_down.get() {
+            return Err("lookups unavailable".to_owned());
+        }
         match name {
             "ghost" => Err("no group ghost".to_owned()),
             "team" => Ok(TEAM),
@@ -203,6 +225,10 @@ impl System for Fake {
         Ok(())
     }
 
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.run(seconds, argv)
+    }
+
     fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         self.ran.borrow_mut().push(argv.to_vec());
         let [program, dashes, database, key] = argv else { return Err("not a getent call".to_owned()) };
@@ -210,6 +236,35 @@ impl System for Fake {
             return Err("not a fixed getent argv".to_owned());
         }
         Ok(self.getent.borrow().get(&format!("{database} {key}")).cloned().unwrap_or((Some(2), Vec::new())))
+    }
+
+    fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        self.run(u32::try_from(limit.as_secs()).unwrap_or(u32::MAX), argv)
+    }
+
+    fn root_ids(&self) -> (u32, u32) {
+        me()
+    }
+
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.synced.borrow_mut().push(path.to_path_buf());
+        fs::File::open(path)?.sync_all()
+    }
+
+    fn hostname(&self) -> Result<String, String> {
+        Ok(self.kernel.borrow().clone())
+    }
+
+    fn set_hostname(&self, name: &str) -> Result<(), String> {
+        self.hostname_sets.set(self.hostname_sets.get() + 1);
+        match self.hostname_fault.take() {
+            Some(HostnameFault::Fail) => Err("Operation not permitted".to_owned()),
+            Some(HostnameFault::Ignore) => Ok(()),
+            None => {
+                name.clone_into(&mut self.kernel.borrow_mut());
+                Ok(())
+            }
+        }
     }
 
     fn blob(&self, digest: &str) -> Result<Vec<u8>, String> {
@@ -702,8 +757,16 @@ impl System for Late {
         self.fake.run(seconds, argv)
     }
 
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.fake.change(seconds, argv)
+    }
+
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         self.fake.status(seconds, argv)
+    }
+
+    fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        self.run(u32::try_from(limit.as_secs()).unwrap_or(u32::MAX), argv)
     }
 
     fn blob(&self, digest: &str) -> Result<Vec<u8>, String> {
@@ -1534,4 +1597,322 @@ fn account_read_reads_the_hosts_own_account_database() {
     let system = NodeSystem::new("/nonexistent");
     assert_eq!(account_read(&system, &json!({"user": "root"})).expect("root"), Account::Present { user: "root".to_owned(), uid: 0, gid: 0, group: "root".to_owned(), home: "/root".to_owned() });
     assert_eq!(account_read(&system, &json!({"user": "no-such-user-here"})).expect("absent"), Account::Absent);
+}
+
+/// A fake systemd for `systemd.unit.restart` and `systemd.unit.signal`: one unit whose run a restart replaces, a clock the
+/// test moves, and every `systemctl` argv it was given. Only the clean runner answers; `run` fails, so a primitive that
+/// used the inheriting runner fails its test.
+struct Systemd {
+    root: tempfile::TempDir,
+    load: &'static str,
+    active: RefCell<&'static str>,
+    invocation: RefCell<u32>,
+    entered: RefCell<u64>,
+    main_pid: RefCell<u64>,
+    /// Reads after a restart before the new run shows; `None` never shows it.
+    settle: RefCell<Option<u32>>,
+    /// The state the new run settles in.
+    settles_as: &'static str,
+    pending: RefCell<Option<u32>>,
+    calls: RefCell<Vec<Vec<String>>>,
+    /// The time limit each call was given.
+    limits: RefCell<Vec<std::time::Duration>>,
+    /// How long each call takes on the test's clock.
+    cost: std::time::Duration,
+    /// Each call answers after its full cost, past its time limit, as a command `timeout` could not end at once.
+    overrun: bool,
+    clock: RefCell<std::time::Instant>,
+}
+
+impl Systemd {
+    fn new() -> Self {
+        Self { root: tempfile::tempdir().expect("a scratch root"), load: "loaded", active: RefCell::new("active"), invocation: RefCell::new(1), entered: RefCell::new(100), main_pid: RefCell::new(42), settle: RefCell::new(Some(2)), settles_as: "active", pending: RefCell::default(), calls: RefCell::default(), limits: RefCell::default(), cost: std::time::Duration::ZERO, overrun: false, clock: RefCell::new(std::time::Instant::now()) }
+    }
+
+    fn verbs(&self, verb: &str) -> usize {
+        self.calls.borrow().iter().filter(|argv| argv[1] == verb).count()
+    }
+}
+
+impl System for Systemd {
+    fn root(&self) -> &Path {
+        self.root.path()
+    }
+
+    fn run(&self, _seconds: u32, _argv: &[String]) -> Result<String, String> {
+        Err("the inheriting runner".to_owned())
+    }
+
+    fn change(&self, _seconds: u32, _argv: &[String]) -> Result<String, String> {
+        Err("the changing runner".to_owned())
+    }
+
+    fn status(&self, _seconds: u32, _argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+        Err("no status".to_owned())
+    }
+
+    fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        self.calls.borrow_mut().push(argv.to_vec());
+        self.limits.borrow_mut().push(limit);
+        *self.clock.borrow_mut() += if self.overrun { self.cost } else { self.cost.min(limit) };
+        if self.cost > limit && !self.overrun {
+            return Err("timeout ended the call".to_owned());
+        }
+        if argv[0] != "/usr/bin/systemctl" || argv.iter().position(|arg| arg == "--") != Some(argv.len() - 2) {
+            return Err(format!("not a fixed systemctl argv with the unit as the one operand after --: {argv:?}"));
+        }
+        match argv[1].as_str() {
+            "show" => {
+                let mut pending = self.pending.borrow_mut();
+                if let Some(left) = pending.as_mut() {
+                    if *left == 0 {
+                        *pending = None;
+                        *self.invocation.borrow_mut() += 1;
+                        *self.entered.borrow_mut() += 1000;
+                        *self.active.borrow_mut() = self.settles_as;
+                        *self.main_pid.borrow_mut() += 1;
+                    } else {
+                        *left -= 1;
+                        *self.active.borrow_mut() = "activating";
+                    }
+                }
+                let invocation = *self.invocation.borrow();
+                Ok(format!(
+                    "LoadState={}\nActiveState={}\nInvocationID={invocation:032x}\nActiveEnterTimestampMonotonic={}\nMainPID={}\n",
+                    self.load, self.active.borrow(), self.entered.borrow(), self.main_pid.borrow()
+                ))
+            }
+            "restart" => {
+                *self.pending.borrow_mut() = *self.settle.borrow();
+                if self.settle.borrow().is_none() {
+                    *self.active.borrow_mut() = "activating";
+                }
+                Ok(String::new())
+            }
+            "kill" => Ok(String::new()),
+            verb => Err(format!("unexpected verb {verb}")),
+        }
+    }
+
+    fn blob(&self, _sha256: &str) -> Result<Vec<u8>, String> {
+        Err("no blobs".to_owned())
+    }
+
+    fn now(&self) -> std::time::Instant {
+        *self.clock.borrow()
+    }
+
+    fn sleep(&self, duration: std::time::Duration) {
+        *self.clock.borrow_mut() += duration;
+    }
+}
+
+#[test]
+fn unit_restart_restarts_once_and_reads_back_a_new_active_run() {
+    let systemd = Systemd::new();
+    let answer = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 5000})).expect("restarted");
+    let answer: serde_json::Value = serde_json::from_str(&answer).expect("json");
+    assert_eq!(answer["state"], "restarted");
+    assert_eq!(answer["invocation_id"], format!("{:032x}", 2));
+    assert_eq!(answer["active_enter_timestamp_monotonic"], 1100);
+    assert_eq!(systemd.verbs("restart"), 1);
+    let restart = systemd.calls.borrow().iter().find(|argv| argv[1] == "restart").cloned().expect("a restart");
+    assert_eq!(restart, strings(&["/usr/bin/systemctl", "restart", "--no-block", "--", "web.service"]));
+}
+
+#[test]
+fn unit_restart_fails_its_budget_when_no_new_run_shows() {
+    let systemd = Systemd::new();
+    *systemd.settle.borrow_mut() = None;
+    let failure = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("no new run");
+    assert_eq!(failure.code, "unit.restart_timeout");
+    assert_eq!(systemd.verbs("restart"), 1, "it never restarts again while it waits");
+    // A new run that settles failed is no restart.
+    let systemd = Systemd { settles_as: "failed", ..Systemd::new() };
+    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("failed run").code, "unit.restart_failed");
+}
+
+#[test]
+fn unit_restart_and_signal_refuse_a_unit_systemd_has_not_loaded() {
+    let systemd = Systemd { load: "not-found", ..Systemd::new() };
+    assert_eq!(unit_restart(&systemd, &json!({"unit": "gone.service", "budget_ms": 1000})).expect_err("unloaded").code, "unit.not_loaded");
+    assert_eq!(unit_signal(&systemd, &json!({"unit": "gone.service", "signal": "SIGHUP", "budget_ms": 1000})).expect_err("unloaded").code, "unit.not_loaded");
+    assert_eq!(systemd.verbs("restart") + systemd.verbs("kill"), 0);
+}
+
+#[test]
+fn unit_signal_delivers_one_signal_to_the_main_process() {
+    let systemd = Systemd::new();
+    let answer = unit_signal(&systemd, &json!({"unit": "web.service", "signal": "SIGUSR1", "budget_ms": 1000})).expect("delivered");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).expect("json"), json!({"main_pid": 42, "signal": "SIGUSR1", "state": "delivered"}));
+    let kill = systemd.calls.borrow().iter().find(|argv| argv[1] == "kill").cloned().expect("a kill");
+    assert_eq!(kill, strings(&["/usr/bin/systemctl", "kill", "--kill-who=main", "--signal=SIGUSR1", "--", "web.service"]));
+    // A unit with no main process takes no signal.
+    let systemd = Systemd::new();
+    *systemd.main_pid.borrow_mut() = 0;
+    assert_eq!(unit_signal(&systemd, &json!({"unit": "web.service", "signal": "SIGHUP", "budget_ms": 1000})).expect_err("no main").code, "unit.not_running");
+    assert_eq!(systemd.verbs("kill"), 0);
+}
+
+#[test]
+fn unit_restart_and_signal_refuse_names_signals_and_budgets_outside_their_shape() {
+    let systemd = Systemd::new();
+    for unit in ["-now.service", "--now.service", ".hidden.service", "../web.service", "/etc/systemd/system/web.service", "web", "web.conf", "web service.service", "worker@1.service", "worker@.service", ""] {
+        assert_eq!(unit_restart(&systemd, &json!({"unit": unit, "budget_ms": 1000})).expect_err(unit).code, "host.input_invalid", "{unit}");
+    }
+    assert_eq!(unit_restart(&systemd, &json!({"unit": format!("{}.service", "a".repeat(250)), "budget_ms": 1000})).expect_err("long").code, "host.input_invalid");
+    // A template instance passes only when the input admits templates; the bare template never does.
+    assert_eq!(unit_restart(&systemd, &json!({"unit": "worker@.service", "template": true, "budget_ms": 1000})).expect_err("bare").code, "host.input_invalid");
+    assert!(unit_restart(&systemd, &json!({"unit": "worker@1.service", "template": true, "budget_ms": 1000})).is_ok());
+    for signal in ["HUP", "SIGSTOP", "9", "sighup"] {
+        assert_eq!(unit_signal(&systemd, &json!({"unit": "web.service", "signal": signal, "budget_ms": 1000})).expect_err(signal).code, "host.input_invalid");
+    }
+    for budget in [0, 999, 300_001] {
+        assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": budget})).expect_err("budget").code, "host.input_invalid");
+    }
+    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000, "argv": ["x"]})).expect_err("unknown field").code, "host.input_invalid");
+    assert_eq!(unit_signal(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("no signal").code, "host.input_invalid");
+    assert_eq!(systemd.verbs("restart") + systemd.verbs("kill"), 1, "only the admitted template restarted");
+}
+
+#[test]
+fn unit_restart_and_signal_give_each_call_exactly_the_budget_left_and_never_count_a_late_answer() {
+    use std::time::Duration;
+    // Each call takes 300 ms of a 1,000 ms budget: the read, the restart and the first read-back get 1000, 700 and 400 ms.
+    let systemd = Systemd { cost: Duration::from_millis(300), ..Systemd::new() };
+    *systemd.settle.borrow_mut() = Some(0);
+    let answer = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect("in time");
+    assert!(answer.contains("restarted"));
+    assert_eq!(*systemd.limits.borrow(), [1000, 700, 400].map(Duration::from_millis));
+
+    // At 450 ms a call, the third call has 100 ms left and `timeout` ends it at the deadline: no answer, so no restart counts.
+    let systemd = Systemd { cost: Duration::from_millis(450), ..Systemd::new() };
+    *systemd.settle.borrow_mut() = Some(0);
+    let failure = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late");
+    assert_eq!(failure.code, "unit.restart_timeout");
+    assert_eq!(*systemd.limits.borrow(), [1000, 550, 100].map(Duration::from_millis), "never rounded up to a whole second");
+    assert_eq!(systemd.verbs("restart"), 1);
+
+    // A call that answers past the deadline anyway: the new active run it reports at 1,350 ms is no timely restart.
+    let systemd = Systemd { cost: Duration::from_millis(450), overrun: true, ..Systemd::new() };
+    *systemd.settle.borrow_mut() = Some(0);
+    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late answer").code, "unit.restart_timeout");
+
+    // A read that answers after the deadline refuses before any restart.
+    let systemd = Systemd { cost: Duration::from_millis(1001), ..Systemd::new() };
+    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late read").code, "unit.restart_timeout");
+    assert_eq!(systemd.verbs("restart"), 0);
+
+    // A kill that answers after the deadline is no delivered signal.
+    let systemd = Systemd { cost: Duration::from_millis(600), ..Systemd::new() };
+    let failure = unit_signal(&systemd, &json!({"unit": "web.service", "signal": "SIGHUP", "budget_ms": 1000})).expect_err("late kill");
+    assert_eq!(failure.code, "unit.signal_timeout");
+    assert_eq!(*systemd.limits.borrow(), [1000, 400].map(Duration::from_millis));
+}
+
+#[test]
+fn hostname_sets_the_kernel_and_the_file_and_a_repeat_answers_zero() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/etc")).expect("etc");
+    let input = json!({"hostname": "copy-7.example.test"});
+    assert_eq!(hostname_ensure(&system, &input), Ok(2));
+    assert_eq!(system.read("/etc/hostname"), b"copy-7.example.test\n");
+    assert_eq!(fs::metadata(system.path("/etc/hostname")).expect("meta").mode() & 0o7777, 0o644);
+    assert_eq!(*system.kernel.borrow(), "copy-7.example.test");
+    assert_eq!(hostname_ensure(&system, &input), Ok(0));
+    assert_eq!(system.hostname_sets.get(), 1, "a repeat sets nothing");
+    assert_eq!(system.ran.borrow().len(), 0, "it runs no command");
+}
+
+#[test]
+fn hostname_changes_only_the_part_that_differs_and_keeps_the_file_owner_and_mode() {
+    let system = Fake::new();
+    system.write("/etc/hostname", b"old\n");
+    *system.kernel.borrow_mut() = "copy".to_owned();
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(1));
+    assert_eq!(system.hostname_sets.get(), 0);
+    assert_eq!(system.read("/etc/hostname"), b"copy\n");
+    assert_eq!(fs::metadata(system.path("/etc/hostname")).expect("meta").mode() & 0o7777, 0o640, "an existing file keeps its mode");
+
+    *system.kernel.borrow_mut() = "drifted".to_owned();
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(1));
+    assert_eq!(system.hostname_sets.get(), 1);
+    assert_eq!(*system.kernel.borrow(), "copy");
+}
+
+#[test]
+fn hostname_refuses_anything_but_an_rfc_1123_name_before_any_change() {
+    let system = Fake::new();
+    system.write("/etc/hostname", b"before\n");
+    let long_label = "a".repeat(64);
+    let long_name = format!("{}.{}", "a".repeat(32), "b".repeat(32));
+    for name in ["", "Copy", "-copy", "copy-", "a..b", "copy.", ".copy", "co py", "co_py", "cöpy", "copy\n", long_label.as_str(), long_name.as_str()] {
+        assert_eq!(hostname_ensure(&system, &json!({"hostname": name})).map_err(|failure| failure.code), Err("host.input_invalid"), "{name:?}");
+    }
+    for input in [json!({}), json!({"hostname": "copy", "file": "/etc/other"}), json!({"hostname": ["copy"]}), json!("copy"), json!(["copy"])] {
+        assert_eq!(hostname_ensure(&system, &input).map_err(|failure| failure.code), Err("host.input_invalid"), "{input}");
+    }
+    assert_eq!(system.read("/etc/hostname"), b"before\n");
+    assert_eq!(system.hostname_sets.get(), 0);
+    let longest = format!("{}.{}", "a".repeat(31), "b".repeat(32));
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": longest})), Ok(2), "64 bytes fit the kernel");
+}
+
+#[test]
+fn hostname_refuses_a_file_that_is_not_plain_before_any_change() {
+    let system = Fake::new();
+    system.write("/etc/elsewhere", b"before\n");
+    std::os::unix::fs::symlink(system.path("/etc/elsewhere"), system.path("/etc/hostname")).expect("link");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})).map_err(|failure| failure.code), Err("hostname.state_ambiguous"));
+    assert!(fs::symlink_metadata(system.path("/etc/hostname")).expect("link").file_type().is_symlink(), "the link stays");
+    assert_eq!(system.read("/etc/elsewhere"), b"before\n");
+    fs::remove_file(system.path("/etc/hostname")).expect("unlink");
+    fs::create_dir(system.path("/etc/hostname")).expect("folder");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})).map_err(|failure| failure.code), Err("hostname.state_ambiguous"));
+    assert_eq!(system.hostname_sets.get(), 0);
+    assert_eq!(*system.kernel.borrow(), "before");
+}
+
+#[test]
+fn hostname_retry_after_a_failed_set_converges_and_counts_only_what_it_changed() {
+    let system = Fake::new();
+    system.write("/etc/hostname", b"before\n");
+    system.hostname_fault.set(Some(HostnameFault::Fail));
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})).map_err(|failure| failure.code), Err("hostname.ensure_failed"));
+    assert_eq!(system.read("/etc/hostname"), b"copy\n");
+    assert_eq!(*system.kernel.borrow(), "before");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(1), "the retry sets only the kernel's name");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(0));
+}
+
+#[test]
+fn hostname_fails_when_the_kernel_reads_back_another_name() {
+    let system = Fake::new();
+    system.write("/etc/hostname", b"copy\n");
+    system.hostname_fault.set(Some(HostnameFault::Ignore));
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})).map_err(|failure| failure.code), Err("hostname.not_converged"));
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(1));
+}
+
+#[test]
+fn hostname_creates_the_file_with_no_name_lookup_and_no_process() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/etc")).expect("etc");
+    system.lookups_down.set(true);
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(2));
+    assert_eq!(system.read("/etc/hostname"), b"copy\n");
+    assert_eq!(fs::metadata(system.path("/etc/hostname")).expect("meta").mode() & 0o7777, 0o644);
+    assert!(system.ran.borrow().is_empty(), "no process runs");
+}
+
+#[test]
+fn hostname_syncs_the_folder_after_a_creation_and_a_replace_and_not_on_a_repeat() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/etc")).expect("etc");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(2));
+    assert_eq!(*system.synced.borrow(), [system.path("/etc")], "the creation is synced");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "other"})), Ok(2));
+    assert_eq!(system.synced.borrow().len(), 2, "the replace is synced");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "other"})), Ok(0));
+    assert_eq!(system.synced.borrow().len(), 2, "a repeat writes and syncs nothing");
 }
