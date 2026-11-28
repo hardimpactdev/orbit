@@ -1,5 +1,5 @@
 import { assertEquals, assertThrows } from "jsr:@std/assert@1.0.19";
-import { mergeDns } from "./dns.ts";
+import { canonicalCatalog, mergeDns } from "./dns.ts";
 const snapshot = (moving: string, other: string, extra = false) => ({
     records:
         `# Managed by Orbit.\nhost-record=moving.test,${moving}\nhost-record=other.test,${other}\n${
@@ -150,25 +150,13 @@ Deno.test("a retired requester answer that both snapshots omit leaves the live c
     );
 });
 
-Deno.test("a LAN Route withdrawal drops the requester map it empties, as the Gateway render and merge_dns do", async () => {
-    // The fixture is merge_dns's output for the same withdrawal: both writers must leave the same canonical catalog.
-    const fixture = JSON.parse(await Deno.readTextFile(new URL("../../../../../../apps/gateway/tests/Fixtures/PrivateDns/swamp-lan-withdrawal-catalog.json", import.meta.url)));
-    const records = "# Managed by Orbit.\nhost-record=lan.example,10.44.0.7\nhost-record=other.example,10.44.0.8\n";
-    const before = { records, catalog: JSON.stringify({ records: { "lan.example": "10.44.0.7" }, overrides: { "10.44.0.9": { "lan.example": "192.168.1.7" } } }) };
-    const after = { records: "# Managed by Orbit.\nhost-record=other.example,10.44.0.8\n", catalog: JSON.stringify({ records: {}, overrides: { "10.44.0.9": {} } }) };
-    const written = JSON.parse(mergeDns(before, after, { records, catalog: fixture.live_before }).catalog);
-
-    assertEquals(written.overrides, {});
-    assertEquals(written, JSON.parse(fixture.written));
-});
-
-Deno.test("a requester map that the withdrawal and a retired answer leave empty goes, and a non-empty sibling stays", async () => {
-    // The fixture is mergeDns's output for a LAN Route's withdrawal while withdrawRetired removes the same requester's stale
-    // Process answer: the requester the after state still names with no answer leaves no `{}` behind.
-    const fixture = JSON.parse(await Deno.readTextFile(new URL("../../../../../../apps/gateway/tests/Fixtures/PrivateDns/swamp-lan-retired-catalog.json", import.meta.url)));
-    const live = { records: fixture.before.records, catalog: fixture.live_before };
-    const written = JSON.parse(mergeDns(fixture.before, fixture.after, live).catalog);
-
-    assertEquals(written.overrides, { "10.44.0.10": { "kept.example": "192.168.1.5" } });
-    assertEquals(written, JSON.parse(fixture.written));
+Deno.test("mergeDns writes the Gateway's canonical catalog, byte for byte as merge_dns, whatever order the live file had", async () => {
+    // The fixtures merge_dns wrote: a requesters-first live file, a records-first one, a LAN Route's withdrawal, and one that retires
+    // an answer of the same requester while a non-empty sibling stays.
+    for (const name of ["swamp-requesters-first-catalog", "swamp-withdrawal-plan-catalog", "swamp-lan-withdrawal-catalog", "swamp-lan-retired-catalog"]) {
+        const fixture = JSON.parse(await Deno.readTextFile(new URL(`../../../../../../apps/gateway/tests/Fixtures/PrivateDns/${name}.json`, import.meta.url)));
+        const written = mergeDns(fixture.before, fixture.after, { records: fixture.before.records, catalog: fixture.live_before }).catalog;
+        assertEquals(written, fixture.written, name);
+        assertEquals(written, canonicalCatalog(JSON.parse(fixture.gateway_render)), name);
+    }
 });

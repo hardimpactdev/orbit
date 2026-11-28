@@ -216,6 +216,20 @@ def _catalog(before, after, current, alternatives, top=False):
     return merge_sections(leaf(before), leaf(after), leaf(current), "dns", [leaf(value) for value in alternatives]).get("value", MISSING)
 
 
+def canonical_catalog(catalog):
+    """The catalog as the Gateway's canonical render (RouteFileGuards::catalogDigest): every object's keys in byte order, an empty
+    array as an empty map, compact, unescaped, and one newline. The bytes no longer depend on the order of the file merged into, so
+    the engine's guard finds the admitted state; the content, and so every DNS answer, is unchanged."""
+    def canonical(value):
+        if isinstance(value, dict):
+            return {key: canonical(value[key]) for key in sorted(value)}
+        if isinstance(value, list):
+            return {} if not value else [canonical(item) for item in value]
+        return value
+
+    return json.dumps(canonical(catalog), separators=(",", ":"), ensure_ascii=False) + "\n"
+
+
 def _withdraw_retired(merged, desired, retired):
     """Removes each retired requester answer the live catalog still holds at its retired address, unless the desired state wants it,
     as mergeDns's withdrawRetired does (docs/reference/private-dns.md#public-process-names). A requester map left empty goes: it
@@ -244,7 +258,7 @@ def merge_dns(before, after, current, alternatives=()):
     catalog = _withdraw_retired(_catalog(json.loads(before["catalog"]), desired, json.loads(current["catalog"]),
                                          [json.loads(state["catalog"]) for state in alternatives], True), desired, after.get("retired"))
     return {"records": "# Managed by Orbit.\n" + "\n".join(sorted(values.values())) + "\n",
-            "catalog": json.dumps(catalog, separators=(",", ":"), ensure_ascii=False) + "\n"}
+            "catalog": canonical_catalog(catalog)}
 
 
 def _resolve(text, account, group=None):

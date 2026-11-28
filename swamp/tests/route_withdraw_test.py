@@ -387,33 +387,24 @@ class RouteWithdrawTest(unittest.TestCase):
         self.assertEqual(json.loads(self.catalog.read_text()), {"records": {"shop.example": "10.44.0.7"}})
         self.assertEqual((self.previous / "orbit-records.conf").read_text(), records("i7.test", "shop.example"))
 
-    def test_a_lan_route_withdrawal_drops_the_requester_map_it_empties_as_the_gateway_render_does(self):
-        # The fixture is merge_dns's own output for a LAN Route's withdrawal, beside the Gateway's render of the same state. Swamp
-        # used to keep `"10.44.0.9": {}`, an empty map that answers nothing; the engine's canonical catalog guard then refused.
-        fixture = json.loads((Path(__file__).resolve().parents[2] / "apps/gateway/tests/Fixtures/PrivateDns/swamp-lan-withdrawal-catalog.json").read_text())
-        records = "# Managed by Orbit.\nhost-record=lan.example,10.44.0.7\nhost-record=other.example,10.44.0.8\n"
-        before = {"records": records, "catalog": json.dumps({"records": {"lan.example": "10.44.0.7"}, "overrides": {"10.44.0.9": {"lan.example": "192.168.1.7"}}})}
-        after = {"records": "# Managed by Orbit.\nhost-record=other.example,10.44.0.8\n", "catalog": json.dumps({"records": {}, "overrides": {"10.44.0.9": {}}})}
-        written = WITHDRAW.merge_dns(before, after, {"records": records, "catalog": fixture["live_before"]})["catalog"]
-
-        def canonical(text):
+    def test_merge_dns_writes_the_gateways_canonical_catalog_whatever_order_the_live_file_had(self):
+        # The fixtures mergeDns's test runs too: a requesters-first live file, a records-first one, a LAN Route's withdrawal, and one
+        # that retires an answer of the same requester. The output is the Gateway's canonical render of the same content, byte for
+        # byte (RouteFileGuards::canonicalCatalog), so the engine's guard finds the admitted state.
+        def gateway_canonical(text):
             def walk(value):
                 if isinstance(value, dict):
                     return {key: walk(value[key]) for key in sorted(value)}
-                return {} if value == [] else value
-            return json.dumps(walk(json.loads(text)), separators=(",", ":"), ensure_ascii=False)
+                return ({} if not value else [walk(item) for item in value]) if isinstance(value, list) else value
+            return json.dumps(walk(json.loads(text)), separators=(",", ":"), ensure_ascii=False) + "\n"
 
-        self.assertEqual(written, fixture["written"])
-        self.assertEqual(json.loads(written)["overrides"], {})
-        self.assertEqual(canonical(written), canonical(fixture["gateway_render"]))
-
-    def test_a_retired_answer_and_the_requester_map_it_empties_go_as_mergedns_does(self):
-        # The same fixture the TS test runs (mergeDns's output): Python's merge_dns must write the same bytes.
-        fixture = json.loads((Path(__file__).resolve().parents[2] / "apps/gateway/tests/Fixtures/PrivateDns/swamp-lan-retired-catalog.json").read_text())
-        written = WITHDRAW.merge_dns(fixture["before"], fixture["after"], {"records": fixture["before"]["records"], "catalog": fixture["live_before"]})["catalog"]
-
-        self.assertEqual(json.loads(written)["overrides"], {"10.44.0.10": {"kept.example": "192.168.1.5"}})
-        self.assertEqual(written, fixture["written"])
+        folder = Path(__file__).resolve().parents[2] / "apps/gateway/tests/Fixtures/PrivateDns"
+        for name in ("swamp-requesters-first-catalog", "swamp-withdrawal-plan-catalog", "swamp-lan-withdrawal-catalog", "swamp-lan-retired-catalog"):
+            with self.subTest(name=name):
+                fixture = json.loads((folder / f"{name}.json").read_text())
+                written = WITHDRAW.merge_dns(fixture["before"], fixture["after"], {"records": fixture["before"]["records"], "catalog": fixture["live_before"]})["catalog"]
+                self.assertEqual(written, fixture["written"])
+                self.assertEqual(written, gateway_canonical(fixture["gateway_render"]))
 
     def test_equal_dns_states_write_nothing_so_the_workflow_skips_that_visit(self):
         # An in-TLD Route captures four equal DNS states (no line of its own; NativeRoutePublicationArtifacts::scope). Applied, they

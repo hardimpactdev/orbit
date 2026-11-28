@@ -292,12 +292,17 @@ final readonly class RouteWithdrawalSteps
         $guard = $withdrawal->guard($row['node']);
         $file = static function (string $path, string $content, string $file, string $admitted) use ($run, $index, $guard): array {
             $read = $run === null ? null : self::read($run, "dnsread-{$index}-{$file}");
+            // A catalog Swamp already wrote in its canonical bytes of the desired state (a retry, or names never published) is
+            // kept byte for byte: the write holds those bytes and changes nothing.
+            if ($file === 'catalog' && $read !== null && $read['kind'] === 'file' && $read['sha256'] === RouteFileGuards::catalogDigest($content)) {
+                $content = RouteFileGuards::canonicalCatalog($content);
+            }
             $from = match (true) {
                 $read === null => RouteDestroyEngineFlow::digest($guard, $admitted),
                 $read['kind'] === 'link' => null,
                 $read['kind'] === 'file' && $read['sha256'] === hash('sha256', $content) => $read['sha256'],
-                // The admitted catalog in another writer's bytes (RouteFileGuards::acceptsCatalog).
-                $read['kind'] === 'file' && $file === 'catalog' && RouteFileGuards::acceptsCatalog($guard, $read['sha256']) => $read['sha256'],
+                // The admitted catalog in another writer's bytes: main's Swamp form, or the canonical form Swamp's writers produce.
+                $read['kind'] === 'file' && $file === 'catalog' && in_array($read['sha256'], array_filter([$guard['catalog_swamp'] ?? null, $guard['catalog'] ?? null]), true) => $read['sha256'],
                 default => RouteDestroyEngineFlow::digest($guard, $admitted),
             };
 

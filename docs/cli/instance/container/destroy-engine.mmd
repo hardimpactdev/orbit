@@ -41,7 +41,7 @@ sequenceDiagram
       EN->>V: Write the DNS files<br/>file.read · config.apply
       %%> Fresh reads on each VPN Node with a change: `dnsread-i-records` and `dnsread-i-catalog` (`file.read`, no journal, read again on a resend)
       %%> Journaled writes: `dnsunlink-i-*` (`file.ensure` absent) only for a link in a file's place, then `dns-i`: `config.apply` of both files under the DNS lock, tested by dnsmasq, both DNS services restarted
-      %%> route.destroy's guard (RouteFileGuards::acceptsCatalog): the read digest passes only as the admitted state in an accepted form: the canonical `catalog` digest, the Gateway render (`catalog_file`), Swamp's render-order bytes (`catalog_swamp`), each byte form Swamp's writers produce for it (`catalog_accepted`), or the desired file; anything else refuses (`owned_revision_conflict`)
+      %%> route.destroy's guard (main's): the read digest passes only as the admitted state, by the canonical `catalog` digest, the Gateway render (`catalog_file`) or main's Swamp form (`catalog_swamp`), or as the desired file; Swamp's writers now write every catalog in the canonical form, so a file they left passes, and one already desired is written byte for byte (0 changes); anything else refuses (`owned_revision_conflict`)
       %%> No DNS grace: a destroyed name has no new target, as instance/destroy.mmd decides; the Caddyfile is read once every DNS write holds
       EN->>N: Withdraw the sites<br/>config.apply · http.probe
       %%> Fresh reads: `caddyread-node` and `poolread-node-i` (`file.read`); then Gateway-local step `guard-node`: a Caddyfile holding neither the admission render nor the desired one refuses (`owned_revision_conflict`), as a changed shared pool does

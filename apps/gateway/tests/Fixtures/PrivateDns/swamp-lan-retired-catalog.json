@@ -1,5 +1,5 @@
 {
-  "writer": "swamp/extensions/behaviors/operations/routes/mutation-command/dns.ts mergeDns: a LAN Route's withdrawal while a retired Process answer of the same requester goes (withdrawRetired)",
+  "writer": "swamp/ansible/module_utils/orbit_route_withdraw.py merge_dns (and mergeDns): the catalog as the Gateway's canonical render",
   "before": {
     "records": "# Managed by Orbit.\nhost-record=lan.example,10.44.0.7\nhost-record=other.example,10.44.0.8\n",
     "catalog": "{\"records\":{\"lan.example\":\"10.44.0.7\"},\"overrides\":{\"10.44.0.9\":{\"lan.example\":\"192.168.1.7\"}}}"
@@ -15,5 +15,5 @@
   },
   "live_before": "{\"requesters\":{\"10.44.0.9\":1,\"10.44.0.10\":2},\"records\":{\"other.example\":\"10.44.0.8\",\"lan.example\":\"10.44.0.7\"},\"suffixes\":[],\"overrides\":{\"10.44.0.9\":{\"lan.example\":\"192.168.1.7\",\"sync.example.com\":\"192.168.1.4\"},\"10.44.0.10\":{\"kept.example\":\"192.168.1.5\"}}}\n",
   "gateway_render": "{\"requesters\":{\"10.44.0.9\":1,\"10.44.0.10\":2},\"records\":{\"other.example\":\"10.44.0.8\"},\"suffixes\":[],\"overrides\":{\"10.44.0.10\":{\"kept.example\":\"192.168.1.5\"}}}\n",
-  "written": "{\"records\":{\"other.example\":\"10.44.0.8\"},\"overrides\":{\"10.44.0.10\":{\"kept.example\":\"192.168.1.5\"}},\"requesters\":{\"10.44.0.9\":1,\"10.44.0.10\":2},\"suffixes\":{}}\n"
+  "written": "{\"overrides\":{\"10.44.0.10\":{\"kept.example\":\"192.168.1.5\"}},\"records\":{\"other.example\":\"10.44.0.8\"},\"requesters\":{\"10.44.0.10\":2,\"10.44.0.9\":1},\"suffixes\":{}}\n"
 }

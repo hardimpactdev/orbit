@@ -124,6 +124,25 @@ function withdrawRetired(
     }
     return { ...merged, overrides: result };
 }
+/**
+ * The catalog as the Gateway's canonical render (RouteFileGuards::catalogDigest): every object's keys in byte order, an empty array
+ * as an empty map, compact, unescaped, and one newline, as orbit_route_withdraw.canonical_catalog writes it. The bytes no longer
+ * depend on the order of the file merged into, so the engine's guard finds the admitted state; DNS answers are unchanged.
+ */
+export function canonicalCatalog(value: unknown): string {
+    const encode = (item: unknown): string => {
+        if (Array.isArray(item)) {
+            return item.length === 0 ? "{}" : `[${item.map(encode).join(",")}]`;
+        }
+        if (object(item)) {
+            const keys = Object.keys(item).sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+            return `{${keys.map((key) => `${JSON.stringify(key)}:${encode(item[key])}`).join(",")}}`;
+        }
+        return JSON.stringify(item);
+    };
+    return encode(value) + "\n";
+}
+
 export function mergeDns(
     before: { records: string; catalog: string },
     after: { records: string; catalog: string; retired?: unknown },
@@ -141,7 +160,7 @@ export function mergeDns(
     return {
         records: "# Managed by Orbit.\n" +
             [...values.values()].sort().join("\n") + "\n",
-        catalog: JSON.stringify(
+        catalog: canonicalCatalog(
             withdrawRetired(
                 catalog(
                     JSON.parse(before.catalog),
@@ -153,6 +172,6 @@ export function mergeDns(
                 desired,
                 after.retired,
             ),
-        ) + "\n",
+        ),
     };
 }
