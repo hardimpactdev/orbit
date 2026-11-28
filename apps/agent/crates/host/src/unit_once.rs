@@ -94,7 +94,7 @@ struct Run {
 
 /// Why a `systemctl` call gave no answer in time to count.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Call {
+pub(crate) enum Call {
     /// The budget ended before the call could start, or before its answer came back: a late answer is not used.
     Late,
     /// The call failed within the budget.
@@ -103,7 +103,7 @@ enum Call {
 
 impl Call {
     /// The failure for this call: `late` when the budget ended, else `failed` with the call's error.
-    fn into_failure(self, failed: &'static str, late: &'static str, unit: &str) -> Failure {
+    pub(crate) fn into_failure(self, failed: &'static str, late: &'static str, unit: &str) -> Failure {
         match self {
             Self::Late => Failure::new(late, format!("{unit}: budget ended")),
             Self::Failed(detail) => Failure::new(failed, detail),
@@ -112,21 +112,21 @@ impl Call {
 }
 
 /// One unit's `systemctl` calls, each bounded by what is left of the order's budget and run with a clean environment.
-struct Unit<'a, S: System> {
-    system: &'a S,
-    name: &'a str,
-    deadline: Instant,
+pub(crate) struct Unit<'a, S: System> {
+    pub(crate) system: &'a S,
+    pub(crate) name: &'a str,
+    pub(crate) deadline: Instant,
 }
 
 impl<S: System> Unit<'_, S> {
-    fn left(&self) -> Duration {
+    pub(crate) fn left(&self) -> Duration {
         self.deadline.saturating_duration_since(self.system.now())
     }
 
     /// `systemctl <args> -- <unit>`: the `--` ends the options, so the unit is only ever a unit. The call may take exactly
     /// what is left of the budget, in whole milliseconds rounded down, and an answer that comes back at or after the deadline is
     /// [`Call::Late`], never a result.
-    fn systemctl(&self, args: &[&str]) -> Result<String, Call> {
+    pub(crate) fn systemctl(&self, args: &[&str]) -> Result<String, Call> {
         let left = Duration::from_millis(u64::try_from(self.left().as_millis()).unwrap_or(u64::MAX));
         if left.is_zero() {
             return Err(Call::Late);
