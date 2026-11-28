@@ -179,6 +179,17 @@ pub trait System {
         line.trim().split(':').nth(2).and_then(|gid| gid.parse().ok()).ok_or_else(|| format!("no group {name}"))
     }
 
+    /// The uid, gid and permission bits of a path, without following a final link.
+    ///
+    /// # Errors
+    ///
+    /// The system error.
+    fn owner_of(&self, path: &Path) -> Result<(u32, u32, u32), String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        Ok((meta.uid(), meta.gid(), meta.mode() & 0o7777))
+    }
+
     /// Changes the owner of a path without following a final link.
     ///
     /// # Errors

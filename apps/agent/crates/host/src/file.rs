@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::at::{At, Ids};
+use crate::at::{At, Held, Ids, Kind};
 use crate::fs;
 use crate::{absolute, invalid, parse, sha256, BlobRef, Failure, Owner, System, DIGEST};
 
@@ -52,10 +52,10 @@ enum Input {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum InInput {
-    /// A plain file with this content, written whole with the owner and mode. A `node_file` must hash to `source_sha256`
-    /// when it is set.
+    /// A plain file with this content, owner and mode, written whole when any of them differs. A `node_file` must hash to
+    /// `source_sha256` when it is set.
     File { at: At, path: String, content: InContent, source_sha256: Option<String>, owner: Ids },
-    /// A folder, made when missing, with the owner and mode; its parent must exist.
+    /// A folder, made with the owner and mode when missing; its parent must exist. A folder that is there is left as it is.
     Directory { at: At, path: String, owner: Ids },
     /// Nothing at the path. `incus file delete --force` removes a folder with its content, so the order must say `recursive`.
     Absent {
@@ -194,20 +194,25 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     }
 }
 
-/// Converges the path inside the instance through `incus file`, and answers 1 for a write or a removal and 0 for a path that
-/// was already absent. A present file or folder is written each time: `incus file` reads no owner or mode, so a repeat
-/// cannot tell what the path already holds. A written file is pulled back and must hash to the content.
+/// Converges the path inside the instance through `incus file`, and answers 1 for a write or a removal and 0 when the path
+/// already holds what the order names.
+///
+/// A file is read first with `incus file pull --archive`, which keeps its owner and mode: when its digest, uid, gid and mode
+/// all match, nothing is written. Otherwise it is pushed and read back the same way, and all four must match. A folder's own
+/// owner and mode have no such read: `--archive` takes the whole tree. So a folder that is there answers 0 and is not
+/// written, and only a missing folder is made, with the owner and mode.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for a name, path or mode outside the admitted shape and for a removal without `recursive`; the
-/// source and blob failures of the content; `file.ensure_failed` for a failed `incus file` call or read-back.
+/// source and blob failures of the content; `file.ensure_failed` for a failed `incus file` call or read-back, a path that is
+/// not a plain file where a file is asked for, and a file where a folder is asked for.
 fn file_in(system: &impl System, input: InInput) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("file.ensure_failed", detail);
     match input {
         InInput::File { at, path, content, source_sha256, owner } => {
             let digest = source_sha256.as_ref().is_some_and(|digest| !DIGEST.is_match(digest));
-            let (true, true, false, Some(mode)) = (at.valid(), absolute(&path), digest, owner.mode()) else {
+            let (true, true, false, Some(mode)) = (at.valid(), absolute(&path), digest, owner.bits()) else {
                 return Err(invalid("file"));
             };
             let bytes = match content {
@@ -221,17 +226,29 @@ fn file_in(system: &impl System, input: InInput) -> Result<u32, Failure> {
                 }
                 _ => return Err(invalid("file content")),
             };
-            at.push(system, &path, &bytes, owner.uid, owner.gid, &mode).map_err(failed)?;
-            match at.pull(system, &path).map_err(failed)? {
-                Some(held) if held == bytes => Ok(1),
-                _ => Err(failed(format!("{path} read-back"))),
+            let wanted = Held { sha256: sha256(&bytes), uid: owner.uid, gid: owner.gid, mode };
+            if at.held(system, &path).map_err(failed)?.as_ref() == Some(&wanted) {
+                return Ok(0);
             }
+            at.push(system, &path, &bytes, owner.uid, owner.gid, mode).map_err(failed)?;
+            if at.held(system, &path).map_err(failed)? != Some(wanted) {
+                return Err(failed(format!("{path} read-back")));
+            }
+            Ok(1)
         }
         InInput::Directory { at, path, owner } => {
-            let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.mode()) else {
+            let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.bits()) else {
                 return Err(invalid("directory"));
             };
-            at.directory(system, &path, owner.uid, owner.gid, &mode).map_err(failed)?;
+            match at.kind(system, &path).map_err(failed)? {
+                Some(Kind::Folder) => return Ok(0),
+                Some(Kind::File) => return Err(failed(format!("{path} is not a folder"))),
+                None => {}
+            }
+            at.directory(system, &path, owner.uid, owner.gid, mode).map_err(failed)?;
+            if at.kind(system, &path).map_err(failed)? != Some(Kind::Folder) {
+                return Err(failed(format!("{path} read-back")));
+            }
             Ok(1)
         }
         InInput::Absent { at, path, recursive } => {
