@@ -285,7 +285,11 @@ Before it writes a path, it keeps the path's prior attribute bytes, in a buffer 
 
 Each changed path holds one descriptor until the order ends, so one order can change at most as many paths as the executor may keep open. Only a missing root with `optional` answers `0`. An executor with the host family reports the `posix.acl.tree` feature, so admission can require it.
 
-`ca.trust.ensure` takes the certificate for `present` and `absent` alike, and refuses anything but exactly one PEM certificate before any change. Route creation needs it: it installs the managed root CA, as `route.publish_site` does today. For `absent`, after a change it runs the plain `update-ca-certificates` and checks with `openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt`, so only the named bundle counts, that the certificate is not trusted. Only a conclusive answer counts: a timeout, a command that cannot start or another failure answers `trust.ensure_failed`.
+`ca.trust.ensure` takes the certificate for `present` and `absent` alike, and refuses anything but exactly one PEM certificate before any change.
+
+Before its first write it reads `/etc/ca-certificates.conf`, a fixed system path like `/etc/hostname`. When that file is missing or holds no active line, it refuses `trust.store_unsupported` and changes nothing. With such a file, the plain updater runs in its fresh mode and drops every link into the configured folders, a client's alias included. Orbit Nodes ship the Debian default, which lists the system certificates. Route creation needs it: it installs the managed root CA, as `route.publish_site` does today.
+
+For `absent`, after a change it runs the plain `update-ca-certificates` and checks with `openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt`, so only the named bundle counts, that the certificate is not trusted. Only a conclusive answer counts: a timeout, a command that cannot start or another failure answers `trust.ensure_failed`.
 
 `present` writes the named source when its bytes, owner or mode differ. It counts as converged when three reads pass. The bundle verify passes, and `openssl verify -no-CAfile -no-CAstore -CApath /etc/ssl/certs <named source>` passes, so openssl's own folder lookup trusts it. Another file in the folder that supplies the same root counts too. And no hash entry `XXXXXXXX.N` that resolves to the source carries another subject's hash, as an entry left from the replaced root would. A repair counts as one change, and a repeat answers `0`.
 

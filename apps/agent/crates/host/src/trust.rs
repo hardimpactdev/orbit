@@ -24,6 +24,9 @@ enum Input {
     Absent { name: String, certificate: BlobRef },
 }
 
+/// The configuration `update-ca-certificates` reads its system sources from: part of the host, not of Orbit.
+const CONF: &str = "/etc/ca-certificates.conf";
+
 /// The bundle `update-ca-certificates` builds from every trusted certificate: the effective trust, part of the host.
 const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
@@ -37,6 +40,7 @@ const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 ///
 /// `host.input_invalid` for a name outside `<name>.crt` or an owner outside its shape, `host.content_missing` for a blob
 /// the executor did not read, `trust.source_mismatch` when `absent` finds other bytes under the name (nothing changes),
+/// `trust.store_unsupported` when `/etc/ca-certificates.conf` is missing or holds no active line (nothing changes),
 /// `trust.not_converged` when the update leaves the trust other than asked, and `trust.ensure_failed` for content that is
 /// not exactly one PEM certificate openssl reads, or a failed write or update.
 pub fn trust_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
@@ -54,6 +58,17 @@ pub fn trust_ensure(system: &impl System, input: &serde_json::Value) -> Result<u
         }
     }
     let failed = |detail: String| Failure::new("trust.ensure_failed", detail);
+    // With its configuration missing or without an active line, the plain updater runs as `--fresh` and drops every link
+    // into the configured folders, a client's alias too: that store is not one this action serves, so it changes nothing.
+    let conf = system.path(CONF);
+    let active = match std::fs::read_to_string(&conf) {
+        Ok(text) => text.lines().map(str::trim).any(|line| !line.is_empty() && !line.starts_with('#')),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(failed(format!("{}: {error}", conf.display()))),
+    };
+    if !active {
+        return Err(Failure::new("trust.store_unsupported", format!("{} is missing or lists no certificate", conf.display())));
+    }
     let dest = system.path(&format!("{STORE}{name}"));
     let bytes = certificate.bytes(system)?;
     one_certificate(&bytes).ok_or_else(|| failed(format!("{name} is not exactly one PEM certificate")))?;

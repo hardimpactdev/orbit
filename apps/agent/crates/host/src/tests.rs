@@ -143,18 +143,32 @@ impl System for Fake {
             Some(&"/usr/sbin/update-ca-certificates") => {
                 // As the plain script: name links `<stem>.pem` for the sources `/etc/ca-certificates.conf` lists and every
                 // local one, and the bundle from them. Only when it added a name link does it drop dangling links and rehash.
+                // A configuration that is missing or empty (`[ ! -s ]`) turns on its fresh mode, as `--fresh` does: it first
+                // drops each link into the configured folders, then each link that does not resolve, an alias too.
                 let store = self.path("/usr/local/share/ca-certificates");
                 let shared = self.path("/usr/share/ca-certificates");
                 let links = self.path("/etc/ssl/certs");
                 fs::create_dir_all(&links).expect("links");
-                let listed = fs::read_to_string(self.path("/etc/ca-certificates.conf")).unwrap_or_default();
+                let conf = self.path("/etc/ca-certificates.conf");
+                if words.contains(&"--fresh") || fs::metadata(&conf).map_or(true, |meta| meta.len() == 0) {
+                    for link in fs::read_dir(&links).expect("links") {
+                        let link = link.expect("link").path();
+                        if fs::read_link(&link).is_ok_and(|target| target.starts_with(&store) || target.starts_with(&shared)) { fs::remove_file(&link).expect("managed link"); }
+                    }
+                    for link in fs::read_dir(&links).expect("links") {
+                        let link = link.expect("link").path();
+                        if fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()) && fs::metadata(&link).is_err() { fs::remove_file(&link).expect("link"); }
+                    }
+                }
+                let listed = fs::read_to_string(&conf).unwrap_or_default();
                 let mut certs: Vec<_> = listed.lines().filter(|line| !line.is_empty() && !line.starts_with(['#', '!'])).map(|line| shared.join(line)).collect();
                 let mut local: Vec<_> = fs::read_dir(&store).expect("store").map(|cert| cert.expect("cert").path()).collect();
                 local.sort();
                 certs.extend(local);
                 let mut bundle = Vec::new();
                 let mut added = false;
-                for cert in certs {
+                // A listed source that is not there is skipped with a warning, as the script does.
+                for cert in certs.into_iter().filter(|cert| cert.is_file()) {
                     let name = cert.file_name().expect("name").to_string_lossy().into_owned();
                     if let Some(stem) = name.strip_suffix(".crt").filter(|stem| !stem.starts_with('.')) {
                         let link = links.join(format!("{stem}.pem"));
@@ -550,7 +564,7 @@ fn unit_ensure_fails_when_systemd_cannot_be_read() {
 #[test]
 fn trust_ensure_rebuilds_the_bundle_only_on_a_change() {
     let mut fake = Fake::new();
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     let certificate = fake.put(b"-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n");
     let input = json!({"state": "present", "name": "a-root.crt", "certificate": certificate, "owner": {"user": "u", "group": "g", "mode": "0640"}});
     assert_eq!(trust_ensure(&fake, &input), Ok(1));
@@ -797,7 +811,7 @@ fn scratch_work_never_touches_a_file_the_executor_did_not_create() {
     let mut names: Vec<String> = fs::read_dir(fake.path("/conf")).expect("folder").map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     assert_eq!(names, vec![partial.trim_start_matches("/conf/").to_owned(), lookalike.trim_start_matches("/conf/").to_owned(), "a".to_owned()], "nothing else beside the managed file");
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     fake.write("/usr/local/share/ca-certificates/.r.crt.candidate", b"mine\n");
     let certificate = fake.put(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
     assert_eq!(trust_ensure(&fake, &json!({"state": "present", "name": "r.crt", "certificate": certificate, "owner": owner()})), Ok(1));
@@ -807,7 +821,7 @@ fn scratch_work_never_touches_a_file_the_executor_did_not_create() {
 #[test]
 fn trust_ensure_reads_back_the_bundle_and_hash_links_after_rotation_and_removal() {
     let mut fake = Fake::new();
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     let first = b"-----BEGIN CERTIFICATE-----\nFIRST\n-----END CERTIFICATE-----\n";
     let second = b"-----BEGIN CERTIFICATE-----\nSECOND\n-----END CERTIFICATE-----\n";
     let present = |fake: &mut Fake, bytes: &[u8]| json!({"state": "present", "name": "r.crt", "certificate": fake.put(bytes), "owner": owner()});
@@ -876,7 +890,7 @@ fn hash_link(fake: &Fake, bytes: &[u8]) -> PathBuf {
 #[test]
 fn trust_ensure_converges_the_hash_link_of_a_same_name_rotation() {
     let mut fake = Fake::new();
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     let a = b"-----BEGIN CERTIFICATE-----\nROOTA\n-----END CERTIFICATE-----\n";
     let b = b"-----BEGIN CERTIFICATE-----\nROOTB\n-----END CERTIFICATE-----\n";
     let other = b"-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----\n";
@@ -906,7 +920,7 @@ fn trust_ensure_converges_the_hash_link_of_a_same_name_rotation() {
 #[test]
 fn trust_ensure_repairs_a_matching_source_without_its_hash_link() {
     let mut fake = Fake::new();
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     let a = b"-----BEGIN CERTIFICATE-----\nROOTA\n-----END CERTIFICATE-----\n";
     let b = b"-----BEGIN CERTIFICATE-----\nROOTB\n-----END CERTIFICATE-----\n";
     let other = b"-----BEGIN CERTIFICATE-----\nOTHER\n-----END CERTIFICATE-----\n";
@@ -926,6 +940,12 @@ fn trust_ensure_repairs_a_matching_source_without_its_hash_link() {
     assert!(fake.ran.borrow().iter().any(|argv| argv.get(1).is_some_and(|word| word == "rehash")), "one rehash of the hash entries");
 }
 
+/// The local store and the Debian default's configuration: at least one active line, a listed source that may be absent.
+fn trust_folders(fake: &Fake) {
+    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    fake.write("/etc/ca-certificates.conf", b"# Debian's list of system certificates\nmozilla/Example_Root.crt\n");
+}
+
 fn pem(body: &str) -> Vec<u8> {
     format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n").into_bytes()
 }
@@ -933,7 +953,7 @@ fn pem(body: &str) -> Vec<u8> {
 /// A trust store whose sources are in place and linked by the plain update.
 fn trust_store(sources: &[(&str, &[u8])]) -> Fake {
     let fake = Fake::new();
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     for (name, bytes) in sources {
         fake.write(&format!("/usr/local/share/ca-certificates/{name}"), bytes);
         // The mode `owner()` asks for, so only the links can differ.
@@ -1047,7 +1067,7 @@ fn trust_ensure_repairs_mode_and_bundle_drift() {
     assert_eq!(trust_ensure(&fake, &input), Ok(1));
     fs::set_permissions(fake.path("/usr/local/share/ca-certificates/r.crt"), fs::Permissions::from_mode(0o600)).expect("mode");
     assert_eq!(trust_ensure(&fake, &input), Ok(1), "a mode drift is a change");
-    fs::write(fake.path("/etc/ssl/certs/ca-certificates.crt"), b"").expect("bundle");
+    fs::write(fake.path("/etc/ssl/certs/ca-certificates.crt"), pem("ANOTHER")).expect("a bundle without it");
     assert_eq!(trust_ensure(&fake, &input), Ok(1), "a bundle drift is a change");
     assert_eq!(trust_ensure(&fake, &input), Ok(0));
 }
@@ -1134,7 +1154,7 @@ fn alias_survives(alias: &str, target: &Path, fake: &mut Fake) {
     fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).expect("mode");
     assert_eq!(trust_ensure(fake, &to_b), Ok(1));
     held(fake, "mode drift");
-    fs::write(fake.path("/etc/ssl/certs/ca-certificates.crt"), b"").expect("bundle");
+    fs::write(fake.path("/etc/ssl/certs/ca-certificates.crt"), pem("ANOTHER")).expect("a bundle without it");
     assert_eq!(trust_ensure(fake, &to_b), Ok(1));
     held(fake, "bundle drift");
     if let Some(gid) = other_group() {
@@ -1162,10 +1182,48 @@ fn trust_ensure_keeps_an_alias_through_a_name_link() {
     alias_survives("r-alias.pem", Path::new("r.pem"), &mut fake);
 }
 
+/// An order against a store whose configuration `conf` leaves the updater in its fresh mode: refused before any change.
+fn refused_without_a_configuration(conf: Option<&[u8]>) {
+    let mut fake = trust_store(&[("r.crt", &pem("ROOTA")), ("u.crt", &pem("UNRELATED"))]);
+    std::os::unix::fs::symlink(fake.path("/usr/local/share/ca-certificates/u.crt"), fake.path("/etc/ssl/certs/u-alias.pem")).expect("alias");
+    match conf {
+        Some(text) => fake.write("/etc/ca-certificates.conf", text),
+        None => fs::remove_file(fake.path("/etc/ca-certificates.conf")).expect("conf"),
+    }
+    let (before, updates) = (links(&fake), fake.ran("/usr/sbin/update-ca-certificates"));
+    let b = pem("ROOTB");
+    for input in [present_r(&mut fake, &b), json!({"state": "absent", "name": "r.crt", "certificate": fake.put(&pem("ROOTA"))})] {
+        assert_eq!(trust_ensure(&fake, &input).expect_err("unsupported").code, "trust.store_unsupported");
+    }
+    assert_eq!(fake.read("/usr/local/share/ca-certificates/r.crt"), pem("ROOTA"), "the source is not written");
+    assert_eq!(links(&fake), before, "the alias and every other link stay");
+    assert_eq!(fake.ran("/usr/sbin/update-ca-certificates"), updates, "no update runs");
+    let names: Vec<_> = fs::read_dir(fake.path("/usr/local/share/ca-certificates")).expect("store").map(|entry| entry.expect("entry").file_name()).collect();
+    assert_eq!(names.len(), 2, "no scratch file either");
+    // What the refusal spares: with the file missing or empty, the plain updater on this store drops the alias.
+    if conf.is_none_or(<[u8]>::is_empty) {
+        assert_eq!(fake.run(60, &strings(&["/usr/sbin/update-ca-certificates"])), Ok(String::new()));
+        assert!(fs::symlink_metadata(fake.path("/etc/ssl/certs/u-alias.pem")).is_err(), "the fresh mode drops the alias");
+    }
+}
+
+#[test]
+fn trust_ensure_refuses_a_store_without_its_configuration() {
+    // Review finding 4: without the file, the plain updater runs in its fresh mode and drops a client's alias.
+    refused_without_a_configuration(None);
+}
+
+#[test]
+fn trust_ensure_refuses_a_store_whose_configuration_lists_nothing() {
+    // An empty file turns on the fresh mode too; one with comments alone lists no certificate either.
+    refused_without_a_configuration(Some(b""));
+    refused_without_a_configuration(Some(b"# no certificates\n\n"));
+}
+
 #[test]
 fn trust_ensure_takes_exactly_one_pem_certificate() {
     let mut fake = Fake::new();
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     let two = b"-----BEGIN CERTIFICATE-----\nONE\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nTWO\n-----END CERTIFICATE-----\n";
     let der = [0x30_u8, 0x82, 0x01, 0x0a, 0x02, 0x82, 0x01, 0x01];
     for bytes in [two.as_slice(), der.as_slice()] {
@@ -1191,7 +1249,7 @@ fn unit_ensure_never_counts_a_transitional_state_as_the_one_asked_for() {
 #[test]
 fn trust_ensure_takes_the_identity_from_input_and_touches_no_other_trust() {
     let mut fake = Fake::new();
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     let bytes = b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n";
     let bundle = |fake: &Fake| String::from_utf8(fake.read("/etc/ssl/certs/ca-certificates.crt")).expect("text");
     // Another consumer's working link, outside the store, to a source the system's configuration lists.
@@ -1286,7 +1344,7 @@ fn config_apply_takes_its_recovery_folder_from_the_order() {
 #[test]
 fn trust_ensure_removes_only_a_source_that_holds_the_given_certificate() {
     let mut fake = Fake::new();
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     fake.write("/usr/local/share/ca-certificates/r.crt", b"-----BEGIN CERTIFICATE-----\nTHEIRS\n-----END CERTIFICATE-----\n");
     // Review finding 5: other bytes under the name are not this certificate's source.
     let absent = json!({"state": "absent", "name": "r.crt", "certificate": fake.put(b"-----BEGIN CERTIFICATE-----\nOURS\n-----END CERTIFICATE-----\n")});
@@ -1317,13 +1375,13 @@ fn config_apply_reloads_the_reached_units_when_its_progress_cannot_be_recorded()
 #[test]
 fn trust_ensure_counts_only_a_conclusive_answer_from_the_named_bundle() {
     let mut fake = Fake::new();
-    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    trust_folders(&fake);
     let bytes = b"-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n";
     let present = json!({"state": "present", "name": "r.crt", "certificate": fake.put(bytes), "owner": owner()});
     let absent = json!({"state": "absent", "name": "r.crt", "certificate": fake.put(bytes)});
     assert_eq!(trust_ensure(&fake, &present), Ok(1));
     // Review counterexample 3: the bundle lost the CA while its hash link stays; only the named bundle counts.
-    fs::write(fake.path("/etc/ssl/certs/ca-certificates.crt"), b"").expect("bundle");
+    fs::write(fake.path("/etc/ssl/certs/ca-certificates.crt"), pem("ANOTHER")).expect("a bundle without it");
     assert_eq!(trust_ensure(&fake, &present), Ok(1), "a bundle without the CA is not trust");
     // Each verify reads one named store, the bundle or the hash folder, and never openssl's defaults.
     let has = |argv: &Vec<String>, flag: &str| argv.iter().any(|arg| arg == flag);
