@@ -2598,9 +2598,9 @@ fn a_probe_takes_the_reason_from_the_line_end_whatever_find_does_to_the_path() {
                 "source": {"bundle": {"path": bundle}}, "at": at()}),
         )
     };
-    // How `find` escapes these names in the C locale.
+    // How `find` 4.10 escaped these names in the C locale on a real guest.
     for (path, escaped) in [
-        ("/srv/client's repo", "/srv/client'\\''s repo"),
+        ("/srv/client's repo", "/srv/client\\'s repo"),
         ("/srv/client\\repo", "/srv/client\\\\repo"),
         ("/srv/café", "/srv/caf\\303\\251"),
     ] {
