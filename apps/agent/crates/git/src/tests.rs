@@ -2549,3 +2549,131 @@ fn names_follow_the_incus_rules_as_the_host_family_does() {
         );
     }
 }
+
+/// What `find` prints in the C locale for a path it cannot read: it escapes the path, so a reason is read from the line's
+/// end alone.
+fn find_said(escaped: &str, reason: &str) -> String {
+    format!("/usr/bin/find: '{escaped}': {reason}\n")
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "each name through each probe, then each refusal"
+)]
+fn a_probe_takes_the_reason_from_the_line_end_whatever_find_does_to_the_path() {
+    let probed = |stderr: &str| {
+        recording(&[
+            ("incus query", Some(0), RUNNING, ""),
+            ("-printf %y%Y", Some(1), "", stderr),
+        ])
+    };
+    let read = |stderr: &str, path: &str| {
+        worktree_read(
+            &probed(stderr),
+            &json!({"worktree": path, "at": at(), "budget_ms": 5000}),
+        )
+        .map(|read| serde_json::to_value(read).expect("json"))
+    };
+    // Only the probed path answers `stderr`; the other is present.
+    let fetch_at = |stderr: &str, repository: &str, bundle: &str| {
+        let (probed_path, present) = if repository == "/srv/r" {
+            (bundle, "/srv/r")
+        } else {
+            (repository, bundle)
+        };
+        let system = recording(&[
+            ("incus query", Some(0), RUNNING, ""),
+            (&format!("{FIND} {present} -maxdepth 0"), Some(0), "ff", ""),
+            (
+                &format!("{FIND} {probed_path} -maxdepth 0"),
+                Some(1),
+                "",
+                stderr,
+            ),
+        ]);
+        fetch(
+            &system,
+            &json!({"repository": repository, "ref": "refs/heads/x", "into": "refs/heads/x",
+                "source": {"bundle": {"path": bundle}}, "at": at()}),
+        )
+    };
+    // How `find` escapes these names in the C locale.
+    for (path, escaped) in [
+        ("/srv/client's repo", "/srv/client'\\''s repo"),
+        ("/srv/client\\repo", "/srv/client\\\\repo"),
+        ("/srv/café", "/srv/caf\\303\\251"),
+    ] {
+        let missing = find_said(escaped, "No such file or directory");
+        assert_eq!(
+            read(&missing, path).expect("absent"),
+            json!({"state": "absent"}),
+            "{path}"
+        );
+        assert_eq!(
+            code(fetch_at(&missing, path, "/srv/b.bundle")),
+            "git.repository_missing",
+            "{path}"
+        );
+        assert_eq!(
+            code(fetch_at(&missing, "/srv/r", path)),
+            "git.fetch_failed",
+            "{path}"
+        );
+        for reason in ["Not a directory", "Too many levels of symbolic links"] {
+            let unresolved = find_said(&format!("{escaped}/x"), reason);
+            let below = format!("{path}/x");
+            // As on the Node: the work tree read fails, and a repository that does not resolve is missing.
+            assert_eq!(
+                code(read(&unresolved, &below)),
+                "git.read_failed",
+                "{below} {reason}"
+            );
+            assert_eq!(
+                code(fetch_at(&unresolved, &below, "/srv/b.bundle")),
+                "git.repository_missing",
+                "{below} {reason}"
+            );
+            assert_eq!(
+                code(fetch_at(&unresolved, "/srv/r", &below)),
+                "git.fetch_failed",
+                "{below} {reason}"
+            );
+        }
+    }
+    // A path that holds a reason, below a folder the user cannot search, fails; so do two lines and no message at all.
+    for name in [
+        "No such file or directory",
+        "Not a directory",
+        "Too many levels of symbolic links",
+    ] {
+        let path = format!("/srv/private/{name}");
+        let denied = find_said(&path, "Permission denied");
+        assert_eq!(code(read(&denied, &path)), "git.read_failed", "{name}");
+        assert_eq!(
+            code(fetch_at(&denied, &path, "/srv/b.bundle")),
+            "git.fetch_failed",
+            "{name}"
+        );
+        assert_eq!(
+            code(fetch_at(&denied, "/srv/r", &path)),
+            "git.fetch_failed",
+            "{name}"
+        );
+    }
+    let two = format!(
+        "{}{}",
+        find_said("/srv/a\nb", "Permission denied"),
+        find_said("x", "No such file or directory")
+    );
+    assert_eq!(code(read(&two, "/srv/ab")), "git.read_failed");
+    assert_eq!(code(read("", "/srv/gone")), "git.read_failed");
+    assert_eq!(
+        code(read(
+            "/usr/bin/find: '/srv/gone': No such file or directory",
+            "/srv/gone"
+        )),
+        "git.read_failed",
+        "a line without its end"
+    );
+}

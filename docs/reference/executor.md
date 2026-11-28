@@ -747,7 +747,7 @@ Inside an instance each budgeted call, Git and the path probes alike, runs under
 
 A guest descendant can outlive the deadline: a guest `timeout` such as uutils coreutils kills only its direct child, so a filter that the repository's own configuration starts may keep running after the answer. This is a known limit, in parity with `instance.work_read`, and a follow-up for both.
 
-A guest path probe reads `find`'s reason alone. The message must be exactly `/usr/bin/find: '<path>': <reason>` for the path asked about, in the C locale. Only `No such file or directory` reads as missing, and, for a repository's existence, `Not a directory` and `Too many levels of symbolic links` as not resolving. Any other message, such as a permission error on a path whose name holds one of those reasons, fails the action.
+A guest path probe reads `find`'s reason alone and never parses the path, which `find` escapes in the C locale (apostrophes, backslashes, non-ASCII bytes). Standard error must be exactly one line that ends with `: <reason>`. Only `No such file or directory` reads as missing, and, for a repository's existence, `Not a directory` and `Too many levels of symbolic links` as not resolving. The reason always follows the path, so no path text stands in its place, and a path holding a newline makes more than one line. Any other message, more than one line, or no message with a failed exit fails the action.
 
 An executor reports the git actions from agent 0.41.0; the Gateway enables the family on app-dev Nodes from agent 0.42.0, the first pinned delivery that carries it (`NodeExecutorInput::FamilySince`).
 

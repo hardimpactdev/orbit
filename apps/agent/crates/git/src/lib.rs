@@ -197,14 +197,19 @@ const MISSING: &str = "No such file or directory";
 /// `find`'s reasons for a path that does not resolve: below a regular file, or through a link loop.
 const UNRESOLVED: [&str; 2] = ["Not a directory", "Too many levels of symbolic links"];
 
-/// The reason `find` gave for the one path it was asked about: its message must be exactly `/usr/bin/find: '<path>':
-/// <reason>` on one line, so text inside the path can never read as the reason. Any other message answers `None`.
-fn find_reason<'a>(stderr: &'a str, path: &Path) -> Option<&'a str> {
-    let prefix = format!("{FIND}: '{}': ", path.display());
-    stderr
-        .strip_prefix(&prefix)?
-        .strip_suffix('\n')
-        .filter(|reason| !reason.contains('\n'))
+/// The reason `find` gave for the one path it was asked about, read without parsing the path: `find` escapes a path's
+/// apostrophes, backslashes and non-ASCII bytes, but always puts the reason after it. So standard error must be exactly
+/// one line that ends with `: <reason>` for a known reason; text inside the path can never stand at the line's end in its
+/// place, and a path holding a newline makes more than one line. Any other message, or none, answers `None`.
+fn find_reason(stderr: &str) -> Option<&'static str> {
+    let line = stderr.strip_suffix('\n')?;
+    if line.contains('\n') {
+        return None;
+    }
+    std::iter::once(MISSING).chain(UNRESOLVED).find(|reason| {
+        line.strip_suffix(reason)
+            .is_some_and(|rest| rest.ends_with(": "))
+    })
 }
 
 /// A path as a `find -path` pattern that matches only itself.
@@ -552,7 +557,7 @@ impl NodeSystem {
                 },
                 !matches!(followed, b'N' | b'L'),
             )),
-            (Some(1), _) => match find_reason(&ran.stderr, path) {
+            (Some(1), _) => match find_reason(&ran.stderr) {
                 Some(MISSING) => Ok((Entry::Missing, false)),
                 // As `Path::exists` on the Node: a path below a file, or through a link loop, does not resolve; what is at
                 // it fails as on the Node.
