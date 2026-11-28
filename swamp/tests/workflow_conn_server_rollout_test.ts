@@ -169,7 +169,7 @@ if grep -qx "$v" "$FIXTURE/exit-systemctl" 2>/dev/null; then echo down > "$FIXTU
 if grep -qx "$v" "$FIXTURE/broken" 2>/dev/null; then echo down > "$FIXTURE/running"; else echo "$v" > "$FIXTURE/running"; fi`,
 };
 
-type Server = { platform: "mac" | "linux"; canary?: boolean; notify?: boolean; service?: string; managed?: boolean };
+type Server = { platform: "mac" | "linux"; canary?: boolean; notify?: boolean; service?: string; managed?: boolean; user?: string };
 type Options = { nodes: Server[]; probe?: "read" | "wrong"; dropProbeSsh?: boolean; dropSwapSsh?: boolean; sha?: string; team?: string; dr?: string; valid?: boolean; broken?: string[]; prompt?: string; promptOnStart?: string; stale?: boolean; exec?: string; topFolder?: string; dryRun?: boolean; notice?: boolean; exitOn?: "launchctl" | "osascript" | "systemctl" | "mv-backup"; name?: string;
     // `args` are the Linux unit's arguments after `serve`; `listen` is the one address the /health server listens on.
     args?: string; listen?: string;
@@ -286,7 +286,7 @@ async function rollout(options: Options) {
                 ssh: { identity_file: "/fixture", target: { host: "127.0.0.1", port: 22, user: user, host_keys: ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"] } },
                 server: node.platform === "mac"
                     ? { platform: "mac", path: "~/Applications/Conn Server.app", service: node.service ?? "com.nckrtl.conn-server", port, user, canary: node.canary ?? false, notify_before_restart: node.notify ?? false }
-                    : { platform: "linux", path: `${folder}/linux/current`, service: "conn-server", port, user, canary: node.canary ?? false, notify_before_restart: node.notify ?? false },
+                    : { platform: "linux", path: `${folder}/linux/current`, service: "conn-server", port, user: node.user ?? user, canary: node.canary ?? false, notify_before_restart: node.notify ?? false },
             })),
         }));
         let proxyRequests = 0;
@@ -315,6 +315,7 @@ async function rollout(options: Options) {
             installed: Deno.readTextFileSync(`${app}/Contents/version`),
             linux: read("linux/current/version")[0] ?? null,
             releases: listed(`${folder}/linux/releases`),
+            owner: (() => { try { return Deno.statSync(`${folder}/linux/current/conn-server`).uid; } catch { return null; } })(),
             launchctl: read("launchctl"), launchctlPrint: read("launchctl-print"), systemctl: read("systemctl"), clicks: read("clicks"), noticed, promptLeft: read("prompt").length > 0,
             running: Deno.readTextFileSync(`${folder}/running`).trim(),
             proxyRequests,
@@ -665,6 +666,14 @@ test("a Linux Node set up before this rollout, with no releases folder, gets the
     assert(run.ok, run.output);
     assertEquals(run.result.nodes, [{ node_id: 45, outcome: "updated", previous_version: "0.4.2" }]);
     assertEquals([run.linux, run.running, run.releases], ["0.5.0", "0.5.0", [`0.5.0-${runId}`]]);
+});
+
+// The runner cannot chown to `nobody`, so a release unpacked for the Conn Server user fails; the releases owner keeps it, as root does.
+test("a Linux release belongs to the releases owner, not the Conn Server user", async () => {
+    const run = await rollout({ nodes: [{ platform: "linux", canary: true, user: "nobody" }] });
+    assert(run.ok, run.output);
+    assertEquals(run.result.nodes, [{ node_id: 45, outcome: "updated", previous_version: "0.4.2" }]);
+    assertEquals([run.linux, run.running, run.owner], ["0.5.0", "0.5.0", Deno.uid()]);
 });
 
 test("an existing release folder fails with backup_exists, and a releases folder that cannot be made fails with its own cause", async () => {
