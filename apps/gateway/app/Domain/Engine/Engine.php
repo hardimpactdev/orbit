@@ -58,11 +58,10 @@ final readonly class Engine
     /** The one successful receipt status each fenced action answers; any other success status is not its result. */
     private const array FencedSuccess = ['instance.destroy' => 'done', 'dns.publish_records' => 'applied', 'route.withdraw_site' => 'applied', 'instance.fetch_branch' => 'output', 'instance.sync_base' => 'output',
         'instance.clear_base' => 'output', 'tls.ensure_csr' => 'output', 'route.publish_site' => 'applied', ProcessControlEngineFlow::Action => 'applied', ProcessControlEngineFlow::ReadAction => 'output', ProcessControlEngineFlow::RestartAction => 'output', ScheduleEnableEngineFlow::Action => 'output',
-        // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes.
-        'file.ensure' => 'applied', 'dotenv.ensure' => 'applied', 'posix.acl.ensure' => 'applied', 'ca.trust.ensure' => 'applied',
-        'systemd.unit.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied',
-        // The host reads answer their JSON as `output` (route.update's file and account reads).
-        'file.read' => 'output', 'account.read' => 'output'];
+        // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
+        // changes and the paths its tree walk left out as output.
+        'file.ensure' => 'applied', 'dotenv.ensure' => 'applied', 'posix.acl.ensure' => 'output', 'ca.trust.ensure' => 'applied',
+        'systemd.unit.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output'];
 
     public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations) {}
 
@@ -345,9 +344,10 @@ final readonly class Engine
                 if (! $ready && ! $overdue) {
                     continue;
                 }
-                // A Node step the kind's recorded outputs do not ask for is done without an order (EngineSkip).
-                if ($ready && $step->node_id > 0 && $definition instanceof EngineSkip && $definition->skips($operation, $step->name, new EngineRun($operation->id, $steps, 0, null))) {
-                    $step->update(['status' => 'done', 'done_ms' => $now]);
+                // A Node step that earlier results made unneeded is done without an order (EngineSkip).
+                if ($ready && $step->node_id > 0 && $definition instanceof EngineSkip
+                    && ! $definition->needed($operation, $step->name, new EngineRun($operationId, $steps, 0, null))) {
+                    $step->update(['status' => 'done', 'done_ms' => $now, 'output' => 'not needed']);
 
                     continue;
                 }

@@ -79,12 +79,15 @@ function updateSteps(Operation $operation): array
 it('publishes the new site beside the old one with host primitives, probes it, commits the cutover and only then writes the lasting Caddyfile', function (): void {
     expect(updateSteps(updateOperation(updateIntent())))->toBe([
         ['current', 0, 'route.plan_check', []],
-        ['csr-0', 3, 'tls.ensure_csr', ['current']],
+        ['site-3-account-0', 3, 'account.read', ['current']],
+        ['site-3-accounts', 0, 'account.check', ['site-3-account-0']],
+        ['lasting-3-account-0', 3, 'account.read', ['current']],
+        ['lasting-3-accounts', 0, 'account.check', ['lasting-3-account-0']],
+        ['csr-0', 3, 'tls.ensure_csr', ['current', 'site-3-accounts', 'lasting-3-accounts']],
         ['sign-0', 0, 'certificate.sign', ['csr-0']],
-        ['csr-1', 3, 'tls.ensure_csr', ['current']],
+        ['csr-1', 3, 'tls.ensure_csr', ['current', 'site-3-accounts', 'lasting-3-accounts']],
         ['sign-1', 0, 'certificate.sign', ['csr-1']],
-        ['site-3-account-0', 3, 'account.read', ['sign-0', 'sign-1']],
-        ['site-3-cert-0', 3, 'file.ensure', ['site-3-account-0']],
+        ['site-3-cert-0', 3, 'file.ensure', ['sign-0', 'sign-1']],
         ['site-3-current-0', 3, 'file.ensure', ['site-3-cert-0']],
         ['site-3-folder-0', 3, 'file.ensure', ['site-3-current-0']],
         ['site-3-key-0', 3, 'file.ensure', ['site-3-folder-0']],
@@ -94,9 +97,8 @@ it('publishes the new site beside the old one with host primitives, probes it, c
         ['site-3-unlink-caddy', 3, 'file.ensure', ['site-3-read-caddy']],
         ['site-3-caddy', 3, 'config.apply', ['site-3-unlink-caddy']],
         ['probe-0', 0, 'route.probe', ['site-3-caddy']],
-        ['cutover', 0, 'route.cutover', ['current', 'probe-0']],
-        ['final-3-account-0', 3, 'account.read', ['cutover']],
-        ['final-3-cert-1', 3, 'file.ensure', ['final-3-account-0']],
+        ['cutover', 0, 'route.cutover', ['current', 'site-3-accounts', 'lasting-3-accounts', 'probe-0']],
+        ['final-3-cert-1', 3, 'file.ensure', ['cutover']],
         ['final-3-current-1', 3, 'file.ensure', ['final-3-cert-1']],
         ['final-3-folder-1', 3, 'file.ensure', ['final-3-current-1']],
         ['final-3-key-1', 3, 'file.ensure', ['final-3-folder-1']],
@@ -113,12 +115,9 @@ it('installs the early leaves with the publication and the late leaves with the 
     $operation = updateOperation(updateIntent());
     $flow = app(RouteUpdateEngineFlow::class);
     $read = '{"state":"present","type":"file","sha256":"'.str_repeat('c', 64).'","uid":0,"gid":0,"mode":"0640"}';
-    $account = '{"state":"present","uid":1000,"gid":1000,"group":"orbit","home":"/home/orbit"}';
-    $outputs = ['sign-0' => "-----BEGIN CERTIFICATE-----\nEARLY\n", 'sign-1' => "-----BEGIN CERTIFICATE-----\nLATE\n"];
-    foreach (['site', 'final'] as $phase) {
-        $outputs["{$phase}-3-read-caddy"] = $read;
-        $outputs["{$phase}-3-account-0"] = $account;
-    }
+    $account = '{"state":"present","user":"orbit","uid":1000,"gid":1000,"group":"orbit","home":"/home/orbit"}';
+    $outputs = ['sign-0' => "-----BEGIN CERTIFICATE-----\nEARLY\n", 'sign-1' => "-----BEGIN CERTIFICATE-----\nLATE\n",
+        'site-3-read-caddy' => $read, 'final-3-read-caddy' => $read, 'site-3-account-0' => $account, 'lasting-3-account-0' => $account];
     $run = new EngineRun($operation->id, array_map(static fn (string $output): OperationEngineStep => (new OperationEngineStep)->forceFill(['output' => $output]), $outputs), 0, null);
     $caddy = static fn (string $phase): array => $flow->input($operation, "{$phase}-3-caddy", $run)['files'][0];
 
@@ -157,8 +156,9 @@ it('resumes an engine-started update after its cutover with only the post-cutove
 
     expect(updateSteps($retry))->toBe([
         ['current', 0, 'route.plan_check', []],
-        ['final-3-account-0', 3, 'account.read', ['current']],
-        ['final-3-cert-1', 3, 'file.ensure', ['final-3-account-0']],
+        ['lasting-3-account-0', 3, 'account.read', ['current']],
+        ['lasting-3-accounts', 0, 'account.check', ['lasting-3-account-0']],
+        ['final-3-cert-1', 3, 'file.ensure', ['current', 'lasting-3-accounts']],
         ['final-3-current-1', 3, 'file.ensure', ['final-3-cert-1']],
         ['final-3-folder-1', 3, 'file.ensure', ['final-3-current-1']],
         ['final-3-key-1', 3, 'file.ensure', ['final-3-folder-1']],
@@ -206,8 +206,8 @@ it('resumes from the attempt that committed the cutover, past a later forward re
 
     $next = updateOperation(updateIntent());
     expect(RouteUpdateEngineFlow::cutoverOwner($next)?->id)->toBe($first->id)
-        ->and(array_column(updateSteps($next), 0))->toBe(['current', ...array_map(static fn (string $part): string => "final-3-{$part}",
-            ['account-0', 'cert-1', 'current-1', 'folder-1', 'key-1', 'copy-1', 'copylink-1', 'read-caddy', 'unlink-caddy', 'caddy']), 'sibling-3']);
+        ->and(array_column(updateSteps($next), 0))->toBe(['current', 'lasting-3-account-0', 'lasting-3-accounts', ...array_map(static fn (string $part): string => "final-3-{$part}",
+            ['cert-1', 'current-1', 'folder-1', 'key-1', 'copy-1', 'copylink-1', 'read-caddy', 'unlink-caddy', 'caddy']), 'sibling-3']);
 });
 
 it('probes any other site the Node serves, a proxy without an Instance target included, and fails a Node without an address', function (): void {
@@ -415,15 +415,15 @@ it('runs a real domain change of a Route without URL writes on the engine, withd
     $withdrawals = array_values(array_filter($steps, static fn (array $step): bool => str_starts_with($step[0], "{$withdraw}-")));
     expect($names)->toContain('cutover', "final-{$node->id}-caddy", "sibling-{$node->id}")
         ->and(array_map(static fn (array $step): array => [$step[0], $step[2], $step[3]], $withdrawals))->toBe([
-            ["{$withdraw}-account", 'account.read', ["final-{$node->id}-caddy"]],
-            ["{$withdraw}-caddy", 'config.apply', ["{$withdraw}-account"]],
+            ["{$withdraw}-caddy", 'config.apply', ["final-{$node->id}-caddy"]],
             ["{$withdraw}-leaf-0", 'file.ensure', ["{$withdraw}-caddy"]],
             ["{$withdraw}-copy-0", 'file.ensure', ["{$withdraw}-leaf-0"]],
             ["{$withdraw}-check", 'http.probe', ["{$withdraw}-copy-0"]],
         ])
         ->and($steps[array_search("sibling-{$node->id}", $names, true)][3])->toBe(["{$withdraw}-check"]);
 
-    $run = new EngineRun($operation->id, ["{$withdraw}-account" => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","uid":1000,"gid":1000,"group":"orbit","home":"/home/orbit"}'])], 0, null);
+    // The account copies lie in the home the lasting phase's account check read.
+    $run = new EngineRun($operation->id, ["lasting-{$node->id}-account-0" => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","user":"orbit","uid":1000,"gid":1000,"group":"orbit","home":"/home/orbit"}'])], 0, null);
     $input = static fn (string $part): array => app(RouteUpdateEngineFlow::class)->input($operation, "{$withdraw}-{$part}", $run);
     $lasting = collect($plan['retire']['caddy'])->firstWhere('node_id', $node->id)['content'];
     $scope = $cleanup[0]['leaf']['scope'];
@@ -448,7 +448,7 @@ it('moves private DNS with file.read and one guarded config.apply, from the dige
     $run = new EngineRun($operation->id, ['dns-0-read-records' => $read(str_repeat('a', 64)), 'dns-0-read-catalog' => $read($desired)], 0, null);
     $input = app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $run);
     expect($steps->map(fn ($step): array => [$step->name, $step->node, $step->action, $step->after])->filter(fn (array $step): bool => str_starts_with($step[0], 'dns-'))->values()->all())->toBe([
-        ['dns-0-read-records', 1, 'file.read', ['current', 'probe-0']],
+        ['dns-0-read-records', 1, 'file.read', ['current', 'site-3-accounts', 'lasting-3-accounts', 'probe-0']],
         ['dns-0-read-catalog', 1, 'file.read', ['dns-0-read-records']],
         ['dns-0-unlink-records', 1, 'file.ensure', ['dns-0-read-catalog']],
         ['dns-0-unlink-catalog', 1, 'file.ensure', ['dns-0-unlink-records']],
@@ -460,7 +460,7 @@ it('moves private DNS with file.read and one guarded config.apply, from the dige
         ->and($input['recovery_dir'])->toBe('/var/lib/orbit/executor/config-recovery/dns')
         // The records still hold the admitted bytes and the catalog already the desired ones: each guard is the one config.apply takes.
         ->and(array_column($input['files'], 'from_sha256', 'path'))->toBe(['/etc/dnsmasq.d/orbit-records.conf' => str_repeat('a', 64), '/var/lib/orbit/private-dns/catalog.json' => $desired])
-        ->and(app(RouteUpdateEngineFlow::class)->skips($operation, 'dns-0-unlink-records', $run))->toBeTrue();
+        ->and(app(RouteUpdateEngineFlow::class)->needed($operation, 'dns-0-unlink-records', $run))->toBeFalse();
 
     // A file changed since admission keeps the admitted digest, so config.apply refuses `owned_revision_conflict` before any write.
     $changed = new EngineRun($operation->id, ['dns-0-read-records' => $read(str_repeat('e', 64)), 'dns-0-read-catalog' => $read(str_repeat('f', 64))], 0, null);
@@ -468,6 +468,34 @@ it('moves private DNS with file.read and one guarded config.apply, from the dige
 
     // A link in a file's place is removed first, never followed.
     $linked = new EngineRun($operation->id, ['dns-0-read-records' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"symlink","uid":0,"gid":0,"mode":"0777"}'])], 0, null);
-    expect(app(RouteUpdateEngineFlow::class)->skips($operation, 'dns-0-unlink-records', $linked))->toBeFalse()
+    expect(app(RouteUpdateEngineFlow::class)->needed($operation, 'dns-0-unlink-records', $linked))->toBeTrue()
         ->and(app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0-unlink-records', $linked))->toBe(['state' => 'absent', 'path' => '/etc/dnsmasq.d/orbit-records.conf']);
+});
+
+it('checks the trust anchor before its first request and refuses a root rotation before any change, as route.create', function (): void {
+    $root = "-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n";
+    $operation = updateOperation(updateIntent(['publish' => [...updatePhase(['caddy' => [['node_id' => 3, 'content' => "old.orbit {\n}\nnew.orbit {\n}\n"]]], [0]), 'trust' => [3]]]));
+    $steps = collect(updateSteps($operation))->keyBy(0);
+    $read = static fn (string $digest): EngineRun => new EngineRun($operation->id, ['site-3-read-trust' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"file","sha256":"'.$digest.'","uid":0,"gid":0,"mode":"0644"}'])], 0, null);
+
+    expect($steps['site-3-read-trust'])->toBe(['site-3-read-trust', 3, 'file.read', ['current']])
+        ->and($steps['site-3-trustcheck'])->toBe(['site-3-trustcheck', 0, 'trust.check', ['site-3-read-trust']])
+        ->and($steps['csr-0'][3])->toContain('site-3-trustcheck')
+        ->and(app(RouteUpdateEngineFlow::class)->local($operation, 'site-3-trustcheck', $read(hash('sha256', $root))))->toBe('node 3 trusts the root')
+        ->and(fn () => app(RouteUpdateEngineFlow::class)->local($operation, 'site-3-trustcheck', $read(str_repeat('d', 64))))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('route.trust_rotation'))
+        ->and(RouteUpdateEngineFlow::chartStep('site-3-trustcheck', false))->toBe('Install cert, publish site')
+        ->and(RouteUpdateEngineFlow::chartStep('lasting-3-accounts', false))->toBe('Install cert, publish site');
+});
+
+it('writes a DNS file whose read found a link without a guard, once the link is gone', function (): void {
+    $dns = [['node_id' => 1, 'records' => "address=/new.orbit/10.44.0.2\n", 'catalog' => "{}\n"]];
+    $operation = updateOperation([...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]), 'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('b', 64)]]]);
+    $run = new EngineRun($operation->id, [
+        'dns-0-read-records' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"symlink","uid":0,"gid":0,"mode":"0777"}']),
+        'dns-0-read-catalog' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"file","sha256":"'.str_repeat('b', 64).'","uid":0,"gid":0,"mode":"0644"}']),
+    ], 0, null);
+
+    expect(array_map(static fn (array $file): ?string => $file['from_sha256'] ?? null, app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $run)['files']))
+        ->toBe([null, str_repeat('b', 64)]);
 });

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Domain\Engine\EngineContent;
 use App\Domain\Engine\EngineRun;
+use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Executor\SignedExecutorOrder;
@@ -51,7 +52,7 @@ function routeOperation(array $plan): Operation
 /** An account.read answer for a present account, as the executor records it: its primary group shares its name here. */
 function routeAccount(string $user, string $home): string
 {
-    return json_encode(['state' => 'present', 'uid' => 1000, 'gid' => 1000, 'group' => $user, 'home' => $home], JSON_THROW_ON_ERROR);
+    return json_encode(['state' => 'present', 'user' => $user, 'uid' => 1000, 'gid' => 1000, 'group' => $user, 'home' => $home], JSON_THROW_ON_ERROR);
 }
 
 /** A file.read answer for a regular file with this digest, as the executor records it. */
@@ -76,10 +77,13 @@ it('runs a dev Route as a request, a Gateway signature, the Node\'s host steps i
     $steps = app(RouteEngineFlow::class)->steps(routeOperation(routePlan()));
 
     expect(array_map(static fn ($step): array => [$step->name, $step->node, $step->action, $step->after], $steps))->toBe([
-        ['csr-0', 3, 'tls.ensure_csr', []],
+        ['site-3-account-0', 3, 'account.read', []],
+        ['site-3-accounts', 0, 'account.check', ['site-3-account-0']],
+        ['site-3-read-trust', 3, 'file.read', []],
+        ['site-3-trustcheck', 0, 'trust.check', ['site-3-read-trust']],
+        ['csr-0', 3, 'tls.ensure_csr', ['site-3-accounts', 'site-3-trustcheck']],
         ['sign-0', 0, 'certificate.sign', ['csr-0']],
-        ['site-3-account-0', 3, 'account.read', ['sign-0']],
-        ['site-3-url-0', 3, 'dotenv.ensure', ['site-3-account-0']],
+        ['site-3-url-0', 3, 'dotenv.ensure', ['sign-0']],
         ['site-3-link-0', 3, 'file.ensure', ['site-3-url-0']],
         ['site-3-read-pool-0', 3, 'file.read', ['site-3-link-0']],
         ['site-3-unlink-pool-0', 3, 'file.ensure', ['site-3-read-pool-0']],
@@ -128,7 +132,7 @@ it('sends APP_URL, links, the leaf, the account\'s copies and the root trust wit
         ->and($input('site-3-copy-0'))->toBe(['state' => 'file', 'path' => $copy.'/versions/0123456789abcdef/cert.pem', 'content' => $leaf,
             'owner' => ['user' => 'orbit', 'group' => 'orbit', 'mode' => '0600']])
         ->and($input('site-3-copylink-0'))->toBe(['state' => 'link', 'path' => $copy.'/current', 'target' => 'versions/0123456789abcdef', 'user' => 'orbit', 'group' => 'orbit'])
-        ->and($input('site-3-trust'))->toBe(['state' => 'present', 'name' => RouteHostSteps::trustName(routePlan()['root_certificate']), 'certificate' => ['blob' => ['content' => routePlan()['root_certificate']]],
+        ->and($input('site-3-trust'))->toBe(['state' => 'present', 'name' => 'orbit-managed-root-ca.crt', 'certificate' => ['blob' => ['content' => routePlan()['root_certificate']]],
             'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']]);
 });
 
@@ -192,7 +196,8 @@ it('sends a retried write byte-identical input, because its reads are recorded o
 });
 
 it('publishes private DNS on the VPN Node under its lock after the signature, beside the site, and probes after the site alone', function (): void {
-    $plan = routePlan(['dns' => [['node_id' => 1, 'records' => "address=/.test/10.44.0.7\n", 'catalog' => "{}\n"]]]);
+    $plan = routePlan(['dns' => [['node_id' => 1, 'records' => "address=/.test/10.44.0.7\n", 'catalog' => "{}\n",
+        'from' => ['records' => str_repeat('2', 64), 'catalog' => str_repeat('3', 64)]]]]);
     $steps = app(RouteEngineFlow::class)->steps(routeOperation($plan));
 
     expect(array_values(array_map(static fn ($step): array => [$step->name, $step->node, $step->action, $step->after],
@@ -224,25 +229,9 @@ it('names every site step of a Node as the chart\'s iteration of its Node', func
     ['dns-0-read-catalog', 'Publish private DNS-0'], ['csr-0', 'Make a CSR on the Node-0'], ['sign-1', 'Sign the CSR-1'], ['probe-0', 'Probe the site over TLS-0'],
 ]);
 
-it('sends Caddy access as one posix.acl.ensure entry per row and path, with scope tree for the recursive rows, only to a Node that takes it', function (): void {
-    $flow = app(RouteEngineFlow::class);
-    $plan = routePlan(['acl' => routeAccess()]);
-    $acl = array_values(array_filter($flow->steps(routeOperation($plan)), static fn ($step): bool => $step->action === 'posix.acl.ensure'));
-    $input = static fn (int $index): array => $flow->input(routeOperation($plan), "site-3-acl-{$index}", routeRun());
-
-    expect(array_map(static fn ($step): array => [$step->name, $step->features], $acl))->toBe(array_map(static fn (int $i): array => ["site-3-acl-{$i}", ['posix.acl.tree']], array_keys($acl)))
-        ->and($acl[0]->after)->toBe(['site-3-account-0'])
-        ->and($input(0))->toBe(['path' => '/home/orbit/apps/shop', 'user' => 'caddy', 'perms' => '---', 'default' => true, 'scope' => 'tree', 'run_as' => 'orbit', 'optional' => false])
-        ->and($input(1))->toBe(['path' => '/home/orbit/apps/shop', 'user' => 'caddy', 'perms' => '---', 'default' => false, 'scope' => 'tree', 'run_as' => 'orbit', 'optional' => false]);
-    $passage = array_values(array_filter(array_map($input, array_keys($acl)), static fn (array $order): bool => $order['perms'] === '--x'));
-    $grants = array_values(array_filter(array_map($input, array_keys($acl)), static fn (array $order): bool => $order['perms'] === 'r-X'));
-
-    // The passage through the folders above a served root is one path's access entry, run as root; a grant is recursive.
-    expect($passage)->not->toBeEmpty()
-        ->and(array_column($passage, 'scope'))->toBe([])->and(array_column($passage, 'run_as'))->toBe([])
-        ->and(array_unique(array_column($grants, 'scope')))->toBe(['tree'])
-        ->and(array_column(array_filter($grants, static fn (array $order): bool => $order['optional']), 'path'))->toContain('/home/orbit/apps/shop/storage/app/public');
-});
+it('leaves a Route with Caddy access to Swamp until posix.acl.ensure takes scope tree', function (): void {
+    app(RouteEngineFlow::class)->steps(routeOperation(routePlan(['acl' => routeAccess()])));
+})->throws(EngineUnsupported::class, 'scope tree');
 
 it('leaves a Route that needs a part the engine does not run to Swamp', function (string $list, array $row): void {
     app(RouteEngineFlow::class)->steps(routeOperation(routePlan([$list => [$row]])));
@@ -336,11 +325,11 @@ it('removes a link found in place of each file it writes, without following it, 
     $linked = routeRun([$read => $link]);
     $files = $flow->input(routeOperation($plan), $write, $linked)['files'];
 
-    expect($flow->skips(routeOperation($plan), $unlink, $linked))->toBeFalse()
+    expect($flow->needed(routeOperation($plan), $unlink, $linked))->toBeTrue()
         ->and($flow->input(routeOperation($plan), $unlink, $linked))->toBe(['state' => 'absent', 'path' => $path])
         ->and(array_values(array_filter($files, static fn (array $file): bool => $file['path'] === $path))[0])->not->toHaveKey('from_sha256')
         // A plain file is never removed: its unlink step is done without an order, and its write keeps the read digest.
-        ->and($flow->skips(routeOperation($plan), $unlink, routeRun()))->toBeTrue();
+        ->and($flow->needed(routeOperation($plan), $unlink, routeRun()))->toBeFalse();
 })->with([
     'the Caddyfile' => ['site-3-read-caddy', 'site-3-unlink-caddy', 'site-3-caddy', '/etc/caddy/Caddyfile'],
     'a pool' => ['site-3-read-pool-0', 'site-3-unlink-pool-0', 'site-3-pools', '/etc/php/8.4/fpm/pool.d/orbit-scopes.conf'],
@@ -360,14 +349,75 @@ it('gives each config.apply step its own recovery folder, so a pending record bl
         ->toBe(json_encode($flow->input(routeOperation($plan), 'site-3-reload', routeRun())));
 });
 
-it('names the trust source after the root\'s fingerprint, so a new root gets its own name and hash link', function (): void {
-    $old = "-----BEGIN CERTIFICATE-----\nT0xE\n-----END CERTIFICATE-----\n";
-    $new = "-----BEGIN CERTIFICATE-----\nTkVX\n-----END CERTIFICATE-----\n";
-    $input = app(RouteEngineFlow::class)->input(routeOperation(routePlan(['root_certificate' => $new])), 'site-3-trust', routeRun());
+it('installs the root only under the one trust anchor main and Swamp use, so either publisher replaces it', function (string $case, string $read): void {
+    $flow = app(RouteEngineFlow::class);
+    $root = routePlan()['root_certificate'];
+    $run = routeRun(['site-3-read-trust' => $read]);
 
-    expect(RouteHostSteps::trustName($new))->not->toBe(RouteHostSteps::trustName($old))
-        ->and(RouteHostSteps::trustName($new))->toBe('orbit-managed-root-ca-'.substr(hash('sha256', 'NEW'), 0, 16).'.crt')
-        ->and($input['name'])->toBe(RouteHostSteps::trustName($new));
+    // The anchor already holds this root (engine→engine), or there is none yet: the check passes, and the order is
+    // ca.trust.ensure present under the one fixed name, with no other trust source.
+    expect($flow->local(routeOperation(routePlan()), 'site-3-trustcheck', $run))->toBeString()
+        ->and($flow->input(routeOperation(routePlan()), 'site-3-read-trust', $run))->toBe(['path' => '/usr/local/share/ca-certificates/orbit-managed-root-ca.crt'])
+        ->and($flow->input(routeOperation(routePlan()), 'site-3-trust', $run))->toBe(['state' => 'present', 'name' => 'orbit-managed-root-ca.crt',
+            'certificate' => ['blob' => ['content' => $root]], 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']])
+        ->and(array_filter(array_map(static fn ($step): string => $step->name, $flow->steps(routeOperation(routePlan()))),
+            static fn (string $name): bool => str_contains($name, 'untrust') || str_contains($name, 'cafile')))->toBe([]);
+})->with([
+    'engine→engine with the same root' => ['same', routeRead(hash('sha256', routePlan()['root_certificate']))],
+    'no anchor yet' => ['absent', '{"state":"absent"}'],
+]);
+
+it('sends after a Swamp rotation the order for the new root under the same fixed anchor, and nothing else for trust', function (): void {
+    $flow = app(RouteEngineFlow::class);
+    $new = "-----BEGIN CERTIFICATE-----\nTkVX\n-----END CERTIFICATE-----\n";
+    $plan = routePlan(['root_certificate' => $new]);
+    // Swamp rewrote the fixed file to the new root: the read finds its bytes, so the check passes. Whether ca.trust.ensure then
+    // converges depends on the subject-hash link Swamp's update leaves out, hence route.create stays off until ORB-6406.
+    $rotated = routeRun(['site-3-read-trust' => routeRead(hash('sha256', $new))]);
+    $trust = array_values(array_filter(array_map(static fn ($step): string => $step->name, $flow->steps(routeOperation($plan))),
+        static fn (string $name): bool => str_contains($name, 'trust')));
+
+    expect($flow->local(routeOperation($plan), 'site-3-trustcheck', $rotated))->toBe('node 3 trusts the root')
+        ->and($trust)->toBe(['site-3-read-trust', 'site-3-trustcheck', 'site-3-trust'])
+        ->and($flow->input(routeOperation($plan), 'site-3-trust', $rotated))->toBe(['state' => 'present', 'name' => 'orbit-managed-root-ca.crt',
+            'certificate' => ['blob' => ['content' => $new]], 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']]);
+});
+
+it('refuses before any request when the trust anchor holds another root, so no same-name rotation runs on the engine', function (): void {
+    $flow = app(RouteEngineFlow::class);
+    $old = "-----BEGIN CERTIFICATE-----\nT0xE\n-----END CERTIFICATE-----\n";
+    $run = routeRun(['site-3-read-trust' => routeRead(hash('sha256', $old))]);
+    $steps = array_values(array_map(static fn ($step): array => [$step->name, $step->after], $flow->steps(routeOperation(routePlan()))));
+    $csr = array_values(array_filter($steps, static fn (array $step): bool => $step[0] === 'csr-0'))[0];
+
+    try {
+        $flow->local(routeOperation(routePlan()), 'site-3-trustcheck', $run);
+        $this->fail('The check passed.');
+    } catch (EngineStepRefusal $refusal) {
+        // The check is the Node's site step, so the Route records route.publish_failed; the first request waits for it.
+        expect($refusal->errorCode)->toBe('route.trust_rotation')
+            ->and(RouteEngineFlow::chartStep('site-3-trustcheck'))->toBe('Install cert, publish site-3')
+            ->and($csr[1])->toContain('site-3-trustcheck');
+    }
+});
+
+it('guards the DNS write with the admission digests, so a payload that went stale while it waited refuses instead of erasing a sibling', function (): void {
+    $flow = app(RouteEngineFlow::class);
+    $before = ['records' => "address=/a.test/10.44.0.2\n", 'catalog' => '{"a.test":"10.44.0.2"}'."\n"];
+    // Two creates admitted from the same sites: each renders the records and catalog with only its own name added.
+    $first = routePlan(['dns' => [['node_id' => 1, 'records' => $before['records']."address=/b.test/10.44.0.3\n", 'catalog' => "{\"a.test\":\"10.44.0.2\",\"b.test\":\"10.44.0.3\"}\n",
+        'from' => ['records' => hash('sha256', $before['records']), 'catalog' => hash('sha256', $before['catalog'])]]]]);
+    $second = routePlan(['dns' => [['node_id' => 1, 'records' => $before['records']."address=/c.test/10.44.0.4\n", 'catalog' => "{\"a.test\":\"10.44.0.2\",\"c.test\":\"10.44.0.4\"}\n",
+        'from' => ['records' => hash('sha256', $before['records']), 'catalog' => hash('sha256', $before['catalog'])]]]]);
+    // The first create wrote its payload; the second one, which waited for the hold, reads the first's bytes.
+    $read = routeRun(['dns-0-read-records' => routeRead(hash('sha256', $first['dns'][0]['records'])), 'dns-0-read-catalog' => routeRead(hash('sha256', $first['dns'][0]['catalog']))]);
+    $files = $flow->input(routeOperation($second), 'dns-0', $read)['files'];
+
+    // Its guard is still the admission digest, which the live files no longer hold: config.apply refuses before any write, and
+    // the Route records the DNS step's code. Its payload, which lacks b.test, never replaces the first create's records.
+    expect(array_column($files, 'from_sha256'))->toBe([hash('sha256', $before['records']), hash('sha256', $before['catalog'])])
+        ->and(array_column($files, 'from_sha256'))->not->toContain(hash('sha256', $first['dns'][0]['records']))
+        ->and(RouteEngineFlow::chartStep('dns-0'))->toBe('Publish private DNS-0');
 });
 
 it('sizes each order with real 64-hex guards: every admitted pool count fits at run time, and an order over the signer limit runs on Swamp', function (): void {
@@ -402,14 +452,14 @@ it('reads each account the Node\'s steps write for and renders home and group fr
     $flow = app(RouteEngineFlow::class);
     $plan = routePlan(['links' => [['node_id' => 3, 'path' => '/srv/shop/current', 'target' => 'releases/1', 'owner' => 'shop']]]);
     // A home outside /home/<name> and a primary group with another name: both come from the Node, never from the user's name.
-    $run = routeRun(['site-3-account-0' => json_encode(['state' => 'present', 'uid' => 1000, 'gid' => 2000, 'group' => 'staff', 'home' => '/srv/orbit']),
-        'site-3-account-1' => json_encode(['state' => 'present', 'uid' => 1001, 'gid' => 1001, 'group' => 'shopgrp', 'home' => '/srv/shop'])]);
+    $run = routeRun(['site-3-account-0' => json_encode(['state' => 'present', 'user' => 'orbit', 'uid' => 1000, 'gid' => 2000, 'group' => 'staff', 'home' => '/srv/orbit']),
+        'site-3-account-1' => json_encode(['state' => 'present', 'user' => 'shopsvc', 'uid' => 1001, 'gid' => 1001, 'group' => 'shopgrp', 'home' => '/srv/shop'])]);
     $steps = array_map(static fn ($step): string => $step->name, array_filter($flow->steps(routeOperation($plan)), static fn ($step): bool => $step->action === 'account.read'));
 
     expect(array_values($steps))->toBe(['site-3-account-0', 'site-3-account-1'])
         ->and($flow->input(routeOperation($plan), 'site-3-account-0', $run))->toBe(['user' => 'orbit'])
         ->and($flow->input(routeOperation($plan), 'site-3-account-1', $run))->toBe(['user' => 'shop'])
-        ->and($flow->input(routeOperation($plan), 'site-3-link-0', $run))->toBe(['state' => 'link', 'path' => '/srv/shop/current', 'target' => 'releases/1', 'user' => 'shop', 'group' => 'shopgrp'])
+        ->and($flow->input(routeOperation($plan), 'site-3-link-0', $run))->toBe(['state' => 'link', 'path' => '/srv/shop/current', 'target' => 'releases/1', 'user' => 'shopsvc', 'group' => 'shopgrp'])
         ->and($flow->input(routeOperation($plan), 'site-3-key-0', $run))->toMatchArray(['path' => '/srv/orbit/.orbit/certificates/app-instance-7/versions/0123456789abcdef/key.pem',
             'owner' => ['user' => 'orbit', 'group' => 'staff', 'mode' => '0600']])
         ->and($flow->input(routeOperation($plan), 'site-3-pools', $run)['files'][0]['content']['blob']['content'])->toBe("[shop]\ngroup = staff\nchdir = /srv/orbit/apps/shop\n")
@@ -418,10 +468,47 @@ it('reads each account the Node\'s steps write for and renders home and group fr
         ->toBe(json_encode($flow->input(routeOperation($plan), 'site-3-copy-0', $run)));
 });
 
-it('fails a step that needs an absent or unreadable account, which records main\'s route.publish_failed', function (?string $answer, string $code): void {
-    app(RouteEngineFlow::class)->input(routeOperation(routePlan()), 'site-3-copy-0', routeRun(['site-3-account-0' => $answer]));
+it('refuses in the Node\'s site step, before the first request, when an account is absent or unreadable', function (?string $answer, string $code): void {
+    try {
+        app(RouteEngineFlow::class)->local(routeOperation(routePlan()), 'site-3-accounts', routeRun(['site-3-account-0' => $answer]));
+        $this->fail('The check passed.');
+    } catch (EngineStepRefusal $refusal) {
+        expect($refusal->errorCode)->toBe($code)->and(RouteEngineFlow::chartStep('site-3-accounts'))->toBe('Install cert, publish site-3');
+    }
 })->with([
     'an absent account' => ['{"state":"absent"}', 'route.account_missing'],
     'no recorded answer' => [null, 'route.account_missing'],
-    'a relative home' => ['{"state":"present","uid":1000,"gid":1000,"group":"orbit","home":"orbit"}', 'route.account_invalid'],
-])->throws(RuntimeException::class);
+    'a relative home' => ['{"state":"present","user":"orbit","uid":1000,"gid":1000,"group":"orbit","home":"orbit"}', 'route.account_invalid'],
+    'no canonical name' => ['{"state":"present","uid":1000,"gid":1000,"group":"orbit","home":"/home/orbit"}', 'route.account_invalid'],
+]);
+
+it('refuses before any request when NSS answers an owner or group name the host primitives refuse', function (string $user, string $group): void {
+    $run = routeRun(['site-3-account-0' => json_encode(['state' => 'present', 'user' => $user, 'uid' => 1000, 'gid' => 2000, 'group' => $group, 'home' => '/home/orbit'])]);
+
+    try {
+        app(RouteEngineFlow::class)->local(routeOperation(routePlan()), 'site-3-accounts', $run);
+        $this->fail('The check passed.');
+    } catch (EngineStepRefusal $refusal) {
+        expect($refusal->errorCode)->toBe('route.account_invalid');
+    }
+})->with([
+    'a capitalised canonical name' => ['Orbit', 'orbit'],
+    'a dotted group' => ['orbit', 'Dev.Team'],
+]);
+
+it('joins an account\'s home into one spelling', function (string $user, string $group, string $home, string $copies): void {
+    $flow = app(RouteEngineFlow::class);
+    $run = routeRun(['site-3-account-0' => json_encode(['state' => 'present', 'user' => $user, 'uid' => 1000, 'gid' => 2000, 'group' => $group, 'home' => $home])]);
+
+    expect($flow->local(routeOperation(routePlan()), 'site-3-accounts', $run))->toBe('accounts resolved on node 3')
+        ->and($flow->input(routeOperation(routePlan()), 'site-3-copy-0', $run))->toMatchArray(['path' => $copies.'app-instance-7/versions/0123456789abcdef/cert.pem',
+            'owner' => ['user' => $user, 'group' => $group, 'mode' => '0600']])
+        ->and($flow->input(routeOperation(routePlan()), 'site-3-copylink-0', $run)['path'])->toBe($copies.'app-instance-7/current');
+})->with([
+    'the root folder as home' => ['orbit', 'orbit', '/', '/.orbit/certificates/'],
+    'repeated slashes' => ['orbit', 'orbit', '/srv//x', '/srv/x/.orbit/certificates/'],
+]);
+
+it('passes the check when every account resolves', function (): void {
+    expect(app(RouteEngineFlow::class)->local(routeOperation(routePlan()), 'site-3-accounts', routeRun()))->toBe('accounts resolved on node 3');
+});

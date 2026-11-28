@@ -35,10 +35,13 @@ use RuntimeException;
  * It reads the plan the Gateway admitted (`route_update.plan`, NativeRouteUpdatePlan) and runs it as host catalogue primitives
  * composed here (docs/reference/executor.md#primitives):
  *
+ * - `site-<node>-account-<i>`, `-accounts`, `-read-trust`, `-trustcheck` and the same under `lasting-<node>`: route.create's
+ *   checks (RouteEngineFlow::checkSteps) for each phase, before the first request: every account read and resolvable, and the
+ *   trust anchor holding the plan's root or absent, so a rotation refuses before any change;
  * - `csr-<i>`, `sign-<i>`: the leaves, as route.create;
  * - `site-<node>-<part>`: route.create's site parts (RouteEngineFlow::siteParts) for the publish phase, whose Caddyfile serves the
- *   old and the new name side by side: the account read, links, pools, the phase's leaves, trust, and the Caddyfile read and
- *   applied with its live digest;
+ *   old and the new name side by side: links, pools, the phase's leaves, trust, and the Caddyfile read and applied with its
+ *   live digest;
  * - `probe-<i>`: the TLS handshake with each serving Node under the new name;
  * - `dns-<i>-<part>`: each VPN Node's records and catalog read with `file.read`, a link in their place removed, then one
  *   `config.apply` guarded by the digests of the bytes the Gateway rendered from at admission ([self::dnsInput]);
@@ -58,9 +61,6 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
 {
     public const string Kind = 'route.update';
 
-    /** Caddy's admin endpoint on the Node, read back after the withdrawal's reload (route.withdraw_site's read-back). */
-    private const string Admin = 'http://127.0.0.1:2019/config/';
-
     /** The primitives beyond route.create's host family that the withdrawal sends. */
     private const array Actions = ['http.probe'];
 
@@ -69,6 +69,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
 
     /** Each step prefix's chart label (NativeRouteUpdateProjection::StepCodes). */
     private const array Labels = ['current' => 'Check the Route Nodes', 'csr' => 'Make a CSR on the Node', 'sign' => 'Sign the CSR', 'site' => 'Install cert, publish site',
+        'lasting' => 'Install cert, publish site',
         'probe' => 'Probe the site over TLS', 'dns' => 'Move private DNS', 'cutover' => 'Move private DNS', 'grace' => 'Wait the DNS grace',
         'final' => 'Withdraw the old site', 'withdraw' => 'Withdraw the old site', 'sibling' => 'Withdraw the old site'];
 
@@ -77,13 +78,6 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
      * run of any of them, a probe's three tries of 5 s each. Each is idempotent.
      */
     private const int LocalResendMs = 60_000;
-
-    /** Earlier outputs as a step's shape check reads them before anything runs (RouteEngineFlow's sizing): a certificate and a present file. */
-    private const array PlannedOutput = ['sign' => "-----BEGIN CERTIFICATE-----\n"];
-
-    private const string PlannedRead = '{"state":"present","type":"file","sha256":"0000000000000000000000000000000000000000000000000000000000000000","uid":0,"gid":0,"mode":"0644"}';
-
-    private const string PlannedAccount = '{"state":"present","uid":4294967294,"gid":4294967294,"group":"abcdefghijklmnopqrstuvwxyzabcdef","home":"/home/abcdefghijklmnopqrstuvwxyzabcdef"}';
 
     /** Steps that run after the cutover commit, also on a forward retry. */
     private const array AfterCutover = ['grace', 'final', 'withdraw', 'sibling'];
@@ -99,31 +93,43 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
         $resumed = self::cutoverOwner($operation);
         $plan = self::plan($resumed ?? $operation);
         self::shapes($intent, $plan);
-        $sized = static fn (string $step): string => preg_match('/-account(-|\z)/', $step) === 1 ? self::PlannedAccount : self::PlannedOutput[explode('-', $step, 2)[0]] ?? self::PlannedRead;
+        // Earlier outputs as each order's size check reads them before anything runs, as route.create sizes its own.
+        $sized = static fn (string $step): string => str_contains($step, '-account-') ? RouteEngineFlow::PlannedAccount
+            : (str_starts_with($step, 'sign-') ? RouteEngineFlow::PlannedOutput['sign'] : RouteEngineFlow::PlannedOutput['site']);
 
         // Every step waits for `current`: the Caddyfile recheck under the Node hold, outside the bind's write transaction.
         $steps = [new StepSpec('current', 0, 'route.plan_check', 'gateway', budgetMs: 60_000, resendMs: self::LocalResendMs)];
-        $before = ['current'];
+        // route.create's checks for each phase the attempt runs, before its first request: the accounts the parts write for, and the
+        // trust anchor against the plan's root, so a missing account or a root rotation refuses before anything changed.
+        $checks = [];
+        foreach ($resumed === null ? ['publish' => 'site', 'retire' => 'lasting'] : ['retire' => 'lasting'] as $phase => $prefix) {
+            $lists = ValidatedData::object($plan[$phase]);
+            foreach (ValidatedData::integerList($lists['site_nodes']) as $node) {
+                [$read, $checked] = RouteEngineFlow::checkSteps($lists, $node, $prefix, ['current']);
+                [$steps, $checks] = [[...$steps, ...$read], [...$checks, ...$checked]];
+            }
+        }
+        $before = ['current', ...$checks];
         if ($resumed === null) {
             $signs = [];
             foreach (array_keys(RouteExecutionProof::objects($plan['leaves'])) as $index) {
                 $node = ValidatedData::integer(RouteExecutionProof::objects($plan['leaves'])[$index]['node_id']);
                 $this->create->csrInput(RouteExecutionProof::objects($plan['leaves'])[$index]);
-                $steps[] = new StepSpec("csr-{$index}", $node, 'tls.ensure_csr', (string) $node, ['current'], budgetMs: 60_000, resendMs: 15_000,
+                $steps[] = new StepSpec("csr-{$index}", $node, 'tls.ensure_csr', (string) $node, $before, budgetMs: 60_000, resendMs: 15_000,
                     features: [RouteEngineFlow::CsrFeature]);
                 $steps[] = new StepSpec("sign-{$index}", 0, 'certificate.sign', 'gateway', ["csr-{$index}"], budgetMs: 30_000, resendMs: self::LocalResendMs);
                 $signs[] = "sign-{$index}";
             }
             $sites = [];
             foreach (ValidatedData::integerList(ValidatedData::object($plan['publish'])['site_nodes']) as $node) {
-                $sites = [...$sites, ...$this->phaseSteps($plan, 'publish', 'site', $node, $signs === [] ? ['current'] : $signs, $steps, $sized)];
+                $sites = [...$sites, ...$this->phaseSteps($plan, 'publish', 'site', $node, $signs === [] ? $before : $signs, $steps, $sized)];
             }
             foreach (array_keys(RouteExecutionProof::objects($plan['probes'])) as $index) {
-                $steps[] = new StepSpec("probe-{$index}", 0, 'route.probe', 'gateway', $sites === [] ? ['current'] : $sites, budgetMs: 60_000, resendMs: self::LocalResendMs);
+                $steps[] = new StepSpec("probe-{$index}", 0, 'route.probe', 'gateway', $sites === [] ? $before : $sites, budgetMs: 60_000, resendMs: self::LocalResendMs);
                 $before[] = "probe-{$index}";
             }
             foreach (RouteExecutionProof::objects($plan['dns']) as $index => $row) {
-                RouteEngineFlow::fits(self::dnsInput($operation, $row, self::PlannedRead, self::PlannedRead));
+                RouteEngineFlow::fits(self::dnsInput($operation, $row, RouteEngineFlow::PlannedOutput['site'], RouteEngineFlow::PlannedOutput['site']));
                 $vpn = ValidatedData::integer($row['node_id']);
                 // Each file is read under the hold; a link in its place is removed first, never followed (EngineSkip).
                 $after = $before;
@@ -136,6 +142,9 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
             }
             $steps[] = new StepSpec('cutover', 0, 'route.cutover', 'gateway', $before, budgetMs: 30_000, resendMs: self::LocalResendMs);
             $before = ['cutover'];
+        }
+        if ($resumed !== null) {
+            $before = ['current', ...$checks];
         }
         if ($plan['dns'] !== []) {
             $steps[] = new StepSpec('grace', 0, 'route.dns_grace', 'gateway', $before, budgetMs: 60_000, resendMs: self::LocalResendMs);
@@ -176,7 +185,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
     {
         $lists = ValidatedData::object($plan[$phase]);
         foreach ($this->create->siteParts($lists, $node, ValidatedData::integerList($lists['leaf_indexes'])) as [$part, $action, $features, $budget]) {
-            RouteEngineFlow::fits($this->create->hostInput($lists, $node, $part, $sized, $prefix));
+            RouteEngineFlow::fits($this->create->hostInput($lists, $node, $part, $sized, $prefix, self::checks($prefix)));
             $steps[] = new StepSpec("{$prefix}-{$node}-{$part}", $node, $action, (string) $node, $after, budgetMs: $budget, resendMs: 15_000, features: $features);
             $after = ["{$prefix}-{$node}-{$part}"];
         }
@@ -184,10 +193,16 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
         return $after;
     }
 
-    /** An unlink step runs only when its file's read found a link (RouteHostSteps::linked). */
-    public function skips(Operation $operation, string $step, EngineRun $run): bool
+    /** The prefix of the checks a phase's parts read their accounts from: `site` for the publication, `lasting` for the final file. */
+    private static function checks(string $prefix): string
     {
-        return str_contains($step, '-unlink-') && ! RouteHostSteps::linked($run->output(str_replace('-unlink-', '-read-', $step)));
+        return $prefix === 'final' ? 'lasting' : $prefix;
+    }
+
+    /** An unlink step runs only when its file's read found a link (RouteHostSteps::linked). */
+    public function needed(Operation $operation, string $step, EngineRun $run): bool
+    {
+        return ! str_contains($step, '-unlink-') || RouteHostSteps::linked($run->output(str_replace('-unlink-', '-read-', $step)));
     }
 
     /**
@@ -198,11 +213,12 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
     {
         $plan = self::plan(self::cutoverOwner($operation) ?? $operation);
         $nodes = static fn (mixed $rows): array => array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($rows));
-        $sites = $access = [];
+        $sites = [];
+        $access = false;
         foreach (['publish', 'retire'] as $phase) {
             $lists = ValidatedData::object($plan[$phase] ?? []);
             $sites = [...$sites, ...ValidatedData::integerList($lists['site_nodes'] ?? [])];
-            $access = [...$access, ...$nodes($lists['acl'] ?? [])];
+            $access = $access || ($lists['acl'] ?? []) !== [];
         }
         $this->create->admitNodes($operation, $operation->input['route_update'] ?? null, self::intent($operation)['route_id'],
             array_values(array_unique([...$sites, ...$nodes($plan['cleanup'] ?? [])])), $nodes($plan['leaves'] ?? []), $nodes($plan['dns'] ?? []), $access, self::Actions);
@@ -220,7 +236,8 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
         return match ($kind) {
             'csr' => $this->create->csrInput(RouteExecutionProof::objects($plan['leaves'])[(int) $index]),
             'site' => $this->create->hostInput(ValidatedData::object($plan['publish']), (int) $index, (string) $part, $output, 'site'),
-            'final' => $this->create->hostInput(ValidatedData::object($plan['retire']), (int) $index, (string) $part, $output, 'final'),
+            'lasting' => $this->create->hostInput(ValidatedData::object($plan['retire']), (int) $index, (string) $part, $output, 'lasting'),
+            'final' => $this->create->hostInput(ValidatedData::object($plan['retire']), (int) $index, (string) $part, $output, 'final', 'lasting'),
             'dns' => match ($part) {
                 'read-records', 'read-catalog' => RouteHostSteps::read(substr($part, 5) === 'records' ? RouteHostSteps::Records : RouteHostSteps::Catalog),
                 'unlink-records', 'unlink-catalog' => RouteHostSteps::absent(substr($part, 7) === 'records' ? RouteHostSteps::Records : RouteHostSteps::Catalog),
@@ -240,6 +257,9 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
 
         return match ($parts[0]) {
             'current' => self::assertCurrent($operation),
+            // route.create's account and trust checks for a phase (RouteEngineFlow::checkSteps).
+            'site', 'lasting' => RouteEngineFlow::check(ValidatedData::object($plan[$parts[0] === 'site' ? 'publish' : 'retire']), (int) $parts[1],
+                explode('-', $parts[1], 2)[1] ?? '', $run, $parts[0]),
             'sign' => $this->create->sign($operation, RouteExecutionProof::objects($plan['leaves'])[(int) $parts[1]], $run->output("csr-{$parts[1]}") ?? '', $run),
             'probe' => $this->create->probe(RouteExecutionProof::objects($plan['probes'])[(int) $parts[1]]),
             'cutover' => $this->cutover($operation),
@@ -463,7 +483,12 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
         $guard = is_array($guards) && is_array($guards[$vpn] ?? null) ? ValidatedData::object($guards[$vpn])
             : throw new EngineUnsupported("VPN Node {$vpn} has no captured DNS digests.");
         $content = ['records' => ValidatedData::string($row['records']), 'catalog' => ValidatedData::string($row['catalog'])];
-        $from = static function (string $file, ?string $read) use ($guard, $content): string {
+        $from = static function (string $file, ?string $read) use ($guard, $content): ?string {
+            // A link the read found was removed first (`dns-<i>-unlink-…`), so that file takes no guard, as route.create's and
+            // route.destroy's DNS writes.
+            if (RouteHostSteps::linked($read)) {
+                return null;
+            }
             $live = RouteHostSteps::digest($read);
             $admitted = RouteDestroyEngineFlow::digest($guard, $file);
 
@@ -476,8 +501,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
     }
 
     /**
-     * The old name's withdrawal from one Node as `[part, action]`, in route.withdraw_site's order: the account read (the leaf
-     * copies' home), the lasting Caddyfile applied under its own digest so Caddy reloads without a write, each old leaf's two
+     * The old name's withdrawal from one Node as `[part, action]`, in route.withdraw_site's order: the lasting Caddyfile applied under its own digest so Caddy reloads without a write, each old leaf's two
      * folders removed, and Caddy's admin API read back without the old name. A Node whose leaves leave without a lasting
      * Caddyfile, or a leaf outside the executor's shape, starts on Swamp.
      *
@@ -486,7 +510,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
      */
     private static function withdrawParts(array $plan, int $node): array
     {
-        $parts = [['account', 'account.read'], ['caddy', 'config.apply']];
+        $parts = [['caddy', 'config.apply']];
         foreach (array_keys(self::withdrawnLeaves($plan, $node)) as $index) {
             $parts[] = ["leaf-{$index}", 'file.ensure'];
             $parts[] = ["copy-{$index}", 'file.ensure'];
@@ -505,7 +529,6 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
      */
     private function withdrawInput(Operation $operation, array $plan, int $node, string $part, callable $output): array
     {
-        $account = self::account($plan, $node);
         $caddy = array_values(array_filter(RouteExecutionProof::objects(ValidatedData::object($plan['retire'])['caddy'] ?? []),
             static fn (array $row): bool => ValidatedData::integer($row['node_id']) === $node));
         if ($caddy === []) {
@@ -513,17 +536,17 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
         }
         $leaves = self::withdrawnLeaves($plan, $node);
         [$kind, $index] = explode('-', $part, 2) + [1 => '0'];
-        $home = static fn (): string => RouteEngineFlow::owner($output("withdraw-{$node}-account"))[1];
+        // The account copies lie in the home the lasting phase's account check read (`lasting-<node>-account-0`).
+        $home = static fn (): string => RouteEngineFlow::owner($output("lasting-{$node}-account-0"))[1];
         $content = ValidatedData::string(end($caddy)['content']);
 
         return match ($kind) {
-            'account' => ['user' => $account],
             // The final step wrote this file: its digest is both the guard and the desired bytes, so a sibling Route that changed it
             // since refuses `owned_revision_conflict`, and Caddy reloads on every run.
             'caddy' => RouteHostSteps::caddy($content, hash('sha256', $content)),
-            'leaf' => [...RouteHostSteps::absent(RouteHostSteps::Certificates.'/'.$leaves[(int) $index]), 'recursive' => true],
+            'leaf' => [...RouteHostSteps::absent(RouteDestroyEngineFlow::Certificates.'/'.$leaves[(int) $index]), 'recursive' => true],
             'copy' => [...RouteHostSteps::absent($home().'/.orbit/certificates/'.$leaves[(int) $index]), 'recursive' => true],
-            'check' => ['url' => self::Admin, 'budget_ms' => 5_000, 'lacks' => ['"'.self::oldDomain($operation).'"']],
+            'check' => ['url' => RouteDestroyEngineFlow::Admin, 'budget_ms' => RouteDestroyEngineFlow::AdminBudgetMs, 'lacks' => ['"'.self::oldDomain($operation).'"']],
             default => throw new LogicException("Withdrawal step [{$part}] has no input."),
         };
     }

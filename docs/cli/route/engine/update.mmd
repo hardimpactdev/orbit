@@ -39,13 +39,13 @@ sequenceDiagram
       GW-->>CLI: 202 Accepted<br/>task ID
       Note over EN: Check the Route Nodes<br/>Gateway step · current
       %%> Under the Node hold and outside any transaction: the stored Caddyfiles still equal what the catalog renders now, else `route.publication_stale` before any order; every other step waits for it
+      EN->>N: Check accounts, trust<br/>account.read · file.read
+      %%> route/engine/create.mmd's checks for each phase, `site-node-…` for the publication and `lasting-node-…` for the lasting file, before the first request: an account NSS does not resolve, or a trust anchor holding another root (`route.trust_rotation`), refuses before anything changed
       EN->>N: Make the key and CSR<br/>tls.ensure_csr · csr-i
       %%> The key is made once and never leaves the Node; a resend answers a request for the same key
       N-->>EN: CSR<br/>output
       Note over EN: Sign the CSR<br/>Gateway step · sign-i
       %%> `operation:direct:certificate-sign`; the Orbit CA key stays in the Gateway; a pending cancel refuses
-      EN->>N: Read the account<br/>account.read · site-node-account-i
-      %%> Home, primary group and gid by NSS: the leaf copies and pools are written for it, never a guessed name
       EN->>N: Install leaves, trust<br/>host steps · site-node-part
       %%> route/engine/create.mmd's site parts for the publish phase, with the phase's early leaves only: certificate, `current` link, the account's key and certificate copies, pools (config.apply `pool-install`, units running, config.apply `pool-reload`), the root's trust
       EN->>N: Read the Caddyfile<br/>file.read · site-node-read-caddy
@@ -70,13 +70,13 @@ sequenceDiagram
         %%> A timed Gateway step from the stored DNS receipt (`done_ms`): until it ends the step waits as `waiting` without a worker, and a NATS schedule at its end runs it again; a resend or a retry never shortens it; the old site serves until it ends
       end
       EN->>N: Write the lasting site<br/>host primitives · final-node-part
-      %%> The same site parts for the retire phase: the account read, the late leaves, then the Caddyfile without the old name read and applied under its digest; no `APP_URL`
+      %%> The same site parts for the retire phase: the late leaves, then the Caddyfile without the old name read and applied under its digest; no `APP_URL`
       N-->>EN: Files placed<br/>applied
       opt a lasting site is replaced
         EN->>N: Reload the lasting site<br/>config.apply · withdraw-node-caddy
-        %%> After `account.read` (withdraw-node-account): the lasting Caddyfile is both the guard and the desired bytes, so nothing is written and Caddy reloads; a sibling Route that changed it since refuses `owned_revision_conflict`
+        %%> The lasting Caddyfile is both the guard and the desired bytes, so nothing is written and Caddy reloads; a sibling Route that changed it since refuses `owned_revision_conflict`
         EN->>N: Remove old leaves<br/>file.ensure · leaf-i
-        %%> Each old leaf's folder and the account's copy, removed whole once Caddy no longer serves them; it never touches the new site
+        %%> Each old leaf's folder and the account's copy in the home the `lasting` check read, removed whole once Caddy no longer serves them; it never touches the new site
         EN->>N: Read Caddy, old name gone<br/>http.probe · check
         %%> Caddy's admin API on 127.0.0.1:2019 lacks the old name, read again for 5 s at most
         N-->>EN: Old site absent<br/>read back

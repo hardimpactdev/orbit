@@ -317,7 +317,9 @@ impl orbit_executor_core::executor::Run for Runner {
             | orbit_executor_core::action::Action::SystemdUnitEnsure
             | orbit_executor_core::action::Action::ConfigApply
             | orbit_executor_core::action::Action::HttpProbe
-            | orbit_executor_core::action::Action::FileRead => {
+            | orbit_executor_core::action::Action::FileRead
+            | orbit_executor_core::action::Action::AccountRead
+            | orbit_executor_core::action::Action::IncusInstanceEnsure => {
                 panic!("power actions only")
             }
         }
