@@ -668,6 +668,7 @@ mod tests {
         assert!(fenced(Action::GitCheckout), "GitCheckout is fenced");
         assert!(fenced(Action::GitFetch), "GitFetch is fenced");
         assert!(fenced(Action::GitRefEnsure), "GitRefEnsure is fenced");
+        assert!(fenced(Action::HostnameEnsure), "HostnameEnsure is fenced");
         assert!(fenced(Action::IncusInstanceEnsure), "IncusInstanceEnsure is fenced");
         assert!(fenced(Action::InstanceClearBase), "InstanceClearBase is fenced");
         assert!(fenced(Action::InstanceDestroy), "InstanceDestroy is fenced");
@@ -687,6 +688,7 @@ mod tests {
         assert!(reads(Action::FileRead), "FileRead reads only");
         assert!(reads(Action::GitWorktreeRead), "GitWorktreeRead reads only");
         assert!(reads(Action::HttpProbe), "HttpProbe reads only");
+        assert!(reads(Action::IncusInstanceRead), "IncusInstanceRead reads only");
         assert!(reads(Action::InstanceWorkRead), "InstanceWorkRead reads only");
     }
 

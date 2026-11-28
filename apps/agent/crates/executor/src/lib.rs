@@ -77,10 +77,12 @@ impl Run for Families {
             Action::GitFetch => git(order, orbit_executor_git::fetch),
             Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),
             Action::GitWorktreeRead => git(order, orbit_executor_git::worktree_read),
+            Action::HostnameEnsure => host(order, orbit_executor_host::hostname_ensure, applied),
             Action::HttpProbe => host(order, orbit_executor_host::probe, applied),
             Action::IncusAclEnsure => incus(order, orbit_executor_incus::acl_ensure),
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
+            Action::IncusInstanceRead => incus_read(order),
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
             Action::InstanceCheckout => instance(order, orbit_executor_instance::checkout, output),
             Action::InstanceClearBase => instance(order, orbit_executor_instance::clear_base, output),
@@ -459,6 +461,36 @@ fn incus(order: &VerifiedOrder, primitive: fn(&serde_json::Value) -> Result<u32,
     )
 }
 
+/// `incus.instance.read` of the incus family: the instance's state, configuration and snapshots, or `absent`, as JSON in the
+/// receipt's output. It changes nothing.
+fn incus_read(order: &VerifiedOrder) -> Outcome {
+    orbit_executor_incus::instance_read(order.input()).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        |read| {
+            bounded_output(serde_json::json!(read).to_string()).unwrap_or_else(|bytes| {
+                log(&format!("{} {} failed: {INCUS_OUTPUT_TOO_LARGE} {bytes} bytes", order.action(), order.operation()));
+                Outcome::failed(INCUS_OUTPUT_TOO_LARGE)
+            })
+        },
+    )
+}
+
+/// The code for an Incus read whose answer does not fit one reply.
+const INCUS_OUTPUT_TOO_LARGE: &str = "incus.output_too_large";
+
+/// The output as an outcome when it fits one reply under the relay's bound, or its length: it is never cut, since a cut
+/// answer is not JSON.
+fn bounded_output(stdout: String) -> Result<Outcome, usize> {
+    if orbit_executor_core::relay::output_fits(&stdout) {
+        Ok(Outcome::Output { stdout })
+    } else {
+        Err(stdout.len())
+    }
+}
+
 /// The git family (ADR 0271 N3): one repository, work tree or ref per order, every path, ref and URL from the input. Each
 /// answers its JSON in the receipt's output; a failure's code goes to the Gateway, its detail only to the log.
 fn git<T: serde::Serialize>(
@@ -559,6 +591,16 @@ fn instance<T>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_output_over_the_reply_bound_is_refused_whole_never_cut() {
+        use orbit_executor_core::relay::MAX_OUTPUT_BYTES;
+        let fits = "a".repeat(MAX_OUTPUT_BYTES - 2);
+        assert_eq!(super::bounded_output(fits.clone()), Ok(super::Outcome::Output { stdout: fits }));
+        // Escapes count: this output is half the bound long but encodes to more than the bound.
+        let escaped = "\"".repeat(MAX_OUTPUT_BYTES / 2);
+        assert_eq!(super::bounded_output(escaped), Err(MAX_OUTPUT_BYTES / 2));
+    }
 
     /// A Node's on-demand units after a reboot, behind the process family's real code: each restart starts a new run.
     struct Rebooted {

@@ -137,6 +137,9 @@ actions! {
     GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
     GitWorktreeRead = "git.worktree.read", Git, Node, read_only;
+    /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is
+    /// the Node.
+    HostnameEnsure = "hostname.ensure", Host, Node, fenced;
     /// Read one HTTP answer with a bounded wait and a typed expectation (ADR 0271 N3). Read-only. Its target is the Node.
     HttpProbe = "http.probe", Host, Node, read_only;
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
@@ -146,6 +149,9 @@ actions! {
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure = "incus.instance.ensure", Incus, Node, fenced;
+    /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
+    /// N3). Read-only. Its target is the Node, because the instance may not exist.
+    IncusInstanceRead = "incus.instance.read", Incus, Node, read_only;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
     IncusVolumeEnsure = "incus.volume.ensure", Incus, Node;
@@ -368,6 +374,8 @@ mod tests {
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
         assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));
+        assert_eq!("hostname.ensure".parse(), Ok(Action::HostnameEnsure));
+        assert!(Enabled::parse("host\n").expect("valid file").allows(Action::HostnameEnsure));
         assert_eq!("PROOF.NOOP".parse::<Action>(), Err(UnknownActionError));
         // The proof's `unknown_action` order (tools/swamp-proof-guest/executor-order.php) relies on this name staying unknown.
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));

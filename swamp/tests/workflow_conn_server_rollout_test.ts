@@ -228,7 +228,9 @@ async function rollout(options: Options) {
         // The release tarball holds one top folder, which the unpack strips.
         const top = options.topFolder ?? "conn-server-0.5.0-linux-x64";
         Deno.writeTextFileSync(`${folder}/linux-build/${top}/version`, "0.5.0");
-        Deno.writeTextFileSync(`${folder}/linux-build/${top}/conn-server`, "");
+        Deno.writeTextFileSync(`${folder}/linux-build/${top}/conn-server`, options.probe
+            ? `#!/bin/sh\nprintf '%s\\n' '{"thread":{"threadId":"${options.probe === "read" ? "canary" : "wrong"}"}}'\n` : "");
+        if (options.probe) Deno.chmodSync(`${folder}/linux-build/${top}/conn-server`, 0o755);
         new Deno.Command("tar", { args: ["-czf", `${folder}/conn-server.tar.gz`, "-C", `${folder}/linux-build`, top] }).outputSync();
         Deno.writeTextFileSync(`${folder}/running`, options.down || options.resumeWithdrawal ? "down" : "0.4.2");
         Deno.writeTextFileSync(`${folder}/broken`, (options.broken ?? []).map((v) => `${v}\n`).join(""));
@@ -684,6 +686,18 @@ test("the release canary reads its thread before keeping the update and rolls ba
     assert(!rejected.ok, rejected.output);
     assertEquals([rejected.result.nodes[0].rolled_back, rejected.running], [true, "0.4.2"]);
     assertEquals(rejected.result.nodes[0].observed_version, "0.4.2");
+});
+
+test("a Linux canary reads its thread as the Conn Server user before keeping the update", async () => {
+    const nodes: Server[] = [{ platform: "linux", canary: true, managed: true }];
+    const accepted = await rollout({ nodes, probe: "read" });
+    assert(accepted.ok, accepted.output);
+    assertEquals(accepted.result.nodes[0].thread_read, true);
+    assertEquals([accepted.linux, accepted.running], ["0.5.0", "0.5.0"]);
+    const rejected = await rollout({ nodes, probe: "wrong" });
+    assert(!rejected.ok, rejected.output);
+    assertEquals(rejected.result.nodes[0].reason, "conn_server.canary_thread_unreadable");
+    assertEquals([rejected.result.nodes[0].rolled_back, rejected.linux, rejected.running], [true, "0.4.2", "0.4.2"]);
 });
 
 test("an SSH reset during the canary thread read rolls back the updated Mac", async () => {
