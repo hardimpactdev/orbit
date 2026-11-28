@@ -17,6 +17,8 @@ sha2 = "0.10"
 base64 = "0.22"
 # Opens a sealed answer in the tests.
 crypto_box = { version = "0.9", default-features = false, features = ["seal", "salsa20", "getrandom", "std"] }
+# Signs a Gateway-shaped order for the json.ensure wire test.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 # Raises the open-file limit for the large-tree test.
 rustix = { version = "1", features = ["fs", "process", "system"] }
 tempfile = "3"

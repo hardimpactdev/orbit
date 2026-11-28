@@ -69,12 +69,19 @@ struct Member {
 /// `host.input_invalid` for an input outside the admitted shape, `json.file_invalid` for a file that is not one JSON
 /// object without a repeated key, `json.path_conflict` for a key whose path passes a value that is not an object,
 /// `json.too_deep` for a result nested deeper than the reader takes, `json.hard_linked` for a file with more than one
-/// name, `owned_revision_conflict` for a guarded file that changed, and `json.ensure_failed` for a link or other
+/// name, `json.number_inexact` for a managed number the order decoder may have rounded, `owned_revision_conflict` for a
+/// guarded file that changed or is missing, and `json.ensure_failed` for a link or other
 /// non-file at the path and any failed read, write or read-back. Every refusal comes before the first write.
 pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let input: Input = parse(input)?;
     if !absolute(&input.path) || !input.owner.valid() || input.keys.is_empty() || input.from_sha256.as_ref().is_some_and(|digest| !DIGEST.is_match(digest)) {
         return Err(invalid("json"));
+    }
+    if !input.keys.iter().all(|key| match key {
+        Key::Present { value, .. } => exact(value),
+        Key::Absent { .. } => true,
+    }) {
+        return Err(Failure::new("json.number_inexact", format!("{}: a number the order decoder may have rounded", input.path)));
     }
     let pointers = input.keys.iter().map(|key| tokens(key.pointer()).ok_or_else(|| invalid("key pointer"))).collect::<Result<Vec<_>, _>>()?;
     // A key named twice, or inside another named key, has no one desired state.
@@ -108,6 +115,11 @@ pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     if depth(&document) > DEPTH {
         return Err(Failure::new("json.too_deep", format!("{} would nest deeper than {DEPTH}", input.path)));
     }
+    let conflict = || Failure::new("owned_revision_conflict", format!("{} changed outside this render", input.path));
+    // A guard names bytes the file must still hold: a missing file holds none of them, whatever the keys ask.
+    if input.from_sha256.is_some() && held.is_none() {
+        return Err(conflict());
+    }
     let bytes = match (&held, changes) {
         (None, 0) => return Ok(0),
         (Some((bytes, ..)), 0) => bytes.clone(),
@@ -119,9 +131,8 @@ pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
         }
     };
     if let Some(from) = &input.from_sha256 {
-        // A guard names bytes the file must still hold: a missing file holds none of them.
-        if held.as_ref().is_none_or(|(current, ..)| *current != bytes && sha256(current) != *from) {
-            return Err(Failure::new("owned_revision_conflict", format!("{} changed outside this render", input.path)));
+        if held.as_ref().is_some_and(|(current, ..)| *current != bytes && sha256(current) != *from) {
+            return Err(conflict());
         }
     }
     if held.as_ref().is_some_and(|(current, current_ids, ..)| *current == bytes && *current_ids == ids) {
@@ -134,6 +145,18 @@ pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
         _ => return Err(failed(format!("{} read-back", input.path))),
     }
     Ok(changes.max(1))
+}
+
+/// Whether every number in a value is one the order decoder kept exactly: an integer it read as `i64` or `u64`. It
+/// reads any other number (a fraction, an exponent, `-0`, an integer out of range) as `f64`, which can round the signed
+/// text, so such a value is refused rather than written.
+fn exact(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        Value::Array(items) => items.iter().all(exact),
+        Value::Object(members) => members.values().all(exact),
+        _ => true,
+    }
 }
 
 /// The tokens of a JSON Pointer that names a key below the top: `/` first, no empty token, and `~` only as `~0` or `~1`.

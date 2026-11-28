@@ -251,9 +251,13 @@ A plain file opens again for its bytes with `O_NOATIME`, so the read leaves the 
 
 Each key set or removed counts one change, and an owner or mode repaired on a file whose keys already hold counts one. A present key that is missing is added at the end of its object, and a missing object on its path is made. A missing file is made as an object when a key must be present; a missing file stays missing when every key is absent.
 
-The file is read by the primitive's own reader, never through a float. Every scalar keeps its exact text, so `1e-400`, a 30-digit integer and `0.10` stay as written, and keys the order does not name keep their text and their order. A managed value matches when it is the same JSON value: numbers by exact decimal value (`1.50` is `1.5`, `0.10000000000000001` is not `0.1`), strings by their text, objects in any order. A value the order sets is written as the executor read it from the order, a number in its shortest form.
+The file is read by the primitive's own reader, never through a float. Every scalar keeps its exact text, so `1e-400`, a 30-digit integer and `0.10` stay as written, and keys the order does not name keep their text and their order.
 
-When anything changes, the file is written again two-space indented with a final line break: only the layout between values changes. Otherwise its bytes stay. Like `file.ensure`, it writes a new file beside the final name with the owner and mode and moves it in place, so an owner or mode repair also writes a new file, never through the old inode. It then reads the file back. With `from_sha256`, a live file must still hold that digest or already the result, else `owned_revision_conflict`; a missing file holds neither.
+A managed value matches when it is the same JSON value: numbers by exact decimal value (`1e2` and `100.0` in the file are `100`), strings by their text, objects in any order. A number in a value the order sets must be an integer the order decoder read exactly, as a 64-bit signed or unsigned integer. The decoder reads a fraction, an exponent, `-0` or a larger integer through a float, which can round the signed text, so such a value refuses `json.number_inexact`.
+
+When anything changes, the file is written again two-space indented with a final line break: only the layout between values changes. Otherwise its bytes stay. Like `file.ensure`, it writes a new file beside the final name with the owner and mode and moves it in place, so an owner or mode repair also writes a new file, never through the old inode. It then reads the file back.
+
+With `from_sha256`, a live file must still hold that digest or already the result, else `owned_revision_conflict`. A missing file holds neither, so a guard refuses it even when every key is absent; unguarded, such an order changes nothing.
 
 These refuse before any write:
 
@@ -262,6 +266,7 @@ These refuse before any write:
 - A file that is not UTF-8 JSON with one object at the top: `json.file_invalid`.
 - A file with a repeated name in an object, or nested deeper than 128: `json.file_invalid`.
 - A key whose path passes a value that is not an object: `json.path_conflict`.
+- A managed number the order decoder may have rounded: `json.number_inexact`.
 - A result that would nest deeper than 128, the depth the reader takes on a repeat: `json.too_deep`.
 
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
