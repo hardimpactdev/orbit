@@ -1595,7 +1595,8 @@ fn acl_ensure_bounds_the_named_skips_by_their_bytes_in_the_receipt() {
     // A deep folder of 250-byte names, then 32 links whose names need escaping.
     let mut deep = String::from("/srv/app");
     for level in 0..12 {
-        deep.push_str(&format!("/{}", format!("{level:02}").repeat(125)));
+        deep.push('/');
+        deep.push_str(&format!("{level:02}").repeat(125));
     }
     fs::create_dir_all(fake.path(&deep)).expect("deep");
     for index in 0..32 {
