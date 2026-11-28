@@ -197,7 +197,8 @@ final readonly class RouteHostSteps
      * Links are never followed or changed by either, so they are accepted. Special files take the access entry here as with
      * `setfacl -R -P` (`walk.special_files`); a default order, like `find -type d`, never applies to them.
      */
-    private const array RefusedSkips = ['skipped_hard_links', 'skipped_mounts', 'skipped_foreign_owner', 'skipped_inaccessible', 'skipped_unreachable'];
+    private const array RefusedSkips = ['skipped_hard_links' => 'hard_link', 'skipped_mounts' => 'mount', 'skipped_foreign_owner' => 'foreign_owner',
+        'skipped_inaccessible' => 'inaccessible', 'skipped_unreachable' => 'unreachable'];
 
     /**
      * Caddy's access to one Route's files, in RouteWebRootCommands::access's order: one `posix.acl.ensure` order per row and
@@ -234,14 +235,15 @@ final readonly class RouteHostSteps
         if (! is_array($answer) || ! is_int($answer['changes'] ?? null)) {
             return 'the order answered no change count';
         }
-        $skipped = array_filter(array_map(static fn (string $key): mixed => $answer[$key] ?? null, array_combine(self::RefusedSkips, self::RefusedSkips)),
+        $skipped = array_filter(array_map(static fn (string $key): mixed => $answer[$key] ?? null, array_combine(array_keys(self::RefusedSkips), array_keys(self::RefusedSkips))),
             static fn (mixed $count): bool => $count !== 0);
         if ($skipped === []) {
             return null;
         }
-        $named = array_map(static fn (mixed $skip): string => is_array($skip) && is_string($skip['reason'] ?? null) && is_string($skip['path'] ?? null)
-            ? $skip['reason'].' '.$skip['path'] : '?',
-            array_slice(is_array($answer['skipped'] ?? null) ? $answer['skipped'] : [], 0, 5));
+        // The named paths of the refused reasons alone: links, which the walk also names, are main's too.
+        $named = array_slice(array_values(array_filter(array_map(static fn (mixed $skip): ?string => is_array($skip) && in_array($skip['reason'] ?? null, self::RefusedSkips, true)
+            && is_string($skip['path'] ?? null) ? $skip['reason'].' '.$skip['path'] : null,
+            is_array($answer['skipped'] ?? null) ? $answer['skipped'] : []))), 0, 5);
 
         return 'the tree left out paths main changes: '.implode(', ', array_map(static fn (string $key, mixed $count): string => $key.'='.json_encode($count),
             array_keys($skipped), $skipped)).($named === [] ? '' : ' ('.implode('; ', $named).')');

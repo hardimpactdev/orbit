@@ -287,14 +287,17 @@ function aclAnswer(array $counts = [], array $named = []): string
 
 it('refuses the Route with main\'s code when a tree order left out a path main\'s command treats', function (string $count, string $reason): void {
     $operation = routeOperation(routePlan(['acl' => routeAccess()]));
-    $run = routeRun(['site-3-acl-1' => aclAnswer([$count => 2], [['path' => '/home/orbit/apps/shop/vendor/x', 'reason' => $reason]])]);
+    $run = routeRun(['site-3-acl-1' => aclAnswer([$count => 2, 'skipped_links' => 1], [['path' => '/home/orbit/apps/shop/node_modules/.bin/x', 'reason' => 'link'],
+        ['path' => '/home/orbit/apps/shop/vendor/x', 'reason' => $reason]])]);
 
     try {
         app(RouteEngineFlow::class)->local($operation, 'site-3-aclcheck-1', $run);
         test()->fail('The check passed.');
     } catch (EngineStepRefusal $refusal) {
         expect($refusal->errorCode)->toBe('route.publish_failed')
-            ->and($refusal->getMessage())->toContain("{$count}=2", "{$reason} /home/orbit/apps/shop/vendor/x");
+            ->and($refusal->getMessage())->toContain("{$count}=2", "{$reason} /home/orbit/apps/shop/vendor/x")
+            // Links are main's too: the message names the refused paths alone.
+            ->not->toContain('node_modules/.bin/x', 'skipped_links');
     }
 })->with([
     // setfacl -R -P changes a file with more than one name.
