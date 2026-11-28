@@ -12,6 +12,16 @@ use crate::order::MAX_ORDER_BYTES;
 /// The largest reply the relay copies, in bytes.
 pub const MAX_REPLY_BYTES: usize = 64 * 1024;
 
+/// The largest output a primitive may answer, in bytes of the JSON string it encodes to inside the reply. The reply's other
+/// fields are identifiers of at most 128 bytes, the action's name, a status, a flag and a clock, so `MAX_ORDER_BYTES` of
+/// room keeps the whole reply line under `MAX_REPLY_BYTES`, the relay's and the observer's bound and far under NATS's.
+pub const MAX_OUTPUT_BYTES: usize = MAX_REPLY_BYTES - MAX_ORDER_BYTES;
+
+/// Whether `stdout` fits a reply: its JSON string encoding, escapes included, is at most [`MAX_OUTPUT_BYTES`].
+pub fn output_fits(stdout: &str) -> bool {
+    serde_json::to_string(stdout).is_ok_and(|encoded| encoded.len() <= MAX_OUTPUT_BYTES)
+}
+
 /// How long the relay waits for the executor's reply, including capture and a possible clean stop.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 

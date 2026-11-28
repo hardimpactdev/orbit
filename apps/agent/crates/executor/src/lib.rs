@@ -57,6 +57,14 @@ impl Run for Families {
         }
         self.0.target_exists(target.as_str())
     }
+    // The docker family journals a restart's record; every other action runs as `run`. `run` alone has no journal, so a
+    // restart there refuses `docker.record_failed` before it calls Docker.
+    fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+        match order.action() {
+            Action::DockerContainerEnsure | Action::DockerContainerRestart => docker(order, note),
+            _ => self.run(order),
+        }
+    }
     #[expect(clippy::too_many_lines, reason = "one arm per action, so the dispatcher fails to build when an action is added")]
     fn run(&self, order: &VerifiedOrder) -> Outcome {
         match order.action() {
@@ -152,10 +160,14 @@ impl Run for Families {
             Action::TlsEnsureCsr | Action::RoutePublishSite | Action::RouteWithdrawSite => route(order),
             Action::DnsPublishRecords => dns(order),
             Action::FileEnsure | Action::DotenvEnsure | Action::PosixAclEnsure | Action::CaTrustEnsure | Action::SystemdUnitEnsure
-            | Action::ConfigApply | Action::HttpProbe | Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue | Action::FileLineEnsure => host(order),
+            | Action::ConfigApply | Action::HttpProbe | Action::AccountEnsure | Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue | Action::HostnameEnsure
+            | Action::FileLineEnsure => host(order),
             Action::FileRead | Action::AccountRead => host_read(order),
+            Action::SystemdUnitRestart | Action::SystemdUnitSignal => unit_once(order),
             Action::GitFetch | Action::GitCheckout | Action::GitRefEnsure | Action::GitWorktreeRead => git(order),
             Action::IncusInstanceEnsure | Action::IncusAclEnsure | Action::IncusDeviceEnsure | Action::IncusVolumeEnsure => incus(order),
+            Action::IncusInstanceRead => incus_read(order),
+            Action::DockerContainerEnsure | Action::DockerContainerRestart => docker(order, &|_| Err("no journal".to_owned())),
             Action::InstanceDestroy => self.destroy(order),
             Action::InstanceWorkRead => work_read(order),
             Action::InstanceClone | Action::InstancePrepare | Action::InstanceStart | Action::InstanceFetchBranch | Action::InstanceCheckout | Action::InstanceT3
@@ -380,6 +392,8 @@ fn host(order: &VerifiedOrder) -> Outcome {
         Action::CaTrustEnsure => orbit_executor_host::trust_ensure,
         Action::SystemdUnitEnsure => orbit_executor_host::unit_ensure,
         Action::ConfigApply => orbit_executor_host::config_apply,
+        Action::HostnameEnsure => orbit_executor_host::hostname_ensure,
+        Action::AccountEnsure => orbit_executor_host::account_ensure,
         _ => orbit_executor_host::probe,
     };
     primitive(&system, order.input()).map_or_else(
@@ -426,6 +440,57 @@ fn incus(order: &VerifiedOrder) -> Outcome {
     )
 }
 
+/// The docker family (ADR 0271 N3): one Docker container per order through the Docker Engine API, its name from the input.
+/// A restart journals its record through `note`, and a repeat of the order reads it back from the journal. A failure's code
+/// goes to the Gateway, its detail only to the log.
+fn docker(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+    let result = if order.action() == Action::DockerContainerRestart {
+        let attempt = if order.is_recovered() {
+            orbit_executor_docker::Attempt::Recovered(order.note())
+        } else {
+            orbit_executor_docker::Attempt::Fresh
+        };
+        orbit_executor_docker::container_restart(order.input(), attempt, note)
+            .map(|restart| Outcome::Output { stdout: serde_json::json!(restart).to_string() })
+    } else {
+        orbit_executor_docker::container_ensure(order.input()).map(|changes| Outcome::Applied { changes })
+    };
+    result.unwrap_or_else(|failure| {
+        log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+        Outcome::failed(failure.code)
+    })
+}
+
+/// `incus.instance.read` of the incus family: the instance's state, configuration and snapshots, or `absent`, as JSON in the
+/// receipt's output. It changes nothing.
+fn incus_read(order: &VerifiedOrder) -> Outcome {
+    orbit_executor_incus::instance_read(order.input()).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        |read| {
+            bounded_output(serde_json::json!(read).to_string()).unwrap_or_else(|bytes| {
+                log(&format!("{} {} failed: {INCUS_OUTPUT_TOO_LARGE} {bytes} bytes", order.action(), order.operation()));
+                Outcome::failed(INCUS_OUTPUT_TOO_LARGE)
+            })
+        },
+    )
+}
+
+/// The code for an Incus read whose answer does not fit one reply.
+const INCUS_OUTPUT_TOO_LARGE: &str = "incus.output_too_large";
+
+/// The output as an outcome when it fits one reply under the relay's bound, or its length: it is never cut, since a cut
+/// answer is not JSON.
+fn bounded_output(stdout: String) -> Result<Outcome, usize> {
+    if orbit_executor_core::relay::output_fits(&stdout) {
+        Ok(Outcome::Output { stdout })
+    } else {
+        Err(stdout.len())
+    }
+}
+
 /// `posix.acl.ensure` of the host family: the paths it changed and the paths a tree walk left out, as JSON in the receipt's
 /// output (`{changes, skipped_mounts, skipped_hard_links}`).
 fn acl_ensure(order: &VerifiedOrder) -> Outcome {
@@ -436,6 +501,24 @@ fn acl_ensure(order: &VerifiedOrder) -> Outcome {
             Outcome::failed(failure.code)
         },
         |acl| Outcome::Output { stdout: serde_json::json!(acl).to_string() },
+    )
+}
+
+/// `systemd.unit.restart` and `systemd.unit.signal` of the host family: the new run or the delivered signal, as JSON in the
+/// receipt's output. The core runs each at most once per order (`Action::at_most_once`).
+fn unit_once(order: &VerifiedOrder) -> Outcome {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    let result = if order.action() == Action::SystemdUnitRestart {
+        orbit_executor_host::unit_restart(&system, order.input())
+    } else {
+        orbit_executor_host::unit_signal(&system, order.input())
+    };
+    result.map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        |stdout| Outcome::Output { stdout },
     )
 }
 
@@ -570,6 +653,16 @@ fn instance(order: &VerifiedOrder) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_output_over_the_reply_bound_is_refused_whole_never_cut() {
+        use orbit_executor_core::relay::MAX_OUTPUT_BYTES;
+        let fits = "a".repeat(MAX_OUTPUT_BYTES - 2);
+        assert_eq!(super::bounded_output(fits.clone()), Ok(super::Outcome::Output { stdout: fits }));
+        // Escapes count: this output is half the bound long but encodes to more than the bound.
+        let escaped = "\"".repeat(MAX_OUTPUT_BYTES / 2);
+        assert_eq!(super::bounded_output(escaped), Err(MAX_OUTPUT_BYTES / 2));
+    }
 
     /// A Node's on-demand units after a reboot, behind the process family's real code: each restart starts a new run.
     struct Rebooted {

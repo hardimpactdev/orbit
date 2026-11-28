@@ -237,6 +237,8 @@ Withdrawal does not modify a container or uninstall its shared Conn Server. The 
 
 A Gateway migration changes Node 8's recorded LaunchAgent label from `com.nckrtl.t3-headless` to `com.nckrtl.conn-server`. It leaves other service records and the loaded job itself alone.
 
+A Gateway migration makes Node 1842, the primary `agent` Node, the designated canary in place of Node 45. It clears every other record's `canary` flag and changes no service. It changes nothing when Node 1842 has no record.
+
 Scope `canary` reaches the canary alone. Scope `fleet` reaches the canary first on an ungated release and the eligible followers on a reviewed release. Scope `nodes` reaches one to four IDs in request order; on a reviewed release it can check but not update. An unknown or repeated ID fails validation. Fleet and canary runs require a configured, nonwithdrawn canary (`conn_server.canary_unset`).
 
 ##### Reviewed releases and promotion
@@ -245,7 +247,9 @@ Scope `canary` reaches the canary alone. Scope `fleet` reaches the canary first 
 
 A generated host release sets `release_canary: true`. The Gateway release fleet pass starts a dry run only when the designated canary is a Tool member and desires that exact release under the active policy. Otherwise, including when no Node is the designated canary, it proceeds without changing any standalone Conn service. Without a designated, enrolled canary it does not read the Tool catalog, so an unavailable catalog cannot fail the release. A missing, unreadable, or invalid serving host catalog blocks the fleet phase with `conn_server.release_catalog_unavailable`. To start independently of a Gateway release, enroll the canary at the reviewed coordinate and run `scope: canary` with `dry_run: true`, then `dry_run: false`.
 
-The update reads a known thread through the authenticated local CLI before accepting the new service. As the Conn Server user, create `~/.config/orbit/conn-canary.json` with `thread_id` and the absolute `state_dir` containing `server-runtime.json`. The probe compares the authenticated response's thread ID and omits the thread contents. Failure holds the release and, after a swap, restores and verifies the prior service. To retry a failed stage, submit its ID in `retry_operation_id`.
+The update reads a known thread through the authenticated local CLI before accepting the new service. As the Conn Server user, create `~/.config/orbit/conn-canary.json` with `thread_id` and the absolute `state_dir` containing `server-runtime.json`. The probe compares the authenticated response's thread ID and omits the thread contents.
+
+On Linux, Orbit starts the probe as root, and the probe reads the file and the thread as the Conn Server user, so the Node needs no `acl` package. The probe accepts a recorded origin on loopback or on the unit's `--host` address. Failure holds the release and, after a swap, restores and verifies the prior service. To retry a failed stage, submit its ID in `retry_operation_id`.
 
 A canary update proves the release only if it is newer than the latest canary dry run and that dry run passed. Any later finished run whose own outcome for the canary is a failure also counts as a failed check, whatever its scope or stage, for example a `scope: nodes` dry run. A follower's failure, a `not_reached` canary, or a run cancelled before it ran is no evidence about the canary. An update run that may have reached the canary without reporting it counts as a failure.
 

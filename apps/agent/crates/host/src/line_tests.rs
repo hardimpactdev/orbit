@@ -22,6 +22,14 @@ impl System for Root {
         Err(format!("file.line.ensure ran {argv:?}"))
     }
 
+    fn change(&self, _: u32, argv: &[String]) -> Result<String, String> {
+        Err(format!("file.line.ensure ran {argv:?}"))
+    }
+
+    fn run_clean(&self, _: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        Err(format!("file.line.ensure ran {argv:?}"))
+    }
+
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         Err(format!("file.line.ensure read blob {sha256}"))
     }

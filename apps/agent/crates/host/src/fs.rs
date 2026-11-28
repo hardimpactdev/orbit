@@ -75,11 +75,6 @@ pub(crate) fn read_linked(dest: &Path) -> std::io::Result<Option<Linked>> {
     Ok(Some((content, Ids { uid: held.uid(), gid: held.gid(), mode: held.mode() & 0o7777 }, (held.dev(), held.ino()), held.nlink())))
 }
 
-/// Makes the rename of a file beside `dest` durable: syncs the folder that holds it.
-pub(crate) fn sync_parent(dest: &Path) -> std::io::Result<()> {
-    File::open(dest.parent().unwrap_or_else(|| Path::new("/")))?.sync_all()
-}
-
 /// Writes a file only when its bytes differ, and repairs owner and mode on an unchanged one. Answers whether it changed.
 pub(crate) fn ensure(dest: &Path, content: &[u8], ids: Ids) -> std::io::Result<bool> {
     ensure_apart(dest, content, ids, None)

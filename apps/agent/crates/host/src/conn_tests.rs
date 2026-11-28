@@ -90,7 +90,15 @@ impl System for Server {
         Err(format!("unexpected {argv:?}"))
     }
 
+    fn change(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+        Err(format!("unexpected {argv:?}"))
+    }
+
     fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+        Err(format!("unexpected {argv:?}"))
+    }
+
+    fn run_clean(&self, _limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
         Err(format!("unexpected {argv:?}"))
     }
 
@@ -442,7 +450,13 @@ fn exec_runs_with_an_empty_environment_and_feeds_standard_input() {
         fn run(&self, _: u32, _: &[String]) -> Result<String, String> {
             unreachable!()
         }
+        fn change(&self, _: u32, _: &[String]) -> Result<String, String> {
+            unreachable!()
+        }
         fn status(&self, _: u32, _: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+            unreachable!()
+        }
+        fn run_clean(&self, _: std::time::Duration, _: &[String]) -> Result<String, String> {
             unreachable!()
         }
         fn blob(&self, _: &str) -> Result<Vec<u8>, String> {

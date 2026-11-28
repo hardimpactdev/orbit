@@ -84,6 +84,15 @@ it('signs a read with no Operation, for its target, expiring with the request th
         ->and($signer->signRead(7, 'instance.work_read', '12', [])->nonce)->not->toBe($order->nonce);
 });
 
+it('signs an Incus instance read for the Node, its project and name from the Gateway (ADR 0271 N3)', function (): void {
+    [$secret, $public] = executor_test_keypair();
+    $order = (new ExecutorOrderSigner($secret))->signRead(7, 'incus.instance.read', '7', ['project' => 'orbit-instances', 'name' => 'instance-12', 'timeout_seconds' => 3]);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => 'incus.instance.read', 'node' => '7', 'target' => '7', 'operation' => 'read:7']);
+});
+
 it('gives every order a new nonce', function (): void {
     [$secret] = executor_test_keypair();
     $signer = new ExecutorOrderSigner($secret);

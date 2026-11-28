@@ -88,7 +88,7 @@ pub fn line_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
         return Err(Failure::new("owned_revision_conflict", format!("{path} changed while it was edited")));
     }
     fs::replace(&dest, &wanted, ids).map_err(|error| failed(error.to_string()))?;
-    fs::sync_parent(&dest).map_err(|error| failed(error.to_string()))?;
+    system.sync_dir(dest.parent().unwrap_or_else(|| Path::new("/"))).map_err(|error| failed(error.to_string()))?;
     match fs::read_linked(&dest).map_err(|error| failed(error.to_string()))? {
         Some((content, held, _, 1)) if content == wanted && held == ids => Ok(1),
         _ => Err(failed(format!("{path} read-back"))),
