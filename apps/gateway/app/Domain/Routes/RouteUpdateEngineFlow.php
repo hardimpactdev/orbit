@@ -43,8 +43,8 @@ use RuntimeException;
  *   old and the new name side by side: links, pools, the phase's leaves, trust, and the Caddyfile read and applied with its
  *   live digest;
  * - `probe-<i>`: the TLS handshake with each serving Node under the new name;
- * - `dns-<i>-<part>`: each VPN Node's records and catalog read with `file.read`, a link in their place removed, then one
- *   `config.apply` guarded by the digests of the bytes the Gateway rendered from at admission ([self::dnsInput]);
+ * - `dns-<i>`: route.destroy's guarded `dns.publish_records` on each VPN Node, as on main: both files guarded by the digests the
+ *   Gateway rendered from at admission, the catalog's canonically, until a primitive guards a file that way ([self::dnsInput]);
  * - `cutover`: the Gateway commits the replacement authoritative and the old Route `retiring` ([self::cutover]);
  * - `grace`: the DNS grace, 31 s from the stored DNS receipts, as route.destroy's resumable wait ([EngineWait]);
  * - `final-<node>-<part>`: the same site parts for the retire phase, the lasting Caddyfile and the late leaves;
@@ -129,15 +129,12 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
                 $before[] = "probe-{$index}";
             }
             foreach (RouteExecutionProof::objects($plan['dns']) as $index => $row) {
-                RouteEngineFlow::fits(self::dnsInput($operation, $row, RouteEngineFlow::PlannedOutput['site'], RouteEngineFlow::PlannedOutput['site']));
+                RouteEngineFlow::fits(self::dnsInput($operation, $row));
                 $vpn = ValidatedData::integer($row['node_id']);
-                // Each file is read under the hold; a link in its place is removed first, never followed (EngineSkip).
-                $after = $before;
-                foreach (['read-records', 'read-catalog', 'unlink-records', 'unlink-catalog'] as $part) {
-                    $steps[] = new StepSpec("dns-{$index}-{$part}", $vpn, str_starts_with($part, 'read-') ? 'file.read' : 'file.ensure', (string) $vpn, $after, budgetMs: 30_000, resendMs: 10_000);
-                    $after = ["dns-{$index}-{$part}"];
-                }
-                $steps[] = new StepSpec("dns-{$index}", $vpn, 'config.apply', (string) $vpn, $after, budgetMs: 120_000, resendMs: 20_000);
+                // One guarded write of both files, as main's route.update and route.destroy send it: until a primitive guards a file
+                // by its canonical form, only `dns.publish_records` compares the catalog canonically ([self::dnsInput]).
+                $steps[] = new StepSpec("dns-{$index}", $vpn, 'dns.publish_records', (string) $vpn, $before, budgetMs: 120_000, resendMs: 20_000,
+                    features: [RouteDestroyEngineFlow::GuardedDns]);
                 $before[] = "dns-{$index}";
             }
             $steps[] = new StepSpec('cutover', 0, 'route.cutover', 'gateway', $before, budgetMs: 30_000, resendMs: self::LocalResendMs);
@@ -238,12 +235,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
             'site' => $this->create->hostInput(ValidatedData::object($plan['publish']), (int) $index, (string) $part, $output, 'site'),
             'lasting' => $this->create->hostInput(ValidatedData::object($plan['retire']), (int) $index, (string) $part, $output, 'lasting'),
             'final' => $this->create->hostInput(ValidatedData::object($plan['retire']), (int) $index, (string) $part, $output, 'final', 'lasting'),
-            'dns' => match ($part) {
-                'read-records', 'read-catalog' => RouteHostSteps::read(substr($part, 5) === 'records' ? RouteHostSteps::Records : RouteHostSteps::Catalog),
-                'unlink-records', 'unlink-catalog' => RouteHostSteps::absent(substr($part, 7) === 'records' ? RouteHostSteps::Records : RouteHostSteps::Catalog),
-                null => self::dnsInput($source['operation'], RouteExecutionProof::objects($plan['dns'])[(int) $index], $run->output("{$step}-read-records"), $run->output("{$step}-read-catalog")),
-                default => throw new LogicException("Step [{$step}] has no input."),
-            },
+            'dns' => self::dnsInput($source['operation'], RouteExecutionProof::objects($plan['dns'])[(int) $index]),
             'withdraw' => $this->withdrawInput($operation, $plan, (int) $index, (string) $part, $output),
             default => throw new LogicException("Step [{$step}] is a Gateway step."),
         };
@@ -467,39 +459,26 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
     }
 
     /**
-     * A VPN Node's records and catalog under the DNS lock, as `config.apply` takes them (RouteHostSteps::dns). Each file's guard is
-     * the digest of the bytes the Gateway rendered from at admission (`route_update.dns_guards`, RouteFileGuards), as
-     * route.destroy's guarded DNS: a file that changed since refuses `owned_revision_conflict` before any write, also one the read
-     * found changed. Its read (`dns-<i>-read-…`) must hold that digest or the desired bytes, so a link or another file in its place
-     * is never written over; a VPN Node without captured digests starts on Swamp.
+     * The guarded input of `dns.publish_records` on a VPN Node, as route.update sends it on main: the records and the catalog, each
+     * with the digest the Gateway rendered from at admission (`route_update.dns_guards`, RouteFileGuards). The records' digest is of
+     * their bytes; the catalog's is of its canonical form (RouteFileGuards::catalogDigest), which the action compares against both
+     * the live catalog and the desired one, so the admitted state in any serialization, and the desired state on a retry, pass.
+     * Under the DNS lock every guard is checked before either file is written: a changed file, or a link or anything but a plain
+     * file at either path, refuses `owned_revision_conflict` and leaves both as they were. A VPN Node without captured digests
+     * starts on Swamp.
      *
      * @param  array<string, mixed>  $row
-     * @return array<string, mixed>
+     * @return array{records: array<string, mixed>, catalog: array<string, mixed>}
      */
-    private static function dnsInput(Operation $operation, array $row, ?string $records, ?string $catalog): array
+    private static function dnsInput(Operation $operation, array $row): array
     {
         $vpn = ValidatedData::integer($row['node_id']);
         $guards = ValidatedData::object($operation->input['route_update'] ?? [])['dns_guards'] ?? [];
         $guard = is_array($guards) && is_array($guards[$vpn] ?? null) ? ValidatedData::object($guards[$vpn])
             : throw new EngineUnsupported("VPN Node {$vpn} has no captured DNS digests.");
-        $content = ['records' => ValidatedData::string($row['records']), 'catalog' => ValidatedData::string($row['catalog'])];
-        $from = static function (string $file, ?string $read) use ($guard, $content): ?string {
-            // A link the read found was removed first (`dns-<i>-unlink-…`), so that file takes no guard, as route.create's and
-            // route.destroy's DNS writes.
-            if (RouteHostSteps::linked($read)) {
-                return null;
-            }
-            $live = RouteHostSteps::digest($read);
-            // The records' digest is of their bytes; the catalog's admitted bytes are the render's or Swamp's serialization of it.
-            $admitted = $file === 'records' ? [RouteDestroyEngineFlow::digest($guard, 'records')]
-                : [RouteDestroyEngineFlow::digest($guard, 'catalog_file'), ...array_filter([$guard['catalog_swamp'] ?? null], is_string(...))];
 
-            // The live file is an admitted one or already the desired one: config.apply takes either. Anything else keeps the
-            // admitted digest, which config.apply refuses with `owned_revision_conflict` before any write.
-            return $live === hash('sha256', $content[$file]) || in_array($live, $admitted, true) ? $live : $admitted[0];
-        };
-
-        return RouteHostSteps::dns($content['records'], $content['catalog'], $from('records', $records), $from('catalog', $catalog));
+        return ['records' => ['blob' => ['content' => ValidatedData::string($row['records'])], 'from_sha256' => RouteDestroyEngineFlow::digest($guard, 'records')],
+            'catalog' => ['blob' => ['content' => ValidatedData::string($row['catalog'])], 'from_sha256' => RouteDestroyEngineFlow::digest($guard, 'catalog')]];
     }
 
     /**

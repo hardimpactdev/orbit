@@ -170,6 +170,42 @@ fn a_guarded_file_changed_elsewhere_refuses_before_any_write() {
 }
 
 #[test]
+fn a_conflict_on_the_catalog_alone_leaves_the_records_untouched() {
+    // The records still hold the rendered-from bytes; only the second file changed: both stay as they were.
+    let fake = Fake::new();
+    fs::write(fake.file(RECORDS), "address=/old.example/10.44.0.8\n").unwrap();
+    fs::write(fake.file(CATALOG), "{\"changed\":1}\n").unwrap();
+    let input = json!({
+        "records": {"blob": {"sha256": "r"}, "from_sha256": digest(b"address=/old.example/10.44.0.8\n")},
+        "catalog": {"blob": {"sha256": "c"}, "from_sha256": catalog_sha256(b"{\"old\":1}\n").unwrap()},
+    });
+    assert_eq!(publish_records(&fake, &input).map_err(|failure| failure.code), Err("owned_revision_conflict"));
+    assert_eq!(fs::read(fake.file(RECORDS)).unwrap(), b"address=/old.example/10.44.0.8\n");
+    assert_eq!(fs::read(fake.file(CATALOG)).unwrap(), b"{\"changed\":1}\n");
+    assert!(fake.runs.borrow().is_empty());
+}
+
+#[test]
+fn a_symlinked_guarded_catalog_refuses_before_either_file_changes() {
+    // A link in the catalog's place is never followed, even to the rendered-from bytes: the guard refuses, nothing is unlinked or
+    // written, and the link's target stays as it was.
+    let fake = Fake::new();
+    fs::write(fake.file(RECORDS), "address=/old.example/10.44.0.8\n").unwrap();
+    let target = fake.root.path().join("elsewhere.json");
+    fs::write(&target, "{\"old\":1}\n").unwrap();
+    std::os::unix::fs::symlink(&target, fake.file(CATALOG)).unwrap();
+    let input = json!({
+        "records": {"blob": {"sha256": "r"}, "from_sha256": digest(b"address=/old.example/10.44.0.8\n")},
+        "catalog": {"blob": {"sha256": "c"}, "from_sha256": catalog_sha256(b"{\"old\":1}\n").unwrap()},
+    });
+    assert_eq!(publish_records(&fake, &input).map_err(|failure| failure.code), Err("owned_revision_conflict"));
+    assert_eq!(fs::read(fake.file(RECORDS)).unwrap(), b"address=/old.example/10.44.0.8\n");
+    assert!(fs::symlink_metadata(fake.file(CATALOG)).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&target).unwrap(), b"{\"old\":1}\n");
+    assert!(fake.runs.borrow().is_empty());
+}
+
+#[test]
 fn the_gateway_signed_guarded_input_decodes() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../../../contract/fixtures/executor-dns-guarded-records.json")).expect("shared fixture");

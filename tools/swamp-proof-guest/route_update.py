@@ -1,7 +1,8 @@
 """route.update on the signed executor: a private Route's domain change, on the clone fixture.
 
 A name inside the Node's TLD moves no DNS record (private DNS answers the whole TLD); a name outside it moves the VPN Node's
-records with `file.read` and one `config.apply` guarded by the admission digests, and waits the DNS grace. The fixture's clones
+records with route.destroy's guarded `dns.publish_records` (the catalog guarded by its canonical digest, as on main), and waits the
+DNS grace; the production suffix's answer on the VPN Node must stay the same. The fixture's clones
 serve `src`, which holds no composer.json, so they write no APP_URL line and no .env: the shape the engine admits. The engine
 composes host primitives (RouteUpdateEngineFlow): the old name's staging leaf leaves with `file.ensure` after the lasting
 Caddyfile's `config.apply`, and `http.probe` reads Caddy without the old name. The target clone serves a known page, which each
@@ -181,17 +182,28 @@ class UpdateLane(RouteLane):
         return {'operation': summary, 'error_code': terminal['error_code'], 'failed_step': terminal.get('failed_step'), 'routes': routes,
                 'old_name_state': old_state, 'old_name_known_page': served, 'sibling': self.healthy(sibling)}
 
-    def without_host_on_vpn(self, route, domain, key):
-        """The VPN Node reports dns.publish_records but not the host primitives (an executor before them): admission takes the
-        whole DNS-moving update to Swamp."""
-        report = self.set_dns(True, host=False)
-        require('dns.publish_records' in report['actions'] and 'file.read' not in report['actions'] and 'config.apply' not in report['actions'],
-                'the VPN Node report still lists the host primitives')
+    def without_guarded_dns(self, route, domain, key):
+        """The VPN Node reports dns.publish_records but not its guarded input: admission takes the whole update to Swamp."""
+        self.systemctl('gateway', 'restart', EXECUTOR_UNIT)
+        wait_for(lambda: 'dns.guarded_records' in self.helper('capabilities', VPN_NODE)['features'], 'the VPN Node did not report again', 20)
+        report = self.helper('report-without-feature', VPN_NODE, 'dns.guarded_records')
+        require('dns.publish_records' in report['actions'] and 'dns.guarded_records' not in report['features'],
+                'the VPN Node report still lists the guarded DNS input')
         try:
             admitted = self.admit_update(route, domain, key)
         finally:
-            self.set_dns(True)
+            self.systemctl('gateway', 'restart', EXECUTOR_UNIT)
         return admitted, report
+
+    def prod_dns(self):
+        """The VPN Node's answer for a name under the production suffix (`*.nested-prod`): the app-prod Node's address. An update
+        rewrites the whole records and catalog, so this answer must be the same before and after it."""
+        row = self.db("SELECT tld, wireguard_ip FROM nodes WHERE tld='nested-prod'")
+        require(row and row[0]['wireguard_ip'], 'the nested fleet has no production suffix Node')
+        name = f"proof-{self.prefix.removeprefix('proof-clones-')}.{row[0]['tld']}"
+        answer = self.guest('gateway', 'dig', '+short', '+time=3', '+tries=1', f'@{self.gateway_address}', name).split()
+        require(answer == [row[0]['wireguard_ip']], f'the VPN Node answered {name} with {answer}, not {row[0]["wireguard_ip"]}')
+        return {'name': name, 'expected': row[0]['wireguard_ip'], 'answer': answer}
 
     def failed_after_cutover(self, route, old, domain, key, sibling):
         """A failure after the cutover: the lasting phase waits on the held publication lock after it read the Caddyfile, and the
@@ -233,7 +245,9 @@ class UpdateLane(RouteLane):
         new = self.domain(to) if dns else self.tld_domain(to)
         require(not self.db(f"SELECT id FROM routes WHERE domain='{new}'"), f'{new} already exists')
         sibling_before = self.healthy(sibling)
-        # A Swamp case either lacks the host primitives on the Route Node, or keeps them there and lacks them on the VPN Node (`feature`).
+        prod_before = self.prod_dns() if dns else None
+        # A Swamp case either lacks the host primitives on the Route Node, or keeps them there and its VPN Node lacks the guarded DNS
+        # input (`feature`).
         self.set_host_family(via == 'engine' or fault == 'feature')
         before = {'old': self.state(old, scope), 'new': self.state(new, scope)}
         require(self.serving(old, before['old']) and self.gone(before['new']), f'Route {old} does not serve its known page alone before its update')
@@ -248,7 +262,7 @@ class UpdateLane(RouteLane):
             # The forward retry: the same command again, with the fault removed.
             admitted = self.admit_update(route, new, key + '-retry')
         elif fault == 'feature':
-            admitted, report = self.without_host_on_vpn(route, new, key)
+            admitted, report = self.without_guarded_dns(route, new, key)
         elif via == 'engine' and not dns:
             admitted, cli = self.cli_destroy(['route:update', str(route), '--domain=' + new], 'route.update', route), True
         else:
@@ -260,6 +274,7 @@ class UpdateLane(RouteLane):
         cli = self.cli_end(operation) if cli else None
         summary = self.operation(operation, via)
         after = {'old': self.state(old, scope), 'new': self.state(new, scope)}
+        prod_after = self.prod_dns() if dns else None
         replacement = self.db(f"SELECT id,status FROM routes WHERE domain='{new}'")
         staging = self.guest(self.node, 'sh', '-c', 'find "$1" -maxdepth 1 -name "$2" | wc -l', 'sh', '/etc/caddy/orbit-certificates', scope + '-hostname-change')
         require(self.serving(new, after['new']) and self.gone(after['old']) and [r['status'] for r in replacement] == ['active']
@@ -268,7 +283,7 @@ class UpdateLane(RouteLane):
         result = {'route': route, 'replacement': replacement[0]['id'], 'old': old, 'new': new, 'operation': summary, 'before': before, 'after': after,
                   'known_page': {'old_before': '200', 'new_after': '200', 'token': self.known}, 'fault': fault, 'dns_move': dns,
                   'sibling': {'domain': self.routes_made[sibling]['domain'], 'before': sibling_before, 'during': sibling_during, 'after': self.healthy(sibling)},
-                  'request_through_terminal_ms': elapsed, 'failure': failed, 'interrupted': interrupted, 'cli': cli, 'report_without_feature': report}
+                  'prod_dns': {'before': prod_before, 'after': prod_after}, 'request_through_terminal_ms': elapsed, 'failure': failed, 'interrupted': interrupted, 'cli': cli, 'report_without_feature': report}
         if via == 'engine':
             steps = {step['name']: step for step in summary['steps']}
             node = self.node_id

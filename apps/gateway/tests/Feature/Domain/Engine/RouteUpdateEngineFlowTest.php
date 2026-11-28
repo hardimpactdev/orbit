@@ -14,6 +14,8 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Routes\NativeRouteUpdateInput;
 use App\Domain\Routes\NativeRouteUpdateProjection;
+use App\Domain\Routes\RouteDestroyEngineFlow;
+use App\Domain\Routes\RouteFileGuards;
 use App\Domain\Routes\RouteReplacementStep;
 use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
@@ -437,43 +439,44 @@ it('runs a real domain change of a Route without URL writes on the engine, withd
         ->and($lasting)->not->toContain('shop.fixture.test');
 });
 
-it('moves private DNS with file.read and one guarded config.apply, from the digests captured at admission', function (): void {
+it('moves private DNS with route.destroy\'s guarded dns.publish_records, from the digests captured at admission, as main', function (): void {
     $dns = [['node_id' => 1, 'records' => "address=/new.orbit/10.44.0.2\n", 'catalog' => "{}\n"]];
-    $intent = [...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]), 'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('8', 64), 'catalog_file' => str_repeat('b', 64), 'catalog_swamp' => str_repeat('9', 64)]]];
-    $operation = updateOperation($intent);
+    $operation = updateOperation([...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]), 'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('b', 64)]]]);
 
     $steps = collect(app(RouteUpdateEngineFlow::class)->steps($operation));
-    $read = static fn (string $digest): OperationEngineStep => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"file","sha256":"'.$digest.'","uid":0,"gid":0,"mode":"0644"}']);
-    $desired = hash('sha256', "{}\n");
-    $run = new EngineRun($operation->id, ['dns-0-read-records' => $read(str_repeat('a', 64)), 'dns-0-read-catalog' => $read($desired)], 0, null);
-    $input = app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $run);
-    expect($steps->map(fn ($step): array => [$step->name, $step->node, $step->action, $step->after])->filter(fn (array $step): bool => str_starts_with($step[0], 'dns-'))->values()->all())->toBe([
-        ['dns-0-read-records', 1, 'file.read', ['current', 'site-3-accounts', 'lasting-3-accounts', 'probe-0']],
-        ['dns-0-read-catalog', 1, 'file.read', ['dns-0-read-records']],
-        ['dns-0-unlink-records', 1, 'file.ensure', ['dns-0-read-catalog']],
-        ['dns-0-unlink-catalog', 1, 'file.ensure', ['dns-0-unlink-records']],
-        ['dns-0', 1, 'config.apply', ['dns-0-unlink-catalog']],
+    $dnsSteps = $steps->filter(fn ($step): bool => str_starts_with($step->name, 'dns-'))->values();
+    // One step guards and writes both files: nothing reads, unlinks or writes either file before both guards are checked.
+    expect($dnsSteps->map(fn ($step): array => [$step->name, $step->node, $step->action, $step->after, $step->features])->all())->toBe([
+        ['dns-0', 1, 'dns.publish_records', ['current', 'site-3-accounts', 'lasting-3-accounts', 'probe-0'], [RouteDestroyEngineFlow::GuardedDns]],
     ])
         ->and($steps->firstWhere('name', 'cutover')->after)->toContain('dns-0')
         ->and($steps->firstWhere('name', 'grace')->after)->toBe(['cutover'])
-        ->and($input['lock'])->toBe('/run/lock/orbit-dnsmasq.lock')
-        ->and($input['recovery_dir'])->toBe('/var/lib/orbit/executor/config-recovery/dns')
-        // The records still hold the admitted bytes and the catalog already the desired ones: each guard is the one config.apply takes.
-        ->and(array_column($input['files'], 'from_sha256', 'path'))->toBe(['/etc/dnsmasq.d/orbit-records.conf' => str_repeat('a', 64), '/var/lib/orbit/private-dns/catalog.json' => $desired])
-        ->and(app(RouteUpdateEngineFlow::class)->needed($operation, 'dns-0-unlink-records', $run))->toBeFalse();
+        ->and(app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', new EngineRun($operation->id, [], 0, null)))->toBe([
+            'records' => ['blob' => ['content' => "address=/new.orbit/10.44.0.2\n"], 'from_sha256' => str_repeat('a', 64)],
+            'catalog' => ['blob' => ['content' => "{}\n"], 'from_sha256' => str_repeat('b', 64)]]);
+});
 
-    // A file changed since admission keeps the admitted digest, so config.apply refuses `owned_revision_conflict` before any write.
-    $changed = new EngineRun($operation->id, ['dns-0-read-records' => $read(str_repeat('e', 64)), 'dns-0-read-catalog' => $read(str_repeat('f', 64))], 0, null);
-    expect(array_column(app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $changed)['files'], 'from_sha256'))->toBe([str_repeat('a', 64), str_repeat('b', 64)]);
+it('guards the catalog captured on the nested VPN Node by its canonical digest, which its admitted and its desired state both meet', function (): void {
+    // The catalog on the nested VPN Node and the digest the Gateway captured from its render (RouteFileGuards::capture).
+    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/nested-vpn-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
+    $live = $fixture['live'];
+    $state = json_decode($live, true, 512, JSON_THROW_ON_ERROR);
+    $state['records']['new.orbit'] = '10.45.0.2';
+    $desired = json_encode($state, JSON_UNESCAPED_SLASHES)."\n";
+    $dns = [['node_id' => 1, 'records' => "address=/new.orbit/10.45.0.2\n", 'catalog' => $desired]];
+    $operation = updateOperation([...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]),
+        'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => $fixture['admitted_catalog_digest']]]]);
+    $guard = app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', new EngineRun($operation->id, [], 0, null))['catalog']['from_sha256'];
+    $changed = str_replace('"swamp.orbit":"10.45.0.1"', '"swamp.orbit":"10.45.0.9"', $live);
 
-    // The catalog in Swamp's serialization of the admitted state is admitted too: config.apply compares bytes, as route.destroy's.
-    $swamp = new EngineRun($operation->id, ['dns-0-read-records' => $read(str_repeat('a', 64)), 'dns-0-read-catalog' => $read(str_repeat('9', 64))], 0, null);
-    expect(array_column(app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $swamp)['files'], 'from_sha256'))->toBe([str_repeat('a', 64), str_repeat('9', 64)]);
-
-    // A link in a file's place is removed first, never followed.
-    $linked = new EngineRun($operation->id, ['dns-0-read-records' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"symlink","uid":0,"gid":0,"mode":"0777"}'])], 0, null);
-    expect(app(RouteUpdateEngineFlow::class)->needed($operation, 'dns-0-unlink-records', $linked))->toBeTrue()
-        ->and(app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0-unlink-records', $linked))->toBe(['state' => 'absent', 'path' => '/etc/dnsmasq.d/orbit-records.conf']);
+    // dns.publish_records takes a catalog whose canonical digest is the guard (the admitted state, in the Gateway's or Swamp's
+    // serialization) or the desired content's (a retry after this step wrote it, in either serialization); anything else refuses.
+    expect($guard)->toBe($fixture['admitted_catalog_digest'])->not->toBe(hash('sha256', $live))
+        ->and(RouteFileGuards::catalogDigest($live))->toBe($guard)
+        ->and(RouteFileGuards::catalogDigest(RouteFileGuards::swampCatalog($live)))->toBe($guard)
+        ->and(RouteFileGuards::catalogDigest(RouteFileGuards::swampCatalog($desired)))->toBe(RouteFileGuards::catalogDigest($desired))->not->toBe($guard)
+        ->and($changed)->not->toBe($live)
+        ->and(RouteFileGuards::catalogDigest($changed))->not->toBeIn([$guard, RouteFileGuards::catalogDigest($desired)]);
 });
 
 it('checks the trust anchor before its first request and refuses a root rotation before any change, as route.create', function (): void {
@@ -490,16 +493,4 @@ it('checks the trust anchor before its first request and refuses a root rotation
         ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('route.trust_rotation'))
         ->and(RouteUpdateEngineFlow::chartStep('site-3-trustcheck', false))->toBe('Install cert, publish site')
         ->and(RouteUpdateEngineFlow::chartStep('lasting-3-accounts', false))->toBe('Install cert, publish site');
-});
-
-it('writes a DNS file whose read found a link without a guard, once the link is gone', function (): void {
-    $dns = [['node_id' => 1, 'records' => "address=/new.orbit/10.44.0.2\n", 'catalog' => "{}\n"]];
-    $operation = updateOperation([...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]), 'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('8', 64), 'catalog_file' => str_repeat('b', 64), 'catalog_swamp' => str_repeat('9', 64)]]]);
-    $run = new EngineRun($operation->id, [
-        'dns-0-read-records' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"symlink","uid":0,"gid":0,"mode":"0777"}']),
-        'dns-0-read-catalog' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"file","sha256":"'.str_repeat('b', 64).'","uid":0,"gid":0,"mode":"0644"}']),
-    ], 0, null);
-
-    expect(array_map(static fn (array $file): ?string => $file['from_sha256'] ?? null, app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $run)['files']))
-        ->toBe([null, str_repeat('b', 64)]);
 });

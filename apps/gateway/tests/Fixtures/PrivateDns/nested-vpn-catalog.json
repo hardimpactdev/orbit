@@ -1,0 +1,5 @@
+{
+  "captured": "The private DNS catalog on the nested VPN Node (Node 1) and the canonical digest the Gateway captured from its render at admission (RouteFileGuards::capture), ORB-6356, 2026-11-28.",
+  "live": "{\"requesters\":{\"10.45.0.1\":1,\"10.45.0.10\":2,\"10.45.0.2\":3,\"10.45.0.3\":4},\"records\":{\"gateway.orbit\":\"10.45.0.1\",\"reverb.orbit\":\"10.45.0.1\",\"swamp.orbit\":\"10.45.0.1\"},\"suffixes\":{\"nested-dev\":\"10.45.0.2\",\"nested-prod\":\"10.45.0.3\"},\"overrides\":[]}\n",
+  "admitted_catalog_digest": "141b5eab6c46db1a9c5e2615fc229b8b9bf0253d3f4079b95e6ce4470a03baba"
+}
