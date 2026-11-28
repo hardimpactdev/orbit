@@ -2,6 +2,7 @@
 //! that any Linux host can have, and the Gateway sends every path, name, owner, mode, lock, unit and digest.
 //!
 //! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence.
+//! - [`line_ensure`] (`file.line.ensure`): one line or one marked block of lines in one file, present or absent.
 //! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, read only.
 //! - [`session_issue`], [`project_ensure`], [`pairing_issue`] (`conn.session.issue`, `conn.project.ensure`,
 //!   `conn.pairing.issue`): one session, one project and one pairing link of a Conn Server.
@@ -32,6 +33,7 @@ mod file;
 mod fs;
 mod hostname;
 mod json;
+mod line;
 mod lock;
 mod probe;
 mod read;
@@ -41,6 +43,8 @@ mod unit_once;
 
 #[cfg(test)]
 mod conn_tests;
+#[cfg(test)]
+mod line_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -65,6 +69,7 @@ pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
+pub use line::line_ensure;
 pub use probe::probe;
 pub use read::{file_read, Read};
 pub use trust::trust_ensure;
