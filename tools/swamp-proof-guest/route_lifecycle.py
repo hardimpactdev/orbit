@@ -61,9 +61,19 @@ def traced(method):
     return step
 
 
+# Predating Node actions no engine Route flow may send (bin/check-executor-actions).
+FORBIDDEN_ACTIONS = ('dns.publish_records', 'route.publish_site', 'route.withdraw_site')
+
+
+def forbidden_actions(steps, journal):
+    """Each forbidden action an Operation declared in any step, failure-only ones included, or that a Node journaled for it."""
+    return sorted({f"step {step['name']}: {step['action']}" for step in steps if step['action'] in FORBIDDEN_ACTIONS}
+                  | {f"journal {entry['operation']}: {entry['action']}" for entry in journal if entry.get('action') in FORBIDDEN_ACTIONS})
+
+
 class RouteLane(CloneLane):
     KINDS = ('instance.create', 'instance.destroy', 'route.destroy')
-    # `host` holds the primitives engine route.destroy composes; `route` keeps route.withdraw_site for a clone's Route steps.
+    # `host` holds the primitives engine route.destroy composes, which a clone's Route steps share.
     FAMILIES = 'route\nhost\npower\nproof\n'
     # A Route serves a relative web root; laravel/prompts has `src`.
     ROOT = 'src'
@@ -627,22 +637,28 @@ print("\\n".join(sorted(names)))'''
                   'sibling': {'before': sibling_before, 'during': sibling_during, 'after': self.healthy(sibling)}, 'request_through_terminal_ms': elapsed,
                   'cli': cli, 'boundary': boundary}
         if via == 'engine':
-            steps = {step['name']: step for step in summary['steps']}
+            # route.destroy's composition without the grace: the reads, guards, DNS and Caddyfile writes and the poll, then the release.
+            steps = {step['name']: step for step in summary['steps'] if not step['on_failure']}
             require(all(step['status'] == 'done' for step in steps.values())
-                    and {f'withdraw-{self.node_id}', f'sibling-{self.node_id}', 'release', 'remove'} <= set(steps)
-                    and any(name.startswith('dns-') for name in steps),
-                    f'Destroy {operation} did not run the Route withdrawal before the signed removal')
+                    and {'dnsread-0-records', 'dnsread-0-catalog', 'dns-0', f'caddyread-{self.node_id}', f'guard-{self.node_id}', f'withdraw-{self.node_id}',
+                         f'poll-{self.node_id}', f'sibling-{self.node_id}', 'release', 'remove'} <= set(steps) and 'grace' not in steps,
+                    f'Destroy {operation} did not run the Route withdrawal on host primitives before the signed removal')
             require(steps['remove']['first_sent_ms'] >= steps[f'withdraw-{self.node_id}']['done_ms'], f'Destroy {operation} removed the container before the withdrawal')
             result['journal'] = self.engine_receipts(summary, operation)
+            # Every declared step, failure-only ones included, and both Nodes' journals for this Operation.
+            found = forbidden_actions(summary['steps'], result['journal'])
+            require(not found, f'Destroy {operation} sent a predating action: {found}')
         else:
             require(not summary['steps'], f'Swamp destroy {operation} ran engine steps')
         self.clones[name]['destroy_result'] = result
         self.record(name + '-route-clone-destroy', result)
 
     def withdrawal_boundary(self, instance, name, domain, scope, sibling):
-        step, action = f'withdraw-{self.node_id}', 'route.withdraw_site'
+        """The Caddyfile write waits on the held publication lock until the engine's receipt consumer is stopped; then it runs and
+        its receipt is dropped, so the run stands between the withdrawal on the Node and the container removal."""
+        step, action = f'withdraw-{self.node_id}', 'config.apply'
+        self.hold_publication()
         try:
-            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=STOP', EXECUTOR_UNIT)
             admitted = self.admitted('DELETE', f'instances/{instance}', {'force': True}, name + '-destroy')
             operation = int(admitted['id'])
 
@@ -650,22 +666,27 @@ print("\\n".join(sorted(names)))'''
                 rows = [row for row in self.steps(operation) if row['name'] == step]
                 return rows[0] if rows and rows[0]['first_sent_ms'] else None
 
-            wait_for(published, f'Destroy {operation} did not publish its withdrawal', 60, interval=0.25)
+            wait_for(published, f'Destroy {operation} did not publish its withdrawal', 90, interval=0.25)
+            wait_for(lambda: self.helper('pending-order', self.node_id, operation, self.node_id, step, action),
+                     f'Destroy {operation} had no signed withdrawal order on JetStream', 5)
             self.systemctl('gateway', 'stop', 'orbit-gateway-engine.service')
-            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
+            self.release_publication()
             dropped = wait_for(lambda: self.helper('drop-receipt', self.node_id, operation, self.node_id, step, action),
-                               f'Destroy {operation} did not leave its withdrawal receipt', 30)
-            state, resources = self.state(domain, scope), self.resources(instance)
+                               f'Destroy {operation} did not leave its withdrawal receipt', 50)
+            state = wait_for(lambda: None if (found := self.state(domain, scope))['caddy_admin'] else found,
+                             f'Destroy {operation} did not withdraw the site from Caddy', 15, interval=0.5)
+            resources = self.resources(instance)
             steps = {row['name']: row['status'] for row in self.steps(operation)}
-            require(self.absent(state) and resources['incus'] == ['Running'] and steps.get('remove') == 'pending'
+            # DNS and Caddy are withdrawn; the leaf removal follows the poll, which the stopped engine never sent.
+            require(state['caddy_lines'] == 0 and state['dns_record_lines'] == 0 and state['dns_answers'] == 0 and state['leaf_paths'] == 1
+                    and resources['incus'] == ['Running'] and steps.get('remove') == 'pending' and steps.get(step) != 'done'
                     and self.runtime(instance) is not None,
                     f'Destroy {operation} did not stand between the withdrawal and the removal: {state} {resources["incus"]} {steps}')
             capture = {'state_with_clone_present': state, 'container': resources['incus'], 'steps': steps, 'dropped': dropped,
                        'sibling': self.healthy(sibling)}
             return admitted, capture
         finally:
-            # On every exit path: a CONT to a running executor changes nothing.
-            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
+            self.release_publication()
             self.systemctl('gateway', 'start', 'orbit-gateway-engine.service')
 
     def route_compare(self, engine, swamp, kind='route'):

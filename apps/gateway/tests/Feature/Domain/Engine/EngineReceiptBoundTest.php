@@ -77,9 +77,9 @@ final class ReceiptBoundDefinition implements EngineDefinition
     public function steps(Operation $operation): array
     {
         return [
-            new StepSpec('dns-a', $this->node, 'dns.publish_records', (string) $this->node, budgetMs: 120_000, resendMs: 20_000),
-            new StepSpec('dns-b', $this->node, 'dns.publish_records', (string) $this->node, budgetMs: 120_000, resendMs: 20_000),
-            new StepSpec('withdraw', $this->node, 'route.withdraw_site', (string) $this->node, ['dns-a', 'dns-b'], budgetMs: 600_000, resendMs: 30_000),
+            new StepSpec('dns-a', $this->node, 'config.apply', (string) $this->node, budgetMs: 120_000, resendMs: 20_000),
+            new StepSpec('dns-b', $this->node, 'config.apply', (string) $this->node, budgetMs: 120_000, resendMs: 20_000),
+            new StepSpec('withdraw', $this->node, 'config.apply', (string) $this->node, ['dns-a', 'dns-b'], budgetMs: 600_000, resendMs: 30_000),
         ];
     }
 
@@ -137,11 +137,11 @@ it('is receipt-bound for both removal kinds that withdraw a Route', function (st
 
 it('keeps a withdrawal step fenced across a content failure before the journal and past its budget, until a terminal receipt', function (string $kind, string $flow, string $type): void {
     $operation = ($this->start)($kind, $flow, $type);
-    ($this->receipt)($operation, 'dns-a', 'dns.publish_records', ['status' => 'applied', 'changes' => 1]);
-    ($this->receipt)($operation, 'dns-b', 'dns.publish_records', ['status' => 'applied', 'changes' => 1]);
+    ($this->receipt)($operation, 'dns-a', 'config.apply', ['status' => 'applied', 'changes' => 1]);
+    ($this->receipt)($operation, 'dns-b', 'config.apply', ['status' => 'applied', 'changes' => 1]);
 
     // The executor answers blob.* before its journal: another send may still act, so the step stays sent.
-    ($this->receipt)($operation, 'withdraw', 'route.withdraw_site', ['status' => 'failed', 'code' => 'blob.fetch_failed']);
+    ($this->receipt)($operation, 'withdraw', 'config.apply', ['status' => 'failed', 'code' => 'blob.fetch_failed']);
     expect(($this->status)($operation, 'withdraw'))->toBe('sent')->and($operation->refresh()->status)->toBe(OperationStatus::Running);
 
     // No receipt at all: past the step's budget, the target stays fenced and the step is sent again.
@@ -151,7 +151,7 @@ it('keeps a withdrawal step fenced across a content failure before the journal a
         ->and($operation->refresh()->lock_key)->toBe(OperationStore::lockKey($type, 7))
         ->and(array_count_values($this->bus->sent)['withdraw'])->toBe(2);
 
-    ($this->receipt)($operation, 'withdraw', 'route.withdraw_site', ['status' => 'applied', 'changes' => 2]);
+    ($this->receipt)($operation, 'withdraw', 'config.apply', ['status' => 'applied', 'changes' => 2]);
     expect(ReceiptBoundDefinition::$finished)->toBe('none');
 })->with('destroy kinds');
 
@@ -159,7 +159,7 @@ it('settles a failed DNS step only once every other published DNS order has its 
     $operation = ($this->start)($kind, $flow, $type);
     expect($this->bus->sent)->toBe(['dns-a', 'dns-b']);
 
-    ($this->receipt)($operation, 'dns-a', 'dns.publish_records', ['status' => 'failed', 'code' => 'owned_revision_conflict']);
+    ($this->receipt)($operation, 'dns-a', 'config.apply', ['status' => 'failed', 'code' => 'owned_revision_conflict']);
     expect(ReceiptBoundDefinition::$finished)->toBeNull()
         ->and($operation->refresh()->status)->toBe(OperationStatus::Running)
         ->and($operation->lock_key)->toBe(OperationStore::lockKey($type, 7));
@@ -169,7 +169,7 @@ it('settles a failed DNS step only once every other published DNS order has its 
     app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
     expect($this->bus->sent)->toBe(['dns-a', 'dns-b', 'dns-b']);
 
-    ($this->receipt)($operation, 'dns-b', 'dns.publish_records', ['status' => 'applied', 'changes' => 1]);
+    ($this->receipt)($operation, 'dns-b', 'config.apply', ['status' => 'applied', 'changes' => 1]);
     expect(ReceiptBoundDefinition::$finished)->toBe('dns-a')->and($this->bus->sent)->not->toContain('withdraw');
 })->with('destroy kinds');
 
@@ -183,7 +183,7 @@ final class SkippingDefinition implements EngineDefinition, EngineSkip
         return [
             new StepSpec('dns-a', $this->node, 'file.read', (string) $this->node),
             new StepSpec('unlink', $this->node, 'file.ensure', (string) $this->node, ['dns-a']),
-            new StepSpec('withdraw', $this->node, 'route.withdraw_site', (string) $this->node, ['unlink']),
+            new StepSpec('withdraw', $this->node, 'config.apply', (string) $this->node, ['unlink']),
         ];
     }
 

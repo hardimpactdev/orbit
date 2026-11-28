@@ -21,8 +21,9 @@ it('keeps the plain digest of a canonical catalog and changes it for another ans
         ->not->toBe(RouteFileGuards::catalogDigest($swamp));
 });
 
-it('renders a catalog byte for byte as Swamp\'s withdrawal writes the same state', function (): void {
-    // Written by swamp/ansible/module_utils/orbit_route_withdraw.py merge_dns from the Gateway's render.
+it('renders the historical catalog_swamp bytes an earlier Swamp withdrawal wrote for the same state', function (): void {
+    // Historical: merge_dns wrote this before it serialised catalogs canonically (RouteFileGuards::canonicalCatalog); the guard
+    // still takes these bytes as catalog_swamp, so a catalog left by that writer passes until it is normalised.
     $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-withdrawn-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
 
     expect($fixture['written'])->not->toBe($fixture['gateway_render'])
