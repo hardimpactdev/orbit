@@ -110,6 +110,9 @@ pub enum Action {
     FileRead,
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead,
+    /// Converge one user account and its primary group, present with its uid, gid, home and shell or absent (ADR 0271 N3).
+    /// Its target is the Node.
+    AccountEnsure,
     /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
     GitFetch,
     /// Put one work tree on its branch: checked out, renamed, reset or cleaned (ADR 0271 N3). Its target is the Node.
@@ -151,7 +154,7 @@ pub enum TargetKind {
 
 impl Action {
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 51] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -190,6 +193,7 @@ impl Action {
         Self::HttpProbe,
         Self::FileRead,
         Self::AccountRead,
+        Self::AccountEnsure,
         Self::GitFetch,
         Self::GitCheckout,
         Self::GitRefEnsure,
@@ -238,6 +242,7 @@ impl Action {
             | Self::HttpProbe
             | Self::FileRead
             | Self::AccountRead
+            | Self::AccountEnsure
             | Self::ConnSessionIssue
             | Self::ConnProjectEnsure
             | Self::ConnPairingIssue => Family::Host,
@@ -284,6 +289,7 @@ impl Action {
             | Self::HttpProbe
             | Self::FileRead
             | Self::AccountRead
+            | Self::AccountEnsure
             | Self::GitFetch
             | Self::GitCheckout
             | Self::GitRefEnsure
@@ -338,6 +344,7 @@ impl Action {
                 | Self::CaTrustEnsure
                 | Self::SystemdUnitEnsure
                 | Self::ConfigApply
+                | Self::AccountEnsure
                 | Self::GitFetch
                 | Self::GitCheckout
                 | Self::GitRefEnsure
@@ -386,6 +393,7 @@ impl Action {
             Self::HttpProbe => "http.probe",
             Self::FileRead => "file.read",
             Self::AccountRead => "account.read",
+            Self::AccountEnsure => "account.ensure",
             Self::GitFetch => "git.fetch",
             Self::GitCheckout => "git.checkout",
             Self::GitRefEnsure => "git.ref.ensure",
@@ -450,6 +458,7 @@ impl FromStr for Action {
             "http.probe" => Ok(Self::HttpProbe),
             "file.read" => Ok(Self::FileRead),
             "account.read" => Ok(Self::AccountRead),
+            "account.ensure" => Ok(Self::AccountEnsure),
             "git.fetch" => Ok(Self::GitFetch),
             "git.checkout" => Ok(Self::GitCheckout),
             "git.ref.ensure" => Ok(Self::GitRefEnsure),
@@ -505,7 +514,7 @@ pub enum Family {
     Instance,
     /// A Process's run state and a Schedule's Node timer (ADR 0271).
     Process,
-    /// Host-resource primitives: files, dotenv keys, access lists, trust, units, configuration sets, HTTP probes, file and account reads, Conn Server sessions, projects and pairing links (ADR 0271 N3).
+    /// Host-resource primitives: files, dotenv keys, access lists, trust, units, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
     /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read (ADR 0271 N3).
     Git,
