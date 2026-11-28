@@ -132,7 +132,7 @@ pub fn line_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     };
     swap(system, &dest, path, &wanted, &before)?;
     system.sync_dir(dest.parent().unwrap_or_else(|| Path::new("/"))).map_err(|error| failed(error.to_string()))?;
-    match read(system, &dest, path)? {
+    match read(system, &dest, path, None)? {
         Some(after) if after.content == wanted && after.ids == before.ids && after.links == 1 && after.acl == before.acl => Ok(1),
         _ => Err(failed(format!("{path} read-back"))),
     }
@@ -158,7 +158,7 @@ fn swap(system: &impl System, dest: &Path, shown: &str, wanted: &[u8], before: &
         }
         // Any change to the live file since it was read, its type, link count and access list included, stops the rename;
         // a live file that cannot be read fails as a read.
-        match read(system, dest, shown) {
+        match read(system, dest, shown, Some(before.identity)) {
             Ok(Some(live)) if live == *before => {}
             Err(failure) if failure.code == "file.line_failed" => return Err(failure),
             _ => return Err(Failure::new("owned_revision_conflict", format!("{shown} changed while it was edited"))),
@@ -203,7 +203,7 @@ fn held(system: &impl System, dest: &Path, shown: &str) -> Result<Option<Held>, 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Failure::new("file.line_failed", format!("{shown}: {error}"))),
     }
-    match read(system, dest, shown)? {
+    match read(system, dest, shown, None)? {
         // A new file moved in place of a shared inode would leave its other names with the old bytes.
         Some(held) if held.links > 1 => Err(Failure::new("file.line_shared", format!("{shown} has {} hard links", held.links))),
         held => Ok(held),
@@ -211,15 +211,27 @@ fn held(system: &impl System, dest: &Path, shown: &str) -> Result<Option<Held>, 
 }
 
 /// What the plain file at `dest` holds, from one descriptor opened with `O_NOFOLLOW | O_NONBLOCK`, typed by `fstat` before
-/// any read; `None` when missing. A link answers `file.line_link`, any other type `file.line_not_file`.
-fn read(system: &impl System, dest: &Path, shown: &str) -> Result<Option<Held>, Failure> {
+/// any read; `None` when missing. A link answers `file.line_link`, any other type `file.line_not_file`. With `first`, the
+/// identity the file had at its first read, an open that fails on a path that is no longer that plain file, such as a
+/// socket (`ENXIO`), answers `owned_revision_conflict`.
+fn read(system: &impl System, dest: &Path, shown: &str, first: Option<fs::Identity>) -> Result<Option<Held>, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.line_failed", format!("{shown}: {error}"));
     let opened = fault(Step::Open).and_then(|()| stdfs::File::options().read(true).custom_flags(fs::NOFOLLOW | NONBLOCK).open(dest));
     let mut stream = match opened {
         Ok(stream) => stream,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) if error.raw_os_error() == Some(LOOP) => return Err(Failure::new("file.line_link", format!("{shown} is a link"))),
-        Err(error) => return Err(failed(error)),
+        Err(error) => {
+            if let Some(first) = first {
+                let changed = || Failure::new("owned_revision_conflict", format!("{shown} changed while it was edited"));
+                match stdfs::symlink_metadata(dest) {
+                    Ok(meta) if !meta.file_type().is_file() || (meta.dev(), meta.ino()) != first => return Err(changed()),
+                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+                    _ => {}
+                }
+            }
+            return Err(failed(error));
+        }
     };
     let meta = fault(Step::Metadata).and_then(|()| stream.metadata()).map_err(failed)?;
     if !meta.file_type().is_file() {

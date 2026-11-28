@@ -356,4 +356,15 @@ fn a_live_file_that_cannot_be_read_at_the_last_check_fails_as_a_read_and_is_left
         let root = staged(move |_| crate::line::FAULT.with(|fault| fault.set(Some(step))), "file.line_failed", &format!("{step:?}"));
         assert_eq!(text(&root, "/etc/hosts"), "a\n", "{step:?}: the live file is untouched");
     }
+    // A socket in the file's place fails the open itself (`ENXIO`), before any `fstat`: it is a change, not a read failure.
+    let root = staged(
+        |root| {
+            let path = root.join("etc/hosts");
+            fs::remove_file(&path).expect("remove");
+            drop(std::os::unix::net::UnixListener::bind(&path).expect("socket"));
+        },
+        "owned_revision_conflict",
+        "socket",
+    );
+    assert!(fs::symlink_metadata(root.path("/etc/hosts")).expect("meta").file_type().is_socket(), "the socket stays");
 }
