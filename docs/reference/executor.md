@@ -262,9 +262,11 @@ An executor reports `account.read` in its actions from agent 0.37.0, so the Gate
 
 `hostname.ensure` converges the host name of the machine the executor runs on, in two places: the kernel's name, read with `uname` and set with `sethostname`, and `/etc/hostname`, which the next boot reads. It changes nothing else: not `/etc/hosts`, not the pretty name, and it calls no `hostnamectl` and no D-Bus service. It runs no command.
 
-The input is exactly `{"hostname": "<name>"}`. The name is an RFC 1123 host name in its one spelling: dot-separated labels of 1 to 63 lower-case letters, digits and inner hyphens, with no trailing dot, at most 64 bytes in all, the kernel's limit. Any other name, an upper-case one included, or any other field or shape fails `host.input_invalid` before anything is read or written.
+The input is exactly `{"hostname": "<name>"}`. The name is an RFC 1123 host name in its one spelling: dot-separated labels of 1 to 63 lower-case letters, digits and inner hyphens, with no trailing dot, at most 64 bytes in all, the kernel's limit. Any other name, an upper-case one included, or any other field or shape, an array included, fails `host.input_invalid` before anything is read or written.
 
-It reads both first. An `/etc/hostname` that is a link, a folder or anything else but a plain file refuses `hostname.state_ambiguous` before any change, so a link is never followed or replaced. A missing file is written. The file must hold exactly the name and one line break; any other content is replaced whole, beside its final name and moved in place. An existing file keeps its owner and mode; a new one is `root:root` `0644`. Then the kernel's name is set if it differs.
+It reads both first. An `/etc/hostname` that is a link, a folder or anything else but a plain file refuses `hostname.state_ambiguous` before any change, so a link is never followed or replaced. A missing file is written. The file must hold exactly the name and one line break; any other content is replaced whole, beside its final name and moved in place. An existing file keeps its owner and mode; a new one is `0:0` `0644`, with no name lookup.
+
+After the move it syncs `/etc`, for a new file as for a replaced one, so the change survives a crash. Then the kernel's name is set if it differs.
 
 It reads both back and answers `applied` with the number of the two that changed, 0 on a repeat. A read-back that differs fails `hostname.not_converged`. A write or `sethostname` that fails answers `hostname.ensure_failed`, its detail only in the log. A retry after a partial failure changes only what still differs and counts only that, so it never answers a change it did not make.
 

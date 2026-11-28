@@ -21,14 +21,18 @@ struct Input {
 
 /// Sets the kernel's host name and `/etc/hostname` to the order's name, each only where it differs, reads both back, and
 /// answers how many of the two changed. The name must be an RFC 1123 host name in lower case of at most 64 bytes.
-/// `/etc/hostname` that is a link or anything but a plain file refuses `hostname.state_ambiguous` before any change. A new
-/// `/etc/hostname` is `root:root 0644`; an existing one keeps its owner and mode. A write that fails answers
+/// Any input but exactly `{"hostname": name}` refuses `host.input_invalid`. `/etc/hostname` that is a link or anything but a
+/// plain file refuses `hostname.state_ambiguous` before any change. A new `/etc/hostname` is `0:0 0644`, with no name lookup;
+/// an existing one keeps its owner and mode. A written file's folder is synced before the answer, so the rename is durable. A write that fails answers
 /// `hostname.ensure_failed`, and a read-back that differs `hostname.not_converged`; a retry changes only what still differs.
 ///
 /// # Errors
 ///
 /// A [`Failure`] with the code for the Gateway.
 pub fn hostname_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    if !input.is_object() {
+        return Err(Failure::new("host.input_invalid", "input is not an object"));
+    }
     let Input { hostname } = parse(input)?;
     if !valid(&hostname) {
         return Err(Failure::new("host.input_invalid", "hostname is not an RFC 1123 host name in lower case"));
@@ -39,15 +43,17 @@ pub fn hostname_ensure(system: &impl System, input: &serde_json::Value) -> Resul
     let kernel = system.hostname().map_err(|detail| Failure::new("hostname.ensure_failed", detail))?;
     let mut changes = 0;
     if held.as_ref().map(|(content, _)| content.as_slice()) != Some(wanted.as_bytes()) {
-        let ids = match held {
-            Some((_, ids)) => ids,
-            None => Ids {
-                uid: system.user("root").map_err(|detail| Failure::new("hostname.ensure_failed", detail))?,
-                gid: system.group("root").map_err(|detail| Failure::new("hostname.ensure_failed", detail))?,
-                mode: 0o644,
+        let ids = held.map_or_else(
+            || {
+                let (uid, gid) = system.root_ids();
+                Ids { uid, gid, mode: 0o644 }
             },
-        };
-        fs::replace(&path, wanted.as_bytes(), ids).map_err(|error| Failure::new("hostname.ensure_failed", format!("{}: {error}", path.display())))?;
+            |(_, ids)| ids,
+        );
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("/"));
+        fs::replace(&path, wanted.as_bytes(), ids)
+            .and_then(|()| system.sync_dir(parent))
+            .map_err(|error| Failure::new("hostname.ensure_failed", format!("{}: {error}", path.display())))?;
         changes += 1;
     }
     if kernel != hostname {

@@ -44,6 +44,9 @@ struct Fake {
     kernel: RefCell<String>,
     hostname_sets: std::cell::Cell<usize>,
     hostname_fault: std::cell::Cell<Option<HostnameFault>>,
+    /// Whether user and group lookups fail, as with no NSS, and the folders synced.
+    lookups_down: std::cell::Cell<bool>,
+    synced: RefCell<Vec<std::path::PathBuf>>,
 }
 
 /// How the fake's next `set_hostname` misbehaves.
@@ -57,7 +60,7 @@ enum HostnameFault {
 
 impl Fake {
     fn new() -> Self {
-        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default() }
+        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default() }
     }
 
     fn put(&mut self, content: &[u8]) -> serde_json::Value {
@@ -179,6 +182,9 @@ impl System for Fake {
             fs::remove_file(&dest).expect("remove the destination");
             fs::hard_link(source, dest).expect("relink");
         }
+        if self.lookups_down.get() {
+            return Err("lookups unavailable".to_owned());
+        }
         Ok(match name {
             "ghost" => return Err("no user ghost".to_owned()),
             "web" => WEB,
@@ -188,6 +194,9 @@ impl System for Fake {
     }
 
     fn group(&self, name: &str) -> Result<u32, String> {
+        if self.lookups_down.get() {
+            return Err("lookups unavailable".to_owned());
+        }
         match name {
             "ghost" => Err("no group ghost".to_owned()),
             "team" => Ok(TEAM),
@@ -221,6 +230,15 @@ impl System for Fake {
             return Err("not a fixed getent argv".to_owned());
         }
         Ok(self.getent.borrow().get(&format!("{database} {key}")).cloned().unwrap_or((Some(2), Vec::new())))
+    }
+
+    fn root_ids(&self) -> (u32, u32) {
+        me()
+    }
+
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.synced.borrow_mut().push(path.to_path_buf());
+        fs::File::open(path)?.sync_all()
     }
 
     fn hostname(&self) -> Result<String, String> {
@@ -1602,7 +1620,7 @@ fn hostname_refuses_anything_but_an_rfc_1123_name_before_any_change() {
     for name in ["", "Copy", "-copy", "copy-", "a..b", "copy.", ".copy", "co py", "co_py", "cöpy", "copy\n", long_label.as_str(), long_name.as_str()] {
         assert_eq!(hostname_ensure(&system, &json!({"hostname": name})).map_err(|failure| failure.code), Err("host.input_invalid"), "{name:?}");
     }
-    for input in [json!({}), json!({"hostname": "copy", "file": "/etc/other"}), json!({"hostname": ["copy"]}), json!("copy")] {
+    for input in [json!({}), json!({"hostname": "copy", "file": "/etc/other"}), json!({"hostname": ["copy"]}), json!("copy"), json!(["copy"])] {
         assert_eq!(hostname_ensure(&system, &input).map_err(|failure| failure.code), Err("host.input_invalid"), "{input}");
     }
     assert_eq!(system.read("/etc/hostname"), b"before\n");
@@ -1645,4 +1663,27 @@ fn hostname_fails_when_the_kernel_reads_back_another_name() {
     system.hostname_fault.set(Some(HostnameFault::Ignore));
     assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})).map_err(|failure| failure.code), Err("hostname.not_converged"));
     assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(1));
+}
+
+#[test]
+fn hostname_creates_the_file_with_no_name_lookup_and_no_process() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/etc")).expect("etc");
+    system.lookups_down.set(true);
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(2));
+    assert_eq!(system.read("/etc/hostname"), b"copy\n");
+    assert_eq!(fs::metadata(system.path("/etc/hostname")).expect("meta").mode() & 0o7777, 0o644);
+    assert!(system.ran.borrow().is_empty(), "no process runs");
+}
+
+#[test]
+fn hostname_syncs_the_folder_after_a_creation_and_a_replace_and_not_on_a_repeat() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/etc")).expect("etc");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(2));
+    assert_eq!(*system.synced.borrow(), [system.path("/etc")], "the creation is synced");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "other"})), Ok(2));
+    assert_eq!(system.synced.borrow().len(), 2, "the replace is synced");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "other"})), Ok(0));
+    assert_eq!(system.synced.borrow().len(), 2, "a repeat writes and syncs nothing");
 }

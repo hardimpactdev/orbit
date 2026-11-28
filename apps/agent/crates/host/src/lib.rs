@@ -165,6 +165,20 @@ pub trait System {
         rustix::system::sethostname(name.as_bytes()).map_err(|error| error.to_string())
     }
 
+    /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
+    fn root_ids(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    /// Writes a folder's entries to disk (`fsync` on the folder), so a rename in it survives a crash.
+    ///
+    /// # Errors
+    ///
+    /// The system error.
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::File::open(path)?.sync_all()
+    }
+
     /// The monotonic time a probe's budget is measured on.
     fn now(&self) -> Instant {
         Instant::now()
