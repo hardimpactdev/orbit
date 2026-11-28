@@ -57,149 +57,154 @@ impl Run for Families {
         }
         self.0.target_exists(target.as_str())
     }
-    #[expect(clippy::too_many_lines, clippy::match_same_arms, reason = "one arm per action, so the dispatcher fails to build when an action is added and an added action is one sorted line")]
+    #[expect(clippy::match_same_arms, reason = "one line per action, so an added action is one inserted line")]
     fn run(&self, order: &VerifiedOrder) -> Outcome {
+        // One line per action in wire-name order, each to its own primitive (docs/reference/executor.md#where-a-new-action-goes).
         match order.action() {
-            Action::Sleep => {
-                let started = std::time::Instant::now();
-                let target = order.target().as_str();
-                let checked = if order.power_check() == PowerCheck::Route {
-                    self.0.require_sleep_route(target)
-                } else {
-                    Ok(())
-                };
-                match checked.and_then(|()| self.0.sleep(target, order.operation().as_str())) {
-                    Ok(receipt) => {
-                        // This includes receipt and marker fsync, which cannot time their own publication.
-                        log(&format!(
-                            "power sleep {} completed: total_us={} reclaim_us={}",
-                            order.operation(),
-                            started.elapsed().as_micros(),
-                            receipt.reclaim_us
-                        ));
-                        Outcome::Slept {
-                            receipt: serde_json::json!(receipt),
-                        }
-                    }
-                    Err(error) => {
-                        log(&format!("power sleep failed: {error}"));
-                        Outcome::failed(match error.to_string().as_str() {
-                            code @ ("instance.container_frozen_unmanaged"
-                                | orbit_executor_power::SLEEP_INCOMPLETE
-                                | orbit_executor_power::ROUTE_UNREADY
-                                | orbit_executor_power::READERS_BUSY) => code,
-                            _ => "instance.container_freeze_failed",
-                        })
-                    }
-                }
-            }
-            Action::Wake => {
-                let started = std::time::Instant::now();
-                let probe = match order.power_check() {
-                    PowerCheck::NoWeb => orbit_executor_power::WebProbe::NotConfigured,
-                    PowerCheck::Resume => orbit_executor_power::WebProbe::Lifecycle,
-                    _ => orbit_executor_power::WebProbe::Required,
-                };
-                match self
-                    .0
-                    .wake(order.target().as_str(), probe, ready_bound(order.input()))
-                {
-                    Ok(receipt) => {
-                        log(&format!(
-                            "power wake {} {}: total_us={} restore_us={} pages_read={} pages_failed={}",
-                            order.operation(),
-                            receipt.restore,
-                            started.elapsed().as_micros(),
-                            receipt.restore_us,
-                            receipt.pages_read,
-                            receipt.pages_failed
-                        ));
-                        match receipt.reason {
-                            // The container runs again either way; `partial` says its memory did not all come back first.
-                            Some(reason) => Outcome::Partial {
-                                code: format!("instance.restore_{reason}"),
-                            },
-                            None => Outcome::Done,
-                        }
-                    }
-                    Err(error) => {
-                        log(&format!("power wake failed: {error}"));
-                        let code = error.to_string();
-                        Outcome::failed(if WAKE_CODES.contains(&code.as_str()) {
-                            code
-                        } else {
-                            "instance.container_start_failed".to_owned()
-                        })
-                    }
-                }
-            }
-            Action::Discard => match self.0.discard_stopped(order.target().as_str()) {
-                Ok(()) => Outcome::Done,
-                Err(error) => Outcome::failed(if error.to_string() == orbit_executor_power::READERS_BUSY {
-                    orbit_executor_power::READERS_BUSY
-                } else {
-                    "instance.power_discard_failed"
-                }),
-            },
-            Action::UfwEnsureRule => match orbit_executor_firewall::ensure_rule(&orbit_executor_firewall::NodeUfw, order.input()) {
-                Ok(changes) => Outcome::Applied { changes },
-                Err(failure) => {
-                    log(&format!("ufw.ensure_rule {} failed: {} {}", order.operation(), failure.code, failure.detail));
-                    Outcome::failed(failure.code)
-                }
-            },
-            // The arms with their own body come first; every other action is one sorted line.
-            Action::AccountEnsure => host(order),
-            Action::AccountRead => host_read(order),
-            Action::CaTrustEnsure => host(order),
-            Action::ConfigApply => host(order),
-            Action::ConnPairingIssue => conn(order),
-            Action::ConnProjectEnsure => conn(order),
-            Action::ConnSessionIssue => conn(order),
+            Action::AccountEnsure => host(order, orbit_executor_host::account_ensure, applied),
+            Action::AccountRead => host(order, orbit_executor_host::account_read, json),
+            Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
+            Action::ConfigApply => host(order, orbit_executor_host::config_apply, applied),
+            Action::ConnPairingIssue => host(order, orbit_executor_host::pairing_issue, json),
+            Action::ConnProjectEnsure => host(order, orbit_executor_host::project_ensure, applied),
+            Action::ConnSessionIssue => host(order, orbit_executor_host::session_issue, json),
+            Action::Discard => self.discard(order),
             Action::DnsPublishRecords => dns(order),
-            Action::DotenvEnsure => host(order),
-            Action::FileEnsure => host(order),
-            Action::FileRead => host_read(order),
-            Action::GitCheckout => git(order),
-            Action::GitFetch => git(order),
-            Action::GitRefEnsure => git(order),
-            Action::GitWorktreeRead => git(order),
-            Action::HttpProbe => host(order),
-            Action::IncusAclEnsure => incus(order),
-            Action::IncusDeviceEnsure => incus(order),
-            Action::IncusInstanceEnsure => incus(order),
-            Action::IncusVolumeEnsure => incus(order),
-            Action::InstanceCheckout => instance(order),
-            Action::InstanceClearBase => instance(order),
-            Action::InstanceClone => instance(order),
-            Action::InstanceClubKey => instance(order),
-            Action::InstanceCopyVolume => instance(order),
+            Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
+            Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
+            Action::FileRead => host(order, orbit_executor_host::file_read, json),
+            Action::GitCheckout => git(order, orbit_executor_git::checkout),
+            Action::GitFetch => git(order, orbit_executor_git::fetch),
+            Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),
+            Action::GitWorktreeRead => git(order, orbit_executor_git::worktree_read),
+            Action::HttpProbe => host(order, orbit_executor_host::probe, applied),
+            Action::IncusAclEnsure => incus(order, orbit_executor_incus::acl_ensure),
+            Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
+            Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
+            Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
+            Action::InstanceCheckout => instance(order, orbit_executor_instance::checkout, output),
+            Action::InstanceClearBase => instance(order, orbit_executor_instance::clear_base, output),
+            Action::InstanceClone => instance(order, orbit_executor_instance::clone, output),
+            Action::InstanceClubKey => instance(order, orbit_executor_instance::club_key, output),
+            Action::InstanceCopyVolume => instance(order, orbit_executor_instance::copy_volume, output),
             Action::InstanceDestroy => self.destroy(order),
-            Action::InstanceFetchBranch => instance(order),
-            Action::InstanceFleetReady => instance(order),
-            Action::InstanceNames => instance(order),
-            Action::InstancePrepare => instance(order),
-            Action::InstanceSpareVolume => instance(order),
-            Action::InstanceStart => instance(order),
-            Action::InstanceStop => instance(order),
-            Action::InstanceSyncBase => instance(order),
-            Action::InstanceT3 => instance(order),
+            Action::InstanceFetchBranch => instance(order, orbit_executor_instance::fetch_branch, output),
+            Action::InstanceFleetReady => instance(order, orbit_executor_instance::fleet_ready, output),
+            Action::InstanceNames => instance(order, orbit_executor_instance::names, output),
+            Action::InstancePrepare => instance(order, orbit_executor_instance::prepare, output),
+            Action::InstanceSpareVolume => instance(order, orbit_executor_instance::spare_volume, output),
+            Action::InstanceStart => instance(order, orbit_executor_instance::start, applied),
+            Action::InstanceStop => instance(order, orbit_executor_instance::stop, applied),
+            Action::InstanceSyncBase => instance(order, orbit_executor_instance::sync_base, output),
+            Action::InstanceT3 => instance(order, orbit_executor_instance::t3, output),
             Action::InstanceWorkRead => work_read(order),
-            Action::PosixAclEnsure => acl_ensure(order),
+            Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::ProcessEnsureState => process(order),
             Action::ProcessReadInstance => process(order),
             Action::ProcessRestart => process(order),
             Action::ProofNoop => Outcome::Done,
-            Action::RoutePublishSite => route(order),
-            Action::RouteWithdrawSite => route(order),
+            Action::RoutePublishSite => route(order, orbit_executor_route::publish_site, applied),
+            Action::RouteWithdrawSite => route(order, orbit_executor_route::withdraw_site, applied),
             Action::ScheduleEnsureTimer => process(order),
-            Action::SystemdUnitEnsure => host(order),
-            Action::TlsEnsureCsr => route(order),
+            Action::Sleep => self.sleep(order),
+            Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure, applied),
+            Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
+            Action::UfwEnsureRule => ufw(order),
+            Action::Wake => self.wake(order),
         }
     }
 }
 
 impl Families {
+    /// Hibernates the whole container, after the route check an order asks for.
+    fn sleep(&self, order: &VerifiedOrder) -> Outcome {
+        let started = std::time::Instant::now();
+        let target = order.target().as_str();
+        let checked = if order.power_check() == PowerCheck::Route {
+            self.0.require_sleep_route(target)
+        } else {
+            Ok(())
+        };
+        match checked.and_then(|()| self.0.sleep(target, order.operation().as_str())) {
+            Ok(receipt) => {
+                // This includes receipt and marker fsync, which cannot time their own publication.
+                log(&format!(
+                    "power sleep {} completed: total_us={} reclaim_us={}",
+                    order.operation(),
+                    started.elapsed().as_micros(),
+                    receipt.reclaim_us
+                ));
+                Outcome::Slept {
+                    receipt: serde_json::json!(receipt),
+                }
+            }
+            Err(error) => {
+                log(&format!("power sleep failed: {error}"));
+                Outcome::failed(match error.to_string().as_str() {
+                    code @ ("instance.container_frozen_unmanaged"
+                        | orbit_executor_power::SLEEP_INCOMPLETE
+                        | orbit_executor_power::ROUTE_UNREADY
+                        | orbit_executor_power::READERS_BUSY) => code,
+                    _ => "instance.container_freeze_failed",
+                })
+            }
+        }
+    }
+
+    /// Restores and resumes a sleeping container, with the web probe the order asks for.
+    fn wake(&self, order: &VerifiedOrder) -> Outcome {
+        let started = std::time::Instant::now();
+        let probe = match order.power_check() {
+            PowerCheck::NoWeb => orbit_executor_power::WebProbe::NotConfigured,
+            PowerCheck::Resume => orbit_executor_power::WebProbe::Lifecycle,
+            _ => orbit_executor_power::WebProbe::Required,
+        };
+        match self
+            .0
+            .wake(order.target().as_str(), probe, ready_bound(order.input()))
+        {
+            Ok(receipt) => {
+                log(&format!(
+                    "power wake {} {}: total_us={} restore_us={} pages_read={} pages_failed={}",
+                    order.operation(),
+                    receipt.restore,
+                    started.elapsed().as_micros(),
+                    receipt.restore_us,
+                    receipt.pages_read,
+                    receipt.pages_failed
+                ));
+                match receipt.reason {
+                    // The container runs again either way; `partial` says its memory did not all come back first.
+                    Some(reason) => Outcome::Partial {
+                        code: format!("instance.restore_{reason}"),
+                    },
+                    None => Outcome::Done,
+                }
+            }
+            Err(error) => {
+                log(&format!("power wake failed: {error}"));
+                let code = error.to_string();
+                Outcome::failed(if WAKE_CODES.contains(&code.as_str()) {
+                    code
+                } else {
+                    "instance.container_start_failed".to_owned()
+                })
+            }
+        }
+    }
+
+    /// Drops a stopped or replaced container's prepared state.
+    fn discard(&self, order: &VerifiedOrder) -> Outcome {
+        match self.0.discard_stopped(order.target().as_str()) {
+            Ok(()) => Outcome::Done,
+            Err(error) => Outcome::failed(if error.to_string() == orbit_executor_power::READERS_BUSY {
+                orbit_executor_power::READERS_BUSY
+            } else {
+                "instance.power_discard_failed"
+            }),
+        }
+    }
+
     fn destroy(&self, order: &VerifiedOrder) -> Outcome {
         let system = orbit_executor_instance::NodeSystem::new(bus::BLOBS_PATH);
         let id = order.target().as_str();
@@ -368,19 +373,47 @@ fn serve() -> Result<(), String> {
     Ok(())
 }
 
+/// `ufw.ensure_rule`: one ufw rule converged. A failure's code goes to the Gateway, its detail only to the log.
+fn ufw(order: &VerifiedOrder) -> Outcome {
+        match orbit_executor_firewall::ensure_rule(&orbit_executor_firewall::NodeUfw, order.input()) {
+            Ok(changes) => Outcome::Applied { changes },
+            Err(failure) => {
+                log(&format!("ufw.ensure_rule {} failed: {} {}", order.operation(), failure.code, failure.detail));
+                Outcome::failed(failure.code)
+            }
+        }
+}
+
+/// A primitive's count of changes as its answer.
+fn applied(changes: u32) -> Outcome {
+    Outcome::Applied { changes }
+}
+
+/// A primitive's text as its answer.
+fn output(stdout: String) -> Outcome {
+    Outcome::Output { stdout }
+}
+
+/// A primitive's typed answer as JSON in the receipt's output.
+fn json<T: serde::Serialize>(answer: T) -> Outcome {
+    Outcome::Output { stdout: serde_json::json!(answer).to_string() }
+}
+
 /// The route family (ADR 0271): a leaf's certificate request, one Node's part of a Route, or its withdrawal. A failure's code goes to the
 /// Gateway, its detail only to the log.
-fn route(order: &VerifiedOrder) -> Outcome {
+fn route<T>(
+    order: &VerifiedOrder,
+    primitive: fn(&orbit_executor_route::NodeSystem, &serde_json::Value) -> Result<T, orbit_executor_route::Failure>,
+    answer: fn(T) -> Outcome,
+) -> Outcome {
     let system = orbit_executor_route::NodeSystem::new(bus::BLOBS_PATH);
-    let result = match order.action() {
-        Action::TlsEnsureCsr => orbit_executor_route::ensure_csr(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::RouteWithdrawSite => orbit_executor_route::withdraw_site(&system, order.input()).map(|changes| Outcome::Applied { changes }),
-        _ => orbit_executor_route::publish_site(&system, order.input()).map(|changes| Outcome::Applied { changes }),
-    };
-    result.unwrap_or_else(|failure| {
-        log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
-        Outcome::failed(failure.code)
-    })
+    primitive(&system, order.input()).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        answer,
+    )
 }
 
 /// The dns family (ADR 0271): a VPN Node's private DNS records. A failure's code goes to the Gateway, its detail only to
@@ -397,109 +430,48 @@ fn dns(order: &VerifiedOrder) -> Outcome {
 }
 
 /// The host family (ADR 0271 N3): one host resource per order, every path, name, lock and digest from the input. A failure's
-/// code goes to the Gateway, its detail only to the log.
-fn host(order: &VerifiedOrder) -> Outcome {
+/// code goes to the Gateway, its detail only to the log. A Conn Server issue's token or code is sealed to the Gateway, and its
+/// failure's detail never holds a server answer's body.
+fn host<T>(
+    order: &VerifiedOrder,
+    primitive: fn(&orbit_executor_host::NodeSystem, &serde_json::Value) -> Result<T, orbit_executor_host::Failure>,
+    answer: fn(T) -> Outcome,
+) -> Outcome {
     let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
-    let primitive: fn(&orbit_executor_host::NodeSystem, &serde_json::Value) -> Result<u32, orbit_executor_host::Failure> = match order.action() {
-        Action::AccountEnsure => orbit_executor_host::account_ensure,
-        Action::CaTrustEnsure => orbit_executor_host::trust_ensure,
-        Action::ConfigApply => orbit_executor_host::config_apply,
-        Action::DotenvEnsure => orbit_executor_host::dotenv_ensure,
-        Action::FileEnsure => orbit_executor_host::file_ensure,
-        Action::SystemdUnitEnsure => orbit_executor_host::unit_ensure,
-        _ => orbit_executor_host::probe,
-    };
     primitive(&system, order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
             Outcome::failed(failure.code)
         },
-        |changes| Outcome::Applied { changes },
+        answer,
     )
-}
-
-/// The Conn Server primitives of the host family. `conn.project.ensure` answers its changes; the two issues answer their
-/// item as JSON in the receipt's output, its token or code sealed to the Gateway. A failure logs its code and a detail that
-/// never holds a server answer's body.
-fn conn(order: &VerifiedOrder) -> Outcome {
-    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
-    let outcome = match order.action() {
-        Action::ConnProjectEnsure => orbit_executor_host::project_ensure(&system, order.input()).map(|changes| Outcome::Applied { changes }),
-        Action::ConnSessionIssue => orbit_executor_host::session_issue(&system, order.input())
-            .map(|session| Outcome::Output { stdout: serde_json::json!(session).to_string() }),
-        _ => orbit_executor_host::pairing_issue(&system, order.input()).map(|link| Outcome::Output { stdout: serde_json::json!(link).to_string() }),
-    };
-    outcome.unwrap_or_else(|failure| {
-        log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
-        Outcome::failed(failure.code)
-    })
 }
 
 /// The incus family (ADR 0271 N3): one Incus resource per order through the Incus API, every name from the input. A
 /// failure's code goes to the Gateway, its detail only to the log.
-fn incus(order: &VerifiedOrder) -> Outcome {
-    let primitive: fn(&serde_json::Value) -> Result<u32, orbit_executor_incus::Failure> = match order.action() {
-        Action::IncusAclEnsure => orbit_executor_incus::acl_ensure,
-        Action::IncusDeviceEnsure => orbit_executor_incus::device_ensure,
-        Action::IncusVolumeEnsure => orbit_executor_incus::volume_ensure,
-        _ => orbit_executor_incus::instance_ensure,
-    };
+fn incus(order: &VerifiedOrder, primitive: fn(&serde_json::Value) -> Result<u32, orbit_executor_incus::Failure>) -> Outcome {
     primitive(order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
             Outcome::failed(failure.code)
         },
-        |changes| Outcome::Applied { changes },
-    )
-}
-
-/// `posix.acl.ensure` of the host family: the paths it changed and the paths a tree walk left out, as JSON in the receipt's
-/// output (`{changes, skipped_mounts, skipped_hard_links}`).
-fn acl_ensure(order: &VerifiedOrder) -> Outcome {
-    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
-    orbit_executor_host::acl_ensure(&system, order.input()).map_or_else(
-        |failure| {
-            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
-            Outcome::failed(failure.code)
-        },
-        |acl| Outcome::Output { stdout: serde_json::json!(acl).to_string() },
+        applied,
     )
 }
 
 /// The git family (ADR 0271 N3): one repository, work tree or ref per order, every path, ref and URL from the input. Each
 /// answers its JSON in the receipt's output; a failure's code goes to the Gateway, its detail only to the log.
-fn git(order: &VerifiedOrder) -> Outcome {
+fn git<T: serde::Serialize>(
+    order: &VerifiedOrder,
+    primitive: fn(&orbit_executor_git::NodeSystem, &serde_json::Value) -> Result<T, orbit_executor_git::Failure>,
+) -> Outcome {
     let system = orbit_executor_git::NodeSystem::new(bus::BLOBS_PATH);
-    let input = order.input();
-    let answer = match order.action() {
-        Action::GitCheckout => orbit_executor_git::checkout(&system, input).map(|checked| serde_json::json!(checked)),
-        Action::GitFetch => orbit_executor_git::fetch(&system, input).map(|fetched| serde_json::json!(fetched)),
-        Action::GitRefEnsure => orbit_executor_git::ref_ensure(&system, input).map(|ensured| serde_json::json!(ensured)),
-        _ => orbit_executor_git::worktree_read(&system, input).map(|read| serde_json::json!(read)),
-    };
-    answer.map_or_else(
+    primitive(&system, order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
             Outcome::failed(failure.code)
         },
-        |answer| Outcome::Output { stdout: answer.to_string() },
-    )
-}
-
-/// `file.read` and `account.read` of the host family: what one path or one account holds, as JSON in the receipt's output.
-/// They change nothing.
-fn host_read(order: &VerifiedOrder) -> Outcome {
-    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
-    let read = match order.action() {
-        Action::AccountRead => orbit_executor_host::account_read(&system, order.input()).map(|account| serde_json::json!(account)),
-        _ => orbit_executor_host::file_read(&system, order.input()).map(|read| serde_json::json!(read)),
-    };
-    read.map_or_else(
-        |failure| {
-            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
-            Outcome::failed(failure.code)
-        },
-        |read| Outcome::Output { stdout: read.to_string() },
+        json,
     )
 }
 
@@ -529,15 +501,14 @@ fn process_on(system: &impl orbit_executor_process::System, order: &VerifiedOrde
         log(&format!("{} {} failed: its target is not the slot of the resource it names", order.action(), order.operation()));
         return Outcome::failed(if order.action() == Action::ScheduleEnsureTimer { "schedule.input_invalid" } else { "process.input_invalid" });
     }
+    // The order's Operation step keys a restart's attempt, so a replay of this order finds it and a new Operation does not.
+    let attempt = order.operation().as_str().replace(':', "-");
     let result = match order.action() {
-        Action::ScheduleEnsureTimer => orbit_executor_process::ensure_timer(system, order.input())
-            .map(|timer| Outcome::Output { stdout: serde_json::json!(timer).to_string() }),
-        Action::ProcessReadInstance => orbit_executor_process::read_instance(system, order.input())
-            .map(|read| Outcome::Output { stdout: serde_json::json!(read).to_string() }),
-        // The order's Operation step keys its attempt, so a replay of this order finds it and a new Operation does not.
-        Action::ProcessRestart => orbit_executor_process::restart(system, &order.operation().as_str().replace(':', "-"), order.input())
-            .map(|restart| Outcome::Output { stdout: serde_json::json!(restart).to_string() }),
-        _ => orbit_executor_process::ensure_state(system, order.input()).map(|changes| Outcome::Applied { changes }),
+        Action::ProcessEnsureState => orbit_executor_process::ensure_state(system, order.input()).map(applied),
+        Action::ProcessReadInstance => orbit_executor_process::read_instance(system, order.input()).map(json),
+        Action::ProcessRestart => orbit_executor_process::restart(system, &attempt, order.input()).map(json),
+        Action::ScheduleEnsureTimer => orbit_executor_process::ensure_timer(system, order.input()).map(json),
+        action => unreachable!("{action} is no process action"),
     };
     result.unwrap_or_else(|failure| {
         log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
@@ -570,29 +541,20 @@ fn work_read(order: &VerifiedOrder) -> Outcome {
 
 /// The instance family (ADR 0271): an Instance container made from its default's seed, and its files before its first
 /// start. A failure's code goes to the Gateway, its detail only to the log.
-fn instance(order: &VerifiedOrder) -> Outcome {
+fn instance<T>(
+    order: &VerifiedOrder,
+    primitive: fn(&orbit_executor_instance::NodeSystem, &serde_json::Value) -> Result<T, orbit_executor_instance::Failure>,
+    answer: fn(T) -> Outcome,
+) -> Outcome {
     let system = orbit_executor_instance::NodeSystem::new(bus::BLOBS_PATH);
-    let result = match order.action() {
-        Action::InstanceClone => orbit_executor_instance::clone(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceFetchBranch => orbit_executor_instance::fetch_branch(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceCheckout => orbit_executor_instance::checkout(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceT3 => orbit_executor_instance::t3(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceClubKey => orbit_executor_instance::club_key(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceCopyVolume => orbit_executor_instance::copy_volume(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceStop => orbit_executor_instance::stop(&system, order.input()).map(|changes| Outcome::Applied { changes }),
-        Action::InstanceSpareVolume => orbit_executor_instance::spare_volume(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceFleetReady => orbit_executor_instance::fleet_ready(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceNames => orbit_executor_instance::names(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstancePrepare => orbit_executor_instance::prepare(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceSyncBase => orbit_executor_instance::sync_base(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        Action::InstanceClearBase => orbit_executor_instance::clear_base(&system, order.input()).map(|stdout| Outcome::Output { stdout }),
-        _ => orbit_executor_instance::start(&system, order.input()).map(|changes| Outcome::Applied { changes }),
-    };
-    result.unwrap_or_else(|failure| {
-        log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
-        // A fenced step's failure keeps a redacted, bounded diagnostic with its journaled result, as a signed removal does.
-        if order.action().receipt_fenced() { destroy_failure(failure.code, &failure.detail) } else { Outcome::failed(failure.code) }
-    })
+    primitive(&system, order.input()).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            // A fenced step's failure keeps a redacted, bounded diagnostic with its journaled result, as a signed removal does.
+            if order.action().receipt_fenced() { destroy_failure(failure.code, &failure.detail) } else { Outcome::failed(failure.code) }
+        },
+        answer,
+    )
 }
 
 #[cfg(test)]

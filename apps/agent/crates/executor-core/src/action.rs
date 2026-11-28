@@ -373,12 +373,46 @@ mod tests {
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));
     }
 
+    /// The `actions!` table's rows as this file spells them: (variant, name, family, target, flag).
+    fn table_rows() -> Vec<[String; 5]> {
+        let source = include_str!("action.rs");
+        let start = source.find("\nactions! {\n").expect("the actions! table");
+        let table = &source[start + "\nactions! {\n".len()..];
+        let table = &table[..table.find("\n}\n").expect("the table's end")];
+        table
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("///"))
+            .map(|line| {
+                let (variant, rest) = line.strip_prefix("    ").and_then(|line| line.split_once(" = \"")).expect(line);
+                let (name, rest) = rest.split_once("\", ").expect(line);
+                let mut cells = rest.strip_suffix(';').expect(line).split(", ");
+                let family = cells.next().expect(line);
+                let target = cells.next().expect(line);
+                let flag = cells.next().unwrap_or("");
+                assert!(cells.next().is_none(), "{line}");
+                [variant, name, family, target, flag].map(str::to_owned)
+            })
+            .collect()
+    }
+
     #[test]
-    fn all_lists_each_action_once_in_enum_order_and_each_name_parses_back() {
-        // The enum is sorted, so `ALL` in enum order is sorted too: an added action is one inserted line in each list.
-        assert!(Action::ALL.windows(2).all(|pair| pair[0] < pair[1]), "ALL follows the enum's sorted order");
-        for action in Action::ALL {
-            assert_eq!(action.name().parse(), Ok(*action), "{action}");
+    fn every_generated_list_matches_the_table_rows() {
+        let rows = table_rows();
+        // `ALL` holds each row's action once, in the table's order, which is wire-name order.
+        let all: Vec<String> = Action::ALL.iter().map(|action| format!("{action:?}")).collect();
+        let variants: Vec<String> = rows.iter().map(|row| row[0].clone()).collect();
+        assert_eq!(all, variants, "ALL lists the table's rows");
+        assert!(rows.windows(2).all(|pair| pair[0][1] < pair[1][1]), "the table is in wire-name order");
+        for [variant, name, family, target, flag] in &rows {
+            let action: Action = name.parse().expect(name);
+            assert_eq!(format!("{action:?}"), *variant, "{name} parses to its row's action");
+            assert_eq!(action.name(), name, "{variant}");
+            assert_eq!(action.to_string(), *name, "{variant}");
+            assert_eq!(format!("{:?}", action.family()), *family, "{variant}");
+            assert_eq!(format!("{:?}", action.target_kind()), *target, "{variant}");
+            assert_eq!(action.receipt_fenced(), flag == "fenced", "{variant}");
+            assert_eq!(action.read_only(), flag == "read_only", "{variant}");
+            assert_eq!(action.issues_once(), flag == "issues_once", "{variant}");
         }
     }
 

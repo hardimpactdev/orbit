@@ -266,6 +266,10 @@ impl orbit_executor_core::executor::Run for Runner {
         order: &orbit_executor_core::order::VerifiedOrder,
     ) -> orbit_executor_core::journal::Outcome {
         match order.action() {
+            orbit_executor_core::action::Action::Discard => self
+                .power
+                .discard(order.target().as_str())
+                .expect("discard"),
             orbit_executor_core::action::Action::Sleep => {
                 self.power
                     .sleep_with(
@@ -275,10 +279,6 @@ impl orbit_executor_core::executor::Run for Runner {
                     )
                     .expect("power sleep");
             }
-            orbit_executor_core::action::Action::Discard => self
-                .power
-                .discard(order.target().as_str())
-                .expect("discard"),
             orbit_executor_core::action::Action::Wake => {
                 self.power
                     .wake_with(self.api.as_ref(), order.target().as_str())
