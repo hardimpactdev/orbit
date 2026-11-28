@@ -397,9 +397,29 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
     private static function dnsInput(Operation $operation, int $index, ?EngineRun $run): array
     {
         $row = RouteExecutionProof::objects(self::plan($operation)['dns'])[$index] ?? throw new LogicException("No DNS row {$index}.");
-        $guard = self::guard($operation, ValidatedData::integer($row['node_id']));
-        $file = static function (string $path, string $content, string $file, string $admitted) use ($run, $index, $guard): array {
-            $read = $run === null ? null : self::read($run, "dnsread-{$index}-{$file}");
+
+        return self::guardedDns($operation->id, "dns-{$index}", $row, self::guard($operation, ValidatedData::integer($row['node_id'])),
+            $run === null ? null : self::read($run, "dnsread-{$index}-records"), $run === null ? null : self::read($run, "dnsread-{$index}-catalog"));
+    }
+
+    /**
+     * The `config.apply` of a VPN Node's records and catalog under the DNS lock, shared by every engine Route write that moves
+     * private DNS (route.destroy, route.update): each file guarded by the digest the Gateway rendered from at admission (`$guard`,
+     * RouteFileGuards::capture), unless its read (`file.read`, as [self::read] parses it) found the desired bytes, or, for the
+     * catalog, the admitted state in Swamp's or the canonical serialization; a link the read found was removed first, so that file
+     * takes no guard. Without reads it renders the order only to measure it.
+     *
+     * @param  array<string, mixed>  $row  The rendered records and catalog.
+     * @param  array<string, mixed>  $guard
+     * @param  array{kind: string, sha256: ?string}|null  $records
+     * @param  array{kind: string, sha256: ?string}|null  $catalog
+     * @return array<string, mixed>
+     */
+    public static function guardedDns(int $operationId, string $step, array $row, array $guard, ?array $records, ?array $catalog): array
+    {
+        $reads = ['records' => $records, 'catalog' => $catalog];
+        $file = static function (string $path, string $content, string $file, string $admitted) use ($reads, $guard): array {
+            $read = $reads[$file];
             $from = match (true) {
                 $read === null => self::digest($guard, $admitted),
                 $read['kind'] === 'link' => null,
@@ -412,7 +432,7 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
             return ['path' => $path, 'content' => ['blob' => ['content' => $content]], 'from_sha256' => $from, 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']];
         };
 
-        return ['lock' => self::DnsLock, 'recovery_dir' => self::Recovery."/operation-{$operation->id}/dns-{$index}",
+        return ['lock' => self::DnsLock, 'recovery_dir' => self::Recovery."/operation-{$operationId}/{$step}",
             'files' => [$file(self::Records, ValidatedData::string($row['records']), 'records', 'records'),
                 $file(self::Catalog, ValidatedData::string($row['catalog']), 'catalog', 'catalog_file')],
             'validators' => [['kind' => 'dnsmasq', 'conf_file' => '/etc/dnsmasq.conf', 'conf_dir' => '/etc/dnsmasq.d', 'skip_suffixes' => ['.dpkg-dist', '.dpkg-old', '.dpkg-new']]],
@@ -693,7 +713,7 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
      *
      * @return array{kind: string, sha256: ?string}
      */
-    private static function read(EngineRun $run, string $step): array
+    public static function read(EngineRun $run, string $step): array
     {
         $read = json_decode((string) $run->output($step), true);
         if (! is_array($read) || ! in_array($read['state'] ?? null, ['absent', 'present'], true)) {

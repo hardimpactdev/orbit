@@ -45,7 +45,7 @@ function updateAdmissionIntent(int $site = 3, array $phase = []): array
 
     return ['route_id' => 9, 'result_route_id' => 10, 'mode' => 'replace_domain', 'effectful' => true, 'public_activated' => false,
         'before' => ['publication' => 'private'], 'selected' => ['publication' => 'private', 'web_root' => null],
-        'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('b', 64)]],
+        'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('b', 64), 'catalog_file' => str_repeat('c', 64)]],
         'plan' => ['leaves' => [$leaf], 'leaf_indexes' => [0], 'nodes' => [(string) $site => ['account' => 'orbit']], 'probes' => [], 'ingress' => [], 'ingress_ports' => [],
             'dns' => [['node_id' => 1, 'records' => "address=/new.orbit/10.44.0.{$site}\n", 'catalog' => "{}\n"]], 'grace' => [['seconds' => 31]],
             'publish' => $lists("old.orbit {\n}\nnew.orbit {\n}\n", [0]), 'app_url' => [...$lists('', []), 'caddy' => []],
@@ -129,10 +129,21 @@ it('keeps a domain change on Swamp when one production or Node condition fails',
 
         return updateAdmissionOperation(updateAdmissionIntent());
     }],
-    'a VPN Node without the guarded DNS input' => [function () {
-        updateAdmissionBus(features: ['tls.csr_input']);
+    'a VPN Node without the host primitives' => [function () {
+        // An executor before the primitives on the VPN Node alone: the DNS step's reads and write need them there.
+        $bus = Mockery::mock(MachineBus::class);
+        $bus->shouldReceive('nodeActions')->andReturnUsing(static fn (int $node): array => $node === 1 ? ['tls.ensure_csr', 'dns.publish_records']
+            : ['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'http.probe']);
+        $bus->shouldReceive('nodeFeatures')->andReturn(['tls.csr_input', 'dns.guarded_records']);
+        app()->instance(MachineBus::class, $bus);
 
         return updateAdmissionOperation(updateAdmissionIntent());
+    }],
+    'a DNS move without the captured catalog bytes' => [function () {
+        $intent = updateAdmissionIntent();
+        unset($intent['dns_guards'][1]['catalog_file']);
+
+        return updateAdmissionOperation($intent);
     }],
     'a Node without http.probe' => [function () {
         updateAdmissionBus(['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'dns.publish_records']);
