@@ -127,6 +127,9 @@ pub enum Action {
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure,
+    /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
+    /// N3). Read-only. Its target is the Node, because the instance may not exist.
+    IncusInstanceRead,
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusAclEnsure,
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
@@ -154,7 +157,7 @@ pub enum TargetKind {
 
 impl Action {
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -199,6 +202,7 @@ impl Action {
         Self::GitRefEnsure,
         Self::GitWorktreeRead,
         Self::IncusInstanceEnsure,
+        Self::IncusInstanceRead,
         Self::IncusAclEnsure,
         Self::IncusDeviceEnsure,
         Self::IncusVolumeEnsure,
@@ -248,13 +252,13 @@ impl Action {
             | Self::ConnProjectEnsure
             | Self::ConnPairingIssue => Family::Host,
             Self::GitFetch | Self::GitCheckout | Self::GitRefEnsure | Self::GitWorktreeRead => Family::Git,
-            Self::IncusInstanceEnsure | Self::IncusAclEnsure | Self::IncusDeviceEnsure | Self::IncusVolumeEnsure => Family::Incus,
+            Self::IncusInstanceEnsure | Self::IncusInstanceRead | Self::IncusAclEnsure | Self::IncusDeviceEnsure | Self::IncusVolumeEnsure => Family::Incus,
         }
     }
 
     /// Whether the action changes nothing: it runs outside the journal and the target lock, and a repeat is a fresh read.
     pub fn read_only(self) -> bool {
-        matches!(self, Self::InstanceWorkRead | Self::HttpProbe | Self::FileRead | Self::AccountRead | Self::GitWorktreeRead)
+        matches!(self, Self::InstanceWorkRead | Self::HttpProbe | Self::FileRead | Self::AccountRead | Self::GitWorktreeRead | Self::IncusInstanceRead)
     }
 
     /// Whether the action makes one new item per order, such as a session: crash recovery never runs it again.
@@ -297,6 +301,7 @@ impl Action {
             | Self::GitRefEnsure
             | Self::GitWorktreeRead
             | Self::IncusInstanceEnsure
+            | Self::IncusInstanceRead
             | Self::IncusAclEnsure
             | Self::IncusDeviceEnsure
             | Self::IncusVolumeEnsure
@@ -401,6 +406,7 @@ impl Action {
             Self::GitRefEnsure => "git.ref.ensure",
             Self::GitWorktreeRead => "git.worktree.read",
             Self::IncusInstanceEnsure => "incus.instance.ensure",
+            Self::IncusInstanceRead => "incus.instance.read",
             Self::IncusAclEnsure => "incus.acl.ensure",
             Self::IncusDeviceEnsure => "incus.device.ensure",
             Self::IncusVolumeEnsure => "incus.volume.ensure",
@@ -466,6 +472,7 @@ impl FromStr for Action {
             "git.ref.ensure" => Ok(Self::GitRefEnsure),
             "git.worktree.read" => Ok(Self::GitWorktreeRead),
             "incus.instance.ensure" => Ok(Self::IncusInstanceEnsure),
+            "incus.instance.read" => Ok(Self::IncusInstanceRead),
             "incus.acl.ensure" => Ok(Self::IncusAclEnsure),
             "incus.device.ensure" => Ok(Self::IncusDeviceEnsure),
             "incus.volume.ensure" => Ok(Self::IncusVolumeEnsure),

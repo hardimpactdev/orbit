@@ -173,10 +173,11 @@
         - name: Verify the client can read the canary thread
           when: intent.probe_thread | default(false)
           ansible.builtin.script:
-            cmd: 'files/conn-server-probe.py {{ (server.path + "/conn-server") | quote }} {{ server.port | int }}'
+            cmd: 'files/conn-server-probe.py {{ (server.path + "/conn-server") | quote }} {{ server.port | int }} {{ server.user | quote }}'
             executable: python3
+          # Root runs the probe, which reads the thread as the Conn Server user itself. Becoming that unprivileged user here would
+          # need setfacl on the Node for Ansible's temporary files, and Linux canaries need not have the acl package.
           become: true
-          become_user: "{{ server.user }}"
           register: conn_thread_probe
           ignore_unreachable: true
           no_log: true
