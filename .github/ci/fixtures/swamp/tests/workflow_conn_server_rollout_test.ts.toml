@@ -34,6 +34,7 @@ cases = [
   "over ssh, a Mac dry run whose first three modules each take 15 s to start still reaches checked",
   "a run with more Nodes than its deadline covers is refused before any Node is reached",
   "a Linux Node set up before this rollout, with no releases folder, gets the folder and is updated; a dry run makes none",
+  "a Linux release belongs to the releases owner, not the Conn Server user",
   "an existing release folder fails with backup_exists, and a releases folder that cannot be made fails with its own cause",
   "the release canary reads its thread before keeping the update and rolls back a wrong thread",
   "a Linux canary reads its thread as the Conn Server user before keeping the update",
@@ -41,7 +42,7 @@ cases = [
   "an SSH reset during the Mac swap or Linux restart restores the original server",
 ]
 file = "swamp/tests/workflow_conn_server_rollout_test.ts"
-cost = 722
+cost = 731
 # Local runs in tasks 6221, 6232, 6236 and 6240: largest case time + 25%, rounded up + 1 s; ESTIMATES until a complete hosted run. CI balances the slices by the recorded case times.
 slices = 4
 inputs = [
@@ -98,6 +99,7 @@ inputs = [
   "a run with more Nodes than its deadline covers is refused before any Node is reached" = 2
   "run as the workflow runs it, over ssh with no connection override, a Mac dry run writes its result from the worker" = 18
   "a Linux Node set up before this rollout, with no releases folder, gets the folder and is updated; a dry run makes none" = 13
+  "a Linux release belongs to the releases owner, not the Conn Server user" = 9 # estimate from the no-releases-folder case
   "an existing release folder fails with backup_exists, and a releases folder that cannot be made fails with its own cause" = 11
   "every module that a Mac Node runs has a task timeout of at least 60 s" = 2
   "over ssh, a Mac dry run whose first three modules each take 15 s to start still reaches checked" = 63
