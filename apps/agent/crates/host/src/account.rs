@@ -5,9 +5,13 @@
 //! `getent` exits 2 both for a user NSS does not hold and for a source that fails without saying so, such as an
 //! `/etc/passwd` it cannot read: it writes nothing to standard error, and glibc's own lookups report the same. So absent
 //! means "not resolvable now", and a flow must refuse on it, never remove or replace anything.
+//!
+//! With `at`, it reads the account files of one Incus instance on the Node instead, `/etc/passwd` and `/etc/group` through
+//! `incus file pull`, and runs nothing inside it ([`crate::at`]). Only these files are its source there.
 
 use serde::{Deserialize, Serialize};
 
+use crate::at::At;
 use crate::{invalid, parse, strings, Failure, System, NAME};
 
 const GETENT: &str = "/usr/bin/getent";
@@ -18,6 +22,7 @@ const MISSING: i32 = 2;
 #[serde(deny_unknown_fields)]
 struct Input {
     user: String,
+    at: Option<At>,
 }
 
 /// What the account database holds for one user name.
@@ -42,23 +47,28 @@ pub enum Account {
     },
 }
 
-/// Reads one account by name: `getent -- passwd <user>`, then `getent -- group <gid>`. Changes nothing.
+/// Reads one account by name: `getent -- passwd <user>`, then `getent -- group <gid>`. With `at`, the line of that name in
+/// the instance's `/etc/passwd`, then the line of its gid in its `/etc/group`. Changes nothing.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for an input other than `{"user": "<name>"}`, and `account.read_failed` for a lookup that fails, times
+/// `host.input_invalid` for an input other than `{"user": "<name>"}` with an optional `at`, and `account.read_failed` for a lookup that fails, times
 /// out or answers a line it cannot parse or that is not UTF-8, and for a primary group NSS cannot resolve: only `getent passwd`
 /// exiting 2 answers absent.
 pub fn account_read(system: &impl System, input: &serde_json::Value) -> Result<Account, Failure> {
-    if !input.is_object() {
+    if !crate::at::objects(input, &[&["at"], &["at", "instance"]]) {
         return Err(invalid("input"));
     }
     let input: Input = parse(input)?;
-    if !NAME.is_match(&input.user) {
+    if !NAME.is_match(&input.user) || input.at.as_ref().is_some_and(|at| !at.valid()) {
         return Err(invalid("user"));
     }
     let failed = |detail: String| Failure::new("account.read_failed", format!("{}: {detail}", input.user));
-    Ok(match user(system, &input.user).map_err(failed)? {
+    let entry = match &input.at {
+        Some(at) => user_in(system, at, &input.user),
+        None => user(system, &input.user),
+    };
+    Ok(match entry.map_err(failed)? {
         None => Account::Absent,
         Some(entry) => Account::Present { user: entry.user, uid: entry.uid, gid: entry.gid, group: entry.group, home: entry.home },
     })
@@ -82,6 +92,24 @@ pub(crate) fn user(system: &impl System, user: &str) -> Result<Option<Entry>, St
     };
     let line = getent(system, "group", &gid.to_string())?.ok_or_else(|| format!("no group {gid}"))?;
     let (group, _) = group(&line).filter(|(_, id)| *id == gid).ok_or_else(|| "an unreadable group entry".to_owned())?;
+    Ok(Some(Entry { user: name, uid, gid, group, home, shell }))
+}
+
+/// The account `user` in the instance's own files; `None` when its `/etc/passwd` holds no line of that name. A missing file,
+/// one that is not UTF-8, a line of the name or of its gid that cannot be parsed, or no group line of its gid fails.
+fn user_in(system: &impl System, at: &At, user: &str) -> Result<Option<Entry>, String> {
+    let file = |path: &str| -> Result<String, String> {
+        let bytes = at.pull(system, path)?.ok_or_else(|| format!("{path} is missing"))?;
+        String::from_utf8(bytes).map_err(|_| format!("{path} holds bytes that are not UTF-8"))
+    };
+    let users = file("/etc/passwd")?;
+    let Some(line) = users.lines().find(|line| line.split(':').next() == Some(user)) else {
+        return Ok(None);
+    };
+    let (name, uid, gid, home, shell) = passwd(line).ok_or_else(|| "an unreadable passwd entry".to_owned())?;
+    let groups = file("/etc/group")?;
+    let line = groups.lines().find(|line| line.split(':').nth(2).and_then(|id| id.parse::<u32>().ok()) == Some(gid)).ok_or_else(|| format!("no group {gid}"))?;
+    let (group, _) = group(line).ok_or_else(|| "an unreadable group entry".to_owned())?;
     Ok(Some(Entry { user: name, uid, gid, group, home, shell }))
 }
 

@@ -39,7 +39,7 @@ final readonly class FleetReleaseAssetResponse
         $sha256 = is_array($data) ? ($data['sha256'] ?? null) : null;
 
         if (
-            ! is_string($platform) || preg_match('/\A[a-z0-9]+-[a-z0-9_]+\z/D', $platform) !== 1
+            ! is_string($platform) || preg_match('/\A[a-z0-9]+(?:-[a-z0-9_]+)+\z/D', $platform) !== 1
             || ! is_string($name) || preg_match('/\A[A-Za-z0-9._-]{1,255}\z/D', $name) !== 1
             || ! is_string($url) || ! str_starts_with($url, 'https://') || strlen($url) > 2048 || preg_match('/[\x00-\x20\x7F]/', $url) === 1
             || ! is_string($sha256) || preg_match('/\A[0-9a-f]{64}\z/D', $sha256) !== 1
