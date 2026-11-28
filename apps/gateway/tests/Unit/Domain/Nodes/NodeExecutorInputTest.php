@@ -105,3 +105,16 @@ it('enables the Docker and Git primitives on app-dev only once the pinned delive
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("dns\nhost\n")
         ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("proof\n");
 });
+
+it('enables only families the agent executor knows, so strict systemd.unit.ensure rides the host family as a reported feature', function () use ($artifacts): void {
+    // The executor refuses to start on an unknown line in its enabled file (Family::parse in executor-core). Strict mode
+    // (#4285) is the `systemd.unit.strict` feature of the host family from agent 0.42.0, gated by admission on the Node's
+    // report, never a family of its own.
+    $known = ['dns', 'docker', 'firewall', 'git', 'host', 'incus', 'instance', 'power', 'process', 'proof', 'route'];
+    $families = array_merge(array_keys(NodeExecutorInput::FamilySince), ...array_values(NodeExecutorInput::RoleFamilies));
+
+    expect(array_values(array_diff(array_unique($families), $known)))->toBe([])
+        ->and(NodeExecutorInput::FamilySince)->not->toHaveKey('systemd.unit.strict')
+        ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.42.0')['enabled'] ?? '')
+        ->toContain("host\n")->not->toContain('strict');
+});
