@@ -1244,7 +1244,7 @@ fn acl_ensure_tree_converges_one_entry_on_every_folder_and_file() {
     let fake = Fake::new();
     let paths = app_tree(&fake);
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"});
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 6, ..Acl::default() }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { tree: true, changes: 6, ..Acl::default() }));
     for path in &paths {
         let search = !["/srv/app/top.txt", "/srv/app/a/b/file"].contains(path);
         assert_eq!(listed(&fake, path, acl::ACCESS).expect("acl")[1], (2, WEB, if search { 5 } else { 4 }), "{path}");
@@ -1378,12 +1378,12 @@ fn acl_ensure_tree_leaves_hard_linked_files_and_keeps_raw_names() {
     fs::write(&raw, "x").expect("non-UTF-8 name");
     fs::write(fake.path("/srv/app/back\\slash"), "x").expect("backslash name");
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r--", "scope": "tree"});
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 8, skipped_hard_links: 1, skipped: vec![Skipped { path: "/srv/app/shared".to_owned(), reason: Reason::HardLink }], ..Acl::default() }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { tree: true, changes: 8, skipped_hard_links: 1, skipped: vec![Skipped { path: "/srv/app/shared".to_owned(), reason: Reason::HardLink }], ..Acl::default() }));
     assert!(listed(&fake, "/outside/shared", acl::ACCESS).is_none(), "a file with a name outside the tree is left as it is");
     let file = fs::File::open(&raw).expect("open");
     assert!(acl::read_xattr(std::os::fd::AsFd::as_fd(&file), acl::ACCESS).expect("read").is_some());
     assert!(listed(&fake, "/srv/app/back\\slash", acl::ACCESS).is_some());
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 0, skipped_hard_links: 1, skipped: vec![Skipped { path: "/srv/app/shared".to_owned(), reason: Reason::HardLink }], ..Acl::default() }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { tree: true, changes: 0, skipped_hard_links: 1, skipped: vec![Skipped { path: "/srv/app/shared".to_owned(), reason: Reason::HardLink }], ..Acl::default() }));
 }
 
 #[test]
@@ -1442,7 +1442,7 @@ fn acl_ensure_recalculated_mask_never_refuses_a_passage() {
 }
 
 #[test]
-fn acl_ensure_tree_reports_each_skip_by_reason_and_walks_hard_links_and_special_files_when_asked() {
+fn acl_ensure_tree_reports_each_skip_by_reason_and_never_changes_a_name_outside_the_tree() {
     let fake = Fake::new();
     app_tree(&fake);
     fs::create_dir_all(fake.path("/outside")).expect("outside");
@@ -1457,16 +1457,22 @@ fn acl_ensure_tree_reports_each_skip_by_reason_and_walks_hard_links_and_special_
     assert_eq!(held.skipped, vec![skipped("/srv/app/a/pipe", Reason::SpecialFile), skipped("/srv/app/shared", Reason::HardLink), skipped("/srv/app/to-folder", Reason::Link)]);
     let output: serde_json::Value = serde_json::from_str(&serde_json::to_string(&held).expect("json")).expect("parse");
     assert_eq!(output["skipped"][1], json!({"path": "/srv/app/shared", "reason": "hard_link"}));
-    // As `setfacl -R -P` does: hard links and special files change, a link is still never followed.
-    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "walk": {"hard_links": true, "special_files": true}});
+    // Special files change when asked; a file or FIFO with a name outside the tree never does, and a link is never followed.
+    assert!(std::process::Command::new("mkfifo").arg(fake.path("/outside/fifo")).status().expect("mkfifo").success());
+    fs::hard_link(fake.path("/outside/fifo"), fake.path("/srv/app/fifo")).expect("hard-linked fifo");
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "walk": {"special_files": true}});
     let held = acl_ensure(&fake, &input).expect("applied");
-    assert_eq!((held.changes, held.skipped_links, held.skipped.len()), (2, 1, 1));
-    assert_eq!(listed(&fake, "/outside/shared", acl::ACCESS).expect("acl")[1], (2, WEB, 4));
+    assert_eq!((held.changes, held.skipped_hard_links, held.skipped_links), (1, 2, 1));
+    assert_eq!(held.skipped, vec![skipped("/srv/app/fifo", Reason::HardLink), skipped("/srv/app/shared", Reason::HardLink), skipped("/srv/app/to-folder", Reason::Link)]);
+    assert!(listed(&fake, "/outside/shared", acl::ACCESS).is_none(), "the outside name of a file stays untouched");
+    let fifo = rustix::fs::open(fake.path("/outside/fifo"), rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW, rustix::fs::Mode::empty()).expect("open");
+    assert!(acl::read_xattr(std::os::fd::AsFd::as_fd(&fifo), acl::ACCESS).expect("read").is_none(), "the outside name of a FIFO stays untouched");
     let pipe = raw(&fake, "/srv/app/a/pipe");
     assert_eq!((u16::from_le_bytes([pipe[12], pipe[13]]), u32::from_le_bytes([pipe[16], pipe[17], pipe[18], pipe[19]])), (2, WEB));
     assert!(listed(&fake, "/outside", acl::ACCESS).is_none(), "the link is not followed");
     assert_eq!(acl_ensure(&fake, &input).expect("applied").changes, 0);
-    let path_scope = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "walk": {"hard_links": true}});
+    assert_eq!(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "walk": {"hard_links": true}})).expect_err("no such option").code, "host.input_invalid");
+    let path_scope = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "walk": {"special_files": true}});
     assert_eq!(acl_ensure(&fake, &path_scope).expect_err("tree only").code, "host.input_invalid");
 }
 
@@ -1483,7 +1489,7 @@ fn acl_ensure_owner_guard_leaves_and_reports_foreign_paths_but_walks_their_folde
     assert_eq!(held.skipped[0], Skipped { path: "/srv/app".to_owned(), reason: Reason::ForeignOwner });
     assert_eq!(snapshot(&fake, &paths), before);
     let own = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "owner": "app"});
-    assert_eq!(acl_ensure(&fake, &own), Ok(Acl { changes: 6, ..Acl::default() }));
+    assert_eq!(acl_ensure(&fake, &own), Ok(Acl { tree: true, changes: 6, ..Acl::default() }));
     assert_eq!(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "owner": "ghost"})).expect_err("no such owner").code, "acl.ensure_failed");
 }
 
@@ -1602,7 +1608,7 @@ fn acl_ensure_reports_a_tree_root_that_is_a_link() {
     let before = snapshot(&fake, &["/srv/app"]);
     for root in ["/srv/to-app", "/srv/to-gone"] {
         let held = acl_ensure(&fake, &json!({"path": root, "user": "web", "perms": "r-X", "scope": "tree"})).expect("answered");
-        assert_eq!(held, Acl { skipped_links: 1, skipped: vec![Skipped { path: root.to_owned(), reason: Reason::Link }], ..Acl::default() }, "{root}");
+        assert_eq!(held, Acl { tree: true, skipped_links: 1, skipped: vec![Skipped { path: root.to_owned(), reason: Reason::Link }], ..Acl::default() }, "{root}");
     }
     assert_eq!(snapshot(&fake, &["/srv/app"]), before, "the link is not followed");
     assert_eq!(acl_ensure(&fake, &json!({"path": "/srv/to-app", "user": "web", "perms": "r-X"})), Ok(Acl::default()), "path scope as before");
@@ -1638,7 +1644,7 @@ fn acl_ensure_bounds_the_named_skips_by_their_bytes_in_the_receipt() {
 fn acl_ensure_refuses_tree_only_fields_on_one_path() {
     let fake = Fake::new();
     app_tree(&fake);
-    for extra in [json!({"mask": "keep"}), json!({"owner": "app"}), json!({"walk": {}}), json!({"walk": {"hard_links": false, "special_files": false}})] {
+    for extra in [json!({"mask": "keep"}), json!({"owner": "app"}), json!({"walk": {}}), json!({"walk": {"special_files": false}})] {
         let mut input = json!({"path": "/srv/app", "user": "web", "perms": "r-X"});
         input.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
         assert_eq!(acl_ensure(&fake, &input).expect_err("tree only").code, "host.input_invalid", "{extra}");
@@ -1662,7 +1668,7 @@ fn acl_ensure_owner_guard_reports_a_root_the_account_cannot_search_to_and_change
     // `/srv` is the account's own and 0600: no search, so no path below it is reachable.
     fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o600)).expect("mode 0600");
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "app"});
-    let unreachable = Acl { skipped_unreachable: 1, skipped: vec![Skipped { path: "/srv/app".to_owned(), reason: Reason::Unreachable }], ..Acl::default() };
+    let unreachable = Acl { tree: true, skipped_unreachable: 1, skipped: vec![Skipped { path: "/srv/app".to_owned(), reason: Reason::Unreachable }], ..Acl::default() };
     assert_eq!(acl_ensure(&fake, &input), Ok(unreachable));
     fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o755)).expect("mode 0755");
     assert_eq!(snapshot(&fake, &paths), before, "nothing changed");
@@ -1677,7 +1683,7 @@ fn acl_ensure_owner_guard_reports_a_root_the_account_cannot_search_to_and_change
     assert_eq!((held.skipped_unreachable, held.skipped_foreign_owner), (0, 6), "the root is reached and walked");
     // A missing root below a reachable folder keeps its own answer.
     let missing = json!({"path": "/srv/app/gone/deeper", "user": "web", "perms": "r-X", "scope": "tree", "owner": "other", "optional": true});
-    assert_eq!(acl_ensure(&fake, &missing), Ok(Acl::default()));
+    assert_eq!(acl_ensure(&fake, &missing), Ok(Acl { tree: true, ..Acl::default() }));
     // Without the guard the privileged order is not bound by the account.
     fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o700)).expect("mode 0700");
     assert_eq!(changes(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"}))), 6);
@@ -1712,7 +1718,7 @@ fn acl_ensure_owner_guard_reads_the_mode_of_an_ancestor_without_acls() {
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "app"});
     // `/srv` answers "not supported", as ramfs does: its 0755 mode grants search.
     fake.unsupported.replace(Some(("/srv", 95)));
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 6, ..Acl::default() }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { tree: true, changes: 6, ..Acl::default() }));
     // Its 0600 mode does not, also with an ACL that a file system without ACLs cannot hold.
     let fresh = Fake::new();
     let fresh_paths = app_tree(&fresh);
@@ -1751,6 +1757,19 @@ fn acl_ensure_owner_guard_searches_as_the_kernel_does_under_an_empty_mask() {
     assert_eq!(mode_of(&fake, "/srv"), 0o741);
     let held = acl_ensure(&fake, &input).expect("answered");
     assert_eq!((held.changes, held.skipped_unreachable, held.skipped_foreign_owner), (0, 1, 0));
+}
+
+#[test]
+fn acl_ensure_path_scope_answers_the_receipt_it_answered_before_the_walk_counts() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    let held = acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-x"})).expect("applied");
+    let output: serde_json::Value = serde_json::from_str(&serde_json::json!(held).to_string()).expect("parse");
+    assert_eq!(output, json!({"changes": 1, "skipped_mounts": 0, "skipped_hard_links": 0}));
+    let tree = acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-x", "scope": "tree"})).expect("applied");
+    let output: serde_json::Value = serde_json::from_str(&serde_json::json!(tree).to_string()).expect("parse");
+    assert_eq!(output["skipped"], json!([]));
+    assert_eq!(output["skipped_links"], json!(0));
 }
 
 #[test]

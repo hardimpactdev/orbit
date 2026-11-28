@@ -69,13 +69,11 @@ struct Input {
     owner: Option<String>,
 }
 
-/// What a tree walk changes beyond folders and plain files with one name. A symbolic link is never followed or changed.
+/// What a tree walk changes beyond folders and plain files. A symbolic link is never followed or changed, and nothing
+/// but a folder with more than one name is, since another name may lie outside the tree.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Walk {
-    /// Plain files with more than one name, as `setfacl -R` changes them.
-    #[serde(default)]
-    hard_links: bool,
     /// FIFOs, sockets and device nodes, which take an access entry as `setfacl -R` gives it.
     #[serde(default)]
     special_files: bool,
@@ -112,13 +110,16 @@ const NAMED: usize = 32;
 const NAMED_BYTES: usize = 16_384;
 
 /// What an order changed and what its walk left out, by reason. A caller that needs every path compares the counts to `0`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+/// A path order answers `changes`, `skipped_mounts` and `skipped_hard_links` alone, as before the walk counted more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Acl {
+    /// Whether the order walked a tree; only then does the answer carry the walk's other counts and named skips.
+    pub tree: bool,
     /// Paths whose list changed; `0` on a repeat.
     pub changes: u32,
     /// Folders and files on another mount than the root, such as a bind mount, that the walk did not enter or change.
     pub skipped_mounts: u32,
-    /// Plain files with more than one name, which may be outside the tree, that the walk left as they were.
+    /// Files, FIFOs, sockets and devices with more than one name, which may be outside the tree, left as they were.
     pub skipped_hard_links: u32,
     /// Symbolic links below the root, never followed or changed.
     pub skipped_links: u32,
@@ -132,6 +133,25 @@ pub struct Acl {
     pub skipped_unreachable: u32,
     /// The first skipped paths, in walk order, each with its reason, as many as fit the byte bound.
     pub skipped: Vec<Skipped>,
+}
+
+impl Serialize for Acl {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("changes", &self.changes)?;
+        map.serialize_entry("skipped_mounts", &self.skipped_mounts)?;
+        map.serialize_entry("skipped_hard_links", &self.skipped_hard_links)?;
+        if self.tree {
+            map.serialize_entry("skipped_links", &self.skipped_links)?;
+            map.serialize_entry("skipped_special_files", &self.skipped_special_files)?;
+            map.serialize_entry("skipped_foreign_owner", &self.skipped_foreign_owner)?;
+            map.serialize_entry("skipped_inaccessible", &self.skipped_inaccessible)?;
+            map.serialize_entry("skipped_unreachable", &self.skipped_unreachable)?;
+            map.serialize_entry("skipped", &self.skipped)?;
+        }
+        map.end()
+    }
 }
 
 /// One path the walk left out.
@@ -352,17 +372,17 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     };
     if let Some(account) = &owner {
         if !reachable(system, &input.path, account).map_err(|error| failed(format!("{}: {error}", input.path)))? {
-            let mut acl = Acl::default();
+            let mut acl = Acl { tree, ..Acl::default() };
             acl.skip(Reason::Unreachable, std::path::Path::new(&input.path));
             return Ok(acl);
         }
     }
     let (fd, stat) = match open_root(system, &input.path, input.scope).map_err(|error| failed(format!("{}: {error}", input.path)))? {
-        Root::Missing if input.optional => return Ok(Acl::default()),
+        Root::Missing if input.optional => return Ok(Acl { tree, ..Acl::default() }),
         Root::Missing => return Err(failed(format!("{}: not found", input.path))),
         // A tree root that is a link is reported, never followed: the caller asked for a tree that is not there.
         Root::Link if tree => {
-            let mut acl = Acl::default();
+            let mut acl = Acl { tree, ..Acl::default() };
             acl.skip(Reason::Link, std::path::Path::new(&input.path));
             return Ok(acl);
         }
@@ -394,7 +414,7 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
         device: stat.st_dev,
         mount,
         changed: Vec::new(),
-        acl: Acl::default(),
+        acl: Acl { tree, ..Acl::default() },
     };
     let root = PathBuf::from(&input.path);
     let result = if kind.is_dir() { run.folder(&fd, &stat, &root) } else { run.path(&fd, &stat, &root) };
@@ -559,6 +579,11 @@ impl<S: System> Run<'_, S> {
                 self.acl.skip(Reason::SpecialFile, &named);
                 continue;
             }
+            // Anything but a folder with another name, of any type, is left: that name may be outside the tree.
+            if !kind.is_dir() && stat.st_nlink > 1 {
+                self.acl.skip(Reason::HardLink, &named);
+                continue;
+            }
             // A mount point, also a bind mount from the same file system, is not entered or changed.
             if stat.st_dev != self.device || mount_of(fd, child.as_c_str()).map_err(|error| shown(&error))? != self.mount {
                 self.acl.skip(Reason::Mount, &named);
@@ -573,10 +598,6 @@ impl<S: System> Run<'_, S> {
                     self.entries(&below, &named)?;
                 }
             } else {
-                if kind.is_file() && stat.st_nlink > 1 && !self.walk.hard_links {
-                    self.acl.skip(Reason::HardLink, &named);
-                    continue;
-                }
                 let file = open(fd, OsStr::from_bytes(child.to_bytes()), &stat, Open::Path).map_err(|error| shown(&error))?;
                 self.path(&file, &stat, &named)?;
             }
