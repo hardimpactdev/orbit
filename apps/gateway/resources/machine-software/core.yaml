@@ -1726,15 +1726,15 @@
                 }
             },
             "conn-server": {
-                "version": "0.5.6",
+                "version": "0.5.8",
                 "artifacts": {
                     "amd64": {
-                        "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.5.6/conn-server-0.5.6-linux-x64.tar.gz",
-                        "sha256": "ba3d0496c8f6ff329752631c212965f0c20b56b75d50231cc0838adc1e37c688"
+                        "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.5.8/conn-server-0.5.8-linux-x64.tar.gz",
+                        "sha256": "521cf1ddcba544e5d74e97d78edd6a4b279099ff1e7896c91047d1c2a9a0ac7d"
                     }
                 },
                 "bin": {
-                    "conn-server": "conn-server-0.5.6-linux-x64/conn-server"
+                    "conn-server": "conn-server-0.5.8-linux-x64/conn-server"
                 }
             },
             "chrome-headless-shell": {

@@ -57,15 +57,72 @@ pub fn account_read(system: &impl System, input: &serde_json::Value) -> Result<A
     if !NAME.is_match(&input.user) {
         return Err(invalid("user"));
     }
-    let user = &input.user;
-    let failed = |detail: String| Failure::new("account.read_failed", format!("{user}: {detail}"));
-    let Some(line) = getent(system, "passwd", user).map_err(failed)? else {
-        return Ok(Account::Absent);
+    let failed = |detail: String| Failure::new("account.read_failed", format!("{}: {detail}", input.user));
+    Ok(match user(system, &input.user).map_err(failed)? {
+        None => Account::Absent,
+        Some(entry) => Account::Present { user: entry.user, uid: entry.uid, gid: entry.gid, group: entry.group, home: entry.home },
+    })
+}
+
+/// One account as NSS resolves it: what `account.read` answers, and the login shell `account.ensure` also converges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) user: String,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) group: String,
+    pub(crate) home: String,
+    pub(crate) shell: String,
+}
+
+/// `account.read`'s lookup: `getent -- passwd <user>`, then `getent -- group <gid>`; `None` only when the first exits 2.
+pub(crate) fn user(system: &impl System, user: &str) -> Result<Option<Entry>, String> {
+    let Some(Passwd { user: name, uid, gid, home, shell }) = passwd_entry(system, user)? else {
+        return Ok(None);
     };
-    let (name, uid, gid, home) = passwd(&line).ok_or_else(|| failed("an unreadable passwd entry".to_owned()))?;
-    let line = getent(system, "group", &gid.to_string()).map_err(failed)?.ok_or_else(|| failed(format!("no group {gid}")))?;
-    let group = group(&line, gid).ok_or_else(|| failed("an unreadable group entry".to_owned()))?;
-    Ok(Account::Present { user: name, uid, gid, group, home })
+    let line = getent(system, "group", &gid.to_string())?.ok_or_else(|| format!("no group {gid}"))?;
+    let (group, _) = group(&line).filter(|(_, id)| *id == gid).ok_or_else(|| "an unreadable group entry".to_owned())?;
+    Ok(Some(Entry { user: name, uid, gid, group, home, shell }))
+}
+
+/// One passwd entry as NSS resolves it, before its primary group is looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Passwd {
+    pub(crate) user: String,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) home: String,
+    pub(crate) shell: String,
+}
+
+/// `getent -- passwd <key>` alone; `None` when it exits 2.
+pub(crate) fn passwd_entry(system: &impl System, key: &str) -> Result<Option<Passwd>, String> {
+    let Some(line) = getent(system, "passwd", key)? else {
+        return Ok(None);
+    };
+    let (user, uid, gid, home, shell) = passwd(&line).ok_or_else(|| "an unreadable passwd entry".to_owned())?;
+    Ok(Some(Passwd { user, uid, gid, home, shell }))
+}
+
+/// The names of every account NSS enumerates whose primary group is `gid`: `getent -- passwd` with no key. A source that
+/// does not enumerate, such as sss by default, lists none of its accounts.
+pub(crate) fn primaries(system: &impl System, gid: u32) -> Result<Vec<String>, String> {
+    let (code, out) = system.status(10, &strings(&[GETENT, "--", "passwd"]))?;
+    if code != Some(0) {
+        return Err(format!("getent passwd enumeration exited {code:?}"));
+    }
+    let out = String::from_utf8(out).map_err(|_| "getent passwd answered bytes that are not UTF-8".to_owned())?;
+    Ok(out.lines().map(|line| line.split(':').collect::<Vec<_>>()).filter(|fields| fields.len() == 7 && fields[3].parse() == Ok(gid)).map(|fields| fields[0].to_owned()).collect())
+}
+
+/// The canonical name and gid of one group by name or gid, `getent -- group <key>`; `None` when it exits 2.
+pub(crate) fn group_entry(system: &impl System, key: &str) -> Result<Option<(String, u32)>, String> {
+    getent(system, "group", key)?.map(|line| group(&line).ok_or_else(|| "an unreadable group entry".to_owned())).transpose()
+}
+
+/// The canonical name of the account that holds `uid`, `getent -- passwd <uid>`; `None` when it exits 2.
+pub(crate) fn uid_owner(system: &impl System, uid: u32) -> Result<Option<String>, String> {
+    getent(system, "passwd", &uid.to_string())?.map(|line| passwd(&line).map(|entry| entry.0).ok_or_else(|| "an unreadable passwd entry".to_owned())).transpose()
 }
 
 /// The argv that looks up one key: `--` comes first, so `getent` reads `database` and `key` as operands also under
@@ -86,20 +143,21 @@ fn getent(system: &impl System, database: &str, key: &str) -> Result<Option<Stri
     }
 }
 
-/// The canonical name, uid, gid and home of a passwd line: `name:password:uid:gid:gecos:home:shell`. The name is the one NSS
-/// answers; a source may resolve the asked name to another, canonical one.
-fn passwd(out: &str) -> Option<(String, u32, u32, String)> {
+/// The canonical name, uid, gid, home and shell of a passwd line: `name:password:uid:gid:gecos:home:shell`. The name is the
+/// one NSS answers; a source may resolve the asked name to another, canonical one.
+fn passwd(out: &str) -> Option<(String, u32, u32, String, String)> {
     let fields = only_line(out)?.split(':').collect::<Vec<_>>();
-    let [name, _, uid, gid, _, home, _] = fields.as_slice() else { return None };
+    let [name, _, uid, gid, _, home, shell] = fields.as_slice() else { return None };
     (!name.is_empty()).then_some(())?;
-    Some(((*name).to_owned(), uid.parse().ok()?, gid.parse().ok()?, (*home).to_owned()))
+    Some(((*name).to_owned(), uid.parse().ok()?, gid.parse().ok()?, (*home).to_owned(), (*shell).to_owned()))
 }
 
-/// The name of a group line for `gid`: `name:password:gid:members`.
-fn group(out: &str, gid: u32) -> Option<String> {
+/// The name and gid of a group line: `name:password:gid:members`.
+fn group(out: &str) -> Option<(String, u32)> {
     let fields = only_line(out)?.split(':').collect::<Vec<_>>();
     let [name, _, id, _] = fields.as_slice() else { return None };
-    (!name.is_empty() && id.parse::<u32>().ok()? == gid).then(|| (*name).to_owned())
+    (!name.is_empty()).then_some(())?;
+    Some(((*name).to_owned(), id.parse().ok()?))
 }
 
 /// The output's single line, without its line break.

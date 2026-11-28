@@ -15,7 +15,7 @@ covers:
 
 ## Where it runs
 
-Node convergence installs the executor on any Linux Node whose roles enable at least one action family: `app-dev` enables `firewall`, `host`, `incus`, `instance`, `power`, `process`, `proof`, and `route`; `vpn` enables `dns` and `host`; `gateway` enables `proof`.
+Node convergence installs the executor on any Linux Node whose roles enable at least one action family: `app-dev` enables `docker`, `firewall`, `host`, `incus`, `instance`, `power`, `process`, `proof`, and `route`; `vpn` enables `dns` and `host`; `gateway` enables `proof`.
 
 | Path | Content |
 | --- | --- |
@@ -124,33 +124,41 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 
 | Primitive | Resource | State | Replaces |
 | --- | --- | --- | --- |
-| `proof.noop` | Nothing: it proves the order path | Built | |
-| `sleep`, `wake`, `discard` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
-| `ufw.ensure_rule` | One ufw rule, port or route | Built for port rules; route rules planned | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
-| `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
+| `account.ensure` | One local user account and its primary group: present with a uid, gid, home and shell, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
+| `account.read` | The uid, primary group and home of one account, read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them |
+| `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
+| `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
+| `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
+| `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
+| `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
+| `discard` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
+| `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link: content from a blob or from another plain file on the same host, owner, mode, an optional digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy` and `instance.clear_base` |
 | `file.line.ensure` | One line or one marked block of lines in a file | Planned | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
 | `file.read` | The digest, type, owner and mode of one path, read only; never its content | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
-| `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
-| `json.ensure` | Keys of one JSON file | Planned | The JSON merges of `instance.prepare` |
-| `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`) | Built | The `setfacl` calls of `route.publish_site` |
-| `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
-| `hostname.ensure` | The host name of one machine | Planned | The host name steps of `instance.start` and `instance.names` |
-| `account.ensure` | One user account and its group | Planned | The app-account step of `instance.start` |
-| `account.read` | The uid, primary group and home of one account, read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them |
-| `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
-| `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
-| `systemd.unit.ensure` | One unit: enabled, running or stopped | Built | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
-| `systemd.unit.restart`, `systemd.unit.signal` | One run of one unit, restarted or signalled at most once per order | Planned | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
-| `docker.container.ensure`, `docker.container.restart` | One Docker container | Planned | The container branches of the process family |
-| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
-| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only | Planned | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
-| `incus.acl.ensure`, `incus.device.ensure`, `incus.volume.ensure` | One network ACL, one device, one storage volume | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
+| `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
-| `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | One session, one project and one pairing link of a Conn Server | Planned | `instance.t3`, whose T3 names go with it |
+| `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
+| `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
+| `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.volume.ensure` | One storage volume | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `json.ensure` | Keys of one JSON file | Planned | The JSON merges of `instance.prepare` |
+| `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`) | Built | The `setfacl` calls of `route.publish_site` |
+| `proof.noop` | Nothing: it proves the order path | Built | |
+| `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
+| `systemd.unit.ensure` | One unit: enabled, running or stopped | Built | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
+| `systemd.unit.restart` | One run of one unit, restarted at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
+| `ufw.ensure_rule` | One ufw rule, port or route | Built for port rules; route rules planned | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
+| `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 
 Three notes apply to every row.
 
@@ -181,7 +189,21 @@ Compose the Operation from the catalogue first. Add a primitive only for a resou
 3. State in the pull request which resource it is and how the primitive meets the five conditions.
 4. Never add a primitive for an Operation, for one step of one Operation, or to port a Swamp phase or script as a whole.
 
-`bin/check-executor-actions` holds the catalogue and the code together. Every action in the Rust enum has a row marked Built, or a line in `docs/reference/executor-actions-predating.txt` until its rewrite deletes it. That list only shrinks: CI fails a line that the base commit lacks. The check also fails a new action whose name starts with an Orbit concept, such as `instance` or `route`.
+`bin/check-executor-actions` holds the catalogue and the code together. Every action in the Rust enum has a row marked Built, or a line in `docs/reference/executor-actions-predating.txt` until its rewrite deletes it. That list only shrinks: CI fails a line that the base commit lacks.
+
+The Gateway's `ExecutorOrderSigner::Actions`, as PHP reads it, must name exactly the actions of the `actions!` table. The check also refuses a table line it cannot read, a table or catalogue out of name order, and a catalogue row that names more than one primitive. The Rust test `every_generated_list_matches_the_table_rows` compares `Action::ALL`, the names, their parse and each property with the table's rows. The check also fails a new action whose name starts with an Orbit concept, such as `instance` or `route`.
+
+#### Where a new action goes
+
+Each list of actions holds one entry per line in wire-name order, ending in its separator, so two pull requests that add actions in different places of that order insert separate lines and merge without a conflict. Two additions that sort into the same gap, between the same two neighbours, still conflict; the second to merge places its line beside the first. The enum, `Action::ALL`, the wire name, its parse, the family, the target kind and the five flags all come from the action's one line in the `actions!` table.
+
+| Place | The one line to insert |
+| --- | --- |
+| The `actions!` table in `apps/agent/crates/executor-core/src/action.rs` | `Variant = "wire.name", Family, Target;` under its doc comment, with its flags after the target: `fenced`, `read_only`, `issues_once`, `at_most_once`, `once_per_order` |
+| The dispatch in `apps/agent/crates/executor/src/lib.rs` | `Action::Variant => family(order, crate::primitive, answer),` in `Families::run`, which names each action's own primitive |
+| `ExecutorOrderSigner::Actions` in the Gateway | `'wire.name',` |
+| The catalogue above | Its own row, marked Built |
+| `NodeExecutorInput::RoleFamilies` and `FamilySince` | Only for a new family: `'family',` under each role that enables it, and `'family' => 'x.y.z',` |
 
 A new primitive ships in an agent release and reaches a Node through the pin. A flow that uses only existing primitives ships in a Gateway release alone.
 
@@ -227,13 +249,18 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
-| `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; and `scope` `path` (the default) or `tree` | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}` as output. |
+| `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner` and `walk` `{special_files}` | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails |
+| `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`) |
+| `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks` | Reads the URL with `curl` until an answer meets the expectation, within the budget. Reads only, outside the journal. |
 | `file.read` | `path`, absolute | Opens the path without following a final link and answers what it holds as JSON (`output`). Reads only, outside the journal, and runs no command. |
 | `account.read` | `{"user": name}`, a user name | Resolves the user through the host's NSS via `getent` (fixed argv) and answers it as JSON (`output`). Reads only, outside the journal. |
+| `hostname.ensure` | `{"hostname": name}`, an RFC 1123 host name | Sets the kernel's host name and `/etc/hostname` where each differs, reads both back, and answers its changes. Runs no command. |
+| `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
+| `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
 
 `file.read` answers `{"state": "absent"}` only when nothing is at the path. Otherwise it answers `{"state": "present", "type", "sha256", "uid", "gid", "mode"}`: `type` is `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`, `mode` the octal permission bits such as `0644`, and `sha256` the digest of a plain file's bytes, absent for any other type.
 
@@ -257,27 +284,134 @@ The input is exactly `{"user": "<name>"}`, and the name must be a plain user nam
 
 An executor reports `account.read` in its actions from agent 0.37.0, so the Gateway admits a flow that reads an account only on Nodes that report it.
 
+`account.ensure` converges one account and its primary group, and answers the number of changes. The input is typed and refuses unknown fields. `user` and `group` match the same name pattern as `account.read`, so a leading `-` is refused. `uid` and `gid` are below 4294967295. A refused input runs nothing.
+
+`home` and `shell` are passwd fields, not folders. Each starts with `/` and holds no `:`, line break or NUL; `/` and a trailing `/` are accepted and kept byte for byte.
+
+| Answer | When |
+| --- | --- |
+| `0` | The account and the group already hold the input, including an account another NSS source holds |
+| A count | One per group added or renumbered, account added, field `usermod` changed, and account or group removed |
+| `account.unresolved` | NSS answers no entry for an account, group, uid or gid that `/etc/passwd` or `/etc/group` holds, at any lookup up to the read-back |
+| `account.not_local` | An account or group to change whose `/etc/passwd` or `/etc/group` record lacks the name, uid and gid NSS resolves, or an alias of another name |
+| `account.id_change_refused` | An existing account's uid or primary gid, or its group's gid, differs and `allow_id_change` is not `true` |
+| `account.home_exists` | An allowed change of the account's uid or primary gid, also through `groupmod`, while the old or new home folder exists |
+| `account.id_taken` | Another account holds the uid, or another group holds the gid |
+| `account.group_in_use` | A group to renumber or remove that is another account's primary group, in `/etc/passwd` or in NSS's enumeration; or, for removal, that lists another member |
+| `account.group_conflict` | `absent` for an account whose primary group is not `group` |
+| `account.in_use` | `absent` for an account that a process in `/proc` runs as, by real, effective, saved or file-system uid |
+| `account.ensure_failed` | A lookup, a change command or the read-back fails, or `useradd` changed `/etc/subuid` or `/etc/subgid` |
+
+It runs only these fixed commands, built in Rust:
+
+- `groupadd --gid <gid> -- <group>` for a missing group, also when the account already holds that gid.
+- `groupmod --gid <gid> -- <group>` to renumber it.
+- `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home --key SUB_UID_COUNT=0 --key SUB_GID_COUNT=0 -- <user>`. It grants no subordinate ids, and both files are compared before and after.
+- `usermod` with the fields that differ, `--uid`, `--gid`, `--home` and `--shell`, never `--move-home`.
+- `userdel -- <user>`, never `--remove`.
+- `groupdel -- <group>` when the group is still there, because `userdel` removes it only by its `USERGROUPS_ENAB` setting.
+
+Only an account or group that neither NSS nor its local file holds is absent and may be created. It manages the home field only. It never makes, fills, re-owns or removes a home folder. Each command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
+
+So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order.
+
+#### The host name
+
+`hostname.ensure` converges the host name of the machine the executor runs on, in two places: the kernel's name, read with `uname` and set with `sethostname`, and `/etc/hostname`, which the next boot reads. It changes nothing else: not `/etc/hosts`, not the pretty name, and it calls no `hostnamectl` and no D-Bus service. It runs no command.
+
+The input is exactly `{"hostname": "<name>"}`. The name is an RFC 1123 host name in its one spelling: dot-separated labels of 1 to 63 lower-case letters, digits and inner hyphens, with no trailing dot, at most 64 bytes in all, the kernel's limit. Any other name, an upper-case one included, or any other field or shape, an array included, fails `host.input_invalid` before anything is read or written.
+
+It reads both first. An `/etc/hostname` that is a link, a folder or anything else but a plain file refuses `hostname.state_ambiguous` before any change, so a link is never followed or replaced. A missing file is written. The file must hold exactly the name and one line break; any other content is replaced whole, beside its final name and moved in place. An existing file keeps its owner and mode; a new one is `0:0` `0644`, with no name lookup.
+
+After the move it syncs `/etc`, for a new file as for a replaced one, so the change survives a crash. Then the kernel's name is set if it differs.
+
+It reads both back and answers `applied` with the number of the two that changed, 0 on a repeat. A read-back that differs fails `hostname.not_converged`. A write or `sethostname` that fails answers `hostname.ensure_failed`, its detail only in the log. A retry after a partial failure changes only what still differs and counts only that, so it never answers a change it did not make.
+
+It meets the [five conditions](#what-a-primitive-may-be). It acts on one resource, the host name of one machine. Its only fixed path is `/etc/hostname`, part of every Linux host, and it holds no Orbit name. The Gateway sends the name. It is desired state with a read-back. Its input is one typed name, never a command. It acts on the machine the executor runs on; the name inside an Incus instance, which `instance.start` and `instance.names` set today, needs the instance's own executor or a later Incus-side input, which the Instance rewrite settles.
+
+An executor reports `hostname.ensure` in its actions from the agent release after 0.41.0, so the Gateway admits a flow that uses it only on Nodes that report it. No flow sends it yet.
+
+#### The Conn Server primitives
+
+`conn.session.issue`, `conn.project.ensure` and `conn.pairing.issue` act on one Conn Server on the Node. Each takes `server`: `{"binary", "home", "user", "group"}`. The binary and the state home are absolute paths, and the account owns the home. They run the server's own local control plane, the commands `instance.t3` runs, with a fixed argv: `/usr/bin/setpriv --reuid <uid> --regid <gid> --clear-groups -- /proc/self/fd/<n> <command…> --base-dir <home>`. Each call runs under `timeout` 15 s with an empty environment.
+
+The binary must be a regular file named `conn-server`, owned by root and not group- or other-writable. Every folder from `/` down to it must be a real folder, owned by root and not group- or other-writable. The executor opens it once without following a link, checks it through that descriptor, and runs it through the same descriptor. Any other binary fails `conn.binary_untrusted` and runs nothing.
+
+The server's CLI takes no `--`, so every value is checked first and none may start with `-`. An unknown field, a relative path, or a label, title, subject, scope, lifetime or `seal_to` outside its contract fails `host.input_invalid` and runs nothing.
+
+| Primitive | Input besides `server` | Fixed commands | Answer |
+| --- | --- | --- | --- |
+| `conn.session.issue` | `label`; `subject`; `scopes` (1 to 64, `[a-z:-]+`); `ttl`; `seal_to` | `auth session list --json`, then `auth session issue --label <label> --subject <subject> --ttl <ttl> --scope <scope>… --json` | Output `{"session_id", "scopes", "sealed"}`; `sealed` opens to `{"token"}` |
+| `conn.project.ensure` | `workspace`, a folder at its real path; `title`, with no leading or trailing space | `project add <workspace> --title <title>`, only when the server's `userdata/projects.json` lacks that folder under that title, then a read-back | Changes: 0 or 1 |
+| `conn.pairing.issue` | `label`; `scopes`; `ttl`, how long the code works; `session_ttl`, how long a redeemed session lasts; `seal_to` | `auth pairing list --json` and `auth session list --json`, then `auth pairing create --label <label> --scopes <a,b> --ttl <ttl> --json` | Output `{"pairing_id", "expires_at", "sealed"}`; `sealed` opens to `{"credential"}` |
+
+A `ttl` is a count with no leading zero and a unit `s`, `m`, `h`, `d` or `w`, from 1 s to 3660 days, such as `3660d`. The server stores a longer lifetime, and `until-revoked`, as 3660 days, so both are refused rather than shortened. `auth pairing create` takes no lifetime for the session a device redeems: Conn Server 0.5.6 grants 30 days. So `session_ttl` must be `30d`. `conn.pairing.issue` makes no session itself.
+
+The server stores a title trimmed and a folder by its real path. So `conn.project.ensure` refuses a padded or blank title, and a workspace that is not a folder, is a link, lies below one, or is missing. Every accepted input reads back as sent. A repeat answers 0, and a new title for a listed folder is one change.
+
+`seal_to` must be a 32-byte X25519 key in base64 that contributes to the key agreement, checked before the server makes anything. A fresh secret's shared secret with it must not be all zeros, so all zeros and the other low-order points are refused. A token and a pairing code leave the Node only sealed to it, inside the receipt's output, as `instance.t3` returns its sessions ([Primitives that span more than one file or call](#primitives-that-span-more-than-one-file-or-call)). The journal holds that receipt, so it too holds only the sealed bytes.
+
+A failure logs its code and a fixed detail: a fixed operation name and its status, such as `conn.project.add exited 1` or `conn.pairing.create timed out`. It never logs an argument, a path, what the server wrote or the input parser's message.
+
+Each issue makes one item per order. The journal's open record, written before the command runs, is the order's issuing intent. A repeated delivery of a finished order answers its stored receipt, so the same sealed item. Crash recovery that finds an open issue with no result never runs it again: it records `conn.issue_outcome_unknown`, and a repeat of the order answers that.
+
+The server lists also guard a retry: a session whose `subject` the server lists fails `conn.session_issued`, and a link whose `label` it lists fails `conn.pairing_issued`. A redeemed link leaves the pairing list, so a session whose client label is the link's label also fails `conn.pairing_issued`. The Gateway therefore sends a subject or label of the order's own. `conn.project.ensure` is desired state.
+
+Other failures are `conn.session_failed`, `conn.project_failed` and `conn.pairing_failed`: a server that cannot run, the time limit, a refusal, or an answer with no token, code or project.
+
+They meet the [five conditions](#what-a-primitive-may-be):
+
+- One resource: one Conn Server's session, project or pairing link.
+- No Orbit concept: the Rust code holds only the server's own binary name, file layout, lifetimes and scope syntax.
+- Explicit input: the Gateway sends the binary, home, account, folder, labels, scopes and lifetimes.
+- Desired state: the project converges, and each issue makes one item per order.
+- Typed input: the commands are fixed in the Rust code, and the order supplies only checked values.
+
+They join the host family and the Gateway's signable actions. No flow sends them yet, and none answers `conn.pairing_create`. The Gateway admits a kind only on Nodes that report it, from agent 0.42.0.
+
 A `file.ensure` file with `from_sha256` that holds neither that digest nor the desired content refuses `owned_revision_conflict` and changes nothing.
 
 A `file.ensure` file with `source_path` copies a file that is already on the Node, such as a key that never leaves it. The destination is the one resource it changes; it only reads the source, and opens it without following a link.
 
 Each of these refuses with its own code. A missing source answers `file.source_missing`, a link `file.source_link`, and a folder or any other file that is not plain `file.source_not_file`. The destination itself under any name answers `file.source_alias`: the opened destination is compared with the source by device and inode before any change and at the read-back. Bytes that do not hash to `source_sha256` answer `file.source_mismatch`. A source it cannot read answers `file.ensure_failed`, never missing.
 
-`posix.acl.ensure` runs no command from the order: it resolves the subject with a fixed `getent`, and only once the path is found and the entry applies to it. An optional missing path, a final link, and a default entry on anything but a folder answer `0` without that lookup.
+`posix.acl.ensure` runs no command from the order: it resolves the subject with a fixed `getent`, and only once the path is found and the entry applies to it. An optional missing path, a final link with `scope: path`, and a default entry on anything but a folder answer `0` without that lookup. A tree root that is a link is reported in `skipped` with reason `link` and never followed, whether or not its target exists.
 
-It opens the system root and every ancestor of the path with `O_NOFOLLOW`, each relative to the one before, and then the path itself. A link among the ancestors fails `acl.ensure_failed`, and a path that is a link changes nothing and answers `0`. It reads and writes the list as the `system.posix_acl_access` or `system.posix_acl_default` attribute of that descriptor, in the kernel's version 2 format, and reads it back through the same descriptor.
+It opens the system root and every ancestor of the path with `O_NOFOLLOW`, each relative to the one before, and then the path itself. A link among the ancestors fails `acl.ensure_failed`. A path that is a link changes nothing: with `scope: path` it answers `0`, and a tree root that is a link answers one skip with reason `link`. It reads and writes the list as the `system.posix_acl_access` or `system.posix_acl_default` attribute of that descriptor, in the kernel's version 2 format, and reads it back through the same descriptor.
 
 A folder the tree walk lists opens for reading. Every other path opens as `O_PATH`, which needs no permission on the path and opens no FIFO, socket or device; its lists are read and written through `/proc/self/fd`. So with `scope: path`, a FIFO, a socket or a file with mode `0000` takes the access entry, and a default entry on them answers `0`.
 
-It writes the mask explicitly and only widens it, by the bits the entry needs. The first default entry of a folder seeds the default list from the access list: owner, group and other, with the group-class bits as the mask. With `scope: path`, it widens the mask only where no other entry holds a bit the mask cut, and acts on exactly one path of any type but a link.
+It writes the mask explicitly. With `mask: widen`, the default, it only widens it, by the bits the entry needs. The first default entry of a folder seeds the default list from the access list: owner, group and other, with the group-class bits as the mask. With `scope: path`, it widens the mask only where no other entry holds a bit the mask cut, and acts on exactly one path of any type but a link.
+
+`mask: keep` leaves the mask as it is, as `setfacl -n` does. A list without a mask, and a new default list, which starts from owner, group and other alone, gets the owning group's bits. So on a mode-`0600` file the entry is recorded but effectively `---`. `mask: recalculate` sets the mask to the union of every group-class entry, as `setfacl -m` without `-n` does, and refuses nothing: it may narrow the mask or widen another entry. A passage grant, `setfacl -m u:caddy:--x` as root, matches it.
+
+Both compare the whole list, so a cut entry that is recorded answers `0` on a repeat. With either, `X` also grants search where any entry of the access list, the mask included, holds execute, even where the mask hides it, as `setfacl` resolves it; `widen` reads the mode alone. `mask: keep`, `owner` and `walk` take `scope: tree` and refuse `host.input_invalid` on one path; `recalculate` serves the one-path passage grant.
+
+`owner` names the user every changed path must belong to. A path of another owner is left as it is and reported, as `setfacl` run as the checkout account fails on it.
+
+Before anything changes, the account must have search on the system root and every ancestor of the tree root, by each one's mode and access list. An ancestor on a file system without ACLs, such as ramfs, whose read answers "not supported", is checked by its mode alone; any other read error fails the order.
+
+A root it cannot reach, such as one below its own `0600` folder, changes nothing and answers one skip with reason `unreachable`, as `find` and `setfacl` run as it change nothing there. A typed skip, not a failure, so the caller refuses on the count as for every other skip.
+
+The walk lists a folder only when that account, with its primary and supplementary groups, may read it and may search it after the change.
+
+Read and search are checked on their own, each as the kernel's `acl_permission_check` decides it for an account without capabilities. The owner gets the owner bits. A list whose mask, the mode's group bits, is empty is not read: the owning group's bits, or else other's, decide, so `user:orbit:--x` under `mask::---` grants nothing and `other::--x` grants search. Otherwise the order is named user, then the owning and named groups, where any matching group that holds the bit under the mask grants it, then other. So a foreign folder it reads through one group and searches through another is walked.
+
+A folder it cannot open, such as a foreign `0700` folder or its own `0000` or `0111` folder, may itself change, and is reported with reason `inaccessible`; nothing below it changes. Where the account is not in a changed path's group, the access write clears setgid, as the kernel does for that account, so `2644` becomes `0644` and `2755` becomes `0755`. Without `owner`, a privileged order such as passage changes any path and keeps setgid.
 
 With `scope: tree`, it converges the one entry on the root and every entry below it, the [single exception](#what-a-primitive-may-be) to one resource. An access entry applies to every folder and plain file, and a default entry to every folder. It applies the same exact compare and first-default seeding to each path and answers the number of paths it changed.
 
-A tree grant may widen the ACL mask so the entry takes effect, as setfacl does; it never changes owner bits or other bits. Tree orders recalculate the mask like `setfacl -R`, so other entries' effective rights can widen. `route.create` grants Caddy access with `setfacl -R -m`, which widens the mask the same way.
+A tree order sets the mask by its mask mode and never changes owner bits or other bits. `widen` widens it so the entry takes effect, and `recalculate` sets the union, as `setfacl -R -m` does, so other entries' effective rights can widen. `keep` does not recalculate it, as `setfacl -R -n -m`, Swamp's Caddy grant in `route.create`, does not.
 
 The tree walk opens each folder and plain file relative to its parent's descriptor with `O_NOFOLLOW` and reads each entry with `AT_SYMLINK_NOFOLLOW`. Names stay the bytes the folder holds. A link is skipped and never followed, also when it points out of the tree.
 
-A folder or file on another mount than the root is neither entered nor changed. The walk compares the device and the `statx` mount ID, so a bind mount from the same file system counts too. A plain file with more than one hard link is left as it is, because another of its names can be outside the tree. The output counts both as `skipped_mounts` and `skipped_hard_links`. Anything else that is neither a folder nor a plain file is skipped too.
+A folder or file on another mount than the root is neither entered nor changed. The walk compares the device and the `statx` mount ID, so a bind mount from the same file system counts too. 
+
+Anything but a folder with more than one name is left as it is and reported with reason `hard_link`: a plain file, a FIFO, a socket or a device node. Another of its names can be outside the tree, and the tree scope never changes anything outside the one tree. `setfacl -R -P` changes such files, so the walk does not match it there, and a caller that needs the whole tree refuses on the count.
+
+By default FIFOs, sockets and device nodes are left too; `setfacl -R -P` gives them the access entry, and `walk.special_files` does as well, for those with one name. Each left-out path counts under one reason. A FIFO, socket or device node with more than one name is reported as `special_file` without `walk.special_files`, and as `hard_link` with it. A default entry applies to folders only.
+
+The output counts every left-out path by reason: `skipped_mounts`, `skipped_hard_links`, `skipped_links`, `skipped_special_files`, `skipped_foreign_owner`, `skipped_inaccessible` and `skipped_unreachable`; the counts are exact. `skipped` names the first of them in walk order, each as `{path, reason}`, with `reason` one of `mount`, `hard_link`, `link`, `special_file`, `foreign_owner`, `inaccessible` and `unreachable`. It holds at most 32, and at most 16,384 bytes once escaped twice, as the receipt's output string escapes it, so the receipt stays under the relay's 65,536 bytes. A caller that needs the whole tree refuses an answer with a nonzero count.
 
 The root of a tree must be a folder. A plain file or anything else refuses `host.input_invalid`, and so does a root with the device and inode of `/`, whatever its spelling or bind mount. The path spelling refuses `/` and its aliases, such as `//`, `/.` and `/srv/..`, as for every path.
 
@@ -290,6 +424,31 @@ Each changed path holds one descriptor until the order ends, so one order can ch
 `absent` removes the named source only when it holds the given certificate; other bytes fail `trust.source_mismatch` and nothing changes. When the plain updater leaves the trust other than asked, for example after the last source's removal or a rotation it does not converge, the primitive fails `trust.not_converged` and changes nothing more. It never rebuilds the whole store.
 
 `systemd.unit.ensure` never counts `activating` or `deactivating` as running or stopped. It starts and stops with `--no-block`, bounds every `systemctl` call by the time left, and waits for a settled state within `budget_ms`, or fails.
+
+`systemd.unit.restart` and `systemd.unit.signal` act on one run of one unit. A restart or a signal is not a desired state, so each is bound to its order: it acts at most once per order.
+
+The executor's open journal record for the order marks it as spent. For these two actions, the executor syncs that record to disk before the first `systemctl` call, so it survives a power loss. A journal that holds only the order's accept record proves that it never acted.
+
+A resend after the `done` record gets the recorded result and never acts again, as for every fenced action. When the `done` record cannot be written, the order still fails `journal_write_failed`, but the executor keeps its result in memory. A resend, also with a fresh nonce, gets that result and never acts again.
+
+Start-up recovery never runs an open order of either action again, because it may already have acted. It ends the order `executor.run_interrupted` (`Action::at_most_once`). The Gateway then reads the unit to learn what happened.
+
+The input refuses an unknown field. `unit` is one systemd unit name: name characters `[A-Za-z0-9_.:\-]`, at most 255 bytes, and a type `service`, `socket`, `target`, `timer`, `path`, `mount`, `swap` or `scope`. A leading `-` or `.`, a `/`, a space and a bare template (`name@.service`) fail `host.input_invalid`. A template instance such as `worker@1.service` passes only with `"template": true`. `signal` is one of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`, `SIGKILL`, `SIGUSR1` and `SIGUSR2`.
+
+Every call is a fixed argv with `--` before the unit, run through `timeout` with an empty environment. `budget_ms` sets an absolute deadline at the order's start. Each call may take exactly what is left of it, in whole milliseconds rounded down. An answer that comes back at or after the deadline is not used:
+
+| Action | Calls |
+| --- | --- |
+| `systemd.unit.restart` | `systemctl show --property=LoadState,ActiveState,InvocationID,ActiveEnterTimestampMonotonic,MainPID -- <unit>`, then `systemctl restart --no-block -- <unit>`, then the same `show` every 250 ms |
+| `systemd.unit.signal` | The same `show`, then `systemctl kill --kill-who=main --signal=<signal> -- <unit>` |
+
+A restart succeeds once the unit is `active` in a new run: its `InvocationID` differs from the one before, or, when either run has none, its `ActiveEnterTimestampMonotonic` is later. It answers `{"state": "restarted", "invocation_id", "active_enter_timestamp_monotonic"}`. A new run that ends `failed` fails `unit.restart_failed`, and no new active run by the deadline fails `unit.restart_timeout`, as does a `show` or `restart` that answers only at or after it. It never restarts twice.
+
+A signal answers `{"state": "delivered", "signal", "main_pid"}` once systemd has delivered it to the main process it read. A unit with no main process (`MainPID=0`) fails `unit.not_running`, and a failed `kill` fails `unit.signal_failed`. A `show` or `kill` that answers at or after the deadline fails `unit.signal_timeout`.
+
+Both fail `unit.not_loaded` when the `LoadState` is not `loaded`, before they act, and their read fails `unit.restart_failed` or `unit.signal_failed`.
+
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one run of one unit and holds no Orbit name. The Gateway sends every name, signal and budget. A restart or signal has no desired state, so it is bound to its order. The input is typed, and `systemctl` and its verbs are fixed in Rust. An executor reports both in its actions from agent 0.42.0. They replace `process.read_instance` and `process.restart` for units and the reload of `instance.names` when those rewrites land; no flow sends them yet.
 
 `config.apply` takes the lock the input names, for example `/etc/caddy/.orbit-publish.lock` or `/run/lock/orbit-dnsmasq.lock`, so it shares the lock with Swamp's writers of the same files. Under it, each live file must hold its `from_sha256` or already the desired bytes, or be absent when the input names no digest. Otherwise it refuses `owned_revision_conflict` before any write. It writes the changed files, runs each validator, and reloads or restarts each unit on every run. A validator comes from a fixed list, and Rust builds its command:
 
@@ -383,11 +542,12 @@ An executor reports the git actions from agent 0.41.0, and the Gateway enables t
 
 ### The incus family
 
-The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet, and its receipt is fenced like the host primitives that change a resource.
+The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. `incus.instance.ensure`'s receipt is fenced like the host primitives that change a resource; `incus.instance.read` only reads.
 
 | Action | Input | What it does |
 | --- | --- | --- |
 | `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles`, `force` and `socket` | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
+| `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`). Reads only, outside the journal. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
 
@@ -417,6 +577,35 @@ Two limits stay for the flow that first sends it. An instance that today's `inst
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one Incus instance. It holds no Orbit name or path, and its only fixed path is the Incus default socket. The order sends every project, instance, snapshot and profile name. It reads back the desired state and answers 0 changes on a repeat. Its input is typed and carries no command; the Rust code fixes every request.
 
 An executor reports it in its actions from agent 0.39.0, so the Gateway admits a flow that uses it only on Nodes that report it.
+
+#### incus.instance.read
+
+`incus.instance.read` takes the same `project`, `name`, `socket` and `timeout_seconds` checks as `incus.instance.ensure`; an unknown field fails `incus.input_invalid` before any request. It never writes. It reads in three steps, none of them recursive:
+
+1. `GET /1.0/instances/<name>?project=<project>` answers the status and the configuration.
+2. `GET /1.0/instances/<name>/snapshots?project=<project>` lists the snapshot URLs.
+3. `GET /1.0/instances/<name>/snapshots/<snapshot>?project=<project>` answers each snapshot's creation time, one snapshot at a time.
+
+Incus unescapes the snapshot name in that last path twice. So the read percent-encodes the name twice, and the answer must name the same snapshot.
+
+A recursive read would carry every snapshot's configuration in one answer. That answer grows with the snapshot history past the 4 MB the client reads from Incus, while the read keeps only names and times. One snapshot whose own answer passes 4 MB still fails.
+
+A 404 on the first request answers `{"state": "absent"}`. Incus also answers 404 for a project it does not hold, which reads the same. Otherwise it answers `{"state": "present", "status", "config", "snapshots"}`:
+
+- `status` is Incus's status as it answers it, such as `Running`, `Stopped` or `Frozen`.
+- `config` is the instance's own configuration as a map of strings. It holds the `user.*` and `volatile.*` keys, such as `volatile.uuid` and `user.source_snapshot`.
+- `config` leaves out the keys its profiles add.
+- `snapshots` lists each snapshot's `name` and `created_at` in the order Incus lists them. The name is the snapshot's own, without the instance's.
+- A snapshot name is any name Incus admits, such as `2026-11-28T13:00:00Z`, `seed%41` or one with a DEL byte.
+- Incus lists the name in its URL unescaped. The read takes it exactly as listed, so `seed%41` stays `seed%41`.
+- The read refuses only a listed name that cannot be one path part: empty, `.`, `..`, or holding a `/`.
+- An instance without snapshots answers `snapshots: []`.
+
+Every other Incus error fails `incus.api_failed`, a 404 on the list or on a snapshot removed during the read included. An unreachable socket, an answer for another name, or an answer without a status, a configuration of strings or a creation time fails the same way. So does a snapshot URL that is not `/1.0/instances/<name>/snapshots/<snapshot>` followed by exactly `?project=<project>`, or by nothing for `default`, and a snapshot answer for another name. The deadline fails `incus.operation_timeout`, as for `incus.instance.ensure`.
+
+The answer must fit one reply. The executor sends it only when its JSON string encoding, escapes included, is at most 60 KiB (`relay::MAX_OUTPUT_BYTES`: the 64 KiB reply bound of the relay and the observer less 4 KiB for the reply's other fields). A larger answer fails `incus.output_too_large` and sends nothing of it, never a cut answer.
+
+It meets the [five conditions](#what-a-primitive-may-be): one Incus instance, no Orbit name or path, the project and name from the Gateway, read-only, and typed input with no command; the Rust code fixes every request. It replaces the seed choice of `instance.clone` and the machine id read of `instance.prepare` once their rewrite group composes it. An executor reports it in its actions from the first agent release that holds it, so the Gateway admits a flow that reads an instance only on Nodes that report it.
 
 #### Network ACLs, devices and volumes
 
@@ -457,6 +646,53 @@ Incus itself refuses to delete a volume that an instance uses, so `absent` has n
 Every input is typed. An unknown field, a name that is not one plain path part (`[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`), a socket that is not a plain absolute path, or a `timeout_ms` outside its range refuses `incus.input_invalid` before any request. Each primitive reads the resource back after a change and answers `applied` with its number of changes. When the read-back differs from the input, it fails `incus.not_converged`. A socket it cannot open, an API error or a failed operation answers `incus.api_failed`; its detail goes only to the executor's log.
 
 They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incus resource, a program on the host with its own interface. Its name and input describe the ACL, device or volume, and the Gateway sends every project, pool, name, device, rule and key; the Rust code holds only the Incus default socket and the `user.source` and `user.source.copying` keys. Each is desired state with a read-back. Each sends only typed JSON that it builds itself, never a command from the order.
+
+### The docker family
+
+The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. No flow sends it yet. Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container, and its receipt is fenced like the host primitives that change a resource.
+
+| Action | Input | What it does |
+| --- | --- | --- |
+| `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). |
+| `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`). |
+
+The input refuses an unknown field, so it carries no command, image or argument list. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
+
+Each read is `GET /containers/<name>/json`; a 404 is a missing container. Docker also resolves an ID prefix, so an answer whose `Name` is not `/<name>` fails `docker.api_failed` before any change. So does an answer without `HostConfig.AutoRemove`. Every change addresses the container by the `Id` that read answered.
+
+Docker deletes a container with `HostConfig.AutoRemove` once it stops, so a start, a stop or a restart of it would be a deletion, and a delete would race Docker's own removal. Before any of them, `absent` included, for every status and with or without `force`, the primitive refuses such a container with `docker.container_auto_remove`.
+
+| Found | Ordered | Change |
+| --- | --- | --- |
+| Missing | `running` or `stopped` | Refuses `docker.container_missing`: the primitive never creates a container |
+| `exited` or `created` | `running` | `POST /containers/<id>/start`; a 304, Docker's answer for a container already running, counts 0 changes |
+| `running` | `stopped` | `POST /containers/<id>/stop?t=<stop_seconds>`; a 304 counts 0 changes |
+| `running` or `exited` as ordered | the same | Nothing: 0 changes |
+| Any other status, such as `paused` or `restarting` | `running` or `stopped` | Refuses `docker.container_state_unsupported` |
+| Not `exited` or `created` | `absent` | Refuses `docker.container_running` without `force` |
+| Present | `absent` | `DELETE /containers/<id>?v=false&force=<force>`, exactly that container and never a volume: its volumes stay, and a flow removes one with its own primitive. A 404 means it went meanwhile |
+| Missing | `absent` | Nothing: 0 changes |
+
+The read-back requires the same `Id` at `running` or `exited` exactly; `absent` succeeds only when the final read finds no container. Otherwise it fails `docker.readback_mismatch`.
+
+A restart is bound to its order. Its `open` record is synced to disk before it runs (`Journal::append_synced`). Before it calls Docker, `docker.container.restart` writes a `note` record to the executor's [journal](#journal-and-recovery) and syncs it; when the sync is not confirmed, it fails `docker.record_failed` and sends no restart. The note holds the container's `Id` and `State.StartedAt`, under the order's nonce and its `operation`, `action` and `target`. Each order has its own note, whatever its Operation reference holds. Then it sends `POST /containers/<id>/restart?t=<stop_seconds>`. The journal keeps the note while the order is open, through compaction, and hands it to the order's repeat after a crash. The `done` record ends it.
+
+| On the Node | What it does | `restarted` |
+| --- | --- | --- |
+| No note, and a fresh order | Records the run, restarts it | `now` |
+| No note, and an order the journal handed back for recovery | Refuses `docker.restart_unresolved`: it never restarts again | |
+| A note with an `Id` and a `StartedAt` | Never restarts again: it reads for a newer run | `recovered` |
+| A note without both, or a `StartedAt` Docker would not write | Refuses `docker.record_invalid`: it neither restarts nor proves a restart | |
+
+Only a missing note of a fresh order allows the restart. When the `done` record of a restart cannot be written, the executor keeps the result in memory: a resend of the same step, with a fresh nonce, gets that result and writes its `done` record, and never runs again.
+
+Either way it reads the container every 250 ms until the same `Id` is `running` with a `StartedAt` later than the recorded one, within the budget. Without one it fails `docker.restart_unverified`, or `docker.restart_unresolved` after an earlier attempt. A crash between the note and the restart leaves the order spent too: its repeat fails `docker.restart_unresolved`, and the Gateway decides. A note that cannot be journaled fails `docker.record_failed` before any restart. A resend whose `done` record exists gets the journal's stored result, as for every fenced action.
+
+The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it; past it the order fails `docker.timeout`. A Docker error, an unreachable socket or an answer that is not JSON fails `docker.api_failed`.
+
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name. `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows. The input is typed and carries no command; the Rust code fixes every request.
+
+An executor reports them in its actions from agent 0.42.0, so the Gateway admits a flow that uses them only on Nodes that report them.
 
 ### The instance family
 
@@ -507,7 +743,7 @@ A unit in an Instance container is not covered: Swamp first moves the container'
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read` and `git.worktree.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, so a change always takes the durable order stream.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read` and `incus.instance.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
 
@@ -525,9 +761,11 @@ The calls, their environment and their overrides are exactly the SSH reader's, s
 
 ## Journal and recovery
 
-The executor appends JSON records to `/var/lib/orbit/executor/journal`: `seen` on acceptance, `open` before execution, and `done` after completion (orders that expire while waiting for a target lock record `executor.order_expired` without acting). A background syncer fsyncs once per second and compacts live records (active nonces, open orders, and 24 hours of done records) every 10 minutes or 10,000 writes.
+The executor appends JSON records to `/var/lib/orbit/executor/journal`: `seen` on acceptance, `open` before execution, `note` when an open order's action records what it found before it changes its resource (`docker.container.restart`), and `done` after completion (orders that expire while waiting for a target lock record `executor.order_expired` without acting). A background syncer fsyncs once per second and compacts live records (active nonces, open orders, and 24 hours of done records) every 10 minutes or 10,000 writes.
 
-At startup, the executor creates the `journal.accepts` marker, marks any `seen`-without-`open` order as `executor.order_expired`, and replays any `open`-without-`done` order under its target lock before accepting new work on that target.
+At startup, the executor creates the `journal.accepts` marker, marks any `seen`-without-`open` order as `executor.order_expired`, and replays any `open`-without-`done` order under its target lock before accepting new work on that target, with the `note` its earlier execution wrote.
+
+An `open`-without-`done` `conn.session.issue` or `conn.pairing.issue` is never replayed: it may have made its item. Recovery records `conn.issue_outcome_unknown` for it instead ([The Conn Server primitives](#the-conn-server-primitives)).
 
 For the fenced actions (`instance.destroy`, `instance.fetch_branch`, `instance.sync_base`, `instance.clear_base`, and the Route update's `tls.ensure_csr`, `route.publish_site` and `dns.publish_records`), an order that expires before taking the target lock never settles the step, and a result goes back only after its `done` record is durable. A terminal receipt is sent only after the executor appends its `done` record. It retains a terminal refusal, such as `instance.removal_dataset_taken`, just like a successful removal. After a lost receipt, a fresh order for the same step returns that stored result without repeating the deletion, as long as the order expires within the [journal's replay window](/reference/gateway-engine#instancedestroy).
 

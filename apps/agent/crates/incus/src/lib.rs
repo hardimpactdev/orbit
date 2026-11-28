@@ -2,6 +2,7 @@
 //! through the Incus REST API over its unix socket. No primitive here runs the `incus` command.
 //!
 //! - [`instance_ensure`] (`incus.instance.ensure`): one Incus instance, copied from a snapshot, running, stopped or absent.
+//! - [`instance_read`] (`incus.instance.read`): the state, configuration and snapshots of one Incus instance, read only.
 //! - [`acl_ensure`] (`incus.acl.ensure`): one network ACL in one project, or its absence.
 //! - [`device_ensure`] (`incus.device.ensure`): one device key of one instance, or its absence.
 //! - [`volume_ensure`] (`incus.volume.ensure`): one custom storage volume copied from a source volume or snapshot, or its absence.
@@ -13,8 +14,11 @@ mod acl;
 mod api;
 mod device;
 mod instance;
+mod read;
 mod volume;
 
+#[cfg(test)]
+mod read_tests;
 #[cfg(test)]
 mod resource_tests;
 #[cfg(test)]
@@ -31,6 +35,7 @@ pub use acl::acl_ensure;
 pub use api::NodeSystem;
 pub use device::device_ensure;
 pub use instance::instance_ensure;
+pub use read::{instance_read, InstanceRead, Snapshot};
 pub use volume::volume_ensure;
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
