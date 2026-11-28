@@ -10,6 +10,7 @@ import hashlib
 import json
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -107,6 +108,70 @@ class AccessLane(RouteLane):
             result['access'] = self.access_receipts(summary, operation)
         self.hosts[name].update(result | {'acl': self.acl(path)})
         self.record(name + '-host-route', result | {'operation_summary': summary})
+
+    def static_page(self, domain):
+        """A static file every Laravel skeleton serves from `public`, through Caddy, trusting only the nested root."""
+        response = subprocess.run(['curl', '--noproxy', '*', '--silent', '--output', '/dev/null', '--write-out', '%{http_code}', '--max-time', '5',
+                                   '--cacert', self.ca_path, '--resolve', f'{domain}:443:{self.node_ip}', f'https://{domain}/robots.txt'],
+                                  capture_output=True, text=True, timeout=8, check=False)
+        return response.stdout or '000'
+
+    def tree_acl(self, path):
+        """`getfacl -R` of one tree, each file's block sorted by path: a folder lists its entries in read order."""
+        text = self.guest(self.node, 'sh', '-c', 'cd "$1" && getfacl -R -P . 2>/dev/null', 'sh', path, timeout=120)
+        return '\n\n'.join(sorted(block.strip() for block in text.split('\n\n') if block.strip()))
+
+    @traced
+    def host_refused_site(self, name, host, web_root):
+        """A second web root on a host fixture's checkout whose tree holds a file with two names: the engine create must refuse
+        with `route.publish_failed` at the Node's site step, after every grant ran, and the fixture's own Route (the sibling web
+        root, `public`) must answer 200 before, during and after it, with `getfacl` of its tree unchanged."""
+        fixture = self.hosts[host]
+        sibling = fixture['domain']
+        served = fixture['path'] + '/public'
+        link = f"{fixture['path']}/{web_root}/.proof-second-name"
+        before = {'page': self.static_page(sibling), 'acl': self.tree_acl(served)}
+        require(before['page'] == '200', f'sibling web root {sibling} answers {before["page"]} before the create')
+        self.guest(self.node, 'runuser', '-u', 'orbit', '--', 'sh', '-eu', '-c',
+                   'first=$(find "$1" -type f | head -n 1); test -n "$first"; ln "$first" "$2"', 'sh', f"{fixture['path']}/{web_root}", link)
+        self.set_dns(True)
+        domain = self.domain(name)
+        samples, done = [], threading.Event()
+
+        def sample():
+            while not done.is_set():
+                samples.append(self.static_page(sibling))
+                time.sleep(0.2)
+
+        watcher = threading.Thread(target=sample, daemon=True)
+        watcher.start()
+        try:
+            row = self.admitted('POST', 'routes', {'instance_id': fixture['instance'], 'domain': domain, 'web_root': web_root}, name + '-route-create')
+            operation = int(row['id'])
+            self.terminal(operation, expect='failed', seconds=420)
+        finally:
+            done.set()
+            watcher.join(10)
+            self.guest(self.node, 'rm', '-f', '--', link)
+        summary = self.operation(operation, 'engine')
+        failure = self.db(f"SELECT error_code, json_extract(result,'$.failure.failed_step') AS failed_step FROM operations WHERE id={operation}")[0]
+        steps = {step['name']: step for step in summary['steps']}
+        refused = [step for step in summary['steps'] if step['action'] == 'acl.check' and step['status'] == 'failed']
+        orders = [step for step in summary['steps'] if step['action'] == 'posix.acl.ensure']
+        after = {'page': self.static_page(sibling), 'acl': self.tree_acl(served)}
+        result = {'operation': operation, 'error_code': failure['error_code'], 'failed_step': failure['failed_step'],
+                  'refused': [step['name'] for step in refused], 'orders_done': sum(step['status'] == 'done' for step in orders), 'orders': len(orders),
+                  'samples': {code: samples.count(code) for code in sorted(set(samples))}, 'before_page': before['page'], 'after_page': after['page'],
+                  'sibling_acl_unchanged': after['acl'] == before['acl'], 'site_steps_after_checks': [name for name in steps
+                  if name.startswith(f'site-{self.node_id}-') and any(part in name for part in ('-url-', '-link-', '-caddy', '-cert-')) and steps[name]['first_sent_ms']]}
+        self.record(name + '-refused-site', result)
+        require(failure['error_code'] == 'route.publish_failed' and failure['failed_step'] == f'Install cert, publish site-{self.node_id}',
+                f'the refused create recorded {failure}')
+        require(refused and refused[0]['error_code'] == 'route.publish_failed', f'no access check refused: {result}')
+        require(result['orders_done'] == result['orders'], f'a refusal stopped before every access order ran: {result}')
+        require(not result['site_steps_after_checks'], f'site steps after the checks ran: {result}')
+        require(samples and set(samples) == {'200'} and after['page'] == '200', f'the sibling web root did not answer 200 throughout: {result}')
+        require(result['sibling_acl_unchanged'], 'getfacl of the sibling web root changed')
 
     def access_receipts(self, summary, operation):
         """Each `posix.acl.ensure` step is a Gateway-signed order whose receipt settles only on `output`: the step's recorded output

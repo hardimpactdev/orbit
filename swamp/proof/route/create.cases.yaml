@@ -27,6 +27,27 @@ cases:
     expect:
       - access_compare: {engine: signed, swamp: main}
       - clone_cleanup: {}
+  - id: refused-tree-keeps-the-sibling-root
+    batch: fresh-fleet
+    covers: ["path:access", "path:refused"]
+    summary: >-
+      Two web roots on one host checkout. The checkout's own Route (public) is made on Swamp and answers 200. A second Route
+      (resources) holds a file with two names in its tree, so the engine create refuses with route.publish_failed at the Node's
+      site step, after every deny and grant order ran and before any other site step. The sibling web root answers 200 before,
+      during and after the refused create, and getfacl -R of its tree is unchanged.
+    fails_today: "Needs posix.acl.tree_options; it runs with the pin that ships ORB-6426. Until then admission keeps the create on Swamp."
+    exclusive: true
+    timeout: 1700
+    setup:
+      - access_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main, laravel_branch: "12.x"}
+    act:
+      - clone_create: {name: sibling, via: engine}
+      - route_create: {name: neighbour, clone: sibling}
+      - host_route: {name: app, via: swamp, sibling: neighbour}
+      - host_refused_site: {name: second, host: app, web_root: resources}
+    expect:
+      - clone_cleanup: {}
 uncovered:
   "path:access": "One served root (public) of a checkout not marked Laravel: a Laravel Instance's own Route rewrites its whole .env, so it runs on Swamp. Laravel's public storage behind its link is covered by Gateway tests only. A checkout with several served roots, a nested worktree, and a tree past the executor's 1,048,576 open files are covered by Gateway and executor tests only."
+  "path:refused": "A refusal on a mount, a path of another owner, a folder the account cannot read and a root it cannot reach is covered by Gateway tests and the local parity run only."
   "path:failed": "A failed posix.acl.ensure order is covered by executor tests (acl.ensure_failed puts every changed path back) and Gateway tests only."
