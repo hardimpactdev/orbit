@@ -52,8 +52,7 @@ final readonly class RouteFileGuards
                 // The catalog's bytes as rendered, and as Swamp's withdrawal writes the same state: config.apply compares the live
                 // file byte for byte, so the engine takes either serialization as the state it rendered from.
                 'catalog_file' => $dns === null ? null : hash('sha256', ValidatedData::string($dns['catalog'])),
-                'catalog_swamp' => $dns === null ? null : hash('sha256', self::swampCatalog(ValidatedData::string($dns['catalog']))),
-                'catalog_swamp_records' => $dns === null ? null : hash('sha256', self::swampCatalogRecordsFirst(ValidatedData::string($dns['catalog'])))], is_string(...));
+                'catalog_swamp' => $dns === null ? null : hash('sha256', self::swampCatalog(ValidatedData::string($dns['catalog'])))], is_string(...));
         }
 
         return $guards;
@@ -132,25 +131,6 @@ final readonly class RouteFileGuards
      * A catalog as Swamp's withdrawal writes it (`orbit_route_withdraw.merge_dns`): Python's compact `json.dumps` with
      * `ensure_ascii=False`, in the render's key order, each empty array read as an empty map, and one newline.
      */
-    /**
-     * The same state as Swamp's withdrawal writes it over a catalog whose top level starts with `records`: Swamp keeps the order
-     * of the file it merges into, which on the nested VPN Node holds `records` first (`SWAMP_CATALOG`, crates/dns/src/tests.rs).
-     * Each empty map is `{}` as in [self::swampCatalog]; only the top-level order differs.
-     */
-    public static function swampCatalogRecordsFirst(string $catalog): string
-    {
-        $state = json_decode(self::swampCatalog($catalog), false, 512, JSON_THROW_ON_ERROR);
-        if (! $state instanceof \stdClass) {
-            return self::swampCatalog($catalog);
-        }
-        $fields = get_object_vars($state);
-        if (array_key_exists('records', $fields)) {
-            $fields = ['records' => $fields['records'], ...array_diff_key($fields, ['records' => true])];
-        }
-
-        return json_encode((object) $fields, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
-    }
-
     public static function swampCatalog(string $catalog): string
     {
         $maps = static function (mixed $value) use (&$maps): mixed {

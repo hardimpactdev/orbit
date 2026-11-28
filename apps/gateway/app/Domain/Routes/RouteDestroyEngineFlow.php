@@ -247,7 +247,7 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
     /**
      * The `dnsguard-<i>` step of [self::dnsSteps], after both reads and before either file changes: each file is a link (removed
      * next, never followed) or a plain file that [self::guardedDns] admits, the admitted state as rendered or in Swamp's or the
-     * canonical serialization, or the desired state as rendered or in Swamp's serialization. Anything else, a changed answer or
+     * canonical serialization (main's `catalog_swamp` and `catalog`), or the desired bytes as rendered. Anything else, a changed answer or
      * another kind at either path, refuses `owned_revision_conflict`, so a conflict on either file leaves both as they were.
      *
      * @param  array<string, mixed>  $row  The rendered records and catalog.
@@ -497,20 +497,12 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
         $reads = ['records' => $records, 'catalog' => $catalog];
         $file = static function (string $path, string $content, string $file, string $admitted) use ($reads, $guard): array {
             $read = $reads[$file];
-            // The desired catalog already in one of Swamp's serializations stays as it is: the same state, so nothing is written.
-            if ($file === 'catalog' && $read !== null && $read['kind'] === 'file') {
-                foreach ([RouteFileGuards::swampCatalog($content), RouteFileGuards::swampCatalogRecordsFirst($content)] as $form) {
-                    if ($read['sha256'] === hash('sha256', $form)) {
-                        $content = $form;
-                    }
-                }
-            }
             $from = match (true) {
                 $read === null => self::digest($guard, $admitted),
                 $read['kind'] === 'link' => null,
                 $read['kind'] === 'file' && $read['sha256'] === hash('sha256', $content) => $read['sha256'],
                 // The admitted catalog in another writer's bytes: Swamp's withdrawal, or the canonical form.
-                $read['kind'] === 'file' && $file === 'catalog' && in_array($read['sha256'], array_filter([$guard['catalog_swamp'] ?? null, $guard['catalog_swamp_records'] ?? null, $guard['catalog'] ?? null]), true) => $read['sha256'],
+                $read['kind'] === 'file' && $file === 'catalog' && in_array($read['sha256'], array_filter([$guard['catalog_swamp'] ?? null, $guard['catalog'] ?? null]), true) => $read['sha256'],
                 default => self::digest($guard, $admitted),
             };
 
