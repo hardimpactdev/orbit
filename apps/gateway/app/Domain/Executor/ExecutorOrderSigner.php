@@ -60,6 +60,7 @@ final readonly class ExecutorOrderSigner
         'instance.sync_base',
         'instance.t3',
         'instance.work_read',
+        'json.ensure',
         'posix.acl.ensure',
         'process.ensure_state',
         'process.read_instance',
