@@ -256,9 +256,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
         features.push("posix.acl.tree_options");
     }
-    // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it.
+    // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
+    // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
-        features.push("systemd.unit.strict");
+        features.extend(["systemd.unit.strict", "systemd.unit.strict_parity"]);
     }
     serde_json::json!({
         "actions": actions,
@@ -606,7 +607,7 @@ mod tests {
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
         };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict"]));
+        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
     }
 }
