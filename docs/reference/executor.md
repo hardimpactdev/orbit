@@ -317,21 +317,54 @@ So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one a
 
 #### Inside an instance
 
-`file.ensure` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node, with the project and instance checked as Incus names. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named. Without `at`, both act on the Node as above.
+`file.ensure` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+
+Only an omitted `at` selects the Node. An `at` of `null`, and a positional array for `at`, `instance`, `owner`, `content` or `blob`, fails `host.input_invalid` before any lookup or write. The names must be ones Incus admits.
+
+An instance name is a host name label. It holds 1 to 63 ASCII letters, digits and `-`. Its first and last character is not a `-`, and it is not a decimal number that fits 64 bits.
+
+A project name holds 1 to 64 bytes. Its first and last byte is an ASCII letter or digit. It holds no `_`, no control character, no space and none of `"$&'*+/:?`.
+
+Each state first reads what the entry at the path is, itself, without following a final link ([how](#how-the-entry-is-read)).
 
 | State with `at` | Input | Work |
 | --- | --- | --- |
-| `file` | `path`; `content` a blob or `{"node_file": path}`, an absolute plain file on the Node, opened without following a link; optional `source_sha256`, which a `node_file` must hash to; `owner` `{uid, gid, mode}`, numeric ids inside the instance | Reads the file with `incus file pull --archive`: a match of digest, uid, gid and mode answers 0. Otherwise `incus file push` from standard input, a read-back, and 1 |
-| `directory` | `path`, `owner` `{uid, gid, mode}` | A folder that is there answers 0 without an owner or mode check. A missing one is made with `incus file create --type directory`, owner and mode, and answers 1 |
-| `absent` | `path`, `recursive: true` | `incus file delete --force`, which removes a folder with its content, so an order without `recursive` fails `host.input_invalid`. A path that is already gone answers 0 changes |
+| `file` | `path`; `content` a blob or `{"node_file": path}`, an absolute plain file on the Node, opened without following a link; optional `source_sha256`, which a `node_file` must hash to; `owner` `{uid, gid, mode}`, numeric ids inside the instance | See [A file](#a-file) |
+| `directory` | `path`, `owner` `{uid, gid, mode}` | See [A folder](#a-folder) |
+| `absent` | `path`, optional `recursive` | See [Absent](#absent) |
 
-`node_file` is valid only with `at`; on the Node, `source_path` names a Node file. `link` and `from_sha256` are not admitted with `at`. The answer keeps its shape: the number of changes. `incus file pull --archive` keeps a file's uid, gid and mode, so a file is read into a private folder under the Node's `/tmp`, hashed and compared, and the folder is removed. A folder where a file is asked for fails `file.ensure_failed`.
+`node_file` is valid only with `at`; on the Node, `source_path` names a Node file. `link` and `from_sha256` are not admitted with `at`. The answer keeps its shape: the number of changes.
 
-Known limit, accepted: an existing folder answers 0 without an owner or mode check, because no `incus file` command reads a folder's own owner and mode. `--archive` implies `--recursive` and would copy the whole tree, and `incus query` neither sends `HEAD` nor prints the response headers that carry them. `directory` with `at` reads only whether the folder is there, from `incus file pull` of the path, and makes no Incus API call. A missing folder's parent must exist. It never repairs an existing folder's owner or mode: a flow that needs them known removes the folder first, as `instance.sync_base` does.
+##### A file
 
-The client exits 1 for every failure, so its messages are the only signs: `file does not exist` for a missing path, and `--recursive/-r is required when pulling directories` for a folder. Any other failure fails `file.ensure_failed`.
+A file that is there is pulled with `incus file pull --archive`, which keeps its uid, gid and mode, into a private folder under the Node's `/tmp`. It is hashed and compared, and the folder is removed.
 
-`account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node: the line of the user's name, then the group line of its gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` with `at`.
+When the digest, uid, gid and mode all match, the answer is 0 and nothing is written. Otherwise, and for a missing file in a parent folder, `incus file push` writes the bytes the executor read and hashed, from standard input, with the owner and mode. A read-back of the same four facts must match, else `file.ensure_failed`, and the answer is 1. A link, a folder or a parent that is not a folder fails `file.ensure_failed`, and nothing is written.
+
+##### A folder
+
+A folder that is there answers 0 without an owner or mode check, because no `incus file` command reads a folder's own owner and mode. That limit is accepted. It never repairs an existing folder's owner or mode: a flow that needs them known removes the folder first, as `instance.sync_base` does.
+
+A missing folder is made with `incus file create --type directory` and the owner and mode, only in a parent that is a folder, because Incus would also make the missing parents. Its owner and mode are then read back from a `--archive` copy of the new, empty folder. Incus sets an owner it cannot map as `0:0` and reports success, so a read-back that differs fails `file.ensure_failed`. A link or a file in the folder's place fails too, because `incus file create` would follow the link.
+
+##### Absent
+
+A missing path answers 0. A file or a link is removed itself with `incus file delete`; a link's target stays. A folder is removed with its tree by `incus file delete --force` only when `recursive` is set; without it, `file.input_invalid`. `--force` follows a final link, so it is only used on an entry read as a folder. The path is read again and must be gone.
+
+##### How the entry is read
+
+`incus file pull --archive` keeps a final link as a link. Into a Node folder that does not exist, it fails before it copies anything, on its client's first local call for the entry: `mkdir` for a folder, `symlink` for a link, `open` for anything else. The client exits 1 for every failure, so its messages are the only signs, as `file does not exist` is for a missing path.
+
+Known limits of `incus file`, which no subcommand can lift:
+
+- A device or a pipe reads as a plain file. The client opens it as one, and `--archive` copies it as an empty file. A device in a file's place is written through.
+- No subcommand reads the link count. A file with another hard link cannot be told from one without, and a write changes every name of the file.
+- `incus file push` truncates and writes the file in place. No subcommand renames, so an interrupted push can leave a partial file.
+- After a partial push, the next run reads a digest that differs and writes the file again.
+
+The entry is read in one call and changed in the next, so an entry swapped in between is not seen.
+
+`account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node. It takes the line of the user's name, then the group line whose gid, read as a number, is the primary gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` with `at`.
 
 #### The host name
 

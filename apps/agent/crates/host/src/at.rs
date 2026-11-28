@@ -5,10 +5,9 @@
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::LazyLock;
 
-use regex::Regex;
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::{sha256, System};
 
@@ -17,11 +16,8 @@ const INCUS: &str = "/usr/bin/incus";
 const SECONDS: u32 = 300;
 /// Where a pulled copy is read on the Node, in a private folder of its own that is removed again.
 const SCRATCH: &str = "/tmp";
-
-/// An Incus project name: no wildcard, no separator, nothing to escape in a URL.
-static PROJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$").expect("a valid pattern"));
-/// An instance name as Incus admits it: a host name label.
-static INSTANCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9-]{0,62}$").expect("a valid pattern"));
+/// The characters Incus refuses inside a project name, besides control characters and `_`.
+const PROJECT_REFUSED: &str = "\"$&'*+/:?` ";
 
 /// `{"instance": {"project": "…", "name": "…"}}`.
 #[derive(Debug, Clone, Deserialize)]
@@ -64,17 +60,50 @@ pub(crate) struct Held {
     pub(crate) mode: u32,
 }
 
-/// What is at a path inside the instance.
+/// What the entry at a path inside the instance is, itself: a final link is a link, never its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     File,
     Folder,
+    Link,
+}
+
+/// Whether each member of an order that names a struct is a JSON object, when it is there. serde's derive also fills a struct
+/// from a positional array and reads `null` as an omitted option, so only an omitted `at` selects the Node.
+pub(crate) fn objects(input: &Value, members: &[&[&str]]) -> bool {
+    input.is_object()
+        && members.iter().all(|path| {
+            let mut value = input;
+            for key in *path {
+                match value.get(key) {
+                    Some(next) => value = next,
+                    None => return true,
+                }
+            }
+            value.is_object()
+        })
 }
 
 impl At {
-    /// Whether the project and instance names are Incus names.
+    /// Whether the project and instance names are names Incus admits.
+    ///
+    /// An instance name is a host name label, as Incus checks it: 1 to 63 ASCII letters, digits and `-`, neither first nor
+    /// last a `-`, and not a decimal number that fits 64 bits. A project name is 1 to 64 bytes whose first and last are ASCII
+    /// letters or digits, with no `_`, no control character and none of `"$&'*+/:?` or space.
     pub(crate) fn valid(&self) -> bool {
-        PROJECT.is_match(&self.instance.project) && INSTANCE.is_match(&self.instance.name)
+        let name = &self.instance.name;
+        let instance = (1..=63).contains(&name.len())
+            && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && !name.starts_with('-')
+            && !name.ends_with('-')
+            && name.parse::<u64>().is_err();
+        let project = &self.instance.project;
+        let ends = |byte: Option<&u8>| byte.is_some_and(u8::is_ascii_alphanumeric);
+        let valid_project = (1..=64).contains(&project.len())
+            && ends(project.as_bytes().first())
+            && ends(project.as_bytes().last())
+            && !project.chars().any(|c| c == '_' || c.is_control() || PROJECT_REFUSED.contains(c));
+        instance && valid_project
     }
 
     /// `incus --project <project> file <args…>`.
@@ -87,30 +116,60 @@ impl At {
         format!("{}{path}", self.instance.name)
     }
 
-    /// Writes `bytes` to the file at `path`, replacing it, with the owner and mode, from standard input.
+    /// Writes `bytes` to the file at `path` with the owner and mode, from standard input. Incus opens a file that is there
+    /// and truncates it in place; a missing parent fails.
     pub(crate) fn push(&self, system: &impl System, path: &str, bytes: &[u8], uid: u32, gid: u32, mode: u32) -> Result<(), String> {
         let (uid, gid, mode) = (uid.to_string(), gid.to_string(), format!("{mode:04o}"));
         self.call(system, &["push", "--uid", &uid, "--gid", &gid, "--mode", &mode, "-", &self.target(path)], Some(bytes)).map(drop)
     }
 
-    /// Makes the folder at `path` with the owner and mode; its parent must exist.
+    /// Makes the folder at `path` with the owner and mode. Incus also makes missing parents and follows a final link, so the
+    /// caller makes sure that the path is missing and its parent a folder.
     pub(crate) fn directory(&self, system: &impl System, path: &str, uid: u32, gid: u32, mode: u32) -> Result<(), String> {
         let (uid, gid, mode) = (uid.to_string(), gid.to_string(), format!("{mode:04o}"));
         self.call(system, &["create", "--type", "directory", "--uid", &uid, "--gid", &gid, "--mode", &mode, &self.target(path)], None).map(drop)
     }
 
-    /// Removes the path with everything under it; `false` when nothing was there.
-    pub(crate) fn delete(&self, system: &impl System, path: &str) -> Result<bool, String> {
-        self.found(self.call(system, &["delete", "--force", &self.target(path)], None)).map(|done| done.is_some())
+    /// Removes the file or the link itself at `path` with `incus file delete`; a link's target stays.
+    pub(crate) fn delete(&self, system: &impl System, path: &str) -> Result<(), String> {
+        self.call(system, &["delete", &self.target(path)], None).map(drop).map_err(|error| format!("{}: {error}", self.instance.name))
     }
 
-    /// The bytes of the plain file at `path`, or `None` when nothing is there.
+    /// Removes the folder at `path` with its tree with `incus file delete --force`. Its client follows a final link, so the
+    /// caller uses it only for an entry it read as a folder.
+    pub(crate) fn delete_tree(&self, system: &impl System, path: &str) -> Result<(), String> {
+        self.call(system, &["delete", "--force", &self.target(path)], None).map(drop).map_err(|error| format!("{}: {error}", self.instance.name))
+    }
+
+    /// The bytes of the file at `path`, or `None` when nothing is there. A final link is followed, as a reader would.
     pub(crate) fn pull(&self, system: &impl System, path: &str) -> Result<Option<Vec<u8>>, String> {
         self.found(self.call(system, &["pull", &self.target(path), "-"], None))
     }
 
-    /// The plain file at `path` as `incus file pull --archive` keeps it, with its owner and mode, in a private folder on the
-    /// Node that is removed again; `None` when nothing is there. Anything but a plain file fails.
+    /// What the entry at `path` is, or `None` when nothing is there, and nothing is copied. `incus file pull --archive` keeps
+    /// a final link as a link; into a Node folder that does not exist, it fails before it copies anything, on the first local
+    /// call its client makes for the entry: `mkdir` for a folder, `symlink` for a link and `open` for anything else. The
+    /// client exits 1 for every failure, so its message is the only sign. A device reads as a file.
+    pub(crate) fn kind(&self, system: &impl System, path: &str) -> Result<Option<Kind>, String> {
+        let scratch = Scratch::new(system)?;
+        let local = scratch.0.join("none").join("held").display().to_string();
+        let Err(error) = self.call(system, &["pull", "--archive", &self.target(path), &local], None) else {
+            return Err(format!("{path}: a copy into a missing folder succeeded"));
+        };
+        let failed = |call: &str| error.starts_with(&format!("Error: {call} ")) && error.contains(&format!("{local}: "));
+        if failed("mkdir") {
+            Ok(Some(Kind::Folder))
+        } else if failed("symlink") {
+            Ok(Some(Kind::Link))
+        } else if failed("open") {
+            Ok(Some(Kind::File))
+        } else {
+            self.found(Err(error)).map(|_| None)
+        }
+    }
+
+    /// The file at `path` as `incus file pull --archive` keeps it, with its owner and mode, in a private folder on the Node
+    /// that is removed again; `None` when nothing is there. The caller has read the entry as a file with [`At::kind`].
     pub(crate) fn held(&self, system: &impl System, path: &str) -> Result<Option<Held>, String> {
         let scratch = Scratch::new(system)?;
         let copy = scratch.0.join("held");
@@ -125,13 +184,15 @@ impl At {
         Ok(Some(Held { sha256: sha256(&bytes), uid, gid, mode }))
     }
 
-    /// Whether `path` is a file or a folder, or `None` when nothing is there. `incus file pull` of a folder without
-    /// `--recursive` fails with its own message after the daemon named the path a folder: that message is the only sign.
-    pub(crate) fn kind(&self, system: &impl System, path: &str) -> Result<Option<Kind>, String> {
-        match self.call(system, &["pull", &self.target(path), "-"], None) {
-            Err(error) if error.ends_with("is required when pulling directories") => Ok(Some(Kind::Folder)),
-            other => self.found(other).map(|held| held.map(|_| Kind::File)),
+    /// The uid, gid and mode of the folder at `path`, which the caller has just made, so `--archive` copies it empty.
+    pub(crate) fn folder(&self, system: &impl System, path: &str) -> Result<(u32, u32, u32), String> {
+        let scratch = Scratch::new(system)?;
+        let copy = scratch.0.join("held");
+        self.call(system, &["pull", "--archive", &self.target(path), &copy.display().to_string()], None).map_err(|error| format!("{}: {error}", self.instance.name))?;
+        if !std::fs::symlink_metadata(&copy).map_err(|error| error.to_string())?.file_type().is_dir() {
+            return Err(format!("{path} is not a folder"));
         }
+        system.owner_of(&copy)
     }
 
     /// A call's standard output, or its standard error when it fails.

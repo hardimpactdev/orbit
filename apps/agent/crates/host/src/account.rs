@@ -56,7 +56,7 @@ pub enum Account {
 /// out or answers a line it cannot parse or that is not UTF-8, and for a primary group NSS cannot resolve: only `getent passwd`
 /// exiting 2 answers absent.
 pub fn account_read(system: &impl System, input: &serde_json::Value) -> Result<Account, Failure> {
-    if !input.is_object() {
+    if !crate::at::objects(input, &[&["at"], &["at", "instance"]]) {
         return Err(invalid("input"));
     }
     let input: Input = parse(input)?;
@@ -108,8 +108,7 @@ fn user_in(system: &impl System, at: &At, user: &str) -> Result<Option<Entry>, S
     };
     let (name, uid, gid, home, shell) = passwd(line).ok_or_else(|| "an unreadable passwd entry".to_owned())?;
     let groups = file("/etc/group")?;
-    let id = gid.to_string();
-    let line = groups.lines().find(|line| line.split(':').nth(2) == Some(id.as_str())).ok_or_else(|| format!("no group {gid}"))?;
+    let line = groups.lines().find(|line| line.split(':').nth(2).and_then(|id| id.parse::<u32>().ok()) == Some(gid)).ok_or_else(|| format!("no group {gid}"))?;
     let (group, _) = group(line).ok_or_else(|| "an unreadable group entry".to_owned())?;
     Ok(Some(Entry { user: name, uid, gid, group, home, shell }))
 }

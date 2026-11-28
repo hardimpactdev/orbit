@@ -1,8 +1,9 @@
 //! `file.ensure` and `account.read` with `at`, against a recording system that answers `incus file` as the Incus daemon and
-//! its client do: every call is kept, a path inside the instance is a map entry with its owner and mode, a push writes its
-//! standard input there, and `pull --archive` copies a file to the Node with what it holds.
+//! its client do on the nested fleet: every call is kept; an entry inside the instance is a file, a folder or a link with its
+//! owner and mode; `pull --archive` into a missing Node folder fails on the client's first local call for the entry's type;
+//! and a folder's owner is set only when the uid is mapped.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -13,7 +14,8 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
     File { bytes: Vec<u8>, uid: u32, gid: u32, mode: u32 },
-    Folder,
+    Folder { uid: u32, gid: u32, mode: u32 },
+    Link { target: String },
 }
 
 struct Incus {
@@ -24,14 +26,24 @@ struct Incus {
     entries: RefCell<BTreeMap<String, Entry>>,
     /// The owner and mode `pull --archive` gave each copy on the Node; a test runs as no user that could set them.
     pulled: RefCell<BTreeMap<PathBuf, (u32, u32, u32)>>,
+    /// Whether `create` leaves a folder `0:0`, as Incus does for an id outside the instance's map.
+    unmapped: Cell<bool>,
 }
 
 impl Incus {
     fn new() -> Self {
-        let incus = Self { root: tempfile::tempdir().expect("a scratch root"), calls: RefCell::default(), entries: RefCell::default(), pulled: RefCell::default() };
+        let incus = Self {
+            root: tempfile::tempdir().expect("a scratch root"),
+            calls: RefCell::default(),
+            entries: RefCell::default(),
+            pulled: RefCell::default(),
+            unmapped: Cell::new(false),
+        };
         std::fs::create_dir_all(incus.path("/tmp")).expect("tmp");
         std::fs::create_dir_all(incus.path("/var/scratch")).expect("scratch");
         std::fs::write(incus.path("/var/scratch/base.bundle"), b"bundle").expect("bundle");
+        incus.folder("/tmp", 0o1777);
+        incus.folder("/tmp/scratch", 0o755);
         incus
     }
 
@@ -39,13 +51,50 @@ impl Incus {
         self.calls.borrow().clone()
     }
 
-    /// The verbs of every call, such as `pull --archive` or `push`.
+    /// Each call as its verb and the instance path it names: `probe`, `held`, `push`, `create`, `delete`, `delete --force`
+    /// or `pull`.
     fn verbs(&self) -> Vec<String> {
-        self.calls().iter().map(|argv| if argv[5] == "--archive" { "pull --archive".to_owned() } else { argv[4].clone() }).collect()
+        self.calls()
+            .iter()
+            .map(|argv| {
+                let verb = match (argv[4].as_str(), argv[5].as_str()) {
+                    ("pull", "--archive") if argv[7].ends_with("/none/held") => "probe",
+                    ("pull", "--archive") => "held",
+                    ("delete", "--force") => "delete --force",
+                    (verb, _) => verb,
+                };
+                let path = argv.iter().find_map(|part| part.strip_prefix("copy-1")).unwrap_or_default();
+                format!("{verb} {path}")
+            })
+            .collect()
     }
 
     fn file(&self, path: &str, bytes: &[u8], uid: u32, gid: u32, mode: u32) {
         self.entries.borrow_mut().insert(path.to_owned(), Entry::File { bytes: bytes.to_vec(), uid, gid, mode });
+    }
+
+    fn folder(&self, path: &str, mode: u32) {
+        self.entries.borrow_mut().insert(path.to_owned(), Entry::Folder { uid: 0, gid: 0, mode });
+    }
+
+    fn link(&self, path: &str, target: &str) {
+        self.entries.borrow_mut().insert(path.to_owned(), Entry::Link { target: target.to_owned() });
+    }
+
+    fn entry(&self, path: &str) -> Option<Entry> {
+        self.entries.borrow().get(path).cloned()
+    }
+
+    /// The entry after a final link, as a reader of the path meets it.
+    fn followed(&self, path: &str) -> Option<Entry> {
+        match self.entry(path) {
+            Some(Entry::Link { target }) => self.entry(&target),
+            other => other,
+        }
+    }
+
+    fn reset(&self) {
+        self.calls.borrow_mut().clear();
     }
 }
 
@@ -72,44 +121,68 @@ impl System for Incus {
 
     fn exec(&self, _seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
         self.calls.borrow_mut().push(argv.to_vec());
-        let inside = |target: &str| target.strip_prefix("copy-1").expect("the instance").to_owned();
+        let inside = |target: &str| target.find('/').map_or_else(String::new, |slash| target[slash..].to_owned());
         let flag = |name: &str| argv.iter().position(|part| part == name).map(|at| argv[at + 1].clone()).expect("a flag");
         let done = |stdout: Vec<u8>| Exit { code: Some(0), stdout, stderr: Vec::new() };
-        let error = |message: &str| Exit { code: Some(1), stdout: Vec::new(), stderr: format!("Error: {message}\n").into_bytes() };
-        let mut entries = self.entries.borrow_mut();
+        let error = |message: String| Exit { code: Some(1), stdout: Vec::new(), stderr: format!("Error: {message}\n").into_bytes() };
+        let missing = || error("file does not exist".to_owned());
+        let last = argv.last().expect("a target");
         Ok(match (argv[4].as_str(), argv[5].as_str()) {
             ("push", _) => {
+                let path = inside(last);
+                let parent = path.rsplit_once('/').map(|(parent, _)| parent.to_owned()).unwrap_or_default();
+                if !matches!(self.followed(&parent), Some(Entry::Folder { .. })) {
+                    return Ok(error(format!("Failed to open target file \"{path}\": file does not exist")));
+                }
                 let (uid, gid, mode) = (flag("--uid").parse().expect("uid"), flag("--gid").parse().expect("gid"), u32::from_str_radix(&flag("--mode"), 8).expect("mode"));
-                entries.insert(inside(argv.last().expect("a target")), Entry::File { bytes: stdin.expect("content on standard input").to_vec(), uid, gid, mode });
+                self.entries.borrow_mut().insert(path, Entry::File { bytes: stdin.expect("content on standard input").to_vec(), uid, gid, mode });
                 done(Vec::new())
             }
             ("create", _) => {
-                entries.insert(inside(argv.last().expect("a target")), Entry::Folder);
+                let (uid, gid) = if self.unmapped.get() { (0, 0) } else { (flag("--uid").parse().expect("uid"), flag("--gid").parse().expect("gid")) };
+                self.entries.borrow_mut().insert(inside(last), Entry::Folder { uid, gid, mode: u32::from_str_radix(&flag("--mode"), 8).expect("mode") });
                 done(Vec::new())
             }
-            ("delete", _) => match entries.remove(&inside(&argv[6])) {
+            ("delete", _) => match self.entries.borrow_mut().remove(&inside(last)) {
                 Some(_) => done(Vec::new()),
-                None => error("file does not exist"),
+                None => missing(),
             },
-            ("pull", "--archive") => match entries.get(&inside(&argv[6])) {
-                Some(Entry::File { bytes, uid, gid, mode }) => {
-                    let copy = PathBuf::from(&argv[7]);
-                    std::fs::write(&copy, bytes).expect("the pulled copy");
-                    self.pulled.borrow_mut().insert(copy, (*uid, *gid, *mode));
-                    done(Vec::new())
+            ("pull", "--archive") => {
+                let copy = PathBuf::from(&argv[7]);
+                let local = copy.display().to_string();
+                let entry = self.entry(&inside(&argv[6]));
+                if !copy.parent().expect("a parent").exists() {
+                    return Ok(match entry {
+                        None => missing(),
+                        Some(Entry::Folder { .. }) => error(format!("mkdir {local}: no such file or directory")),
+                        Some(Entry::Link { target }) => error(format!("symlink {target} {local}: no such file or directory")),
+                        Some(Entry::File { .. }) => error(format!("open {local}: no such file or directory")),
+                    });
                 }
-                Some(Entry::Folder) => {
-                    std::fs::create_dir(&argv[7]).expect("the pulled tree");
-                    done(Vec::new())
+                match entry {
+                    None => missing(),
+                    Some(Entry::File { bytes, uid, gid, mode }) => {
+                        std::fs::write(&copy, bytes).expect("the pulled copy");
+                        self.pulled.borrow_mut().insert(copy, (uid, gid, mode));
+                        done(Vec::new())
+                    }
+                    Some(Entry::Folder { uid, gid, mode }) => {
+                        std::fs::create_dir(&copy).expect("the pulled folder");
+                        self.pulled.borrow_mut().insert(copy, (uid, gid, mode));
+                        done(Vec::new())
+                    }
+                    Some(Entry::Link { target }) => {
+                        std::os::unix::fs::symlink(target, &copy).expect("the pulled link");
+                        done(Vec::new())
+                    }
                 }
-                None => error("file does not exist"),
+            }
+            ("pull", target) => match self.followed(&inside(target)) {
+                Some(Entry::File { bytes, .. }) => done(bytes),
+                Some(Entry::Folder { .. }) => error("--recursive/-r is required when pulling directories".to_owned()),
+                _ => missing(),
             },
-            ("pull", target) => match entries.get(&inside(target)) {
-                Some(Entry::File { bytes, .. }) => done(bytes.clone()),
-                Some(Entry::Folder) => error("--recursive/-r is required when pulling directories"),
-                None => error("file does not exist"),
-            },
-            _ => error("unexpected"),
+            _ => error("unexpected".to_owned()),
         })
     }
 
@@ -121,6 +194,9 @@ impl System for Incus {
         Err(format!("no blob {sha256}"))
     }
 }
+
+/// A change to the instance before an order runs.
+type Setup = dyn Fn(&Incus);
 
 fn at() -> Value {
     json!({"instance": {"project": "copies", "name": "copy-1"}})
@@ -134,29 +210,29 @@ fn bundle(uid: u32, gid: u32, mode: &str) -> Value {
     })
 }
 
-/// The one argument of a `pull --archive`, the private copy on the Node, which differs on every call.
-fn copy_of(argv: &[String]) -> String {
-    argv[7].clone()
+fn folder(path: &str) -> Value {
+    json!({"state": "directory", "at": at(), "path": path, "owner": {"uid": 0, "gid": 2750, "mode": "755"}})
+}
+
+fn code(result: Result<u32, Failure>) -> Result<u32, &'static str> {
+    result.map_err(|failure| failure.code)
 }
 
 #[test]
-fn a_node_file_is_read_with_its_owner_pushed_from_standard_input_and_read_back() {
+fn a_node_file_is_pushed_from_standard_input_into_a_folder_and_read_back_with_its_owner() {
     let incus = Incus::new();
     assert_eq!(file_ensure(&incus, &bundle(0, 2750, "0640")), Ok(1));
     let calls = incus.calls();
-    let pull = |argv: &[String]| strings(&["/usr/bin/incus", "--project", "copies", "file", "pull", "--archive", "copy-1/tmp/scratch/base.bundle", &copy_of(argv)]);
     assert_eq!(
-        calls,
-        [
-            pull(&calls[0]),
-            strings(&["/usr/bin/incus", "--project", "copies", "file", "push", "--uid", "0", "--gid", "2750", "--mode", "0640", "-", "copy-1/tmp/scratch/base.bundle"]),
-            pull(&calls[2]),
-        ]
+        incus.verbs(),
+        ["probe /tmp/scratch/base.bundle", "probe /tmp/scratch", "push /tmp/scratch/base.bundle", "probe /tmp/scratch/base.bundle", "held /tmp/scratch/base.bundle"]
     );
-    // Each copy is read in a private folder of its own under the Node's /tmp, and none is left behind.
-    assert!(copy_of(&calls[0]).starts_with(&incus.path("/tmp/incus-file-").display().to_string()));
+    assert_eq!(calls[2], strings(&["/usr/bin/incus", "--project", "copies", "file", "push", "--uid", "0", "--gid", "2750", "--mode", "0640", "-", "copy-1/tmp/scratch/base.bundle"]));
+    // A probe copies into a folder that does not exist under a private folder of its own; none is left behind.
+    assert_eq!(calls[0][..7], strings(&["/usr/bin/incus", "--project", "copies", "file", "pull", "--archive", "copy-1/tmp/scratch/base.bundle"]));
+    assert!(calls[0][7].starts_with(&incus.path("/tmp/incus-file-").display().to_string()));
     assert_eq!(std::fs::read_dir(incus.path("/tmp")).expect("tmp").count(), 0);
-    assert_eq!(incus.entries.borrow().get("/tmp/scratch/base.bundle"), Some(&Entry::File { bytes: b"bundle".to_vec(), uid: 0, gid: 2750, mode: 0o640 }));
+    assert_eq!(incus.entry("/tmp/scratch/base.bundle"), Some(Entry::File { bytes: b"bundle".to_vec(), uid: 0, gid: 2750, mode: 0o640 }));
 }
 
 #[test]
@@ -164,52 +240,97 @@ fn a_file_that_holds_the_content_owner_and_mode_answers_0_and_any_difference_wri
     let incus = Incus::new();
     incus.file("/tmp/scratch/base.bundle", b"bundle", 0, 2750, 0o640);
     assert_eq!(file_ensure(&incus, &bundle(0, 2750, "0640")), Ok(0));
-    assert_eq!(incus.verbs(), ["pull --archive"]);
-
+    assert_eq!(incus.verbs(), ["probe /tmp/scratch/base.bundle", "held /tmp/scratch/base.bundle"]);
     for (bytes, uid, gid, mode) in [(&b"older"[..], 0, 2750, 0o640), (b"bundle", 1000, 2750, 0o640), (b"bundle", 0, 0, 0o640), (b"bundle", 0, 2750, 0o644)] {
         incus.file("/tmp/scratch/base.bundle", bytes, uid, gid, mode);
-        incus.calls.borrow_mut().clear();
+        incus.reset();
         assert_eq!(file_ensure(&incus, &bundle(0, 2750, "0640")), Ok(1), "{uid} {gid} {mode:o}");
-        assert_eq!(incus.verbs(), ["pull --archive", "push", "pull --archive"]);
+        assert_eq!(incus.verbs(), ["probe /tmp/scratch/base.bundle", "held /tmp/scratch/base.bundle", "push /tmp/scratch/base.bundle", "probe /tmp/scratch/base.bundle", "held /tmp/scratch/base.bundle"]);
         assert_eq!(file_ensure(&incus, &bundle(0, 2750, "0640")), Ok(0));
     }
 }
 
 #[test]
-fn a_folder_where_a_file_is_asked_for_fails_and_its_tree_copy_is_removed() {
-    let incus = Incus::new();
-    incus.entries.borrow_mut().insert("/tmp/scratch/base.bundle".to_owned(), Entry::Folder);
-    assert_eq!(file_ensure(&incus, &bundle(0, 2750, "0640")).map_err(|failure| failure.code), Err("file.ensure_failed"));
-    assert_eq!(incus.verbs(), ["pull --archive"]);
-    assert_eq!(std::fs::read_dir(incus.path("/tmp")).expect("tmp").count(), 0);
+fn a_file_is_never_written_through_a_link_into_a_folder_or_a_missing_parent() {
+    let cases: [(&Setup, Vec<&str>); 5] = [
+        (&|incus: &Incus| incus.link("/tmp/scratch/base.bundle", "/etc/shadow"), vec!["probe /tmp/scratch/base.bundle"]),
+        (&|incus: &Incus| incus.link("/tmp/scratch/base.bundle", "/tmp/nothere"), vec!["probe /tmp/scratch/base.bundle"]),
+        (&|incus: &Incus| incus.folder("/tmp/scratch/base.bundle", 0o755), vec!["probe /tmp/scratch/base.bundle"]),
+        (&|incus: &Incus| drop(incus.entries.borrow_mut().remove("/tmp/scratch")), vec!["probe /tmp/scratch/base.bundle", "probe /tmp/scratch"]),
+        (&|incus: &Incus| incus.link("/tmp/scratch", "/etc"), vec!["probe /tmp/scratch/base.bundle", "probe /tmp/scratch"]),
+    ];
+    for (setup, verbs) in cases {
+        let incus = Incus::new();
+        incus.file("/etc/shadow", b"secret", 0, 42, 0o640);
+        setup(&incus);
+        assert_eq!(code(file_ensure(&incus, &bundle(0, 2750, "0640"))), Err("file.ensure_failed"));
+        assert_eq!(incus.verbs(), verbs);
+        assert_eq!(incus.entry("/etc/shadow"), Some(Entry::File { bytes: b"secret".to_vec(), uid: 0, gid: 42, mode: 0o640 }));
+    }
 }
 
 #[test]
-fn a_missing_folder_is_made_with_incus_file_create_and_numeric_ids_and_a_present_one_answers_0() {
+fn a_missing_folder_is_made_in_its_parent_with_numeric_ids_and_read_back_and_a_present_one_answers_0() {
     let incus = Incus::new();
-    let input = json!({"state": "directory", "at": at(), "path": "/tmp/scratch", "owner": {"uid": 0, "gid": 2750, "mode": "755"}});
-    assert_eq!(file_ensure(&incus, &input), Ok(1));
-    let pull = strings(&["/usr/bin/incus", "--project", "copies", "file", "pull", "copy-1/tmp/scratch", "-"]);
+    assert_eq!(file_ensure(&incus, &folder("/tmp/scratch/sync")), Ok(1));
+    assert_eq!(incus.verbs(), ["probe /tmp/scratch/sync", "probe /tmp/scratch", "create /tmp/scratch/sync", "probe /tmp/scratch/sync", "held /tmp/scratch/sync"]);
     assert_eq!(
-        incus.calls(),
-        [pull.clone(), strings(&["/usr/bin/incus", "--project", "copies", "file", "create", "--type", "directory", "--uid", "0", "--gid", "2750", "--mode", "0755", "copy-1/tmp/scratch"]), pull]
+        incus.calls()[2],
+        strings(&["/usr/bin/incus", "--project", "copies", "file", "create", "--type", "directory", "--uid", "0", "--gid", "2750", "--mode", "0755", "copy-1/tmp/scratch/sync"])
     );
-    assert_eq!(file_ensure(&incus, &input), Ok(0));
-    assert_eq!(incus.calls().len(), 4);
-
-    incus.file("/tmp/scratch", b"", 0, 0, 0o644);
-    assert_eq!(file_ensure(&incus, &input).map_err(|failure| failure.code), Err("file.ensure_failed"));
+    // A folder that is there answers 0 without an owner or mode check: no `incus file` command reads them.
+    incus.reset();
+    assert_eq!(file_ensure(&incus, &folder("/tmp/scratch/sync")), Ok(0));
+    assert_eq!(incus.verbs(), ["probe /tmp/scratch/sync"]);
 }
 
 #[test]
-fn a_tree_inside_an_instance_goes_with_incus_file_delete_force_and_a_missing_one_is_no_change() {
+fn a_folder_is_not_made_through_a_link_in_a_missing_parent_or_with_an_owner_incus_did_not_set() {
     let incus = Incus::new();
-    incus.entries.borrow_mut().insert("/tmp/scratch".to_owned(), Entry::Folder);
-    let input = json!({"state": "absent", "at": at(), "path": "/tmp/scratch", "recursive": true});
-    assert_eq!(file_ensure(&incus, &input), Ok(1));
-    assert_eq!(file_ensure(&incus, &input), Ok(0));
-    let delete = strings(&["/usr/bin/incus", "--project", "copies", "file", "delete", "--force", "copy-1/tmp/scratch"]);
-    assert_eq!(incus.calls(), [delete.clone(), delete]);
+    incus.link("/tmp/scratch/sync", "/etc");
+    assert_eq!(code(file_ensure(&incus, &folder("/tmp/scratch/sync"))), Err("file.ensure_failed"));
+    assert_eq!(incus.verbs(), ["probe /tmp/scratch/sync"]);
+
+    incus.reset();
+    assert_eq!(code(file_ensure(&incus, &folder("/tmp/missing/sync"))), Err("file.ensure_failed"));
+    assert_eq!(incus.verbs(), ["probe /tmp/missing/sync", "probe /tmp/missing"]);
+    assert_eq!(incus.entry("/tmp/missing"), None);
+
+    incus.reset();
+    incus.file("/tmp/scratch/file", b"", 0, 0, 0o644);
+    assert_eq!(code(file_ensure(&incus, &folder("/tmp/scratch/file"))), Err("file.ensure_failed"));
+    assert_eq!(incus.verbs(), ["probe /tmp/scratch/file"]);
+
+    incus.reset();
+    incus.unmapped.set(true);
+    assert_eq!(code(file_ensure(&incus, &folder("/tmp/scratch/new"))), Err("file.ensure_failed"));
+    assert_eq!(incus.verbs(), ["probe /tmp/scratch/new", "probe /tmp/scratch", "create /tmp/scratch/new", "probe /tmp/scratch/new", "held /tmp/scratch/new"]);
+}
+
+#[test]
+fn absent_removes_a_file_or_a_link_itself_and_a_folder_only_with_recursive() {
+    let absent = |path: &str, recursive: bool| json!({"state": "absent", "at": at(), "path": path, "recursive": recursive});
+    let incus = Incus::new();
+    incus.file("/tmp/scratch/file", b"x", 0, 0, 0o644);
+    incus.link("/tmp/scratch/link", "/tmp/scratch");
+    incus.link("/tmp/scratch/dangling", "/tmp/nothere");
+    for path in ["/tmp/scratch/file", "/tmp/scratch/link", "/tmp/scratch/dangling"] {
+        incus.reset();
+        assert_eq!(file_ensure(&incus, &absent(path, false)), Ok(1), "{path}");
+        assert_eq!(incus.calls()[1], strings(&["/usr/bin/incus", "--project", "copies", "file", "delete", &format!("copy-1{path}")]));
+        assert_eq!(incus.verbs(), [format!("probe {path}"), format!("delete {path}"), format!("probe {path}")]);
+        assert_eq!(file_ensure(&incus, &absent(path, false)), Ok(0));
+    }
+    // The link's target, a folder, is still there: only the entry itself went.
+    assert!(matches!(incus.entry("/tmp/scratch"), Some(Entry::Folder { .. })));
+
+    incus.reset();
+    assert_eq!(code(file_ensure(&incus, &absent("/tmp/scratch", false))), Err("file.input_invalid"));
+    assert_eq!(incus.verbs(), ["probe /tmp/scratch"]);
+    incus.reset();
+    assert_eq!(file_ensure(&incus, &absent("/tmp/scratch", true)), Ok(1));
+    assert_eq!(incus.calls()[1], strings(&["/usr/bin/incus", "--project", "copies", "file", "delete", "--force", "copy-1/tmp/scratch"]));
+    assert_eq!(file_ensure(&incus, &json!({"state": "absent", "at": at(), "path": "/tmp/scratch"})), Ok(0));
 }
 
 #[test]
@@ -217,7 +338,7 @@ fn a_node_file_that_no_longer_hashes_to_its_digest_is_not_pushed() {
     let incus = Incus::new();
     let mut input = bundle(0, 2750, "0640");
     input["source_sha256"] = json!(sha256(b"other"));
-    assert_eq!(file_ensure(&incus, &input).map_err(|failure| failure.code), Err("file.source_mismatch"));
+    assert_eq!(code(file_ensure(&incus, &input)), Err("file.source_mismatch"));
     assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
 }
 
@@ -225,14 +346,23 @@ fn a_node_file_that_no_longer_hashes_to_its_digest_is_not_pushed() {
 fn orders_outside_the_shape_are_refused_before_any_call() {
     let incus = Incus::new();
     let owner = json!({"uid": 0, "gid": 0, "mode": "0640"});
+    let instance = |project: &str, name: &str| json!({"instance": {"project": project, "name": name}});
     let refused = [
         // A Node file is a content source only for a path inside an instance.
         json!({"state": "file", "path": "/tmp/base.bundle", "content": {"node_file": "/var/scratch/base.bundle"}, "owner": {"user": "root", "group": "root", "mode": "0640"}}),
-        // `incus file delete --force` takes a folder's content too: the order must say so.
-        json!({"state": "absent", "at": at(), "path": "/tmp/scratch"}),
-        json!({"state": "absent", "at": at(), "path": "/tmp/scratch", "recursive": false}),
-        json!({"state": "directory", "at": {"instance": {"project": "copies", "name": "copy_1"}}, "path": "/tmp/scratch", "owner": owner}),
-        json!({"state": "directory", "at": {"instance": {"project": "-copies", "name": "copy-1"}}, "path": "/tmp/scratch", "owner": owner}),
+        // Only an omitted `at` selects the Node, and every struct is an object, never a positional array.
+        json!({"state": "directory", "at": null, "path": "/tmp/scratch", "owner": owner}),
+        json!({"state": "directory", "at": [{"project": "copies", "name": "copy-1"}], "path": "/tmp/scratch", "owner": owner}),
+        json!({"state": "directory", "at": {"instance": ["copies", "copy-1"]}, "path": "/tmp/scratch", "owner": owner}),
+        json!({"state": "directory", "at": at(), "path": "/tmp/scratch", "owner": [0, 0, "0755"]}),
+        json!({"state": "file", "at": at(), "path": "/tmp/base.bundle", "content": ["/var/scratch/base.bundle"], "owner": owner}),
+        json!({"state": "file", "at": at(), "path": "/tmp/base.bundle", "content": {"blob": ["0"]}, "owner": owner}),
+        json!({"state": "directory", "at": instance("copies", "copy_1"), "path": "/tmp/scratch", "owner": owner}),
+        json!({"state": "directory", "at": instance("copies", "copy-1-"), "path": "/tmp/scratch", "owner": owner}),
+        json!({"state": "directory", "at": instance("copies", "123"), "path": "/tmp/scratch", "owner": owner}),
+        json!({"state": "directory", "at": instance("my_copies", "copy-1"), "path": "/tmp/scratch", "owner": owner}),
+        json!({"state": "directory", "at": instance("copies.", "copy-1"), "path": "/tmp/scratch", "owner": owner}),
+        json!({"state": "directory", "at": instance(&"p".repeat(65), "copy-1"), "path": "/tmp/scratch", "owner": owner}),
         json!({"state": "directory", "at": {"instance": {"project": "copies", "name": "copy-1", "user": "root"}}, "path": "/tmp/scratch", "owner": owner}),
         json!({"state": "directory", "at": at(), "path": "/tmp/../etc", "owner": owner}),
         json!({"state": "directory", "at": at(), "path": "/tmp/scratch", "owner": {"uid": 0, "gid": 0, "mode": "10000"}}),
@@ -243,18 +373,51 @@ fn orders_outside_the_shape_are_refused_before_any_call() {
         json!({"state": "link", "at": at(), "path": "/tmp/link", "target": "/tmp", "user": "root", "group": "root"}),
     ];
     for input in refused {
-        assert_eq!(file_ensure(&incus, &input).map_err(|failure| failure.code), Err("host.input_invalid"), "{input}");
+        assert_eq!(code(file_ensure(&incus, &input)), Err("host.input_invalid"), "{input}");
     }
     assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn instance_and_project_names_follow_the_incus_rules() {
+    let incus = Incus::new();
+    let read = |project: &str, name: &str| account_read(&incus, &json!({"user": "agent", "at": {"instance": {"project": project, "name": name}}})).map_err(|failure| failure.code);
+    for (project, name) in [("copies", "1ab"), ("copies", &"a".repeat(63)), (&"p".repeat(64), "copy-1"), ("a.b", "a--b"), ("a@b~c", "A1"), ("1", "x")] {
+        assert_eq!(read(project, name), Err("account.read_failed"), "{project} {name}");
+    }
+    let calls = incus.calls().len();
+    for (project, name) in [
+        ("copies", "123"),
+        ("copies", "-ab"),
+        ("copies", "ab-"),
+        ("copies", "a.b"),
+        ("copies", "a_b"),
+        ("copies", "aéb"),
+        ("copies", &"a".repeat(64)),
+        ("copies", ""),
+        ("a_b", "x"),
+        ("ab.", "x"),
+        ("-ab", "x"),
+        ("a b", "x"),
+        ("a+b", "x"),
+        ("a/b", "x"),
+        ("a\tb", "x"),
+        (&"p".repeat(65), "x"),
+        ("", "x"),
+    ] {
+        assert_eq!(read(project, name), Err("host.input_invalid"), "{project} {name}");
+    }
+    assert_eq!(incus.calls().len(), calls);
 }
 
 #[test]
 fn account_read_inside_an_instance_parses_its_own_files_through_incus_file_pull() {
     let incus = Incus::new();
     incus.file("/etc/passwd", b"root:x:0:0:root:/root:/bin/bash\nagent:x:1000:2750:Agent:/home/agent:/bin/bash\n", 0, 0, 0o644);
-    incus.file("/etc/group", b"root:x:0:\nagent:x:2750:\n", 0, 0, 0o644);
-    let read = |user: &str| account_read(&incus, &json!({"user": user, "at": at()})).map(|answer| serde_json::to_value(answer).expect("json")).map_err(|failure| failure.code);
-    assert_eq!(read("agent"), Ok(json!({"state": "present", "user": "agent", "uid": 1000, "gid": 2750, "group": "agent", "home": "/home/agent"})));
+    incus.file("/etc/group", b"root:x:0:\nagent:x:002750:\n", 0, 0, 0o644);
+    let read = |input: Value| account_read(&incus, &input).map(|answer| serde_json::to_value(answer).expect("json")).map_err(|failure| failure.code);
+    // The group's gid is matched as a number, as NSS reads it.
+    assert_eq!(read(json!({"user": "agent", "at": at()})), Ok(json!({"state": "present", "user": "agent", "uid": 1000, "gid": 2750, "group": "agent", "home": "/home/agent"})));
     assert_eq!(
         incus.calls(),
         [
@@ -262,12 +425,16 @@ fn account_read_inside_an_instance_parses_its_own_files_through_incus_file_pull(
             strings(&["/usr/bin/incus", "--project", "copies", "file", "pull", "copy-1/etc/group", "-"]),
         ]
     );
-    assert_eq!(read("ghost"), Ok(json!({"state": "absent"})));
+    assert_eq!(read(json!({"user": "ghost", "at": at()})), Ok(json!({"state": "absent"})));
+    // Only an omitted `at` reads the Node: `null` and positional arrays are refused before any lookup.
+    incus.reset();
+    for input in [json!({"user": "agent", "at": null}), json!({"user": "agent", "at": [at()]}), json!({"user": "agent", "at": {"instance": ["copies", "copy-1"]}}), json!(["agent"])] {
+        assert_eq!(read(input.clone()), Err("host.input_invalid"), "{input}");
+    }
+    assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
     // A primary group the instance does not hold, or no account file, is no answer.
     incus.file("/etc/group", b"root:x:0:\n", 0, 0, 0o644);
-    assert_eq!(read("agent"), Err("account.read_failed"));
+    assert_eq!(read(json!({"user": "agent", "at": at()})), Err("account.read_failed"));
     incus.entries.borrow_mut().remove("/etc/passwd");
-    assert_eq!(read("agent"), Err("account.read_failed"));
-    let bad = json!({"user": "agent", "at": {"instance": {"project": "copies", "name": "copy-1/../x"}}});
-    assert_eq!(account_read(&incus, &bad).map_err(|failure| failure.code), Err("host.input_invalid"));
+    assert_eq!(read(json!({"user": "agent", "at": at()})), Err("account.read_failed"));
 }
