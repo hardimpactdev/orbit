@@ -2439,8 +2439,11 @@ fn a_probe_reads_the_reason_alone_so_a_path_named_like_one_never_reads_as_missin
         let private = s.at("private");
         std::fs::create_dir(&private).expect("folder");
         std::fs::create_dir(private.join(name)).expect("named");
-        std::fs::set_permissions(&private, std::os::unix::fs::PermissionsExt::from_mode(0o000))
-            .expect("chmod");
+        std::fs::set_permissions(
+            &private,
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .expect("chmod");
         let read = worktree_read(
             &s.system,
             &json!({"worktree": private.join(name).display().to_string()}),
@@ -2467,4 +2470,82 @@ fn a_probe_reads_the_reason_alone_so_a_path_named_like_one_never_reads_as_missin
     )
     .expect("json");
     assert_eq!(read, json!({"state": "absent"}));
+}
+
+/// The same cases as the host family's `instance_and_project_names_follow_the_incus_rules` (`crates/host/src/at_tests.rs`):
+/// both validators accept and refuse exactly the same names.
+#[test]
+fn names_follow_the_incus_rules_as_the_host_family_does() {
+    let a63 = "a".repeat(63);
+    let nines = "9".repeat(21);
+    let p64 = "p".repeat(64);
+    let a64 = "a".repeat(64);
+    let p65 = "p".repeat(65);
+    let accepted: [(&str, &str); 11] = [
+        ("copies", "1ab"),
+        ("copies", &a63),
+        ("copies", &nines),
+        (&p64, "copy-1"),
+        ("a.b", "a--b"),
+        ("a@b~c", "A1"),
+        ("1", "x"),
+        ("a:b", "x"),
+        ("a\u{1}b", "x"),
+        ("a\u{7f}b", "x"),
+        ("aéb", "x"),
+    ];
+    for (project, name) in accepted {
+        let system = recording(&[("incus query", Some(0), r#"{"status": "Stopped"}"#, "")]);
+        let at = json!({"instance": {"project": project, "name": name}, "user": "agent"});
+        assert_eq!(
+            code(worktree_read(&system, &json!({"worktree": "/w", "at": at}))),
+            "git.instance_unavailable",
+            "{project:?} {name:?}"
+        );
+    }
+    let refused: [(&str, &str); 28] = [
+        ("copies", "123"),
+        ("copies", "-ab"),
+        ("copies", "ab-"),
+        ("copies", "a.b"),
+        ("copies", "a_b"),
+        ("copies", "aéb"),
+        ("copies", &a64),
+        ("copies", ""),
+        ("a_b", "x"),
+        ("ab.", "x"),
+        ("-ab", "x"),
+        ("a b", "x"),
+        ("a+b", "x"),
+        ("a/b", "x"),
+        ("a\tb", "x"),
+        ("a\u{a0}b", "x"),
+        ("a\u{2003}b", "x"),
+        ("a$b", "x"),
+        ("a?b", "x"),
+        ("a&b", "x"),
+        ("a\"b", "x"),
+        ("a'b", "x"),
+        ("a`b", "x"),
+        ("a*b", "x"),
+        ("éa", "x"),
+        (&p65, "x"),
+        ("", "x"),
+        // No argument can carry a NUL: refused apart from the naming rule.
+        ("a\0b", "x"),
+    ];
+    for (project, name) in refused {
+        let system = recording(&[]);
+        let at = json!({"instance": {"project": project, "name": name}, "user": "agent"});
+        assert_eq!(
+            code(worktree_read(&system, &json!({"worktree": "/w", "at": at}))),
+            "git.input_invalid",
+            "{project:?} {name:?}"
+        );
+        assert_eq!(
+            calls(&system).len(),
+            0,
+            "nothing ran for {project:?} {name:?}"
+        );
+    }
 }
