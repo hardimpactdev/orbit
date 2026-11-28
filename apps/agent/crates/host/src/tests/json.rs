@@ -2,14 +2,28 @@
 
 use super::*;
 
+const PATH: &str = "/app/settings.json";
+
 fn ensure(fake: &Fake, keys: &serde_json::Value) -> Result<u32, Failure> {
-    json_ensure(fake, &json!({"path": "/app/settings.json", "owner": {"user": "u", "group": "g", "mode": "0640"}, "keys": keys}))
+    json_ensure(fake, &json!({"path": PATH, "owner": {"user": "u", "group": "g", "mode": "0640"}, "keys": keys}))
+}
+
+fn parsed(fake: &Fake) -> serde_json::Value {
+    serde_json::from_slice(&fake.read(PATH)).expect("the file is JSON")
+}
+
+fn text(fake: &Fake) -> String {
+    String::from_utf8(fake.read(PATH)).expect("text")
+}
+
+fn mode(fake: &Fake) -> u32 {
+    fs::metadata(fake.path(PATH)).expect("meta").mode() & 0o7777
 }
 
 #[test]
-fn json_ensure_sets_keys_keeps_the_others_in_order_and_repeats_without_change() {
+fn json_ensure_sets_and_removes_keys_and_repeats_without_change() {
     let fake = Fake::new();
-    fake.write("/app/settings.json", br#"{"z": 1, "editor": {"tabs": true, "font": 12}, "a/b": 0, "m~": [1, 2]}"#);
+    fake.write(PATH, br#"{"z": 1, "editor": {"tabs": true, "font": 12}, "a/b": 0, "m~": [1, 2]}"#);
     let keys = json!([
         {"pointer": "/editor/font", "state": "present", "value": 14},
         {"pointer": "/new/deep", "state": "present", "value": {"x": "y"}},
@@ -17,25 +31,85 @@ fn json_ensure_sets_keys_keeps_the_others_in_order_and_repeats_without_change() 
         {"pointer": "/m~0", "state": "absent"},
     ]);
     assert_eq!(ensure(&fake, &keys), Ok(4));
-    let text = String::from_utf8(fake.read("/app/settings.json")).expect("text");
-    assert_eq!(text, "{\n  \"z\": 1,\n  \"editor\": {\n    \"tabs\": true,\n    \"font\": 14\n  },\n  \"a/b\": \"slash\",\n  \"new\": {\n    \"deep\": {\n      \"x\": \"y\"\n    }\n  }\n}\n");
+    assert_eq!(parsed(&fake), json!({"z": 1, "editor": {"tabs": true, "font": 14}, "a/b": "slash", "new": {"deep": {"x": "y"}}}));
+    let written = fake.read(PATH);
+    assert!(written.ends_with(b"\n}\n") && text(&fake).contains("\n  \"editor\": {\n    \"tabs\": true,"), "two-space layout");
     assert_eq!(ensure(&fake, &keys), Ok(0));
-    assert_eq!(fake.read("/app/settings.json"), text.as_bytes());
+    assert_eq!(fake.read(PATH), written);
+}
+
+#[test]
+fn json_ensure_keeps_the_names_it_does_not_manage_in_their_place() {
+    let fake = Fake::new();
+    fake.write(PATH, br#"{"z": 1, "\u0061lpha": 2, "m": {"q": 1, "b": 2}, "c": 3}"#);
+    assert_eq!(ensure(&fake, &json!([{"pointer": "/m/b", "state": "present", "value": 5}, {"pointer": "/c", "state": "absent"}])), Ok(2));
+    let text = text(&fake);
+    let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle} in {text}"));
+    assert!(at("\"z\"") < at("\"\\u0061lpha\"") && at("\"\\u0061lpha\"") < at("\"m\"") && at("\"q\"") < at("\"b\""), "{text}");
+    assert_eq!(parsed(&fake), json!({"z": 1, "alpha": 2, "m": {"q": 1, "b": 5}}));
+}
+
+#[test]
+fn json_ensure_keeps_every_number_it_does_not_manage_as_written() {
+    let fake = Fake::new();
+    let numbers = ["1e-400", "123456789012345678901234567890", "-0", "0.10", "1.50E+3", "2e400"];
+    fake.write(PATH, br#"{"tiny": 1e-400, "big": 123456789012345678901234567890, "list": [-0, 0.10, 1.50E+3, [2e400]], "n": 1}"#);
+    assert_eq!(ensure(&fake, &json!([{"pointer": "/n", "state": "present", "value": 2}])), Ok(1));
+    let text = text(&fake);
+    for number in numbers {
+        assert!(text.contains(number), "{number} in {text}");
+    }
+    assert_eq!(ensure(&fake, &json!([{"pointer": "/n", "state": "present", "value": 2}])), Ok(0));
+}
+
+#[test]
+fn json_ensure_compares_managed_numbers_by_their_exact_value() {
+    let fake = Fake::new();
+    let held = br#"{"a": 1.50, "b": 1e2, "c": [10.0, 0.0], "d": 0.10000000000000001, "e": 123456789012345678901234567890}"#;
+    fake.write(PATH, held);
+    let same = json!([
+        {"pointer": "/a", "state": "present", "value": 1.5},
+        {"pointer": "/b", "state": "present", "value": 100},
+        {"pointer": "/c", "state": "present", "value": [10, 0]},
+    ]);
+    assert_eq!(ensure(&fake, &same), Ok(0));
+    assert_eq!(fake.read(PATH), held);
+    // As f64 both are the same as the order's number; as decimals they differ, so each is set.
+    let differ = json!([{"pointer": "/d", "state": "present", "value": 0.1}, {"pointer": "/e", "state": "present", "value": 1.234_567_890_123_456_8e29}]);
+    assert_eq!(ensure(&fake, &differ), Ok(2));
+    assert_eq!(ensure(&fake, &differ), Ok(0));
+    let text = text(&fake);
+    assert!(text.contains("\"a\": 1.50") && text.contains("\"d\": 0.1,") && !text.contains("123456789012345678901234567890"), "{text}");
 }
 
 #[test]
 fn json_ensure_keeps_the_bytes_of_a_file_whose_keys_hold_and_repairs_only_its_mode() {
     let fake = Fake::new();
     let compact = br#"{"b":{"c":1},"a":2}"#;
-    fake.write("/app/settings.json", compact);
+    fake.write(PATH, compact);
     let keys = json!([{"pointer": "/b", "state": "present", "value": {"c": 1}}, {"pointer": "/gone/x", "state": "absent"}]);
     // The test file is 0640, as the input asks: nothing changes.
     assert_eq!(ensure(&fake, &keys), Ok(0));
-    fs::set_permissions(fake.path("/app/settings.json"), fs::Permissions::from_mode(0o666)).expect("mode");
+    fs::set_permissions(fake.path(PATH), fs::Permissions::from_mode(0o666)).expect("mode");
     assert_eq!(ensure(&fake, &keys), Ok(1));
-    assert_eq!(fake.read("/app/settings.json"), compact);
-    assert_eq!(fs::metadata(fake.path("/app/settings.json")).expect("meta").mode() & 0o7777, 0o640);
+    assert_eq!(fake.read(PATH), compact);
+    assert_eq!(mode(&fake), 0o640);
     assert_eq!(ensure(&fake, &keys), Ok(0));
+}
+
+#[test]
+fn json_ensure_refuses_a_hard_linked_file_and_changes_neither_name() {
+    let fake = Fake::new();
+    let held = br#"{"a": 1}"#;
+    fake.write(PATH, held);
+    fs::set_permissions(fake.path(PATH), fs::Permissions::from_mode(0o666)).expect("mode");
+    fs::hard_link(fake.path(PATH), fake.path("/app/alias.json")).expect("alias");
+    for keys in [json!([{"pointer": "/a", "state": "present", "value": 1}]), json!([{"pointer": "/a", "state": "present", "value": 2}])] {
+        assert_eq!(ensure(&fake, &keys).expect_err("hard link").code, "json.hard_linked");
+        assert_eq!(fake.read(PATH), held);
+        assert_eq!(mode(&fake), 0o666);
+    }
+    assert_eq!(fs::metadata(fake.path("/app/alias.json")).expect("meta").nlink(), 2);
 }
 
 #[test]
@@ -43,31 +117,67 @@ fn json_ensure_makes_a_missing_file_only_for_a_present_key() {
     let fake = Fake::new();
     fs::create_dir_all(fake.path("/app")).expect("folder");
     assert_eq!(ensure(&fake, &json!([{"pointer": "/a", "state": "absent"}])), Ok(0));
-    assert!(!fake.path("/app/settings.json").exists());
+    assert!(!fake.path(PATH).exists());
     assert_eq!(ensure(&fake, &json!([{"pointer": "/a", "state": "present", "value": null}])), Ok(1));
-    assert_eq!(fake.read("/app/settings.json"), b"{\n  \"a\": null\n}\n");
-    assert_eq!(fs::metadata(fake.path("/app/settings.json")).expect("meta").mode() & 0o7777, 0o640);
+    assert_eq!(parsed(&fake), json!({"a": null}));
+    assert_eq!(mode(&fake), 0o640);
     assert_eq!(ensure(&fake, &json!([{"pointer": "/a", "state": "absent"}])), Ok(1));
-    assert_eq!(fake.read("/app/settings.json"), b"{}\n");
+    assert_eq!(parsed(&fake), json!({}));
+}
+
+#[test]
+fn json_ensure_writes_only_what_it_can_read_again() {
+    let fake = Fake::new();
+    fake.write(PATH, b"{}");
+    let pointer = |count: usize| "/k".repeat(count);
+    let nested = |levels: usize| (0..levels).fold(json!(1), |inner, _| json!([inner]));
+    assert_eq!(ensure(&fake, &json!([{"pointer": pointer(130), "state": "present", "value": 1}])).expect_err("deep pointer").code, "host.input_invalid");
+    assert_eq!(ensure(&fake, &json!([{"pointer": pointer(110), "state": "present", "value": nested(20)}])).expect_err("deep result").code, "json.too_deep");
+    assert_eq!(fake.read(PATH), b"{}");
+    // The deepest result the reader takes: the top object, 99 objects on the path and 28 arrays.
+    let deepest = json!([{"pointer": pointer(100), "state": "present", "value": nested(28)}]);
+    assert_eq!(ensure(&fake, &deepest), Ok(1));
+    assert_eq!(ensure(&fake, &deepest), Ok(0));
+    assert_eq!(ensure(&fake, &json!([{"pointer": format!("{}/x", pointer(100)), "state": "absent"}])).expect_err("passes an array").code, "json.path_conflict");
+}
+
+#[test]
+fn json_ensure_holds_a_guarded_file_to_its_digest() {
+    let fake = Fake::new();
+    let held = br#"{"a": 1}"#;
+    fake.write(PATH, held);
+    let guarded = |from: &[u8], value: u32| {
+        json!({"path": PATH, "owner": {"user": "u", "group": "g", "mode": "0640"}, "from_sha256": sha256(from), "keys": [{"pointer": "/a", "state": "present", "value": value}]})
+    };
+    assert_eq!(json_ensure(&fake, &guarded(b"stale", 2)).expect_err("stale").code, "owned_revision_conflict");
+    assert_eq!(fake.read(PATH), held);
+    assert_eq!(json_ensure(&fake, &guarded(held, 2)), Ok(1));
+    assert_eq!(parsed(&fake), json!({"a": 2}));
+    // A file that already holds the result passes a stale guard, as in file.ensure.
+    assert_eq!(json_ensure(&fake, &guarded(b"stale", 2)), Ok(0));
+    fs::remove_file(fake.path(PATH)).expect("remove");
+    assert_eq!(json_ensure(&fake, &guarded(held, 2)).expect_err("missing").code, "owned_revision_conflict");
+    assert!(!fake.path(PATH).exists());
 }
 
 #[test]
 fn json_ensure_refuses_a_file_it_cannot_rewrite_faithfully_before_any_write() {
     let fake = Fake::new();
     let set = json!([{"pointer": "/a", "state": "present", "value": 1}]);
-    for content in [&b"{\"a\": "[..], b"[1, 2]", b"{\"x\": {\"k\": 1, \"k\": 2}}", b"{\"a\": 1} {}"] {
-        fake.write("/app/settings.json", content);
+    let deep = format!("{{\"a\": {}{}}}", "[".repeat(128), "]".repeat(128));
+    for content in [&b"{\"a\": "[..], b"[1, 2]", b"{\"x\": {\"k\": 1, \"k\": 2}}", b"{\"a\": 1} {}", b"{\"a\": 01}", b"{\"a\": \"\x01\"}", b"{\"\\ud800\": 1}", b"", deep.as_bytes()] {
+        fake.write(PATH, content);
         assert_eq!(ensure(&fake, &set).expect_err("refused").code, "json.file_invalid", "{}", String::from_utf8_lossy(content));
-        assert_eq!(fake.read("/app/settings.json"), content);
+        assert_eq!(fake.read(PATH), content);
     }
     let held = br#"{"a": "text", "b": [1]}"#;
-    fake.write("/app/settings.json", held);
+    fake.write(PATH, held);
     for keys in [
         json!([{"pointer": "/b", "state": "present", "value": 2}, {"pointer": "/a/inner", "state": "present", "value": 1}]),
         json!([{"pointer": "/b/0", "state": "absent"}]),
     ] {
         assert_eq!(ensure(&fake, &keys).expect_err("conflict").code, "json.path_conflict");
-        assert_eq!(fake.read("/app/settings.json"), held);
+        assert_eq!(fake.read(PATH), held);
     }
 }
 
@@ -76,16 +186,16 @@ fn json_ensure_refuses_a_link_and_leaves_its_target_alone() {
     let fake = Fake::new();
     fake.write("/elsewhere/real.json", b"{}");
     fs::create_dir_all(fake.path("/app")).expect("folder");
-    std::os::unix::fs::symlink(fake.path("/elsewhere/real.json"), fake.path("/app/settings.json")).expect("link");
+    std::os::unix::fs::symlink(fake.path("/elsewhere/real.json"), fake.path(PATH)).expect("link");
     assert_eq!(ensure(&fake, &json!([{"pointer": "/a", "state": "present", "value": 1}])).expect_err("link").code, "json.ensure_failed");
     assert_eq!(fake.read("/elsewhere/real.json"), b"{}");
-    assert!(fs::symlink_metadata(fake.path("/app/settings.json")).expect("meta").file_type().is_symlink());
+    assert!(fs::symlink_metadata(fake.path(PATH)).expect("meta").file_type().is_symlink());
 }
 
 #[test]
 fn json_ensure_refuses_a_key_without_one_desired_state() {
     let fake = Fake::new();
-    fake.write("/app/settings.json", b"{}");
+    fake.write(PATH, b"{}");
     for keys in [
         json!([]),
         json!([{"pointer": "", "state": "absent"}]),
@@ -101,7 +211,11 @@ fn json_ensure_refuses_a_key_without_one_desired_state() {
     ] {
         assert_eq!(ensure(&fake, &keys).expect_err("invalid").code, "host.input_invalid", "{keys}");
     }
-    let relative = json!({"path": "app/settings.json", "owner": {"user": "u", "group": "g", "mode": "0640"}, "keys": [{"pointer": "/a", "state": "absent"}]});
-    assert_eq!(json_ensure(&fake, &relative).expect_err("relative").code, "host.input_invalid");
-    assert_eq!(fake.read("/app/settings.json"), b"{}");
+    for input in [
+        json!({"path": "app/settings.json", "owner": {"user": "u", "group": "g", "mode": "0640"}, "keys": [{"pointer": "/a", "state": "absent"}]}),
+        json!({"path": PATH, "owner": {"user": "u", "group": "g", "mode": "0640"}, "from_sha256": "abc", "keys": [{"pointer": "/a", "state": "absent"}]}),
+    ] {
+        assert_eq!(json_ensure(&fake, &input).expect_err("invalid").code, "host.input_invalid", "{input}");
+    }
+    assert_eq!(fake.read(PATH), b"{}");
 }

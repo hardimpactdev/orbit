@@ -242,13 +242,22 @@ It opens the path with `O_PATH | O_NOFOLLOW` and reads owner, group, mode and ty
 
 A plain file opens again for its bytes with `O_NOATIME`, so the read leaves the access time as it was, and must still be the same file by device and inode. The kernel grants `O_NOATIME` to the file's owner or a holder of `CAP_FOWNER`, which the executor has as root. Any other caller fails `file.read_failed`, never a plain open, so a read never writes. It never answers content. A read that fails, such as a folder it cannot enter or a file it cannot open, answers `file.read_failed`, never absent.
 
-`json.ensure` takes `{"path", "owner": {"user", "group", "mode"}, "keys": [{"pointer", "state": "present", "value"} | {"pointer", "state": "absent"}]}` and answers its number of changes, `0` on a repeat. A key is a JSON Pointer (RFC 6901) below the top object, through objects only: `/editor/fontSize`, with `~1` for `/` and `~0` for `~` in a name. An empty pointer, an empty token, a key named twice or a key inside another named key is `host.input_invalid`.
+`json.ensure` takes `{"path", "owner": {"user", "group", "mode"}, "from_sha256"?, "keys": [{"pointer", "state": "present", "value"} | {"pointer", "state": "absent"}]}` and answers its number of changes, `0` on a repeat. A key is a JSON Pointer (RFC 6901) below the top object, through objects only: `/editor/fontSize`, with `~1` for `/` and `~0` for `~` in a name. An empty pointer, an empty token, a pointer of 128 tokens or more, a key named twice or a key inside another named key is `host.input_invalid`.
 
-Each key set or removed counts one change, and an owner or mode repaired on a file whose keys already hold counts one. A present key that is missing is added at the end of its object, and a missing object on its path is made. A missing file is made as an object when a key must be present; a missing file stays missing when every key is absent. Keys the order does not name keep their values and their order.
+Each key set or removed counts one change, and an owner or mode repaired on a file whose keys already hold counts one. A present key that is missing is added at the end of its object, and a missing object on its path is made. A missing file is made as an object when a key must be present; a missing file stays missing when every key is absent.
 
-When a key changes, the file is written again as two-space JSON with a final line break: its other spacing and number spellings are not kept. Otherwise its bytes stay. Like `file.ensure`, it writes a new file beside the final name with the owner and mode, moves it in place, and reads it back. A link or anything but a plain file at the path fails `json.ensure_failed`, and nothing behind it changes.
+The file is read by the primitive's own reader, never through a float. Every scalar keeps its exact text, so `1e-400`, a 30-digit integer and `0.10` stay as written, and keys the order does not name keep their text and their order. A managed value matches when it is the same JSON value: numbers by exact decimal value (`1.50` is `1.5`, `0.10000000000000001` is not `0.1`), strings by their text, objects in any order. A value the order sets is written as the executor read it from the order, a number in its shortest form.
 
-A file that is not one JSON object, or holds an object with a repeated key, refuses `json.file_invalid`. A key whose path passes a value that is not an object refuses `json.path_conflict`. Both refuse before any write.
+When anything changes, the file is written again two-space indented with a final line break: only the layout between values changes. Otherwise its bytes stay. Like `file.ensure`, it writes a new file beside the final name with the owner and mode and moves it in place, so an owner or mode repair also writes a new file, never through the old inode. It then reads the file back. With `from_sha256`, a live file must still hold that digest or already the result, else `owned_revision_conflict`; a missing file holds neither.
+
+These refuse before any write:
+
+- A link or anything but a plain file at the path: `json.ensure_failed`, and nothing behind it changes.
+- A file with more than one hard link: `json.hard_linked`, so no other name's content, owner or mode changes.
+- A file that is not UTF-8 JSON with one object at the top: `json.file_invalid`.
+- A file with a repeated name in an object, or nested deeper than 128: `json.file_invalid`.
+- A key whose path passes a value that is not an object: `json.path_conflict`.
+- A result that would nest deeper than 128, the depth the reader takes on a repeat: `json.too_deep`.
 
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
 
