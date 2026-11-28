@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use serde_json::json;
@@ -311,5 +311,49 @@ fn a_file_that_changes_while_its_replacement_is_staged_is_never_replaced() {
             let left: Vec<_> = fs::read_dir(root.path("/etc")).expect("list").map(|entry| entry.expect("entry").file_name()).collect();
             assert!(left.iter().all(|name| !name.to_string_lossy().contains("partial")), "{what}: {input}: no scratch file stays");
         }
+    }
+}
+
+/// Each staged run in [`a_file_that_changes_while_its_replacement_is_staged_is_never_replaced`]'s shape: the hook acts during
+/// staging, the order answers `code`, and no scratch file stays. Answers the root for a look at the live file.
+fn staged(change: impl FnOnce(&Path) + 'static, code: &'static str, what: &str) -> Root {
+    let root = root("/etc/hosts", "a\n");
+    *root.1.borrow_mut() = Some(Box::new(change));
+    let result = line_ensure(&root, &json!({"path": "/etc/hosts", "state": "present", "line": "b"}));
+    crate::line::FAULT.with(|fault| fault.set(None));
+    assert_eq!(result.map_err(|failure| failure.code), Err(code), "{what}");
+    let left: Vec<_> = fs::read_dir(root.path("/etc")).expect("list").map(|entry| entry.expect("entry").file_name()).collect();
+    assert!(left.iter().all(|name| !name.to_string_lossy().contains("partial")), "{what}: no scratch file stays");
+    root
+}
+
+#[test]
+fn a_fifo_swapped_in_during_staging_is_a_change_and_never_waits() {
+    let root = staged(
+        |root| {
+            let path = root.join("etc/hosts");
+            fs::remove_file(&path).expect("remove");
+            rustix::fs::mknodat(rustix::fs::CWD, &path, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o640), 0).expect("fifo");
+        },
+        "owned_revision_conflict",
+        "fifo",
+    );
+    assert!(fs::symlink_metadata(root.path("/etc/hosts")).expect("meta").file_type().is_fifo(), "the fifo stays");
+    staged(
+        |root| {
+            let path = root.join("etc/hosts");
+            fs::remove_file(&path).expect("remove");
+            std::os::unix::fs::symlink(root.join("etc/elsewhere"), &path).expect("link");
+        },
+        "owned_revision_conflict",
+        "link",
+    );
+}
+
+#[test]
+fn a_live_file_that_cannot_be_read_at_the_last_check_fails_as_a_read_and_is_left_as_it_was() {
+    for step in [crate::line::Step::Open, crate::line::Step::Metadata, crate::line::Step::Content, crate::line::Step::Acl] {
+        let root = staged(move |_| crate::line::FAULT.with(|fault| fault.set(Some(step))), "file.line_failed", &format!("{step:?}"));
+        assert_eq!(text(&root, "/etc/hosts"), "a\n", "{step:?}: the live file is untouched");
     }
 }

@@ -16,6 +16,36 @@ use crate::acl::ACCESS;
 use crate::fs;
 use crate::{absolute, invalid, parse, sha256, Failure, Ids, System, DIGEST};
 
+/// `O_NONBLOCK`: a FIFO swapped in for the file never holds the open or the read.
+const NONBLOCK: i32 = 0o4000;
+/// `ELOOP`: an `O_NOFOLLOW` open met a link.
+const LOOP: i32 = 40;
+
+/// The steps of [`read`], each of which a test can make fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    Open,
+    Metadata,
+    Content,
+    Acl,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The read step that fails with `EIO` in this test thread.
+    pub(crate) static FAULT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
+}
+
+/// `EIO` when a test made `step` fail; nothing outside the tests.
+fn fault(step: Step) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAULT.with(|fault| fault.get() == Some(step)) {
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    let _ = step;
+    Ok(())
+}
+
 /// What one plain file holds, read through one descriptor opened without following a link.
 #[derive(Debug, PartialEq, Eq)]
 struct Held {
@@ -125,9 +155,12 @@ fn swap(system: &impl System, dest: &Path, shown: &str, wanted: &[u8], before: &
         if (staged.uid(), staged.gid(), staged.mode() & 0o7777) != (uid, gid, mode) || acl != before.acl {
             return Err(Failure::new("file.line_failed", format!("{shown}: the new file does not hold the old owner, mode and access list")));
         }
-        // Any change to the live file since it was read, its link count and access list included, stops the rename.
-        if !matches!(read(system, dest, shown), Ok(Some(live)) if live == *before) {
-            return Err(Failure::new("owned_revision_conflict", format!("{shown} changed while it was edited")));
+        // Any change to the live file since it was read, its type, link count and access list included, stops the rename;
+        // a live file that cannot be read fails as a read.
+        match read(system, dest, shown) {
+            Ok(Some(live)) if live == *before => {}
+            Err(failure) if failure.code == "file.line_failed" => return Err(failure),
+            _ => return Err(Failure::new("owned_revision_conflict", format!("{shown} changed while it was edited"))),
         }
         stdfs::rename(&temporary, dest).map_err(failed)
     })();
@@ -176,21 +209,24 @@ fn held(system: &impl System, dest: &Path, shown: &str) -> Result<Option<Held>, 
     }
 }
 
-/// What the plain file at `dest` holds, from one descriptor opened with `O_NOFOLLOW`; `None` when missing.
+/// What the plain file at `dest` holds, from one descriptor opened with `O_NOFOLLOW | O_NONBLOCK`, typed by `fstat` before
+/// any read; `None` when missing. A link answers `file.line_link`, any other type `file.line_not_file`.
 fn read(system: &impl System, dest: &Path, shown: &str) -> Result<Option<Held>, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.line_failed", format!("{shown}: {error}"));
-    let mut stream = match stdfs::File::options().read(true).custom_flags(fs::NOFOLLOW).open(dest) {
+    let opened = fault(Step::Open).and_then(|()| stdfs::File::options().read(true).custom_flags(fs::NOFOLLOW | NONBLOCK).open(dest));
+    let mut stream = match opened {
         Ok(stream) => stream,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(LOOP) => return Err(Failure::new("file.line_link", format!("{shown} is a link"))),
         Err(error) => return Err(failed(error)),
     };
-    let meta = stream.metadata().map_err(failed)?;
+    let meta = fault(Step::Metadata).and_then(|()| stream.metadata()).map_err(failed)?;
     if !meta.file_type().is_file() {
         return Err(Failure::new("file.line_not_file", format!("{shown} is not a plain file")));
     }
     let mut content = Vec::new();
-    stream.read_to_end(&mut content).map_err(failed)?;
-    let acl = system.xattr(stream.as_fd(), ACCESS).map_err(failed)?;
+    fault(Step::Content).and_then(|()| stream.read_to_end(&mut content)).map_err(failed)?;
+    let acl = fault(Step::Acl).and_then(|()| system.xattr(stream.as_fd(), ACCESS)).map_err(failed)?;
     let ids = Ids { uid: meta.uid(), gid: meta.gid(), mode: meta.mode() & 0o7777 };
     Ok(Some(Held { content, ids, identity: (meta.dev(), meta.ino()), links: meta.nlink(), acl }))
 }
