@@ -239,7 +239,8 @@ final readonly class RouteHostSteps
         if ($skipped === []) {
             return null;
         }
-        $named = array_map(static fn (mixed $skip): string => is_array($skip) ? ($skip['reason'] ?? '?').' '.($skip['path'] ?? '?') : '?',
+        $named = array_map(static fn (mixed $skip): string => is_array($skip) && is_string($skip['reason'] ?? null) && is_string($skip['path'] ?? null)
+            ? $skip['reason'].' '.$skip['path'] : '?',
             array_slice(is_array($answer['skipped'] ?? null) ? $answer['skipped'] : [], 0, 5));
 
         return 'the tree left out paths main changes: '.implode(', ', array_map(static fn (string $key, mixed $count): string => $key.'='.json_encode($count),

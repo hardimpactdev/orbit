@@ -97,7 +97,7 @@ The publication hold covers every Node of the plan: site and leaf Nodes, and eac
 
 Admission runs `route.create` on the engine only when all of these hold:
 
-- Every Node with Caddy access rows reports `posix.acl.ensure` with the `posix.acl.tree` and `posix.acl.tree_options` features. An executor that reports the tree scope alone refuses `mask`, `owner` and `walk`. No executor reports `posix.acl.tree_options` yet, so until one does, a Route with access rows runs on Swamp.
+- Every Node with Caddy access rows reports `posix.acl.ensure` with the `posix.acl.tree` and `posix.acl.tree_options` features.
 - Each site or leaf Node is an app-dev Node, and each Node with DNS work alone has the vpn role.
 - No target Instance lies outside development, and the intent has no production placement and no `production_control`.
 - Every Node with work reports the `host` family with `account.read` (agent 0.37.0), which also brings `file.read` and the `source_path` input of `file.ensure`.
@@ -106,6 +106,8 @@ Admission runs `route.create` on the engine only when all of these hold:
 - Each order fits the signer's limit with real 64-hex guards.
 
 The owner names the Gateway records are the Route's account and each other link owner, so a name such as `Orbit` or `Dev.Team` keeps the Route on Swamp. A name NSS answers outside the pattern refuses at `site-<node>-accounts`, before any request.
+
+An executor that reports the tree scope alone refuses `mask`, `owner` and `walk`. No executor reports `posix.acl.tree_options` yet, so a Route with access rows runs on Swamp until one does.
 
 Any other `route.create` runs on Swamp as a whole. Routes that need an Ingress edge, Cluster Router LAN rules, a production `.env` or awake markers stay on Swamp in any case, as do Routes with other PHP-FPM pools.
 

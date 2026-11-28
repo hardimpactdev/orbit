@@ -445,14 +445,6 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     }
 
     /**
-     * Checks that the trust anchor already holds the Route's root, or is absent. An Orbit root rotation is not run here: a
-     * same-name replacement leaves the new root without its subject-hash link, which `ca.trust.ensure` refuses. The create
-     * refuses before any request, as the Node's site step (`route.publish_failed`). After a rotation route.create stays off in
-     * `ORBIT_ENGINE_KINDS` until the ca.trust.ensure rotation fix (ORB-6406) has repaired the subject-hash link on every development Node.
-     *
-     * @param  array<string, mixed>  $plan
-     */
-    /**
      * A tree order of Caddy's access must have changed every path main's command changes: any skip that command would have
      * treated refuses the Route with main's code for a failed access command, before the Node's next step.
      */
@@ -467,6 +459,14 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         return "{$order} left out nothing main changes";
     }
 
+    /**
+     * Checks that the trust anchor already holds the Route's root, or is absent. An Orbit root rotation is not run here: a
+     * same-name replacement leaves the new root without its subject-hash link, which `ca.trust.ensure` refuses. The create
+     * refuses before any request, as the Node's site step (`route.publish_failed`). After a rotation route.create stays off in
+     * `ORBIT_ENGINE_KINDS` until the ca.trust.ensure rotation fix (ORB-6406) has repaired the subject-hash link on every development Node.
+     *
+     * @param  array<string, mixed>  $plan
+     */
     private static function trustCheck(array $plan, int $node, EngineRun $run): string
     {
         $read = $run->output("site-{$node}-read-trust");
