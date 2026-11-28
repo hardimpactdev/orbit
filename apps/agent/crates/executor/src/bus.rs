@@ -122,7 +122,7 @@ fn job_for(client: &async_nats::Client, context: &jetstream::Context, node: &str
 /// a read changes nothing, so it needs no stream, no receipt and no acknowledgement. Only a read-only action is answered here;
 /// any other order is refused, so a change always takes the durable order stream.
 async fn answer_reads<R: Run + 'static>(job: Job, settings: Arc<Settings>, executor: Arc<Executor<R>>, log: Log) {
-    if !orbit_executor_core::action::Action::ALL.into_iter().any(|action| action.read_only() && settings.enabled.allows(action)) {
+    if !orbit_executor_core::action::Action::ALL.iter().copied().any(|action| action.read_only() && settings.enabled.allows(action)) {
         return;
     }
     let mut requests = match job.client.subscribe(format!("orbit.node.{}.reads", job.node)).await {
@@ -222,12 +222,14 @@ fn clock_synchronized() -> Option<bool> {
 /// the optional inputs its actions take (`features`), version, and kernel clock synchronization state.
 fn capability_report(settings: &Settings) -> serde_json::Value {
     let actions: Vec<&str> = orbit_executor_core::action::Action::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|action| settings.enabled.allows(*action))
         .map(orbit_executor_core::action::Action::name)
         .collect();
     let node_targets: Vec<&str> = orbit_executor_core::action::Action::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|action| {
             settings.enabled.allows(*action)
                 && action.target_kind() == orbit_executor_core::action::TargetKind::Node
@@ -249,6 +251,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
     if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
         features.push("posix.acl.tree");
+    }
+    // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it.
+    if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
+        features.push("systemd.unit.strict");
     }
     serde_json::json!({
         "actions": actions,
@@ -585,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_report_lists_the_acl_tree_scope_with_the_host_family() {
+    fn capability_report_lists_the_acl_tree_scope_and_strict_units_with_the_host_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -596,7 +602,7 @@ mod tests {
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
         };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree"]));
+        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "systemd.unit.strict"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
     }
 }

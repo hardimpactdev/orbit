@@ -11,8 +11,9 @@ use Illuminate\Database\Eloquent\Builder;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 
 /**
- * A T3 server belongs to the Node that registered it; a caller reaches it through node access to that Node
- * ([Access](/reference/conn#access)). A server whose Node was removed needs Gateway access.
+ * A T3 server belongs to the Node that registered it, or that hosts its Instance. That Node reaches it while it has any node access,
+ * and any other caller through node access to that Node ([Access](/reference/conn#access)). A server whose Node was removed needs
+ * Gateway access.
  */
 final readonly class ConnServerAccess
 {
@@ -24,13 +25,20 @@ final readonly class ConnServerAccess
      */
     public function visible(Node $caller, Builder $query): Builder
     {
-        return $this->access->hasGatewayAuthority($caller)
-            ? $query
-            : $query->whereIn('node_id', $this->access->accessibleNodeIds($caller));
+        if ($this->access->hasGatewayAuthority($caller)) {
+            return $query;
+        }
+        $reachable = $this->access->accessibleNodeIds($caller);
+
+        // With no edge left the caller has no access at all, so its own servers go too.
+        return $query->whereIn('node_id', $reachable === [] ? [] : [$caller->id, ...$reachable]);
     }
 
     public function allows(Node $caller, ConnEnvironment $environment): bool
     {
+        if ($environment->node_id === $caller->id) {
+            return $this->access->hasAnyAccess($caller);
+        }
         $node = $environment->node;
 
         return $node instanceof Node ? $this->access->allows($caller, $node) : $this->access->hasGatewayAuthority($caller);
