@@ -1683,7 +1683,7 @@ fn unit_restart_and_signal_refuse_a_unit_systemd_has_not_loaded() {
 fn unit_signal_delivers_one_signal_to_the_main_process() {
     let systemd = Systemd::new();
     let answer = unit_signal(&systemd, &json!({"unit": "web.service", "signal": "SIGUSR1", "budget_ms": 1000})).expect("delivered");
-    assert_eq!(answer, r#"{"main_pid":42,"signal":"SIGUSR1","state":"delivered"}"#);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).expect("json"), json!({"main_pid": 42, "signal": "SIGUSR1", "state": "delivered"}));
     let kill = systemd.calls.borrow().iter().find(|argv| argv[1] == "kill").cloned().expect("a kill");
     assert_eq!(kill, strings(&["/usr/bin/systemctl", "kill", "--kill-who=main", "--signal=SIGUSR1", "--", "web.service"]));
     // A unit with no main process takes no signal.
