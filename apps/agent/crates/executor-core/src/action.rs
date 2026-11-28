@@ -127,6 +127,12 @@ pub enum Action {
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure,
+    /// Restart one run of one systemd unit at most once per order and read a new active run back (ADR 0271 N3). Its target
+    /// is the Node.
+    SystemdUnitRestart,
+    /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
+    /// is the Node.
+    SystemdUnitSignal,
     /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
     /// N3). Read-only. Its target is the Node, because the instance may not exist.
     IncusInstanceRead,
@@ -168,7 +174,7 @@ impl Action {
     }
 
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 56] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -213,6 +219,8 @@ impl Action {
         Self::GitRefEnsure,
         Self::GitWorktreeRead,
         Self::IncusInstanceEnsure,
+        Self::SystemdUnitRestart,
+        Self::SystemdUnitSignal,
         Self::IncusInstanceRead,
         Self::IncusAclEnsure,
         Self::IncusDeviceEnsure,
@@ -255,6 +263,8 @@ impl Action {
             | Self::PosixAclEnsure
             | Self::CaTrustEnsure
             | Self::SystemdUnitEnsure
+            | Self::SystemdUnitRestart
+            | Self::SystemdUnitSignal
             | Self::ConfigApply
             | Self::HttpProbe
             | Self::FileRead
@@ -273,6 +283,13 @@ impl Action {
     /// Whether the action changes nothing: it runs outside the journal and the target lock, and a repeat is a fresh read.
     pub fn read_only(self) -> bool {
         matches!(self, Self::InstanceWorkRead | Self::HttpProbe | Self::FileRead | Self::AccountRead | Self::GitWorktreeRead | Self::IncusInstanceRead)
+    }
+
+    /// Whether the action may act at most once per order, because a repeat would act again: a restart or a signal is no
+    /// desired state. Its open journal record marks it as spent, so start-up recovery never runs it again and answers
+    /// [`crate::executor::RUN_INTERRUPTED`]; a resend after its `done` record gets the recorded result.
+    pub fn at_most_once(self) -> bool {
+        matches!(self, Self::SystemdUnitRestart | Self::SystemdUnitSignal)
     }
 
     /// Whether the action makes one new item per order, such as a session: crash recovery never runs it again.
@@ -315,6 +332,8 @@ impl Action {
             | Self::GitRefEnsure
             | Self::GitWorktreeRead
             | Self::IncusInstanceEnsure
+            | Self::SystemdUnitRestart
+            | Self::SystemdUnitSignal
             | Self::IncusInstanceRead
             | Self::IncusAclEnsure
             | Self::IncusDeviceEnsure
@@ -372,6 +391,8 @@ impl Action {
                 | Self::GitCheckout
                 | Self::GitRefEnsure
                 | Self::IncusInstanceEnsure
+                | Self::SystemdUnitRestart
+                | Self::SystemdUnitSignal
                 | Self::DockerContainerEnsure
                 | Self::DockerContainerRestart
         )
@@ -424,6 +445,8 @@ impl Action {
             Self::GitRefEnsure => "git.ref.ensure",
             Self::GitWorktreeRead => "git.worktree.read",
             Self::IncusInstanceEnsure => "incus.instance.ensure",
+            Self::SystemdUnitRestart => "systemd.unit.restart",
+            Self::SystemdUnitSignal => "systemd.unit.signal",
             Self::IncusInstanceRead => "incus.instance.read",
             Self::IncusAclEnsure => "incus.acl.ensure",
             Self::IncusDeviceEnsure => "incus.device.ensure",
@@ -492,6 +515,8 @@ impl FromStr for Action {
             "git.ref.ensure" => Ok(Self::GitRefEnsure),
             "git.worktree.read" => Ok(Self::GitWorktreeRead),
             "incus.instance.ensure" => Ok(Self::IncusInstanceEnsure),
+            "systemd.unit.restart" => Ok(Self::SystemdUnitRestart),
+            "systemd.unit.signal" => Ok(Self::SystemdUnitSignal),
             "incus.instance.read" => Ok(Self::IncusInstanceRead),
             "incus.acl.ensure" => Ok(Self::IncusAclEnsure),
             "incus.device.ensure" => Ok(Self::IncusDeviceEnsure),
@@ -545,7 +570,7 @@ pub enum Family {
     Instance,
     /// A Process's run state and a Schedule's Node timer (ADR 0271).
     Process,
-    /// Host-resource primitives: files, dotenv keys, access lists, trust, units, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
+    /// Host-resource primitives: files, dotenv keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
     /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read (ADR 0271 N3).
     Git,
@@ -636,6 +661,10 @@ mod tests {
         assert_eq!(Action::ScheduleEnsureTimer.family(), Family::Process);
         assert!(Enabled::parse("process\n").expect("valid file").allows(Action::ProcessEnsureState));
         assert!(!Enabled::parse("instance\n").expect("valid file").allows(Action::ProcessEnsureState));
+        assert_eq!("systemd.unit.restart".parse(), Ok(Action::SystemdUnitRestart));
+        assert_eq!("systemd.unit.signal".parse(), Ok(Action::SystemdUnitSignal));
+        assert!(Enabled::parse("host\n").expect("valid file").allows(Action::SystemdUnitSignal));
+        assert!(Action::SystemdUnitRestart.at_most_once() && !Action::SystemdUnitEnsure.at_most_once());
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
         assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));
