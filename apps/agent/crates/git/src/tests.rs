@@ -1473,7 +1473,7 @@ fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
             "exec",
             "--disable-stdin",
             "--cwd",
-            "/",
+            "/srv/workspace",
             "instance-12",
             "--",
             "/usr/sbin/runuser",
@@ -1967,7 +1967,7 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
             "exec",
             "--disable-stdin",
             "--cwd",
-            "/",
+            "/srv/workspace",
             "instance-12"
         ]
     );

@@ -351,11 +351,12 @@ impl NodeSystem {
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
         tail.extend(git);
-        self.in_instance(guest, tail)
+        self.in_instance(guest, at, tail)
     }
 
     /// Runs one fixed program inside the instance as its user, with only the environment `tail` starts with.
-    fn in_instance(&self, guest: &Guest, tail: Vec<String>) -> Result<Ran, Failure> {
+    fn in_instance(&self, guest: &Guest, cwd: &Path, tail: Vec<String>) -> Result<Ran, Failure> {
+        let cwd = cwd.display().to_string();
         let mut argv: Vec<String> = [
             INCUS,
             "--project",
@@ -363,7 +364,7 @@ impl NodeSystem {
             "exec",
             "--disable-stdin",
             "--cwd",
-            "/",
+            &cwd,
             &guest.name,
             "--",
             RUNUSER,
@@ -403,6 +404,7 @@ impl NodeSystem {
         };
         let ran = self.in_instance(
             guest,
+            Path::new("/"),
             [
                 FIND,
                 &path.display().to_string(),
@@ -437,6 +439,7 @@ impl NodeSystem {
         };
         let ran = self.in_instance(
             guest,
+            Path::new("/"),
             [
                 FIND,
                 &folder.display().to_string(),

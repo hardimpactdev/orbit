@@ -528,12 +528,12 @@ A commit is a full object id. X, Y, `from`, `to`, `tips` and `not` each take a f
 The primitive first reads the instance's state with `incus query`, so it never starts one. An instance that does not run fails `git.instance_unavailable`. A failed query, or an `incus exec`, `runuser` or `env` failure before Git runs, fails `git.instance_unreachable`. Each Git call then keeps its argument list and runs as:
 
 ```
-incus --project P exec --disable-stdin --cwd / <name> -- /usr/sbin/runuser -u <user> -- /usr/bin/env -i <fixed environment> /usr/bin/timeout <seconds> /usr/bin/git --no-optional-locks <fixed settings> -C <path> <args>
+incus --project P exec --disable-stdin --cwd <path> <name> -- /usr/sbin/runuser -u <user> -- /usr/bin/env -i <fixed environment> /usr/bin/timeout <seconds> /usr/bin/git --no-optional-locks <fixed settings> -C <path> <args>
 ```
 
 Inside the instance, `/usr/bin/git` is the guest's own binary (driver decision (b)). The fixed `/usr/bin/git` guarantee above covers the Node. The fixed environment and settings are the same as on the Node. A credential never goes into an instance, so a URL fetch with a credential fails `git.input_invalid` with `at`, and so does `create`. A bundle source's path is read inside the instance.
 
-The checks that read the disk run there too, as the same user, through the guest's `/usr/bin/find` with a fixed argument list. One call answers whether a path exists and is a folder. For `git.checkout`, another lists every entry below the work tree for its collision and nested repository guards. The split-index check asks the guest's Git (`rev-parse --shared-index-path`) instead of reading the index file.
+The checks that read the disk run there too, as the same user, through the guest's `/usr/bin/find` with a fixed argument list, from `/`. One call answers whether a path exists and is a folder. For `git.checkout`, another lists every entry below the work tree for its collision and nested repository guards. The split-index check asks the guest's Git (`rev-parse --shared-index-path`) instead of reading the index file.
 
 The refused configuration keys protect root on the Node (driver decision (c)). They apply unchanged without `at`. With `at`, a non-root user in its own instance runs Git under the repository's own configuration, as `instance.work_read` does today, so the list is not read.
 
