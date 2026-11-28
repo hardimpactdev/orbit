@@ -20,10 +20,10 @@ struct ReadInput {
     #[serde(default)]
     against: Option<String>,
     /// The instance and user Git runs as, instead of the Node.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
     /// The read's budget, 1 ms to 10 s: every call is killed at it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::given")]
     budget_ms: Option<u64>,
 }
 
@@ -95,11 +95,7 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     let tree = path(&input.worktree, "worktree")?;
     let against = input.against.as_deref().map(full_ref).transpose()?;
     let system = &system.targeted(input.at.as_ref(), input.budget_ms)?;
-    if system
-        .kind(&tree)
-        .map_err(|failure| Failure::new(CODE, failure.detail))?
-        .is_none()
-    {
+    if system.probe(CODE, &tree)?.0 == crate::Entry::Missing {
         return Ok(Worktree::Absent);
     }
     require_repository(system, CODE, &tree, crate::Kind::WorkTree)?;
@@ -235,14 +231,14 @@ fn named(paths: &[&[u8]]) -> Result<Vec<String>, Failure> {
 
 /// Whether the work tree's index is split: its `link` extension names a shared index by a non-null id. It reads the index
 /// file's header and extensions in Rust, so the check runs no Git command that could touch the repository. A missing index
-/// is not split, and a leftover `sharedindex.*` file beside an ordinary index does not count.
+/// is not split, and on the Node a leftover `sharedindex.*` file beside an ordinary index does not count.
 fn split_index(system: &NodeSystem, tree: &Path) -> Result<bool, Failure> {
-    if system.in_guest() {
-        // The guest's index is not on the Node's disk: Git there names the shared index only while the split is active.
-        let shared = system.text(CODE, tree, &["rev-parse", "--shared-index-path"])?;
-        return Ok(!shared.trim().is_empty());
-    }
     let folder = system.text(CODE, tree, &["rev-parse", "--absolute-git-dir"])?;
+    if system.in_guest() {
+        // The guest's index is not on the Node's disk, and any Git command that reads a split index freshens the shared
+        // one. So inside an instance a `sharedindex.*` file in the Git folder refuses, found by `find` alone.
+        return system.shared_index(CODE, Path::new(folder.trim()));
+    }
     let hash = match system
         .text(CODE, tree, &["rev-parse", "--show-object-format"])?
         .trim()

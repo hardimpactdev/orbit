@@ -1403,9 +1403,10 @@ fn at() -> serde_json::Value {
 fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
     let system = recording(&[
         ("incus query", Some(0), RUNNING, ""),
-        ("-printf %y", Some(0), "d", ""),
+        ("-printf %y%Y", Some(0), "dd", ""),
         ("--show-toplevel", Some(0), "/srv/workspace\n", ""),
-        ("--shared-index-path", Some(0), "\n", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        ("-name sharedindex.*", Some(0), "", ""),
         (
             "symbolic-ref --quiet --no-recurse HEAD",
             Some(0),
@@ -1489,9 +1490,16 @@ fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
         "only the fixed environment: {status:?}"
     );
     assert_eq!(status[git - 2], "/usr/bin/timeout");
-    assert!(status[git - 1]
-        .parse::<u32>()
-        .is_ok_and(|seconds| (1..=2).contains(&seconds)));
+    // The budget's remainder to the millisecond, so `timeout` stops the guest's Git at the deadline itself.
+    assert!(
+        status[git - 1]
+            .split_once('.')
+            .is_some_and(|(_, ms)| ms.len() == 3)
+            && status[git - 1]
+                .parse::<f64>()
+                .is_ok_and(|seconds| seconds > 0.0 && seconds <= 2.0),
+        "{status:?}"
+    );
     assert_eq!(status[git + 1], "--no-optional-locks");
     assert!(status.ends_with(&[
         "-C".to_owned(),
@@ -1513,7 +1521,16 @@ fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
 fn at_refuses_bad_names_and_root_before_anything_runs() {
     for bad in [
         json!({"instance": {"project": "-x", "name": "instance-12"}, "user": "agent"}),
-        json!({"instance": {"project": "orbit-instances", "name": "1st"}, "user": "agent"}),
+        json!({"instance": {"project": "orbit-instances", "name": "123"}, "user": "agent"}),
+        json!({"instance": {"project": "orbit-instances", "name": "ab-"}, "user": "agent"}),
+        json!({"instance": {"project": "a_b", "name": "instance-12"}, "user": "agent"}),
+        json!({"instance": {"project": "ab.", "name": "instance-12"}, "user": "agent"}),
+        json!({"instance": {"project": "ab-", "name": "instance-12"}, "user": "agent"}),
+        json!({"instance": {"project": "a".repeat(65), "name": "instance-12"}, "user": "agent"}),
+        json!({"instance": {"project": "a+b", "name": "instance-12"}, "user": "agent"}),
+        json!({"instance": {"project": "a b", "name": "instance-12"}, "user": "agent"}),
+        json!({"instance": {"project": "a/b", "name": "instance-12"}, "user": "agent"}),
+        json!(null),
         json!({"instance": {"project": "orbit-instances", "name": "a;b"}, "user": "agent"}),
         json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "root"}),
         json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "Agent"}),
@@ -1548,7 +1565,7 @@ fn at_refuses_bad_names_and_root_before_anything_runs() {
         assert_eq!(calls(&system).len(), 0, "nothing ran for {bad}");
     }
     let system = recording(&[]);
-    for budget in [0, 10_001] {
+    for budget in [json!(0), json!(10_001), json!(null)] {
         assert_eq!(
             code(worktree_read(
                 &system,
@@ -1566,6 +1583,71 @@ fn at_refuses_bad_names_and_root_before_anything_runs() {
         "git.input_invalid"
     );
     assert_eq!(calls(&system).len(), 0);
+}
+
+#[test]
+fn names_incus_admits_pass_and_reach_the_instance_query() {
+    for (project, name, url) in [
+        (
+            "a".repeat(64),
+            "1st",
+            format!("/1.0/instances/1st/state?project={}", "a".repeat(64)),
+        ),
+        (
+            "a.b".to_owned(),
+            "A-1".to_owned().leak(),
+            "/1.0/instances/A-1/state?project=a.b".to_owned(),
+        ),
+        (
+            "a#b~c@d".to_owned(),
+            "x",
+            "/1.0/instances/x/state?project=a%23b~c%40d".to_owned(),
+        ),
+    ] {
+        let system = recording(&[("incus query", Some(0), r#"{"status": "Stopped"}"#, "")]);
+        let at = json!({"instance": {"project": project, "name": name}, "user": "agent"});
+        assert_eq!(
+            code(worktree_read(&system, &json!({"worktree": "/w", "at": at}))),
+            "git.instance_unavailable"
+        );
+        assert_eq!(calls(&system)[0][2], url);
+    }
+}
+
+#[test]
+fn a_failed_exec_stays_unreachable_through_every_path_probe() {
+    let failing = || {
+        recording(&[
+            ("incus query", Some(0), RUNNING, ""),
+            ("exec", Some(1), "", "runuser: user agent does not exist"),
+        ])
+    };
+    assert_eq!(
+        code(worktree_read(
+            &failing(),
+            &json!({"worktree": "/w", "at": at()})
+        )),
+        "git.instance_unreachable"
+    );
+    for source in [
+        json!({"bundle": {"path": "/tmp/b.bundle"}}),
+        json!({"url": {"url": "https://example.com/r.git"}}),
+    ] {
+        assert_eq!(
+            code(fetch(
+                &failing(),
+                &json!({"repository": "/r", "ref": "refs/heads/x", "into": "refs/heads/x", "source": source, "at": at()})
+            )),
+            "git.instance_unreachable"
+        );
+    }
+    assert_eq!(
+        code(history_read(
+            &failing(),
+            &json!({"repository": "/r", "budget_ms": 1000, "queries": [{"holds": []}], "at": at()})
+        )),
+        "git.instance_unreachable"
+    );
 }
 
 #[test]
@@ -1927,9 +2009,10 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
     let oid = "2222222222222222222222222222222222222222";
     let system = recording(&[
         ("incus query", Some(0), RUNNING, ""),
-        ("-maxdepth 0 -printf %y", Some(0), "f", ""),
+        ("-maxdepth 0 -printf %y%Y", Some(0), "ff", ""),
         ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
         ("--is-bare-repository", Some(0), "false\n", ""),
+        ("--show-toplevel", Some(0), "/srv/workspace\n", ""),
         ("symbolic-ref --quiet -- refs/heads/sync", Some(1), "", ""),
         (
             "show-ref --verify --hash -- refs/heads/sync",
@@ -1987,11 +2070,12 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
         "-maxdepth".to_owned(),
         "0".to_owned(),
         "-printf".to_owned(),
-        "%y".to_owned()
+        "%y%Y".to_owned()
     ]));
     assert!(
-        probe[..probe.len() - 6].ends_with(&["/usr/bin/env".to_owned(), "-i".to_owned()]),
-        "find takes no environment"
+        probe[..probe.len() - 8].ends_with(&["/usr/bin/env".to_owned(), "-i".to_owned()])
+            && probe[probe.len() - 8] == "/usr/bin/timeout",
+        "find takes no environment and runs under the bound: {probe:?}"
     );
 
     let nested = recording(&[
@@ -2000,7 +2084,7 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
         (
             "-mindepth 1",
             Some(0),
-            "d .git\0f .git/HEAD\0d src\0d src/vendor\0f src/vendor/.git\0",
+            "d src\0d src/vendor\0f src/vendor/.git\0",
             "",
         ),
     ]);
@@ -2010,5 +2094,146 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
             &json!({"worktree": "/srv/workspace", "branch": "main", "at": at()})
         )),
         "git.nested_repository"
+    );
+}
+
+#[test]
+fn a_fetch_refuses_a_linked_bundle_and_a_dangling_repository_is_missing() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let file = s.at("main.bundle");
+    bundle_ensure(&s.system, &bundle_input(&tree, &file, &[])).expect("bundle");
+    let link = s.at("link.bundle");
+    std::os::unix::fs::symlink(&file, &link).expect("link");
+    let receiver = s.at("receiver.git");
+    git(
+        s.dir.path(),
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            receiver.to_str().expect("path"),
+        ],
+    );
+    let input = |repository: &Path, bundle: &Path| {
+        json!({"repository": repository.display().to_string(), "ref": "refs/heads/main", "into": "refs/heads/main",
+            "source": {"bundle": {"path": bundle.display().to_string()}}})
+    };
+    assert_eq!(
+        code(fetch(&s.system, &input(&receiver, &link))),
+        "git.input_invalid"
+    );
+    assert_eq!(git(&receiver, &["for-each-ref"]), "", "no ref moved");
+    let dangling = s.at("dangling.git");
+    std::os::unix::fs::symlink(s.at("nowhere"), &dangling).expect("link");
+    assert_eq!(
+        code(fetch(&s.system, &input(&dangling, &file))),
+        "git.repository_missing"
+    );
+}
+
+#[test]
+fn an_equal_bundle_takes_the_exact_mode_with_no_change_and_a_new_one_never_shows_its_bytes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let file = s.at("main.bundle");
+    let mut input = bundle_input(&tree, &file, &[]);
+    input["mode"] = json!("0600");
+    bundle_ensure(&s.system, &input).expect("bundle");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o4644)).expect("chmod");
+    let again = bundle_ensure(&s.system, &input).expect("again");
+    assert_eq!(again.changes, 0, "the same bytes are no change");
+    assert_eq!(
+        std::fs::metadata(&file).expect("file").permissions().mode() & 0o7777,
+        0o600
+    );
+    // Git writes the new bundle inside a private folder, which is gone afterwards.
+    let left: Vec<_> = std::fs::read_dir(s.dir.path())
+        .expect("dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert!(
+        left.iter()
+            .all(|name| !name.to_string_lossy().ends_with(".tmp")),
+        "{left:?}"
+    );
+}
+
+#[test]
+fn a_bundle_whose_prerequisite_subject_is_not_utf8_is_read() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    std::fs::write(tree.join("c.txt"), "c\n").expect("file");
+    git(&tree, &["add", "c.txt"]);
+    let message = s.at("message");
+    std::fs::write(&message, b"caf\xe9\n").expect("message");
+    git(
+        &tree,
+        &[
+            "-c",
+            "i18n.commitEncoding=latin1",
+            "commit",
+            "--quiet",
+            "-F",
+            message.to_str().expect("path"),
+        ],
+    );
+    let base = git(&tree, &["rev-parse", "HEAD"]);
+    std::fs::write(tree.join("d.txt"), "d\n").expect("file");
+    git(&tree, &["add", "d.txt"]);
+    git(&tree, &["commit", "--quiet", "-m", "d"]);
+    let bundled = bundle_ensure(&s.system, &bundle_input(&tree, &s.at("b.bundle"), &[&base]))
+        .expect("bundle");
+    assert_eq!(bundled.prerequisites, [base]);
+    assert_ne!(first, bundled.prerequisites[0]);
+}
+
+#[test]
+fn history_lists_share_the_bound_in_query_order_and_a_linked_work_tree_root_is_a_repository() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    for index in 0..2500 {
+        std::fs::write(tree.join(format!("{index:04}-{}", "q".repeat(40))), "x").expect("file");
+    }
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "--quiet", "-m", "many"]);
+    let answered = history(
+        &s,
+        &tree,
+        &json!([
+            {"reachable": {"tips": [second], "not": [first]}},
+            {"changed_paths": {"from": second, "to": "refs/heads/main"}},
+        ]),
+    )
+    .expect("history");
+    assert_eq!(
+        answered["answers"][0],
+        json!({"commits": [second], "truncated": false}),
+        "the earlier answer keeps its share"
+    );
+    assert_eq!(answered["answers"][1]["truncated"], true);
+    let linked = s.at("linked");
+    git(
+        &tree,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            linked.to_str().expect("path"),
+            &second,
+        ],
+    );
+    let read = history(&s, &linked, &json!([{"holds": [first]}])).expect("linked history");
+    assert_eq!(read["answers"][0], json!([first]));
+    bundle_ensure(&s.system, &bundle_input(&linked, &s.at("l.bundle"), &[]))
+        .expect("linked bundle");
+    assert_eq!(
+        code(history(
+            &s,
+            &linked.join("sub"),
+            &json!([{"holds": [first]}])
+        )),
+        "git.read_failed"
     );
 }

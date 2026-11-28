@@ -20,7 +20,7 @@ const COMMITS: usize = 5000;
 #[serde(deny_unknown_fields)]
 struct HistoryInput {
     repository: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
     /// The read's budget, 1 ms to 10 s: every call is killed at it.
     budget_ms: u64,
@@ -117,27 +117,27 @@ pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failu
     let mut left = ANSWER_BYTES
         .checked_sub(embedded(&history))
         .ok_or_else(|| Failure::new(CODE, "the answers exceed the answer's bound"))?;
-    for (at, paths) in changed {
-        if let Answer::Paths(list) = &mut history.answers[at] {
-            fill(list, paths, &mut left);
-        }
-    }
-    // `reachable` lists share what the paths left, in order: each stops at the first commit that does not fit.
-    for (at, commits) in reached {
-        if let Answer::Reachable {
-            commits: held,
-            truncated,
-        } = &mut history.answers[at]
-        {
-            for commit in commits {
-                let cost = embedded(&commit).saturating_sub(2) + 1;
-                if cost > left {
-                    *truncated = true;
-                    break;
+    // Every list shares the bound in query order, whatever its kind: an earlier answer is never cut for a later one.
+    let mut pending: Vec<(usize, Vec<String>)> = changed.into_iter().chain(reached).collect();
+    pending.sort_by_key(|(at, _)| *at);
+    for (at, items) in pending {
+        match &mut history.answers[at] {
+            Answer::Paths(list) => fill(list, items, &mut left),
+            Answer::Reachable {
+                commits: held,
+                truncated,
+            } => {
+                for commit in items {
+                    let cost = embedded(&commit).saturating_sub(2) + 1;
+                    if cost > left {
+                        *truncated = true;
+                        break;
+                    }
+                    left -= cost;
+                    held.push(commit);
                 }
-                left -= cost;
-                held.push(commit);
             }
+            _ => {}
         }
     }
     Ok(history)

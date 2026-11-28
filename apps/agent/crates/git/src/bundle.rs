@@ -57,9 +57,9 @@ pub struct Head {
     pub commit: String,
 }
 
-/// Writes the bundle of `ref` minus what `exclude` reaches. It is written to a new file in the target's own folder, verified
-/// with `git bundle verify` against the repository, and renamed over the target only when its bytes differ; an equal file
-/// answers 0 changes and the new one is removed.
+/// Writes the bundle of `ref` minus what `exclude` reaches. It is written into a private folder in the target's own folder,
+/// verified with `git bundle verify` against the repository, and renamed over the target only when its bytes differ; an equal
+/// file answers 0 changes, takes the exact mode, and the new one is removed.
 ///
 /// # Errors
 ///
@@ -105,7 +105,7 @@ pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Fail
         }
     }
     let temporary = Temporary::beside(&target)?;
-    let name = temporary.0.display().to_string();
+    let name = temporary.file().display().to_string();
     let mut args = vec!["bundle", "create", "--quiet", "--", &name, reference];
     args.extend(kept.iter().map(String::as_str));
     system.text(CODE, &repository, &args)?;
@@ -115,7 +115,7 @@ pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Fail
         &["bundle", "verify", "--quiet", "--", &name],
     )?;
     let bytes =
-        std::fs::read(&temporary.0).map_err(|error| Failure::new(CODE, error.to_string()))?;
+        std::fs::read(temporary.file()).map_err(|error| Failure::new(CODE, error.to_string()))?;
     let (heads, prerequisites) = header(&bytes)?;
     if !heads.iter().any(|head| head.reference == reference) {
         return Err(Failure::new(CODE, "the bundle does not carry the ref"));
@@ -133,11 +133,13 @@ pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Fail
         }
         Err(_) => false,
     };
+    // `changes` counts bytes: a file that already holds them answers 0, even when only its mode had to be set.
     let changes = if held {
-        u32::from(set_mode(&target, mode)?)
+        set_mode(&target, mode)?;
+        0
     } else {
-        set_mode(&temporary.0, mode)?;
-        std::fs::rename(&temporary.0, &target)
+        set_mode(&temporary.file(), mode)?;
+        std::fs::rename(temporary.file(), &target)
             .map_err(|error| Failure::new(CODE, error.to_string()))?;
         1
     };
@@ -163,46 +165,56 @@ fn mode(value: &str) -> Result<u32, Failure> {
     }
 }
 
-/// Sets the file's permission bits; answers whether they changed.
-fn set_mode(file: &Path, mode: u32) -> Result<bool, Failure> {
+/// Sets the file's mode to exactly `mode`: every other bit, setuid, setgid and sticky included, is cleared.
+fn set_mode(file: &Path, mode: u32) -> Result<(), Failure> {
     let held = std::fs::symlink_metadata(file)
         .map_err(|error| Failure::new(CODE, error.to_string()))?
         .permissions()
         .mode()
-        & 0o777;
-    if held == mode {
-        return Ok(false);
+        & 0o7777;
+    if held != mode {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))
+            .map_err(|error| Failure::new(CODE, error.to_string()))?;
     }
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))
-        .map_err(|error| Failure::new(CODE, error.to_string()))?;
-    Ok(true)
+    Ok(())
 }
 
-/// The heads and prerequisites a bundle's header names (`# v2 git bundle` or `# v3 git bundle` with capabilities).
+/// The heads and prerequisites a bundle's header names (`# v2 git bundle` or `# v3 git bundle` with capabilities). The
+/// header is read as bytes: only the object ids and the ref names are decoded, never a prerequisite's subject.
 pub(crate) fn header(bytes: &[u8]) -> Result<(Vec<Head>, Vec<String>), Failure> {
     let unreadable = || Failure::new(CODE, "the bundle has no readable header");
     let end = bytes
         .windows(2)
         .position(|pair| pair == b"\n\n")
         .ok_or_else(unreadable)?;
-    let text = std::str::from_utf8(&bytes[..end]).map_err(|_| unreadable())?;
-    let mut lines = text.lines();
-    if !matches!(lines.next(), Some("# v2 git bundle" | "# v3 git bundle")) {
+    let mut lines = bytes[..end].split(|byte| *byte == b'\n');
+    if !matches!(lines.next(), Some(b"# v2 git bundle" | b"# v3 git bundle")) {
         return Err(unreadable());
     }
+    let object = |field: &[u8]| {
+        std::str::from_utf8(field)
+            .ok()
+            .and_then(|text| commit(text).ok())
+            .map(str::to_owned)
+            .ok_or_else(unreadable)
+    };
     let (mut heads, mut prerequisites) = (Vec::new(), Vec::new());
     for line in lines {
-        if line.starts_with('@') {
+        if line.starts_with(b"@") {
             continue;
         }
-        if let Some(rest) = line.strip_prefix('-') {
-            let object = rest.split(' ').next().unwrap_or_default();
-            prerequisites.push(commit(object).map_err(|_| unreadable())?.to_owned());
+        if let Some(rest) = line.strip_prefix(b"-") {
+            prerequisites.push(object(
+                rest.split(|byte| *byte == b' ').next().unwrap_or_default(),
+            )?);
         } else {
-            let (object, name) = line.split_once(' ').ok_or_else(unreadable)?;
+            let at = line
+                .iter()
+                .position(|byte| *byte == b' ')
+                .ok_or_else(unreadable)?;
             heads.push(Head {
-                reference: name.to_owned(),
-                commit: commit(object).map_err(|_| unreadable())?.to_owned(),
+                reference: String::from_utf8(line[at + 1..].to_vec()).map_err(|_| unreadable())?,
+                commit: object(&line[..at])?,
             });
         }
     }
@@ -219,11 +231,13 @@ fn digest(bytes: &[u8]) -> String {
         })
 }
 
-/// A new file name in the target's folder, removed when dropped unless it was renamed.
+/// A private folder (mode 0700) in the target's folder that holds the new bundle, so its bytes are never readable through
+/// another user's path from Git's first write on; removed with what it holds when dropped.
 struct Temporary(PathBuf);
 
 impl Temporary {
     fn beside(target: &Path) -> Result<Self, Failure> {
+        use std::os::unix::fs::DirBuilderExt as _;
         let folder = target
             .parent()
             .ok_or_else(|| invalid("path has no folder"))?;
@@ -234,15 +248,23 @@ impl Temporary {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |at| at.as_nanos());
-        Ok(Self(folder.join(format!(
-            ".{name}.{}-{nanos}.tmp",
-            std::process::id()
-        ))))
+        let staging = folder.join(format!(".{name}.{}-{nanos}.tmp", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .map_err(|error| Failure::new(CODE, format!("staging: {error}")))?;
+        Ok(Self(staging))
+    }
+
+    fn file(&self) -> PathBuf {
+        self.0.join("bundle")
     }
 }
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.file());
+        let _ = std::fs::remove_file(self.0.join("bundle.lock"));
+        let _ = std::fs::remove_dir(&self.0);
     }
 }

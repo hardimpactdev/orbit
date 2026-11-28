@@ -27,7 +27,7 @@ struct FetchInput {
     #[serde(default)]
     create: bool,
     /// The instance and user Git runs as, instead of the Node; a bundle path is then read inside the instance.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
 }
 
@@ -125,16 +125,15 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
     };
     let system = &system.targeted(input.at.as_ref(), None)?;
     if let Checked::Bundle(bundle) = &source {
-        let plain = system
-            .kind(Path::new(bundle))
-            .map_err(|failure| Failure::new(CODE, format!("bundle: {}", failure.detail)))?;
-        match plain {
-            None => return Err(Failure::new(CODE, "bundle: No such file or directory")),
-            Some(true) => return Err(invalid("bundle is not a plain file")),
-            Some(false) if !system.in_guest() && !Path::new(bundle).is_file() => {
+        // The bundle must be a plain file itself: a final link is never followed, on the Node or inside the instance.
+        match system.probe(CODE, Path::new(bundle))?.0 {
+            crate::Entry::Missing => {
+                return Err(Failure::new(CODE, "bundle: No such file or directory"))
+            }
+            crate::Entry::File => {}
+            crate::Entry::Folder | crate::Entry::Other => {
                 return Err(invalid("bundle is not a plain file"))
             }
-            Some(false) => {}
         }
     }
     let missing = if input.create {
@@ -154,10 +153,8 @@ fn converge(
     into: &str,
     missing: Missing,
 ) -> Result<Fetched, Failure> {
-    let exists = system
-        .kind(repository)
-        .map_err(|failure| Failure::new(CODE, failure.detail))?
-        .is_some();
+    // As `Path::exists`: a link is followed, so a dangling one is a missing repository.
+    let exists = system.probe(CODE, repository)?.1;
     if !exists && missing == Missing::Refuse {
         return Err(Failure::new(
             "git.repository_missing",

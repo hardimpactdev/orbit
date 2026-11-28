@@ -133,25 +133,24 @@ pub(crate) struct Guest {
     user: String,
 }
 
-/// An Incus project name: a letter or digit, then letters, digits, `_`, `.` or `-`, at most 63 bytes.
+/// An Incus project name as Incus admits it (`IsAPIName` and the project rules): 1 to 64 bytes that start and end with an
+/// ASCII letter or digit, with no white space, no `_`, no quote or backquote, and none of `$ ? & + * /`.
 fn project_name(value: &str) -> bool {
-    value.len() <= 63
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    let edge = |byte: Option<u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric());
+    value.len() <= 64
+        && edge(value.bytes().next())
+        && edge(value.bytes().last())
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !value.contains(['_', '$', '?', '&', '+', '"', '\'', '`', '*', '/'])
 }
 
-/// An Incus instance name: a host name label, a letter first, at most 63 bytes.
+/// An Incus instance name as Incus admits it (`IsHostname`): 1 to 63 ASCII letters, digits and `-`, neither starting nor
+/// ending with `-`, and not a number.
 fn instance_name(value: &str) -> bool {
-    value.len() <= 63
-        && value
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphabetic())
+    (1..=63).contains(&value.len())
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && value.parse::<u64>().is_err()
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
@@ -168,6 +167,39 @@ fn user_name(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
+}
+
+/// A field that may be left out but, when given, holds a value: an explicit `null` refuses, so `"at": null` never selects
+/// the Node and `"budget_ms": null` never means no bound.
+pub(crate) fn given<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// A path as a `find -path` pattern that matches only itself.
+fn glob_escaped(path: &str) -> String {
+    path.chars().fold(String::new(), |mut out, c| {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+        out
+    })
+}
+
+/// A query value with every byte but an unreserved one percent-encoded, so a project name such as `a#b` stays one value.
+fn query_value(value: &str) -> String {
+    value.bytes().fold(String::new(), |mut out, byte| {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
+        }
+        out
+    })
 }
 
 /// A budget in milliseconds, 1 to 10,000.
@@ -212,6 +244,29 @@ const FIXED: [&str; 12] = [
     "fetch.recurseSubmodules=false",
 ];
 
+/// What a path holds, without following a final link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Missing,
+    Folder,
+    /// A plain file.
+    File,
+    /// A link, FIFO, socket or device.
+    Other,
+}
+
+impl Entry {
+    fn of(kind: std::fs::FileType) -> Self {
+        if kind.is_dir() {
+            Self::Folder
+        } else if kind.is_file() {
+            Self::File
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// What one Git call answered.
 #[derive(Debug)]
 pub(crate) struct Ran {
@@ -254,7 +309,8 @@ impl NodeSystem {
         if let Some(guest) = &guest {
             let url = format!(
                 "/1.0/instances/{}/state?project={}",
-                guest.name, guest.project
+                guest.name,
+                query_value(&guest.project)
             );
             let argv = vec![INCUS.to_owned(), "query".to_owned(), url];
             let ran = system.exec(&argv, &[], &[])?;
@@ -294,20 +350,10 @@ impl NodeSystem {
     ) -> Result<Ran, Failure> {
         // Discovery stops at the named folder, so a path that is no repository never resolves to one above it.
         let ceiling = at.parent().unwrap_or(at).display().to_string();
-        let seconds = match self.deadline {
-            Some(deadline) => u32::try_from(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .div_ceil(1000),
-            )
-            .unwrap_or(u32::MAX)
-            .clamp(1, seconds),
-            None => seconds,
-        };
+        let bound = self.bound(seconds)?;
         let mut git: Vec<String> = vec![
             TIMEOUT.to_owned(),
-            seconds.to_string(),
+            bound,
             GIT.to_owned(),
             "--no-optional-locks".to_owned(),
         ];
@@ -339,7 +385,7 @@ impl NodeSystem {
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect();
             env.extend(secret.iter().cloned());
-            return self.exec(&git, &env, &[]);
+            return self.expired(self.exec(&git, &env, &[])?);
         };
         // Inside the instance the environment is the fixed `env -i` list; a secret never goes there, as an argument list
         // is readable by every user of the Node.
@@ -351,7 +397,39 @@ impl NodeSystem {
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
         tail.extend(git);
-        self.in_instance(guest, at, tail)
+        let ran = self.in_instance(guest, at, tail)?;
+        self.expired(ran)
+    }
+
+    /// `timeout`'s bound for one call: the call's own seconds, or what is left of the order's budget to the millisecond, so
+    /// the bound stops the work where it runs, inside an instance too. A spent budget is `git.read_timeout`.
+    fn bound(&self, seconds: u32) -> Result<String, Failure> {
+        let Some(deadline) = self.deadline else {
+            return Ok(seconds.to_string());
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Failure::new(
+                "git.read_timeout",
+                "the order's budget is spent",
+            ));
+        }
+        let left = left.min(Duration::from_secs(u64::from(seconds)));
+        Ok(format!(
+            "{}.{:03}",
+            left.as_secs(),
+            left.subsec_millis().max(u32::from(left.as_secs() == 0))
+        ))
+    }
+
+    /// Under a budget, `timeout`'s own exit (124) is the deadline, and a call that ends after the deadline answers nothing.
+    fn expired(&self, ran: Ran) -> Result<Ran, Failure> {
+        match self.deadline {
+            Some(deadline) if ran.code == Some(124) || Instant::now() >= deadline => Err(
+                Failure::new("git.read_timeout", "stopped at the order's budget"),
+            ),
+            _ => Ok(ran),
+        }
     }
 
     /// Runs one fixed program inside the instance as its user, with only the environment `tail` starts with.
@@ -392,39 +470,85 @@ impl NodeSystem {
         Ok(ran)
     }
 
-    /// What is at a path, never following a final link: `Some(true)` for a folder, `Some(false)` for anything else, `None`
-    /// for nothing. Inside an instance, the guest's `find` answers it as the order's user.
-    pub(crate) fn kind(&self, path: &Path) -> Result<Option<bool>, Failure> {
+    /// What is at a path, never following a final link, and whether the path resolves, following links, to anything.
+    /// Inside an instance, the guest's `find` answers it as the order's user, under the order's bound. A failure that is no
+    /// typed instance or budget failure fails with `code`.
+    pub(crate) fn probe(&self, code: &'static str, path: &Path) -> Result<(Entry, bool), Failure> {
         let Some(guest) = &self.guest else {
             return match std::fs::symlink_metadata(path) {
-                Ok(meta) => Ok(Some(meta.is_dir())),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(Failure::new("git.run_failed", error.to_string())),
+                Ok(meta) => Ok((Entry::of(meta.file_type()), path.exists())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok((Entry::Missing, false))
+                }
+                Err(error) => Err(Failure::new(code, error.to_string())),
             };
         };
+        let bound = self.bound(LOCAL_SECONDS)?;
         let ran = self.in_instance(
             guest,
             Path::new("/"),
             [
+                TIMEOUT,
+                &bound,
                 FIND,
                 &path.display().to_string(),
                 "-maxdepth",
                 "0",
                 "-printf",
-                "%y",
+                "%y%Y",
             ]
             .iter()
             .map(|part| (*part).to_owned())
             .collect(),
         )?;
-        match (ran.code, ran.stdout.first()) {
-            (Some(0), Some(kind)) => Ok(Some(*kind == b'd')),
-            (Some(1), _) if ran.stderr.contains("No such file") => Ok(None),
-            _ => Err(Failure::new(
-                "git.run_failed",
-                format!("find: {}", ran.stderr.trim()),
+        let ran = self.expired(ran)?;
+        match (ran.code, ran.stdout.as_slice()) {
+            (Some(0), [own, followed]) => Ok((
+                match own {
+                    b'd' => Entry::Folder,
+                    b'f' => Entry::File,
+                    _ => Entry::Other,
+                },
+                !matches!(followed, b'N' | b'L'),
             )),
+            (Some(1), _) if ran.stderr.contains("No such file") => Ok((Entry::Missing, false)),
+            _ => Err(Failure::new(code, format!("find: {}", ran.stderr.trim()))),
         }
+    }
+
+    /// Inside an instance, whether a Git folder holds a `sharedindex.*` file, read by the guest's `find` alone.
+    pub(crate) fn shared_index(&self, code: &'static str, folder: &Path) -> Result<bool, Failure> {
+        let Some(guest) = &self.guest else {
+            return Err(Failure::new(
+                code,
+                "a shared index is read on the Node from the index file",
+            ));
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let ran = self.in_instance(
+            guest,
+            Path::new("/"),
+            [
+                TIMEOUT,
+                &bound,
+                FIND,
+                &folder.display().to_string(),
+                "-maxdepth",
+                "1",
+                "-name",
+                "sharedindex.*",
+                "-printf",
+                "x",
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        let ran = self.expired(ran)?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(code, format!("find: {}", ran.stderr.trim())));
+        }
+        Ok(!ran.stdout.is_empty())
     }
 
     /// Inside an instance, every entry below a folder by its relative path and whether it is a folder, from one fixed
@@ -437,14 +561,25 @@ impl NodeSystem {
         let Some(guest) = &self.guest else {
             return Ok(None);
         };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let top = folder.display().to_string();
+        // The folder's own `.git` is pruned, never read: `-path` takes a pattern, so the folder's own `*`, `?`, `[` and `\`
+        // are escaped to match only themselves.
+        let own = format!("{}/.git", glob_escaped(&top));
         let ran = self.in_instance(
             guest,
             Path::new("/"),
             [
+                TIMEOUT,
+                &bound,
                 FIND,
-                &folder.display().to_string(),
+                &top,
                 "-mindepth",
                 "1",
+                "-path",
+                &own,
+                "-prune",
+                "-o",
                 "-printf",
                 "%y %P\\0",
             ]
@@ -452,6 +587,7 @@ impl NodeSystem {
             .map(|part| (*part).to_owned())
             .collect(),
         )?;
+        let ran = self.expired(ran)?;
         if ran.code != Some(0) {
             return Err(Failure::new(
                 "git.run_failed",
@@ -512,9 +648,14 @@ impl NodeSystem {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|error| Failure::new("git.run_failed", error.to_string()))?;
+        let mut child = command.spawn().map_err(|error| {
+            let code = if program == INCUS {
+                "git.instance_unreachable"
+            } else {
+                "git.run_failed"
+            };
+            Failure::new(code, error.to_string())
+        })?;
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
         let status = loop {
@@ -825,11 +966,17 @@ pub(crate) fn require_repository(
             .text(code, at, &["rev-parse", "--is-bare-repository"])?
             .trim()
             == "true";
-    let held = if work_tree || bare {
-        top == named
+    // A work tree, a linked work tree's root included, is its own top; a bare repository is its own Git folder.
+    let top = if work_tree || bare {
+        top
     } else {
-        top == named.join(".git")
+        PathBuf::from(
+            system
+                .text(code, at, &["rev-parse", "--show-toplevel"])?
+                .trim(),
+        )
     };
+    let held = top == named;
     if !held {
         return Err(Failure::new(
             code,

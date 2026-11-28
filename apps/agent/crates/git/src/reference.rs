@@ -30,7 +30,7 @@ struct RefInput {
     /// The object the ref must name before the change, `null` for a ref that must not exist yet. Required.
     expect: Option<String>,
     /// The instance and user Git runs as, instead of the Node.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
 }
 

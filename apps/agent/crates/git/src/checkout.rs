@@ -38,7 +38,7 @@ struct CheckoutInput {
     #[serde(default)]
     destructive: bool,
     /// The instance and user Git runs as, instead of the Node.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
 }
 
