@@ -276,12 +276,14 @@ Every value is one line: a `\n`, `\r` or NUL refuses. The line, key and markers 
 
 It refuses before any write:
 
-- `file.line_ambiguous`: two lines with the key for a present `line` and `key`. Also markers that do not make exactly one block: a marker named twice, a begin marker without an end marker or the reverse, or the end before the begin.
+- `file.line_ambiguous`: two lines with the key for a present `line` and `key`.
+- `file.line_ambiguous` too: markers that do not make exactly one block, such as a marker named twice or a begin marker without its end.
 - `file.line_link`: a link at the path. The file opens with `O_NOFOLLOW`, so a link swapped in later fails too.
 - `file.line_not_file`: a folder or anything else that is not a plain file.
 - `file.line_shared`: a file with more than one hard link. The new file moves in place of the old one, so the other names would keep the old bytes.
 - `file.line_missing`: a missing file for `present`. For `absent`, a missing file holds no line and answers `0`.
-- `owned_revision_conflict`: `from_sha256`, as for `file.ensure`. The live file must hold that digest or already the result. The file must also still hold the bytes, owner, mode and inode it was read with when its replacement is ready.
+- `owned_revision_conflict`: a live file that holds neither `from_sha256` nor already the result, as for `file.ensure`.
+- `owned_revision_conflict` too: a file whose bytes, owner, mode or inode changed between the read and the moment its replacement is ready.
 
 It uses `file.ensure`'s write. The new bytes go to a file it creates beside the old one, with the old owner and mode, synced and moved in place. It then syncs the folder and reads the file back through `O_NOFOLLOW`: the bytes, owner and mode it wrote, and one link. Any failed read, write, sync or read-back answers `file.line_failed`. The new file carries no extended attribute of the old one, such as an access list.
 
