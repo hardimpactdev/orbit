@@ -1486,22 +1486,30 @@ fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
         ]
     );
     assert!(
-        status[15..git - 3].iter().all(|part| part.contains('=')),
+        status[15..git - 5].iter().all(|part| part.contains('=')),
         "only the fixed environment: {status:?}"
     );
-    // Under a budget `timeout` kills its whole group where it runs, inside the instance.
+    // Under a budget Git leads a session of its own, under `timeout`, and names this call's token.
     assert_eq!(
-        status[git - 3..git - 1],
-        ["/usr/bin/timeout", "--signal=KILL"]
+        status[git - 5..git - 1],
+        [
+            "/usr/bin/setsid",
+            "--wait",
+            "/usr/bin/timeout",
+            "--signal=KILL"
+        ]
     );
-    // The budget's remainder to the millisecond, so `timeout` stops the guest's Git at the deadline itself.
+    assert_eq!(status[git + 2], "-c");
+    assert!(status[git + 3].starts_with("deadline.token="), "{status:?}");
+    // The guest's `timeout` is a backstop: the budget's remainder plus 5 s, to the millisecond. The Node kills the session
+    // at the deadline itself.
     assert!(
         status[git - 1]
             .split_once('.')
             .is_some_and(|(_, ms)| ms.len() == 3)
             && status[git - 1]
                 .parse::<f64>()
-                .is_ok_and(|seconds| seconds > 0.0 && seconds <= 2.0),
+                .is_ok_and(|seconds| seconds > 5.0 && seconds <= 7.0),
         "{status:?}"
     );
     assert_eq!(status[git + 1], "--no-optional-locks");
@@ -2354,4 +2362,57 @@ fn a_folder_whose_name_ends_in_a_space_is_its_own_top() {
     let ensured = ref_ensure(&s.system, &json!({"repository": name, "ref": "refs/heads/kept", "state": "present", "commit": head, "expect": null}))
         .expect("ref");
     assert_eq!(ensured.changes, 1);
+}
+
+#[test]
+fn a_budgeted_guest_call_past_its_deadline_kills_its_session_in_the_instance() {
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-printf %y%Y", Some(0), "dd", ""),
+        ("/usr/bin/pgrep", Some(0), "4242\n", ""),
+        ("/usr/bin/pkill", Some(0), "", ""),
+        // Git never ends before `timeout` stops it: the exec answers `timeout`'s killed group.
+        ("rev-parse --show-toplevel", Some(137), "", ""),
+    ]);
+    assert_eq!(
+        code(worktree_read(
+            &system,
+            &json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 2000})
+        )),
+        "git.read_timeout"
+    );
+    let calls = calls(&system);
+    let git = calls
+        .iter()
+        .find(|argv| argv.iter().any(|part| part == "--show-toplevel"))
+        .expect("git");
+    let token = git
+        .iter()
+        .find(|part| part.starts_with("deadline.token="))
+        .expect("token")
+        .clone();
+    let pgrep = calls
+        .iter()
+        .find(|argv| argv.iter().any(|part| part == "/usr/bin/pgrep"))
+        .expect("pgrep");
+    assert!(pgrep.ends_with(&[
+        "/usr/bin/pgrep".to_owned(),
+        "-u".to_owned(),
+        "agent".to_owned(),
+        "-f".to_owned(),
+        "--".to_owned(),
+        token
+    ]));
+    let pkill = calls
+        .iter()
+        .find(|argv| argv.iter().any(|part| part == "/usr/bin/pkill"))
+        .expect("pkill");
+    assert!(pkill.ends_with(&[
+        "/usr/bin/pkill".to_owned(),
+        "-KILL".to_owned(),
+        "-u".to_owned(),
+        "agent".to_owned(),
+        "-s".to_owned(),
+        "4242".to_owned()
+    ]));
 }

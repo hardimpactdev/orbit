@@ -687,9 +687,11 @@ For `git.checkout`, another call lists every entry below the work tree for its c
 
 The refused configuration keys protect root on the Node (driver decision (c)). They apply unchanged without `at`. With `at`, a non-root user in its own instance runs Git under the repository's own configuration, as `instance.work_read` does today, so the list is not read.
 
-`git.worktree.read` and `git.history.read` take `budget_ms`, 1 to 10,000 (optional on `git.worktree.read`). Each call's `timeout` bound is what is left of the budget to the millisecond, and under a budget `timeout` sends `KILL`. So `timeout` stops the work where it runs, inside the instance too, and kills its whole process group there, a filter the repository's own configuration starts included. The path probes run under the same bound.
+`git.worktree.read` and `git.history.read` take `budget_ms`, 1 to 10,000 (optional on `git.worktree.read`). On the Node each call runs under `timeout --signal=KILL` with what is left of the budget, to the millisecond, in a process group of its own. That group is killed at the deadline, as `instance.work_read` does.
 
-On the Node each call also runs in a process group of its own, which is killed at the deadline, as `instance.work_read` does. Killing the `incus exec` client would stop nothing in the guest, so at the deadline the Node waits up to 2 s for the exec to end with the guest's group before it answers. A call that `timeout` stopped, or that ends after the deadline, answers nothing: the read fails `git.read_timeout`.
+Inside an instance the guest's `timeout` may stop only its own child, as uutils coreutils does, so a filter Git starts could outlive it. So under a budget each Git call runs there as the leader of a session of its own, `/usr/bin/setsid --wait /usr/bin/timeout --signal=KILL <budget + 5 s> /usr/bin/git`. Its argument list carries a token of that call, `-c deadline.token=<token>`, which Git ignores. At the deadline the Node finds the session's processes by the token (`pgrep -u <user> -f`) and kills the whole session (`pkill -KILL -u <user> -s`) inside the instance before it answers, until none is left. The guest's `timeout` is only a backstop should the Node fail.
+
+The guest's path probes run `find` under `timeout --signal=KILL` with the budget's remainder. `find` starts nothing, so at the deadline the Node waits up to 2 s for that exec to end with it. A call that is stopped, or that ends after the deadline, answers nothing: the read fails `git.read_timeout`.
 
 An executor reports the git actions from agent 0.41.0; the Gateway enables the family on app-dev Nodes from agent 0.42.0, the first pinned delivery that carries it (`NodeExecutorInput::FamilySince`).
 
