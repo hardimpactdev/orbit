@@ -9,7 +9,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde::Deserialize;
 
-use crate::unit_once::{Call, Unit};
+use crate::unit_once::Unit;
 use crate::{invalid, parse, strings, Failure, System};
 
 static UNIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@_.:-]{1,200}\.(service|timer|socket)$").expect("a valid pattern"));
@@ -22,14 +22,15 @@ struct Input {
     /// Optional only with `strict`, which then converges the boot policy alone.
     #[serde(default)]
     state: Option<State>,
-    /// How long the unit may take to leave a transitional state (`activating`, `deactivating`) and settle.
+    /// How long the unit may take to leave a transitional state (`activating`, `deactivating`) and settle. With `strict`,
+    /// how long each `systemctl` call may take.
     budget_ms: u64,
     #[serde(default)]
     strict: bool,
     /// Only with `strict`: answer the read-back as output.
     #[serde(default)]
     report: Option<bool>,
-    /// Only with `strict` and `state: stopped`: one more stop after the converge, on every run.
+    /// Only with `strict` and `state: stopped`: one more blocking stop after the converge, on every run.
     #[serde(default)]
     final_stop: Option<bool>,
 }
@@ -135,49 +136,56 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
     Ok(Ensured { changes, report: None })
 }
 
-/// The process family's unit rules: the unit must be `loaded` before any change, and the read-back must be `loaded` with the
-/// exact `UnitFileState` (`enabled` or `disabled`) and, when the order names a state, the exact `ActiveState` (`active` or
-/// `inactive`). A `failed` unit is neither, and `enabled-runtime` is not `enabled`. A start or a stop waits for its job, as
-/// the old action did: a blocking `systemctl start|stop -- <unit>` bounded by what is left of the budget. The final stop is
-/// dispatched with `--no-block` once that job has finished, and the read-back waits for the unit to settle. Without a state
-/// only the boot policy converges, and the activity is reported as found, never waited for. `NextElapseUSecRealtime` is read,
-/// and required, only with `report`.
+/// The process family's unit rules, as `process.ensure_state` and `schedule.ensure_timer` keep them. Each call is its own
+/// `systemctl ... -- <unit>`, bounded by `budget_ms` alone; no deadline spans the order, and nothing waits for a transition.
+/// The first read is taken as found: it must answer `LoadState`, `ActiveState`, `SubState` and `UnitFileState` and, with
+/// `report`, `NextElapseUSecRealtime`, and then be `loaded`. Only an exact differing `UnitFileState` (`enabled` or `disabled`)
+/// changes the boot policy, and only an exact differing `ActiveState` (`active` or `inactive`) runs a blocking start or stop,
+/// so an `activating` unit stops at once. `final_stop` runs one more blocking stop. One read-back must answer the same
+/// properties and be `loaded` with the exact `UnitFileState` and, when the order names a state, the exact `ActiveState`.
+/// Without a state only the boot policy converges, and the activity is reported as found.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for a present `final_stop` without `state: stopped`; `unit.missing` for a first read that is not
-/// `loaded`; `unit.apply_failed` for a failed first read or change, a job that fails or outlasts the budget, or a unit still
-/// in transition when the budget ends; `unit.stop_failed` for a final stop systemd did not accept; `unit.read_failed` for a failed read-back
-/// or one that leaves a property out; `unit.state_mismatch` for a read-back that differs.
+/// `host.input_invalid` for a present `final_stop` without `state: stopped`; `unit.apply_failed` for a failed or incomplete
+/// first read, or a change that fails or outlasts `budget_ms`; `unit.missing` for a complete first read that is not `loaded`;
+/// `unit.stop_failed` for a final stop that fails or outlasts `budget_ms`; `unit.read_failed` for a failed or incomplete
+/// read-back; `unit.state_mismatch` for a read-back that differs.
 fn strict(system: &impl System, input: &Input) -> Result<Ensured, Failure> {
     if input.final_stop.is_some() && input.state != Some(State::Stopped) {
         return Err(invalid("final_stop"));
     }
-    let unit = Unit { system, name: &input.unit, deadline: system.now() + Duration::from_millis(input.budget_ms) };
-    let call = |code: &'static str| move |call: Call| call.into_failure(code, code, &input.unit);
-    let before = settled(&unit, input, Phase::First)?;
+    let limit = Duration::from_millis(input.budget_ms);
+    // Each call gets the whole limit to itself, as each of the process family's calls got `timeout 20`.
+    let systemctl = |args: &[&str], code: &'static str| {
+        Unit { system, name: &input.unit, deadline: system.now() + limit }.systemctl(args).map_err(|call| call.into_failure(code, code, &input.unit))
+    };
+    let before = shown(&systemctl, input, "unit.apply_failed")?;
+    if before.load != "loaded" {
+        return Err(Failure::new("unit.missing", format!("{} load state {}", input.unit, before.load)));
+    }
     let file = if input.enabled { "enabled" } else { "disabled" };
     let active = input.state.map(|state| if state == State::Running { "active" } else { "inactive" });
     let mut changes = 0;
     if before.file != file {
-        unit.systemctl(&[if input.enabled { "enable" } else { "disable" }]).map_err(call("unit.apply_failed"))?;
+        systemctl(&[if input.enabled { "enable" } else { "disable" }], "unit.apply_failed")?;
         changes += 1;
     }
     if let Some(active) = active.filter(|active| before.active != *active) {
         // Blocking: systemctl answers once the job has finished, and fails when it failed.
-        unit.systemctl(&[if active == "active" { "start" } else { "stop" }]).map_err(call("unit.apply_failed"))?;
+        systemctl(&[if active == "active" { "start" } else { "stop" }], "unit.apply_failed")?;
         changes += 1;
     }
     if input.final_stop == Some(true) {
-        // A plain stop after the converge's job has finished, every time, so a unit that came back stops again. It counts
-        // no change, and is only queued: the read-back waits for the unit to settle within the budget.
-        unit.systemctl(&["stop", "--no-block"]).map_err(call("unit.stop_failed"))?;
+        // A plain stop after the converge, every time, so a unit that came back stops again. It waits for its job, as the
+        // converge's stop does, and counts no change.
+        systemctl(&["stop"], "unit.stop_failed")?;
     }
-    let after = settled(&unit, input, Phase::Back)?;
+    let after = shown(&systemctl, input, "unit.read_failed")?;
     if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) {
         return Err(Failure::new(
             "unit.state_mismatch",
-            format!("{}: LoadState={} ActiveState={} UnitFileState={}", input.unit, after.load, after.active, after.file),
+            format!("{}: LoadState={} ActiveState={} SubState={} UnitFileState={}", input.unit, after.load, after.active, after.sub, after.file),
         ));
     }
     let report = (input.report == Some(true)).then(|| {
@@ -193,59 +201,27 @@ fn strict(system: &impl System, input: &Input) -> Result<Ensured, Failure> {
     Ok(Ensured { changes, report })
 }
 
-/// Which strict read: the first, before any change, or the read-back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    First,
-    Back,
-}
-
-/// A unit's properties from one strict read. `next_elapse` is read only with `report`.
+/// A unit's properties from one strict read. `next_elapse` is required only with `report`.
 struct Shown {
     load: String,
     active: String,
+    sub: String,
     file: String,
     next_elapse: Option<String>,
 }
 
-/// Reads the unit; with a state asked for, until it is not in transition: `active`, `inactive`, `failed`, or not loaded.
-///
-/// A first read whose `LoadState` is not `loaded` is `unit.missing` before any other property counts. A failed read, or one
-/// that leaves out `LoadState`, `ActiveState`, `UnitFileState` or, for the read-back with `report`, `NextElapseUSecRealtime`,
-/// is `unit.apply_failed` first and `unit.read_failed` back. A transition the budget ends in is `unit.apply_failed`, whether
-/// the deadline falls in the wait or in the next read.
-fn settled<S: System>(unit: &Unit<'_, S>, input: &Input, phase: Phase) -> Result<Shown, Failure> {
-    let code = if phase == Phase::First { "unit.apply_failed" } else { "unit.read_failed" };
-    let next = phase == Phase::Back && input.report == Some(true);
-    let properties = if next { "--property=LoadState,ActiveState,UnitFileState,NextElapseUSecRealtime" } else { "--property=LoadState,ActiveState,UnitFileState" };
-    let still = |state: &str| Failure::new("unit.apply_failed", format!("{} still {state} after its budget", unit.name));
-    let mut seen: Option<String> = None;
-    loop {
-        let shown = match unit.systemctl(&["show", properties]) {
-            Ok(shown) => shown,
-            Err(Call::Late) if seen.is_some() => return Err(still(seen.as_deref().unwrap_or_default())),
-            Err(call) => return Err(call.into_failure(code, code, unit.name)),
-        };
-        let value = |name: &str| shown.lines().find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))).map(|value| value.trim().to_owned());
-        let load = value("LoadState");
-        if let Some(load) = load.as_deref().filter(|load| phase == Phase::First && *load != "loaded") {
-            return Err(Failure::new("unit.missing", format!("{} load state {load}", unit.name)));
-        }
-        let next_elapse = value("NextElapseUSecRealtime");
-        let (Some(load), Some(active), Some(file)) = (load, value("ActiveState"), value("UnitFileState")) else {
-            return Err(Failure::new(code, format!("{}: systemd left a property out", unit.name)));
-        };
-        if next && next_elapse.is_none() {
-            return Err(Failure::new(code, format!("{}: systemd left NextElapseUSecRealtime out", unit.name)));
-        }
-        if input.state.is_none() || load != "loaded" || matches!(active.as_str(), "active" | "inactive" | "failed") {
-            return Ok(Shown { load, active, file, next_elapse });
-        }
-        unit.system.sleep(INTERVAL.min(unit.left()));
-        if unit.left().is_zero() {
-            return Err(still(&active));
-        }
-        seen = Some(active);
+/// One strict read, the process family's `systemctl show`. A failed read, or one that leaves out `LoadState`,
+/// `ActiveState`, `SubState`, `UnitFileState` or, with `report`, `NextElapseUSecRealtime`, is `code`.
+fn shown(systemctl: &impl Fn(&[&str], &'static str) -> Result<String, Failure>, input: &Input, code: &'static str) -> Result<Shown, Failure> {
+    let shown = systemctl(
+        &["show", "--property=LoadState", "--property=ActiveState", "--property=SubState", "--property=UnitFileState", "--property=NextElapseUSecRealtime"],
+        code,
+    )?;
+    let value = |name: &str| shown.lines().find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))).map(|value| value.trim().to_owned());
+    let next_elapse = value("NextElapseUSecRealtime");
+    match (value("LoadState"), value("ActiveState"), value("SubState"), value("UnitFileState")) {
+        (Some(load), Some(active), Some(sub), Some(file)) if input.report != Some(true) || next_elapse.is_some() => Ok(Shown { load, active, sub, file, next_elapse }),
+        _ => Err(Failure::new(code, format!("{}: systemd left a property out", input.unit))),
     }
 }
 

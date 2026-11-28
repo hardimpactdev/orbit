@@ -1,4 +1,5 @@
-//! `systemd.unit.ensure` with and without `strict`, against a fake systemd that answers both runners.
+//! `systemd.unit.ensure` with and without `strict`, against a fake systemd that answers both runners. The strict tests hold
+//! one row each of the parity with the process family's `process.ensure_state` and `schedule.ensure_timer`.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -8,8 +9,8 @@ use serde_json::{json, Value};
 
 use crate::{unit_ensure, unit_ensure_answer, System};
 
-/// One unit as `systemctl show` reports it, the verbs that fail, every `systemctl` argv it was given, and a clock that each
-/// call moves by its cost, up to the call's time limit.
+/// One unit as `systemctl show` reports it, the verbs that fail, every `systemctl` argv it was given with its time limit, and
+/// a clock that each call moves by its cost, up to the call's time limit.
 struct Units {
     root: tempfile::TempDir,
     load: RefCell<&'static str>,
@@ -17,19 +18,21 @@ struct Units {
     file: RefCell<&'static str>,
     /// What `NextElapseUSecRealtime` answers when it is asked for; `None` leaves it out.
     next_elapse: RefCell<Option<&'static str>>,
-    /// Whether a read leaves `UnitFileState` out.
-    omit_file: Cell<bool>,
+    /// Properties a read leaves out, each once more than the given count of reads has run.
+    omit: RefCell<Vec<(&'static str, usize)>>,
     /// The state a start leaves the unit in.
     starts_as: Cell<&'static str>,
     /// Verbs whose call fails.
     fail: RefCell<Vec<&'static str>>,
-    /// Reads after which every read fails, or leaves `NextElapseUSecRealtime` out.
+    /// Reads after which every read fails.
     fail_reads_after: Cell<Option<usize>>,
-    omit_next_after: Cell<Option<usize>>,
     reads: Cell<usize>,
-    /// How long each call takes on the clock.
+    /// How long each call takes on the clock, and how long one verb's calls take instead.
     cost: Cell<Duration>,
+    costs: RefCell<Vec<(&'static str, Duration)>>,
     calls: RefCell<Vec<Vec<String>>>,
+    /// The time limit each clean call was given.
+    limits: RefCell<Vec<Duration>>,
     clock: RefCell<std::time::Instant>,
 }
 
@@ -41,14 +44,15 @@ impl Units {
             active: RefCell::new(active),
             file: RefCell::new(file),
             next_elapse: RefCell::default(),
-            omit_file: Cell::default(),
+            omit: RefCell::default(),
             starts_as: Cell::new("active"),
             fail: RefCell::default(),
             fail_reads_after: Cell::default(),
-            omit_next_after: Cell::default(),
             reads: Cell::default(),
             cost: Cell::default(),
+            costs: RefCell::default(),
             calls: RefCell::default(),
+            limits: RefCell::default(),
             clock: RefCell::new(std::time::Instant::now()),
         }
     }
@@ -56,6 +60,10 @@ impl Units {
     /// The verbs that change the unit, in order.
     fn changes(&self) -> Vec<String> {
         self.calls.borrow().iter().map(|argv| argv[1].clone()).filter(|verb| verb != "show").collect()
+    }
+
+    fn omitted(&self, property: &str) -> bool {
+        self.omit.borrow().iter().any(|(name, after)| *name == property && self.reads.get() > *after)
     }
 
     fn answer(&self, argv: &[String]) -> Result<String, String> {
@@ -73,15 +81,18 @@ impl Units {
                 if self.fail_reads_after.get().is_some_and(|after| self.reads.get() > after) {
                     return Err("Failed to connect to bus".to_owned());
                 }
-                let mut shown = format!("LoadState={}\nActiveState={}\n", self.load.borrow(), self.active.borrow());
-                if !self.omit_file.get() {
-                    shown = format!("{shown}UnitFileState={}\n", self.file.borrow());
-                }
-                let omit = self.omit_next_after.get().is_some_and(|after| self.reads.get() > after);
-                if let Some(next) = self.next_elapse.borrow().filter(|_| !omit && argv[2].contains("NextElapseUSecRealtime")) {
-                    shown = format!("{shown}NextElapseUSecRealtime={next}\n");
-                }
-                Ok(shown)
+                let active = *self.active.borrow();
+                let sub = match active {
+                    "active" => "running",
+                    "inactive" => "dead",
+                    "activating" => "start",
+                    other => other,
+                };
+                // Both argv forms: one `--property=A,B` or one `--property=A` per property.
+                let asked = |name: &str| argv.iter().filter_map(|arg| arg.strip_prefix("--property=")).any(|list| list.split(',').any(|part| part == name));
+                let next = self.next_elapse.borrow().map(|next| ("NextElapseUSecRealtime", next));
+                let properties = [("LoadState", *self.load.borrow()), ("ActiveState", active), ("SubState", sub), ("UnitFileState", *self.file.borrow())];
+                Ok(properties.into_iter().chain(next).filter(|(name, _)| asked(name) && !self.omitted(name)).map(|(name, value)| [name, "=", value, "\n"].concat()).collect())
             }
             "enable" => {
                 *self.file.borrow_mut() = "enabled";
@@ -128,9 +139,11 @@ impl System for Units {
         if argv.iter().position(|arg| arg == "--") != Some(argv.len() - 2) {
             return Err(format!("the unit is not the one operand after --: {argv:?}"));
         }
-        let cost = self.cost.get();
+        self.limits.borrow_mut().push(limit);
+        let cost = self.costs.borrow().iter().find(|(verb, _)| *verb == argv[1]).map_or(self.cost.get(), |(_, cost)| *cost);
         *self.clock.borrow_mut() += cost.min(limit);
         if cost > limit {
+            self.calls.borrow_mut().push(argv.to_vec());
             return Err("timeout ended the call".to_owned());
         }
         self.answer(argv)
@@ -149,8 +162,30 @@ impl System for Units {
     }
 }
 
+/// The strict read: the process family's `systemctl show`, one `--property` per property.
+fn show() -> Vec<String> {
+    [
+        "/usr/bin/systemctl",
+        "show",
+        "--property=LoadState",
+        "--property=ActiveState",
+        "--property=SubState",
+        "--property=UnitFileState",
+        "--property=NextElapseUSecRealtime",
+        "--",
+        "web.service",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// A blocking `systemctl <verb> -- web.service`.
+fn argv(verb: &str) -> Vec<String> {
+    ["/usr/bin/systemctl", verb, "--", "web.service"].map(str::to_owned).to_vec()
+}
+
 fn strict(fields: &Value) -> Value {
-    let mut input = json!({"unit": "web.service", "enabled": true, "budget_ms": 1000, "strict": true});
+    let mut input = json!({"unit": "web.service", "enabled": true, "budget_ms": 20000, "strict": true});
     input.as_object_mut().expect("object").extend(fields.as_object().expect("object").clone());
     input
 }
@@ -164,19 +199,51 @@ fn report(units: &Units, input: &Value) -> Value {
 }
 
 #[test]
-fn strict_refuses_a_unit_that_is_not_loaded_before_any_change() {
-    for load in ["not-found", "masked"] {
-        let units = Units::new(load, "inactive", "");
-        assert_eq!(code(&units, &strict(&json!({"state": "stopped"}))), "unit.missing");
-        assert_eq!(units.changes(), Vec::<String>::new(), "no systemctl verb runs for a {load} unit");
-        // The load state decides before any other property is demanded.
-        let units = Units::new(load, "inactive", "");
-        units.omit_file.set(true);
-        assert_eq!(code(&units, &strict(&json!({"state": "stopped"}))), "unit.missing");
-    }
-    // Without strict, a stop of a unit systemd does not know stays a stopped unit.
-    let units = Units::new("not-found", "inactive", "");
-    assert_eq!(unit_ensure(&units, &json!({"unit": "web.service", "enabled": false, "state": "stopped", "budget_ms": 1000})), Ok(0));
+fn strict_runs_the_process_family_sequence() {
+    // `process.ensure_state` with `state: running`: show, enable, a blocking start, show.
+    let units = Units::new("loaded", "inactive", "disabled");
+    assert_eq!(unit_ensure(&units, &strict(&json!({"state": "running"}))), Ok(2));
+    assert_eq!(*units.calls.borrow(), [show(), argv("enable"), argv("start"), show()]);
+    // With `state: stopped` and `final_stop`: show, disable, a blocking stop, the plain stop, which blocks too, show.
+    let units = Units::new("loaded", "active", "enabled");
+    assert_eq!(unit_ensure(&units, &strict(&json!({"enabled": false, "state": "stopped", "final_stop": true}))), Ok(2));
+    assert_eq!(*units.calls.borrow(), [show(), argv("disable"), argv("stop"), argv("stop"), show()]);
+    // A unit already in its state: only the reads and the final stop run.
+    let units = Units::new("loaded", "inactive", "disabled");
+    assert_eq!(unit_ensure(&units, &strict(&json!({"enabled": false, "state": "stopped", "final_stop": true}))), Ok(0));
+    assert_eq!(*units.calls.borrow(), [show(), argv("stop"), show()]);
+}
+
+#[test]
+fn strict_stops_an_activating_unit_at_once() {
+    let units = Units::new("loaded", "activating", "enabled");
+    let before = units.now();
+    assert_eq!(unit_ensure(&units, &strict(&json!({"enabled": false, "state": "stopped", "final_stop": true}))), Ok(2));
+    assert_eq!(*units.calls.borrow(), [show(), argv("disable"), argv("stop"), argv("stop"), show()]);
+    assert_eq!((units.reads.get(), units.now()), (2, before), "one read before the change, one after, and no wait");
+    // A start that leaves the unit `activating` is not waited for: the one read-back differs.
+    let units = Units::new("loaded", "inactive", "enabled");
+    units.starts_as.set("activating");
+    assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.state_mismatch");
+    assert_eq!(units.reads.get(), 2);
+}
+
+#[test]
+fn strict_gives_each_call_its_own_limit() {
+    // Every call gets the order's `budget_ms` to itself, as each process family call got `timeout 20`: five 15 s calls pass.
+    let units = Units::new("loaded", "active", "disabled");
+    units.cost.set(Duration::from_secs(15));
+    assert_eq!(unit_ensure(&units, &strict(&json!({"enabled": true, "state": "stopped", "final_stop": true}))), Ok(2));
+    assert_eq!(*units.limits.borrow(), [Duration::from_secs(20); 5]);
+    // A 23 s graceful stop outlasts its 20 s limit: the converge's stop fails as a change, and no final stop follows.
+    let units = Units::new("loaded", "active", "enabled");
+    units.costs.borrow_mut().push(("stop", Duration::from_secs(23)));
+    assert_eq!(code(&units, &strict(&json!({"state": "stopped", "final_stop": true}))), "unit.apply_failed");
+    assert_eq!(units.changes(), ["stop"]);
+    // The same stop as the final stop fails as the final stop.
+    let units = Units::new("loaded", "inactive", "enabled");
+    units.costs.borrow_mut().push(("stop", Duration::from_secs(23)));
+    assert_eq!(code(&units, &strict(&json!({"state": "stopped", "final_stop": true}))), "unit.stop_failed");
 }
 
 #[test]
@@ -184,28 +251,28 @@ fn strict_answers_one_code_per_phase() {
     let units = Units::new("loaded", "inactive", "disabled");
     units.fail_reads_after.set(Some(0));
     assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.apply_failed", "the first read");
+    for load in ["not-found", "masked"] {
+        let units = Units::new(load, "inactive", "");
+        assert_eq!(code(&units, &strict(&json!({"state": "stopped"}))), "unit.missing", "{load}");
+        assert_eq!(units.changes(), Vec::<String>::new(), "no systemctl verb runs for a {load} unit");
+    }
     for verb in ["enable", "start"] {
         let units = Units::new("loaded", "inactive", "disabled");
         units.fail.borrow_mut().push(verb);
         assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.apply_failed", "{verb}");
     }
     let units = Units::new("loaded", "active", "enabled");
+    units.fail.borrow_mut().push("disable");
+    assert_eq!(code(&units, &strict(&json!({"enabled": false}))), "unit.apply_failed", "disable");
+    let units = Units::new("loaded", "active", "enabled");
     units.fail.borrow_mut().push("stop");
-    assert_eq!(code(&units, &strict(&json!({"state": "stopped"}))), "unit.apply_failed", "a failed stop job");
-    let units = Units::new("loaded", "activating", "enabled");
-    assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.apply_failed", "still activating after the budget");
+    assert_eq!(code(&units, &strict(&json!({"state": "stopped", "final_stop": true}))), "unit.apply_failed", "a failed stop job");
     let units = Units::new("loaded", "inactive", "enabled");
     units.fail.borrow_mut().push("stop");
     assert_eq!(code(&units, &strict(&json!({"state": "stopped", "final_stop": true}))), "unit.stop_failed");
     let units = Units::new("loaded", "inactive", "disabled");
     units.fail_reads_after.set(Some(1));
     assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.read_failed");
-    let units = Units::new("loaded", "inactive", "disabled");
-    units.omit_file.set(true);
-    assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.apply_failed", "a first read without UnitFileState");
-    let units = Units::new("loaded", "active", "enabled");
-    units.fail.borrow_mut().push("disable");
-    assert_eq!(code(&units, &strict(&json!({"enabled": false}))), "unit.apply_failed", "disable");
     let units = Units::new("loaded", "failed", "enabled");
     assert_eq!(code(&units, &strict(&json!({"state": "stopped"}))), "unit.state_mismatch");
     // Without strict every phase stays `unit.ensure_failed`.
@@ -215,33 +282,19 @@ fn strict_answers_one_code_per_phase() {
 }
 
 #[test]
-fn strict_waits_for_each_job_and_the_final_stop_follows_it() {
-    let units = Units::new("loaded", "active", "enabled");
-    assert_eq!(unit_ensure(&units, &strict(&json!({"state": "stopped", "final_stop": true}))), Ok(1));
-    let verbs: Vec<Vec<String>> = units.calls.borrow().iter().filter(|argv| argv[1] != "show").cloned().collect();
-    assert_eq!(verbs, [vec!["/usr/bin/systemctl", "stop", "--", "web.service"], vec!["/usr/bin/systemctl", "stop", "--no-block", "--", "web.service"]], "a blocking stop job, then the queued final stop");
-    let units = Units::new("loaded", "inactive", "disabled");
-    assert_eq!(unit_ensure(&units, &strict(&json!({"state": "running"}))), Ok(2));
-    let start = units.calls.borrow().iter().find(|argv| argv[1] == "start").cloned().expect("a start");
-    assert_eq!(start, ["/usr/bin/systemctl", "start", "--", "web.service"]);
-    // A job that outlasts the budget is the change's failure.
-    let units = Units::new("loaded", "inactive", "enabled");
-    units.cost.set(Duration::from_millis(600));
-    assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.apply_failed");
-}
-
-#[test]
-fn strict_counts_a_transition_the_budget_ends_in_as_the_change_failing() {
-    // The deadline falls in the wait: no cost per call, so the polls sleep out the budget.
-    let units = Units::new("loaded", "inactive", "enabled");
-    units.starts_as.set("reloading");
-    assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.apply_failed");
-    // The deadline falls in the next read: reads at 0, 400 and 850 ms, the last cut off at 1000 ms.
-    let units = Units::new("loaded", "inactive", "enabled");
-    units.starts_as.set("reloading");
-    units.cost.set(Duration::from_millis(200));
-    assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.apply_failed");
-    assert_eq!(units.reads.get(), 2, "the third read was cut off by the deadline");
+fn strict_requires_every_property_on_both_reads() {
+    for property in ["LoadState", "ActiveState", "SubState", "UnitFileState"] {
+        // A first read that leaves one out fails before the load state counts, as the process family's read did.
+        for load in ["loaded", "not-found"] {
+            let units = Units::new(load, "inactive", "disabled");
+            units.omit.borrow_mut().push((property, 0));
+            assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.apply_failed", "{property} {load}");
+            assert_eq!(units.changes(), Vec::<String>::new());
+        }
+        let units = Units::new("loaded", "inactive", "disabled");
+        units.omit.borrow_mut().push((property, 1));
+        assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.read_failed", "{property} back");
+    }
 }
 
 #[test]
@@ -261,13 +314,60 @@ fn strict_requires_the_exact_states() {
     let units = Units::new("loaded", "inactive", "enabled-runtime");
     assert_eq!(unit_ensure(&units, &json!({"unit": "web.service", "enabled": true, "state": "running", "budget_ms": 1000})), Ok(1));
     assert_eq!(units.changes(), ["start"]);
+    // Without strict, a stop of a unit systemd does not know stays a stopped unit.
+    let units = Units::new("not-found", "inactive", "");
+    assert_eq!(unit_ensure(&units, &json!({"unit": "web.service", "enabled": false, "state": "stopped", "budget_ms": 1000})), Ok(0));
+}
+
+/// `schedule.ensure_timer`'s order: enabled and running, with the read-back reported.
+fn timer() -> Value {
+    json!({"unit": "nightly.timer", "enabled": true, "state": "running", "budget_ms": 20000, "strict": true, "report": true})
 }
 
 #[test]
-fn strict_final_stop_stops_once_more_and_counts_no_change() {
-    let units = Units::new("loaded", "inactive", "enabled");
-    assert_eq!(unit_ensure(&units, &strict(&json!({"state": "stopped", "final_stop": true}))), Ok(0));
-    assert_eq!(units.changes(), ["stop"]);
+fn strict_report_answers_the_timer_read_back() {
+    let units = Units::new("loaded", "inactive", "disabled");
+    *units.next_elapse.borrow_mut() = Some("Sat 2026-11-28 17:00:00 UTC");
+    assert_eq!(report(&units, &timer()), json!({"changes": 2, "load_state": "loaded", "active_state": "active", "unit_file_state": "enabled", "next_elapse": "Sat 2026-11-28 17:00:00 UTC"}));
+    assert_eq!(units.changes(), ["enable", "start"]);
+    // An empty next elapse is answered empty.
+    *units.next_elapse.borrow_mut() = Some("");
+    assert_eq!(report(&units, &timer()), json!({"changes": 0, "load_state": "loaded", "active_state": "active", "unit_file_state": "enabled", "next_elapse": ""}));
+    // Without report the answer stays the count, and the next elapse is read but not required, as for a process unit.
+    let units = Units::new("loaded", "active", "enabled");
+    let input = json!({"unit": "web.service", "enabled": true, "state": "running", "budget_ms": 20000, "strict": true});
+    assert_eq!(unit_ensure_answer(&units, &input).map(|ensured| (ensured.changes, ensured.report)), Ok((0, None)));
+}
+
+#[test]
+fn strict_report_requires_the_next_elapse_on_both_reads() {
+    // A timer without a next elapse is refused on the first read, before any change, as `schedule.ensure_timer` did.
+    let units = Units::new("loaded", "inactive", "disabled");
+    assert_eq!(code(&units, &timer()), "unit.apply_failed");
+    assert_eq!((units.changes(), units.reads.get()), (Vec::<String>::new(), 1));
+    // A timer systemd does not know is refused the same way, before its load state counts.
+    let units = Units::new("not-found", "inactive", "");
+    assert_eq!(code(&units, &timer()), "unit.apply_failed");
+    // A read-back without it.
+    let units = Units::new("loaded", "inactive", "disabled");
+    *units.next_elapse.borrow_mut() = Some("");
+    units.omit.borrow_mut().push(("NextElapseUSecRealtime", 1));
+    assert_eq!(code(&units, &timer()), "unit.read_failed");
+    assert_eq!(units.changes(), ["enable", "start"]);
+}
+
+#[test]
+fn strict_without_a_state_converges_the_boot_policy_alone() {
+    let units = Units::new("loaded", "active", "enabled");
+    *units.next_elapse.borrow_mut() = Some("");
+    assert_eq!(report(&units, &strict(&json!({"unit": "nightly.timer", "enabled": false, "report": true}))), json!({"changes": 1, "load_state": "loaded", "active_state": "active", "unit_file_state": "disabled", "next_elapse": ""}));
+    assert_eq!(units.changes(), ["disable"]);
+    // An activating unit is enabled at once: its activity is reported as found.
+    let units = Units::new("loaded", "activating", "disabled");
+    *units.next_elapse.borrow_mut() = Some("");
+    let before = units.now();
+    assert_eq!(report(&units, &strict(&json!({"unit": "nightly.timer", "enabled": true, "report": true}))), json!({"changes": 1, "load_state": "loaded", "active_state": "activating", "unit_file_state": "enabled", "next_elapse": ""}));
+    assert_eq!((units.changes(), units.reads.get(), units.now()), (vec!["enable".to_owned()], 2, before));
 }
 
 #[test]
@@ -305,46 +405,6 @@ fn strict_refuses_fields_outside_their_shape_before_any_call() {
 fn the_positional_form_keeps_its_four_fields() {
     let units = Units::new("loaded", "inactive", "disabled");
     assert_eq!(unit_ensure(&units, &json!(["web.service", true, "running", 1000])), Ok(2));
-}
-
-#[test]
-fn strict_report_answers_the_read_back() {
-    let units = Units::new("loaded", "inactive", "disabled");
-    *units.next_elapse.borrow_mut() = Some("Sat 2026-11-28 17:00:00 UTC");
-    let input = json!({"unit": "nightly.timer", "enabled": true, "state": "running", "budget_ms": 1000, "strict": true, "report": true});
-    assert_eq!(report(&units, &input), json!({"changes": 2, "load_state": "loaded", "active_state": "active", "unit_file_state": "enabled", "next_elapse": "Sat 2026-11-28 17:00:00 UTC"}));
-    // An empty next elapse is answered empty.
-    *units.next_elapse.borrow_mut() = Some("");
-    assert_eq!(report(&units, &input), json!({"changes": 0, "load_state": "loaded", "active_state": "active", "unit_file_state": "enabled", "next_elapse": ""}));
-    // With report, the read-back must answer the next elapse.
-    let units = Units::new("loaded", "inactive", "disabled");
-    *units.next_elapse.borrow_mut() = Some("");
-    units.omit_next_after.set(Some(1));
-    assert_eq!(code(&units, &input), "unit.read_failed");
-    // Without report it is neither asked for nor required, for a timer too, and the answer stays the count.
-    let units = Units::new("loaded", "active", "enabled");
-    let input = json!({"unit": "nightly.timer", "enabled": true, "state": "running", "budget_ms": 1000, "strict": true});
-    assert_eq!(unit_ensure_answer(&units, &input).map(|ensured| (ensured.changes, ensured.report)), Ok((0, None)));
-    assert!(units.calls.borrow().iter().all(|argv| argv[2] == "--property=LoadState,ActiveState,UnitFileState"), "{:?}", units.calls.borrow());
-}
-
-#[test]
-fn strict_without_a_state_converges_the_boot_policy_alone() {
-    // `report` is for timers, which answer their next elapse.
-    let units = Units::new("loaded", "active", "enabled");
-    *units.next_elapse.borrow_mut() = Some("");
-    assert_eq!(report(&units, &strict(&json!({"unit": "nightly.timer", "enabled": false, "report": true}))), json!({"changes": 1, "load_state": "loaded", "active_state": "active", "unit_file_state": "disabled", "next_elapse": ""}));
-    assert_eq!(units.changes(), ["disable"]);
-    // An activating unit is enabled at once: its activity is reported as found and never waited for.
-    let units = Units::new("loaded", "activating", "disabled");
-    *units.next_elapse.borrow_mut() = Some("");
-    let before = units.now();
-    assert_eq!(report(&units, &strict(&json!({"unit": "nightly.timer", "enabled": true, "report": true}))), json!({"changes": 1, "load_state": "loaded", "active_state": "activating", "unit_file_state": "enabled", "next_elapse": ""}));
-    assert_eq!((units.changes(), units.reads.get(), units.now()), (vec!["enable".to_owned()], 2, before));
-    // A service, without report: only the boot policy is checked.
-    let units = Units::new("loaded", "activating", "disabled");
-    assert_eq!(unit_ensure(&units, &strict(&json!({"enabled": true}))), Ok(1));
-    assert_eq!(units.changes(), ["enable"]);
 }
 
 #[test]
