@@ -229,7 +229,7 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; and `scope` `path` (the default) or `tree` | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}` as output. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
-| `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails |
+| `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (feature `systemd.unit.strict`) also `report`, `final_stop` and an absent `state` | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
@@ -380,6 +380,30 @@ Each changed path holds one descriptor until the order ends, so one order can ch
 `absent` removes the named source only when it holds the given certificate; other bytes fail `trust.source_mismatch` and nothing changes. When the plain updater leaves the trust other than asked, for example after the last source's removal or a rotation it does not converge, the primitive fails `trust.not_converged` and changes nothing more. It never rebuilds the whole store.
 
 `systemd.unit.ensure` never counts `activating` or `deactivating` as running or stopped. It starts and stops with `--no-block`, bounds every `systemctl` call by the time left, and waits for a settled state within `budget_ms`, or fails.
+
+Without `strict`, `systemd.unit.ensure` accepts a unit systemd has not loaded, counts `failed` as stopped, `reloading` as running and `enabled-runtime` as enabled, and fails every phase `unit.ensure_failed`. Its answer is `applied` with the count. A `report` or `final_stop` without `strict`, or a missing `state`, fails `host.input_invalid`.
+
+`"strict": true` keeps the process family's unit rules. An executor with the host family reports the `systemd.unit.strict` feature, so admission sends a strict order only to a Node that names it.
+
+The first read must be `LoadState=loaded` exactly. Any other load state, `not-found` and `masked` included, fails `unit.missing` before any change.
+
+The states are exact. Running is `active`, stopped is `inactive`, enabled is `enabled` and disabled is `disabled`. A stop of a `failed` unit runs `stop` and then fails `unit.state_mismatch`. A start of an `enabled-runtime` unit runs `enable`. The action waits within `budget_ms` while the unit reports any other `ActiveState`, such as `reloading`, `activating` or `deactivating`.
+
+Without `state`, only the boot policy converges. The read-back still requires `loaded` and the exact `UnitFileState`, and reports `ActiveState` as found.
+
+`final_stop` needs `state: stopped`. After the converge, it runs one more `systemctl stop --no-block -- <unit>` on every run, which counts no change. The action then waits for a settled state and reads back.
+
+`report` answers `output` with `{changes, load_state, active_state, unit_file_state, next_elapse}`. `next_elapse` is `NextElapseUSecRealtime` as systemd answers it, or `""`. Without `report` the answer stays `applied` with the count.
+
+| Strict code | When |
+| --- | --- |
+| `unit.missing` | The first read is not `loaded` |
+| `unit.apply_failed` | The first read fails, an `enable`, `disable`, `start` or `stop` fails, or the unit has not settled when the budget ends |
+| `unit.stop_failed` | The final stop fails |
+| `unit.read_failed` | The read-back fails or leaves out `LoadState`, `ActiveState`, `UnitFileState`, or a timer's `NextElapseUSecRealtime` |
+| `unit.state_mismatch` | The read-back differs |
+
+A strict call runs `systemctl <verb> -- <unit>` with a clean environment, bounded by what is left of the budget, as `systemd.unit.restart` does. A service has no `NextElapseUSecRealtime`, so only a `.timer` must answer it.
 
 `systemd.unit.restart` and `systemd.unit.signal` act on one run of one unit. A restart or a signal is not a desired state, so each is bound to its order: it acts at most once per order.
 
