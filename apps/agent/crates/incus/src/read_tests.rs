@@ -27,6 +27,13 @@ fn error(code: u16) -> (u16, Value) {
     (code, json!({"type": "error", "error": "no", "error_code": code}))
 }
 
+/// A snapshot name as one percent-encoded path part, every byte but the unreserved ones escaped.
+fn encoded(name: &str) -> String {
+    name.bytes()
+        .map(|byte| if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) { char::from(byte).to_string() } else { format!("%{byte:02X}") })
+        .collect()
+}
+
 impl Fake {
     /// A fake that answers each request target from `routes`, and 404 for any other.
     fn new(routes: BTreeMap<String, (u16, Value)>) -> Self {
@@ -62,12 +69,12 @@ impl Fake {
     fn instance(metadata: &Value, snapshots: &[(&str, &str, Value)]) -> Self {
         let mut routes = BTreeMap::new();
         routes.insert(INSTANCE.to_owned(), sync(metadata));
-        // Incus lists each snapshot with its project, its name as it stands; the read asks for it percent-encoded.
+        // Incus lists each snapshot with its project and its name not escaped; the read asks for it percent-encoded.
         let urls: Vec<String> = snapshots.iter().map(|(name, ..)| format!("/1.0/instances/copy-1/snapshots/{name}?project=throwaway")).collect();
         routes.insert(SNAPSHOTS.to_owned(), sync(&json!(urls)));
         for (name, created_at, config) in snapshots {
             routes.insert(
-                format!("/1.0/instances/copy-1/snapshots/{}?project=throwaway", name.replace(':', "%3A")),
+                format!("/1.0/instances/copy-1/snapshots/{}?project=throwaway", encoded(name)),
                 sync(&json!({"name": name, "created_at": created_at, "config": config, "expanded_config": config, "stateful": false})),
             );
         }
@@ -157,6 +164,45 @@ fn reads_any_snapshot_name_incus_admits() {
 }
 
 #[test]
+fn takes_each_listed_name_as_it_stands_and_reads_it_by_that_name() {
+    // Incus lists names unescaped: `seed%41` is not `seedA`, `build%1` is no broken escape, and DEL is a name's own byte.
+    let fake = Fake::instance(
+        &json!({"name": "copy-1", "status": "Stopped", "config": {}}),
+        &[
+            ("seedA", "2026-11-28T10:00:00Z", json!({})),
+            ("seed%41", "2026-11-28T11:00:00Z", json!({})),
+            ("build%1", "2026-11-28T12:00:00Z", json!({})),
+            ("a\u{7f}b", "2026-11-28T13:00:00Z", json!({})),
+        ],
+    );
+    let read = instance_read(&fake.order()).expect("a read");
+    let InstanceRead::Present { snapshots, .. } = read else { panic!("present: {read:?}") };
+    assert_eq!(
+        snapshots,
+        [("seedA", "2026-11-28T10:00:00Z"), ("seed%41", "2026-11-28T11:00:00Z"), ("build%1", "2026-11-28T12:00:00Z"), ("a\u{7f}b", "2026-11-28T13:00:00Z")]
+            .map(|(name, created_at)| Snapshot { name: name.to_owned(), created_at: created_at.to_owned() })
+    );
+    for target in [
+        "/1.0/instances/copy-1/snapshots/seedA?project=throwaway",
+        "/1.0/instances/copy-1/snapshots/seed%2541?project=throwaway",
+        "/1.0/instances/copy-1/snapshots/build%251?project=throwaway",
+        "/1.0/instances/copy-1/snapshots/a%7Fb?project=throwaway",
+    ] {
+        assert!(fake.targets().contains(&target.to_owned()), "{target} in {:?}", fake.targets());
+    }
+}
+
+#[test]
+fn refuses_a_snapshot_answer_for_another_name() {
+    let fake = Fake::new(BTreeMap::from([
+        (INSTANCE.to_owned(), sync(&json!({"name": "copy-1", "status": "Stopped", "config": {}}))),
+        (SNAPSHOTS.to_owned(), sync(&json!(["/1.0/instances/copy-1/snapshots/seed%41?project=throwaway"]))),
+        ("/1.0/instances/copy-1/snapshots/seed%2541?project=throwaway".to_owned(), sync(&json!({"name": "seedA", "created_at": "2026-11-28T10:00:00Z"}))),
+    ]));
+    assert_eq!(instance_read(&fake.order()).map_err(|failure| failure.code), Err("incus.api_failed"));
+}
+
+#[test]
 fn refuses_a_snapshot_url_of_another_instance_or_project() {
     let present = sync(&json!({"name": "copy-1", "status": "Stopped", "config": {}}));
     for url in [
@@ -164,7 +210,9 @@ fn refuses_a_snapshot_url_of_another_instance_or_project() {
         "/1.0/instances/copy-1/snapshots/base?project=other",
         "/1.0/instances/copy-1/snapshots/base",
         "/1.0/instances/copy-1/snapshots/base?project=throwaway&project=other",
-        "/1.0/instances/copy-1/snapshots/a%2Fb?project=throwaway",
+        "/1.0/instances/copy-10/snapshots/base?project=throwaway",
+        "/1.0/instances/copy-1/snapshots/?project=throwaway",
+        "/1.0/instances/copy-1/snapshots/a/b?project=throwaway",
         "/1.0/instances/copy-1/snapshots/..?project=throwaway",
     ] {
         let fake = Fake::new(BTreeMap::from([(INSTANCE.to_owned(), present.clone()), (SNAPSHOTS.to_owned(), sync(&json!([url])))]));
@@ -224,7 +272,7 @@ fn an_answer_without_the_fields_read_fails() {
     .iter()
     .map(|metadata| BTreeMap::from([(INSTANCE.to_owned(), sync(metadata)), (SNAPSHOTS.to_owned(), sync(&json!([])))]))
     .collect();
-    for urls in [json!(["/1.0/instances/copy-1/snapshots/a/b?project=throwaway"]), json!(["/1.0/instances/copy-1/snapshots/%ZZ?project=throwaway"]), json!({})] {
+    for urls in [json!(["/1.0/instances/copy-1/snapshots/a/b?project=throwaway"]), json!({})] {
         cases.push(BTreeMap::from([(INSTANCE.to_owned(), present.clone()), (SNAPSHOTS.to_owned(), sync(&urls))]));
     }
     cases.push(BTreeMap::from([

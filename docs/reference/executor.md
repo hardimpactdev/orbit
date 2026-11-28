@@ -435,10 +435,12 @@ A 404 on the first request answers `{"state": "absent"}`. Incus also answers 404
 - `config` is the instance's own configuration as a map of strings. It holds the `user.*` and `volatile.*` keys, such as `volatile.uuid` and `user.source_snapshot`.
 - `config` leaves out the keys its profiles add.
 - `snapshots` lists each snapshot's `name` and `created_at` in the order Incus lists them. The name is the snapshot's own, without the instance's.
-- A snapshot name is any name Incus admits, such as `2026-11-28T13:00:00Z` or 64 letters and digits. The read percent-decodes it from its URL.
+- A snapshot name is any name Incus admits, such as `2026-11-28T13:00:00Z`, `seed%41` or one with a DEL byte.
+- Incus lists the name in its URL unescaped. The read takes it exactly as listed, so `seed%41` stays `seed%41`.
+- The read refuses only a listed name that cannot be one path part: empty, `.`, `..`, or holding a `/`.
 - An instance without snapshots answers `snapshots: []`.
 
-Every other Incus error fails `incus.api_failed`, a 404 on the list or on a snapshot removed during the read included. An unreachable socket, an answer for another name, or an answer without a status, a configuration of strings or a creation time fails the same way. So does a snapshot URL of another instance or project; Incus names a project other than `default` in the URL's query. The deadline fails `incus.operation_timeout`, as for `incus.instance.ensure`.
+Every other Incus error fails `incus.api_failed`, a 404 on the list or on a snapshot removed during the read included. An unreachable socket, an answer for another name, or an answer without a status, a configuration of strings or a creation time fails the same way. So does a snapshot URL that is not `/1.0/instances/<name>/snapshots/<snapshot>` followed by exactly `?project=<project>`, or by nothing for `default`, and a snapshot answer for another name. The deadline fails `incus.operation_timeout`, as for `incus.instance.ensure`.
 
 The answer must fit one reply. The executor sends it only when its JSON string encoding, escapes included, is at most 60 KiB (`relay::MAX_OUTPUT_BYTES`: the 64 KiB reply bound of the relay and the observer less 4 KiB for the reply's other fields). A larger answer fails `incus.output_too_large` and sends nothing of it, never a cut answer.
 

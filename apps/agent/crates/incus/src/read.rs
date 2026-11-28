@@ -83,7 +83,7 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         .collect::<Option<BTreeMap<_, _>>>()
         .ok_or_else(|| malformed(&url, "a config value that is not a string"))?;
 
-    // The list answers one URL per snapshot, `/1.0/instances/<name>/snapshots/<snapshot>`, its name percent-encoded.
+    // The list answers one URL per snapshot, `/1.0/instances/<name>/snapshots/<snapshot>`, its name not escaped.
     let list = format!("/1.0/instances/{}/snapshots?project={}", input.name, input.project);
     let prefix = format!("/1.0/instances/{}/snapshots/", input.name);
     let names = match incus.request("GET", &list, None)? {
@@ -99,6 +99,9 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
     for name in names {
         let one = format!("{prefix}{}?project={}", encode(&name), input.project);
         let created_at = match incus.request("GET", &one, None)? {
+            Answer::Sync(snapshot) if snapshot.get("name").and_then(Value::as_str) != Some(name.as_str()) => {
+                return Err(malformed(&one, "another snapshot's name"))
+            }
             Answer::Sync(snapshot) => snapshot
                 .get("created_at")
                 .and_then(Value::as_str)
@@ -111,40 +114,13 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
     Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots })
 }
 
-/// The snapshot name in one URL of the list, when the URL is a snapshot of the instance under `prefix` in `project`: any name
-/// Incus admits, percent-decoded, but one path part. A URL of another instance or project, or one that does not decode, is
-/// `None`. Incus names the project in the query unless it is `default`.
+/// The snapshot name in one URL of the list, exactly as Incus lists it: Incus does not escape it, so a `%` is a `%`. The URL must
+/// be `<prefix><name>` followed by exactly `?project=<project>`, which Incus adds unless the project is `default`. A name is
+/// refused only when it cannot be one path part: empty, `.`, `..`, or holding a `/`.
 fn snapshot_name(url: &str, prefix: &str, project: &str) -> Option<String> {
-    let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    let named = query
-        .split('&')
-        .filter_map(|pair| pair.strip_prefix("project="))
-        .map(decode)
-        .collect::<Option<Vec<_>>>()?;
-    let same_project = match named.as_slice() {
-        [] => project == "default",
-        [named] => named == project,
-        _ => false,
-    };
-    let name = decode(path.strip_prefix(prefix)?)?;
-    (same_project && !matches!(name.as_str(), "" | "." | "..") && !name.contains('/') && !name.chars().any(char::is_control)).then_some(name)
-}
-
-/// Decodes `%XX` escapes; `None` for a broken escape or bytes that are not UTF-8.
-fn decode(raw: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(raw.len());
-    let mut rest = raw.as_bytes();
-    while let Some((&byte, tail)) = rest.split_first() {
-        if byte == b'%' {
-            let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
-            bytes.push(u8::from_str_radix(hex, 16).ok()?);
-            rest = &tail[2..];
-        } else {
-            bytes.push(byte);
-            rest = tail;
-        }
-    }
-    String::from_utf8(bytes).ok()
+    let rest = url.strip_prefix(prefix)?;
+    let name = if project == "default" { rest } else { rest.strip_suffix(format!("?project={project}").as_str())? };
+    (!matches!(name, "" | "." | "..") && !name.contains('/')).then(|| name.to_owned())
 }
 
 /// Percent-encodes a snapshot name as one path part: every byte but the unreserved ones.
