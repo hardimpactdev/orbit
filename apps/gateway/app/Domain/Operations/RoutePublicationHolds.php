@@ -9,6 +9,7 @@ use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Instances\ClonePublication;
 use App\Domain\Instances\InstanceDestroyKind;
 use App\Domain\Routes\NativeRouteCreatePlan;
+use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AppDev\DevelopmentSite;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
@@ -205,7 +206,8 @@ final class RoutePublicationHolds
 
     /**
      * The Nodes that serve the sites of the write: every `publications` entry of its Route mutations with `serves_routes`.
-     * The entries sit at another path in each kind, so the input is walked. A create also holds every Node of its plan.
+     * The entries sit at another path in each kind, so the input is walked. A create also holds every Node of its plan, and an
+     * update every Node of the plan it runs: its own, or after a committed cutover the cutover owner's.
      *
      * @return list<int>
      */
@@ -217,6 +219,12 @@ final class RoutePublicationHolds
         // A retry of a removal whose earlier run withdrew the Route has no Route work left: it waits for no other Route write.
         if (self::releasesAfterWithdraw($operation->kind) && ($operation->input['route_withdrawn'] ?? false) === true) {
             return [];
+        }
+        // An update that resumes a committed cutover runs the cutover owner's plan alone (RouteUpdateEngineFlow::cutoverOwner): it
+        // holds the owner's Nodes, as RouteWriteNodes::written fences them; before the cutover it holds its own.
+        $owner = $operation->kind === RouteUpdateEngineFlow::Kind ? RouteUpdateEngineFlow::cutoverOwner($operation) : null;
+        if ($owner !== null) {
+            return self::nodes($owner);
         }
         $nodes = [];
         self::collect($operation->input, $nodes);

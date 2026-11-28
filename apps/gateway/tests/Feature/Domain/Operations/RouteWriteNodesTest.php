@@ -244,3 +244,30 @@ it('fences only the cutover owner\'s Nodes once a resumed update runs the owner\
         ->and($free->refresh()->status)->not->toBe(OperationStatus::Failed)
         ->and(fn () => RouteWriteNodes::refuseBesideEngine($writer(8)))->toThrow(fn (ResourceOperationException $exception) => expect($exception->details['operation_id'] ?? null)->toBe($retry->id));
 });
+
+it('holds the cutover owner\'s Nodes at admission once a resumed update runs the owner\'s plan, and its own before the cutover', function (): void {
+    $holds = app(RoutePublicationHolds::class);
+    $owner = routeWriter('route.update', engineUpdateInput('serving', 8), engine: true);
+    $owner->forceFill(['status' => OperationStatus::Failed, 'finished_at' => now()->subHour()])->save();
+    $held = static fn (Operation $operation): array => DB::table('route_publication_holds')->where('operation_id', $operation->id)->orderBy('node_id')->pluck('node_id')->all();
+
+    // Before the cutover commits, a retry admitted with a plan on Node 9 holds Node 9, and a write there waits behind it.
+    $before = routeWriter('route.update', engineUpdateInput('serving', 9));
+    expect(RoutePublicationHolds::nodes($before))->toBe([9])
+        ->and($holds->admit($before))->toBeTrue()->and($held($before))->toBe([9])
+        ->and($holds->admit($waiting = swampWriter('serving', 9)))->toBeFalse()
+        ->and($waiting->refresh()->status)->toBe(OperationStatus::Waiting);
+    DB::table('route_publication_holds')->delete();
+    Operation::query()->whereKey([$before->id, $waiting->id])->update(['status' => OperationStatus::Cancelled->value, 'finished_at' => now()]);
+
+    OperationEngineStep::query()->forceCreate(['operation_id' => $owner->id, 'name' => 'cutover', 'node_id' => 0, 'action' => 'route.cutover', 'target' => 'gateway',
+        'after' => [], 'budget_ms' => 30_000, 'resend_ms' => 60_000, 'status' => 'done', 'output' => 'cutover 1 to 2']);
+
+    // After it, the same retry holds the owner's Node 8 alone: a write on Node 9 starts, a write on Node 8 waits.
+    $after = routeWriter('route.update', engineUpdateInput('serving', 9));
+    expect(RoutePublicationHolds::nodes($after))->toBe([8])
+        ->and($holds->admit($after))->toBeTrue()->and($held($after))->toBe([8])
+        ->and($holds->admit(swampWriter('serving', 9)))->toBeTrue()
+        ->and($holds->admit($fenced = swampWriter('serving', 8)))->toBeFalse()
+        ->and($fenced->refresh()->status)->toBe(OperationStatus::Waiting);
+});
