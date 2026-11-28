@@ -116,6 +116,13 @@ pub enum Action {
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure,
+    /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusAclEnsure,
+    /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
+    IncusDeviceEnsure,
+    /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
+    /// Its target is the Node.
+    IncusVolumeEnsure,
 }
 
 /// How the executor proves that an action's target exists on this Node.
@@ -130,7 +137,7 @@ pub enum TargetKind {
 
 impl Action {
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 43] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -171,6 +178,9 @@ impl Action {
         Self::AccountRead,
         Self::AccountEnsure,
         Self::IncusInstanceEnsure,
+        Self::IncusAclEnsure,
+        Self::IncusDeviceEnsure,
+        Self::IncusVolumeEnsure,
     ];
 
     /// The family whose crate holds this action, and which a role enables.
@@ -208,7 +218,7 @@ impl Action {
             | Self::FileRead
             | Self::AccountRead
             | Self::AccountEnsure => Family::Host,
-            Self::IncusInstanceEnsure => Family::Incus,
+            Self::IncusInstanceEnsure | Self::IncusAclEnsure | Self::IncusDeviceEnsure | Self::IncusVolumeEnsure => Family::Incus,
         }
     }
 
@@ -246,7 +256,10 @@ impl Action {
             | Self::FileRead
             | Self::AccountRead
             | Self::AccountEnsure
-            | Self::IncusInstanceEnsure => TargetKind::Node,
+            | Self::IncusInstanceEnsure
+            | Self::IncusAclEnsure
+            | Self::IncusDeviceEnsure
+            | Self::IncusVolumeEnsure => TargetKind::Node,
             Self::Sleep
             | Self::Wake
             | Self::Discard
@@ -337,6 +350,9 @@ impl Action {
             Self::AccountRead => "account.read",
             Self::AccountEnsure => "account.ensure",
             Self::IncusInstanceEnsure => "incus.instance.ensure",
+            Self::IncusAclEnsure => "incus.acl.ensure",
+            Self::IncusDeviceEnsure => "incus.device.ensure",
+            Self::IncusVolumeEnsure => "incus.volume.ensure",
         }
     }
 }
@@ -391,6 +407,9 @@ impl FromStr for Action {
             "account.read" => Ok(Self::AccountRead),
             "account.ensure" => Ok(Self::AccountEnsure),
             "incus.instance.ensure" => Ok(Self::IncusInstanceEnsure),
+            "incus.acl.ensure" => Ok(Self::IncusAclEnsure),
+            "incus.device.ensure" => Ok(Self::IncusDeviceEnsure),
+            "incus.volume.ensure" => Ok(Self::IncusVolumeEnsure),
             _ => Err(UnknownActionError),
         }
     }
@@ -436,7 +455,8 @@ pub enum Family {
     Process,
     /// Host-resource primitives: files, dotenv keys, access lists, trust, units, configuration sets, HTTP probes, file and account reads, accounts (ADR 0271 N3).
     Host,
-    /// Incus primitives through the Incus API over its unix socket: one instance (ADR 0271 N3).
+    /// Incus primitives through the Incus API over its unix socket: instances, network ACLs, instance devices and storage volumes
+    /// (ADR 0271 N3).
     Incus,
 }
 
@@ -518,6 +538,9 @@ mod tests {
         assert_eq!(Action::ScheduleEnsureTimer.family(), Family::Process);
         assert!(Enabled::parse("process\n").expect("valid file").allows(Action::ProcessEnsureState));
         assert!(!Enabled::parse("instance\n").expect("valid file").allows(Action::ProcessEnsureState));
+        assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
+        assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
+        assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));
         assert_eq!("PROOF.NOOP".parse::<Action>(), Err(UnknownActionError));
         // The proof's `unknown_action` order (tools/swamp-proof-guest/executor-order.php) relies on this name staying unknown.
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));
