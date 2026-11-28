@@ -18,7 +18,7 @@ pub(crate) const SOURCE_KEY: &str = "user.source_snapshot";
 const MAX_SECONDS: u64 = 600;
 
 /// An Incus project, instance, snapshot or profile name: no wildcard, no separator, nothing to escape in a URL.
-static NAME: LazyLock<Regex> =
+pub(crate) static NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$").expect("a valid pattern"));
 /// An instance name as Incus admits it: a host name label.
 static INSTANCE: LazyLock<Regex> =

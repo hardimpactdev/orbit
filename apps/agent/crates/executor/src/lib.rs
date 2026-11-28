@@ -407,8 +407,26 @@ fn incus_read(order: &VerifiedOrder) -> Outcome {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
             Outcome::failed(failure.code)
         },
-        |read| Outcome::Output { stdout: serde_json::json!(read).to_string() },
+        |read| {
+            bounded_output(serde_json::json!(read).to_string()).unwrap_or_else(|bytes| {
+                log(&format!("{} {} failed: {INCUS_OUTPUT_TOO_LARGE} {bytes} bytes", order.action(), order.operation()));
+                Outcome::failed(INCUS_OUTPUT_TOO_LARGE)
+            })
+        },
     )
+}
+
+/// The code for an Incus read whose answer does not fit one reply.
+const INCUS_OUTPUT_TOO_LARGE: &str = "incus.output_too_large";
+
+/// The output as an outcome when it fits one reply under the relay's bound, or its length: it is never cut, since a cut
+/// answer is not JSON.
+fn bounded_output(stdout: String) -> Result<Outcome, usize> {
+    if orbit_executor_core::relay::output_fits(&stdout) {
+        Ok(Outcome::Output { stdout })
+    } else {
+        Err(stdout.len())
+    }
 }
 
 /// `posix.acl.ensure` of the host family: the paths it changed and the paths a tree walk left out, as JSON in the receipt's
@@ -535,6 +553,16 @@ fn instance(order: &VerifiedOrder) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_output_over_the_reply_bound_is_refused_whole_never_cut() {
+        use orbit_executor_core::relay::MAX_OUTPUT_BYTES;
+        let fits = "a".repeat(MAX_OUTPUT_BYTES - 2);
+        assert_eq!(super::bounded_output(fits.clone()), Ok(super::Outcome::Output { stdout: fits }));
+        // Escapes count: this output is half the bound long but encodes to more than the bound.
+        let escaped = "\"".repeat(MAX_OUTPUT_BYTES / 2);
+        assert_eq!(super::bounded_output(escaped), Err(MAX_OUTPUT_BYTES / 2));
+    }
 
     /// A Node's on-demand units after a reboot, behind the process family's real code: each restart starts a new run.
     struct Rebooted {
