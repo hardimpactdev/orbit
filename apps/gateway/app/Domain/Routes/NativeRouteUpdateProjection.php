@@ -51,8 +51,7 @@ final readonly class NativeRouteUpdateProjection implements DirectOperationProje
             $operation = Operation::query()->lockForUpdate()->findOrFail($operation->id);
             $wasTerminal = $operation->status->terminal();
             $step = NativeFailedStep::label($data, array_keys(self::StepCodes));
-            // A guard that found a file changed outside the write keeps its own code, as route.create's; any other failure takes its step's.
-            if ($data['status'] === 'failed' && ($data['error_code'] ?? null) !== 'owned_revision_conflict') {
+            if ($data['status'] === 'failed') {
                 $data['error_code'] = $step === null ? ($data['error_code'] ?? 'route.update_failed') : self::StepCodes[$step];
             }
             $result = match ($data['status']) {

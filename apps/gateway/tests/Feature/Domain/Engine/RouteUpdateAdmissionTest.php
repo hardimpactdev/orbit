@@ -152,7 +152,7 @@ it('holds every Node the update reads or writes, the VPN Node with DNS work alon
     expect(RoutePublicationHolds::nodes(updateAdmissionOperation(updateAdmissionIntent())))->toBe([1, 3]);
 });
 
-it('persists main\'s public code for each failed step, and a guard conflict as owned_revision_conflict', function (string $step, string $code, string $persisted): void {
+it('persists main\'s public code for each failed step, a guard conflict included', function (string $step, string $code, string $persisted): void {
     $operation = updateAdmissionOperation(updateAdmissionIntent());
     $operation->forceFill(['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => 'engine-'.$operation->id]])->save();
     $failed = (new OperationEngineStep)->forceFill(['name' => $step, 'status' => 'failed', 'error_code' => $code, 'on_failure' => false, 'optional' => false]);
@@ -163,12 +163,12 @@ it('persists main\'s public code for each failed step, and a guard conflict as o
     expect($operation->fresh()->error_code)->toBe($persisted);
 })->with([
     'a publish write' => ['site-3-cert-0', 'file.ensure_failed', 'route.publish_failed'],
-    'a guarded publish Caddyfile' => ['site-3-caddy', 'owned_revision_conflict', 'owned_revision_conflict'],
+    'a guarded publish Caddyfile' => ['site-3-caddy', 'owned_revision_conflict', 'route.publish_failed'],
     'a dnsmasq check' => ['dns-0', 'config.validate_failed', 'private_dns.publication_failed'],
     'a DNS read' => ['dns-0-read-records', 'file.read_failed', 'private_dns.publication_failed'],
-    'a guarded catalog' => ['dns-0', 'owned_revision_conflict', 'owned_revision_conflict'],
+    'a guarded catalog' => ['dns-0', 'owned_revision_conflict', 'private_dns.publication_failed'],
     'the lasting Caddyfile' => ['final-3-caddy', 'config.validate_failed', 'route.withdraw_failed'],
     'a leaf removal' => ['withdraw-3-leaf-0', 'file.ensure_failed', 'route.withdraw_failed'],
     'the admin read-back' => ['withdraw-3-check', 'http.probe_unmet', 'route.withdraw_failed'],
-    'a sibling Route changed the lasting Caddyfile' => ['withdraw-3-caddy', 'owned_revision_conflict', 'owned_revision_conflict'],
+    'a sibling Route changed the lasting Caddyfile' => ['withdraw-3-caddy', 'owned_revision_conflict', 'route.withdraw_failed'],
 ]);

@@ -100,7 +100,7 @@ sequenceDiagram
       else failure before the cutover
         EN--xGW: Failed step<br/>error_code · redacted detail
         Note over GW: Old Route authoritative<br/>replacement failed
-        %%> Gateway authority: the old Route stays authoritative and the replacement is `failed`; each step keeps its chart label and code (NativeRouteUpdateProjection), and a guard refusal keeps `owned_revision_conflict`
+        %%> Gateway authority: the old Route stays authoritative and the replacement is `failed`; each step keeps main's chart label and code (NativeRouteUpdateProjection), a guard refusal included
         %%> What resolvers serve, per VPN Node; finished steps stay, no rollback:
         %%> - a Node whose DNS step succeeded answers the new name and no longer the old one
         %%> - a Node whose DNS step never reached it is untouched and still answers the old name

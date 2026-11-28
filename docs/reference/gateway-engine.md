@@ -123,7 +123,7 @@ A failed step records the Swamp chart's step name, such as `Withdraw site, remov
 
 The lasting Caddyfile is both the rendered-from and the desired file of `withdraw-<node>-caddy`, so a sibling change since then refuses `owned_revision_conflict`; otherwise it writes nothing and reloads Caddy. The leaf folders go after that reload, and `withdraw-<node>-check` reads the admin API for 5 s at most until the old name is gone.
 
-A DNS file's guard is the digest captured at admission (`route_update.dns_guards`), unless its read found the desired bytes already. A file that holds neither refuses `owned_revision_conflict` before either file is written. That code reaches the Operation unchanged; every other failure keeps its step's code, as on main.
+A DNS file's guard is the digest captured at admission (`route_update.dns_guards`), unless its read found the desired bytes already. A file that holds neither refuses `owned_revision_conflict` before either file is written. The Operation records main's code for the step's chart label, a guard refusal included (`NativeRouteUpdateProjection`).
 
 The engine admits an update only through `route.create`'s gate (`RouteEngineFlow::admitNodes`), over every Node the update reads or writes. A Node that is not an app-dev Node, a DNS Node without the vpn role, a target outside development, a production placement or `production_control` keeps it on Swamp. The publication hold covers the same Nodes.
 
