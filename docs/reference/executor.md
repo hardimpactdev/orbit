@@ -358,8 +358,10 @@ It meets the [five conditions](#what-a-primitive-may-be). It acts on one Incus i
 A 404 answers `{"state": "absent"}`. Incus also answers 404 for a project it does not hold, which reads the same. Otherwise it answers `{"state": "present", "status", "config", "snapshots"}`:
 
 - `status` is Incus's status as it answers it, such as `Running`, `Stopped` or `Frozen`.
-- `config` is the instance's own configuration as a map of strings, with its `user.*` and `volatile.*` keys, such as `volatile.uuid`, `volatile.base_image` or `user.source_snapshot`. The keys its profiles add are not in it.
-- `snapshots` lists each snapshot's `name`, without the instance's, and `created_at`, in the order Incus lists them; an instance without snapshots answers `[]`.
+- `config` is the instance's own configuration as a map of strings. It holds the `user.*` and `volatile.*` keys, such as `volatile.uuid` and `user.source_snapshot`.
+- `config` leaves out the keys its profiles add.
+- `snapshots` lists each snapshot's `name` and `created_at` in the order Incus lists them. The name is the snapshot's own, without the instance's.
+- An instance without snapshots answers `snapshots: []`.
 
 Every other Incus error, an unreachable socket, an answer for another name, or an answer without a status, a configuration of strings or snapshots with a name and a creation time fails `incus.api_failed`. The deadline fails `incus.operation_timeout`, as for `incus.instance.ensure`.
 
