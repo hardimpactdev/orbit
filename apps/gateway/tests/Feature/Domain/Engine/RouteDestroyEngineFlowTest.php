@@ -170,6 +170,23 @@ it('takes the admitted catalog in Swamp\'s bytes as the state it rendered from, 
         ->and($catalog("{\"shop\":1,\"new\":1}\n"))->toBe(hash('sha256', "{\"shop\":1}\n"));
 });
 
+it('takes the admitted catalog as a Swamp Route withdrawal wrote it, and refuses it once its content changed', function (): void {
+    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-withdrawal-plan-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
+    $rendered = $fixture['gateway_render'];
+    $operation = routeDestroyOperation();
+    $input = $operation->input;
+    $input['route_guards']['1'] = [...$input['route_guards']['1'], 'catalog' => RouteFileGuards::catalogDigest($rendered), 'catalog_file' => hash('sha256', $rendered),
+        'catalog_swamp' => hash('sha256', RouteFileGuards::swampCatalog($rendered)), 'catalog_withdrawn' => hash('sha256', RouteFileGuards::swampWithdrawnCatalog($rendered))];
+    $operation->forceFill(['input' => $input]);
+    $catalog = fn (string $live): ?string => app(RouteDestroyEngineFlow::class)->input($operation, 'dns-0', destroyRun([
+        'dnsread-0-records' => plainFile("address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n"), 'dnsread-0-catalog' => plainFile($live)]))['files'][1]['from_sha256'];
+    $changed = str_replace('"10.44.0.8"', '"10.44.0.9"', $fixture['written']);
+
+    expect($catalog($fixture['written']))->toBe(hash('sha256', $fixture['written']))
+        // Changed content after admission keeps the admission digest, which the Node's live file no longer holds.
+        ->and($catalog($changed))->toBe(hash('sha256', $rendered));
+});
+
 it('removes a link in a file\'s place without following it, then writes the file without a guard', function (): void {
     $flow = app(RouteDestroyEngineFlow::class);
     $link = ['state' => 'present', 'type' => 'symlink', 'uid' => 0, 'gid' => 0, 'mode' => '0777'];

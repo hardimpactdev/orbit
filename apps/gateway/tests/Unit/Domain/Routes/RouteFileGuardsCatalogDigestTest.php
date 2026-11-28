@@ -29,7 +29,12 @@ it('renders a catalog byte for byte as Swamp\'s withdrawal writes the same state
         ->and(RouteFileGuards::swampCatalog($fixture['gateway_render']))->toBe($fixture['written']);
 });
 
-it('cannot name the bytes of a catalog whose key order came from an earlier writer', function () use ($swamp, $gateway): void {
-    // The ORB-6310 catalog: Swamp kept the top-level key order of the file it merged into, which the Gateway cannot read.
-    expect(RouteFileGuards::swampCatalog($gateway))->not->toBe($swamp);
+it('names the bytes of the catalog a Swamp Route withdrawal wrote over a Gateway-rendered file', function () use ($swamp, $gateway): void {
+    // Both Swamp writers order keys by first appearance across the plan's states, which name only `records`, then the live file.
+    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-withdrawal-plan-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
+
+    expect(RouteFileGuards::swampWithdrawnCatalog($fixture['gateway_render']))->toBe($fixture['written'])
+        // The ORB-6310 catalog from the nested VPN Node, and the C2 proof's (the same writer over a Gateway-rendered file).
+        ->and(RouteFileGuards::swampWithdrawnCatalog($gateway))->toBe($swamp)
+        ->and(RouteFileGuards::swampWithdrawnCatalog(str_replace('"reverb.orbit":"10.45.0.1"', '"reverb.orbit":"10.45.0.9"', $gateway)))->not->toBe($swamp);
 });

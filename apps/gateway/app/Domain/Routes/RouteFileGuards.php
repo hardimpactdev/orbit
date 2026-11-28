@@ -55,7 +55,9 @@ final readonly class RouteFileGuards
                 // The catalog's bytes as rendered, and as Swamp's withdrawal writes the same state: config.apply compares the live
                 // file byte for byte, so the engine takes either serialization as the state it rendered from.
                 'catalog_file' => $dns === null ? null : hash('sha256', ValidatedData::string($dns['catalog'])),
-                'catalog_swamp' => $dns === null ? null : hash('sha256', self::swampCatalog(ValidatedData::string($dns['catalog'])))], is_string(...));
+                'catalog_swamp' => $dns === null ? null : hash('sha256', self::swampCatalog(ValidatedData::string($dns['catalog']))),
+                // The same state as a Swamp Route withdrawal wrote it over a Gateway-rendered file (merge_dns, mergeDns).
+                'catalog_withdrawn' => $dns === null ? null : hash('sha256', self::swampWithdrawnCatalog(ValidatedData::string($dns['catalog'])))], is_string(...));
         }
 
         return $guards;
@@ -146,6 +148,19 @@ final readonly class RouteFileGuards
 
         return json_encode($maps(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR)),
             JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
+    }
+
+    /**
+     * A catalog as a Swamp Route withdrawal writes it (`orbit_route_withdraw.merge_dns`, its sibling `mergeDns`): each writer
+     * orders keys by first appearance across the plan's before and after states, then the live file. A Route plan's DNS states
+     * name only `records`, so it comes first and the other keys follow in the live file's order, written as [swampCatalog].
+     */
+    public static function swampWithdrawnCatalog(string $catalog): string
+    {
+        $fields = get_object_vars(json_decode(self::swampCatalog($catalog), false, 512, JSON_THROW_ON_ERROR));
+        $ordered = array_key_exists('records', $fields) ? ['records' => $fields['records'], ...$fields] : $fields;
+
+        return json_encode((object) $ordered, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
     }
 
     /**

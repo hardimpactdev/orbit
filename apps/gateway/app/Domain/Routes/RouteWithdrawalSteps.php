@@ -249,8 +249,8 @@ final readonly class RouteWithdrawalSteps
                 $read === null => RouteDestroyEngineFlow::digest($guard, $admitted),
                 $read['kind'] === 'link' => null,
                 $read['kind'] === 'file' && $read['sha256'] === hash('sha256', $content) => $read['sha256'],
-                // The admitted catalog in another writer's bytes: Swamp's withdrawal, or the canonical form.
-                $read['kind'] === 'file' && $file === 'catalog' && in_array($read['sha256'], array_filter([$guard['catalog_swamp'] ?? null, $guard['catalog'] ?? null]), true) => $read['sha256'],
+                // The admitted catalog in another writer's bytes: Swamp's, Swamp's withdrawal (`records` first), or the canonical form.
+                $read['kind'] === 'file' && $file === 'catalog' && in_array($read['sha256'], array_filter([$guard['catalog_swamp'] ?? null, $guard['catalog_withdrawn'] ?? null, $guard['catalog'] ?? null]), true) => $read['sha256'],
                 default => RouteDestroyEngineFlow::digest($guard, $admitted),
             };
 

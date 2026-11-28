@@ -1,0 +1,6 @@
+{
+  "writer": "swamp/ansible/module_utils/orbit_route_withdraw.py merge_dns, with a Route withdrawal plan's states (only `records`)",
+  "live_before": "{\"requesters\":{\"10.44.0.9\":\"app-dev\"},\"records\":{\"other.example\":\"10.44.0.8\",\"caf\\u00e9.example\":\"10.44.0.6\",\"shop.example\":\"10.44.0.7\"},\"suffixes\":[],\"overrides\":[]}\n",
+  "gateway_render": "{\"requesters\":{\"10.44.0.9\":\"app-dev\"},\"records\":{\"other.example\":\"10.44.0.8\",\"caf\\u00e9.example\":\"10.44.0.6\"},\"suffixes\":[],\"overrides\":[]}\n",
+  "written": "{\"records\":{\"other.example\":\"10.44.0.8\",\"café.example\":\"10.44.0.6\"},\"requesters\":{\"10.44.0.9\":\"app-dev\"},\"suffixes\":{},\"overrides\":{}}\n"
+}
