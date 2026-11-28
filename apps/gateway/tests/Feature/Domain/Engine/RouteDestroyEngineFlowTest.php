@@ -406,20 +406,18 @@ it('signs every order in the wire shape the host primitives decode', function ()
         ->and(EngineContent::upload($bus, 1, $flow->input(routeDestroyOperation(), 'dns-0', $run))['files'][1]['content'])->toBe(['blob' => ['sha256' => hash('sha256', "{}\n")]]);
 });
 
-it('accepts on the first try a catalog in Gateway form that Swamp\'s withdrawal rewrote since, and refuses changed content', function (): void {
-    // merge_dns's real output for a Route withdrawal, from a catalog in Gateway form.
-    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-withdrawal-plan-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
+it('accepts on the first try a catalog in Gateway form that Swamp\'s withdrawal rewrote since', function (): void {
+    // Written by swamp/ansible/module_utils/orbit_route_withdraw.py merge_dns from a catalog in Gateway form.
+    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-withdrawn-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
     $rendered = $fixture['gateway_render'];
     $operation = routeDestroyOperation();
     $input = $operation->input;
     $input['route_guards']['1'] = [...$input['route_guards']['1'], 'catalog' => RouteFileGuards::catalogDigest($rendered),
         'catalog_file' => hash('sha256', $rendered), 'catalog_swamp' => hash('sha256', RouteFileGuards::swampCatalog($rendered))];
-    $operation->forceFill(['input' => $input]);
-    $guard = fn (string $live): ?string => app(RouteDestroyEngineFlow::class)->input($operation, 'dns-0', destroyRun([
-        'dnsread-0-records' => plainFile("address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n"), 'dnsread-0-catalog' => plainFile($live)]))['files'][1]['from_sha256'];
+    $run = destroyRun(['dnsread-0-records' => plainFile("address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n"), 'dnsread-0-catalog' => plainFile($fixture['written'])]);
 
-    expect($guard($fixture['written']))->toBe(hash('sha256', $fixture['written']))
-        ->and($guard(str_replace('"10.44.0.8"', '"10.44.0.9"', $fixture['written'])))->toBe(hash('sha256', $rendered));
+    expect(app(RouteDestroyEngineFlow::class)->input($operation->forceFill(['input' => $input]), 'dns-0', $run)['files'][1]['from_sha256'])
+        ->toBe(hash('sha256', $fixture['written']));
 });
 
 it('accepts each pool form the writers produce from the recorded scopes, and refuses an intervening write', function (): void {

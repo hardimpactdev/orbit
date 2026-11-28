@@ -216,11 +216,33 @@ def _catalog(before, after, current, alternatives, top=False):
     return merge_sections(leaf(before), leaf(after), leaf(current), "dns", [leaf(value) for value in alternatives]).get("value", MISSING)
 
 
+def _withdraw_retired(merged, desired, retired):
+    """Removes each retired requester answer the live catalog still holds at its retired address, unless the desired state wants it,
+    as mergeDns's withdrawRetired does (docs/reference/private-dns.md#public-process-names). A requester map left empty goes: it
+    answers nothing, so DNS answers do not change."""
+    if not isinstance(merged, dict) or not isinstance(retired, dict) or not isinstance(merged.get("overrides"), dict):
+        return merged
+    wanted = desired.get("overrides") if isinstance(desired, dict) and isinstance(desired.get("overrides"), dict) else {}
+    result = dict(merged["overrides"])
+    for key, names in retired.items():
+        live = result.get(key)
+        if not isinstance(names, dict) or not isinstance(live, dict):
+            continue
+        keep = wanted.get(key) if isinstance(wanted.get(key), dict) else {}
+        left = {name: address for name, address in live.items() if name in keep or names.get(name, MISSING) != address}
+        if left:
+            result[key] = left
+        else:
+            result.pop(key, None)
+    return {**merged, "overrides": result}
+
+
 def merge_dns(before, after, current, alternatives=()):
     values = merge_sections(dns_records(before["records"]), dns_records(after["records"]), dns_records(current["records"]), "dns",
                             [dns_records(state["records"]) for state in alternatives])
-    catalog = _catalog(json.loads(before["catalog"]), json.loads(after["catalog"]), json.loads(current["catalog"]),
-                       [json.loads(state["catalog"]) for state in alternatives], True)
+    desired = json.loads(after["catalog"])
+    catalog = _withdraw_retired(_catalog(json.loads(before["catalog"]), desired, json.loads(current["catalog"]),
+                                         [json.loads(state["catalog"]) for state in alternatives], True), desired, after.get("retired"))
     return {"records": "# Managed by Orbit.\n" + "\n".join(sorted(values.values())) + "\n",
             "catalog": json.dumps(catalog, separators=(",", ":"), ensure_ascii=False) + "\n"}
 

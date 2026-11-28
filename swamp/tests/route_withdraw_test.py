@@ -407,6 +407,14 @@ class RouteWithdrawTest(unittest.TestCase):
         self.assertEqual(json.loads(written)["overrides"], {})
         self.assertEqual(canonical(written), canonical(fixture["gateway_render"]))
 
+    def test_a_retired_answer_and_the_requester_map_it_empties_go_as_mergedns_does(self):
+        # The same fixture the TS test runs (mergeDns's output): Python's merge_dns must write the same bytes.
+        fixture = json.loads((Path(__file__).resolve().parents[2] / "apps/gateway/tests/Fixtures/PrivateDns/swamp-lan-retired-catalog.json").read_text())
+        written = WITHDRAW.merge_dns(fixture["before"], fixture["after"], {"records": fixture["before"]["records"], "catalog": fixture["live_before"]})["catalog"]
+
+        self.assertEqual(json.loads(written)["overrides"], {"10.44.0.10": {"kept.example": "192.168.1.5"}})
+        self.assertEqual(written, fixture["written"])
+
     def test_equal_dns_states_write_nothing_so_the_workflow_skips_that_visit(self):
         # An in-TLD Route captures four equal DNS states (no line of its own; NativeRoutePublicationArtifacts::scope). Applied, they
         # change no byte and restart nothing, also when the live file still holds a line an older render wrote for the Route

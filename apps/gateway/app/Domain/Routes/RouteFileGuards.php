@@ -55,7 +55,9 @@ final readonly class RouteFileGuards
                 // The catalog's bytes as rendered, and as Swamp's withdrawal writes the same state: config.apply compares the live
                 // file byte for byte, so the engine takes either serialization as the state it rendered from.
                 'catalog_file' => $dns === null ? null : hash('sha256', ValidatedData::string($dns['catalog'])),
-                'catalog_swamp' => $dns === null ? null : hash('sha256', self::swampCatalog(ValidatedData::string($dns['catalog'])))], is_string(...));
+                'catalog_swamp' => $dns === null ? null : hash('sha256', self::swampCatalog(ValidatedData::string($dns['catalog']))),
+                // Every byte form a writer leaves for the same state (acceptedCatalogDigests), which the guard also takes.
+                'catalog_accepted' => $dns === null ? null : implode(',', self::acceptedCatalogDigests(ValidatedData::string($dns['catalog'])))], is_string(...));
         }
 
         return $guards;
@@ -131,10 +133,8 @@ final readonly class RouteFileGuards
     }
 
     /**
-     * A catalog as Swamp's withdrawal writes it (`orbit_route_withdraw.merge_dns`, its sibling `mergeDns`): Python's compact
-     * `json.dumps` with `ensure_ascii=False`, each empty array read as an empty map, and one newline. Each writer orders keys by
-     * first appearance across the plan's before and after states, then the live file: a Route plan's DNS states name `records`,
-     * so it comes first and the other keys follow in the render's order.
+     * A catalog as Swamp writes the same state (`orbit_route_withdraw.merge_dns`): Python's compact `json.dumps` with
+     * `ensure_ascii=False`, in the render's key order, each empty array read as an empty map, and one newline.
      */
     public static function swampCatalog(string $catalog): string
     {
@@ -145,13 +145,48 @@ final readonly class RouteFileGuards
 
             return $value === [] ? new \stdClass : $value;
         };
-        $written = $maps(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR));
-        if ($written instanceof \stdClass && property_exists($written, 'records')) {
-            $fields = get_object_vars($written);
-            $written = (object) ['records' => $fields['records'], ...$fields];
+
+        return json_encode($maps(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR)),
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
+    }
+
+    /**
+     * Every byte form in which a VPN Node may hold one catalog state: the Gateway's render, and each serialization Swamp's writers
+     * (`orbit_route_withdraw.merge_dns`, `mergeDns`) produce for it. They order keys by first appearance across the plan's states,
+     * then the live file: a file in the render's order ([swampCatalog]), a Route withdrawal whose states name `records`, and a LAN
+     * Route's withdrawal whose states name `records` and `overrides`. config.apply compares raw bytes, so a catalog guard takes
+     * each as that state; any other content refuses. Route writes that guard the catalog share this rule.
+     *
+     * @return list<string> The SHA-256 digests of those forms.
+     */
+    public static function acceptedCatalogDigests(string $catalog): array
+    {
+        $swamp = self::swampCatalog($catalog);
+        $forms = [$catalog, $swamp];
+        $fields = get_object_vars((object) json_decode($swamp, false, 512, JSON_THROW_ON_ERROR));
+        foreach ([['records'], ['records', 'overrides']] as $first) {
+            if (array_diff($first, array_keys($fields)) === []) {
+                $front = array_intersect_key($fields, array_flip($first));
+                $forms[] = json_encode((object) [...array_replace(array_flip($first), $front), ...$fields],
+                    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
+            }
         }
 
-        return json_encode($written, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
+        return array_values(array_unique(array_map(static fn (string $form): string => hash('sha256', $form), $forms)));
+    }
+
+    /**
+     * Whether a catalog digest a `file.read` returned is the admitted state, by the admission's guard (`capture`): one of its
+     * [acceptedCatalogDigests], or the canonical digest when the live file already holds that form.
+     *
+     * @param  array<string, mixed>  $guard
+     */
+    public static function acceptsCatalog(array $guard, ?string $live): bool
+    {
+        $listed = $guard['catalog_accepted'] ?? null;
+        $accepted = [...(is_string($listed) ? explode(',', $listed) : []), $guard['catalog_file'] ?? null, $guard['catalog_swamp'] ?? null, $guard['catalog'] ?? null];
+
+        return $live !== null && in_array($live, array_filter($accepted, static fn (mixed $digest): bool => is_string($digest) && $digest !== ''), true);
     }
 
     /**

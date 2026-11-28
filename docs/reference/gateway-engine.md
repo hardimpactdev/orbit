@@ -197,7 +197,7 @@ A clone that owns private Routes withdraws them first, when the admission render
 
 1. `account-<node>`, `identity-<node>`: the account is read for a pool or a leaf to change on the clone's Node.
 2. `dnsread-<i>-<file>`, `dnsunlink-<i>-<file>`, `dns-<i>`: `config.apply` writes each VPN Node's DNS files without the Routes' answers.
-   Its guard is `route.destroy`'s. The read digest passes only as the admitted catalog in the Gateway's bytes, in Swamp's (`catalog_swamp`), or as the desired one.
+   Its guard is `route.destroy`'s. The read digest passes only as the admitted catalog in an accepted form (`RouteFileGuards::acceptsCatalog`), or as the desired one. The accepted forms are the Gateway's bytes and each byte form Swamp's writers produce for the same state.
 3. `caddyread-<node>`, `poolread-<node>-<k>`, `guard-<node>`, `caddyunlink-<node>`, `withdraw-<node>`, `poll-<node>`, `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`, `sibling-<node>`: the sites, pools and leaves leave the clone's Node, then another Route on the Node must still answer.
 4. `release`: The Gateway records `route_withdrawn_at` on the removal and frees the Route Nodes, as the Swamp run's release step does.
 

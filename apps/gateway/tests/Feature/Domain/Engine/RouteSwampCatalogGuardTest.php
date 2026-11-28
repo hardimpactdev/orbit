@@ -25,7 +25,8 @@ function swampCatalogGuard(string $admitted, string $live): ?string
         'route_removal' => ['routes' => [['route_id' => 9, 'domain' => 'shop.orbit', 'replacement_of' => null]]],
         'route_lifecycle' => ['plan' => ['dns' => [['node_id' => 1, 'records' => "\n", 'catalog' => "{}\n"]], 'retire_nodes' => [], 'pools' => [], 'retire' => [], 'cleanup' => []]],
         'route_guards' => ['1' => ['records' => hash('sha256', $records), 'catalog' => RouteFileGuards::catalogDigest($admitted),
-            'catalog_file' => hash('sha256', $admitted), 'catalog_swamp' => hash('sha256', RouteFileGuards::swampCatalog($admitted))]],
+            'catalog_file' => hash('sha256', $admitted), 'catalog_swamp' => hash('sha256', RouteFileGuards::swampCatalog($admitted)),
+            'catalog_accepted' => implode(',', RouteFileGuards::acceptedCatalogDigests($admitted))]],
     ]]);
     $run = new EngineRun(51, [
         'dnsread-0-records' => (new OperationEngineStep)->forceFill(['name' => 'dnsread-0-records', 'status' => 'done', 'output' => $read($records)]),
@@ -35,15 +36,19 @@ function swampCatalogGuard(string $admitted, string $live): ?string
     return app(RouteDestroyEngineFlow::class)->input($operation, 'dns-0', $run)['files'][1]['from_sha256'];
 }
 
-it('takes the catalog Swamp\'s Route withdrawal wrote as the admitted state on the first try, and refuses changed content', function (): void {
-    ['gateway_render' => $admitted, 'written' => $swamp] = swampCatalogFixture('swamp-withdrawal-plan-catalog');
+it('takes each catalog the real Swamp writers wrote for the admitted state on the first try, and refuses a changed answer', function (string $name): void {
+    // Verbatim writer output: main's requesters-first catalog, a Route withdrawal's records-first one, and a LAN Route's
+    // withdrawal (records, overrides first), alone and while a retired answer of the same requester goes.
+    ['gateway_render' => $admitted, 'written' => $swamp] = swampCatalogFixture($name);
+    $changed = preg_replace('/"10\.44\.0\.8"/', '"10.44.0.99"', $swamp, 1);
 
-    // The admitted catalog_swamp is the writer's bytes, so the read digest guards the write; changed content keeps the
-    // admission digest, which the live file no longer holds, and config.apply refuses.
-    expect(hash('sha256', RouteFileGuards::swampCatalog($admitted)))->toBe(hash('sha256', $swamp))
+    expect(hash('sha256', $swamp))->not->toBe(hash('sha256', $admitted))
         ->and(swampCatalogGuard($admitted, $swamp))->toBe(hash('sha256', $swamp))
-        ->and(swampCatalogGuard($admitted, str_replace('"10.44.0.8"', '"10.44.0.9"', $swamp)))->toBe(hash('sha256', $admitted));
-});
+        ->and(swampCatalogGuard($admitted, $admitted))->toBe(hash('sha256', $admitted))
+        // A changed answer keeps the admission digest, which the live file no longer holds: config.apply refuses.
+        ->and($changed)->not->toBe($swamp)
+        ->and(swampCatalogGuard($admitted, (string) $changed))->toBe(hash('sha256', $admitted));
+})->with(['swamp-withdrawn-catalog', 'swamp-withdrawal-plan-catalog', 'swamp-lan-withdrawal-catalog', 'swamp-lan-retired-catalog']);
 
 it('leaves no empty requester map after a Swamp LAN-Route withdrawal, also when a retired answer of the same requester goes', function (string $name): void {
     // The writers' fix: the requester the withdrawal empties goes, so the catalog's content equals the Gateway's render.

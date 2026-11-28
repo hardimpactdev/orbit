@@ -61,6 +61,16 @@ def traced(method):
     return step
 
 
+# Predating Node actions no engine Route flow may send (bin/check-executor-actions).
+FORBIDDEN_ACTIONS = ('dns.publish_records', 'route.publish_site', 'route.withdraw_site')
+
+
+def forbidden_actions(steps, journal):
+    """Each forbidden action an Operation declared in any step, failure-only ones included, or that a Node journaled for it."""
+    return sorted({f"step {step['name']}: {step['action']}" for step in steps if step['action'] in FORBIDDEN_ACTIONS}
+                  | {f"journal {entry['operation']}: {entry['action']}" for entry in journal if entry.get('action') in FORBIDDEN_ACTIONS})
+
+
 class RouteLane(CloneLane):
     KINDS = ('instance.create', 'instance.destroy', 'route.destroy')
     # `host` holds the primitives engine route.destroy composes, which a clone's Route steps share.
@@ -631,11 +641,13 @@ print("\\n".join(sorted(names)))'''
             steps = {step['name']: step for step in summary['steps'] if not step['on_failure']}
             require(all(step['status'] == 'done' for step in steps.values())
                     and {'dnsread-0-records', 'dnsread-0-catalog', 'dns-0', f'caddyread-{self.node_id}', f'guard-{self.node_id}', f'withdraw-{self.node_id}',
-                         f'poll-{self.node_id}', f'sibling-{self.node_id}', 'release', 'remove'} <= set(steps) and 'grace' not in steps
-                    and all(step['action'] not in ('route.withdraw_site', 'route.publish_site', 'dns.publish_records') for step in steps.values()),
+                         f'poll-{self.node_id}', f'sibling-{self.node_id}', 'release', 'remove'} <= set(steps) and 'grace' not in steps,
                     f'Destroy {operation} did not run the Route withdrawal on host primitives before the signed removal')
             require(steps['remove']['first_sent_ms'] >= steps[f'withdraw-{self.node_id}']['done_ms'], f'Destroy {operation} removed the container before the withdrawal')
             result['journal'] = self.engine_receipts(summary, operation)
+            # Every declared step, failure-only ones included, and both Nodes' journals for this Operation.
+            found = forbidden_actions(summary['steps'], result['journal'])
+            require(not found, f'Destroy {operation} sent a predating action: {found}')
         else:
             require(not summary['steps'], f'Swamp destroy {operation} ran engine steps')
         self.clones[name]['destroy_result'] = result
