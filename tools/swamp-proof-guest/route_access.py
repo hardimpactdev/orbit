@@ -33,10 +33,11 @@ class AccessLane(RouteLane):
         super().setup(repository, branch)
         self.set_dns(True)
         archive = self.tree(laravel_branch)
-        code, project, error = self.api('POST', 'projects', {'slug': self.prefix + '-app', 'type': 'laravel-app', 'repository_url': LARAVEL,
-                                                             'default_branch': laravel_branch, 'root': 'public'})
-        require(code == 201, f'disposable Laravel project admission: HTTP {code} {error}')
-        self.host_project = int(project['id'])
+        # The fleet's own laravel-app Project (`webtest`) owns the repository, and a second Project of it is refused: the host rows
+        # are the lane's own under it, and the Project stays.
+        found = self.db(f"SELECT id FROM projects WHERE repository_url='{LARAVEL}' AND type='laravel-app' AND root='public'")
+        require(len(found) == 1, f'the fleet has no single laravel-app Project of {LARAVEL}')
+        self.host_project = int(found[0]['id'])
         self.push(self.node, archive, '/run/orbit-proof-access.tgz')
 
     def tree(self, branch):
@@ -138,8 +139,4 @@ class AccessLane(RouteLane):
         self.hosts = {}
         if self.installed and not self.closed:
             self.guest(self.node, 'rm', '-f', '/run/orbit-proof-access.tgz')
-            if self.host_project is not None:
-                code, _data, error = self.api('DELETE', f'projects/{self.host_project}')
-                require(code in (200, 204), f'disposable Laravel project cleanup: HTTP {code} {error}')
-                self.host_project = None
         super().cleanup()
