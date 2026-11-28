@@ -99,9 +99,9 @@ it('enables the Incus primitives on app-dev, the role that runs Incus instances,
 
 it('enables the Docker primitives on app-dev, where Processes run as host containers, only once the pinned delivery knows the docker family', function () use ($artifacts): void {
     expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.41.0')['enabled'] ?? null)
-        ->toBe("firewall\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
+        ->toBe("firewall\ngit\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
         ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)
-        ->toBe("docker\nfirewall\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
+        ->toBe("docker\nfirewall\ngit\nhost\nincus\ninstance\npower\nprocess\nproof\nroute\n")
         ->and(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("dns\nhost\n")
         ->and(NodeExecutorInput::intent('14', 'orbit', 'executor-linux-x86_64', [RoleName::Gateway], $artifacts, ['k'], '0.42.0')['enabled'] ?? null)->toBe("proof\n");
 });
