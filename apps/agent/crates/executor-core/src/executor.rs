@@ -836,6 +836,7 @@ mod tests {
         assert!(fenced(Action::InstanceDestroy), "InstanceDestroy is fenced");
         assert!(fenced(Action::InstanceFetchBranch), "InstanceFetchBranch is fenced");
         assert!(fenced(Action::InstanceSyncBase), "InstanceSyncBase is fenced");
+        assert!(fenced(Action::JsonEnsure), "JsonEnsure is fenced");
         assert!(fenced(Action::PosixAclEnsure), "PosixAclEnsure is fenced");
         assert!(fenced(Action::ProcessEnsureState), "ProcessEnsureState is fenced");
         assert!(fenced(Action::ProcessReadInstance), "ProcessReadInstance is fenced");

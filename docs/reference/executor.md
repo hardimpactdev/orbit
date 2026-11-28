@@ -149,7 +149,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
 | `incus.volume.ensure` | One storage volume | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `json.ensure` | Keys of one JSON file | Planned | The JSON merges of `instance.prepare` |
+| `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`) | Built | The `setfacl` calls of `route.publish_site` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
@@ -249,6 +249,7 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
+| `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner` and `walk` `{special_files}` | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (feature `systemd.unit.strict`) also `report`, `final_stop` and an absent `state` | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
@@ -267,6 +268,28 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 It opens the path with `O_PATH | O_NOFOLLOW` and reads owner, group, mode and type from that descriptor, so a link answers `symlink` with the link's own owner, never the file it names.
 
 A plain file opens again for its bytes with `O_NOATIME`, so the read leaves the access time as it was, and must still be the same file by device and inode. The kernel grants `O_NOATIME` to the file's owner or a holder of `CAP_FOWNER`, which the executor has as root. Any other caller fails `file.read_failed`, never a plain open, so a read never writes. It never answers content. A read that fails, such as a folder it cannot enter or a file it cannot open, answers `file.read_failed`, never absent.
+
+`json.ensure` takes `{"path", "owner": {"user", "group", "mode"}, "from_sha256"?, "keys": [{"pointer", "state": "present", "value"} | {"pointer", "state": "absent"}]}` and answers its number of changes, `0` on a repeat. A key is a JSON Pointer (RFC 6901) below the top object, through objects only: `/editor/fontSize`, with `~1` for `/` and `~0` for `~` in a name. An empty pointer, an empty token, a pointer of 128 tokens or more, a key named twice or a key inside another named key is `host.input_invalid`.
+
+Each key set or removed counts one change, and an owner or mode repaired on a file whose keys already hold counts one. A present key that is missing is added at the end of its object, and a missing object on its path is made. A missing file is made as an object when a key must be present; a missing file stays missing when every key is absent.
+
+The file is read by the primitive's own reader, never through a float. Every scalar keeps its exact text, so `1e-400`, a 30-digit integer and `0.10` stay as written, and keys the order does not name keep their text and their order.
+
+A managed value matches when it is the same JSON value: numbers by exact decimal value (`1e2` and `100.0` in the file are `100`), strings by their text, objects in any order. A number in a value the order sets must be an integer the order decoder read exactly, as a 64-bit signed or unsigned integer. The decoder reads a fraction, an exponent, `-0` or a larger integer through a float, which can round the signed text, so such a value refuses `json.number_inexact`.
+
+When anything changes, the file is written again two-space indented with a final line break: only the layout between values changes. Otherwise its bytes stay. Like `file.ensure`, it writes a new file beside the final name with the owner and mode and moves it in place, so an owner or mode repair also writes a new file, never through the old inode. It then reads the file back.
+
+With `from_sha256`, a live file must still hold that digest or already the result, else `owned_revision_conflict`. A missing file holds neither, so a guard refuses it even when every key is absent; unguarded, such an order changes nothing.
+
+These refuse before any write:
+
+- A link or anything but a plain file at the path: `json.ensure_failed`, and nothing behind it changes.
+- A file with more than one hard link: `json.hard_linked`, so no other name's content, owner or mode changes.
+- A file that is not UTF-8 JSON with one object at the top: `json.file_invalid`.
+- A file with a repeated name in an object, or nested deeper than 128: `json.file_invalid`.
+- A key whose path passes a value that is not an object: `json.path_conflict`.
+- A managed number the order decoder may have rounded: `json.number_inexact`.
+- A result that would nest deeper than 128, the depth the reader takes on a repeat: `json.too_deep`.
 
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
 
