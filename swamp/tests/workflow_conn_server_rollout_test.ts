@@ -260,7 +260,7 @@ async function rollout(options: Options) {
         if (options.probe) {
             Deno.mkdirSync(folder + "/home/.config/orbit", { recursive: true });
             Deno.writeTextFileSync(folder + "/home/.config/orbit/conn-canary.json", JSON.stringify({ state_dir: folder, thread_id: "canary" }));
-            Deno.writeTextFileSync(folder + "/server-runtime.json", JSON.stringify({ origin: "http://127.0.0.1:" + port }));
+            Deno.writeTextFileSync(folder + "/server-runtime.json", JSON.stringify({ origin: `http://${options.listen ?? "127.0.0.1"}:${port}` }));
         }
         if (options.resumeWithdrawal) {
             Deno.writeTextFileSync(`${folder}/disabled`, "");
@@ -698,6 +698,10 @@ test("a Linux canary reads its thread as the Conn Server user before keeping the
     assert(!rejected.ok, rejected.output);
     assertEquals(rejected.result.nodes[0].reason, "conn_server.canary_thread_unreadable");
     assertEquals([rejected.result.nodes[0].rolled_back, rejected.linux, rejected.running], [true, "0.4.2", "0.4.2"]);
+    // A unit with --host records that address as its origin, as the agent Node's 10.44.0.17 does.
+    const listening = await rollout({ nodes, probe: "read", args: "--host=127.0.0.2 --port=3773", listen: "127.0.0.2" });
+    assert(listening.ok, listening.output);
+    assertEquals([listening.result.nodes[0].thread_read, listening.linux], [true, "0.5.0"]);
 });
 
 test("an SSH reset during the canary thread read rolls back the updated Mac", async () => {

@@ -8,10 +8,13 @@
 //! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS.
 //! - [`account_ensure`] (`account.ensure`): one local user account and its primary group, or their absence.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
+//! - [`json_ensure`] (`json.ensure`): keys of one JSON file, each present with a value or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
 //! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped.
+//! - [`unit_restart`] (`systemd.unit.restart`) and [`unit_signal`] (`systemd.unit.signal`): one run of one unit, restarted
+//!   or signalled at most once per order.
 //! - [`config_apply`] (`config.apply`): one set of configuration files that share a lock, validated by a fixed validator,
 //!   loaded by a reload or restart, and put back on failure.
 //! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation.
@@ -28,11 +31,13 @@ mod dotenv;
 mod file;
 mod fs;
 mod hostname;
+mod json;
 mod lock;
 mod probe;
 mod read;
 mod trust;
 mod unit;
+mod unit_once;
 
 #[cfg(test)]
 mod conn_tests;
@@ -40,6 +45,8 @@ mod conn_tests;
 mod tests;
 #[cfg(test)]
 mod account_tests;
+#[cfg(test)]
+mod unit_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,16 +58,18 @@ use serde::Deserialize;
 
 pub use account::{account_read, Account};
 pub use account_ensure::account_ensure;
-pub use acl::{acl_ensure, Acl};
+pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
 pub use hostname::hostname_ensure;
+pub use json::json_ensure;
 pub use probe::probe;
 pub use read::{file_read, Read};
 pub use trust::trust_ensure;
-pub use unit::unit_ensure;
+pub use unit::{unit_ensure, unit_ensure_answer, Ensured};
+pub use unit_once::{unit_restart, unit_signal};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
@@ -114,6 +123,14 @@ pub trait System {
     /// The command's standard error when it fails or cannot start.
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String>;
 
+    /// Runs a command as [`System::run`] does, with an empty environment, so nothing the executor inherited reaches it, and a
+    /// time limit in milliseconds. A zero limit is the caller's to refuse: `timeout 0` would wait forever.
+    ///
+    /// # Errors
+    ///
+    /// The command's standard error when it fails or cannot start.
+    fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String>;
+
     /// Runs a command with a time limit, an empty environment and `stdin` on its standard input, and returns how it exited.
     ///
     /// # Errors
@@ -161,6 +178,20 @@ pub trait System {
     fn group(&self, name: &str) -> Result<u32, String> {
         let line = self.run(10, &strings(&["/usr/bin/getent", "group", name]))?;
         line.trim().split(':').nth(2).and_then(|gid| gid.parse().ok()).ok_or_else(|| format!("no group {name}"))
+    }
+
+    /// Every group id a user is in: its primary group and each supplementary group.
+    ///
+    /// # Errors
+    ///
+    /// A message when the user does not exist.
+    fn groups(&self, name: &str) -> Result<Vec<u32>, String> {
+        let line = self.run(10, &strings(&["/usr/bin/getent", "passwd", name]))?;
+        let primary = line.trim().split(':').nth(3).and_then(|gid| gid.parse().ok()).ok_or_else(|| format!("no user {name}"))?;
+        let listed = self.run(10, &strings(&["/usr/bin/getent", "initgroups", name]))?;
+        let mut groups: Vec<u32> = listed.split_whitespace().skip(1).map(str::parse).collect::<Result<_, _>>().map_err(|_| format!("no groups for {name}"))?;
+        groups.push(primary);
+        Ok(groups)
     }
 
     /// Changes the owner of a path without following a final link.
@@ -284,6 +315,17 @@ impl System for NodeSystem {
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         let output = Command::new(TIMEOUT).arg(seconds.to_string()).args(argv).output().map_err(|error| error.to_string())?;
         Ok((output.status.code(), output.stdout))
+    }
+
+    fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
+        let millis = limit.as_millis();
+        let limit = format!("{}.{:03}", millis / 1000, millis % 1000);
+        let output = Command::new(TIMEOUT).env_clear().arg(limit).args(argv).output().map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
     }
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
