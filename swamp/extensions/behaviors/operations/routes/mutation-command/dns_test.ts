@@ -161,3 +161,14 @@ Deno.test("a LAN Route withdrawal drops the requester map it empties, as the Gat
     assertEquals(written.overrides, {});
     assertEquals(written, JSON.parse(fixture.written));
 });
+
+Deno.test("a requester map that the withdrawal and a retired answer leave empty goes, and a non-empty sibling stays", async () => {
+    // The fixture is mergeDns's output for a LAN Route's withdrawal while withdrawRetired removes the same requester's stale
+    // Process answer: the requester the after state still names with no answer leaves no `{}` behind.
+    const fixture = JSON.parse(await Deno.readTextFile(new URL("../../../../../../apps/gateway/tests/Fixtures/PrivateDns/swamp-lan-retired-catalog.json", import.meta.url)));
+    const live = { records: fixture.before.records, catalog: fixture.live_before };
+    const written = JSON.parse(mergeDns(fixture.before, fixture.after, live).catalog);
+
+    assertEquals(written.overrides, { "10.44.0.10": { "kept.example": "192.168.1.5" } });
+    assertEquals(written, JSON.parse(fixture.written));
+});

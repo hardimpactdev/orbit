@@ -1326,6 +1326,9 @@ it('projects a failed withdrawal primitive under main\'s public code, and keeps 
     'leaf removal' => ['leafhome-<node>-0', 'file.ensure_failed', 'route.withdraw_failed'],
     'account read' => ['account-<node>', 'account.read_failed', 'route.withdraw_failed'],
     'guard conflict' => ['guard-<node>', 'owned_revision_conflict', 'owned_revision_conflict'],
+    'Caddyfile lock busy' => ['withdraw-<node>', 'host.lock_busy', 'caddy.publish_busy'],
+    'pool lock invalid' => ['pools-<node>', 'host.lock_invalid', 'route.publish_lock_invalid'],
+    'Caddyfile restore lock failed' => ['caddyback-<node>', 'host.lock_failed', 'route.publish_lock_failed'],
     'absent account' => ['identity-<node>', 'account.absent', 'route.withdraw_failed'],
 ]);
 

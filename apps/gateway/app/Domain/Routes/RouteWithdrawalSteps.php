@@ -150,6 +150,11 @@ final readonly class RouteWithdrawalSteps
      */
     public static function mainCode(string $step, ?string $code): ?string
     {
+        // The publication lock of the Caddy and pool writes, as route.withdraw_site answered it (`crate::lock::exclusive`).
+        $lock = ['host.lock_busy' => 'caddy.publish_busy', 'host.lock_invalid' => 'route.publish_lock_invalid', 'host.lock_failed' => 'route.publish_lock_failed'];
+        if (isset($lock[$code ?? '']) && in_array(explode('-', $step, 2)[0], ['withdraw', 'pools', 'caddyback'], true)) {
+            return $lock[$code];
+        }
         if ($code === null || ! preg_match('/\A(config|file|account|http)\./', $code)) {
             return $code;
         }
@@ -232,6 +237,12 @@ final readonly class RouteWithdrawalSteps
         }
         $read = self::read($run, "caddyread-{$node}");
         if ($read['kind'] === 'link') {
+            // A pool failure puts back the Caddyfile the read found, which a link has no digest of: with pools to converge, the
+            // prior serving state could not be restored, so the withdrawal refuses before it removes the link.
+            if ($withdrawal->pools($node) !== []) {
+                throw new EngineStepRefusal('owned_revision_conflict', "A link is in the place of the Caddyfile on Node {$node}, which a pool failure could not restore.");
+            }
+
             return 'a link in the Caddyfile\'s place, removed before the write';
         }
         if ($read['kind'] !== 'file' || ! in_array($read['sha256'], [RouteDestroyEngineFlow::digest($withdrawal->guard($node), 'caddy'), hash('sha256', $withdrawal->caddy($node))], true)) {

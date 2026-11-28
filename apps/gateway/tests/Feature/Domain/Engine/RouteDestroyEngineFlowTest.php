@@ -146,6 +146,15 @@ it('removes a link in the Caddyfile\'s place without following it, then writes t
         ->and($flow->input(routeDestroyOperation(), 'withdraw-3', $run)['files'][0]['from_sha256'])->toBeNull();
 });
 
+it('refuses before removing a link in the Caddyfile\'s place when a pool failure could not restore the serving state', function (): void {
+    $link = ['state' => 'present', 'type' => 'symlink', 'uid' => 0, 'gid' => 0, 'mode' => '0777'];
+    $run = destroyRun(['caddyread-3' => $link, 'poolread-3-0' => ['state' => 'absent'], 'account-3' => DestroyAccount]);
+
+    expect(fn () => app(RouteDestroyEngineFlow::class)->local(leafAndPoolOperation(), 'guard-3', $run))->toThrow(EngineStepRefusal::class)
+        // Without pools nothing needs restoring: the link goes and the Caddyfile is written unguarded.
+        ->and(app(RouteDestroyEngineFlow::class)->local(routeDestroyOperation(), 'guard-3', destroyRun(['caddyread-3' => $link])))->toContain('a link');
+});
+
 it('leaves a removal the engine cannot reproduce exactly to Swamp', function (array $plan, array $input): void {
     app(RouteDestroyEngineFlow::class)->steps(routeDestroyOperation($plan, $input));
 })->throws(EngineUnsupported::class)->with([

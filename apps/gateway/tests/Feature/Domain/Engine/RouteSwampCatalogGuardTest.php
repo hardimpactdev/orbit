@@ -55,3 +55,10 @@ it('matches the catalog a Swamp LAN-Route withdrawal writes to the Gateway rende
         ->and(RouteFileGuards::catalogDigest(str_replace('"overrides":{}', '"overrides":{"10.44.0.9":{}}', $fixture['written'])))
         ->not->toBe(RouteFileGuards::catalogDigest($fixture['gateway_render']));
 });
+
+it('matches the catalog a Swamp withdrawal writes while it retires a stale answer of the same requester to the Gateway render', function (): void {
+    // mergeDns's output: the requester the withdrawal and withdrawRetired leave empty goes; the other requester's answer stays.
+    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-lan-retired-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
+
+    expect(RouteFileGuards::catalogDigest($fixture['written']))->toBe(RouteFileGuards::catalogDigest($fixture['gateway_render']));
+});

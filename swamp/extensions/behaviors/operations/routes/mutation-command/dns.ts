@@ -116,7 +116,9 @@ function withdrawRetired(
             if (name in keep || left[name] !== address) continue;
             delete left[name];
         }
-        if (Object.keys(left).length === 0 && !(key in wanted)) {
+        // A map left empty answers nothing, even one the desired state names (a withdrawal's after state keeps the requester
+        // with no answer): it goes, as the merge drops it and the Gateway's render omits it.
+        if (Object.keys(left).length === 0) {
             delete result[key];
         } else result[key] = left;
     }
