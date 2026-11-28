@@ -185,13 +185,15 @@ it('removes a link in a file\'s place without following it, then writes the file
         ->and($flow->input(routeDestroyOperation(), 'withdraw-3', $run)['files'][0]['from_sha256'])->toBeNull();
 });
 
-it('refuses before removing a link in the Caddyfile\'s place when a pool failure could not restore the serving state', function (): void {
+it('passes a link in the Caddyfile\'s place with pools to converge, and its unlink step removes it, as on main', function (): void {
     $link = ['state' => 'present', 'type' => 'symlink', 'uid' => 0, 'gid' => 0, 'mode' => '0777'];
     $run = destroyRun(['caddyread-3' => $link, 'poolread-3-0' => ['state' => 'absent'], 'account-3' => DestroyAccount]);
+    $flow = app(RouteDestroyEngineFlow::class);
 
-    expect(fn () => app(RouteDestroyEngineFlow::class)->local(leafAndPoolOperation(), 'guard-3', $run))->toThrow(EngineStepRefusal::class)
-        // Without pools nothing needs restoring: the link goes and the Caddyfile is written unguarded.
-        ->and(app(RouteDestroyEngineFlow::class)->local(routeDestroyOperation(), 'guard-3', destroyRun(['caddyread-3' => $link])))->toContain('a link');
+    expect($flow->local(leafAndPoolOperation(), 'guard-3', $run))->toContain('a link')
+        ->and($flow->needed(leafAndPoolOperation(), 'caddyunlink-3', $run))->toBeTrue()
+        ->and($flow->input(leafAndPoolOperation(), 'caddyunlink-3', $run))->toBe(['state' => 'absent', 'path' => '/etc/caddy/Caddyfile'])
+        ->and($flow->input(leafAndPoolOperation(), 'withdraw-3', $run)['files'][0]['from_sha256'])->toBeNull();
 });
 
 it('refuses any other kind in a DNS file\'s place', function (): void {
@@ -445,8 +447,8 @@ it('puts the captured Caddyfile back only after a pool failed, guarded by the wi
 
     expect($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed, 'caddyread-3' => $read(DestroyBefore)], 0, null)))->toBeTrue()
         ->and($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $done, 'caddyread-3' => $read(DestroyBefore)], 0, null)))->toBeFalse()
-        // A Caddyfile that already lacked the Route (a retry, or a Route never published) is no transition of this withdrawal: it stays.
-        ->and($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed, 'caddyread-3' => $read(DestroyAfter)], 0, null)))->toBeFalse()
+        // As on main, any failed pool convergence restores the captured Caddyfile, whatever the read found before the withdrawal.
+        ->and($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed, 'caddyread-3' => $read(DestroyAfter)], 0, null)))->toBeTrue()
         ->and($flow->input($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed], 0, null))['files'])->toBe([[
             'path' => '/etc/caddy/Caddyfile', 'content' => ['blob' => ['content' => DestroyBefore]], 'from_sha256' => hash('sha256', DestroyAfter),
             'owner' => ['user' => 'root', 'group' => 'caddy', 'mode' => '0640']]])

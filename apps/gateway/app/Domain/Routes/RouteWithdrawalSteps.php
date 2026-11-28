@@ -199,12 +199,8 @@ final readonly class RouteWithdrawalSteps
         $kind = explode('-', $step, 2)[0];
 
         if ($kind === 'caddyback') {
-            // Only a transition this withdrawal made goes back: the Caddyfile its read found as admitted, never one that already
-            // lacked the Route (a retry, or a Route never published), which stays as it is.
-            $node = (int) explode('-', $step)[1];
-
-            return ($run->steps["pools-{$node}"] ?? null)?->status === 'failed'
-                && self::read($run, "caddyread-{$node}")['sha256'] === RouteDestroyEngineFlow::digest($withdrawal->guard($node), 'caddy');
+            // Any failed pool convergence puts the Caddyfile captured at admission back, so the Route keeps serving, as on main.
+            return ($run->steps['pools-'.explode('-', $step)[1]] ?? null)?->status === 'failed';
         }
         if ($kind === 'pools') {
             return self::poolsInput($withdrawal, (int) explode('-', $step)[1], $run)['files'] !== [];
@@ -263,12 +259,6 @@ final readonly class RouteWithdrawalSteps
         }
         $read = self::read($run, "caddyread-{$node}");
         if ($read['kind'] === 'link') {
-            // A pool failure puts back the Caddyfile the read found, which a link has no digest of: with pools to converge, the
-            // prior serving state could not be restored, so the withdrawal refuses before it removes the link.
-            if ($withdrawal->pools($node) !== []) {
-                throw new EngineStepRefusal('owned_revision_conflict', "A link is in the place of the Caddyfile on Node {$node}, which a pool failure could not restore.");
-            }
-
             return 'a link in the Caddyfile\'s place, removed before the write';
         }
         if ($read['kind'] !== 'file' || ! in_array($read['sha256'], [RouteDestroyEngineFlow::digest($withdrawal->guard($node), 'caddy'), hash('sha256', $withdrawal->caddy($node))], true)) {

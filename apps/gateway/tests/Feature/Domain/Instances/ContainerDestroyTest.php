@@ -1224,6 +1224,30 @@ it('refuses a Caddyfile changed outside the clone\'s Routes before any write, as
         ->toThrow(EngineStepRefusal::class, "The Caddyfile on Node {$node} changed outside this Route.");
 });
 
+it('resumes an Operation bound before the composed withdrawal on the actions and inputs main bound it to', function (): void {
+    $clone = destroyClone(destroyDefault());
+    destroyBus();
+    $operation = routeOwningDestroy($clone);
+    $node = $clone->node_id;
+    $flow = app(InstanceDestroyEngineFlow::class);
+    // main's steps: dns-<node> (guarded dns.publish_records), withdraw-<node> (route.withdraw_site), sibling-<node>, release, remove.
+    $bound = static fn (string $name, string $action): OperationEngineStep => (new OperationEngineStep)->forceFill(['name' => $name, 'action' => $action, 'status' => 'sent']);
+    $run = new EngineRun($operation->id, ["dns-{$node}" => $bound("dns-{$node}", 'dns.publish_records'), "withdraw-{$node}" => $bound("withdraw-{$node}", 'route.withdraw_site'),
+        "sibling-{$node}" => $bound("sibling-{$node}", 'route.probe'), 'release' => $bound('release', 'route.release')], 0, null);
+
+    expect($flow->input($operation, "dns-{$node}", $run))->toBe([
+        'records' => ['blob' => ['content' => "b\n"], 'from_sha256' => hash('sha256', "a\nb\n")],
+        'catalog' => ['blob' => ['content' => "{}\n"], 'from_sha256' => hash('sha256', "{\"a\":1}\n")],
+    ])->and($flow->input($operation, "withdraw-{$node}", $run))->toBe([
+        'account' => 'orbit', 'domains' => ['feature.outside.test'], 'leaves' => ['app-instance-'.$clone->id],
+        'php' => [['version' => '8.4', 'user' => null, 'content' => ['blob' => ['content' => "[other]\n"]], 'from' => ['blob' => ['content' => "[feature]\n[other]\n"]]]],
+        'caddy' => ['from_sha256' => hash('sha256', "feature.outside.test {\n}\nother.test {\n}\n"), 'content' => ['blob' => ['content' => "other.test {\n}\n"]]],
+    ])
+        // Its Gateway steps run as before, and a resend repeats the same input.
+        ->and($flow->needed($operation, "dns-{$node}", $run))->toBeTrue()
+        ->and(json_encode($flow->input($operation, "withdraw-{$node}", $run)))->toBe(json_encode($flow->input($operation, "withdraw-{$node}", $run)));
+});
+
 it('keeps the shipped clone removal without a Route as one signed remove step', function (): void {
     $clone = destroyClone(destroyDefault());
     destroyBus();
