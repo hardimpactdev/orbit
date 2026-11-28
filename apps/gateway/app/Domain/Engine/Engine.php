@@ -61,7 +61,9 @@ final readonly class Engine
         // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
         // changes and the paths its tree walk left out as output.
         'file.ensure' => 'applied', 'dotenv.ensure' => 'applied', 'posix.acl.ensure' => 'output', 'ca.trust.ensure' => 'applied',
-        'systemd.unit.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output'];
+        'systemd.unit.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output',
+        // The Incus instance read (ADR 0271 N3) answers the instance or `absent` as output.
+        'incus.instance.read' => 'output'];
 
     public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations) {}
 

@@ -90,6 +90,10 @@ impl System for Server {
         Err(format!("unexpected {argv:?}"))
     }
 
+    fn change(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
+        Err(format!("unexpected {argv:?}"))
+    }
+
     fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         Err(format!("unexpected {argv:?}"))
     }
@@ -444,6 +448,9 @@ fn exec_runs_with_an_empty_environment_and_feeds_standard_input() {
             Path::new("/")
         }
         fn run(&self, _: u32, _: &[String]) -> Result<String, String> {
+            unreachable!()
+        }
+        fn change(&self, _: u32, _: &[String]) -> Result<String, String> {
             unreachable!()
         }
         fn status(&self, _: u32, _: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {

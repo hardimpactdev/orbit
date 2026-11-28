@@ -40,11 +40,27 @@ struct Fake {
     /// What `getent -- <database> <key>` answers, by `<database> <key>`: its exit code and output bytes. A key it does not hold
     /// exits 2.
     getent: RefCell<BTreeMap<String, Answer>>,
+    /// The kernel's host name, the `set_hostname` calls made, and whether the next one fails or is ignored.
+    kernel: RefCell<String>,
+    hostname_sets: std::cell::Cell<usize>,
+    hostname_fault: std::cell::Cell<Option<HostnameFault>>,
+    /// Whether user and group lookups fail, as with no NSS, and the folders synced.
+    lookups_down: std::cell::Cell<bool>,
+    synced: RefCell<Vec<std::path::PathBuf>>,
+}
+
+/// How the fake's next `set_hostname` misbehaves.
+#[derive(Debug, Clone, Copy)]
+enum HostnameFault {
+    /// It fails, as a missing `CAP_SYS_ADMIN` would.
+    Fail,
+    /// It answers success and changes nothing.
+    Ignore,
 }
 
 impl Fake {
     fn new() -> Self {
-        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default() }
+        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default() }
     }
 
     fn put(&mut self, content: &[u8]) -> serde_json::Value {
@@ -166,6 +182,9 @@ impl System for Fake {
             fs::remove_file(&dest).expect("remove the destination");
             fs::hard_link(source, dest).expect("relink");
         }
+        if self.lookups_down.get() {
+            return Err("lookups unavailable".to_owned());
+        }
         Ok(match name {
             "ghost" => return Err("no user ghost".to_owned()),
             "web" => WEB,
@@ -175,6 +194,9 @@ impl System for Fake {
     }
 
     fn group(&self, name: &str) -> Result<u32, String> {
+        if self.lookups_down.get() {
+            return Err("lookups unavailable".to_owned());
+        }
         match name {
             "ghost" => Err("no group ghost".to_owned()),
             "team" => Ok(TEAM),
@@ -201,6 +223,10 @@ impl System for Fake {
         Ok(())
     }
 
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.run(seconds, argv)
+    }
+
     fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         self.ran.borrow_mut().push(argv.to_vec());
         let [program, dashes, database, key] = argv else { return Err("not a getent call".to_owned()) };
@@ -212,6 +238,31 @@ impl System for Fake {
 
     fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
         self.run(u32::try_from(limit.as_secs()).unwrap_or(u32::MAX), argv)
+    }
+
+    fn root_ids(&self) -> (u32, u32) {
+        me()
+    }
+
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.synced.borrow_mut().push(path.to_path_buf());
+        fs::File::open(path)?.sync_all()
+    }
+
+    fn hostname(&self) -> Result<String, String> {
+        Ok(self.kernel.borrow().clone())
+    }
+
+    fn set_hostname(&self, name: &str) -> Result<(), String> {
+        self.hostname_sets.set(self.hostname_sets.get() + 1);
+        match self.hostname_fault.take() {
+            Some(HostnameFault::Fail) => Err("Operation not permitted".to_owned()),
+            Some(HostnameFault::Ignore) => Ok(()),
+            None => {
+                name.clone_into(&mut self.kernel.borrow_mut());
+                Ok(())
+            }
+        }
     }
 
     fn blob(&self, digest: &str) -> Result<Vec<u8>, String> {
@@ -702,6 +753,10 @@ impl System for Late {
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
         *self.reads.borrow_mut() += 1;
         self.fake.run(seconds, argv)
+    }
+
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.fake.change(seconds, argv)
     }
 
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
@@ -1586,6 +1641,10 @@ impl System for Systemd {
         Err("the inheriting runner".to_owned())
     }
 
+    fn change(&self, _seconds: u32, _argv: &[String]) -> Result<String, String> {
+        Err("the changing runner".to_owned())
+    }
+
     fn status(&self, _seconds: u32, _argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         Err("no status".to_owned())
     }
@@ -1747,4 +1806,111 @@ fn unit_restart_and_signal_give_each_call_exactly_the_budget_left_and_never_coun
     let failure = unit_signal(&systemd, &json!({"unit": "web.service", "signal": "SIGHUP", "budget_ms": 1000})).expect_err("late kill");
     assert_eq!(failure.code, "unit.signal_timeout");
     assert_eq!(*systemd.limits.borrow(), [1000, 400].map(Duration::from_millis));
+}
+
+#[test]
+fn hostname_sets_the_kernel_and_the_file_and_a_repeat_answers_zero() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/etc")).expect("etc");
+    let input = json!({"hostname": "copy-7.example.test"});
+    assert_eq!(hostname_ensure(&system, &input), Ok(2));
+    assert_eq!(system.read("/etc/hostname"), b"copy-7.example.test\n");
+    assert_eq!(fs::metadata(system.path("/etc/hostname")).expect("meta").mode() & 0o7777, 0o644);
+    assert_eq!(*system.kernel.borrow(), "copy-7.example.test");
+    assert_eq!(hostname_ensure(&system, &input), Ok(0));
+    assert_eq!(system.hostname_sets.get(), 1, "a repeat sets nothing");
+    assert_eq!(system.ran.borrow().len(), 0, "it runs no command");
+}
+
+#[test]
+fn hostname_changes_only_the_part_that_differs_and_keeps_the_file_owner_and_mode() {
+    let system = Fake::new();
+    system.write("/etc/hostname", b"old\n");
+    *system.kernel.borrow_mut() = "copy".to_owned();
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(1));
+    assert_eq!(system.hostname_sets.get(), 0);
+    assert_eq!(system.read("/etc/hostname"), b"copy\n");
+    assert_eq!(fs::metadata(system.path("/etc/hostname")).expect("meta").mode() & 0o7777, 0o640, "an existing file keeps its mode");
+
+    *system.kernel.borrow_mut() = "drifted".to_owned();
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(1));
+    assert_eq!(system.hostname_sets.get(), 1);
+    assert_eq!(*system.kernel.borrow(), "copy");
+}
+
+#[test]
+fn hostname_refuses_anything_but_an_rfc_1123_name_before_any_change() {
+    let system = Fake::new();
+    system.write("/etc/hostname", b"before\n");
+    let long_label = "a".repeat(64);
+    let long_name = format!("{}.{}", "a".repeat(32), "b".repeat(32));
+    for name in ["", "Copy", "-copy", "copy-", "a..b", "copy.", ".copy", "co py", "co_py", "cöpy", "copy\n", long_label.as_str(), long_name.as_str()] {
+        assert_eq!(hostname_ensure(&system, &json!({"hostname": name})).map_err(|failure| failure.code), Err("host.input_invalid"), "{name:?}");
+    }
+    for input in [json!({}), json!({"hostname": "copy", "file": "/etc/other"}), json!({"hostname": ["copy"]}), json!("copy"), json!(["copy"])] {
+        assert_eq!(hostname_ensure(&system, &input).map_err(|failure| failure.code), Err("host.input_invalid"), "{input}");
+    }
+    assert_eq!(system.read("/etc/hostname"), b"before\n");
+    assert_eq!(system.hostname_sets.get(), 0);
+    let longest = format!("{}.{}", "a".repeat(31), "b".repeat(32));
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": longest})), Ok(2), "64 bytes fit the kernel");
+}
+
+#[test]
+fn hostname_refuses_a_file_that_is_not_plain_before_any_change() {
+    let system = Fake::new();
+    system.write("/etc/elsewhere", b"before\n");
+    std::os::unix::fs::symlink(system.path("/etc/elsewhere"), system.path("/etc/hostname")).expect("link");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})).map_err(|failure| failure.code), Err("hostname.state_ambiguous"));
+    assert!(fs::symlink_metadata(system.path("/etc/hostname")).expect("link").file_type().is_symlink(), "the link stays");
+    assert_eq!(system.read("/etc/elsewhere"), b"before\n");
+    fs::remove_file(system.path("/etc/hostname")).expect("unlink");
+    fs::create_dir(system.path("/etc/hostname")).expect("folder");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})).map_err(|failure| failure.code), Err("hostname.state_ambiguous"));
+    assert_eq!(system.hostname_sets.get(), 0);
+    assert_eq!(*system.kernel.borrow(), "before");
+}
+
+#[test]
+fn hostname_retry_after_a_failed_set_converges_and_counts_only_what_it_changed() {
+    let system = Fake::new();
+    system.write("/etc/hostname", b"before\n");
+    system.hostname_fault.set(Some(HostnameFault::Fail));
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})).map_err(|failure| failure.code), Err("hostname.ensure_failed"));
+    assert_eq!(system.read("/etc/hostname"), b"copy\n");
+    assert_eq!(*system.kernel.borrow(), "before");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(1), "the retry sets only the kernel's name");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(0));
+}
+
+#[test]
+fn hostname_fails_when_the_kernel_reads_back_another_name() {
+    let system = Fake::new();
+    system.write("/etc/hostname", b"copy\n");
+    system.hostname_fault.set(Some(HostnameFault::Ignore));
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})).map_err(|failure| failure.code), Err("hostname.not_converged"));
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(1));
+}
+
+#[test]
+fn hostname_creates_the_file_with_no_name_lookup_and_no_process() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/etc")).expect("etc");
+    system.lookups_down.set(true);
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(2));
+    assert_eq!(system.read("/etc/hostname"), b"copy\n");
+    assert_eq!(fs::metadata(system.path("/etc/hostname")).expect("meta").mode() & 0o7777, 0o644);
+    assert!(system.ran.borrow().is_empty(), "no process runs");
+}
+
+#[test]
+fn hostname_syncs_the_folder_after_a_creation_and_a_replace_and_not_on_a_repeat() {
+    let system = Fake::new();
+    fs::create_dir_all(system.path("/etc")).expect("etc");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "copy"})), Ok(2));
+    assert_eq!(*system.synced.borrow(), [system.path("/etc")], "the creation is synced");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "other"})), Ok(2));
+    assert_eq!(system.synced.borrow().len(), 2, "the replace is synced");
+    assert_eq!(hostname_ensure(&system, &json!({"hostname": "other"})), Ok(0));
+    assert_eq!(system.synced.borrow().len(), 2, "a repeat writes and syncs nothing");
 }

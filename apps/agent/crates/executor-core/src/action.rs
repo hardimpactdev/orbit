@@ -100,6 +100,9 @@ pub enum Action {
     CaTrustEnsure,
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure,
+    /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is
+    /// the Node.
+    HostnameEnsure,
     /// Apply one set of configuration files that share a lock: guard, write, validate, load, and roll back on failure
     /// (ADR 0271 N3). Its target is the Node, so the Node's sets apply one at a time.
     ConfigApply,
@@ -110,6 +113,9 @@ pub enum Action {
     FileRead,
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead,
+    /// Converge one user account and its primary group, present with its uid, gid, home and shell or absent (ADR 0271 N3).
+    /// Its target is the Node.
+    AccountEnsure,
     /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
     GitFetch,
     /// Put one work tree on its branch: checked out, renamed, reset or cleaned (ADR 0271 N3). Its target is the Node.
@@ -127,6 +133,9 @@ pub enum Action {
     /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
     /// is the Node.
     SystemdUnitSignal,
+    /// Read the state, configuration and snapshots of one Incus instance through the Incus API over its unix socket (ADR 0271
+    /// N3). Read-only. Its target is the Node, because the instance may not exist.
+    IncusInstanceRead,
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusAclEnsure,
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
@@ -154,7 +163,7 @@ pub enum TargetKind {
 
 impl Action {
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 54] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -193,6 +202,7 @@ impl Action {
         Self::HttpProbe,
         Self::FileRead,
         Self::AccountRead,
+        Self::AccountEnsure,
         Self::GitFetch,
         Self::GitCheckout,
         Self::GitRefEnsure,
@@ -200,9 +210,11 @@ impl Action {
         Self::IncusInstanceEnsure,
         Self::SystemdUnitRestart,
         Self::SystemdUnitSignal,
+        Self::IncusInstanceRead,
         Self::IncusAclEnsure,
         Self::IncusDeviceEnsure,
         Self::IncusVolumeEnsure,
+        Self::HostnameEnsure,
         Self::ConnSessionIssue,
         Self::ConnProjectEnsure,
         Self::ConnPairingIssue,
@@ -244,17 +256,19 @@ impl Action {
             | Self::HttpProbe
             | Self::FileRead
             | Self::AccountRead
+            | Self::HostnameEnsure
+            | Self::AccountEnsure
             | Self::ConnSessionIssue
             | Self::ConnProjectEnsure
             | Self::ConnPairingIssue => Family::Host,
             Self::GitFetch | Self::GitCheckout | Self::GitRefEnsure | Self::GitWorktreeRead => Family::Git,
-            Self::IncusInstanceEnsure | Self::IncusAclEnsure | Self::IncusDeviceEnsure | Self::IncusVolumeEnsure => Family::Incus,
+            Self::IncusInstanceEnsure | Self::IncusInstanceRead | Self::IncusAclEnsure | Self::IncusDeviceEnsure | Self::IncusVolumeEnsure => Family::Incus,
         }
     }
 
     /// Whether the action changes nothing: it runs outside the journal and the target lock, and a repeat is a fresh read.
     pub fn read_only(self) -> bool {
-        matches!(self, Self::InstanceWorkRead | Self::HttpProbe | Self::FileRead | Self::AccountRead | Self::GitWorktreeRead)
+        matches!(self, Self::InstanceWorkRead | Self::HttpProbe | Self::FileRead | Self::AccountRead | Self::GitWorktreeRead | Self::IncusInstanceRead)
     }
 
     /// Whether the action may act at most once per order, because a repeat would act again: a restart or a signal is no
@@ -297,6 +311,8 @@ impl Action {
             | Self::HttpProbe
             | Self::FileRead
             | Self::AccountRead
+            | Self::HostnameEnsure
+            | Self::AccountEnsure
             | Self::GitFetch
             | Self::GitCheckout
             | Self::GitRefEnsure
@@ -304,6 +320,7 @@ impl Action {
             | Self::IncusInstanceEnsure
             | Self::SystemdUnitRestart
             | Self::SystemdUnitSignal
+            | Self::IncusInstanceRead
             | Self::IncusAclEnsure
             | Self::IncusDeviceEnsure
             | Self::IncusVolumeEnsure
@@ -352,6 +369,8 @@ impl Action {
                 | Self::CaTrustEnsure
                 | Self::SystemdUnitEnsure
                 | Self::ConfigApply
+                | Self::HostnameEnsure
+                | Self::AccountEnsure
                 | Self::GitFetch
                 | Self::GitCheckout
                 | Self::GitRefEnsure
@@ -402,6 +421,7 @@ impl Action {
             Self::HttpProbe => "http.probe",
             Self::FileRead => "file.read",
             Self::AccountRead => "account.read",
+            Self::AccountEnsure => "account.ensure",
             Self::GitFetch => "git.fetch",
             Self::GitCheckout => "git.checkout",
             Self::GitRefEnsure => "git.ref.ensure",
@@ -409,9 +429,11 @@ impl Action {
             Self::IncusInstanceEnsure => "incus.instance.ensure",
             Self::SystemdUnitRestart => "systemd.unit.restart",
             Self::SystemdUnitSignal => "systemd.unit.signal",
+            Self::IncusInstanceRead => "incus.instance.read",
             Self::IncusAclEnsure => "incus.acl.ensure",
             Self::IncusDeviceEnsure => "incus.device.ensure",
             Self::IncusVolumeEnsure => "incus.volume.ensure",
+            Self::HostnameEnsure => "hostname.ensure",
             Self::ConnSessionIssue => "conn.session.issue",
             Self::ConnProjectEnsure => "conn.project.ensure",
             Self::ConnPairingIssue => "conn.pairing.issue",
@@ -467,6 +489,7 @@ impl FromStr for Action {
             "http.probe" => Ok(Self::HttpProbe),
             "file.read" => Ok(Self::FileRead),
             "account.read" => Ok(Self::AccountRead),
+            "account.ensure" => Ok(Self::AccountEnsure),
             "git.fetch" => Ok(Self::GitFetch),
             "git.checkout" => Ok(Self::GitCheckout),
             "git.ref.ensure" => Ok(Self::GitRefEnsure),
@@ -474,9 +497,11 @@ impl FromStr for Action {
             "incus.instance.ensure" => Ok(Self::IncusInstanceEnsure),
             "systemd.unit.restart" => Ok(Self::SystemdUnitRestart),
             "systemd.unit.signal" => Ok(Self::SystemdUnitSignal),
+            "incus.instance.read" => Ok(Self::IncusInstanceRead),
             "incus.acl.ensure" => Ok(Self::IncusAclEnsure),
             "incus.device.ensure" => Ok(Self::IncusDeviceEnsure),
             "incus.volume.ensure" => Ok(Self::IncusVolumeEnsure),
+            "hostname.ensure" => Ok(Self::HostnameEnsure),
             "conn.session.issue" => Ok(Self::ConnSessionIssue),
             "conn.project.ensure" => Ok(Self::ConnProjectEnsure),
             "conn.pairing.issue" => Ok(Self::ConnPairingIssue),
@@ -523,7 +548,7 @@ pub enum Family {
     Instance,
     /// A Process's run state and a Schedule's Node timer (ADR 0271).
     Process,
-    /// Host-resource primitives: files, dotenv keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, Conn Server sessions, projects and pairing links (ADR 0271 N3).
+    /// Host-resource primitives: files, dotenv keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
     /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read (ADR 0271 N3).
     Git,
@@ -618,6 +643,8 @@ mod tests {
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
         assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));
+        assert_eq!("hostname.ensure".parse(), Ok(Action::HostnameEnsure));
+        assert!(Enabled::parse("host\n").expect("valid file").allows(Action::HostnameEnsure));
         assert_eq!("PROOF.NOOP".parse::<Action>(), Err(UnknownActionError));
         // The proof's `unknown_action` order (tools/swamp-proof-guest/executor-order.php) relies on this name staying unknown.
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));
