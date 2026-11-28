@@ -266,10 +266,10 @@ An executor reports `account.read` in its actions from agent 0.37.0, so the Gate
 | --- | --- |
 | `0` | The account and the group already hold the input, including an account another NSS source holds |
 | A count | One per group added or renumbered, account added, field `usermod` changed, and account or group removed |
-| `account.unresolved` | NSS answers no entry for an account or group that `/etc/passwd` or `/etc/group` holds, before a change or at the read-back |
+| `account.unresolved` | NSS answers no entry for an account, group, uid or gid that `/etc/passwd` or `/etc/group` holds, at any lookup up to the read-back |
 | `account.not_local` | An account or group to change whose `/etc/passwd` or `/etc/group` record lacks the name, uid and gid NSS resolves, or an alias of another name |
 | `account.id_change_refused` | An existing account's uid or primary gid, or its group's gid, differs and `allow_id_change` is not `true` |
-| `account.home_exists` | An allowed uid or gid change while the old or new home folder exists, because `usermod` would re-own it |
+| `account.home_exists` | An allowed change of the account's uid or primary gid, also through `groupmod`, while the old or new home folder exists |
 | `account.id_taken` | Another account holds the uid, or another group holds the gid |
 | `account.group_in_use` | A group to renumber or remove that is another account's primary group, in `/etc/passwd` or in NSS's enumeration; or, for removal, that lists another member |
 | `account.group_conflict` | `absent` for an account whose primary group is not `group` |
@@ -285,7 +285,7 @@ It runs only these fixed commands, built in Rust:
 - `userdel -- <user>`, never `--remove`.
 - `groupdel -- <group>` when the group is still there, because `userdel` removes it only by its `USERGROUPS_ENAB` setting.
 
-It manages the home field only. It never makes, fills, re-owns or removes a home folder. Each command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
+Only an account or group that neither NSS nor its local file holds is absent and may be created. It manages the home field only. It never makes, fills, re-owns or removes a home folder. Each command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order. An executor reports it from agent 0.46.0.
 

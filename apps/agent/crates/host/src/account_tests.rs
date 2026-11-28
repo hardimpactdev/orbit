@@ -476,3 +476,68 @@ fn the_node_runs_a_change_command_in_a_clean_environment() {
     let env = system.change(10, &strings(&["/usr/bin/env"])).expect("env runs");
     assert_eq!(env, "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n");
 }
+
+#[test]
+fn account_ensure_refuses_a_gid_only_renumbering_while_the_home_folder_exists() {
+    let db = Db::new();
+    account_ensure(&db, &app()).expect("created");
+    fs::create_dir_all(db.path("/srv/app")).expect("home");
+    db.changed.borrow_mut().clear();
+    // groupmod moves the account's primary gid and leaves the home folder on the old one.
+    let regrouped = with(with(app(), "gid", json!(2003)), "allow_id_change", json!(true));
+    assert_eq!(code(&db, &regrouped), "account.home_exists");
+    assert!(db.changed.borrow().is_empty(), "neither groupmod nor usermod ran");
+}
+
+#[test]
+fn account_ensure_refuses_a_renumbering_that_moves_an_account_without_a_matching_local_record() {
+    // The group is local; the account whose primary group it is lives only in another source.
+    let db = Db::new();
+    db.write("group", &["root:x:0:", "app:x:2001:"]);
+    db.script.borrow_mut().remote.0.push("app:x:2001:2001::/srv/app:/bin/bash".into());
+    let regrouped = with(with(app(), "gid", json!(2003)), "allow_id_change", json!(true));
+    assert_eq!(code(&db, &regrouped), "account.not_local");
+    // A local record with other ids than NSS resolves refuses the same way.
+    let db = Db::new();
+    db.write("group", &["root:x:0:", "app:x:2001:"]);
+    db.write("passwd", &["root:x:0:0:root:/root:/bin/bash", "app:x:2001:2001::/srv/app:/bin/bash"]);
+    let files = (vec!["app:x:2001:2009::/srv/app:/bin/bash".to_owned()], db.lines("group"));
+    let mismatch = LocalMismatch { db, files };
+    assert_eq!(account_ensure(&mismatch, &regrouped).expect_err("mismatch").code, "account.not_local");
+    assert!(mismatch.db.changed.borrow().is_empty(), "neither groupmod nor usermod ran");
+}
+
+#[test]
+fn account_ensure_refuses_an_account_nss_hides_after_the_group_change() {
+    // The account is local with gid 2001 and its group is missing; once groupadd ran, NSS no longer resolves the account.
+    let db = Db::new();
+    db.write("passwd", &["root:x:0:0:root:/root:/bin/bash", "app:x:2001:2001::/srv/app:/bin/sh"]);
+    db.script.borrow_mut().break_after = vec!["app"];
+    assert_eq!(code(&db, &app()), "account.unresolved");
+    assert_eq!(*db.changed.borrow(), [strings(&["/usr/sbin/groupadd", "--gid", "2001", "--", "app"])], "no useradd or usermod ran");
+}
+
+#[test]
+fn account_ensure_reads_back_a_hidden_group_as_unresolved() {
+    // Hidden by gid: the new group stops resolving by its gid once it was added.
+    let db = Db::new();
+    db.script.borrow_mut().break_after = vec!["2001"];
+    assert_eq!(code(&db, &app()), "account.unresolved");
+    // Hidden by name: the account's group, named apart from the account, stops resolving after the shell change.
+    let db = Db::new();
+    let staff = with(app(), "group", json!("staff"));
+    account_ensure(&db, &staff).expect("created");
+    db.script.borrow_mut().break_after = vec!["staff"];
+    assert_eq!(code(&db, &with(staff, "shell", json!("/bin/sh"))), "account.unresolved");
+}
+
+#[test]
+fn account_ensure_takes_a_hidden_uid_or_gid_holder_as_unresolved_never_free() {
+    let db = Db::new();
+    db.write("group", &["root:x:0:", "other:x:2005:"]);
+    db.write("passwd", &["root:x:0:0:root:/root:/bin/bash", "other:x:2006:2005::/srv/other:/bin/sh"]);
+    db.script.borrow_mut().broken = vec!["2005", "2006"];
+    assert_eq!(code(&db, &with(app(), "gid", json!(2005))), "account.unresolved");
+    assert_eq!(code(&db, &with(app(), "uid", json!(2006))), "account.unresolved");
+    assert!(db.changed.borrow().is_empty(), "nothing is created over a holder NSS hides");
+}

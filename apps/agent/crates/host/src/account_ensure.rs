@@ -8,7 +8,7 @@
 
 use serde::Deserialize;
 
-use crate::account::{group_entry, passwd_entry, primaries, uid_owner, user, Entry, Passwd};
+use crate::account::{group_entry, passwd_entry, primaries, uid_owner, Entry, Passwd};
 use crate::{invalid, parse, strings, Failure, System, NAME};
 
 /// Each change command's time limit, in seconds.
@@ -97,7 +97,7 @@ fn present(system: &impl System, input: &Present) -> Result<u32, Failure> {
     }
     changes += u32::from(group != GroupChange::None);
     let uid = want.uid.to_string();
-    if let Some(entry) = passwd_entry(system, &want.user).map_err(failed)? {
+    if let Some(entry) = resolved_user(system, &want.user).map_err(|failure| named(&failure, &want.user))? {
         // `usermod --home` without `--move-home` changes only the field.
         let mut argv = vec!["/usr/sbin/usermod"];
         for (differs, flag, value) in [
@@ -127,13 +127,14 @@ fn present(system: &impl System, input: &Present) -> Result<u32, Failure> {
         }
         changes += 1;
     }
-    match user(system, &want.user).map_err(failed)? {
-        None => return Err(Failure::new("account.unresolved", format!("{}: the read-back does not resolve the account", want.user))),
-        Some(entry) if entry != want => return Err(failed("read-back".to_owned())),
-        Some(_) => {}
-    }
-    if group_entry(system, &want.group).map_err(failed)? != Some((want.group.clone(), want.gid)) {
-        return Err(failed("group read-back".to_owned()));
+    // The read-back: an account or group that NSS hides, by name or by gid, is unresolved, never a mismatch.
+    let unresolved = |what: &str| Failure::new("account.unresolved", format!("{}: the read-back does not resolve the {what}", want.user));
+    let entry = resolved_user(system, &want.user).map_err(|failure| named(&failure, &want.user))?.ok_or_else(|| unresolved("account"))?;
+    let primary = gid_holder(system, entry.gid).map_err(|failure| named(&failure, &want.user))?.ok_or_else(|| unresolved("primary group"))?;
+    let held = resolved_group(system, &want.group).map_err(|failure| named(&failure, &want.user))?.ok_or_else(|| unresolved("group"))?;
+    let read = Entry { user: entry.user, uid: entry.uid, gid: entry.gid, group: primary, home: entry.home, shell: entry.shell };
+    if read != want || held != want.gid {
+        return Err(failed("read-back".to_owned()));
     }
     Ok(changes)
 }
@@ -161,10 +162,10 @@ fn plan(system: &impl System, input: &Present) -> Result<GroupChange, Failure> {
             return Err(refuse("account.group_in_use", "another account's primary group is the group"));
         }
     }
-    if group != GroupChange::None && group_entry(system, &input.gid.to_string()).map_err(failed)?.is_some() {
+    if group != GroupChange::None && gid_holder(system, input.gid).map_err(|failure| named(&failure, &input.user))?.is_some() {
         return Err(refuse("account.id_taken", "another group holds the gid"));
     }
-    let uid_free = || match uid_owner(system, input.uid).map_err(failed)? {
+    let uid_free = || match uid_holder(system, input.uid).map_err(|failure| named(&failure, &input.user))? {
         Some(owner) if owner != input.user => Err(refuse("account.id_taken", "another account holds the uid")),
         _ => Ok(()),
     };
@@ -172,21 +173,20 @@ fn plan(system: &impl System, input: &Present) -> Result<GroupChange, Failure> {
         uid_free()?;
         return Ok(group);
     };
-    // A primary gid that follows its group's renumbering is that change, not the account's.
+    // A primary gid that follows its group's renumbering is allowed with that change; either way the account's gid changes.
     let regid = entry.gid != input.gid && held != Some(entry.gid);
-    if entry.uid != input.uid || regid {
-        if !input.allow_id_change {
-            return Err(refuse("account.id_change_refused", "the account's uid or gid differs"));
-        }
-        // `usermod --uid` and `--gid` re-own the files in the home folder.
-        if [&entry.home, &input.home].iter().any(|home| system.path(home).symlink_metadata().is_ok()) {
-            return Err(refuse("account.home_exists", "a uid or gid change would re-own the home folder"));
-        }
+    let renumbered = entry.uid != input.uid || entry.gid != input.gid;
+    if (entry.uid != input.uid || regid) && !input.allow_id_change {
+        return Err(refuse("account.id_change_refused", "the account's uid or gid differs"));
+    }
+    // `usermod --uid` and `--gid` re-own the files in the home folder, and a `groupmod` leaves them on the old gid.
+    if renumbered && [&entry.home, &input.home].iter().any(|home| system.path(home).symlink_metadata().is_ok()) {
+        return Err(refuse("account.home_exists", "a uid or gid change would re-own the home folder"));
     }
     if entry.uid != input.uid {
         uid_free()?;
     }
-    let differs = entry.uid != input.uid || regid || entry.home != input.home || entry.shell != input.shell;
+    let differs = renumbered || entry.home != input.home || entry.shell != input.shell;
     if differs && local_user(system, &input.user).map_err(failed)? != Some((entry.uid, entry.gid)) {
         return Err(refuse("account.not_local", "the account's /etc/passwd record does not match"));
     }
@@ -203,7 +203,7 @@ fn absent(system: &impl System, input: &Absent) -> Result<u32, Failure> {
         if local_user(system, name).map_err(failed)? != Some((entry.uid, entry.gid)) {
             return Err(refuse("account.not_local", "the account's /etc/passwd record does not match"));
         }
-        if held.is_some_and(|gid| gid != entry.gid) || group_entry(system, &entry.gid.to_string()).map_err(failed)?.is_some_and(|(held, _)| held != group) {
+        if held.is_some_and(|gid| gid != entry.gid) || gid_holder(system, entry.gid).map_err(|failure| named(&failure, name))?.is_some_and(|held| held != group) {
             return Err(refuse("account.group_conflict", "the account's primary group is another one"));
         }
         if runs(system, entry.uid).map_err(failed)? {
@@ -223,7 +223,7 @@ fn absent(system: &impl System, input: &Absent) -> Result<u32, Failure> {
         change(system, &["/usr/sbin/userdel", "--", name]).map_err(failed)?;
     }
     // `userdel` may remove the group itself, by its USERGROUPS_ENAB setting.
-    if held.is_some() && group_entry(system, group).map_err(failed)?.is_some() {
+    if held.is_some() && resolved_group(system, group).map_err(|failure| named(&failure, name))?.is_some() {
         change(system, &["/usr/sbin/groupdel", "--", group]).map_err(failed)?;
     }
     let user_left = resolved_user(system, name).map_err(|failure| named(&failure, name))?.is_some();
@@ -251,6 +251,28 @@ fn resolved_group(system: &impl System, name: &str) -> Result<Option<u32>, Failu
         None if local_group(system, name).map_err(failed)?.is_some() => Err(Failure::new("account.unresolved", "NSS does not resolve the group /etc/group holds")),
         Some((held, _)) if held != name => Err(Failure::new("account.not_local", "the group resolves to another name")),
         held => Ok(held.map(|(_, gid)| gid)),
+    }
+}
+
+/// The name of the group that holds `gid`. NSS answering none while `/etc/group` holds the gid is unresolved, never absence.
+fn gid_holder(system: &impl System, gid: u32) -> Result<Option<String>, Failure> {
+    let failed = |detail: String| Failure::new("account.ensure_failed", detail);
+    match group_entry(system, &gid.to_string()).map_err(failed)? {
+        None if rows(system, "/etc/group").map_err(failed)?.iter().any(|row| row.len() == 4 && row[2].parse() == Ok(gid)) => {
+            Err(Failure::new("account.unresolved", format!("NSS does not resolve gid {gid}, which /etc/group holds")))
+        }
+        held => Ok(held.map(|(name, _)| name)),
+    }
+}
+
+/// The name of the account that holds `uid`, with the same rule as [`gid_holder`] for `/etc/passwd`.
+fn uid_holder(system: &impl System, uid: u32) -> Result<Option<String>, Failure> {
+    let failed = |detail: String| Failure::new("account.ensure_failed", detail);
+    match uid_owner(system, uid).map_err(failed)? {
+        None if rows(system, "/etc/passwd").map_err(failed)?.iter().any(|row| row.len() == 7 && row[2].parse() == Ok(uid)) => {
+            Err(Failure::new("account.unresolved", format!("NSS does not resolve uid {uid}, which /etc/passwd holds")))
+        }
+        held => Ok(held),
     }
 }
 
