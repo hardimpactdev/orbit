@@ -1602,7 +1602,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "orbit-agent"
-version = "0.41.0"
+version = "0.42.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1770,6 +1770,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "crypto_box",
+ "ed25519-dalek",
  "orbit-executor-core",
  "regex",
  "rustix",

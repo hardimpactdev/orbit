@@ -30,7 +30,7 @@ final readonly class NodeExecutorInput
      * The families each role enables. The no-op `proof` and sleep/wake/discard `power` families ship on app-dev; `clone` joins with its slice
      * (`app-prod` gets `power` when ADR 0265 brings sleep to production). A VPN Node places the private DNS records (`dns`). `process`
      * (Process start and stop, Node-timer enable) is on app-dev only; app-prod joins in a later rollout. `host` holds the host-resource
-     * primitives (files, dotenv keys, access lists, trust, units, configuration sets, HTTP probes, the host name) that the Route flows compose
+     * primitives (files, dotenv and JSON keys, access lists, trust, units, configuration sets, HTTP probes, the host name) that the Route flows compose
      * (ADR 0271, Actions that predate the rule), so it goes where Route steps run: app-dev and vpn. `incus` holds the Incus primitives (instances, network
      * ACLs, instance devices, storage volumes) and goes where Incus holds the instances: app-dev.
      * `git` holds the Git primitives (one ref fetched, one work tree's branch, one ref compared and set, one work tree read, one bundle written, one commit graph read) that
@@ -72,7 +72,7 @@ final readonly class NodeExecutorInput
         'docker' => '0.42.0',
         'dns' => '0.18.0',
         'firewall' => '0.16.0',
-        'git' => '0.41.0',
+        'git' => '0.42.0',
         'host' => '0.36.0',
         'incus' => '0.39.0',
         'instance' => '0.19.0',

@@ -227,6 +227,8 @@ actions! {
     /// Read a copy's workspace Git state beyond its baseline (docs/reference/development-containers.md#workspace-work-state).
     /// Read-only: no journal record and no target lock. Its target is the copy.
     InstanceWorkRead = "instance.work_read", Instance, Instance, read_only;
+    /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
+    JsonEnsure = "json.ensure", Host, Node, fenced;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
     /// Converge one host Process, a systemd unit or a Docker container, to running or stopped and
@@ -321,7 +323,7 @@ pub enum Family {
     Instance,
     /// A Process's run state and a Schedule's Node timer (ADR 0271).
     Process,
-    /// Host-resource primitives: files, dotenv keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
+    /// Host-resource primitives: files, dotenv and JSON keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
     /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read, one bundle
     /// written, one commit graph read (ADR 0271 N3).
