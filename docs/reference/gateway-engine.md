@@ -33,8 +33,8 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | Kind | Steps | Primitives |
 | --- | --- | --- |
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | `ensure-0` on the rule's Node | `ufw.ensure_rule` |
-| `route.create` | `csr-<i>`, `sign-<i>`, `site-<node>`, `dns-<i>`, `probe-<i>` | `tls.ensure_csr` (with `tls.csr_input`), `route.publish_site`, `dns.publish_records` |
-| `route.destroy` | `dns-<i>`, `grace`, `withdraw-<node>`, `sibling-<node>` | `dns.publish_records` (with `dns.guarded_records`), `route.withdraw_site` |
+| `route.create` | `csr-<i>`, `sign-<i>`, `site-<node>-<part>`, `dns-<i>-read-<file>`, `dns-<i>`, `probe-<i>` | `tls.ensure_csr` (with `tls.csr_input`), `file.read`, `dotenv.ensure`, `file.ensure`, `config.apply`, `systemd.unit.ensure`, `ca.trust.ensure` |
+| `route.destroy` | `dnsread-<i>-<file>`, `dnsunlink-<i>-<file>`, `dns-<i>`, `grace`, `caddyread-<node>`, `account-<node>`, `poolread-<node>-<k>`, `guard-<node>`, `caddyunlink-<node>`, `withdraw-<node>`, `poll-<node>`, `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`, `sibling-<node>` | `file.read`, `account.read`, `file.ensure`, `config.apply`, `http.probe` |
 | `route.update` | `current`, `csr-<i>`, `sign-<i>`, `site-<node>`, `probe-<i>`, `dns-<i>`, `cutover`, `grace`, `final-<node>`, `withdraw-<node>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `route.publish_site`, `dns.publish_records` (with `dns.guarded_records`), `route.withdraw_site` |
 | `instance.create` | `clone`, `fetch`, `copy_volume`, `prepare`, `start`, `club_key`, `checkout`, `spare`, `t3`, `stop` | `instance.clone`, `instance.fetch_branch`, `instance.copy_volume`, `instance.prepare`, `instance.start`, `instance.club_key`, `instance.checkout`, `instance.spare_volume`, `instance.t3`, `instance.stop` |
 | `instance.destroy` | `dns-<node>`, `withdraw-<node>`, `sibling-<node>`, `release` (a clone with Routes), `remove` | `dns.publish_records`, `route.withdraw_site`, `instance.destroy` |
@@ -48,32 +48,87 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 
 ### route.create
 
-The engine runs the admitted `route_create` plan while preserving Route holds and waiting-create Caddyfile refreshes. Its steps run in this order:
+The engine runs the admitted `route_create` plan as host catalogue primitives that the Gateway composes ([route create](/cli/route/create#proposed-executor-path)). The steps keep the Route holds and the waiting-create Caddyfile refresh. They run in this order:
 
 1. `csr-<i>`: The leaf Node creates its private key once and returns a certificate signing request. The key never leaves the Node.
 2. `sign-<i>`: The Gateway signs the request using `operation:direct:certificate-sign`. It refuses any pending cancellation.
-3. `site-<node>`: `route.publish_site` configures Caddy access, `APP_URL`, symlinks, PHP-FPM pools, leaf certificates, Orbit root trust, and the Caddyfile.
-4. `dns-<i>`: `dns.publish_records` updates changed private DNS records on each VPN Node alongside site publication.
+3. `site-<node>-<part>`: Each Node's part, one step after the other, in the order `route.publish_site` used. The table below lists the parts.
+4. `dns-<i>`: Two `file.read` steps (`dns-<i>-read-records`, `dns-<i>-read-catalog`), then `config.apply` writes the records and the catalog on each VPN Node under its DNS lock, beside the sites.
 5. `probe-<i>`: The Gateway completes a TLS handshake with each serving Node over its WireGuard address, trusting only the Orbit root.
 
-For `csr-<i>`, the Gateway sends the folder, its owner and modes, and the subject. Admission requires `tls.csr_input` in the leaf Node's `features`. Without it, the Route runs on Swamp.
+| Part | Primitive | What it does |
+| --- | --- | --- |
+| `url-<k>` | `dotenv.ensure` | Sets `APP_URL` in the account's `.env` |
+| `link-<k>` | `file.ensure` | Places a release link |
+| `account-<k>`, `accounts` | `account.read`, Gateway check | Reads each account the Node's steps write for, first, then checks every answer |
+| `read-pool-<k>`, `read-caddy` | `file.read` | Reads the digest of a file a write replaces |
+| `pools` | `config.apply` | Writes and tests the PHP-FPM pools |
+| `unit-<k>` | `systemd.unit.ensure` | Enables and starts a pool unit |
+| `reload` | `config.apply` | Reloads the pools |
+| `cert-<i>`, `current-<i>` | `file.ensure` | Places the signed leaf and its version link |
+| `folder-<i>`, `key-<i>`, `copy-<i>`, `copylink-<i>` | `file.ensure` | Places the account's copy of key and leaf |
+| `trust` | `ca.trust.ensure` | Trusts the Orbit root |
+| `caddy` | `config.apply` | Applies the Caddyfile and reloads Caddy |
 
-Probes wait only for site publication because they connect by WireGuard address rather than DNS. A failed step records the chart step name, such as `Install cert, publish site-3`, so the Route receives the same `failed_step` and error code as on Swamp.
+The Gateway renders every file whole and sends each Caddyfile and pool with the digest a `file.read` step recorded just before its write. The records and the catalog take the digest of the files as the sites rendered them at admission, as `route.update` and `route.destroy` guard theirs: a payload that went stale while the create waited for its hold refuses without writing.
 
-Routes that need an Ingress edge, Cluster Router LAN rules, a production `.env`, awake markers, or non-standard access commands or PHP-FPM pools stay on Swamp. Routes targeting Nodes without the executor also stay on Swamp, as do the other Route kinds except `route.destroy` and `route.update`.
+The write replaces what the Node held at the read, as `route.publish_site` did. Its guard refuses only when the file changed between the read and the write. A read that finds a link in the file's place runs that file's unlink step, `file.ensure` absent, which never follows the link; the write then sends no guard. For any other read, the engine marks the unlink step done without an order.
+
+The pool reload rewrites nothing: each file's guard is the digest of the bytes the install left. The Caddyfile and the pools use `/etc/caddy/.orbit-publish.lock`, and the records and the catalog `/run/lock/orbit-dnsmasq.lock`. Each `config.apply` step has its own `recovery_dir` under `/var/lib/orbit/executor/config-recovery`: `pool-install`, `pool-reload`, `caddy` and `dns`. Each input comes from the plan and the recorded reads, so a resend carries the same bytes.
+
+The engine installs the Orbit root only under the one trust anchor `orbit-managed-root-ca.crt`, the file main and Swamp place, so either publisher replaces it. Before any request, `site-<node>-read-trust` reads the anchor and the Gateway step `site-<node>-trustcheck` checks it. An anchor that holds another root refuses there with `route.publish_failed`, because a same-name rotation leaves the new root without the subject-hash link `ca.trust.ensure` requires.
+
+After an Orbit root CA rotation, route.create stays off in `ORBIT_ENGINE_KINDS` until the `ca.trust.ensure` rotation fix, which drops a replaced source's old `.pem` link before the update, is released and pinned and has repaired the subject-hash link on every development Node. Swamp rotating the file alone is not enough. Unrelated roots are never named.
+
+Each account the Node's steps write for is read first, before any request, with `account.read`: the Node's account for the leaf copies and the pools, and each other link owner. Its recorded answer gives the home, the primary group and the canonical name that owns the files, so a retry sends the same bytes. The Gateway step `site-<node>-accounts` then checks the answers. An account NSS does not resolve now refuses there, before anything changed, and the Route records `route.publish_failed`, as `route.publish_site` did.
+
+The publication hold covers every Node of the plan: site and leaf Nodes, and each VPN Node with DNS work. A failed step records main's code for its chart step: `route.publish_failed` for `Install cert, publish site-<node>` and `private_dns.publication_failed` for `Publish private DNS-<i>`. A guard refusal records its chart step's code too, as main maps it.
+
+Admission runs `route.create` on the engine only when all of these hold:
+
+- The Route has no Caddy access rows. Their recursive work stays on Swamp until `posix.acl.ensure` takes `scope: tree` (A4).
+- Each site or leaf Node is an app-dev Node, and each Node with DNS work alone has the vpn role.
+- No target Instance lies outside development, and the intent has no production placement and no `production_control`.
+- Every Node with work reports the `host` family with `account.read` (agent 0.37.0), which also brings `file.read` and the `source_path` input of `file.ensure`.
+- Every leaf Node reports `tls.csr_input`.
+- Every owner name the Gateway records fits the owner pattern of the host primitives, `^[a-z_][a-z0-9_-]{0,31}$`.
+- Each order fits the signer's limit with real 64-hex guards.
+
+The owner names the Gateway records are the Route's account and each other link owner, so a name such as `Orbit` or `Dev.Team` keeps the Route on Swamp. A name NSS answers outside the pattern refuses at `site-<node>-accounts`, before any request.
+
+Any other `route.create` runs on Swamp as a whole. Routes that need an Ingress edge, Cluster Router LAN rules, a production `.env` or awake markers stay on Swamp in any case, as do Routes with other PHP-FPM pools.
 
 ### route.destroy
 
-The engine runs the admitted withdrawal plan (`route_lifecycle.plan`, the plan of `operation-route-removal`) with the Route Nodes held from admission to the terminal state. Its steps run in this order:
+The engine runs the admitted withdrawal plan (`route_lifecycle.plan`, the plan of `operation-route-removal`) from host primitives that the Gateway composes. Every path, lock, owner, validator and unit arrives in the order. Its steps run in this order:
 
-1. `dns-<i>`: `dns.publish_records` writes each VPN Node's records and catalog without the Route. Each file carries the digest of the bytes the Gateway rendered from at admission. Admission requires `dns.guarded_records` in the VPN Node's `features`.
-2. `grace`: The Gateway waits until 31 seconds (TTL 30 s + 1 s) after the last DNS receipt, as Swamp's `route-dns-grace` does. It is a [timed Gateway step](#waits).
-3. `withdraw-<node>`: `route.withdraw_site` writes the Node's Caddyfile and pools without the Route and removes its leaf folders. It writes only over the Caddyfile the Gateway rendered from. A repeat reports `applied: 0`.
-4. `sibling-<node>`: The Gateway completes a TLS handshake with another private Route on that Node, as `route.create`'s probe does. A Node that serves no other Route needs no probe.
+1. `account-<node>`, `identity-<node>`: `account.read` reads the account on each Route Node with a leaf or a pool to change. An absent account refuses before any step changes a file.
+2. `dnsread-<i>-<file>`, `dnsunlink-<i>-<file>`: `file.read` reads the dnsmasq records and the private DNS catalog on each VPN Node. `file.ensure` removes a link that a read found in a file's place.
+   `dns-<i>`: `config.apply` writes both files under the DNS lock `/run/lock/orbit-dnsmasq.lock`. dnsmasq tests the files. Then `dnsmasq` and `orbit-private-dns` restart.
+3. `grace`: The Gateway waits until 31 seconds (TTL 30 s + 1 s) after the last DNS receipt, as Swamp's `route-dns-grace` does. It is a [timed Gateway step](#waits).
+4. The reads and the guard: `caddyread-<node>` and `poolread-<node>-<k>` read the Caddyfile and each PHP-FPM pool with `file.read`. The Gateway's `guard-<node>` checks them. `caddyunlink-<node>` removes a link in the Caddyfile's place.
+5. `withdraw-<node>`: `config.apply` writes the Caddyfile without the Route under the publication lock `/etc/caddy/.orbit-publish.lock`. Caddy validates it and reloads on every run.
+6. `poll-<node>`: `http.probe` reads Caddy's admin API for up to 5 seconds. It succeeds once the API names none of the Route's domains.
+7. `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`: `config.apply` converges each pool under the same lock. Then `file.ensure` removes each leaf folder and its copy in the account's home.
+8. `sibling-<node>`: The Gateway completes a TLS handshake with another private Route on that Node, as `route.create`'s probe does. A Node that serves no other Route needs no probe.
+
+Each read is its step's output, so a retry sends the same guard. A DNS file must still hold the bytes the Gateway rendered from at admission, unless its read already found the desired bytes. A file that another publisher changed after admission refuses with `owned_revision_conflict`, as on main. The Caddyfile guard accepts the render captured at admission and the desired render. Any other digest, a missing Caddyfile or another kind refuses the same way.
+
+The Gateway renders each pool whole, with the gid and home that `account.read` answered, in place of withdraw.rs `merge_pool`. A shared pool must still hold its render at admission or the desired one, in a form a pool writer produces. Each scope's group may be the gid or the group's name, and a merge may leave a blank line after the last scope. The engine renders these forms for at most 8 scopes, and a pool with more runs on Swamp.
+
+Any other content, such as a scope that another writer added, refuses with `owned_revision_conflict`. A shared pool that is absent stays absent. When a pool fails its write, test or reload, `config.apply` puts the pools back. The failure step `caddyback-<node>` then puts back the Caddyfile captured at admission. Its guard is the withdrawal just written. The Route keeps serving, and the Operation fails at `Converge PHP-FPM pools` with main's code.
+
+A link in a file's place is removed without following it, and the file is then written without a guard. When the read found no link, the removal step is done without an order. Any other kind of file refuses.
+
+Each `config.apply` keeps its recovery record in its own folder, `/var/lib/orbit/executor/recovery/operation-<id>/<step>`. The start refuses with `route.publication_held` while another open Route write writes or holds one of its Nodes, the VPN Nodes included (`RouteWriteNodes`).
 
 The grace survives a restart of the consumer, the Gateway or Horizon: the run waits only what is left, never from zero and never less. A redelivered DNS receipt does not move that time. A cancel during the grace ends the Operation `cancelled` without withdrawing. The DNS answers stay withdrawn and the Route is kept, so the same command removes it.
 
-A failed step records the Swamp chart's step name, such as `Withdraw site, remove cert-3`, so the Route keeps the same `failed_step` and error code and the existing removal projection deletes the Route only after every step succeeds. It first moves the Route to `retiring`, as the Swamp `DestroyRouteAction` does, so a secondary web-root Route of an active Instance leaves its target while the Instance keeps its one authoritative Route. `--offline`, a replacement Route, a public Route, a Process proxy, LAN rules, the Ingress edge, Caddy access, link or `APP_URL` writes, a PHP version whose last pool leaves, and orders over the signer's limit stay on Swamp.
+A failed step records the Swamp chart's step name that it is part of. A read, guard, write or poll of Node 3's Caddyfile records `Withdraw site, remove cert-3`. The Route keeps the same `failed_step` and that step's error code. A guard conflict persists `route.withdraw_failed` or `private_dns.publication_failed`, as on main. The existing removal projection deletes the Route only after every step succeeds. It first moves the Route to `retiring`, as the Swamp `DestroyRouteAction` does, so a secondary web-root Route of an active Instance leaves its target while the Instance keeps its one authoritative Route.
+
+Before `route.destroy` goes into `ORBIT_ENGINE_KINDS`, the operator checks the private DNS catalog on each development VPN Node. A catalog in a legacy key order, such as one that an older Swamp withdrawal merged, refuses at `Remove private DNS` on the engine. A Gateway-rendered DNS publish, such as `route.create`'s `dns.publish_records`, normalizes it first. Once a catalog is in the Gateway's form, Swamp's later withdrawals keep a form the guard accepts.
+
+These removals stay on Swamp: `--offline`, a replacement Route, a public Route, a Process proxy, LAN rules, the Ingress edge, Caddy access, link or `APP_URL` writes, and a PHP version whose last pool leaves. A Route Node with a leaf or a pool to change must report `account.read` (agent 0.37.0). A production removal stays on Swamp too: a serving Node without the `app-dev` role, a DNS Node without the `vpn` role, `production_control`, or a production Instance on a serving Node.
 
 
 ### route.update
@@ -298,6 +353,10 @@ Every minute, the reconciler sends an immediate deadline nudge to any unfinished
 A kind that implements `EngineWait` names the time before which a Gateway step must not run, from the steps as recorded. When such a step is ready before that time, the engine marks it sent, keeps the time as its `resend_at_ms`, and schedules its deadline for it. No process sleeps through the wait. The deadline, or the reconciler's nudge if the deadline was lost, runs the step once the time has passed; an earlier event runs nothing. A cancel during the wait sends nothing more, because the step published no order.
 
 `route.destroy` and `route.update` wait their DNS grace this way. A forward retry of `route.update` times it from the receipts of the attempt that committed the cutover.
+
+### Unneeded steps
+
+A kind that implements `EngineSkip` decides, from the results of the steps a Node step waits for, whether that step must run. When the step is ready and not needed, the engine records it done with the output `not needed` and sends no order, so the steps after it go on. `route.destroy` removes a link in a file's place this way only when its read found one.
 
 ### Cancel
 
