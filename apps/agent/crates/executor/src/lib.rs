@@ -459,7 +459,7 @@ fn bounded_output(stdout: String) -> Result<Outcome, usize> {
 }
 
 /// `posix.acl.ensure` of the host family: the paths it changed and the paths a tree walk left out, as JSON in the receipt's
-/// output (`{changes, skipped_mounts, skipped_hard_links, skipped_links, skipped_special_files, skipped_foreign_owner, skipped}`).
+/// output (`{changes, skipped_mounts, skipped_hard_links, skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped}`).
 fn acl_ensure(order: &VerifiedOrder) -> Outcome {
     let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
     orbit_executor_host::acl_ensure(&system, order.input()).map_or_else(

@@ -62,7 +62,7 @@ struct Input {
     mask: MaskRule,
     /// What else the tree walk changes; only with the tree scope.
     #[serde(default)]
-    walk: Walk,
+    walk: Option<Walk>,
     /// The user every changed path must belong to: a path of another owner is left as it is and reported, as `setfacl`
     /// run as that user fails on it. Without it, every path changes.
     #[serde(default)]
@@ -106,8 +106,10 @@ enum Scope {
     Tree,
 }
 
-/// The most skipped paths an answer names; the counts cover every one.
+/// The most skipped paths an answer names, and the most bytes they take once the answer is itself a JSON string in the
+/// receipt, so the receipt stays well under the relay's 65,536 bytes; the counts cover every one.
 const NAMED: usize = 32;
+const NAMED_BYTES: usize = 16_384;
 
 /// What an order changed and what its walk left out, by reason. A caller that needs every path compares the counts to `0`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -124,7 +126,9 @@ pub struct Acl {
     pub skipped_special_files: u32,
     /// Paths of another owner than `owner`, left as they were; a folder's contents are still walked.
     pub skipped_foreign_owner: u32,
-    /// The first skipped paths, in walk order, each with its reason.
+    /// Folders `owner` cannot list and search, whose contents the walk left as they were.
+    pub skipped_inaccessible: u32,
+    /// The first skipped paths, in walk order, each with its reason, as many as fit the byte bound.
     pub skipped: Vec<Skipped>,
 }
 
@@ -152,6 +156,8 @@ pub enum Reason {
     SpecialFile,
     /// Not owned by `owner`.
     ForeignOwner,
+    /// A folder `owner` cannot list and search; it may change, nothing below it is walked.
+    Inaccessible,
 }
 
 impl Acl {
@@ -162,10 +168,46 @@ impl Acl {
             Reason::Link => &mut self.skipped_links,
             Reason::SpecialFile => &mut self.skipped_special_files,
             Reason::ForeignOwner => &mut self.skipped_foreign_owner,
+            Reason::Inaccessible => &mut self.skipped_inaccessible,
         };
         *count = count.saturating_add(1);
-        if self.skipped.len() < NAMED {
-            self.skipped.push(Skipped { path: path.to_string_lossy().into_owned(), reason });
+        let skipped = Skipped { path: path.to_string_lossy().into_owned(), reason };
+        // Escaped twice: once in the answer, once more when the answer is the receipt's output string.
+        let bytes = |skipped: &Skipped| serde_json::to_string(skipped).and_then(|once| serde_json::to_string(&once)).map_or(usize::MAX, |twice| twice.len());
+        let named = self.skipped.iter().map(bytes).fold(0, usize::saturating_add);
+        if self.skipped.len() < NAMED && named.saturating_add(bytes(&skipped)) <= NAMED_BYTES {
+            self.skipped.push(skipped);
+        }
+    }
+}
+
+/// The account an owner guard acts as: its uid and every group it is in.
+struct Account {
+    uid: u32,
+    groups: Vec<u32>,
+}
+
+impl Account {
+    /// Whether the kernel's access check grants the account `need` on a path of `stat` whose access list is `list`.
+    fn may(&self, list: &List, stat: &Stat, need: u16) -> bool {
+        let held = |perm: u16| perm & need == need;
+        if self.uid == stat.st_uid {
+            return list.get(USER_OBJ, UNDEFINED).is_some_and(held);
+        }
+        let mask = list.mask().unwrap_or(7);
+        if let Some(perm) = list.get(USER, self.uid) {
+            return held(perm & mask);
+        }
+        let groups: Vec<u16> = list
+            .0
+            .iter()
+            .filter(|(tag, id, _)| (*tag == GROUP_OBJ && self.groups.contains(&stat.st_gid)) || (*tag == GROUP && self.groups.contains(id)))
+            .map(|(_, _, perm)| perm & mask)
+            .collect();
+        if groups.is_empty() {
+            list.get(OTHER, UNDEFINED).is_some_and(held)
+        } else {
+            groups.into_iter().any(held)
         }
     }
 }
@@ -249,8 +291,8 @@ struct Run<'a, S: System> {
     tree: bool,
     mask: MaskRule,
     walk: Walk,
-    /// The uid every changed path must have.
-    owner: Option<u32>,
+    /// The account every changed path must belong to; the walk enters only what it can list and search.
+    owner: Option<Account>,
     /// The root's file system and mount; the walk never leaves them.
     device: u64,
     mount: u64,
@@ -285,14 +327,20 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     if !absolute(&input.path) || !NAME.is_match(name) || !PERMS.is_match(&input.perms) || input.owner.as_deref().is_some_and(|owner| !NAME.is_match(owner)) {
         return Err(invalid("acl"));
     }
-    if input.scope == Scope::Path && input.walk != Walk::default() {
-        return Err(invalid("acl walk options without the tree scope"));
+    if input.scope == Scope::Path && (input.walk.is_some() || input.owner.is_some() || input.mask == MaskRule::Keep) {
+        return Err(invalid("acl walk, owner or kept mask without the tree scope"));
     }
     let failed = |detail: String| Failure::new("acl.ensure_failed", detail);
     let tree = input.scope == Scope::Tree;
     let (fd, stat) = match open_root(system, &input.path, input.scope).map_err(|error| failed(format!("{}: {error}", input.path)))? {
         Root::Missing if input.optional => return Ok(Acl::default()),
         Root::Missing => return Err(failed(format!("{}: not found", input.path))),
+        // A tree root that is a link is reported, never followed: the caller asked for a tree that is not there.
+        Root::Link if tree => {
+            let mut acl = Acl::default();
+            acl.skip(Reason::Link, std::path::Path::new(&input.path));
+            return Ok(acl);
+        }
         Root::Link => return Ok(Acl::default()),
         Root::Found(fd, stat) => (fd, stat),
     };
@@ -308,7 +356,10 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     }
     // The subject is resolved only once there is a path its entry applies to.
     let subject = if input.user.is_some() { (USER, system.user(name).map_err(failed)?) } else { (GROUP, system.group(name).map_err(failed)?) };
-    let owner = input.owner.as_deref().map(|owner| system.user(owner)).transpose().map_err(failed)?;
+    let owner = match input.owner.as_deref() {
+        Some(owner) => Some(Account { uid: system.user(owner).map_err(failed)?, groups: system.groups(owner).map_err(failed)? }),
+        None => None,
+    };
     let mount = mount_of(&fd, c"").map_err(|error| failed(format!("{}: {error}", input.path)))?;
     let mut run = Run {
         system,
@@ -317,7 +368,7 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
         default: input.default,
         tree,
         mask: input.mask,
-        walk: input.walk,
+        walk: input.walk.unwrap_or_default(),
         owner,
         device: stat.st_dev,
         mount,
@@ -402,9 +453,31 @@ impl<S: System> Run<'_, S> {
     /// The folder `fd` at `name`, then, with the tree scope, every folder and plain file below it, depth first, in name order.
     fn folder(&mut self, fd: &OwnedFd, stat: &Stat, name: &std::path::Path) -> Result<(), String> {
         self.path(fd, stat, name)?;
-        if !self.tree {
+        if !self.tree || !self.may_list(fd, name)? {
             return Ok(());
         }
+        self.entries(fd, name)
+    }
+
+    /// With an owner guard, whether that account can list and search the folder `fd` as it is now, as a walk run as it
+    /// does after it changed the folder; a folder it cannot is reported. Without one, every folder is listed.
+    fn may_list(&mut self, fd: &OwnedFd, name: &std::path::Path) -> Result<bool, String> {
+        let Some(account) = &self.owner else {
+            return Ok(true);
+        };
+        let shown = |error: &dyn std::fmt::Display| format!("{}: {error}", name.display());
+        let now = rustix::fs::fstat(fd).map_err(|error| shown(&error))?;
+        let access = self.system.xattr(fd.as_fd(), ACCESS).map_err(|error| shown(&error))?;
+        let list = access.as_deref().map_or_else(|| Ok(List::from_mode(now.st_mode)), List::decode).map_err(|error| shown(&error))?;
+        if account.may(&list, &now, 5) {
+            return Ok(true);
+        }
+        self.acl.skip(Reason::Inaccessible, name);
+        Ok(false)
+    }
+
+    /// Every folder and file below the listed folder `fd`, depth first, in name order.
+    fn entries(&mut self, fd: &OwnedFd, name: &std::path::Path) -> Result<(), String> {
         let shown = |error: &dyn std::fmt::Display| format!("{}: {error}", name.display());
         let mut children: Vec<CString> = Vec::new();
         let mut entries = Dir::read_from(fd).map_err(|error| shown(&error))?;
@@ -440,8 +513,13 @@ impl<S: System> Run<'_, S> {
                 continue;
             }
             if kind.is_dir() {
-                let below = open(fd, OsStr::from_bytes(child.to_bytes()), &stat, Open::List).map_err(|error| shown(&error))?;
-                self.folder(&below, &stat, &named)?;
+                // The folder changes through a descriptor that needs no permission on it, and is listed only if it may be.
+                let probe = open(fd, OsStr::from_bytes(child.to_bytes()), &stat, Open::Path).map_err(|error| shown(&error))?;
+                self.path(&probe, &stat, &named)?;
+                if self.may_list(&probe, &named)? {
+                    let below = open(fd, OsStr::from_bytes(child.to_bytes()), &stat, Open::List).map_err(|error| shown(&error))?;
+                    self.entries(&below, &named)?;
+                }
             } else {
                 if kind.is_file() && stat.st_nlink > 1 && !self.walk.hard_links {
                     self.acl.skip(Reason::HardLink, &named);
@@ -461,15 +539,18 @@ impl<S: System> Run<'_, S> {
         if self.default && !folder {
             return Ok(());
         }
-        if self.owner.is_some_and(|owner| owner != stat.st_uid) {
+        if self.owner.as_ref().is_some_and(|account| account.uid != stat.st_uid) {
             self.acl.skip(Reason::ForeignOwner, name);
             return Ok(());
         }
         let mode = stat.st_mode;
-        let want = bits(self.perms, mode);
         let attribute = if self.default { DEFAULT } else { ACCESS };
         let access = self.system.xattr(fd.as_fd(), ACCESS).map_err(|error| shown(&error))?;
         let access_list = access.as_deref().map_or_else(|| Ok(List::from_mode(mode)), List::decode).map_err(|error| shown(&error))?;
+        // `X` is search on a folder and where the mode has an execute bit; `setfacl` also takes one in any entry of the
+        // list, the mask included, even where the mask hides it.
+        let executable = self.mask != MaskRule::Widen && access_list.0.iter().any(|(_, _, perm)| perm & 1 != 0);
+        let want = bits(self.perms, if executable { mode | 0o100 } else { mode });
         let prior = if self.default { self.system.xattr(fd.as_fd(), DEFAULT).map_err(|error| shown(&error))? } else { access };
         let list = match (&prior, self.default) {
             (Some(bytes), _) => List::decode(bytes).map_err(|error| shown(&error))?,
@@ -510,10 +591,18 @@ impl<S: System> Run<'_, S> {
         self.changed.push(Changed { fd, attribute, prior, mode });
         let fd = &self.changed.last().expect("just pushed").fd;
         self.system.set_xattr(fd.as_fd(), attribute, Some(&wanted.encode())).map_err(|error| shown(&error))?;
-        // Read back: the list is the one written, and the owner and other bits of the mode are as they were.
+        // An account that is not in the path's group loses setgid when it writes the access list, as the kernel clears it.
+        let setgid = 0o2000;
+        let cleared = !self.default && mode & setgid != 0 && self.owner.as_ref().is_some_and(|account| !account.groups.contains(&stat.st_gid));
+        if cleared {
+            let now = rustix::fs::fstat(fd).map_err(|error| shown(&error))?;
+            chmod(fd.as_fd(), now.st_mode & 0o7777 & !setgid).map_err(|error| shown(&error))?;
+        }
+        let expected = if cleared { mode & !setgid } else { mode };
+        // Read back: the list is the one written, and the owner and other bits of the mode are as expected.
         let held = self.system.xattr(fd.as_fd(), attribute).map_err(|error| shown(&error))?;
         let after = rustix::fs::fstat(fd).map_err(|error| shown(&error))?;
-        if held.as_deref().map(List::decode) != Some(Ok(wanted)) || after.st_mode & 0o7707 != mode & 0o7707 {
+        if held.as_deref().map(List::decode) != Some(Ok(wanted)) || after.st_mode & 0o7707 != expected & 0o7707 {
             return Err(shown(&"read-back"));
         }
         Ok(())
