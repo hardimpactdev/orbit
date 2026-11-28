@@ -12,8 +12,8 @@ use Illuminate\Support\Facades\Schema;
 
 /**
  * The Nodes a Route write changes files on (RouteWriteNodes::of), kept beside its input so the engine bind reads them without
- * the input (ORB-6343). Only an open or timed-out Route write can still fence a bind, so only those rows are filled here; every
- * later save fills its own row (Operation::booted).
+ * the input (ORB-6343). Only an open or failed (timed-out) Route write can still fence a bind, so only those rows are filled
+ * here; every later save fills its own row (Operation::booted).
  */
 return new class extends Migration
 {
@@ -23,7 +23,7 @@ return new class extends Migration
             $table->json('write_nodes')->nullable();
         });
         DB::table('operations')->select(['id', 'input'])->whereIn('kind', RoutePublicationHolds::trackedKinds())
-            ->where(static fn ($query) => $query->whereNotIn('status', OperationStatus::terminalValues())->orWhere('error_code', 'operation.timed_out'))
+            ->whereNotIn('status', [OperationStatus::Succeeded->value, OperationStatus::Cancelled->value])
             ->orderBy('id')->each(static function (object $row): void {
                 $input = json_decode((string) $row->input, true);
                 DB::table('operations')->where('id', $row->id)->update(['write_nodes' => json_encode(RouteWriteNodes::of(is_array($input) ? $input : []))]);

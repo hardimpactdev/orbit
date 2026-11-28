@@ -46,7 +46,7 @@ sequenceDiagram
       %%> `operation:direct:certificate-sign`; the Orbit CA key stays in the Gateway; a pending cancel refuses
       EN->>N: Read the account<br/>account.read · site-node-account-i
       %%> Home, primary group and gid by NSS: the leaf copies and pools are written for it, never a guessed name
-      EN->>N: Install leaves, pools, trust<br/>file.ensure · ca.trust.ensure · site-node-part
+      EN->>N: Install leaves, trust<br/>host steps · site-node-part
       %%> route/engine/create.mmd's site parts for the publish phase, with the phase's early leaves only: certificate, `current` link, the account's key and certificate copies, pools (config.apply `pool-install`, units running, config.apply `pool-reload`), the root's trust
       EN->>N: Read the Caddyfile<br/>file.read · site-node-read-caddy
       %%> Digest, type, owner and mode, never content; a link in its place is removed first without following it (file.ensure absent, run only when the read found a link)
@@ -75,9 +75,9 @@ sequenceDiagram
       opt a lasting site is replaced
         EN->>N: Reload the lasting site<br/>config.apply · withdraw-node-caddy
         %%> After `account.read` (withdraw-node-account): the lasting Caddyfile is both the guard and the desired bytes, so nothing is written and Caddy reloads; a sibling Route that changed it since refuses `owned_revision_conflict`
-        EN->>N: Remove the old leaves<br/>file.ensure absent · withdraw-node-leaf-i
+        EN->>N: Remove old leaves<br/>file.ensure · leaf-i
         %%> Each old leaf's folder and the account's copy, removed whole once Caddy no longer serves them; it never touches the new site
-        EN->>N: Read Caddy without the name<br/>http.probe · withdraw-node-check
+        EN->>N: Read Caddy, old name gone<br/>http.probe · check
         %%> Caddy's admin API on 127.0.0.1:2019 lacks the old name, read again for 5 s at most
         N-->>EN: Old site absent<br/>read back
         EN->>N: Probe a sibling Route<br/>TLS over WireGuard
