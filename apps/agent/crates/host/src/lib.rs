@@ -6,6 +6,7 @@
 //! - [`session_issue`], [`project_ensure`], [`pairing_issue`] (`conn.session.issue`, `conn.project.ensure`,
 //!   `conn.pairing.issue`): one session, one project and one pairing link of a Conn Server.
 //! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS.
+//! - [`account_ensure`] (`account.ensure`): one local user account and its primary group, or their absence.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
@@ -19,6 +20,7 @@
 //! checked by its SHA-256.
 
 mod account;
+mod account_ensure;
 mod acl;
 mod conn;
 mod config;
@@ -36,6 +38,8 @@ mod unit;
 mod conn_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod account_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,6 +50,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use account::{account_read, Account};
+pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use config::config_apply;
@@ -58,6 +63,8 @@ pub use trust::trust_ensure;
 pub use unit::unit_ensure;
 
 const TIMEOUT: &str = "/usr/bin/timeout";
+/// The only variable a change command's environment holds.
+const CLEAN_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// A user or group name.
 pub(crate) static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z_][a-z0-9_-]{0,31}$").expect("a valid pattern"));
@@ -98,6 +105,14 @@ pub trait System {
     ///
     /// A message when the command cannot start.
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String>;
+
+    /// Runs a command that changes the host, with a time limit and a clean environment that holds only a fixed `PATH`, and
+    /// returns its standard output.
+    ///
+    /// # Errors
+    ///
+    /// The command's standard error when it fails or cannot start.
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String>;
 
     /// Runs a command with a time limit, an empty environment and `stdin` on its standard input, and returns how it exited.
     ///
@@ -250,6 +265,15 @@ impl System for NodeSystem {
 
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
         let output = Command::new(TIMEOUT).arg(seconds.to_string()).args(argv).output().map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
+
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        let output = Command::new(TIMEOUT).arg(seconds.to_string()).args(argv).env_clear().env("PATH", CLEAN_PATH).output().map_err(|error| error.to_string())?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         } else {

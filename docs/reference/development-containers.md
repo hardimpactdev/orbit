@@ -237,6 +237,8 @@ Withdrawal does not modify a container or uninstall its shared Conn Server. The 
 
 A Gateway migration changes Node 8's recorded LaunchAgent label from `com.nckrtl.t3-headless` to `com.nckrtl.conn-server`. It leaves other service records and the loaded job itself alone.
 
+A Gateway migration makes Node 1842, the primary `agent` Node, the designated canary in place of Node 45. It clears every other record's `canary` flag and changes no service. It changes nothing when Node 1842 has no record.
+
 Scope `canary` reaches the canary alone. Scope `fleet` reaches the canary first on an ungated release and the eligible followers on a reviewed release. Scope `nodes` reaches one to four IDs in request order; on a reviewed release it can check but not update. An unknown or repeated ID fails validation. Fleet and canary runs require a configured, nonwithdrawn canary (`conn_server.canary_unset`).
 
 ##### Reviewed releases and promotion
