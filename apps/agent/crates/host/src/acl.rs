@@ -128,6 +128,8 @@ pub struct Acl {
     pub skipped_foreign_owner: u32,
     /// Folders `owner` cannot list and search, whose contents the walk left as they were.
     pub skipped_inaccessible: u32,
+    /// Tree roots `owner` cannot reach through their ancestors, which the order left as they were.
+    pub skipped_unreachable: u32,
     /// The first skipped paths, in walk order, each with its reason, as many as fit the byte bound.
     pub skipped: Vec<Skipped>,
 }
@@ -158,6 +160,8 @@ pub enum Reason {
     ForeignOwner,
     /// A folder `owner` cannot list and search; it may change, nothing below it is walked.
     Inaccessible,
+    /// A tree root `owner` cannot reach, because it may not search one of its ancestors; nothing changes.
+    Unreachable,
 }
 
 impl Acl {
@@ -169,6 +173,7 @@ impl Acl {
             Reason::SpecialFile => &mut self.skipped_special_files,
             Reason::ForeignOwner => &mut self.skipped_foreign_owner,
             Reason::Inaccessible => &mut self.skipped_inaccessible,
+            Reason::Unreachable => &mut self.skipped_unreachable,
         };
         *count = count.saturating_add(1);
         let skipped = Skipped { path: path.to_string_lossy().into_owned(), reason };
@@ -332,6 +337,19 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     }
     let failed = |detail: String| Failure::new("acl.ensure_failed", detail);
     let tree = input.scope == Scope::Tree;
+    // A guarded order acts as the account would: a root below an ancestor it may not search is reported and nothing changes,
+    // before the root is opened.
+    let owner = match input.owner.as_deref() {
+        Some(owner) => Some(Account { uid: system.user(owner).map_err(failed)?, groups: system.groups(owner).map_err(failed)? }),
+        None => None,
+    };
+    if let Some(account) = &owner {
+        if !reachable(system, &input.path, account).map_err(|error| failed(format!("{}: {error}", input.path)))? {
+            let mut acl = Acl::default();
+            acl.skip(Reason::Unreachable, std::path::Path::new(&input.path));
+            return Ok(acl);
+        }
+    }
     let (fd, stat) = match open_root(system, &input.path, input.scope).map_err(|error| failed(format!("{}: {error}", input.path)))? {
         Root::Missing if input.optional => return Ok(Acl::default()),
         Root::Missing => return Err(failed(format!("{}: not found", input.path))),
@@ -356,10 +374,6 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     }
     // The subject is resolved only once there is a path its entry applies to.
     let subject = if input.user.is_some() { (USER, system.user(name).map_err(failed)?) } else { (GROUP, system.group(name).map_err(failed)?) };
-    let owner = match input.owner.as_deref() {
-        Some(owner) => Some(Account { uid: system.user(owner).map_err(failed)?, groups: system.groups(owner).map_err(failed)? }),
-        None => None,
-    };
     let mount = mount_of(&fd, c"").map_err(|error| failed(format!("{}: {error}", input.path)))?;
     let mut run = Run {
         system,
@@ -384,6 +398,32 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
         }
         Err(detail) => Err(failed(run.restore(detail))),
     }
+}
+
+/// Whether `account` may search the system root and every ancestor of `path`, each opened without following a link,
+/// by its mode and access list.
+fn reachable(system: &impl System, path: &str, account: &Account) -> std::io::Result<bool> {
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut at = rustix::fs::open(system.root(), flags, Mode::empty())?;
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let (_, ancestors) = parts.split_last().ok_or_else(|| std::io::Error::other("no path"))?;
+    for part in std::iter::once(None).chain(ancestors.iter().map(Some)) {
+        if let Some(part) = part {
+            at = match rustix::fs::openat(&at, *part, flags, Mode::empty()) {
+                Ok(next) => next,
+                // A missing ancestor or a link among them is the root's own answer, as the order opens it.
+                Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => return Ok(true),
+                Err(error) => return Err(error.into()),
+            };
+        }
+        let stat = rustix::fs::fstat(&at)?;
+        let access = system.xattr(at.as_fd(), ACCESS)?;
+        let list = access.as_deref().map_or_else(|| Ok(List::from_mode(stat.st_mode)), List::decode).map_err(std::io::Error::other)?;
+        if !account.may(&list, &stat, 1) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The root as the walk from `/` found it.
@@ -469,7 +509,8 @@ impl<S: System> Run<'_, S> {
         let now = rustix::fs::fstat(fd).map_err(|error| shown(&error))?;
         let access = self.system.xattr(fd.as_fd(), ACCESS).map_err(|error| shown(&error))?;
         let list = access.as_deref().map_or_else(|| Ok(List::from_mode(now.st_mode)), List::decode).map_err(|error| shown(&error))?;
-        if account.may(&list, &now, 5) {
+        // Listing needs read and each name below needs search, each checked on its own as the kernel does.
+        if account.may(&list, &now, 4) && account.may(&list, &now, 1) {
             return Ok(true);
         }
         self.acl.skip(Reason::Inaccessible, name);

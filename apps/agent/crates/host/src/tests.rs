@@ -198,7 +198,7 @@ impl System for Fake {
     fn groups(&self, name: &str) -> Result<Vec<u32>, String> {
         match name {
             "ghost" => Err("no user ghost".to_owned()),
-            "other" => Ok(vec![TEAM]),
+            "other" => Ok(vec![TEAM, STAFF]),
             _ => Ok(self.own_groups.borrow().clone().unwrap_or_else(|| vec![me().1])),
         }
     }
@@ -1129,6 +1129,8 @@ fn file_read_leaves_the_access_time_as_it_was() {
 const WEB: u32 = 40_001;
 const OTHER_USER: u32 = 40_002;
 const TEAM: u32 = 40_003;
+/// A second group of the `other` account.
+const STAFF: u32 = 40_004;
 const NONE: u32 = u32::MAX;
 
 /// A path's list as `(tag, id, perm)`, read straight from its attribute: `None` when it has none.
@@ -1457,6 +1459,7 @@ fn acl_ensure_owner_guard_leaves_and_reports_foreign_paths_but_walks_their_folde
     let fake = Fake::new();
     let paths = app_tree(&fake);
     // Every path belongs to the test's user: `other` owns none of them, `app` all of them.
+    reachable_root(&fake);
     let foreign = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "owner": "other"});
     let before = snapshot(&fake, &paths);
     let held = acl_ensure(&fake, &foreign).expect("applied");
@@ -1529,6 +1532,7 @@ fn acl_ensure_owner_guard_walks_only_what_the_account_can_list_and_search() {
     for folder in ["/srv/app/closed", "/srv/app/search-only"] {
         fs::set_permissions(fake.path(folder), fs::Permissions::from_mode(0o700)).expect("mode 0700");
     }
+    reachable_root(&fake);
     let foreign = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "other"});
     let held = acl_ensure(&fake, &foreign).expect("applied");
     assert_eq!((held.changes, held.skipped_inaccessible), (0, 2), "0700 is closed to another account; 0755 folders are walked");
@@ -1624,6 +1628,64 @@ fn acl_ensure_refuses_tree_only_fields_on_one_path() {
         assert_eq!(acl_ensure(&fake, &input).expect_err("tree only").code, "host.input_invalid", "{extra}");
     }
     assert_eq!(changes(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "--x", "mask": "recalculate"}))), 1, "passage stays");
+}
+
+/// Opens the scratch root and `/srv` to every account, as `/` and `/srv` are on a Node.
+fn reachable_root(fake: &Fake) {
+    for folder in [fake.root().to_path_buf(), fake.path("/srv")] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).expect("mode 0755");
+    }
+}
+
+#[test]
+fn acl_ensure_owner_guard_reports_a_root_the_account_cannot_search_to_and_changes_nothing() {
+    let fake = Fake::new();
+    let paths = app_tree(&fake);
+    reachable_root(&fake);
+    let before = snapshot(&fake, &paths);
+    // `/srv` is the account's own and 0600: no search, so no path below it is reachable.
+    fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o600)).expect("mode 0600");
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "app"});
+    let unreachable = Acl { skipped_unreachable: 1, skipped: vec![Skipped { path: "/srv/app".to_owned(), reason: Reason::Unreachable }], ..Acl::default() };
+    assert_eq!(acl_ensure(&fake, &input), Ok(unreachable));
+    fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o755)).expect("mode 0755");
+    assert_eq!(snapshot(&fake, &paths), before, "nothing changed");
+    // Search granted to another account by a named entry counts, and the mask cuts it.
+    let foreign = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "other"});
+    fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    put(&fake, "/srv", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 1), (4, NONE, 0), (0x10, NONE, 0), (0x20, NONE, 0)]);
+    let cut = acl_ensure(&fake, &foreign).expect("answered");
+    assert_eq!((cut.changes, cut.skipped_unreachable), (0, 1), "the mask cuts the named entry's search");
+    put(&fake, "/srv", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 1), (4, NONE, 0), (0x10, NONE, 1), (0x20, NONE, 0)]);
+    let held = acl_ensure(&fake, &foreign).expect("answered");
+    assert_eq!((held.skipped_unreachable, held.skipped_foreign_owner), (0, 6), "the root is reached and walked");
+    // A missing root below a reachable folder keeps its own answer.
+    let missing = json!({"path": "/srv/app/gone/deeper", "user": "web", "perms": "r-X", "scope": "tree", "owner": "other", "optional": true});
+    assert_eq!(acl_ensure(&fake, &missing), Ok(Acl::default()));
+    // Without the guard the privileged order is not bound by the account.
+    fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    assert_eq!(changes(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"}))), 6);
+}
+
+#[test]
+fn acl_ensure_owner_guard_checks_listing_and_search_each_through_any_group() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    reachable_root(&fake);
+    // A folder another account reads through one group and searches through another, never both through one entry.
+    fs::create_dir(fake.path("/srv/app/split")).expect("folder");
+    fs::write(fake.path("/srv/app/split/inside"), "x").expect("file");
+    fs::set_permissions(fake.path("/srv/app/split"), fs::Permissions::from_mode(0o700)).expect("mode");
+    put(&fake, "/srv/app/split", acl::ACCESS, &[(1, NONE, 7), (4, NONE, 0), (8, TEAM, 4), (8, STAFF, 1), (0x10, NONE, 5), (0x20, NONE, 0)]);
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "other"});
+    let held = acl_ensure(&fake, &input).expect("applied");
+    assert_eq!(held.skipped_inaccessible, 0, "read and search come from different groups");
+    assert!(held.skipped.iter().any(|skipped| skipped.path == "/srv/app/split/inside"), "the walk listed the folder");
+    // A mask without search closes it.
+    put(&fake, "/srv/app/split", acl::ACCESS, &[(1, NONE, 7), (4, NONE, 0), (8, TEAM, 4), (8, STAFF, 1), (0x10, NONE, 4), (0x20, NONE, 0)]);
+    let held = acl_ensure(&fake, &input).expect("applied");
+    assert_eq!(held.skipped_inaccessible, 1);
+    assert!(held.skipped.iter().any(|skipped| (skipped.path.as_str(), skipped.reason) == ("/srv/app/split", Reason::Inaccessible)));
 }
 
 #[test]
