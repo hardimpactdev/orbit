@@ -7,7 +7,6 @@ namespace App\Domain\Instances;
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
-use App\Domain\Engine\EngineStepRetired;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Hibernation\RuntimeHibernation;
@@ -42,10 +41,10 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
 
     private const string Release = 'release';
 
-    /** The actions main bound a clone's Route steps to, which an Operation bound before this release still names: never sent again. */
-    private const string LegacyDns = 'dns.publish_records';
+    /** The actions main bound a clone's Route steps to, which an Operation bound before this release still names (Engine::RetiredActions). */
+    public const string LegacyDns = 'dns.publish_records';
 
-    private const string LegacyWithdraw = 'route.withdraw_site';
+    public const string LegacyWithdraw = 'route.withdraw_site';
 
     public function __construct(private DevelopmentInstanceDestroyProjection $projection, private RouteDestroyEngineFlow $routes) {}
 
@@ -74,12 +73,6 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
     {
         if ($step === self::Remove) {
             return Arr::only(self::container($operation), ['project', 'name', 'pool', 'acl', 'inner_volume']);
-        }
-
-        // An Operation bound before the composed withdrawal still names main's actions for `dns-<node>` and `withdraw-<node>`: they are
-        // never sent again. The step fails as main's failed withdrawal does, and the Route stays; the destroy can run again.
-        if (in_array(($run->steps[$step] ?? null)?->action, [self::LegacyDns, self::LegacyWithdraw], true)) {
-            throw new EngineStepRetired('route.withdrawal_failed', "Step [{$step}] is bound to an action this release no longer sends; run the destroy again.");
         }
 
         return RouteWithdrawalSteps::input(self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal."), $step, $run);

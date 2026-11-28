@@ -1257,28 +1257,41 @@ it('fails an Operation bound before the composed withdrawal as main fails a with
     OperationEngineStep::query()->insert([$old("dns-{$node}", 'dns.publish_records', [], (string) $node), $old("withdraw-{$node}", 'route.withdraw_site', ["dns-{$node}"], (string) $node),
         $old("sibling-{$node}", 'route.probe', ["withdraw-{$node}"], 'gateway'), $old('release', 'route.release', ["dns-{$node}", "sibling-{$node}"], 'gateway')]);
     (clone $rows)->where('name', 'remove')->update(['after' => json_encode(['release'])]);
-    if ($state === 'already sent') {
-        // Published by the release before: its receipt is outstanding, and the deadline asks for a resend.
-        $now = Engine::nowMs();
-        (clone $rows)->where('name', "dns-{$node}")->update(['status' => 'sent', 'sends' => 1, 'first_sent_ms' => $now - 40_000,
-            'first_order_expires_ms' => $now + 600_000, 'resend_at_ms' => $now - 1_000]);
-    }
+    $now = Engine::nowMs();
+    $published = static fn (string $name, int $expires): int => (clone $rows)->where('name', $name)->update(['status' => 'sent', 'sends' => 1,
+        'first_sent_ms' => $now - 40_000, 'first_order_expires_ms' => $expires, 'resend_at_ms' => $now - 1_000]);
     $engine = app(Engine::class);
+    match ($state) {
+        // Published by the release before: its receipt is outstanding, and the deadline asks for a resend.
+        'already sent' => $published("dns-{$node}", $now + 600_000),
+        // Its DNS step done, the withdrawal published before the deploy: its applied receipt arrives before any retry.
+        'receipt before retry' => [(clone $rows)->where('name', "dns-{$node}")->update(['status' => 'done', 'sends' => 1, 'done_ms' => $now - 50_000]),
+            $published("withdraw-{$node}", $now + 600_000)],
+        // Published so long ago that a resend would fall outside the Node journal's replay window.
+        'outside the replay window' => $published("dns-{$node}", $now - 10 * 86_400_000),
+        default => null,
+    };
+    if ($state === 'receipt before retry') {
+        $engine->onReceipt(['node' => $node, 'line' => ['action' => 'route.withdraw_site', 'target' => (string) $node,
+            'operation' => $operation->id.":withdraw-{$node}", 'status' => 'applied', 'changes' => 3]]);
+    }
     $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $this->travel(31)->seconds();
+    $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
     $this->travel(31)->seconds();
     $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
 
     $operation->refresh();
-    expect(array_intersect(array_column($sent, 'action'), ['dns.publish_records', 'route.withdraw_site']))->toBe([])
-        ->and((clone $rows)->where('name', "dns-{$node}")->value('error_code'))->toBe('route.withdrawal_failed')
-        ->and((clone $rows)->where('name', "withdraw-{$node}")->value('status'))->toBe('pending')
+    expect(array_intersect(array_column($sent, 'action'), ['dns.publish_records', 'route.withdraw_site', 'instance.destroy']))->toBe([])
+        ->and((clone $rows)->whereIn('action', ['dns.publish_records', 'route.withdraw_site'])->pluck('error_code')->unique()->all())->toBe(['route.withdrawal_failed'])
+        ->and((clone $rows)->where('name', 'remove')->value('status'))->toBe('pending')
         ->and($operation->status)->toBe(OperationStatus::Failed)
         ->and($operation->error_code)->toBe('route.withdrawal_failed')
         ->and($operation->result)->toMatchArray(['removed' => false, 'failed_step' => 'Withdraw the Route', 'withdrawal_error_code' => 'route.withdrawal_failed'])
         // The Route and the clone stay; a fresh admission takes the composed steps.
         ->and(Route::query()->find($route->id))->not->toBeNull()
         ->and(Instance::query()->find($clone->id))->not->toBeNull();
-})->with(['pending', 'already sent']);
+})->with(['pending', 'already sent', 'receipt before retry', 'outside the replay window']);
 
 it('keeps the shipped clone removal without a Route as one signed remove step', function (): void {
     $clone = destroyClone(destroyDefault());

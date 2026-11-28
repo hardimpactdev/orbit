@@ -56,6 +56,14 @@ final readonly class Engine
         RouteUpdateEngineFlow::Kind];
 
     /**
+     * Actions a kind no longer sends, with the code a step bound to one ends with: an Operation bound before the release that retired
+     * them still names them. [advance] fails such a step first, whatever its receipt, deadline or retry, so it never unlocks a later
+     * step, signs or publishes; the Operation then ends as that step's failure.
+     */
+    private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
+        InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed']];
+
+    /**
      * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
      * other success status is not its result.
      */
@@ -308,6 +316,12 @@ final readonly class Engine
             }
             $now = self::nowMs();
             $steps = self::steps($operationId, lock: true);
+            foreach ($steps as $step) {
+                $retired = self::RetiredActions[$operation->kind][$step->action] ?? null;
+                if ($retired !== null && ($step->status !== 'failed' || $step->error_code !== $retired)) {
+                    $step->update(['status' => 'failed', 'done_ms' => $step->done_ms ?? $now, 'resend_at_ms' => null, 'error_code' => $retired]);
+                }
+            }
             $definition = $this->kinds->definition($operation->kind);
             // A waiting Gateway step's time, from the steps as recorded now: null when it may run at once.
             $until = static fn (OperationEngineStep $step): ?int => $step->node_id === 0 && $definition instanceof EngineWait
@@ -581,10 +595,6 @@ final readonly class Engine
     {
         try {
             $input = $definition->input($operation, $step->name, $run);
-        } catch (EngineStepRetired $retired) {
-            // Nothing is signed or published for a retired action, also when an earlier release already sent the step.
-            return DB::transaction(static fn (): bool => OperationEngineStep::query()->whereKey($step->id)->where('status', 'sent')
-                ->where('sends', $step->sends)->update(['status' => 'failed', 'done_ms' => self::nowMs(), 'error_code' => $retired->errorCode]) > 0);
         } catch (Throwable $exception) {
             report($exception);
 
