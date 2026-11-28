@@ -96,6 +96,10 @@ pub struct Executor<R> {
     runner: R,
     nonces: Mutex<HashMap<Nonce, SeenNonce>>,
     done: Mutex<HashMap<DoneKey, Finished>>,
+    /// The results of once-per-order actions whose `done` record failed: a resend gets one instead of acting again.
+    unsettled: Mutex<HashMap<DoneKey, Outcome>>,
+    #[cfg(test)]
+    fail_done: std::sync::atomic::AtomicBool,
     targets: Mutex<HashMap<TargetId, Arc<Mutex<()>>>>,
     clock: fn() -> u64,
 }
@@ -241,6 +245,9 @@ impl<R: Run> Executor<R> {
             runner,
             nonces: Mutex::new(nonces),
             done: Mutex::new(done),
+            unsettled: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            fail_done: std::sync::atomic::AtomicBool::new(false),
             targets: Mutex::new(HashMap::new()),
             clock,
         };
@@ -372,6 +379,13 @@ impl<R: Run> Executor<R> {
             return Ok(reply(&key, finished.outcome, Source::Stored));
         }
         let now_ms = (self.clock)().max(now_ms);
+        // A once-per-order action ran for this step, but its `done` record failed: settle that result, never run again.
+        let unsettled = self.unsettled.lock().expect("unsettled map lock poisoned").get(&key).cloned();
+        if let Some(outcome) = unsettled {
+            self.finish(order.nonce(), &key, &outcome, now_ms).map_err(|_| StateRefusal::JournalWrite)?;
+            self.unsettled.lock().expect("unsettled map lock poisoned").remove(&key);
+            return Ok(reply(&key, outcome, Source::Stored));
+        }
         if now_ms >= order.expires_ms() {
             let outcome = Outcome::failed(ORDER_EXPIRED);
             let _ = self.finish(order.nonce(), &key, &outcome, now_ms);
@@ -384,24 +398,27 @@ impl<R: Run> Executor<R> {
             power_check: order.power_check(),
             input: order.input().clone(),
         };
-        self.journal
-            .append(&open)
-            .map_err(|_| StateRefusal::JournalWrite)?;
+        // A once-per-order action's open record is on disk before it acts, so a recovery after a power loss finds it.
+        let opened = if key.action.once_per_order() { self.journal.append_synced(&open) } else { self.journal.append(&open) };
+        opened.map_err(|_| StateRefusal::JournalWrite)?;
         let outcome = self.runner.run_noted(order, &|note| self.note(order, note));
         // The action ran; a lost done record only means a repeat runs it again after a crash, which every
         // action allows, so the result still goes back.
         let written = self.finish(order.nonce(), &key, &outcome, now_ms);
+        if written.is_err() && key.action.once_per_order() {
+            self.unsettled.lock().expect("unsettled map lock poisoned").insert(key.clone(), outcome.clone());
+        }
         if key.action.receipt_fenced() {
             written.map_err(|_| StateRefusal::JournalWrite)?;
         }
         Ok(reply(&key, outcome, Source::Ran))
     }
 
-    /// Journals the note of an order that is running.
+    /// Journals the note of an order that is running, synced to disk before it returns: the action acts only after it.
     fn note(&self, order: &VerifiedOrder, note: &serde_json::Value) -> Result<(), String> {
         let key = DoneKey { operation: order.operation().clone(), action: order.action(), target: order.target().clone() };
         self.journal
-            .append(&Record::Note { nonce: order.nonce(), key, note: note.clone() })
+            .append_synced(&Record::Note { nonce: order.nonce(), key, note: note.clone() })
             .map_err(|error| error.to_string())
     }
 
@@ -426,6 +443,10 @@ impl<R: Run> Executor<R> {
             outcome: outcome.clone(),
             at_ms: now_ms,
         };
+        #[cfg(test)]
+        if self.fail_done.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(JournalError::WriterGone);
+        }
         let written = self.journal.append(&record);
         if !outcome.ends_operation(key.action) || (key.action.receipt_fenced() && written.is_err()) {
             return written;
@@ -1031,6 +1052,89 @@ mod tests {
             .collect();
         expected.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(found, expected, "each recovered order reads its own note, and no other");
+    }
+
+    fn restart_order(nonce: &str, operation: &str) -> VerifiedOrder {
+        let mut p = payload();
+        p["action"] = "docker.container.restart".into();
+        p["target"] = "7".into();
+        p["nonce"] = nonce.into();
+        p["operation"] = operation.into();
+        p["input"] = serde_json::json!({"name": "web-1", "timeout_seconds": 5});
+        let keys = pinned(1);
+        let enabled = Enabled::parse("docker").expect("valid");
+        let node: NodeId = "7".parse().expect("id");
+        check(&sign(1, &p), &Checks { keys: &keys, enabled: &enabled, node: &node }, NOW).expect("valid order")
+    }
+
+    /// One restart run: whether it was recovered, the note it found, and whether its own note was on disk.
+    type RestartRun = (bool, Option<serde_json::Value>, bool);
+
+    /// A restart: what each run found, and whether its note was in the journal file once `note` returned.
+    #[derive(Debug, Default)]
+    struct Restarting {
+        path: std::path::PathBuf,
+        runs: Arc<std::sync::Mutex<Vec<RestartRun>>>,
+    }
+
+    impl Run for Restarting {
+        fn run(&self, _order: &VerifiedOrder) -> Outcome {
+            Outcome::failed("no journal")
+        }
+        fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+            let mut on_disk = false;
+            if order.note().is_none() && !order.is_recovered() {
+                note(&serde_json::json!({"id": "abc", "started_at": "2026-11-28T10:00:00Z"})).expect("synced");
+                on_disk = std::fs::read_to_string(&self.path).expect("journal").contains(r#""record":"note""#);
+            }
+            self.runs.lock().expect("runs").push((order.is_recovered(), order.note().cloned(), on_disk));
+            Outcome::Output { stdout: r#"{"restarted":"now"}"#.to_owned() }
+        }
+    }
+
+    #[test]
+    fn a_restart_note_is_on_disk_before_it_acts_and_a_recovery_without_one_is_marked_recovered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("j");
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let (executor, _) = Executor::start(&path, Restarting { path: path.clone(), runs: Arc::clone(&runs) }, || NOW, |_| {}).expect("start");
+            executor.handle(&restart_order(N1, "3746:restart"), NOW).expect("runs");
+        }
+        assert_eq!(runs.lock().expect("runs").as_slice(), [(false, None, true)]);
+        // An open record whose note never reached the journal: the recovery is marked, so the primitive never restarts.
+        let open = restart_order(N2, "3746:other");
+        let record = Record::Open {
+            nonce: open.nonce(),
+            key: DoneKey { operation: open.operation().clone(), action: open.action(), target: open.target().clone() },
+            expires_ms: open.expires_ms(),
+            power_check: crate::order::PowerCheck::Default,
+            input: open.input().clone(),
+        };
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&record).expect("json"))).expect("journal");
+        runs.lock().expect("runs").clear();
+        let (_, recovered) = Executor::start(&path, Restarting { path: path.clone(), runs: Arc::clone(&runs) }, || NOW + 1000, |_| {}).expect("recover");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(runs.lock().expect("runs").as_slice(), [(true, None, false)]);
+    }
+
+    #[test]
+    fn a_failed_done_record_keeps_the_restart_result_so_a_resend_never_runs_it_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("j");
+        let runs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (executor, _) = Executor::start(&path, Restarting { path: path.clone(), runs: Arc::clone(&runs) }, || NOW, |_| {}).expect("start");
+        // Only the done append fails: the open record and the note are written.
+        executor.fail_done.store(true, Ordering::SeqCst);
+        assert!(matches!(executor.handle(&restart_order(N1, "3746:restart"), NOW), Err(StateRefusal::JournalWrite)));
+        executor.fail_done.store(false, Ordering::SeqCst);
+        // The same step with a fresh nonce gets the kept result, and the done record is written now.
+        let resent = executor.handle(&restart_order(N2, "3746:restart"), NOW).expect("a resend");
+        assert!(resent.repeat);
+        assert_eq!(resent.outcome, Outcome::Output { stdout: r#"{"restarted":"now"}"#.to_owned() });
+        assert_eq!(executor.handle(&restart_order(N3, "3746:restart"), NOW).expect("again").outcome, resent.outcome);
+        assert_eq!(runs.lock().expect("runs").len(), 1, "the restart ran once");
+        assert!(std::fs::read_to_string(&path).expect("journal").contains(r#""record":"done""#));
     }
 
     #[test]

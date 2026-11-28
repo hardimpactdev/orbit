@@ -138,6 +138,12 @@ pub enum TargetKind {
 }
 
 impl Action {
+    /// Whether the action runs at most once per order: its open record and its note are synced to disk before it acts, and
+    /// a result whose `done` record failed stays in memory, so neither a recovery nor a resend acts twice.
+    pub const fn once_per_order(self) -> bool {
+        matches!(self, Self::DockerContainerRestart)
+    }
+
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
     pub const ALL: [Self; 44] = [
         Self::ProofNoop,

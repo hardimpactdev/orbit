@@ -418,7 +418,12 @@ fn incus(order: &VerifiedOrder) -> Outcome {
 /// goes to the Gateway, its detail only to the log.
 fn docker(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
     let result = if order.action() == Action::DockerContainerRestart {
-        orbit_executor_docker::container_restart(order.input(), order.note(), note)
+        let attempt = if order.is_recovered() {
+            orbit_executor_docker::Attempt::Recovered(order.note())
+        } else {
+            orbit_executor_docker::Attempt::Fresh
+        };
+        orbit_executor_docker::container_restart(order.input(), attempt, note)
             .map(|restart| Outcome::Output { stdout: serde_json::json!(restart).to_string() })
     } else {
         orbit_executor_docker::container_ensure(order.input()).map(|changes| Outcome::Applied { changes })

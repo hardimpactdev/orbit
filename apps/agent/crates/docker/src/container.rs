@@ -68,6 +68,16 @@ struct Found {
     auto_remove: bool,
 }
 
+/// Which execution of its order a restart is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Attempt<'record> {
+    /// The order's first execution: no earlier one can have acted.
+    Fresh,
+    /// A repeat the journal handed back for crash recovery, with the record an earlier execution journaled, if any.
+    Recovered(Option<&'record Value>),
+}
+
 /// The answer of `docker.container.restart`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Restart {
@@ -80,13 +90,13 @@ pub struct Restart {
 /// Converges one existing container to the order's state and answers the number of changes; a repeat answers 0.
 ///
 /// It never creates a container. `absent` deletes exactly the container of that name, by its ID, and never a volume; a
-/// running one only with `force`. A container that Docker removes when it stops is never started or stopped.
+/// running one only with `force`. A container that Docker removes when it stops is never started, stopped or deleted.
 ///
 /// # Errors
 ///
 /// `docker.input_invalid` for an input outside the admitted shape; `docker.container_missing` for a missing container
-/// ordered `running` or `stopped`; `docker.container_auto_remove` for a change of a container that Docker deletes when it
-/// stops; `docker.container_running` for a running container to remove without `force`;
+/// ordered `running` or `stopped`; `docker.container_auto_remove` for any change, removal included, of a container that
+/// Docker deletes when it stops; `docker.container_running` for a running container to remove without `force`;
 /// `docker.container_state_unsupported` for a container neither running nor exited; `docker.api_failed` for a request
 /// Docker refuses or answers unexpectedly; `docker.timeout` past the budget; `docker.readback_mismatch` when the container
 /// does not read back as ordered.
@@ -99,6 +109,9 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
 
     if input.state == State::Absent {
         let Some(container) = found else { return Ok(0) };
+        // Docker may already be removing it, and a delete would race that removal: whatever its status, with or without
+        // `force`, the order refuses it like a start or a stop.
+        refuse_auto_remove(&input.name, &container)?;
         if container.status != "exited" && container.status != "created" && !input.force {
             return Err(Failure::new("docker.container_running", format!("{} is {}", input.name, container.status)));
         }
@@ -141,7 +154,8 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
 /// Restarts one container at most once per order and answers its new run.
 ///
 /// `recorded` is the record an earlier execution of this order journaled, and `record` journals this execution's record
-/// before it calls Docker: the container's ID and `State.StartedAt`. Only a missing record allows the restart. A repeat
+/// before it calls Docker: the container's ID and `State.StartedAt`. Only a missing record of a fresh order allows the
+/// restart: a `recovered` order without one may have acted before its record was lost, so it refuses. A repeat
 /// that finds the record never restarts again: it waits within the budget for a run of that container that started after
 /// the recorded one. A record without both fields refuses, and neither restarts nor proves a restart.
 ///
@@ -151,21 +165,19 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
 /// `docker.container_auto_remove` for a container that Docker deletes when it stops; `docker.record_invalid` for an
 /// incomplete record; `docker.record_failed` when the record cannot be journaled; `docker.api_failed` for a request Docker
 /// refuses or answers unexpectedly; `docker.restart_unverified` when no newer run shows within the budget,
-/// `docker.restart_unresolved` when none shows after an earlier attempt.
-pub fn container_restart(
-    input: &Value,
-    recorded: Option<&Value>,
-    record: &dyn Fn(&Value) -> Result<(), String>,
-) -> Result<Restart, Failure> {
+/// `docker.restart_unresolved` when none shows after an earlier attempt, or a recovered order has no record.
+pub fn container_restart(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -> Result<(), String>) -> Result<Restart, Failure> {
     let input: RestartInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     check(input.socket.as_deref(), &input.name, input.timeout_seconds, input.stop_seconds)?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
-    let (id, before, restarted, unverified) = if let Some(recorded) = recorded {
+    let (id, before, restarted, unverified) = if let Attempt::Recovered(Some(recorded)) = attempt {
         let field = |key: &str| recorded.get(key).and_then(Value::as_str).filter(|value| !value.is_empty());
         let (Some(id), Some(before)) = (field("id"), field("started_at").and_then(started)) else {
             return Err(Failure::new("docker.record_invalid", format!("{}: the record {recorded}", input.name)));
         };
         (id.to_owned(), before, "recovered", "docker.restart_unresolved")
+    } else if attempt != Attempt::Fresh {
+        return Err(Failure::new("docker.restart_unresolved", format!("{}: a recovered order without a record", input.name)));
     } else {
         let container = read(&docker, &input.name)?
             .ok_or_else(|| Failure::new("docker.container_missing", format!("{} is missing", input.name)))?;

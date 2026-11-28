@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::{container_ensure, container_restart};
+use super::{container_ensure, container_restart, Attempt};
 
 #[derive(Clone)]
 struct Container {
@@ -166,7 +166,9 @@ struct Journal {
 impl Journal {
     fn restart(&self, order: &Value) -> Result<super::Restart, &'static str> {
         let recorded = self.notes.borrow().last().cloned();
-        container_restart(order, recorded.as_ref(), &|note| {
+        // A journal that holds a note hands the order back as a recovered repeat; an empty one runs it fresh.
+        let attempt = recorded.as_ref().map_or(Attempt::Fresh, |note| Attempt::Recovered(Some(note)));
+        container_restart(order, attempt, &|note| {
             self.notes.borrow_mut().push(note.clone());
             Ok(())
         })
@@ -205,9 +207,16 @@ fn an_auto_remove_container_is_never_started_stopped_or_restarted() {
     let code = |order: Value| container_ensure(&order).map_err(|failure| failure.code);
     assert_eq!(code(fake.order(&json!({"state": "stopped"}))), Err("docker.container_auto_remove"));
     assert_eq!(Journal::default().restart(&fake.order(&json!({}))).map(|_| ()), Err("docker.container_auto_remove"));
+    // Nor deleted: for every status, with or without `force`.
+    for status in ["running", "exited", "created", "paused"] {
+        fake.change("web-1", |container| container.status = status.to_owned());
+        assert_eq!(code(fake.order(&json!({"state": "absent"}))), Err("docker.container_auto_remove"), "{status}");
+        assert_eq!(code(fake.order(&json!({"state": "absent", "force": true}))), Err("docker.container_auto_remove"), "{status}");
+    }
     fake.change("web-1", |container| container.status = "exited".to_owned());
     assert_eq!(code(fake.order(&json!({"state": "running"}))), Err("docker.container_auto_remove"));
     assert_eq!(fake.changing(), Vec::<String>::new());
+    assert_eq!(fake.status("web-1").as_deref(), Some("exited"));
 }
 
 #[test]
@@ -311,8 +320,11 @@ fn an_incomplete_record_refuses_and_neither_restarts_nor_proves_one() {
         assert_eq!(journal.restart(&fake.order(&json!({}))).map(|_| ()), Err("docker.record_invalid"), "{record}");
     }
     // A record that cannot be journaled stops the restart before Docker is called.
-    let refused = container_restart(&fake.order(&json!({})), None, &|_| Err("disk full".to_owned())).map_err(|failure| failure.code);
+    let refused = container_restart(&fake.order(&json!({})), Attempt::Fresh, &|_| Err("disk full".to_owned())).map_err(|failure| failure.code);
     assert_eq!(refused, Err("docker.record_failed"));
+    // A recovered order whose record is missing never restarts: only a fresh order may.
+    let recovered = container_restart(&fake.order(&json!({})), Attempt::Recovered(None), &|_| Ok(())).map_err(|failure| failure.code);
+    assert_eq!(recovered, Err("docker.restart_unresolved"));
     assert_eq!(fake.changing(), Vec::<String>::new());
 }
 

@@ -374,6 +374,8 @@ impl Live {
 
 enum Command {
     Append(Record, Sender<Result<(), JournalError>>),
+    /// Appends a record and syncs the file before it answers.
+    AppendSynced(Record, Sender<Result<(), JournalError>>),
     Compact(Sender<Result<(), JournalError>>),
 }
 
@@ -387,6 +389,7 @@ impl std::fmt::Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Append(..) => "Append",
+            Self::AppendSynced(..) => "AppendSynced",
             Self::Compact(_) => "Compact",
         })
     }
@@ -601,8 +604,16 @@ impl Writer {
                 self.next_compact.saturating_duration_since(Instant::now())
             };
             match commands.recv_timeout(wait) {
-                Ok(Command::Append(record, reply)) => {
-                    let written = write_record(&self.file, &self.path, &record);
+                Ok(command @ (Command::Append(..) | Command::AppendSynced(..))) => {
+                    let (record, reply, synced) = match command {
+                        Command::Append(record, reply) => (record, reply, false),
+                        Command::AppendSynced(record, reply) => (record, reply, true),
+                        Command::Compact(_) => continue,
+                    };
+                    let mut written = write_record(&self.file, &self.path, &record);
+                    if synced && written.is_ok() {
+                        written = self.file.sync_data().map_err(io_error("sync", &self.path));
+                    }
                     if written.is_ok() {
                         self.live.apply(&record);
                         self.appended += 1;
@@ -753,6 +764,20 @@ impl Journal {
         let (reply, answer) = mpsc::channel();
         self.commands
             .send(Command::Append(record.clone(), reply))
+            .map_err(|_| JournalError::WriterGone)?;
+        answer.recv().map_err(|_| JournalError::WriterGone)?
+    }
+
+    /// Appends one record and waits until it is written and synced to disk, for a record that must outlive a power loss
+    /// before the action goes on, such as the note before a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JournalError`] when the record cannot be encoded, written or synced, or the writer is gone.
+    pub fn append_synced(&self, record: &Record) -> Result<(), JournalError> {
+        let (reply, answer) = mpsc::channel();
+        self.commands
+            .send(Command::AppendSynced(record.clone(), reply))
             .map_err(|_| JournalError::WriterGone)?;
         answer.recv().map_err(|_| JournalError::WriterGone)?
     }

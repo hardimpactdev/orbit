@@ -14,7 +14,7 @@ mod container;
 mod tests;
 
 pub use api::NodeSystem;
-pub use container::{container_ensure, container_restart, Restart};
+pub use container::{container_ensure, container_restart, Attempt, Restart};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]
