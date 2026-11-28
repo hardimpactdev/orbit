@@ -152,6 +152,8 @@ actions! {
     DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
     /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
     FileEnsure = "file.ensure", Host, Node, fenced;
+    /// Converge one line or one marked block of lines in one file, present or absent (ADR 0271 N3). Its target is the Node.
+    FileLineEnsure = "file.line.ensure", Host, Node, fenced;
     /// Read the digest, type, owner and mode of one path without following a final link (ADR 0271 N3). Read-only. Its
     /// target is the Node.
     FileRead = "file.read", Host, Node, read_only;
@@ -323,7 +325,7 @@ pub enum Family {
     Instance,
     /// A Process's run state and a Schedule's Node timer (ADR 0271).
     Process,
-    /// Host-resource primitives: files, dotenv and JSON keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
+    /// Host-resource primitives: files, lines of a file, dotenv and JSON keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
     /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read, one bundle
     /// written, one commit graph read (ADR 0271 N3).
