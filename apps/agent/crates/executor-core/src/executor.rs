@@ -999,6 +999,24 @@ mod tests {
         );
     }
 
+    /// The records of the journal file at `path`, parsed.
+    fn journal_records(path: &Path) -> Vec<Record> {
+        std::fs::read_to_string(path)
+            .expect("journal")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("a record"))
+            .collect()
+    }
+
+    /// The parsed JSON output of an outcome that carries one.
+    fn output(outcome: &Outcome) -> serde_json::Value {
+        match outcome {
+            Outcome::Output { stdout } => serde_json::from_str(stdout).expect("JSON output"),
+            other => panic!("no output: {other:?}"),
+        }
+    }
+
     /// One run's Operation and the note it found.
     type Noted = (String, Option<serde_json::Value>);
 
@@ -1034,12 +1052,10 @@ mod tests {
             }
         }
         // A crash after each note and before each done record: the journal keeps the open records and their notes.
-        let journal = std::fs::read_to_string(&path).expect("journal");
-        let crashed: Vec<&str> = journal.lines().filter(|line| !line.contains(r#""record":"done""#)).collect();
-        assert_eq!(crashed.iter().filter(|line| line.contains(r#""record":"note""#)).count(), 3);
+        let crashed: Vec<Record> = journal_records(&path).into_iter().filter(|record| !matches!(record, Record::Done { .. })).collect();
+        assert_eq!(crashed.iter().filter(|record| matches!(record, Record::Note { .. })).count(), 3);
         // A compaction keeps every note with its open order.
-        let records: Vec<Record> = crashed.iter().filter(|line| !line.is_empty()).map(|line| serde_json::from_str(line).expect("a record")).collect();
-        let compacted = Live::from_records(Live::from_records(records).records());
+        let compacted = Live::from_records(Live::from_records(crashed).records());
         let lines: Vec<String> = compacted.records().iter().map(|record| serde_json::to_string(record).expect("json")).collect();
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("journal");
         seen.lock().expect("notes lock").clear();
@@ -1086,7 +1102,7 @@ mod tests {
             let mut on_disk = false;
             if order.note().is_none() && !order.is_recovered() {
                 note(&serde_json::json!({"id": "abc", "started_at": "2026-11-28T10:00:00Z"})).expect("synced");
-                on_disk = std::fs::read_to_string(&self.path).expect("journal").contains(r#""record":"note""#);
+                on_disk = journal_records(&self.path).iter().any(|record| matches!(record, Record::Note { .. }));
             }
             self.runs.lock().expect("runs").push((order.is_recovered(), order.note().cloned(), on_disk));
             Outcome::Output { stdout: r#"{"restarted":"now"}"#.to_owned() }
@@ -1132,10 +1148,12 @@ mod tests {
         // The same step with a fresh nonce gets the kept result, and the done record is written now.
         let resent = executor.handle(&restart_order(N2, "3746:restart"), NOW).expect("a resend");
         assert!(resent.repeat);
-        assert_eq!(resent.outcome, Outcome::Output { stdout: r#"{"restarted":"now"}"#.to_owned() });
-        assert_eq!(executor.handle(&restart_order(N3, "3746:restart"), NOW).expect("again").outcome, resent.outcome);
+        assert_eq!(output(&resent.outcome), serde_json::json!({"restarted": "now"}));
+        let again = executor.handle(&restart_order(N3, "3746:restart"), NOW).expect("again");
+        assert_eq!(output(&again.outcome), serde_json::json!({"restarted": "now"}));
         assert_eq!(runs.lock().expect("runs").len(), 1, "the restart ran once");
-        assert!(std::fs::read_to_string(&path).expect("journal").contains(r#""record":"done""#));
+        let operation: OperationId = "3746:restart".parse().expect("id");
+        assert!(journal_records(&path).iter().any(|record| matches!(record, Record::Done { key, .. } if key.operation == operation)));
     }
 
     #[test]
