@@ -52,6 +52,9 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
         if ($withdrawal === null) {
             return [$remove([])];
         }
+        // route.destroy's production gate, at admission and at the bind (both build the steps): a serving Node without an active
+        // app-dev role, or a DNS Node without an active vpn role, sends the whole removal to Swamp before any write.
+        RouteDestroyEngineFlow::development($withdrawal->nodes, $withdrawal->vpns());
         $steps = RouteWithdrawalSteps::steps($withdrawal, static fn (array $dns): array => []);
         $done = array_map(static fn (StepSpec $step): string => $step->name, array_filter($steps, static fn (StepSpec $step): bool => str_starts_with($step->name, 'sibling-')
             || str_starts_with($step->name, 'dns-')));

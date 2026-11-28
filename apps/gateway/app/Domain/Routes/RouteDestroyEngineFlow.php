@@ -260,7 +260,7 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
      * @param  list<int>  $serving
      * @param  list<int>  $vpns
      */
-    private static function development(array $serving, array $vpns): void
+    public static function development(array $serving, array $vpns): void
     {
         $has = static fn (int $node, RoleName $role): bool => Node::query()->whereKey($node)
             ->whereHas('roles', static fn ($query) => $query->where('role', $role)->where('status', LifecycleStatus::Active))->exists();

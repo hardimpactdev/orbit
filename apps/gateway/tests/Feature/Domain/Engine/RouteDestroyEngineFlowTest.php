@@ -449,8 +449,12 @@ it('puts the captured Caddyfile back only after a pool failed, guarded by the wi
     $failed = (new OperationEngineStep)->forceFill(['name' => 'pools-3', 'status' => 'failed', 'error_code' => 'config.validate_failed', 'on_failure' => false, 'optional' => false]);
     $done = (new OperationEngineStep)->forceFill(['name' => 'pools-3', 'status' => 'done']);
 
-    expect($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed], 0, null)))->toBeTrue()
-        ->and($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $done], 0, null)))->toBeFalse()
+    $read = static fn (string $caddy): OperationEngineStep => (new OperationEngineStep)->forceFill(['name' => 'caddyread-3', 'status' => 'done', 'output' => json_encode(plainFile($caddy))]);
+
+    expect($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed, 'caddyread-3' => $read(DestroyBefore)], 0, null)))->toBeTrue()
+        ->and($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $done, 'caddyread-3' => $read(DestroyBefore)], 0, null)))->toBeFalse()
+        // A Caddyfile that already lacked the Route (a retry, or a Route never published) is no transition of this withdrawal: it stays.
+        ->and($flow->needed($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed, 'caddyread-3' => $read(DestroyAfter)], 0, null)))->toBeFalse()
         ->and($flow->input($operation, 'caddyback-3', new EngineRun(51, ['pools-3' => $failed], 0, null))['files'])->toBe([[
             'path' => '/etc/caddy/Caddyfile', 'content' => ['blob' => ['content' => DestroyBefore]], 'from_sha256' => hash('sha256', DestroyAfter),
             'owner' => ['user' => 'root', 'group' => 'caddy', 'mode' => '0640']]])

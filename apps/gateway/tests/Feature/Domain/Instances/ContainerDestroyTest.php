@@ -1150,6 +1150,14 @@ function routeOwningDestroy(Instance $clone, array $engine = []): Operation
     return $operation;
 }
 
+/** The clone's Node as route.destroy's production gate requires: it serves the Route (app-dev) and answers its names (vpn). */
+function destroyRouteRoles(Instance $clone): void
+{
+    foreach (['app-dev', 'vpn'] as $role) {
+        $clone->node->roles()->updateOrCreate(['role' => $role], ['status' => 'active']);
+    }
+}
+
 /** The host primitives engine route.destroy's composition sends, which a Node reports to take the withdrawal. */
 const DestroyRoutePrimitives = ['instance.destroy', 'file.read', 'file.ensure', 'config.apply', 'http.probe', 'account.read'];
 
@@ -1158,6 +1166,7 @@ it('withdraws an owned private Route with engine route.destroy\'s primitives bef
     $bus = destroyBus();
     $bus->shouldReceive('nodeActions')->andReturn(DestroyRoutePrimitives);
     $bus->shouldReceive('nodeFeatures')->andReturn([]);
+    destroyRouteRoles($clone);
     $operation = routeOwningDestroy($clone);
     $node = $clone->node_id;
     $flow = app(InstanceDestroyEngineFlow::class);
@@ -1240,7 +1249,12 @@ it('leaves a Route-owning removal the engine cannot reproduce to Swamp', functio
     $bus = destroyBus();
     $bus->shouldReceive('nodeActions')->andReturn($case === 'a Node without the host primitives' ? ['instance.destroy', 'route.withdraw_site', 'dns.publish_records'] : DestroyRoutePrimitives);
     $bus->shouldReceive('nodeFeatures')->andReturn([]);
+    destroyRouteRoles($clone);
+    if (in_array($case, ['a serving Node whose app-dev role is not active', 'a DNS Node whose vpn role is not active'], true)) {
+        $clone->node->roles()->where('role', $case === 'a DNS Node whose vpn role is not active' ? 'vpn' : 'app-dev')->update(['status' => 'removing']);
+    }
     $operation = routeOwningDestroy($clone, $case === 'a PHP version whose pool empties' ? [$clone->node_id => ['pool_removed' => true]] : []);
+
     $input = $operation->input;
     match ($case) {
         'no rendered after-state' => $input['route_engine'] = [],
@@ -1260,7 +1274,8 @@ it('leaves a Route-owning removal the engine cannot reproduce to Swamp', functio
 
     expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
 })->with(['no rendered after-state', 'no captured file digests', 'a LAN rule', 'the Ingress edge', 'a PHP version whose pool empties', 'a Node without the host primitives', 'an order over the signer\'s limit',
-    'a DNS Node the removal does not hold', 'a Route served by another Node', 'a removal promoted after waiting for its Nodes']);
+    'a DNS Node the removal does not hold', 'a Route served by another Node', 'a removal promoted after waiting for its Nodes',
+    'a serving Node whose app-dev role is not active', 'a DNS Node whose vpn role is not active']);
 
 it('records the withdrawal and frees the held Route Nodes at the release step, and reports a release only when a hold was freed', function (): void {
     $clone = destroyClone(destroyDefault());

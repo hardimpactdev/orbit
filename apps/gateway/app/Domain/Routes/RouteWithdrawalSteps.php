@@ -163,7 +163,12 @@ final readonly class RouteWithdrawalSteps
         $kind = explode('-', $step, 2)[0];
 
         if ($kind === 'caddyback') {
-            return ($run->steps['pools-'.explode('-', $step)[1]] ?? null)?->status === 'failed';
+            // Only a transition this withdrawal made goes back: the Caddyfile its read found as admitted, never one that already
+            // lacked the Route (a retry, or a Route never published), which stays as it is.
+            $node = (int) explode('-', $step)[1];
+
+            return ($run->steps["pools-{$node}"] ?? null)?->status === 'failed'
+                && self::read($run, "caddyread-{$node}")['sha256'] === RouteDestroyEngineFlow::digest($withdrawal->guard($node), 'caddy');
         }
         if ($kind === 'pools') {
             return self::poolsInput($withdrawal, (int) explode('-', $step)[1], $run)['files'] !== [];
