@@ -9,6 +9,7 @@
 //! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS.
 //! - [`account_ensure`] (`account.ensure`): one local user account and its primary group, or their absence.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
+//! - [`json_ensure`] (`json.ensure`): keys of one JSON file, each present with a value or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
@@ -31,6 +32,7 @@ mod dotenv;
 mod file;
 mod fs;
 mod hostname;
+mod json;
 mod line;
 mod lock;
 mod probe;
@@ -66,6 +68,7 @@ pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
 pub use hostname::hostname_ensure;
+pub use json::json_ensure;
 pub use line::line_ensure;
 pub use probe::probe;
 pub use read::{file_read, Read};
