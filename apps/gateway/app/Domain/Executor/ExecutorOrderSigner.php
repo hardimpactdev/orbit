@@ -32,6 +32,7 @@ final readonly class ExecutorOrderSigner
         'docker.container.restart',
         'dotenv.ensure',
         'file.ensure',
+        'file.line.ensure',
         'file.read',
         'git.checkout',
         'git.fetch',

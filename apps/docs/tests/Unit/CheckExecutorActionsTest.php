@@ -53,7 +53,15 @@ JS);
     $builtRow = current(array_filter($rows, static fn (array $row): bool => isset($built[$row[2]]))) ?: throw new RuntimeException('no built row');
     // A listed action other than the list's first line, so its line is matched whole, between two line breaks.
     $listedRow = current(array_filter($rows, static fn (array $row): bool => in_array($row[2], array_slice($predating, 1), true))) ?: throw new RuntimeException('no listed row');
-    $plannedName = array_key_first($planned) ?? throw new RuntimeException('no planned row');
+    // With every catalogue row built, the planned cases add a planned row of their own, in name order.
+    $plannedRow = [];
+    if ($planned === []) {
+        $line = '| `disk.quota.ensure` | One disk quota | Planned | |';
+        $after = current(array_filter(array_keys($built), static fn (string $name): bool => strcmp($name, 'disk.quota.ensure') > 0)) ?: throw new RuntimeException('no built row after disk.quota.ensure');
+        $plannedRow = [['/executor.md', "\n{$built[$after]}\n", "\n$line\n{$built[$after]}\n"]];
+        $planned['disk.quota.ensure'] = $line;
+    }
+    $plannedName = (string) array_key_first($planned);
     $firstLine = "\n{$predating[0]}\n";
     // A new table row goes before the first row whose name sorts after it, so only the case's own problem shows.
     $insert = static function (string $name, string $line) use ($rows): array {
@@ -81,7 +89,7 @@ JS);
             $unsigned($listedRow[2]),
             ['/executor-actions-predating.txt', "\n{$listedRow[2]}\n", "\n"],
         ], 0, 'all executor actions ok'],
-        'a new action without a row' => [[$insert($plannedName, "    PlannedOne = \"$plannedName\", Host, Node;"), $signed($plannedName)], 1, "$plannedName: the catalogue in docs/reference/executor.md still says Planned"],
+        'a new action without a row' => [[...$plannedRow, $insert($plannedName, "    PlannedOne = \"$plannedName\", Host, Node;"), $signed($plannedName)], 1, "$plannedName: the catalogue in docs/reference/executor.md still says Planned"],
         'a new action that no row names' => [[$insert('disk.trim', '    DiskTrim = "disk.trim", Host, Node;'), $signed('disk.trim')], 1, 'disk.trim: no catalogue row'],
         'a new action named after an Orbit concept' => [[$insert('instance.rename', '    InstanceRename = "instance.rename", Instance, Instance;'), $signed('instance.rename')], 1, 'instance.rename: an action is not named after an Orbit concept'],
         'a new line in the list' => [[
@@ -91,6 +99,7 @@ JS);
         ], 1, 'instance.rename is new; the list may only shrink'],
         'a line for a deleted action' => [[['/action.rs', "\n{$listedRow[0]}\n", "\n"], $unsigned($listedRow[2])], 1, "{$listedRow[2]} is no action; remove the line"],
         'a planned row marked built' => [[
+            ...$plannedRow,
             $insert($plannedName, "    PlannedOne = \"$plannedName\", Host, Node;"),
             $signed($plannedName),
             ['/executor.md', $planned[$plannedName], (string) preg_replace('/\| Planned([^|]*)\|/', '| Built$1|', $planned[$plannedName], 1)],
