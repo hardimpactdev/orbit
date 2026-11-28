@@ -316,20 +316,39 @@ def _owned(states):
             and any(not _same(state.get(key, MISSING), states[0].get(key, MISSING)) for state in states)}
 
 
-def _deep(value):
+def _deep(value, top=True):
+    """A catalog as the answers it gives: keys in order (the canonical writers sort them), an empty array as an empty map, and below
+    the top level no answerless map (a requester whose overrides are all gone answers nothing)."""
     if isinstance(value, dict):
-        return {key: _deep(child) for key, child in value.items()}
+        children = {key: _deep(value[key], False) for key in sorted(value)}
+        return {key: child for key, child in children.items() if top or child != {}}
     if isinstance(value, list):
-        return {} if not value else [_deep(child) for child in value]
+        return {} if not value else [_deep(child, False) for child in value]
     return value
 
 
-def _untouched_catalog(states, read, result):
+def _untouched_catalog(states, read, result, retired=None):
+    """Refuses a change to an answer outside the withdrawal's own. Key order and an answerless map are not answers. A retired answer
+    the plan names (`retired`: requester -> name -> address) may go, only while the live catalog still holds it at that address and
+    the withdrawal's last state does not want it."""
     states, read, result = [_deep(s) for s in states], _deep(read), _deep(result)
+    retired = retired if isinstance(retired, dict) else {}
 
-    def walk(chain, before, after):
+    def authorised(path, before, after):
+        if len(path) != 3 or path[0] != "overrides" or after is not MISSING:
+            return False
+        names = retired.get(path[1])
+        return isinstance(names, dict) and path[2] in names and before == names[path[2]]
+
+    def walk(chain, before, after, path=()):
         if chain[-1] is not MISSING and not isinstance(chain[-1], dict) or all(_same(value, chain[0]) for value in chain):
-            if not _same(before, after):
+            if not _same(before, after) and not authorised(path, before, after):
+                # Within a map, each answer counts on its own: an authorised retired answer may go while every other stays.
+                if isinstance(before, dict) and (isinstance(after, dict) or after is MISSING) and len(path) < 3:
+                    after = after if isinstance(after, dict) else {}
+                    for key in dict.fromkeys([*before, *after]):
+                        walk([before.get(key, MISSING)], before.get(key, MISSING), after.get(key, MISSING), (*path, key))
+                    return
                 raise WithdrawFailure("route.withdraw_foreign_change", "private DNS catalog")
             return
         if all(value is MISSING or isinstance(value, dict) for value in [*chain, before, after]):
@@ -337,7 +356,7 @@ def _untouched_catalog(states, read, result):
             for key in dict.fromkeys([*(k for m in maps for k in m), *(before if isinstance(before, dict) else {}),
                                       *(after if isinstance(after, dict) else {})]):
                 walk([m.get(key, MISSING) for m in maps], before.get(key, MISSING) if isinstance(before, dict) else MISSING,
-                     after.get(key, MISSING) if isinstance(after, dict) else MISSING)
+                     after.get(key, MISSING) if isinstance(after, dict) else MISSING, (*path, key))
 
     walk(states, read, result)
 
@@ -370,8 +389,12 @@ def check_untouched(plan, live, composed, account=None):
         for key in set(read) | set(result):
             if key not in owned and read.get(key) != result.get(key):
                 raise WithdrawFailure("route.withdraw_foreign_change", "DNS record " + key)
+        retired = {}
+        for state in chain:
+            for key, names in (state.get("retired") or {}).items():
+                retired.setdefault(key, {}).update(names if isinstance(names, dict) else {})
         _untouched_catalog([json.loads(state["catalog"]) for state in chain], json.loads(live["dns"]["catalog"]),
-                           json.loads(composed["dns"]["catalog"]))
+                           json.loads(composed["dns"]["catalog"]), retired)
 
 
 # The transaction.

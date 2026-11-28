@@ -274,21 +274,28 @@ export async function planWithdrawal(raw: unknown) {
         };
     }
     let dns: {
-        chain: { records: string; catalog: string }[];
+        chain: { records: string; catalog: string; retired?: unknown }[];
         steps: number[];
     } | null = null;
     if ("before" in value.dns) {
+        // A state's retired requester answers travel with it: the Node removes each only while it still holds its retired address,
+        // and its pre-write check takes that removal as the withdrawal's own (orbit_route_withdraw._untouched_catalog).
         const chain = [
             value.dns.before,
             value.dns.prepared,
             value.dns.withdrawn,
             value.dns.after,
-        ].map((state) => ({ records: state.records, catalog: state.catalog }));
+        ].map((state) => ({
+            records: state.records,
+            catalog: state.catalog,
+            ...(state.retired === undefined ? {} : { retired: state.retired }),
+        }));
         dns = {
             chain,
             steps: [0, 1, 2].filter((i) =>
                 i === 0 || chain[i].records !== chain[i + 1].records ||
-                chain[i].catalog !== chain[i + 1].catalog
+                chain[i].catalog !== chain[i + 1].catalog ||
+                chain[i + 1].retired !== undefined
             ),
         };
     }

@@ -443,6 +443,29 @@ Deno.test("the plan carries the captured states and runs each distinct Caddy and
     );
 });
 
+Deno.test("the plan carries a state's retired requester answers to the Node, which removes only the one still at its address", async () => {
+    // The LAN-retired fixture orbit_route_withdraw's transaction test runs on this same chain (route_withdraw_test.py).
+    const fixture = JSON.parse(await Deno.readTextFile(new URL("../../../../../../apps/gateway/tests/Fixtures/PrivateDns/swamp-lan-retired-catalog.json", import.meta.url)));
+    const state = async (value: { records: string; catalog: string; retired?: unknown }) => ({ node_id: 1, ...value, digest: await sha(value.records + value.catalog) });
+    const before = await state(fixture.before);
+    const after = await state(fixture.after);
+    const plan = await planWithdrawal({
+        ...placement,
+        plan_path: planPath,
+        php: {},
+        caddy: {},
+        dns: { before, prepared: after, withdrawn: after, after },
+        cleanup: [],
+    });
+    const chain = plan.dns!.chain as { records: string; catalog: string; retired?: unknown }[];
+    assertEquals(chain[0], fixture.before);
+    assertEquals(chain.slice(1), [fixture.after, fixture.after, fixture.after]);
+    assertEquals(plan.dns!.steps, [0, 1, 2]);
+    let current = { records: fixture.before.records, catalog: fixture.live_before };
+    for (const step of plan.dns!.steps) current = mergeDns(chain[step], chain[step + 1], current, chain);
+    assertEquals(current.catalog, fixture.written);
+});
+
 Deno.test("the withdraw method writes plan.json and records a summary", async () => {
     const folder = `/tmp/orbit-ansible-${crypto.randomUUID()}`;
     await Deno.mkdir(folder, { mode: 0o700 });
