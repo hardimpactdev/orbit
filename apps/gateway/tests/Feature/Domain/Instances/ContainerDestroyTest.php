@@ -1283,7 +1283,9 @@ it('fails an Operation bound before the composed withdrawal as main fails a with
 
     $operation->refresh();
     expect(array_intersect(array_column($sent, 'action'), ['dns.publish_records', 'route.withdraw_site', 'instance.destroy']))->toBe([])
-        ->and((clone $rows)->whereIn('action', ['dns.publish_records', 'route.withdraw_site'])->pluck('error_code')->unique()->all())->toBe(['route.withdrawal_failed'])
+        // Each retired step still in flight failed; one that ended before the deploy kept its outcome.
+        ->and((clone $rows)->whereIn('action', ['dns.publish_records', 'route.withdraw_site'])->whereIn('status', ['pending', 'sent'])->count())->toBe(0)
+        ->and((clone $rows)->whereIn('action', ['dns.publish_records', 'route.withdraw_site'])->where('status', 'failed')->pluck('error_code')->unique()->all())->toBe(['route.withdrawal_failed'])
         ->and((clone $rows)->where('name', 'remove')->value('status'))->toBe('pending')
         ->and($operation->status)->toBe(OperationStatus::Failed)
         ->and($operation->error_code)->toBe('route.withdrawal_failed')
@@ -1292,6 +1294,70 @@ it('fails an Operation bound before the composed withdrawal as main fails a with
         ->and(Route::query()->find($route->id))->not->toBeNull()
         ->and(Instance::query()->find($clone->id))->not->toBeNull();
 })->with(['pending', 'already sent', 'receipt before retry', 'outside the replay window']);
+
+it('leaves an Operation bound before the composed withdrawal to its published remove, which ends it as on main', function (string $first): void {
+    $clone = destroyClone(destroyDefault());
+    $clone->node->roles()->create(['role' => 'vpn', 'status' => 'active']);
+    $route = Route::query()->create(['kind' => 'app', 'node_id' => $clone->node_id, 'project_id' => $clone->project_id, 'domain' => 'feature.outside.test',
+        'provenance' => 'explicit', 'publication' => 'private', 'status' => 'pending']);
+    $route->targets()->create(['instance_id' => $clone->id, 'position' => 0]);
+    $route->update(['status' => 'active', 'sites_published' => true]);
+    $node = $clone->node_id;
+    $sent = [];
+    destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
+        if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
+            return new Payload(json_encode(['actions' => [...DestroyRoutePrimitives, 'dns.publish_records', 'route.withdraw_site'], 'features' => ['dns.guarded_records']], JSON_THROW_ON_ERROR));
+        }
+        if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
+            return (object) [];
+        }
+        if ($subject === "orbit.node.{$node}.orders" && $payload instanceof Payload) {
+            $sent[] = json_decode((string) base64_decode(explode('.', $payload->body)[0], true), true, flags: JSON_THROW_ON_ERROR);
+        }
+
+        return new Payload('{"seq":1}');
+    });
+    $operation = signedDestroy($clone);
+    app(StartSwampRun::class)->start($operation);
+    // The steps main bound before this release: dns-<node> and withdraw-<node> on the predating actions, then sibling, release, remove.
+    $rows = OperationEngineStep::query()->where('operation_id', $operation->id);
+    $template = (clone $rows)->where('name', 'remove')->firstOrFail();
+    (clone $rows)->whereNotIn('name', ['remove'])->delete();
+    $old = static fn (string $name, string $action, array $after, string $target): array => [...collect($template->getAttributes())->except(['id', 'created_at', 'updated_at'])->all(),
+        'name' => $name, 'action' => $action, 'target' => $target, 'after' => json_encode($after), 'status' => 'pending', 'sends' => 0, 'node_id' => $action === 'route.probe' || $action === 'route.release' ? 0 : $node];
+    OperationEngineStep::query()->insert([$old("dns-{$node}", 'dns.publish_records', [], (string) $node), $old("withdraw-{$node}", 'route.withdraw_site', ["dns-{$node}"], (string) $node),
+        $old("sibling-{$node}", 'route.probe', ["withdraw-{$node}"], 'gateway'), $old('release', 'route.release', ["dns-{$node}", "sibling-{$node}"], 'gateway')]);
+    (clone $rows)->where('name', 'remove')->update(['after' => json_encode(['release'])]);
+    // Before the deploy: the DNS and withdrawal steps done on main's actions, the release done, and remove published.
+    $now = Engine::nowMs();
+    (clone $rows)->whereIn('name', ["dns-{$node}", "withdraw-{$node}", "sibling-{$node}", 'release'])->update(['status' => 'done', 'sends' => 1, 'first_sent_ms' => $now - 60_000, 'done_ms' => $now - 50_000]);
+    (clone $rows)->where('name', 'release')->update(['output' => json_encode(['route_hold_released' => true, 'http_status' => '200'])]);
+    (clone $rows)->where('name', 'remove')->update(['status' => 'sent', 'sends' => 1, 'first_sent_ms' => $now - 40_000,
+        'first_order_expires_ms' => $now + 600_000, 'resend_at_ms' => $now - 1_000]);
+    $engine = app(Engine::class);
+    $receipt = fn (string $status, array $more = []) => $engine->onReceipt(['node' => $node, 'line' => ['action' => 'instance.destroy', 'target' => (string) $clone->id,
+        'operation' => $operation->id.':remove', 'status' => $status, ...$more]]);
+    match ($first) {
+        'a success receipt' => $receipt('done'),
+        'a deadline' => $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]),
+        'a failure receipt' => $receipt('failed', ['code' => 'instance.removal_stop_failed']),
+    };
+
+    $operation->refresh();
+    $retired = (clone $rows)->whereIn('action', ['dns.publish_records', 'route.withdraw_site'])->pluck('status')->unique()->all();
+    expect($retired)->toBe(['done'])
+        ->and(array_intersect(array_column($sent, 'action'), ['dns.publish_records', 'route.withdraw_site']))->toBe([]);
+    match ($first) {
+        'a success receipt' => expect($operation->status)->toBe(OperationStatus::Succeeded)->and($operation->result)->toMatchArray(['removed' => true]),
+        // The deadline resends the same remove step (fresh nonce, same step ID), as on main; nothing is decided yet.
+        'a deadline' => expect($operation->status)->toBe(OperationStatus::Running)
+            ->and(array_column(array_filter($sent, static fn (array $order): bool => $order['action'] === 'instance.destroy'), 'operation'))->toBe([$operation->id.':remove'])
+            ->and((clone $rows)->where('name', 'remove')->value('status'))->toBe('sent'),
+        'a failure receipt' => expect($operation->status)->toBe(OperationStatus::Failed)
+            ->and($operation->result)->toMatchArray(['removed' => false, 'failed_step' => 'Stop the container', 'error_code' => 'instance.removal_incomplete'])
+            ->and($operation->result)->not->toHaveKey('withdrawal_error_code'),
+    };
+})->with(['a success receipt', 'a deadline', 'a failure receipt']);
 
 it('keeps the shipped clone removal without a Route as one signed remove step', function (): void {
     $clone = destroyClone(destroyDefault());
