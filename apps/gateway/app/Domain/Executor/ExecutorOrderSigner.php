@@ -22,7 +22,8 @@ final readonly class ExecutorOrderSigner
         'file.ensure', 'dotenv.ensure', 'posix.acl.ensure', 'ca.trust.ensure', 'systemd.unit.ensure', 'config.apply', 'http.probe', 'file.read', 'account.read', 'account.ensure',
         'git.fetch', 'git.checkout', 'git.ref.ensure', 'git.worktree.read', 'incus.instance.ensure',
         'incus.acl.ensure', 'incus.device.ensure', 'incus.volume.ensure', 'hostname.ensure', 'systemd.unit.restart', 'systemd.unit.signal',
-        'conn.session.issue', 'conn.project.ensure', 'conn.pairing.issue', 'incus.instance.read'];
+        'conn.session.issue', 'conn.project.ensure', 'conn.pairing.issue', 'incus.instance.read',
+        'docker.container.ensure', 'docker.container.restart'];
 
     public const int MaxWireBytes = 4096;
 

@@ -57,6 +57,14 @@ impl Run for Families {
         }
         self.0.target_exists(target.as_str())
     }
+    // The docker family journals a restart's record; every other action runs as `run`. `run` alone has no journal, so a
+    // restart there refuses `docker.record_failed` before it calls Docker.
+    fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+        match order.action() {
+            Action::DockerContainerEnsure | Action::DockerContainerRestart => docker(order, note),
+            _ => self.run(order),
+        }
+    }
     #[expect(clippy::too_many_lines, reason = "one arm per action, so the dispatcher fails to build when an action is added")]
     fn run(&self, order: &VerifiedOrder) -> Outcome {
         match order.action() {
@@ -158,6 +166,7 @@ impl Run for Families {
             Action::GitFetch | Action::GitCheckout | Action::GitRefEnsure | Action::GitWorktreeRead => git(order),
             Action::IncusInstanceEnsure | Action::IncusAclEnsure | Action::IncusDeviceEnsure | Action::IncusVolumeEnsure => incus(order),
             Action::IncusInstanceRead => incus_read(order),
+            Action::DockerContainerEnsure | Action::DockerContainerRestart => docker(order, &|_| Err("no journal".to_owned())),
             Action::InstanceDestroy => self.destroy(order),
             Action::InstanceWorkRead => work_read(order),
             Action::InstanceClone | Action::InstancePrepare | Action::InstanceStart | Action::InstanceFetchBranch | Action::InstanceCheckout | Action::InstanceT3
@@ -427,6 +436,27 @@ fn incus(order: &VerifiedOrder) -> Outcome {
         },
         |changes| Outcome::Applied { changes },
     )
+}
+
+/// The docker family (ADR 0271 N3): one Docker container per order through the Docker Engine API, its name from the input.
+/// A restart journals its record through `note`, and a repeat of the order reads it back from the journal. A failure's code
+/// goes to the Gateway, its detail only to the log.
+fn docker(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+    let result = if order.action() == Action::DockerContainerRestart {
+        let attempt = if order.is_recovered() {
+            orbit_executor_docker::Attempt::Recovered(order.note())
+        } else {
+            orbit_executor_docker::Attempt::Fresh
+        };
+        orbit_executor_docker::container_restart(order.input(), attempt, note)
+            .map(|restart| Outcome::Output { stdout: serde_json::json!(restart).to_string() })
+    } else {
+        orbit_executor_docker::container_ensure(order.input()).map(|changes| Outcome::Applied { changes })
+    };
+    result.unwrap_or_else(|failure| {
+        log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+        Outcome::failed(failure.code)
+    })
 }
 
 /// `incus.instance.read` of the incus family: the instance's state, configuration and snapshots, or `absent`, as JSON in the
