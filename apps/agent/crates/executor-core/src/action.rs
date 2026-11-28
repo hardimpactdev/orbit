@@ -149,6 +149,11 @@ pub enum Action {
     ConnProjectEnsure,
     /// Issue one pairing link of a Conn Server, its code sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnPairingIssue,
+    /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
+    /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
+    DockerContainerEnsure,
+    /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
+    DockerContainerRestart,
 }
 
 /// How the executor proves that an action's target exists on this Node.
@@ -162,8 +167,14 @@ pub enum TargetKind {
 }
 
 impl Action {
+    /// Whether the action runs at most once per order: its open record and its note are synced to disk before it acts, and
+    /// a result whose `done` record failed stays in memory, so neither a recovery nor a resend acts twice.
+    pub const fn once_per_order(self) -> bool {
+        matches!(self, Self::DockerContainerRestart)
+    }
+
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 56] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -218,6 +229,8 @@ impl Action {
         Self::ConnSessionIssue,
         Self::ConnProjectEnsure,
         Self::ConnPairingIssue,
+        Self::DockerContainerEnsure,
+        Self::DockerContainerRestart,
     ];
 
     /// The family whose crate holds this action, and which a role enables.
@@ -263,6 +276,7 @@ impl Action {
             | Self::ConnPairingIssue => Family::Host,
             Self::GitFetch | Self::GitCheckout | Self::GitRefEnsure | Self::GitWorktreeRead => Family::Git,
             Self::IncusInstanceEnsure | Self::IncusInstanceRead | Self::IncusAclEnsure | Self::IncusDeviceEnsure | Self::IncusVolumeEnsure => Family::Incus,
+            Self::DockerContainerEnsure | Self::DockerContainerRestart => Family::Docker,
         }
     }
 
@@ -326,7 +340,9 @@ impl Action {
             | Self::IncusVolumeEnsure
             | Self::ConnSessionIssue
             | Self::ConnProjectEnsure
-            | Self::ConnPairingIssue => TargetKind::Node,
+            | Self::ConnPairingIssue
+            | Self::DockerContainerEnsure
+            | Self::DockerContainerRestart => TargetKind::Node,
             Self::Sleep
             | Self::Wake
             | Self::Discard
@@ -377,6 +393,8 @@ impl Action {
                 | Self::IncusInstanceEnsure
                 | Self::SystemdUnitRestart
                 | Self::SystemdUnitSignal
+                | Self::DockerContainerEnsure
+                | Self::DockerContainerRestart
         )
     }
 
@@ -437,6 +455,8 @@ impl Action {
             Self::ConnSessionIssue => "conn.session.issue",
             Self::ConnProjectEnsure => "conn.project.ensure",
             Self::ConnPairingIssue => "conn.pairing.issue",
+            Self::DockerContainerEnsure => "docker.container.ensure",
+            Self::DockerContainerRestart => "docker.container.restart",
         }
     }
 }
@@ -505,6 +525,8 @@ impl FromStr for Action {
             "conn.session.issue" => Ok(Self::ConnSessionIssue),
             "conn.project.ensure" => Ok(Self::ConnProjectEnsure),
             "conn.pairing.issue" => Ok(Self::ConnPairingIssue),
+            "docker.container.ensure" => Ok(Self::DockerContainerEnsure),
+            "docker.container.restart" => Ok(Self::DockerContainerRestart),
             _ => Err(UnknownActionError),
         }
     }
@@ -555,6 +577,8 @@ pub enum Family {
     /// Incus primitives through the Incus API over its unix socket: instances, network ACLs, instance devices and storage volumes
     /// (ADR 0271 N3).
     Incus,
+    /// Docker primitives through the Docker Engine API over its unix socket: one container (ADR 0271 N3).
+    Docker,
 }
 
 /// The family name is unknown to this executor.
@@ -578,6 +602,7 @@ impl Family {
             "host" => Some(Self::Host),
             "git" => Some(Self::Git),
             "incus" => Some(Self::Incus),
+            "docker" => Some(Self::Docker),
             _ => None,
         }
     }
