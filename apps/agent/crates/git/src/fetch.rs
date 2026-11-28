@@ -26,6 +26,9 @@ struct FetchInput {
     /// Makes a missing repository bare, in the source's object format, once the source is known to hold the ref.
     #[serde(default)]
     create: bool,
+    /// The instance and user Git runs as, instead of the Node; a bundle path is then read inside the instance.
+    #[serde(default)]
+    at: Option<crate::At>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,6 +88,22 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
     let repository = path(&input.repository, "repository")?;
     let reference = full_ref(&input.reference)?;
     let into = full_ref(&input.into)?;
+    if input.at.is_some() && input.create {
+        return Err(invalid("create makes a repository on the Node only"));
+    }
+    if let (
+        Some(_),
+        Source::Url {
+            credential: Some(_),
+            ..
+        },
+    ) = (&input.at, &input.source)
+    {
+        return Err(invalid("a credential never goes into an instance"));
+    }
+    if let Some(at) = &input.at {
+        at.checked()?;
+    }
     // Every operand and the credential are checked before anything runs.
     let source = match &input.source {
         Source::Url { url, credential } => {
@@ -97,12 +116,6 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
         }
         Source::Bundle { path: bundle } => {
             let bundle = path(bundle, "bundle")?;
-            let plain = std::fs::symlink_metadata(&bundle)
-                .map_err(|error| Failure::new(CODE, format!("bundle: {error}")))?
-                .is_file();
-            if !plain {
-                return Err(invalid("bundle is not a plain file"));
-            }
             Checked::Bundle(bundle.display().to_string())
         }
     };
@@ -110,6 +123,20 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
         Checked::Url(_, Some(credential)) => credential.masks.iter().map(String::as_str).collect(),
         _ => Vec::new(),
     };
+    let system = &system.targeted(input.at.as_ref(), None)?;
+    if let Checked::Bundle(bundle) = &source {
+        let plain = system
+            .kind(Path::new(bundle))
+            .map_err(|failure| Failure::new(CODE, format!("bundle: {}", failure.detail)))?;
+        match plain {
+            None => return Err(Failure::new(CODE, "bundle: No such file or directory")),
+            Some(true) => return Err(invalid("bundle is not a plain file")),
+            Some(false) if !system.in_guest() && !Path::new(bundle).is_file() => {
+                return Err(invalid("bundle is not a plain file"))
+            }
+            Some(false) => {}
+        }
+    }
     let missing = if input.create {
         Missing::Create
     } else {
@@ -127,7 +154,10 @@ fn converge(
     into: &str,
     missing: Missing,
 ) -> Result<Fetched, Failure> {
-    let exists = repository.exists();
+    let exists = system
+        .kind(repository)
+        .map_err(|failure| Failure::new(CODE, failure.detail))?
+        .is_some();
     if !exists && missing == Missing::Refuse {
         return Err(Failure::new(
             "git.repository_missing",

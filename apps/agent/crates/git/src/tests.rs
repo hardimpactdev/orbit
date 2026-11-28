@@ -1326,3 +1326,689 @@ fn the_split_index_check_reads_the_index_header_and_writes_nothing() {
     );
     assert_eq!(read::linked(b"not an index", 20), None);
 }
+
+/// A recording system: each call's argv is kept, and each answer comes from the first rule whose needle the joined argv
+/// holds; a call no rule matches runs for real on the Node (so a guest's Git still reads a real repository in the tests).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Script {
+    pub(crate) calls: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    pub(crate) rules: Vec<(String, Option<i32>, String, String)>,
+}
+
+impl Script {
+    pub(crate) fn answer(
+        &self,
+        argv: &[String],
+        _env: &[(String, String)],
+    ) -> Result<Ran, Failure> {
+        self.calls.lock().expect("calls").push(argv.to_vec());
+        let joined = argv.join(" ");
+        for (needle, code, stdout, stderr) in &self.rules {
+            if joined.contains(needle.as_str()) {
+                return Ok(Ran {
+                    code: *code,
+                    stdout: stdout.clone().into_bytes(),
+                    stderr: stderr.clone(),
+                });
+            }
+        }
+        Err(Failure::new(
+            "git.run_failed",
+            format!("no rule for {joined}"),
+        ))
+    }
+}
+
+fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
+    let mut system = NodeSystem::new("/nonexistent");
+    system.script = Some(Script {
+        calls: std::sync::Arc::default(),
+        rules: rules
+            .iter()
+            .map(|(needle, code, stdout, stderr)| {
+                (
+                    (*needle).to_owned(),
+                    *code,
+                    (*stdout).to_owned(),
+                    (*stderr).to_owned(),
+                )
+            })
+            .collect(),
+    });
+    system
+}
+
+fn calls(system: &NodeSystem) -> Vec<Vec<String>> {
+    system
+        .script
+        .as_ref()
+        .expect("script")
+        .calls
+        .lock()
+        .expect("calls")
+        .clone()
+}
+
+const RUNNING: &str = r#"{"status": "Running"}"#;
+
+fn at() -> serde_json::Value {
+    json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "agent"})
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one recorded read, its every call checked"
+)]
+fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-printf %y", Some(0), "d", ""),
+        ("--show-toplevel", Some(0), "/srv/workspace\n", ""),
+        ("--shared-index-path", Some(0), "\n", ""),
+        (
+            "symbolic-ref --quiet --no-recurse HEAD",
+            Some(0),
+            "refs/heads/main\n",
+            "",
+        ),
+        ("symbolic-ref --quiet -- refs/heads/main", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/heads/main",
+            Some(0),
+            "1111111111111111111111111111111111111111\n",
+            "",
+        ),
+        ("symbolic-ref --quiet -- refs/stash", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/stash",
+            Some(1),
+            "",
+            "fatal: 'refs/stash' - not a valid ref",
+        ),
+        (
+            "status --porcelain=v2",
+            Some(0),
+            "# branch.oid 1111111111111111111111111111111111111111\0? new.txt\0",
+            "",
+        ),
+        (
+            "for-each-ref",
+            Some(0),
+            "1111111111111111111111111111111111111111 \0refs/heads/main\0",
+            "",
+        ),
+    ]);
+    let read = worktree_read(
+        &system,
+        &json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 2000}),
+    )
+    .expect("read");
+    let read = serde_json::to_value(read).expect("json");
+    assert_eq!(read["branch"], "main");
+    assert_eq!(read["untracked"]["paths"], json!(["new.txt"]));
+    let calls = calls(&system);
+    assert_eq!(
+        calls[0],
+        [
+            "/usr/bin/incus",
+            "query",
+            "/1.0/instances/instance-12/state?project=orbit-instances"
+        ]
+    );
+    let status = calls
+        .iter()
+        .find(|argv| argv.iter().any(|part| part == "status"))
+        .expect("status");
+    let git = status
+        .iter()
+        .position(|part| part == "/usr/bin/git")
+        .expect("git");
+    assert_eq!(
+        status[..15],
+        [
+            "/usr/bin/incus",
+            "--project",
+            "orbit-instances",
+            "exec",
+            "--disable-stdin",
+            "--cwd",
+            "/",
+            "instance-12",
+            "--",
+            "/usr/sbin/runuser",
+            "-u",
+            "agent",
+            "--",
+            "/usr/bin/env",
+            "-i"
+        ]
+    );
+    assert!(
+        status[15..git - 2].iter().all(|part| part.contains('=')),
+        "only the fixed environment: {status:?}"
+    );
+    assert_eq!(status[git - 2], "/usr/bin/timeout");
+    assert!(status[git - 1]
+        .parse::<u32>()
+        .is_ok_and(|seconds| (1..=2).contains(&seconds)));
+    assert_eq!(status[git + 1], "--no-optional-locks");
+    assert!(status.ends_with(&[
+        "-C".to_owned(),
+        "/srv/workspace".to_owned(),
+        "status".to_owned(),
+        "--porcelain=v2".to_owned(),
+        "--branch".to_owned(),
+        "-z".to_owned(),
+        "--untracked-files=all".to_owned(),
+        "--no-renames".to_owned()
+    ]));
+    // The repository's own configuration is honoured inside the instance: no config listing runs there.
+    assert!(!calls
+        .iter()
+        .any(|argv| argv.iter().any(|part| part == "--show-scope")));
+}
+
+#[test]
+fn at_refuses_bad_names_and_root_before_anything_runs() {
+    for bad in [
+        json!({"instance": {"project": "-x", "name": "instance-12"}, "user": "agent"}),
+        json!({"instance": {"project": "orbit-instances", "name": "1st"}, "user": "agent"}),
+        json!({"instance": {"project": "orbit-instances", "name": "a;b"}, "user": "agent"}),
+        json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "root"}),
+        json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "Agent"}),
+        json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "-u"}),
+        json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "a".repeat(33)}),
+        json!({"instance": {"project": "orbit-instances", "name": "instance-12"}, "user": "agent", "uid": 0}),
+    ] {
+        let system = recording(&[]);
+        for input in [
+            json!({"worktree": "/srv/workspace", "at": bad}),
+            json!({"worktree": "/srv/workspace", "branch": "main", "at": bad}),
+            json!({"repository": "/r", "ref": "refs/heads/x", "state": "absent", "expect": null, "at": bad}),
+            json!({"repository": "/r", "ref": "refs/heads/x", "into": "refs/heads/x", "source": {"bundle": {"path": "/b"}}, "at": bad}),
+            json!({"repository": "/r", "budget_ms": 100, "queries": [{"holds": []}], "at": bad}),
+        ] {
+            let failure = match input
+                .get("queries")
+                .map(|_| 0)
+                .or(input.get("into").map(|_| 1))
+                .or(input.get("state").map(|_| 2))
+                .or(input.get("branch").map(|_| 3))
+                .unwrap_or(4)
+            {
+                0 => history_read(&system, &input).map(|_| ()),
+                1 => fetch(&system, &input).map(|_| ()),
+                2 => ref_ensure(&system, &input).map(|_| ()),
+                3 => checkout(&system, &input).map(|_| ()),
+                _ => worktree_read(&system, &input).map(|_| ()),
+            };
+            assert_eq!(code(failure), "git.input_invalid", "{input}");
+        }
+        assert_eq!(calls(&system).len(), 0, "nothing ran for {bad}");
+    }
+    let system = recording(&[]);
+    for budget in [0, 10_001] {
+        assert_eq!(
+            code(worktree_read(
+                &system,
+                &json!({"worktree": "/srv/workspace", "budget_ms": budget})
+            )),
+            "git.input_invalid"
+        );
+    }
+    assert_eq!(
+        code(fetch(
+            &system,
+            &json!({"repository": "/r", "ref": "refs/heads/x", "into": "refs/heads/x", "create": true,
+            "source": {"bundle": {"path": "/b"}}, "at": at()})
+        )),
+        "git.input_invalid"
+    );
+    assert_eq!(calls(&system).len(), 0);
+}
+
+#[test]
+fn a_stopped_instance_is_unavailable_and_an_exec_failure_is_unreachable() {
+    let stopped = recording(&[("incus query", Some(0), r#"{"status": "Stopped"}"#, "")]);
+    assert_eq!(
+        code(worktree_read(
+            &stopped,
+            &json!({"worktree": "/w", "at": at()})
+        )),
+        "git.instance_unavailable"
+    );
+    assert_eq!(
+        calls(&stopped).len(),
+        1,
+        "a stopped instance is never woken"
+    );
+    let missing = recording(&[("incus query", Some(1), "", "Error: Instance not found")]);
+    assert_eq!(
+        code(ref_ensure(
+            &missing,
+            &json!({"repository": "/r", "ref": "refs/heads/x", "state": "absent", "expect": null, "at": at()})
+        )),
+        "git.instance_unreachable"
+    );
+    let refused = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("exec", Some(1), "", "runuser: user agent does not exist"),
+    ]);
+    assert_eq!(
+        code(checkout(
+            &refused,
+            &json!({"worktree": "/w", "branch": "main", "at": at()})
+        )),
+        "git.instance_unreachable"
+    );
+}
+
+#[test]
+fn the_budget_kills_the_process_group_at_its_deadline() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let mut system = s.system.clone();
+    system.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(150));
+    let started = std::time::Instant::now();
+    // A child that would outlive the bound: the whole group goes at the deadline.
+    let ran = system.exec(
+        &[
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "sleep 5 & sleep 5".to_owned(),
+        ],
+        &[],
+        &[],
+    );
+    assert_eq!(code(ran), "git.read_timeout");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    // A read whose budget is spent answers the same code.
+    let spent = s.system.targeted(None, Some(1)).expect("budget");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(
+        code(worktree_read(
+            &spent,
+            &json!({"worktree": tree.display().to_string()})
+        )),
+        "git.read_timeout"
+    );
+}
+
+fn bundle_input(repository: &Path, path: &Path, exclude: &[&str]) -> serde_json::Value {
+    json!({"repository": repository.display().to_string(), "ref": "refs/heads/main", "exclude": exclude,
+        "path": path.display().to_string(), "mode": "0640"})
+}
+
+#[test]
+fn a_bundle_round_trips_through_fetch_and_repeats_with_no_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    let file = s.at("main.bundle");
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    let made =
+        bundle_ensure(&s.system, &bundle_input(&tree, &file, &[&first, missing])).expect("bundle");
+    let made = serde_json::to_value(&made).expect("json");
+    assert_eq!(made["changes"], 1);
+    assert_eq!(
+        made["heads"],
+        json!([{"ref": "refs/heads/main", "commit": second}])
+    );
+    assert_eq!(
+        made["prerequisites"],
+        json!([first]),
+        "the commit the repository lacks is dropped"
+    );
+    assert_eq!(made["bytes"], std::fs::metadata(&file).expect("file").len());
+    assert_eq!(
+        std::fs::metadata(&file).expect("file").permissions().mode() & 0o777,
+        0o640
+    );
+    let again = serde_json::to_value(
+        bundle_ensure(&s.system, &bundle_input(&tree, &file, &[&first])).expect("again"),
+    )
+    .expect("json");
+    assert_eq!(again["changes"], 0);
+    assert_eq!(again["sha256"], made["sha256"]);
+    assert_eq!(
+        std::fs::read_dir(s.dir.path()).expect("dir").count(),
+        3,
+        "no temporary file is left: {:?}",
+        std::fs::read_dir(s.dir.path())
+            .expect("dir")
+            .collect::<Vec<_>>()
+    );
+    // A receiver that holds the prerequisite fetches the bundle.
+    let receiver = s.at("receiver.git");
+    git(
+        s.dir.path(),
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            receiver.to_str().expect("path"),
+        ],
+    );
+    git(
+        &receiver,
+        &[
+            "fetch",
+            "--quiet",
+            tree.to_str().expect("path"),
+            &format!("{first}:refs/heads/base"),
+        ],
+    );
+    let fetched = fetch(
+        &s.system,
+        &json!({"repository": receiver.display().to_string(), "ref": "refs/heads/main",
+        "into": "refs/heads/main", "source": {"bundle": {"path": file.display().to_string()}}}),
+    )
+    .expect("fetch");
+    assert_eq!(fetched.commit.as_deref(), Some(second.as_str()));
+}
+
+#[test]
+fn a_bundle_refuses_bad_input_a_missing_ref_and_a_symbolic_ref() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    let file = s.at("b.bundle");
+    let mut input = bundle_input(&tree, &file, &[]);
+    input["mode"] = json!("644");
+    assert_eq!(code(bundle_ensure(&s.system, &input)), "git.input_invalid");
+    let many: Vec<&str> = std::iter::repeat_n(first.as_str(), 17).collect();
+    assert_eq!(
+        code(bundle_ensure(&s.system, &bundle_input(&tree, &file, &many))),
+        "git.input_invalid"
+    );
+    assert_eq!(
+        code(bundle_ensure(
+            &s.system,
+            &bundle_input(&s.at("none"), &file, &[])
+        )),
+        "git.repository_missing"
+    );
+    let mut input = bundle_input(&tree, &file, &[]);
+    input["ref"] = json!("refs/heads/gone");
+    assert_eq!(code(bundle_ensure(&s.system, &input)), "git.ref_missing");
+    git(
+        &tree,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    input["ref"] = json!("refs/heads/alias");
+    assert_eq!(code(bundle_ensure(&s.system, &input)), "git.ref_symbolic");
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        code(bundle_ensure(
+            &s.system,
+            &bundle_input(&tree, &file, &[&head])
+        )),
+        "git.bundle_failed",
+        "an empty bundle fails"
+    );
+    assert!(!file.exists());
+}
+
+fn history(
+    s: &Scratch,
+    repository: &Path,
+    queries: &serde_json::Value,
+) -> Result<serde_json::Value, Failure> {
+    history_read(&s.system, &json!({"repository": repository.display().to_string(), "budget_ms": 10_000, "queries": queries}))
+        .map(|answer| serde_json::to_value(answer).expect("json"))
+}
+
+#[test]
+fn a_history_read_answers_each_query_kind_in_order() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    git(&tree, &["switch", "--quiet", "-c", "side", &first]);
+    std::fs::write(tree.join("c.txt"), "c\n").expect("file");
+    git(&tree, &["add", "c.txt"]);
+    git(&tree, &["commit", "--quiet", "-m", "side"]);
+    let side = git(&tree, &["rev-parse", "HEAD"]);
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    let answered = history(&s, &tree, &json!([
+        {"holds": [second, missing, first]},
+        {"count": {"from": first, "to": "refs/heads/main"}},
+        {"merge_base": ["refs/heads/main", side]},
+        {"is_ancestor": [first, "refs/heads/side"]},
+        {"is_ancestor": ["refs/heads/side", "refs/heads/main"]},
+        {"changed_paths": {"from": "refs/heads/main", "to": side}},
+        {"reachable": {"tips": ["refs/heads/main", missing, "refs/heads/gone"], "not": [first]}},
+    ])).expect("history");
+    assert_eq!(
+        answered,
+        json!({"answers": [
+            [second, first],
+            1,
+            first,
+            true,
+            false,
+            {"count": 2, "paths": ["a.txt", "c.txt"], "truncated": false},
+            {"commits": [second], "truncated": false},
+        ]})
+    );
+}
+
+#[test]
+fn a_history_read_truncates_refuses_and_fails_as_typed() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    // Paths that pass the 48 KiB bound together.
+    for index in 0..700 {
+        std::fs::write(tree.join(format!("{index:04}-{}", "p".repeat(80))), "x").expect("file");
+    }
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "--quiet", "-m", "many"]);
+    let answered = history(
+        &s,
+        &tree,
+        &json!([{"changed_paths": {"from": second, "to": "refs/heads/main"}}]),
+    )
+    .expect("history");
+    let list = &answered["answers"][0];
+    assert_eq!(list["count"], 700);
+    assert_eq!(list["truncated"], true);
+    assert!(list["paths"].as_array().expect("paths").len() < 700);
+    assert!(read::embedded(&answered) <= read::ANSWER_BYTES);
+    git(
+        &tree,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    assert_eq!(
+        code(history(
+            &s,
+            &tree,
+            &json!([{"merge_base": ["refs/heads/alias", first]}])
+        )),
+        "git.ref_symbolic"
+    );
+    assert_eq!(
+        code(history(
+            &s,
+            &tree,
+            &json!([{"count": {"from": "abcdefabcdefabcdefabcdefabcdefabcdefabcd", "to": first}}])
+        )),
+        "git.read_failed",
+        "a missing commit outside holds and reachable fails"
+    );
+    for bad in [
+        json!([]),
+        json!([{"merge_base": ["HEAD", first]}]),
+        json!([{"merge_base": ["--all", first]}]),
+        json!([{"holds": ["main"]}]),
+        json!([{"log": {}}]),
+        json!([{"reachable": {"tips": [], "not": []}}]),
+    ] {
+        assert_eq!(code(history(&s, &tree, &bad)), "git.input_invalid", "{bad}");
+    }
+    let many: Vec<serde_json::Value> = (0..65).map(|_| json!({"holds": [first]})).collect();
+    assert_eq!(code(history(&s, &tree, &json!(many))), "git.input_invalid");
+    let timed = s.system.targeted(None, Some(1)).expect("budget");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(
+        code(history_read(
+            &timed,
+            &json!({"repository": tree.display().to_string(), "budget_ms": 1,
+        "queries": [{"holds": [first]}]})
+        )),
+        "git.read_timeout"
+    );
+}
+
+#[test]
+fn reachable_stops_at_its_bound_and_says_so() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let mut script = String::new();
+    for index in 0..5001 {
+        std::fmt::Write::write_fmt(
+            &mut script,
+            format_args!("commit refs/heads/long\ncommitter T <t@t> {index} +0000\ndata 0\n\n"),
+        )
+        .expect("script");
+    }
+    let mut import = Command::new(GIT)
+        .arg("-C")
+        .arg(&tree)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("import");
+    std::io::Write::write_all(import.stdin.as_mut().expect("stdin"), script.as_bytes())
+        .expect("write");
+    assert!(import.wait().expect("wait").success());
+    let answered = history(
+        &s,
+        &tree,
+        &json!([{"reachable": {"tips": ["refs/heads/long"], "not": []}}]),
+    )
+    .expect("history");
+    let commits = answered["answers"][0]["commits"]
+        .as_array()
+        .expect("commits")
+        .len();
+    assert!(commits > 0 && commits < 5000, "{commits}");
+    assert_eq!(answered["answers"][0]["truncated"], true);
+    assert!(read::embedded(&answered) <= read::ANSWER_BYTES);
+    // Under the bound, the newest commits come first and nothing is cut.
+    let few = history(
+        &s,
+        &tree,
+        &json!([{"reachable": {"tips": ["refs/heads/long"], "not": ["refs/heads/long~3"]}}]),
+    );
+    assert_eq!(
+        code(few),
+        "git.input_invalid",
+        "a revision is a full object id or a full ref only"
+    );
+    let tip = git(&tree, &["rev-parse", "long"]);
+    let base = git(&tree, &["rev-parse", "long~3"]);
+    let few = history(
+        &s,
+        &tree,
+        &json!([{"reachable": {"tips": [tip], "not": [base]}}]),
+    )
+    .expect("history");
+    assert_eq!(
+        few["answers"][0]["commits"]
+            .as_array()
+            .expect("commits")
+            .len(),
+        3
+    );
+    assert_eq!(few["answers"][0]["commits"][0], json!(tip));
+    assert_eq!(few["answers"][0]["truncated"], false);
+}
+
+#[test]
+fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_there() {
+    let oid = "2222222222222222222222222222222222222222";
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-maxdepth 0 -printf %y", Some(0), "f", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        ("--is-bare-repository", Some(0), "false\n", ""),
+        ("symbolic-ref --quiet -- refs/heads/sync", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/heads/sync",
+            Some(0),
+            "2222222222222222222222222222222222222222\n",
+            "",
+        ),
+        (
+            "bundle list-heads",
+            Some(0),
+            "2222222222222222222222222222222222222222 refs/heads/main\n",
+            "",
+        ),
+        ("--show-object-format", Some(0), "sha1\n", ""),
+        ("fetch --quiet", Some(0), "", ""),
+    ]);
+    let fetched = fetch(
+        &system,
+        &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/sync",
+        "source": {"bundle": {"path": "/tmp/sync.bundle"}}, "at": at()}),
+    )
+    .expect("fetch");
+    assert_eq!((fetched.commit.as_deref(), fetched.changes), (Some(oid), 0));
+    let calls = calls(&system);
+    let heads = calls
+        .iter()
+        .find(|argv| argv.iter().any(|part| part == "list-heads"))
+        .expect("list-heads");
+    assert_eq!(
+        heads[..8],
+        [
+            "/usr/bin/incus",
+            "--project",
+            "orbit-instances",
+            "exec",
+            "--disable-stdin",
+            "--cwd",
+            "/",
+            "instance-12"
+        ]
+    );
+    assert!(heads.ends_with(&[
+        "bundle".to_owned(),
+        "list-heads".to_owned(),
+        "--".to_owned(),
+        "/tmp/sync.bundle".to_owned()
+    ]));
+    let probe = calls
+        .iter()
+        .find(|argv| argv.iter().any(|part| part == "/usr/bin/find"))
+        .expect("find");
+    assert!(probe.ends_with(&[
+        "/usr/bin/find".to_owned(),
+        "/tmp/sync.bundle".to_owned(),
+        "-maxdepth".to_owned(),
+        "0".to_owned(),
+        "-printf".to_owned(),
+        "%y".to_owned()
+    ]));
+    assert!(
+        probe[..probe.len() - 6].ends_with(&["/usr/bin/env".to_owned(), "-i".to_owned()]),
+        "find takes no environment"
+    );
+
+    let nested = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("--show-toplevel", Some(0), "/srv/workspace\n", ""),
+        (
+            "-mindepth 1",
+            Some(0),
+            "d .git\0f .git/HEAD\0d src\0d src/vendor\0f src/vendor/.git\0",
+            "",
+        ),
+    ]);
+    assert_eq!(
+        code(checkout(
+            &nested,
+            &json!({"worktree": "/srv/workspace", "branch": "main", "at": at()})
+        )),
+        "git.nested_repository"
+    );
+}

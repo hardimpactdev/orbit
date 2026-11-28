@@ -150,6 +150,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
+| `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
+| `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | One session, one project and one pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 
 Three notes apply to every row.
@@ -432,14 +434,18 @@ Deviation from main, for safety: a file with a PEM block openssl cannot read (en
 
 ### The git family
 
-The `git` family (`crates/git`, agent 0.41.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree or one ref on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` reads only, outside the journal, and the three others are receipt-fenced like the actions they replace.
+The `git` family (`crates/git`, agent 0.41.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree or one ref on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` and `git.history.read` read only, outside the journal, on the signed-read path, and the four others are receipt-fenced like the actions they replace.
 
 | Action | Input | Answer |
 | --- | --- | --- |
 | `git.fetch` | `repository`, `ref`, `into`, `source`, `create` | `{"commit", "changes"}` |
 | `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
-| `git.worktree.read` | `worktree`, optional `against` | `{"state": "absent"}`, or the state of the work tree |
+| `git.worktree.read` | `worktree`, optional `against`, `budget_ms` | `{"state": "absent"}`, or the state of the work tree |
+| `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
+| `git.history.read` | `repository`, `budget_ms`, `queries` | `{"answers"}` |
+
+`git.fetch`, `git.checkout`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
 `git.fetch` fetches `+<ref>:<into>`, both full refs, from a `source` that is either `{"url": {"url", "credential"}}`, with the credential optional, or `{"bundle": {"path"}}`. It reads the source's ref first, with `ls-remote` or `bundle list-heads`. A source that lacks `ref` answers `commit: null`, changes nothing and makes no repository.
 
@@ -492,7 +498,46 @@ A URL fetch's credential is a blob reference to a `store` credential line, `http
 
 Git's askpass is the fixed `/usr/bin/printenv`, and the answers sit in two environment entries named exactly as Git's prompts, `Username for 'https://<host>': ` and `Password for 'https://<user>@<host>': `. So Git sends the credential only when the server asks for it, never as a header up front. Nothing reaches the argument list or a file. A credentialed call keeps none of Git's own messages, and every failure detail masks the password, its encoded form and all URL user information.
 
-Git refuses a repository that the executor's user does not own (`safe.directory`), and the family never relaxes that, so a repository or work tree it acts on belongs to root. A work tree inside an Incus instance is not covered yet. The bundle transfer covered is the import of a bundle file that is already on the Node.
+Git refuses a repository that the executor's user does not own (`safe.directory`), and the family never relaxes that, so a repository or work tree it acts on on the Node belongs to root.
+
+#### Writing a bundle
+
+`git.bundle.ensure` runs on the Node only and takes no `at`. It writes the bundle of `ref`, a full ref, minus every commit that `exclude` reaches. `exclude` names at most 16 full object ids, and one the repository lacks is dropped first, so the receiver's last known commits can be passed as they are. `mode` is four octal digits up to `0777`.
+
+The bundle is written to a new file in the target's own folder, checked with `git bundle verify` against the repository, and renamed over `path`. When `path` already holds the same bytes, the new file is removed and the answer has `changes: 0`, or 1 when only its mode had to be set. The answer names the file's `sha256` and `bytes`, the `heads` it carries (each `{"ref", "commit"}`) and the `prerequisites` a receiver must hold. A missing repository fails `git.repository_missing`, a symbolic `ref` `git.ref_symbolic`, a missing one `git.ref_missing`, and any other failure, such as an empty bundle, `git.bundle_failed`. `git.fetch` with a bundle source reads it back.
+
+#### Reading the commit graph
+
+`git.history.read` answers 1 to 64 `queries` on one repository, in order, as `{"answers": […]}`. Each query is one of a closed set:
+
+| Query | Answer |
+| --- | --- |
+| `{"holds": [commits]}` | The commits of the list that the repository holds, in the list's order |
+| `{"count": {"from", "to"}}` | How many commits `to` reaches that `from` does not |
+| `{"merge_base": [X, Y]}` | Their best common ancestor, or `null` |
+| `{"is_ancestor": [X, Y]}` | Whether X is an ancestor of Y |
+| `{"changed_paths": {"from", "to"}}` | `{"count", "paths", "truncated"}`: the paths whose content differs, as `git.worktree.read` lists them |
+| `{"reachable": {"tips", "not"}}` | `{"commits", "truncated"}`: the commits `tips` reach and `not` does not, newest first |
+
+A commit is a full object id. X, Y, `from`, `to`, `tips` and `not` each take a full object id or a full ref, and a ref is resolved one level first: a symbolic one refuses `git.ref_symbolic`. A list names at most 5,000 commits. `holds` and `reachable` skip a missing commit or ref (`--ignore-missing`), and any other query on one fails `git.read_failed`. `reachable` stops at 5,000 commits. Both `changed_paths` and `reachable` lists share the answer's 48 KiB bound, in order, and say `truncated` when they stop early. The read takes no lock, writes nothing, and fails `git.read_timeout` at `budget_ms`.
+
+#### Git inside an instance
+
+`at` is `{"instance": {"project", "name"}, "user"}`. Without it, nothing changes. With it, the primitive runs Git inside that Incus instance on this Node, as that user. Driver decision (a), 2026-11-28, holds that this is targeting ("the Node, or one Incus instance on it") and not a generic command: the argument list is fixed and the user is checked. `project` and `name` must be Incus names, and `user` must match `[a-z_][a-z0-9_-]{0,31}` and is never `root`. Any other value fails `git.input_invalid` before anything runs.
+
+The primitive first reads the instance's state with `incus query`, so it never starts one. An instance that does not run fails `git.instance_unavailable`. A failed query, or an `incus exec`, `runuser` or `env` failure before Git runs, fails `git.instance_unreachable`. Each Git call then keeps its argument list and runs as:
+
+```
+incus --project P exec --disable-stdin --cwd / <name> -- /usr/sbin/runuser -u <user> -- /usr/bin/env -i <fixed environment> /usr/bin/timeout <seconds> /usr/bin/git --no-optional-locks <fixed settings> -C <path> <args>
+```
+
+Inside the instance, `/usr/bin/git` is the guest's own binary (driver decision (b)). The fixed `/usr/bin/git` guarantee above covers the Node. The fixed environment and settings are the same as on the Node. A credential never goes into an instance, so a URL fetch with a credential fails `git.input_invalid` with `at`, and so does `create`. A bundle source's path is read inside the instance.
+
+The checks that read the disk run there too, as the same user, through the guest's `/usr/bin/find` with a fixed argument list: whether a path exists and is a folder, and, for `git.checkout`, every entry below the work tree for its collision and nested repository guards. The split-index check asks the guest's Git (`rev-parse --shared-index-path`) instead of reading the index file.
+
+The refused configuration keys protect root on the Node (driver decision (c)). They apply unchanged without `at`. With `at`, a non-root user in its own instance runs Git under the repository's own configuration, as `instance.work_read` does today, so the list is not read.
+
+`git.worktree.read` and `git.history.read` take `budget_ms`, 1 to 10,000 (optional on `git.worktree.read`). Each call runs in a process group of its own, and the whole group is killed at the deadline, as `instance.work_read` does: the read fails `git.read_timeout`.
 
 An executor reports the git actions from agent 0.41.0, and the Gateway enables the family on app-dev Nodes from that version (`NodeExecutorInput::FamilySince`).
 
@@ -699,7 +744,7 @@ A unit in an Instance container is not covered: Swamp first moves the container'
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read` and `incus.instance.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, so a change always takes the durable order stream.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read`, `git.history.read` and `incus.instance.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
 

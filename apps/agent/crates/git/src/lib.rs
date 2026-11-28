@@ -4,31 +4,45 @@
 //! - [`checkout`] (`git.checkout`): the branch of one work tree, checked out, renamed, reset or cleaned.
 //! - [`ref_ensure`] (`git.ref.ensure`): one ref, set only from an expected old value, or absent.
 //! - [`worktree_read`] (`git.worktree.read`): the state of one work tree, read only.
+//! - [`bundle_ensure`] (`git.bundle.ensure`): one bundle file of one ref, written from a repository on the Node.
+//! - [`history_read`] (`git.history.read`): answers about one repository's commit graph, read only.
+//!
+//! An order may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
+//! as that user, through `incus exec` with the same Git argument list; `/usr/bin/git` is the guest's own binary there.
 //!
 //! Every path, ref, URL and credential reference comes from the order; none is an Orbit name. Git runs as
 //! `/usr/bin/git` with an argument list fixed here, never through a shell, in a cleared environment, and with `--` or
 //! `--end-of-options` before each operand where Git takes it. Every operand is checked first, so none can read as an option.
 //! A repository whose own configuration could redirect a transport or run a program is refused before anything runs.
 
+mod bundle;
 mod checkout;
 mod fetch;
+mod history;
 mod read;
 mod reference;
 #[cfg(test)]
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+pub use bundle::bundle_ensure;
 pub use checkout::checkout;
 pub use fetch::fetch;
+pub use history::history_read;
 pub use read::worktree_read;
 pub use reference::ref_ensure;
 
 const GIT: &str = "/usr/bin/git";
 const TIMEOUT: &str = "/usr/bin/timeout";
+const INCUS: &str = "/usr/bin/incus";
+const RUNUSER: &str = "/usr/sbin/runuser";
+const ENV: &str = "/usr/bin/env";
+const FIND: &str = "/usr/bin/find";
 /// A local call's bound; a remote call has its own.
 const LOCAL_SECONDS: u32 = 60;
 const REMOTE_SECONDS: u32 = 120;
@@ -88,6 +102,97 @@ pub(crate) fn invalid(detail: impl Into<String>) -> Failure {
 #[derive(Debug, Clone)]
 pub struct NodeSystem {
     blobs: PathBuf,
+    /// The instance Git runs in, when the order names `at`.
+    guest: Option<Guest>,
+    /// The order's budget: every call is stopped at it, with its whole process group (`git.read_timeout`).
+    deadline: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) script: Option<tests::Script>,
+}
+
+/// `at` in an order: one Incus instance on this host and a non-root user in it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct At {
+    instance: AtInstance,
+    user: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AtInstance {
+    project: String,
+    name: String,
+}
+
+/// A checked `at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Guest {
+    project: String,
+    name: String,
+    user: String,
+}
+
+/// An Incus project name: a letter or digit, then letters, digits, `_`, `.` or `-`, at most 63 bytes.
+fn project_name(value: &str) -> bool {
+    value.len() <= 63
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+/// An Incus instance name: a host name label, a letter first, at most 63 bytes.
+fn instance_name(value: &str) -> bool {
+    value.len() <= 63
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// A user name `[a-z_][a-z0-9_-]{0,31}`, never `root`.
+fn user_name(value: &str) -> bool {
+    value != "root"
+        && value.len() <= 32
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte == b'_')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
+}
+
+/// A budget in milliseconds, 1 to 10,000.
+pub(crate) fn budget(value: u64) -> Result<u64, Failure> {
+    if (1..=10_000).contains(&value) {
+        Ok(value)
+    } else {
+        Err(invalid("budget_ms is not 1 to 10000"))
+    }
+}
+
+impl At {
+    pub(crate) fn checked(&self) -> Result<Guest, Failure> {
+        if !project_name(&self.instance.project) || !instance_name(&self.instance.name) {
+            return Err(invalid("at names no valid Incus project and instance"));
+        }
+        if !user_name(&self.user) {
+            return Err(invalid("at names no valid non-root user"));
+        }
+        Ok(Guest {
+            project: self.instance.project.clone(),
+            name: self.instance.name.clone(),
+            user: self.user.clone(),
+        })
+    }
 }
 
 /// Settings every call takes: no hook, no filesystem monitor, no program Git could start for a credential, diff, pager or
@@ -121,7 +226,55 @@ impl NodeSystem {
     pub fn new(blobs: impl Into<PathBuf>) -> Self {
         Self {
             blobs: blobs.into(),
+            guest: None,
+            deadline: None,
+            #[cfg(test)]
+            script: None,
         }
+    }
+
+    /// Whether Git runs inside an instance.
+    pub(crate) fn in_guest(&self) -> bool {
+        self.guest.is_some()
+    }
+
+    /// The system an order's calls take: on the Node, or inside the instance `at` names once it is checked to run, and
+    /// bounded by the order's budget from now. Every operand of `at` is checked before anything runs.
+    pub(crate) fn targeted(
+        &self,
+        at: Option<&At>,
+        budget_ms: Option<u64>,
+    ) -> Result<Self, Failure> {
+        let guest = at.map(At::checked).transpose()?;
+        let budget_ms = budget_ms.map(budget).transpose()?;
+        let mut system = self.clone();
+        if let Some(ms) = budget_ms {
+            system.deadline = Some(Instant::now() + Duration::from_millis(ms));
+        }
+        if let Some(guest) = &guest {
+            let url = format!(
+                "/1.0/instances/{}/state?project={}",
+                guest.name, guest.project
+            );
+            let argv = vec![INCUS.to_owned(), "query".to_owned(), url];
+            let ran = system.exec(&argv, &[], &[])?;
+            if ran.code != Some(0) {
+                return Err(Failure::new(
+                    "git.instance_unreachable",
+                    format!("incus query: {}", ran.stderr.trim()),
+                ));
+            }
+            let state: serde_json::Value = serde_json::from_slice(&ran.stdout)
+                .map_err(|_| Failure::new("git.instance_unreachable", "incus answered no state"))?;
+            if state.get("status").and_then(serde_json::Value::as_str) != Some("Running") {
+                return Err(Failure::new(
+                    "git.instance_unavailable",
+                    format!("{} does not run", guest.name),
+                ));
+            }
+        }
+        system.guest = guest;
+        Ok(system)
     }
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
@@ -131,10 +284,6 @@ impl NodeSystem {
     /// Runs Git on one folder with the fixed settings, a cleared environment and a time limit. `secret` holds environment
     /// entries that carry a credential, never in the argument list that other users can read. Answers the exit
     /// code (`None` for a signal), standard output as bytes and standard error.
-    #[expect(
-        clippy::unused_self,
-        reason = "Git runs on the host this system stands for, beside its blob cache"
-    )]
     pub(crate) fn run(
         &self,
         seconds: u32,
@@ -144,45 +293,257 @@ impl NodeSystem {
         args: &[&str],
     ) -> Result<Ran, Failure> {
         // Discovery stops at the named folder, so a path that is no repository never resolves to one above it.
-        let ceiling = at.parent().unwrap_or(at);
-        let mut command = Command::new(TIMEOUT);
-        command
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", "/nonexistent")
-            .env("LC_ALL", "C")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "/bin/false")
-            .env("GIT_CEILING_DIRECTORIES", ceiling);
-        // A credentialed fetch replaces `GIT_ASKPASS` and adds the answers it reads; nothing else enters the environment.
-        command.envs(
-            secret
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str())),
-        );
-        command
-            .arg(seconds.to_string())
-            .arg(GIT)
-            .arg("--no-optional-locks");
+        let ceiling = at.parent().unwrap_or(at).display().to_string();
+        let seconds = match self.deadline {
+            Some(deadline) => u32::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .div_ceil(1000),
+            )
+            .unwrap_or(u32::MAX)
+            .clamp(1, seconds),
+            None => seconds,
+        };
+        let mut git: Vec<String> = vec![
+            TIMEOUT.to_owned(),
+            seconds.to_string(),
+            GIT.to_owned(),
+            "--no-optional-locks".to_owned(),
+        ];
         for setting in FIXED
             .iter()
             .map(|setting| (*setting).to_owned())
             .chain(settings.iter().cloned())
         {
-            command.arg("-c").arg(setting);
+            git.push("-c".to_owned());
+            git.push(setting);
         }
-        let output = command
-            .arg("-C")
-            .arg(at)
-            .args(args)
-            .output()
+        git.push("-C".to_owned());
+        git.push(at.display().to_string());
+        git.extend(args.iter().map(|arg| (*arg).to_owned()));
+        let env = [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/nonexistent"),
+            ("LC_ALL", "C"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_ASKPASS", "/bin/false"),
+            ("GIT_CEILING_DIRECTORIES", ceiling.as_str()),
+        ];
+        let Some(guest) = &self.guest else {
+            // A credentialed fetch replaces `GIT_ASKPASS` and adds the answers it reads; nothing else enters the environment.
+            let mut env: Vec<(String, String)> = env
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            env.extend(secret.iter().cloned());
+            return self.exec(&git, &env, &[]);
+        };
+        // Inside the instance the environment is the fixed `env -i` list; a secret never goes there, as an argument list
+        // is readable by every user of the Node.
+        if !secret.is_empty() {
+            return Err(invalid("a credential cannot go into an instance"));
+        }
+        let mut tail: Vec<String> = env
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+        tail.extend(git);
+        self.in_instance(guest, tail)
+    }
+
+    /// Runs one fixed program inside the instance as its user, with only the environment `tail` starts with.
+    fn in_instance(&self, guest: &Guest, tail: Vec<String>) -> Result<Ran, Failure> {
+        let mut argv: Vec<String> = [
+            INCUS,
+            "--project",
+            &guest.project,
+            "exec",
+            "--disable-stdin",
+            "--cwd",
+            "/",
+            &guest.name,
+            "--",
+            RUNUSER,
+            "-u",
+            &guest.user,
+            "--",
+            ENV,
+            "-i",
+        ]
+        .iter()
+        .map(|part| (*part).to_owned())
+        .collect();
+        argv.extend(tail);
+        let ran = self.exec(&argv, &[], &[])?;
+        // Incus, `runuser`, `env` and `timeout` speak before Git does; none of their failures is Git's answer.
+        if matches!(ran.code, Some(125..=127 | 255))
+            || ran.stderr.starts_with("Error: ")
+            || ran.stderr.starts_with("runuser: ")
+        {
+            return Err(Failure::new(
+                "git.instance_unreachable",
+                format!("incus exec: {}", ran.stderr.trim()),
+            ));
+        }
+        Ok(ran)
+    }
+
+    /// What is at a path, never following a final link: `Some(true)` for a folder, `Some(false)` for anything else, `None`
+    /// for nothing. Inside an instance, the guest's `find` answers it as the order's user.
+    pub(crate) fn kind(&self, path: &Path) -> Result<Option<bool>, Failure> {
+        let Some(guest) = &self.guest else {
+            return match std::fs::symlink_metadata(path) {
+                Ok(meta) => Ok(Some(meta.is_dir())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(Failure::new("git.run_failed", error.to_string())),
+            };
+        };
+        let ran = self.in_instance(
+            guest,
+            [
+                FIND,
+                &path.display().to_string(),
+                "-maxdepth",
+                "0",
+                "-printf",
+                "%y",
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        match (ran.code, ran.stdout.first()) {
+            (Some(0), Some(kind)) => Ok(Some(*kind == b'd')),
+            (Some(1), _) if ran.stderr.contains("No such file") => Ok(None),
+            _ => Err(Failure::new(
+                "git.run_failed",
+                format!("find: {}", ran.stderr.trim()),
+            )),
+        }
+    }
+
+    /// Inside an instance, every entry below a folder by its relative path and whether it is a folder, from one fixed
+    /// `find` that never follows a link; at most `limit` entries. `None` on the Node, where the caller reads the disk.
+    pub(crate) fn listing(
+        &self,
+        folder: &Path,
+        limit: usize,
+    ) -> Result<Option<std::collections::HashMap<Vec<u8>, bool>>, Failure> {
+        let Some(guest) = &self.guest else {
+            return Ok(None);
+        };
+        let ran = self.in_instance(
+            guest,
+            [
+                FIND,
+                &folder.display().to_string(),
+                "-mindepth",
+                "1",
+                "-printf",
+                "%y %P\\0",
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(
+                "git.run_failed",
+                format!("find: {}", ran.stderr.trim()),
+            ));
+        }
+        let mut held = std::collections::HashMap::new();
+        for entry in entries(&ran.stdout) {
+            if held.len() >= limit {
+                return Err(Failure::new(
+                    "git.nested_repository",
+                    "the work tree is too large to prove it holds no other repository",
+                ));
+            }
+            if let Some(path) = entry.get(2..) {
+                held.insert(path.to_vec(), entry.first() == Some(&b'd'));
+            }
+        }
+        Ok(Some(held))
+    }
+
+    /// Runs one fixed argument list with a cleared environment plus `env` (an `incus` call keeps the executor's own), in a
+    /// process group of its own. At the order's deadline the whole group is killed: `git.read_timeout`.
+    fn exec(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        _stdin: &[u8],
+    ) -> Result<Ran, Failure> {
+        use std::os::unix::process::CommandExt as _;
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return script.answer(argv, env);
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Failure::new(
+                "git.read_timeout",
+                "the order's budget is spent",
+            ));
+        }
+        let (program, arguments) = argv
+            .split_first()
+            .ok_or_else(|| Failure::new("git.run_failed", "no command"))?;
+        let mut command = Command::new(program);
+        if program != INCUS {
+            command.env_clear();
+        }
+        command
+            .envs(
+                env.iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())),
+            )
+            .args(arguments)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
             .map_err(|error| Failure::new("git.run_failed", error.to_string()))?;
+        let stdout = drain(child.stdout.take());
+        let stderr = drain(child.stderr.take());
+        let status = loop {
+            match child
+                .try_wait()
+                .map_err(|error| Failure::new("git.run_failed", error.to_string()))?
+            {
+                Some(status) => break Some(status),
+                None if self
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline) =>
+                {
+                    break None
+                }
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        };
+        let Some(status) = status else {
+            if let Ok(group) = libc::pid_t::try_from(child.id()) {
+                // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+            let _ = child.wait();
+            return Err(Failure::new(
+                "git.read_timeout",
+                "stopped at the order's budget",
+            ));
+        };
         Ok(Ran {
-            code: output.status.code(),
-            stdout: output.stdout,
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            code: status.code(),
+            stdout: stdout.join().unwrap_or_default(),
+            stderr: String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned(),
         })
     }
 
@@ -218,6 +579,16 @@ impl NodeSystem {
         String::from_utf8(self.bytes(code, at, args)?)
             .map_err(|_| Failure::new(code, "git answered bytes that are not UTF-8"))
     }
+}
+
+fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+        }
+        bytes
+    })
 }
 
 /// A blob reference in an order: `{"blob": {"sha256": "…"}}`. The executor fetched and hash-checked it before the run.
@@ -440,7 +811,12 @@ pub(crate) fn require_repository(
         "--absolute-git-dir"
     };
     let top = PathBuf::from(system.text(code, at, &["rev-parse", flag])?.trim());
-    let named = std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?;
+    // Inside an instance the guest's Git resolves the path; a named path that is a link reads as another folder and refuses.
+    let named = if system.in_guest() {
+        at.to_path_buf()
+    } else {
+        std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?
+    };
     let bare = !work_tree
         && system
             .text(code, at, &["rev-parse", "--is-bare-repository"])?
@@ -456,6 +832,11 @@ pub(crate) fn require_repository(
             code,
             format!("{} is not a repository's own folder", at.display()),
         ));
+    }
+    // A non-root user in its own instance runs Git under the repository's own configuration, as Git there always does: the
+    // refused keys protect root on the Node.
+    if system.in_guest() {
+        return Ok(());
     }
     let listed = system.bytes(
         code,

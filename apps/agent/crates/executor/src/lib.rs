@@ -163,7 +163,12 @@ impl Run for Families {
             | Action::ConfigApply | Action::HttpProbe | Action::AccountEnsure | Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue | Action::HostnameEnsure => host(order),
             Action::FileRead | Action::AccountRead => host_read(order),
             Action::SystemdUnitRestart | Action::SystemdUnitSignal => unit_once(order),
-            Action::GitFetch | Action::GitCheckout | Action::GitRefEnsure | Action::GitWorktreeRead => git(order),
+            Action::GitFetch
+            | Action::GitCheckout
+            | Action::GitRefEnsure
+            | Action::GitWorktreeRead
+            | Action::GitBundleEnsure
+            | Action::GitHistoryRead => git(order),
             Action::IncusInstanceEnsure | Action::IncusAclEnsure | Action::IncusDeviceEnsure | Action::IncusVolumeEnsure => incus(order),
             Action::IncusInstanceRead => incus_read(order),
             Action::DockerContainerEnsure | Action::DockerContainerRestart => docker(order, &|_| Err("no journal".to_owned())),
@@ -529,6 +534,8 @@ fn git(order: &VerifiedOrder) -> Outcome {
         Action::GitFetch => orbit_executor_git::fetch(&system, input).map(|fetched| serde_json::json!(fetched)),
         Action::GitCheckout => orbit_executor_git::checkout(&system, input).map(|checked| serde_json::json!(checked)),
         Action::GitRefEnsure => orbit_executor_git::ref_ensure(&system, input).map(|ensured| serde_json::json!(ensured)),
+        Action::GitBundleEnsure => orbit_executor_git::bundle_ensure(&system, input).map(|bundled| serde_json::json!(bundled)),
+        Action::GitHistoryRead => orbit_executor_git::history_read(&system, input).map(|history| serde_json::json!(history)),
         _ => orbit_executor_git::worktree_read(&system, input).map(|read| serde_json::json!(read)),
     };
     answer.map_or_else(

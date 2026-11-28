@@ -823,10 +823,10 @@ mod tests {
         assert!(!Action::Sleep.receipt_fenced() && !Action::InstanceCheckout.receipt_fenced());
         // The host primitives that change a resource are fenced as the Route actions they replace; the read-only probe and reads are not.
         for action in [Action::FileEnsure, Action::DotenvEnsure, Action::PosixAclEnsure, Action::CaTrustEnsure, Action::SystemdUnitEnsure, Action::ConfigApply, Action::AccountEnsure, Action::HostnameEnsure,
-            Action::GitFetch, Action::GitCheckout, Action::GitRefEnsure, Action::IncusInstanceEnsure, Action::SystemdUnitRestart, Action::SystemdUnitSignal, Action::DockerContainerEnsure, Action::DockerContainerRestart] {
+            Action::GitFetch, Action::GitCheckout, Action::GitRefEnsure, Action::GitBundleEnsure, Action::IncusInstanceEnsure, Action::SystemdUnitRestart, Action::SystemdUnitSignal, Action::DockerContainerEnsure, Action::DockerContainerRestart] {
             assert!(action.receipt_fenced() && !action.read_only(), "{action} is fenced");
         }
-        for action in [Action::HttpProbe, Action::FileRead, Action::AccountRead, Action::GitWorktreeRead, Action::IncusInstanceRead] {
+        for action in [Action::HttpProbe, Action::FileRead, Action::AccountRead, Action::GitWorktreeRead, Action::GitHistoryRead, Action::IncusInstanceRead] {
             assert!(action.read_only() && !action.receipt_fenced(), "{action} reads only");
         }
     }
