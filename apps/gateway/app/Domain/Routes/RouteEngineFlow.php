@@ -60,6 +60,9 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
      */
     public const string CsrFeature = 'tls.csr_input';
 
+    /** The feature of `posix.acl.ensure` with `scope: tree` (agent 0.38.0), which Caddy's access takes. */
+    public const string TreeFeature = 'posix.acl.tree';
+
     public const string Domain = '/\A(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\z/D';
 
     /** Earlier outputs as a step's shape check reads them before anything runs: a certificate, and a present file, so each order is sized with a real 64-hex guard. */
@@ -152,12 +155,11 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     }
 
     /**
-     * route.create runs on the engine only for a Route without Caddy access rows, whose every Node with work reports the `host`
-     * family (each host primitive the flow sends), and whose every leaf Node also reports `tls.csr_input`. The `host` family comes
-     * with agent 0.36.0 (NodeExecutorInput::FamilySince), which every build after file.ensure `source_path` carries, so it also
-     * stands for the key copy; that input has no feature of its own. Any other route.create runs on Swamp, as a whole. Caddy
-     * access waits on posix.acl.ensure with `scope: tree` (A4, RouteHostSteps::access), so a Route with access rows
-     * never reaches it on the engine.
+     * route.create runs on the engine only when every Node with work reports the `host` family (each host primitive the flow
+     * sends), every leaf Node also reports `tls.csr_input`, and every Node with Caddy access rows also reports `posix.acl.tree`
+     * (RouteHostSteps::access). The `host` family comes with agent 0.36.0 (NodeExecutorInput::FamilySince), which every build
+     * after file.ensure `source_path` carries, so it also stands for the key copy; that input has no feature of its own. Any
+     * other route.create runs on Swamp, as a whole.
      */
     public function admit(Operation $operation): void
     {
@@ -171,14 +173,12 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
                 throw new EngineUnsupported('A Route to an Instance outside development stays on Swamp.');
             }
         }
-        if (($plan['acl'] ?? []) !== []) {
-            throw new EngineUnsupported('A Route with Caddy access rows runs on Swamp until posix.acl.ensure takes scope tree (A4).');
-        }
         $leaves = array_map(static fn (array $leaf): int => ValidatedData::integer($leaf['node_id']), RouteExecutionProof::objects($plan['leaves']));
         $nodes = array_values(array_unique([...ValidatedData::integerList($plan['site_nodes']), ...$leaves,
             ...array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['dns'] ?? []))]));
         $vpn = array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['dns'] ?? []));
         $sites = array_values(array_unique([...ValidatedData::integerList($plan['site_nodes']), ...$leaves]));
+        $access = array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['acl'] ?? []));
         foreach ($nodes as $node) {
             $host = Node::query()->find($node);
             // A Node with site work is an app-dev Node; a Node with DNS work alone is a VPN Node. Any other Node stays on Swamp.
@@ -194,6 +194,10 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             if (in_array($node, $leaves, true) && ! in_array(self::CsrFeature, $this->bus->nodeFeatures($node), true)) {
                 throw new EngineUnsupported("Node {$node} lacks tls.csr_input; the Route runs on Swamp.");
             }
+            if (in_array($node, $access, true) && (! in_array('posix.acl.ensure', $this->bus->nodeActions($node), true)
+                || ! in_array(self::TreeFeature, $this->bus->nodeFeatures($node), true))) {
+                throw new EngineUnsupported("Node {$node} lacks posix.acl.tree; the Route runs on Swamp.");
+            }
         }
     }
 
@@ -208,7 +212,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         $mine = self::mine($plan, $node);
         $parts = [];
         foreach (array_keys(RouteHostSteps::access(array_map(self::access(...), $mine('acl')))) as $index) {
-            $parts[] = ["acl-{$index}", 'posix.acl.ensure', [], 150_000];
+            $parts[] = ["acl-{$index}", 'posix.acl.ensure', [self::TreeFeature], 150_000];
         }
         foreach (array_keys($mine('url_lines')) as $index) {
             $parts[] = ["url-{$index}", 'dotenv.ensure', [], 60_000];
@@ -514,6 +518,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
 
                 return ['path' => $path, 'user' => $named(ValidatedData::string($row['owner'])), 'values' => [['key' => 'APP_URL', 'value' => substr($line, 8)]]];
             })($mine('url_lines')[$index]),
+            'acl' => RouteHostSteps::access(array_map(self::access(...), $mine('acl')))[$index],
             'account' => ['user' => $users[$index]],
             // A link belongs to its owner and the owner's primary group, as its account read answered them.
             'link' => RouteHostSteps::link(ValidatedData::string($mine('links')[$index]['path']), ValidatedData::string($mine('links')[$index]['target']),

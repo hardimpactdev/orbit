@@ -229,9 +229,34 @@ it('names every site step of a Node as the chart\'s iteration of its Node', func
     ['dns-0-read-catalog', 'Publish private DNS-0'], ['csr-0', 'Make a CSR on the Node-0'], ['sign-1', 'Sign the CSR-1'], ['probe-0', 'Probe the site over TLS-0'],
 ]);
 
-it('leaves a Route with Caddy access to Swamp until posix.acl.ensure takes scope tree', function (): void {
-    app(RouteEngineFlow::class)->steps(routeOperation(routePlan(['acl' => routeAccess()])));
-})->throws(EngineUnsupported::class, 'scope tree');
+it('sends Caddy access as one posix.acl.ensure order per row and path, with scope tree for main\'s recursive rows', function (): void {
+    $operation = routeOperation(routePlan(['acl' => routeAccess()]));
+    $steps = app(RouteEngineFlow::class)->steps($operation);
+    $acl = array_values(array_filter($steps, static fn ($step): bool => str_starts_with($step->name, 'site-3-acl-')));
+    $orders = array_map(static fn ($step): array => app(RouteEngineFlow::class)->input($operation, $step->name, routeRun()), $acl);
+    $caddy = static fn (string $path, string $perms, bool $default, string $scope, bool $optional = false): array => ['path' => $path, 'user' => 'caddy',
+        'perms' => $perms, 'default' => $default, 'optional' => $optional, 'scope' => $scope];
+
+    expect(array_column($acl, 'action'))->each->toBe('posix.acl.ensure')
+        ->and(array_map(static fn ($step): array => $step->features, $acl))->each->toBe(['posix.acl.tree'])
+        ->and($orders)->toBe([
+            // The deny over the checkout: the default entry on every folder, then the access entry on every path.
+            $caddy('/home/orbit/apps/shop', '---', true, 'tree'),
+            $caddy('/home/orbit/apps/shop', '---', false, 'tree'),
+            // Passage through each folder above the served roots, on that folder alone.
+            $caddy('/home/orbit/apps/shop', '--x', false, 'path'),
+            $caddy('/home/orbit/apps', '--x', false, 'path'),
+            $caddy('/home/orbit', '--x', false, 'path'),
+            $caddy('/home', '--x', false, 'path'),
+            $caddy('/home/orbit/apps/shop/storage/app', '--x', false, 'path', true),
+            $caddy('/home/orbit/apps/shop/storage', '--x', false, 'path', true),
+            // The grant over the served roots, the public storage behind its link optional.
+            $caddy('/home/orbit/apps/shop/public', 'r-x', true, 'tree'),
+            $caddy('/home/orbit/apps/shop/storage/app/public', 'r-x', true, 'tree', true),
+            $caddy('/home/orbit/apps/shop/public', 'r-X', false, 'tree'),
+            $caddy('/home/orbit/apps/shop/storage/app/public', 'r-X', false, 'tree', true),
+        ]);
+});
 
 it('leaves a Route that needs a part the engine does not run to Swamp', function (string $list, array $row): void {
     app(RouteEngineFlow::class)->steps(routeOperation(routePlan([$list => [$row]])));

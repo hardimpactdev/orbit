@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Domain\Routes;
 
-use App\Domain\Engine\EngineUnsupported;
 
 /**
  * The inputs of the host catalogue primitives (docs/reference/executor.md#the-host-family) for a Route's files on one Node.
@@ -180,22 +179,31 @@ final readonly class RouteHostSteps
         return ['unit' => $unit, 'enabled' => true, 'state' => 'running', 'budget_ms' => 30_000];
     }
 
+    /** Each access kind's `posix.acl.ensure` entry for Caddy, after RouteWebRootCommands::access: `[perms, default, scope]`. */
+    private const array AccessEntries = ['deny_defaults' => ['---', true, 'tree'], 'deny' => ['---', false, 'tree'], 'passage' => ['--x', false, 'path'],
+        'grant_defaults' => ['r-x', true, 'tree'], 'grant' => ['r-X', false, 'tree']];
+
     /**
-     * Caddy's access to one Route's files. PENDING A4 (`posix.acl.ensure` with `scope: tree`, whose `subject` is a user or a group
-     * and which runs no `setfacl` as another account): every admitted row is recursive over a checkout or its served roots, or
-     * passes through the folders above them (RouteWebRootCommands::access). Once A4 lands, this answers one order per row and
-     * path. Until then a Route with access rows runs on Swamp.
+     * Caddy's access to one Route's files, in RouteWebRootCommands::access's order: one `posix.acl.ensure` order per row and
+     * path. The deny and grant rows recurse over a checkout or its served roots (`setfacl -R`, `find -type d`), so they take
+     * `scope: tree`; the passage through the folders above the roots stays on each folder alone. A path outside a row's
+     * required folders is optional, as main skips it when it is missing.
      *
-     * @param  list<array<string, mixed>>  $rows
-     * @return list<array<string, mixed>>
+     * @param  list<array{kind: string, user: ?string, paths: list<string>, optional_paths: list<string>}>  $rows
+     * @return list<array{path: string, user: string, perms: string, default: bool, optional: bool, scope: string}>
      */
     public static function access(array $rows): array
     {
-        if ($rows !== []) {
-            throw new EngineUnsupported('Caddy access waits on posix.acl.ensure with scope tree (A4); the Route runs on Swamp.');
+        $orders = [];
+        foreach ($rows as $row) {
+            [$perms, $default, $scope] = self::AccessEntries[$row['kind']];
+            foreach ($row['paths'] as $path) {
+                $orders[] = ['path' => $path, 'user' => 'caddy', 'perms' => $perms, 'default' => $default,
+                    'optional' => in_array($path, $row['optional_paths'], true), 'scope' => $scope];
+            }
         }
 
-        return [];
+        return $orders;
     }
 
     /** @return array{path: string} */

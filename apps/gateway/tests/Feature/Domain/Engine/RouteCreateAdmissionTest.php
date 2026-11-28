@@ -73,7 +73,7 @@ it('runs a development Route on the engine when every condition holds, a link an
 it('keeps a Route on Swamp when one condition fails', function (Closure $operation): void {
     expect(($this->routes)($operation()))->toBeFalse();
 })->with([
-    'Caddy access rows' => [fn () => admissionOperation(admissionPlan(['acl' => RouteWebRootCommands::access(3, ['user' => 'orbit', 'sites' => [
+    'Caddy access rows on a Node without posix.acl.tree' => [fn () => admissionOperation(admissionPlan(['acl' => RouteWebRootCommands::access(3, ['user' => 'orbit', 'sites' => [
         ['checkout' => '/home/orbit/apps/shop', 'relative_root' => 'public', 'application' => '/home/orbit/apps/shop']]], (new Instance)->forceFill(['source_is_laravel' => true]))]))],
     'an app-prod site Node' => [fn () => admissionOperation(admissionPlan(['site_nodes' => [4], 'leaves' => [[...admissionPlan()['leaves'][0], 'node_id' => 4]], 'trust' => [4],
         'caddy' => [['node_id' => 4, 'content' => "x\n"]], 'nodes' => ['4' => ['account' => 'orbit']],
@@ -98,10 +98,10 @@ it('keeps a Route on Swamp when one condition fails', function (Closure $operati
     }],
 ]);
 
-it('keeps a Route with Caddy access rows on Swamp until A4 lands, whatever its Node reports', function (array $features, bool $engine): void {
+it('runs a Route with Caddy access rows on the engine only when its Node reports posix.acl.ensure with posix.acl.tree', function (array $actions, array $features, bool $engine): void {
     $bus = Mockery::mock(MachineBus::class);
     $bus->shouldReceive('nodeActions')->andReturn(['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure',
-        'ca.trust.ensure', 'posix.acl.ensure']);
+        'ca.trust.ensure', ...$actions]);
     $bus->shouldReceive('nodeFeatures')->andReturn($features);
     $this->app->instance(MachineBus::class, $bus);
     $acl = RouteWebRootCommands::access(3, ['user' => 'orbit', 'sites' => [['checkout' => '/home/orbit/apps/shop', 'relative_root' => 'public',
@@ -109,8 +109,9 @@ it('keeps a Route with Caddy access rows on Swamp until A4 lands, whatever its N
 
     expect(($this->routes)(admissionOperation(admissionPlan(['acl' => $acl]))))->toBe($engine);
 })->with([
-    'with posix.acl.tree' => [['tls.csr_input', 'posix.acl.tree'], false],
-    'without it' => [['tls.csr_input'], false],
+    'with posix.acl.tree' => [['posix.acl.ensure'], ['tls.csr_input', 'posix.acl.tree'], true],
+    'without posix.acl.tree' => [['posix.acl.ensure'], ['tls.csr_input'], false],
+    'without posix.acl.ensure' => [[], ['tls.csr_input', 'posix.acl.tree'], false],
 ]);
 
 it('keeps a Route to an Instance outside development on Swamp', function (): void {

@@ -1,6 +1,5 @@
 sequenceDiagram
-  %% route.create on the Gateway engine: the steps of route/create.mmd (workflow operation-route-create) as host catalogue primitives composed in the Gateway (RouteEngineFlow, RouteHostSteps). ADR 0271, Routes rewrite PR B (ORB-6352).
-  %% Pending A4: Caddy's recursive access needs posix.acl.ensure with `scope: tree`; a Route with access rows runs on Swamp until it lands.
+  %% route.create on the Gateway engine: the steps of route/create.mmd (workflow operation-route-create) as host catalogue primitives composed in the Gateway (RouteEngineFlow, RouteHostSteps). ADR 0271, Routes rewrite PR B (ORB-6352) and B2 (Caddy access on posix.acl.ensure with `scope: tree`).
   %% status: draft
   %% command: route:create
   %% kind: route.create
@@ -22,9 +21,9 @@ sequenceDiagram
   %%> Each account the Node's steps write for is read on the Node first (`account.read`): home, primary group and gid by NSS; pools are rendered with the group's name
   alt the engine admits the whole Operation
     %%> Admission, one decision per Operation (EngineKinds::routes):
-    %%> - `route.create` is in `ORBIT_ENGINE_KINDS`, and every Node a step touches reports each step's primitive in `$KV.NODES` (the `host` family with `account.read`, agent 0.37.0), with `tls.csr_input` on the leaf Node; every build with the host family has file.ensure `source_path`, so the key copy needs no feature
-    %%> - the flow accepts the plan shape; an Ingress edge, a LAN rule, a production `.env`, awake markers, Caddy access rows, or a pool outside the two pool kinds throws `EngineUnsupported`
-    %%> - the kind's own admission (RouteEngineFlow::admit) also refuses a Route with Caddy access rows, and a Node with work that lacks one host primitive, or a leaf Node that lacks `tls.csr_input`
+    %%> - `route.create` is in `ORBIT_ENGINE_KINDS`, and every Node a step touches reports each step's primitive in `$KV.NODES` (the `host` family with `account.read`, agent 0.37.0), with `tls.csr_input` on the leaf Node and `posix.acl.ensure` with `posix.acl.tree` (agent 0.38.0) on a Node with Caddy access rows; every build with the host family has file.ensure `source_path`, so the key copy needs no feature
+    %%> - the flow accepts the plan shape; an Ingress edge, a LAN rule, a production `.env`, awake markers, an access row outside RouteWebRootCommands' shapes, or a pool outside the two pool kinds throws `EngineUnsupported`
+    %%> - the kind's own admission (RouteEngineFlow::admit) also refuses a Node with Caddy access rows that lacks `posix.acl.tree`, a Node with work that lacks one host primitive, or a leaf Node that lacks `tls.csr_input`
     %%> - an owner name outside the host primitives' pattern `^[a-z_][a-z0-9_-]{0,31}$` (the Route's account or another link owner, such as `Orbit` or `Dev.Team`) keeps the whole Operation on Swamp; a name NSS answers outside it refuses at the accounts check, before any request
     %%> - production never moves: a site or leaf Node that is not an app-dev Node (app-prod, unclassified, no role), a DNS Node without the vpn role, a target Instance outside development, or an intent with a production placement or `production_control` keeps the whole Operation on Swamp
     Note over GW: Bind steps, take the lock<br/>commit, publish the start
@@ -40,6 +39,9 @@ sequenceDiagram
     %%> The Gateway sends the folder, its root:caddy owner, modes 0750 and 0640, and the subject; the key never leaves the Node
     Note over EN: Sign the CSR<br/>Gateway step · sign-i
     %%> As `operation:direct:certificate-sign`; a pending cancel refuses
+    EN->>N: Grant Caddy access<br/>posix.acl.ensure · acl-k
+    %%> The Node's first site step after the signatures: one order per access row and path, user `caddy`, in RouteWebRootCommands::access's order; the deny over the checkout (default `---`, then access `---`, `scope: tree`), passage on each folder above the served roots (access `--x`, the folder alone), the grant over each served root (default `r-x`, then access `r-X`, `scope: tree`); a path main skips when missing is `optional`
+    %%> Each tree order holds one descriptor per changed path until it ends; the executor unit allows 1,048,576 (`LimitNOFILE`), so a checkout with vendor/ and node_modules/ fits
     EN->>N: Set APP_URL and links<br/>dotenv.ensure · file.ensure
     %%> `site-node-url-k`: the last `APP_URL=` line of an existing `.env` that the account owns, replaced or appended; `site-node-link-k`: a release link owned by its account
     EN->>N: Read each pool file<br/>file.read · read-pool-k
@@ -74,7 +76,6 @@ sequenceDiagram
   else the engine does not admit it
     Note over GW: Start the Swamp run<br/>operation-route-create
     %%> No step runs on the engine; an Operation never splits across engines
-    %%> A Route with Caddy access rows runs here, with Swamp's recursive access, until A4 lands; PR D keeps the old actions until then
   end
   loop every 2 s until terminal
     CLI->>GW: operation:show TASK

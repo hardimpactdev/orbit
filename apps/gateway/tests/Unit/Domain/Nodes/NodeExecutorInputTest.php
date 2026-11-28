@@ -30,7 +30,7 @@ it('pins the binary digest, the keys, the Node id and the role allowlist for app
 });
 
 it('runs the executor from a plain service that only starts and restarts it', function (): void {
-    expect(NodeExecutorInput::unit())->toContain("ExecStart=/usr/local/libexec/orbit-executor serve\n", "Restart=always\n", "WantedBy=multi-user.target\n")
+    expect(NodeExecutorInput::unit())->toContain("ExecStart=/usr/local/libexec/orbit-executor serve\n", "Restart=always\n", "LimitNOFILE=1048576\n", "WantedBy=multi-user.target\n")
         ->not->toContain('ExecStartPre')->not->toContain('Type=oneshot')->not->toContain('.path')->not->toContain('.socket');
 });
 
