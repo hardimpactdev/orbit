@@ -155,6 +155,7 @@ impl Run for Families {
             | Action::ConfigApply | Action::HttpProbe => host(order),
             Action::FileRead | Action::AccountRead => host_read(order),
             Action::IncusInstanceEnsure => incus(order),
+            Action::DockerContainerEnsure | Action::DockerContainerRestart => docker(order),
             Action::InstanceDestroy => self.destroy(order),
             Action::InstanceWorkRead => work_read(order),
             Action::InstanceClone | Action::InstancePrepare | Action::InstanceStart | Action::InstanceFetchBranch | Action::InstanceCheckout | Action::InstanceT3
@@ -398,6 +399,26 @@ fn incus(order: &VerifiedOrder) -> Outcome {
     )
 }
 
+/// Where `docker.container.restart` keeps its record of each order, beside the executor's journal.
+const DOCKER_RESTARTS: &str = "/var/lib/orbit/executor/docker-restart";
+
+/// The docker family (ADR 0271 N3): one Docker container per order through the Docker Engine API, its name from the input.
+/// A failure's code goes to the Gateway, its detail only to the log.
+fn docker(order: &VerifiedOrder) -> Outcome {
+    let result = if order.action() == Action::DockerContainerRestart {
+        // The order's Operation step keys its record, so a replay of this order finds it and a new Operation does not.
+        let key = order.operation().as_str().replace(':', "-");
+        orbit_executor_docker::container_restart(order.input(), &key, &orbit_executor_docker::Attempts::at(DOCKER_RESTARTS))
+            .map(|restart| Outcome::Output { stdout: serde_json::json!(restart).to_string() })
+    } else {
+        orbit_executor_docker::container_ensure(order.input()).map(|changes| Outcome::Applied { changes })
+    };
+    result.unwrap_or_else(|failure| {
+        log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+        Outcome::failed(failure.code)
+    })
+}
+
 /// `posix.acl.ensure` of the host family: the paths it changed and the paths a tree walk left out, as JSON in the receipt's
 /// output (`{changes, skipped_mounts, skipped_hard_links}`).
 fn acl_ensure(order: &VerifiedOrder) -> Outcome {
@@ -439,6 +460,7 @@ fn recover_then_prune<R: Run>(
 ) -> Result<Vec<orbit_executor_core::executor::Recovered>, orbit_executor_core::journal::JournalError> {
     let recovered = executor.recover(pending, held)?;
     attempts.prune_recovered();
+    orbit_executor_docker::Attempts::at(DOCKER_RESTARTS).prune_recovered();
     Ok(recovered)
 }
 

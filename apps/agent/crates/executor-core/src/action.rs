@@ -113,6 +113,11 @@ pub enum Action {
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure,
+    /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
+    /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
+    DockerContainerEnsure,
+    /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
+    DockerContainerRestart,
 }
 
 /// How the executor proves that an action's target exists on this Node.
@@ -127,7 +132,7 @@ pub enum TargetKind {
 
 impl Action {
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 41] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -167,6 +172,8 @@ impl Action {
         Self::FileRead,
         Self::AccountRead,
         Self::IncusInstanceEnsure,
+        Self::DockerContainerEnsure,
+        Self::DockerContainerRestart,
     ];
 
     /// The family whose crate holds this action, and which a role enables.
@@ -204,6 +211,7 @@ impl Action {
             | Self::FileRead
             | Self::AccountRead => Family::Host,
             Self::IncusInstanceEnsure => Family::Incus,
+            Self::DockerContainerEnsure | Self::DockerContainerRestart => Family::Docker,
         }
     }
 
@@ -240,7 +248,9 @@ impl Action {
             | Self::HttpProbe
             | Self::FileRead
             | Self::AccountRead
-            | Self::IncusInstanceEnsure => TargetKind::Node,
+            | Self::IncusInstanceEnsure
+            | Self::DockerContainerEnsure
+            | Self::DockerContainerRestart => TargetKind::Node,
             Self::Sleep
             | Self::Wake
             | Self::Discard
@@ -284,6 +294,8 @@ impl Action {
                 | Self::SystemdUnitEnsure
                 | Self::ConfigApply
                 | Self::IncusInstanceEnsure
+                | Self::DockerContainerEnsure
+                | Self::DockerContainerRestart
         )
     }
 
@@ -329,6 +341,8 @@ impl Action {
             Self::FileRead => "file.read",
             Self::AccountRead => "account.read",
             Self::IncusInstanceEnsure => "incus.instance.ensure",
+            Self::DockerContainerEnsure => "docker.container.ensure",
+            Self::DockerContainerRestart => "docker.container.restart",
         }
     }
 }
@@ -382,6 +396,8 @@ impl FromStr for Action {
             "file.read" => Ok(Self::FileRead),
             "account.read" => Ok(Self::AccountRead),
             "incus.instance.ensure" => Ok(Self::IncusInstanceEnsure),
+            "docker.container.ensure" => Ok(Self::DockerContainerEnsure),
+            "docker.container.restart" => Ok(Self::DockerContainerRestart),
             _ => Err(UnknownActionError),
         }
     }
@@ -429,6 +445,8 @@ pub enum Family {
     Host,
     /// Incus primitives through the Incus API over its unix socket: one instance (ADR 0271 N3).
     Incus,
+    /// Docker primitives through the Docker Engine API over its unix socket: one container (ADR 0271 N3).
+    Docker,
 }
 
 /// The family name is unknown to this executor.
@@ -451,6 +469,7 @@ impl Family {
             "process" => Some(Self::Process),
             "host" => Some(Self::Host),
             "incus" => Some(Self::Incus),
+            "docker" => Some(Self::Docker),
             _ => None,
         }
     }
