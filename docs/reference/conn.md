@@ -33,7 +33,7 @@ Every caller is authenticated by its active WireGuard Node IP (`403 peer.identit
 | `GET /launches`, `GET /launches/{id}`, cancel, retry | Active peer bound to the recorded profile with access to the target Node |
 | `POST /environments` (registration) | Active WireGuard peer (no node access edge required) |
 
-A Node reaches the servers it registered and the server of each Instance it hosts, with no access edge to itself. Gateway Nodes and peers with Gateway access reach every server.
+A Node reaches the servers it registered and the server of each Instance it hosts, with no access edge to itself, while it has node access to at least one Node. When it loses its last access edge, it loses its own servers too, and its [held sessions](#held-sessions) on them are withdrawn and revoked like any other. Gateway Nodes and peers with Gateway access reach every server.
 
 ## Profiles
 
