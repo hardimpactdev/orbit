@@ -2,7 +2,8 @@
 and once on the signed executor on byte-identical trees, whose `getfacl -R` must match.
 
 Only a host checkout gets access rows, and Orbit makes no new one, so each checkout's Instance row is a fixture (see the guest
-helper). Its tree is one real Laravel skeleton with `composer install` and `npm install` run, so `vendor/` and `node_modules/` hold
+helper), not marked Laravel: a Laravel Instance's own Route also rewrites its whole .env, which keeps it on Swamp. Its tree is one
+real Laravel skeleton with `composer install` and `npm install` run, so `vendor/` and `node_modules/` hold
 the paths a tree order keeps open."""
 import difflib
 import hashlib
@@ -141,10 +142,14 @@ class AccessLane(RouteLane):
         require(mine['entries'] == main['entries'] and not differ, f'getfacl -R differs between engine and Swamp: {differ[:20]}')
 
     def cleanup(self):
+        """Each host fixture goes through `instance:destroy`, which withdraws its Route from Caddy and the VPN Node's DNS and deletes
+        its checkout, so the Gateway and the Nodes stay in step for the clones' removal after it."""
         for name, host in self.hosts.items():
-            removed = self.helper('host-route-instance-remove', host['instance'], host['label'])
-            require(removed['removed'] == 1, f'host Instance fixture {name} was not removed')
-            self.guest(self.node, 'rm', '-rf', '--', host['path'])
+            if self.db(f"SELECT id FROM instances WHERE id={host['instance']}"):
+                admitted = self.admitted('DELETE', f'instances/{host["instance"]}', {'force': True}, name + '-host-cleanup')
+                self.terminal(int(admitted['id']), seconds=300)
+            require(not self.db(f"SELECT id FROM instances WHERE id={host['instance']}"), f'host Instance fixture {name} was not removed')
+            self.guest(self.node, 'sh', '-c', 'test ! -e "$1"', 'sh', host['path'])
         self.hosts = {}
         if self.installed and not self.closed:
             self.guest(self.node, 'rm', '-f', '/run/orbit-proof-access.tgz')

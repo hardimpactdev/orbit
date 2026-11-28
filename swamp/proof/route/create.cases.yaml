@@ -8,7 +8,7 @@ cases:
     batch: fresh-fleet
     covers: ["path:admitted", "path:access", "path:dns", "path:sibling", "path:swamp"]
     summary: >-
-      A Route with Caddy access rows, on a retained host Laravel checkout with vendor/ and node_modules/ (14,000 paths), is created
+      A Route with Caddy access rows, on a retained host checkout of a Laravel tree with vendor/ and node_modules/ (14,000 paths), is created
       once on Swamp (the VPN Node without the host family, main's setfacl -R path) and once on the signed executor, on byte-identical
       trees. The engine create succeeds on its first try. Each posix.acl.ensure step is a Gateway-signed order whose receipt settles
       on its output, and one tree order changes more paths than the default open-file soft limit of 1,024. getfacl -R of both trees is
@@ -28,5 +28,5 @@ cases:
       - access_compare: {engine: signed, swamp: main}
       - clone_cleanup: {}
 uncovered:
-  "path:access": "One served root (public) and Laravel's public storage. A checkout with several served roots, a nested worktree, and a tree past the executor's 1,048,576 open files are covered by Gateway and executor tests only."
+  "path:access": "One served root (public) of a checkout not marked Laravel: a Laravel Instance's own Route rewrites its whole .env, so it runs on Swamp. Laravel's public storage behind its link is covered by Gateway tests only. A checkout with several served roots, a nested worktree, and a tree past the executor's 1,048,576 open files are covered by Gateway and executor tests only."
   "path:failed": "A failed posix.acl.ensure order is covered by executor tests (acl.ensure_failed puts every changed path back) and Gateway tests only."

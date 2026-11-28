@@ -147,18 +147,14 @@ if ($mode === 'configuration') {
     $result = ['removed' => App\Models\Instance::query()->whereKey((int) $argv[2])->where('name', $argv[3])->delete()];
 } elseif ($mode === 'host-route-instance' && count($argv) === 6 && ctype_digit($argv[2]) && ctype_digit($argv[3])
     && preg_match('/\Aproof-clones-[0-9a-f]{8}-[a-z]+\z/', $argv[4]) === 1 && $argv[5] === '/home/orbit/'.$argv[4]) {
-    // Fixture only, as `host-instance`: a retained host (non-container) Laravel checkout is the Instance whose Route gets Caddy
-    // access rows, and Orbit makes no new one.
+    // Fixture only, as `host-instance`: a retained host (non-container) checkout is the Instance whose Route gets Caddy access
+    // rows, and Orbit makes no new one. It is not marked Laravel: a Laravel Instance's own Route also rewrites its whole .env,
+    // which keeps that Route on Swamp.
     $instance = new App\Models\Instance;
     $instance->forceFill(['project_id' => (int) $argv[2], 'node_id' => (int) $argv[3], 'name' => $argv[4], 'checkout_path' => $argv[5],
         'branch' => 'main', 'status' => 'active', 'provisioning_step' => 'active', 'development_projection_pending' => false,
-        'source_is_laravel' => true])->save();
+        'source_is_laravel' => false])->save();
     $result = ['instance' => $instance->id];
-} elseif ($mode === 'host-route-instance-remove' && count($argv) === 4 && ctype_digit($argv[2]) && preg_match('/\Aproof-clones-[0-9a-f]{8}-[a-z]+\z/', $argv[3]) === 1) {
-    $instance = App\Models\Instance::query()->whereKey((int) $argv[2])->where('name', $argv[3])->sole();
-    $routes = App\Models\RouteTarget::query()->where('instance_id', $instance->id)->pluck('route_id')->all();
-    App\Models\RouteTarget::query()->whereIn('route_id', $routes)->delete();
-    $result = ['routes' => App\Models\Route::query()->whereKey($routes)->delete(), 'removed' => $instance->delete() ? 1 : 0];
 } else {
     throw new RuntimeException('Unknown clone proof guest action.');
 }
