@@ -136,7 +136,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
-| `file.line.ensure` | One line or one marked block of lines in a file | Planned | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
+| `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
 | `file.read` | The digest, type, owner and mode of one path, read only; never its content | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
@@ -248,6 +248,7 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | Primitive | Input | Work |
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner` and `walk` `{special_files}` | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
@@ -391,6 +392,52 @@ Known limits of `incus file`, which no subcommand can lift:
 The entry is read in one call and changed in the next, so an entry swapped in between is not seen.
 
 `account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node. It takes the line of the user's name, then the group line whose gid, read as a number, is the primary gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` with `at`.
+
+#### One line of a file
+
+`file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. Every other byte stays as it was: the other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
+
+| Input | Present | Absent |
+| --- | --- | --- |
+| `line` | Appends the exact line unless a line equals it | Removes every line that equals it |
+| `line` and `key` | The one line whose first field is `key` becomes `line`, keeping its line ending; with no such line, `line` is appended | Refused |
+| `key` alone | Refused | Removes every line whose first field is `key` |
+| `block`: `begin`, `end` and `lines` | Replaces the lines from `begin` to `end` with `begin`, `lines` and `end`; with no markers, the block is appended | `begin` and `end` only: removes the block from `begin` to `end` |
+
+A line's first field is its bytes after any leading spaces and tabs, up to the next space or tab, such as `127.0.1.1` in `/etc/hosts` or `hosts:` in `/etc/nsswitch.conf`. With a key, the line's own first field must be the key. Lines and markers match whole lines, byte for byte, without the `\n`. Appended lines each end with `\n`. A last line without one gains it first, so it stays its own line. The end marker of a replaced block keeps the ending it had.
+
+Lines end with `\n` only. A file with CRLF endings keeps its `\r` as part of each line, so a line or marker sent without it does not match.
+
+Every value is one line: a `\n`, `\r` or NUL refuses. The line, key and markers must not be empty, the markers must differ, and no line of a block may be a marker. An unknown field or any other combination refuses `host.input_invalid`. Content outside UTF-8 stays byte for byte.
+
+It refuses before any write:
+
+- `file.line_ambiguous`: two lines with the key for a present `line` and `key`.
+- `file.line_ambiguous` too: markers that do not make exactly one block, such as a marker named twice or a begin marker without its end.
+- `file.line_link`: a link at the path. The file opens with `O_NOFOLLOW`, so a link swapped in later fails too.
+- `file.line_not_file`: a folder or anything else that is not a plain file.
+- `file.line_shared`: a file with more than one hard link. The new file moves in place of the old one, so the other names would keep the old bytes.
+- `file.line_missing`: a missing file for `present`. For `absent`, a missing file holds no line and answers `0`.
+- `owned_revision_conflict`: a live file that holds neither `from_sha256` nor already the result, as for `file.ensure`.
+- `owned_revision_conflict` too: a file that changed after the read, checked again right before the rename.
+
+That last check runs after the replacement is synced. It compares the bytes, owner, mode, inode, link count and access list. It opens the file with `O_NOFOLLOW | O_NONBLOCK` and checks its type with `fstat` before any read, so a FIFO or link put in its place is a change and never makes it wait.
+
+A live file that cannot be opened or read at that check answers `file.line_failed`, not a conflict. When the open fails, it runs `lstat` on the path. A socket or any other type in the file's place, a missing path, or another inode answers `owned_revision_conflict`. Either way the live file stays as it is and the new file is removed.
+
+The new bytes go to a file it creates beside the old one, through `file.ensure`'s scratch name. That file takes the old owner and mode and exactly the old access list (`system.posix_acl_access`). When the old file had none, an access list inherited from the folder's default list is removed. A new file that does not hold them answers `file.line_failed` before the rename.
+
+It then syncs the folder and reads the file back through `O_NOFOLLOW`: the bytes, owner, mode and access list it wrote, and one link. Any failed read, write, sync or read-back answers `file.line_failed`. Other extended attributes of the old file are not carried.
+
+It meets the [five conditions](#what-a-primitive-may-be):
+
+- One resource: one line or one marked block of one file.
+- No Orbit concept: the Rust code holds no path, marker or line.
+- Explicit input: the Gateway sends the path, the line, key or markers, and the content.
+- Desired state: it reads the file, changes only the named line or block, reads it back, and a repeat answers `0`.
+- Typed input: it runs no command.
+
+It joins the host family and the Gateway's signable actions. No flow sends it yet. The Gateway admits it only on Nodes that report it.
 
 #### The host name
 

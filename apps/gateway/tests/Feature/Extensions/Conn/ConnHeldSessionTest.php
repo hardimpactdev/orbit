@@ -721,6 +721,32 @@ describe('revoke and removal', function (): void {
         readHeld($this->phone, $this->environment)->assertStatus(403)->assertJsonPath('error.code', 'node_access.required');
     });
 
+    it('withdraws and revokes the held session of an Instance\'s host Node once it loses its last grant', function (): void {
+        NodeAccess::query()->create(['consumer_node_id' => $this->host->id, 'serving_node_id' => $this->phone->id]);
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->host, $this->environment));
+        $held = ConnPairing::query()->where('held', true)->sole();
+
+        app(RemoveNodeAccessAction::class)->execute($this->host, $this->phone, $this->host);
+
+        expect($held->fresh())->session->toBeNull()->withdrawn_at->not->toBeNull()
+            ->and(revokes()[0]->input['pairing_ids'])->toBe([$held->id]);
+        readHeld($this->host, $this->environment)->assertStatus(403)->assertJsonPath('error.code', 'node_access.required');
+    });
+
+    it('withdraws, and never renews, the held session of a host Node that lost its last grant another way', function (): void {
+        NodeAccess::query()->create(['consumer_node_id' => $this->host->id, 'serving_node_id' => $this->phone->id]);
+        endHold(app(AdmitConnSessionHoldAction::class)->hold($this->host, $this->environment));
+        $held = ConnPairing::query()->where('held', true)->sole();
+        $held->forceFill(['session_expires_at' => now()->addDay()])->save();
+        NodeAccess::query()->where('consumer_node_id', $this->host->id)->delete();
+
+        app(ConnHeldSessionSweep::class)->run();
+
+        expect($held->fresh())->session->toBeNull()->withdrawn_at->not->toBeNull()
+            ->and(revokes()[0]->input['pairing_ids'])->toBe([$held->id])
+            ->and(Operation::query()->where('kind', 'conn.session_hold')->where('input->renews_pairing_id', $held->id)->exists())->toBeFalse();
+    });
+
     it('records the held-session revoke in the deletion transaction, so a re-added grant before the commit keeps it owed', function (): void {
         endHold(app(AdmitConnSessionHoldAction::class)->hold($this->phone, $this->environment));
         $held = ConnPairing::query()->where('held', true)->sole();

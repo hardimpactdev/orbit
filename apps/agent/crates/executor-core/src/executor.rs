@@ -827,6 +827,7 @@ mod tests {
         assert!(fenced(Action::DockerContainerRestart), "DockerContainerRestart is fenced");
         assert!(fenced(Action::DotenvEnsure), "DotenvEnsure is fenced");
         assert!(fenced(Action::FileEnsure), "FileEnsure is fenced");
+        assert!(fenced(Action::FileLineEnsure), "FileLineEnsure is fenced");
         assert!(fenced(Action::GitCheckout), "GitCheckout is fenced");
         assert!(fenced(Action::GitFetch), "GitFetch is fenced");
         assert!(fenced(Action::GitRefEnsure), "GitRefEnsure is fenced");

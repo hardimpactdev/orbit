@@ -6,6 +6,7 @@ namespace App\Console\Commands;
 
 use App\Actions\SwampCredentials\RenewSwampCredentialsAction;
 use App\Domain\GatewayReleases\GatewayReleaseException;
+use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SwampCredentials\SwampGatewayToken;
 use App\Infrastructure\SwampCredentials\SwampNodeRenewalNotInstalledException;
@@ -18,6 +19,8 @@ use Throwable;
 
 final class RenewSwampCredentialsCommand extends Command
 {
+    public const string PlainCheckoutSkipped = 'gateway.swamp_credentials_plain_checkout';
+
     #[\Override]
     protected $signature = 'gateway:swamp-credentials {--release : A release candidate: also renew the Swamp Node tokens, cache this release and require live tokens}
         {--revoke : Only revoke Gateway token predecessors that no process can hold, as after a release handover}
@@ -26,8 +29,16 @@ final class RenewSwampCredentialsCommand extends Command
     #[\Override]
     protected $description = 'Renew the Gateway Swamp read and run tokens within ten days of expiry; revoke predecessors no process holds.';
 
-    public function handle(RenewSwampCredentialsAction $renew, SwampNodeTokens $node): int
+    public function handle(RenewSwampCredentialsAction $renew, SwampNodeTokens $node, GatewayReleaseLayout $layout): int
     {
+        // A plain-checkout Gateway (a nested fleet's) has no shared Gateway env to install tokens in; the fleet refresh renews them.
+        // Every hourly run failed there with "must be a private, owned regular file" (Instance 2454, since 2026-11-22).
+        if ($layout->isPlainCheckout()) {
+            $this->stderr(self::PlainCheckoutSkipped.': this Gateway runs from a plain checkout without '.$layout->environmentPath()
+                .'; its Swamp tokens are renewed by the fleet that runs it. Token renewal skipped.');
+
+            return self::SUCCESS;
+        }
         try {
             $host = $this->option('mint-for-host');
             if (is_string($host)) {

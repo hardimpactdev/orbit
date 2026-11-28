@@ -67,6 +67,20 @@ final readonly class GatewayReleaseLayout
         return file_exists($path) || is_link($path);
     }
 
+    /**
+     * A Gateway that runs from a plain checkout, outside the release layout: the current path is a real directory, and there is no
+     * shared folder and no container inventory. A nested fleet's Gateway runs this way; its fleet refresh renews its Swamp tokens.
+     */
+    public function isPlainCheckout(): bool
+    {
+        $current = $this->currentPath();
+        $shared = $this->sharedPath();
+        clearstatcache(true, $current);
+        clearstatcache(true, $shared);
+
+        return is_dir($current) && ! is_link($current) && ! file_exists($shared) && ! is_link($shared) && ! $this->usesContainers();
+    }
+
     public function releasesPath(): string
     {
         return $this->basePath().'/releases';

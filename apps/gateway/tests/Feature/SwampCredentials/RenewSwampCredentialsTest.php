@@ -660,3 +660,26 @@ it('a release with a Swamp Node renewal unit not installed yet still fails while
             ->and($exception->getMessage())->toContain('slot b server.token (swamp-role-209-b-access)');
     });
 });
+
+// Instance 2454's nested Gateway runs from a checkout without /home/orbit/shared; every hourly run failed on the missing shared env.
+it('skips with one clear line on a plain-checkout Gateway without a shared env, and calls no Swamp Node', function (): void {
+    $base = sys_get_temp_dir().'/orbit-swamp-checkout-'.bin2hex(random_bytes(4));
+    mkdir($base.'/orbit/apps/gateway', 0700, true);
+    app()->instance(GatewayReleaseLayout::class, new GatewayReleaseLayout($base.'/orbit/apps/gateway'));
+    [$io, $stdout, $stderr] = swampCredentialsSplitOutput();
+
+    try {
+        expect(app(Kernel::class)->handle(new StringInput('gateway:swamp-credentials --no-interaction'), $io))->toBe(0)
+            ->and($stdout->fetch())->toBe('')
+            ->and(trim($stderr->fetch()))->toBe('gateway.swamp_credentials_plain_checkout: this Gateway runs from a plain checkout without '
+                .$base.'/shared/gateway.env; its Swamp tokens are renewed by the fleet that runs it. Token renewal skipped.')
+            ->and($this->node->calls)->toBe([]);
+
+        // With the shared folder in place the Gateway is in the release layout again, and a missing env still fails.
+        mkdir($base.'/shared', 0700);
+        expect(Artisan::call('gateway:swamp-credentials --no-interaction'))->toBe(1)
+            ->and(Artisan::output())->toContain('gateway.swamp_credentials_failed: The shared Gateway env must be a private, owned regular file.');
+    } finally {
+        exec('rm -rf '.escapeshellarg($base));
+    }
+});
