@@ -127,7 +127,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             foreach ($this->site($plan, $node) as [$part, $action, $features, $budget]) {
                 $name = "site-{$node}-{$part}";
                 if ($action === 'acl.check') {
-                    // The Gateway reads the tree order's answer before the Node's next step (RouteHostSteps::refusal).
+                    // The Gateway reads a tree order's answer after the Node's last access order, before its next step (RouteHostSteps::refusal).
                     $steps[] = new StepSpec($name, 0, $action, 'gateway', $after, budgetMs: $budget);
                     $after = [$name];
 
@@ -224,12 +224,16 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     {
         $mine = self::mine($plan, $node);
         $parts = [];
+        // Every access order runs before any check: a refusal that stopped after the deny would leave the checkout's served roots,
+        // a sibling's included, denied without their grants. The checks then refuse in order, before the Node's next step.
+        $checks = [];
         foreach (RouteHostSteps::access(array_map(self::access(...), $mine('acl'))) as $index => $order) {
             $parts[] = ["acl-{$index}", 'posix.acl.ensure', [self::TreeFeature, self::TreeOptionsFeature], 150_000];
             if ($order['scope'] === 'tree') {
-                $parts[] = ["aclcheck-{$index}", 'acl.check', [], 10_000];
+                $checks[] = ["aclcheck-{$index}", 'acl.check', [], 10_000];
             }
         }
+        $parts = [...$parts, ...$checks];
         foreach (array_keys($mine('url_lines')) as $index) {
             $parts[] = ["url-{$index}", 'dotenv.ensure', [], 60_000];
         }

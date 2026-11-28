@@ -84,7 +84,7 @@ Caddy's access is each site Node's first step after the signatures: one `posix.a
 
 Each order matches main's command for its row. A default order is `find -type d -exec setfacl -m d:…`, so it sets `mask: recalculate`. A tree access order is `setfacl -P -R -n -m`, so it sets `mask: keep` and `walk.special_files`. Both run as the checkout account under `runuser`, so they name it as `owner`. The passage is root's `setfacl -m`, so it sets `mask: recalculate` and no owner. The executor runs no `setfacl`; it opens each path through its parent's descriptor and never follows a link ([`posix.acl.ensure`](/reference/executor#the-host-family)).
 
-After each tree order, the Gateway step `site-<node>-aclcheck-<k>` reads its answer before the Node's next step. A skip that main's command would have treated refuses with `route.publish_failed`, main's code for a failed access command:
+After the Node's last access order, the Gateway step `site-<node>-aclcheck-<k>` reads each tree order's answer, in order, before the Node's next step. Every deny and grant has run by then. The grants cover every served root on the checkout, a sibling Route's included, so a refusal never leaves a root denied without its grant. A crash between two orders resumes the run at the next unsent order. A skip that main's command would have treated refuses with `route.publish_failed`, main's code for a failed access command:
 
 - `hard_link` and `mount`: `setfacl -R -P` changes a file with more than one name and crosses into another mount.
 - `foreign_owner`, `inaccessible` and `unreachable`: `setfacl` or `find` run as the account fails on such a path.

@@ -265,18 +265,51 @@ it('sends Caddy access as one posix.acl.ensure order per row and path, each with
         ]);
 });
 
-it('checks each tree order on the Gateway before the Node\'s next step, and no passage order', function (): void {
+it('checks each tree order on the Gateway after the Node\'s last access order, and no passage order', function (): void {
     $steps = array_values(array_filter(app(RouteEngineFlow::class)->steps(routeOperation(routePlan(['acl' => routeAccess()]))),
         static fn ($step): bool => str_starts_with($step->name, 'site-3-acl')));
     $chain = array_map(static fn ($step): array => [$step->name, $step->node, $step->action, $step->after], $steps);
 
-    expect(array_column($chain, 0))->toBe(['site-3-acl-0', 'site-3-aclcheck-0', 'site-3-acl-1', 'site-3-aclcheck-1', 'site-3-acl-2', 'site-3-acl-3',
-        'site-3-acl-4', 'site-3-acl-5', 'site-3-acl-6', 'site-3-acl-7', 'site-3-acl-8', 'site-3-aclcheck-8', 'site-3-acl-9', 'site-3-aclcheck-9',
-        'site-3-acl-10', 'site-3-aclcheck-10', 'site-3-acl-11', 'site-3-aclcheck-11'])
-        ->and($chain[1])->toBe(['site-3-aclcheck-0', 0, 'acl.check', ['site-3-acl-0']])
-        ->and($chain[2][3])->toBe(['site-3-aclcheck-0'])
+    expect(array_column($chain, 0))->toBe(['site-3-acl-0', 'site-3-acl-1', 'site-3-acl-2', 'site-3-acl-3', 'site-3-acl-4', 'site-3-acl-5', 'site-3-acl-6',
+        'site-3-acl-7', 'site-3-acl-8', 'site-3-acl-9', 'site-3-acl-10', 'site-3-acl-11',
+        'site-3-aclcheck-0', 'site-3-aclcheck-1', 'site-3-aclcheck-8', 'site-3-aclcheck-9', 'site-3-aclcheck-10', 'site-3-aclcheck-11'])
+        ->and($chain[12])->toBe(['site-3-aclcheck-0', 0, 'acl.check', ['site-3-acl-11']])
+        ->and($chain[13][3])->toBe(['site-3-aclcheck-0'])
         ->and(RouteEngineFlow::chartStep('site-3-aclcheck-0'))->toBe('Install cert, publish site-3');
 });
+
+it('refuses at any tree order only after every deny and grant has run, with main\'s code at the same step', function (int $index): void {
+    $operation = routeOperation(routePlan(['acl' => routeAccess()]));
+    $flow = app(RouteEngineFlow::class);
+    $steps = [];
+    foreach ($flow->steps($operation) as $step) {
+        $steps[$step->name] = $step;
+    }
+    // Every step that runs before the refusing check: the transitive `after` of `site-3-aclcheck-<index>`.
+    $before = [];
+    $walk = static function (string $name) use (&$walk, &$before, $steps): void {
+        foreach ($steps[$name]->after as $after) {
+            if (! isset($before[$after])) {
+                $before[$after] = true;
+                $walk($after);
+            }
+        }
+    };
+    $walk("site-3-aclcheck-{$index}");
+    $orders = array_filter(array_keys($steps), static fn (string $name): bool => preg_match('/\Asite-3-acl-\d+\z/', $name) === 1);
+
+    try {
+        $flow->local($operation, "site-3-aclcheck-{$index}", routeRun(["site-3-acl-{$index}" => aclAnswer(['skipped_hard_links' => 1, 'changes' => 10])]));
+        test()->fail('The check passed.');
+    } catch (EngineStepRefusal $refusal) {
+        // The deny (acl-0, acl-1) never stays without the grants of every served root (acl-8 … acl-11): all ran before the refusal,
+        // and nothing after the checks (APP_URL, links, pools, the Caddyfile) has run.
+        expect(array_diff($orders, array_keys($before)))->toBe([])
+            ->and(array_filter(array_keys($before), static fn (string $name): bool => preg_match('/\Asite-3-(url|link|pools|caddy|cert)/', $name) === 1))->toBe([])
+            ->and($refusal->errorCode)->toBe('route.publish_failed')
+            ->and(RouteEngineFlow::chartStep("site-3-aclcheck-{$index}"))->toBe('Install cert, publish site-3');
+    }
+})->with(['the deny defaults' => 0, 'the deny' => 1, 'the grant defaults' => 8, 'the storage grant defaults' => 9, 'the grant' => 10, 'the storage grant' => 11]);
 
 /** A tree order's answer, as the executor records it, with the given skip counts. */
 function aclAnswer(array $counts = [], array $named = []): string
