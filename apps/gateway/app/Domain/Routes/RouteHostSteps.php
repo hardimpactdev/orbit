@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace App\Domain\Routes;
 
-
 /**
  * The inputs of the host catalogue primitives (docs/reference/executor.md#the-host-family) for a Route's files on one Node.
  * The Gateway renders every file whole and sends each path, owner, mode, unit, lock and the live digest a `file.read` step
