@@ -62,11 +62,12 @@ impl Fake {
     fn instance(metadata: &Value, snapshots: &[(&str, &str, Value)]) -> Self {
         let mut routes = BTreeMap::new();
         routes.insert(INSTANCE.to_owned(), sync(metadata));
-        let urls: Vec<String> = snapshots.iter().map(|(name, ..)| format!("/1.0/instances/copy-1/snapshots/{name}")).collect();
+        // Incus lists each snapshot with its project, its name as it stands; the read asks for it percent-encoded.
+        let urls: Vec<String> = snapshots.iter().map(|(name, ..)| format!("/1.0/instances/copy-1/snapshots/{name}?project=throwaway")).collect();
         routes.insert(SNAPSHOTS.to_owned(), sync(&json!(urls)));
         for (name, created_at, config) in snapshots {
             routes.insert(
-                format!("/1.0/instances/copy-1/snapshots/{name}?project=throwaway"),
+                format!("/1.0/instances/copy-1/snapshots/{}?project=throwaway", name.replace(':', "%3A")),
                 sync(&json!({"name": name, "created_at": created_at, "config": config, "expanded_config": config, "stateful": false})),
             );
         }
@@ -139,6 +140,40 @@ fn a_long_snapshot_history_with_large_configs_reads_one_snapshot_at_a_time() {
 }
 
 #[test]
+fn reads_any_snapshot_name_incus_admits() {
+    let long = "a1".repeat(32);
+    let fake = Fake::instance(
+        &json!({"name": "copy-1", "status": "Stopped", "config": {}}),
+        &[("2026-11-28T13:00:00Z", "2026-11-28T13:00:00Z", json!({})), (long.as_str(), "2026-11-28T13:01:00Z", json!({}))],
+    );
+    let read = instance_read(&fake.order()).expect("a read");
+    let InstanceRead::Present { snapshots, .. } = read else { panic!("present: {read:?}") };
+    assert_eq!(snapshots.iter().map(|snapshot| snapshot.name.as_str()).collect::<Vec<_>>(), ["2026-11-28T13:00:00Z", long.as_str()]);
+    assert!(
+        fake.targets().contains(&"/1.0/instances/copy-1/snapshots/2026-11-28T13%3A00%3A00Z?project=throwaway".to_owned()),
+        "the name goes back percent-encoded: {:?}",
+        fake.targets()
+    );
+}
+
+#[test]
+fn refuses_a_snapshot_url_of_another_instance_or_project() {
+    let present = sync(&json!({"name": "copy-1", "status": "Stopped", "config": {}}));
+    for url in [
+        "/1.0/instances/other/snapshots/base?project=throwaway",
+        "/1.0/instances/copy-1/snapshots/base?project=other",
+        "/1.0/instances/copy-1/snapshots/base",
+        "/1.0/instances/copy-1/snapshots/base?project=throwaway&project=other",
+        "/1.0/instances/copy-1/snapshots/a%2Fb?project=throwaway",
+        "/1.0/instances/copy-1/snapshots/..?project=throwaway",
+    ] {
+        let fake = Fake::new(BTreeMap::from([(INSTANCE.to_owned(), present.clone()), (SNAPSHOTS.to_owned(), sync(&json!([url])))]));
+        assert_eq!(instance_read(&fake.order()).map_err(|failure| failure.code), Err("incus.api_failed"), "{url}");
+        assert_eq!(fake.targets(), [INSTANCE, SNAPSHOTS], "no read of {url}");
+    }
+}
+
+#[test]
 fn serializes_as_the_receipt_output() {
     let fake = Fake::new(BTreeMap::from([
         (INSTANCE.to_owned(), sync(&json!({"name": "copy-1", "status": "Running", "config": {"volatile.uuid": "u"}}))),
@@ -168,7 +203,7 @@ fn every_other_incus_error_fails() {
         BTreeMap::from([(INSTANCE.to_owned(), present.clone()), (SNAPSHOTS.to_owned(), error(404))]),
         BTreeMap::from([
             (INSTANCE.to_owned(), present),
-            (SNAPSHOTS.to_owned(), sync(&json!(["/1.0/instances/copy-1/snapshots/base"]))),
+            (SNAPSHOTS.to_owned(), sync(&json!(["/1.0/instances/copy-1/snapshots/base?project=throwaway"]))),
             (base, error(404)),
         ]),
     ] {
@@ -189,12 +224,12 @@ fn an_answer_without_the_fields_read_fails() {
     .iter()
     .map(|metadata| BTreeMap::from([(INSTANCE.to_owned(), sync(metadata)), (SNAPSHOTS.to_owned(), sync(&json!([])))]))
     .collect();
-    for urls in [json!(["/1.0/instances/other/snapshots/base"]), json!(["/1.0/instances/copy-1/snapshots/a/b"]), json!({})] {
+    for urls in [json!(["/1.0/instances/copy-1/snapshots/a/b?project=throwaway"]), json!(["/1.0/instances/copy-1/snapshots/%ZZ?project=throwaway"]), json!({})] {
         cases.push(BTreeMap::from([(INSTANCE.to_owned(), present.clone()), (SNAPSHOTS.to_owned(), sync(&urls))]));
     }
     cases.push(BTreeMap::from([
         (INSTANCE.to_owned(), present),
-        (SNAPSHOTS.to_owned(), sync(&json!(["/1.0/instances/copy-1/snapshots/base"]))),
+        (SNAPSHOTS.to_owned(), sync(&json!(["/1.0/instances/copy-1/snapshots/base?project=throwaway"]))),
         ("/1.0/instances/copy-1/snapshots/base?project=throwaway".to_owned(), sync(&json!({"name": "base"}))),
     ]));
     for routes in cases {

@@ -359,7 +359,7 @@ An executor reports it in its actions from agent 0.39.0, so the Gateway admits a
 
 1. `GET /1.0/instances/<name>?project=<project>` answers the status and the configuration.
 2. `GET /1.0/instances/<name>/snapshots?project=<project>` lists the snapshot URLs.
-3. `GET /1.0/instances/<name>/snapshots/<snapshot>?project=<project>` answers each snapshot's creation time, one snapshot at a time.
+3. `GET /1.0/instances/<name>/snapshots/<snapshot>?project=<project>` answers each snapshot's creation time, one snapshot at a time. The name goes back percent-encoded.
 
 A recursive read would carry every snapshot's configuration in one answer. That answer grows with the snapshot history past the 4 MB the client reads from Incus, while the read keeps only names and times. One snapshot whose own answer passes 4 MB still fails.
 
@@ -369,13 +369,14 @@ A 404 on the first request answers `{"state": "absent"}`. Incus also answers 404
 - `config` is the instance's own configuration as a map of strings. It holds the `user.*` and `volatile.*` keys, such as `volatile.uuid` and `user.source_snapshot`.
 - `config` leaves out the keys its profiles add.
 - `snapshots` lists each snapshot's `name` and `created_at` in the order Incus lists them. The name is the snapshot's own, without the instance's.
+- A snapshot name is any name Incus admits, such as `2026-11-28T13:00:00Z` or 64 letters and digits. The read percent-decodes it from its URL.
 - An instance without snapshots answers `snapshots: []`.
 
-Every other Incus error fails `incus.api_failed`, a 404 on the list or on a snapshot removed during the read included. An unreachable socket, an answer for another name, a snapshot URL outside the instance, or an answer without a status, a configuration of strings or a creation time fails the same way. The deadline fails `incus.operation_timeout`, as for `incus.instance.ensure`.
+Every other Incus error fails `incus.api_failed`, a 404 on the list or on a snapshot removed during the read included. An unreachable socket, an answer for another name, or an answer without a status, a configuration of strings or a creation time fails the same way. So does a snapshot URL of another instance or project; Incus names a project other than `default` in the URL's query. The deadline fails `incus.operation_timeout`, as for `incus.instance.ensure`.
 
 The answer must fit one reply. The executor sends it only when its JSON string encoding, escapes included, is at most 60 KiB (`relay::MAX_OUTPUT_BYTES`: the 64 KiB reply bound of the relay and the observer less 4 KiB for the reply's other fields). A larger answer fails `incus.output_too_large` and sends nothing of it, never a cut answer.
 
-It meets the [five conditions](#what-a-primitive-may-be): one Incus instance, no Orbit name or path, the project and name from the Gateway, read-only, and typed input with no command; the Rust code fixes every request. It replaces the seed choice of `instance.clone` and the machine id read of `instance.prepare` once their rewrite group composes it. An executor reports it in its actions from agent 0.44.0, so the Gateway admits a flow that reads an instance only on Nodes that report it.
+It meets the [five conditions](#what-a-primitive-may-be): one Incus instance, no Orbit name or path, the project and name from the Gateway, read-only, and typed input with no command; the Rust code fixes every request. It replaces the seed choice of `instance.clone` and the machine id read of `instance.prepare` once their rewrite group composes it. An executor reports it in its actions from the first agent release that holds it, so the Gateway admits a flow that reads an instance only on Nodes that report it.
 
 #### Network ACLs, devices and volumes
 

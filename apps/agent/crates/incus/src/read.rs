@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{Answer, NodeSystem, API_FAILED};
-use crate::instance::{invalid, unexpected, validate_target, DEFAULT_SOCKET, NAME};
+use crate::instance::{invalid, unexpected, validate_target, DEFAULT_SOCKET};
 use crate::Failure;
 
 #[derive(Debug, Deserialize)]
@@ -83,16 +83,13 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         .collect::<Option<BTreeMap<_, _>>>()
         .ok_or_else(|| malformed(&url, "a config value that is not a string"))?;
 
-    // The list answers one URL per snapshot, `/1.0/instances/<name>/snapshots/<snapshot>`.
+    // The list answers one URL per snapshot, `/1.0/instances/<name>/snapshots/<snapshot>`, its name percent-encoded.
     let list = format!("/1.0/instances/{}/snapshots?project={}", input.name, input.project);
     let prefix = format!("/1.0/instances/{}/snapshots/", input.name);
     let names = match incus.request("GET", &list, None)? {
         Answer::Sync(Value::Array(urls)) => urls
             .iter()
-            .map(|entry| {
-                let path = entry.as_str()?.split('?').next()?;
-                path.strip_prefix(&prefix).filter(|name| NAME.is_match(name)).map(str::to_owned)
-            })
+            .map(|entry| snapshot_name(entry.as_str()?, &prefix, &input.project))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| malformed(&list, "a snapshot URL outside the instance"))?,
         Answer::Sync(Value::Null) => Vec::new(),
@@ -100,7 +97,7 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
     };
     let mut snapshots = Vec::with_capacity(names.len());
     for name in names {
-        let one = format!("{prefix}{name}?project={}", input.project);
+        let one = format!("{prefix}{}?project={}", encode(&name), input.project);
         let created_at = match incus.request("GET", &one, None)? {
             Answer::Sync(snapshot) => snapshot
                 .get("created_at")
@@ -112,4 +109,53 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         snapshots.push(Snapshot { name, created_at });
     }
     Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots })
+}
+
+/// The snapshot name in one URL of the list, when the URL is a snapshot of the instance under `prefix` in `project`: any name
+/// Incus admits, percent-decoded, but one path part. A URL of another instance or project, or one that does not decode, is
+/// `None`. Incus names the project in the query unless it is `default`.
+fn snapshot_name(url: &str, prefix: &str, project: &str) -> Option<String> {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let named = query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("project="))
+        .map(decode)
+        .collect::<Option<Vec<_>>>()?;
+    let same_project = match named.as_slice() {
+        [] => project == "default",
+        [named] => named == project,
+        _ => false,
+    };
+    let name = decode(path.strip_prefix(prefix)?)?;
+    (same_project && !matches!(name.as_str(), "" | "." | "..") && !name.contains('/') && !name.chars().any(char::is_control)).then_some(name)
+}
+
+/// Decodes `%XX` escapes; `None` for a broken escape or bytes that are not UTF-8.
+fn decode(raw: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut rest = raw.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%' {
+            let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
+            bytes.push(u8::from_str_radix(hex, 16).ok()?);
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+            rest = tail;
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Percent-encodes a snapshot name as one path part: every byte but the unreserved ones.
+fn encode(name: &str) -> String {
+    name.bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
 }
