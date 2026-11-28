@@ -6,6 +6,7 @@ namespace App\Domain\Instances;
 
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRun;
+use App\Domain\Engine\EngineSkip;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Hibernation\RuntimeHibernation;
@@ -14,6 +15,8 @@ use App\Domain\Routes\RouteDestroyEngineFlow;
 use App\Domain\Routes\RouteEngineFlow;
 use App\Domain\Routes\RouteExecutionProof;
 use App\Domain\Routes\RoutePublication;
+use App\Domain\Routes\RouteWithdrawal;
+use App\Domain\Routes\RouteWithdrawalSteps;
 use App\Models\Operation;
 use App\Models\Route;
 use App\Support\ValidatedData;
@@ -24,18 +27,24 @@ use Throwable;
 
 /**
  * `instance:destroy --force` of a development clone on the state machine (docs/cli/instance/container/destroy-engine.mmd). A clone
- * that owns private Routes withdraws them first, with route.destroy's primitives and no DNS grace (a destroyed name has no new
- * target): `dns-<node>` moves each VPN Node's answers, `withdraw-<node>` takes the sites and leaves off each serving Node,
- * `sibling-<node>` checks another Route there still answers, and `release` records the withdrawal on the removal and frees the
- * Route Nodes, as the Swamp run's release step does. Then `remove` deletes the container.
+ * that owns private Routes withdraws them first, with engine route.destroy's composition of host primitives ([RouteWithdrawalSteps])
+ * and no DNS grace (a destroyed name has no new target): the `dns-<i>` steps move each VPN Node's answers, the `withdraw-<node>`
+ * steps take the sites, pools and leaves off the clone's Node, `sibling-<node>` checks another Route there still answers, and
+ * `release` records the withdrawal on the removal and frees the Route Nodes, as the Swamp run's release step does. Then `remove`
+ * deletes the container.
  */
-final readonly class InstanceDestroyEngineFlow implements EngineDefinition
+final readonly class InstanceDestroyEngineFlow implements EngineDefinition, EngineSkip
 {
     public const string Kind = 'instance.destroy';
 
     private const string Remove = 'remove';
 
     private const string Release = 'release';
+
+    /** The actions main bound a clone's Route steps to, which an Operation bound before this release still names (Engine::RetiredActions). */
+    public const string LegacyDns = 'dns.publish_records';
+
+    public const string LegacyWithdraw = 'route.withdraw_site';
 
     public function __construct(private DevelopmentInstanceDestroyProjection $projection, private RouteDestroyEngineFlow $routes) {}
 
@@ -48,23 +57,13 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition
         if ($withdrawal === null) {
             return [$remove([])];
         }
-        $steps = $dns = $done = [];
-        foreach ($withdrawal['nodes'] as $node => $row) {
-            if (isset($row['dns'])) {
-                RouteEngineFlow::fits(self::dnsInput($withdrawal, $node));
-                $steps[] = $dns[] = new StepSpec("dns-{$node}", $node, 'dns.publish_records', (string) $node, budgetMs: 120_000, resendMs: 20_000,
-                    features: [RouteDestroyEngineFlow::GuardedDns]);
-            }
-        }
-        $after = array_map(static fn (StepSpec $step): string => $step->name, $dns);
-        foreach ($withdrawal['serving'] as $node) {
-            // Every order must sign within the limit before anything starts.
-            RouteEngineFlow::fits(self::withdrawInput($withdrawal, $node));
-            $steps[] = new StepSpec("withdraw-{$node}", $node, 'route.withdraw_site', (string) $node, $after, budgetMs: 600_000, resendMs: 30_000);
-            $steps[] = new StepSpec("sibling-{$node}", 0, 'route.probe', 'gateway', ["withdraw-{$node}"], budgetMs: 60_000);
-            $done[] = "sibling-{$node}";
-        }
-        $steps[] = new StepSpec(self::Release, 0, 'route.release', 'gateway', [...$after, ...$done], budgetMs: 30_000);
+        // route.destroy's production gate, at admission and at the bind (both build the steps): a serving Node without an active
+        // app-dev role, or a DNS Node without an active vpn role, sends the whole removal to Swamp before any write.
+        RouteDestroyEngineFlow::development($withdrawal->nodes, $withdrawal->vpns());
+        $steps = RouteWithdrawalSteps::steps($withdrawal, static fn (array $dns): array => []);
+        $done = array_map(static fn (StepSpec $step): string => $step->name, array_filter($steps, static fn (StepSpec $step): bool => str_starts_with($step->name, 'sibling-')
+            || str_starts_with($step->name, 'dns-')));
+        $steps[] = new StepSpec(self::Release, 0, 'route.release', 'gateway', array_values($done), budgetMs: 30_000);
         $steps[] = $remove([self::Release]);
 
         return $steps;
@@ -72,18 +71,16 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition
 
     public function input(Operation $operation, string $step, EngineRun $run): array
     {
-        [$kind] = explode('-', $step, 2);
-        $node = (int) (explode('-', $step, 2)[1] ?? 0);
-        if ($kind === self::Remove) {
+        if ($step === self::Remove) {
             return Arr::only(self::container($operation), ['project', 'name', 'pool', 'acl', 'inner_volume']);
         }
-        $withdrawal = self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal.");
 
-        return match ($kind) {
-            'dns' => self::dnsInput($withdrawal, $node),
-            'withdraw' => self::withdrawInput($withdrawal, $node),
-            default => throw new LogicException("Unknown destroy step [{$step}]."),
-        };
+        return RouteWithdrawalSteps::input(self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal."), $step, $run);
+    }
+
+    public function needed(Operation $operation, string $step, EngineRun $run): bool
+    {
+        return in_array($step, [self::Remove, self::Release], true) || RouteWithdrawalSteps::needed(self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal."), $step, $run);
     }
 
     public function local(Operation $operation, string $step, EngineRun $run): string
@@ -92,9 +89,9 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition
         $withdrawal = self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal.");
 
         return match ($kind) {
-            'sibling' => $this->routes->probeSibling((int) explode('-', $step, 2)[1], $withdrawal['domains']),
+            'sibling' => $this->routes->probeSibling((int) explode('-', $step, 2)[1], $withdrawal->domains),
             self::Release => self::release($operation),
-            default => throw new LogicException("Unknown destroy step [{$step}]."),
+            default => RouteWithdrawalSteps::local($withdrawal, $step, $run),
         };
     }
 
@@ -147,12 +144,11 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition
 
     /**
      * The clone's Route withdrawal, or null when it owns no Route or a retry already withdrew it. Only private development Routes
-     * whose whole after-state the admission rendered (`route_engine`, RouteFileGuards::withdrawal) run here; LAN rules, the Ingress
-     * edge or a PHP version whose pool empties throw [EngineUnsupported].
-     *
-     * @return array{nodes: array<int, array<string, mixed>>, serving: list<int>, domains: list<string>, accounts: array<int, string>, leaves: array<int, list<string>>}|null
+     * whose whole after-state the admission rendered (`route_engine`, RouteFileGuards::withdrawal) and whose files it captured
+     * (`route_guards`, RouteFileGuards::capture) run here; LAN rules, the Ingress edge or a PHP version whose pool empties throw
+     * [EngineUnsupported].
      */
-    private static function withdrawal(Operation $operation): ?array
+    private static function withdrawal(Operation $operation): ?RouteWithdrawal
     {
         $input = $operation->input;
         $members = InstanceLifecycleInput::members($input);
@@ -202,7 +198,7 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition
             $accounts[ValidatedData::integer($publication['node_id'])] = ValidatedData::string($publication['user']);
         }
         foreach (RouteExecutionProof::objects($forward['cleanup'] ?? []) as $leaf) {
-            $leaves[ValidatedData::integer($leaf['node_id'])][] = ValidatedData::string($leaf['scope']);
+            $leaves[ValidatedData::integer($leaf['node_id'])][] = ['scope' => ValidatedData::string($leaf['scope']), 'user' => null];
         }
         $nodes = $serving = [];
         foreach ($engine as $node => $row) {
@@ -227,47 +223,22 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition
             throw new EngineUnsupported('A Route withdrawal outside the rendered Nodes runs on Swamp.');
         }
 
-        return ['nodes' => $nodes, 'serving' => $serving, 'domains' => $domains, 'accounts' => $accounts, 'leaves' => $leaves];
-    }
-
-    /**
-     * @param  array{nodes: array<int, array<string, mixed>>, serving: list<int>, domains: list<string>, accounts: array<int, string>, leaves: array<int, list<string>>}  $withdrawal
-     * @return array<string, mixed>
-     */
-    private static function dnsInput(array $withdrawal, int $node): array
-    {
-        $dns = ValidatedData::object($withdrawal['nodes'][$node]['dns'] ?? null);
-        $file = static fn (string $name): array => ['blob' => ['content' => ValidatedData::string(ValidatedData::object($dns[$name])['content'])],
-            'from_sha256' => RouteDestroyEngineFlow::digest(['digest' => ValidatedData::object($dns[$name])['from_sha256']], 'digest')];
-
-        return ['records' => $file('records'), 'catalog' => $file('catalog')];
-    }
-
-    /**
-     * @param  array{nodes: array<int, array<string, mixed>>, serving: list<int>, domains: list<string>, accounts: array<int, string>, leaves: array<int, list<string>>}  $withdrawal
-     * @return array<string, mixed>
-     */
-    private static function withdrawInput(array $withdrawal, int $node): array
-    {
-        $row = $withdrawal['nodes'][$node];
-        $account = $withdrawal['accounts'][$node] ?? null;
-        if (! is_string($account) || preg_match(RouteEngineFlow::Name, $account) !== 1) {
-            throw new EngineUnsupported("Node {$node} has no account in the executor's shape.");
-        }
-        $leaves = $withdrawal['leaves'][$node] ?? [];
-        foreach ($leaves as $scope) {
-            if (preg_match(RouteEngineFlow::Scope, $scope) !== 1) {
-                throw new EngineUnsupported('A leaf outside the scope shape runs on Swamp.');
+        $dns = $caddy = $pools = [];
+        foreach ($nodes as $node => $row) {
+            if (isset($row['dns'])) {
+                $files = ValidatedData::object($row['dns']);
+                $dns[] = ['node' => $node, 'records' => ValidatedData::string(ValidatedData::object($files['records'])['content']),
+                    'catalog' => ValidatedData::string(ValidatedData::object($files['catalog'])['content'])];
             }
         }
-        $caddy = ValidatedData::object($row['caddy']);
+        foreach ($serving as $node) {
+            $caddy[$node] = ValidatedData::string(ValidatedData::object($nodes[$node]['caddy'])['content']);
+            $pools[$node] = array_map(static fn (array $pool): array => ['version' => ValidatedData::string($pool['version']), 'user' => null,
+                'content' => ValidatedData::string($pool['content'])], RouteExecutionProof::objects($nodes[$node]['pools'] ?? []));
+        }
+        $guards = is_array($input['route_guards'] ?? null) ? $input['route_guards'] : [];
 
-        return ['account' => $account, 'domains' => $withdrawal['domains'], 'leaves' => array_values(array_unique($leaves)),
-            'php' => array_map(static fn (array $pool): array => ['version' => ValidatedData::string($pool['version']), 'user' => null,
-                'content' => ['blob' => ['content' => ValidatedData::string($pool['content'])]],
-                'from' => ['blob' => ['content' => ValidatedData::string($pool['from'] ?? throw new EngineUnsupported('A pool without its rendered-from state runs on Swamp.'))]]],
-                RouteExecutionProof::objects($row['pools'] ?? [])),
-            'caddy' => ['from_sha256' => RouteDestroyEngineFlow::digest($caddy, 'from_sha256'), 'content' => ['blob' => ['content' => ValidatedData::string($caddy['content'])]]]];
+        return new RouteWithdrawal($operation->id, $domains, $dns, $serving, $caddy, $pools, $leaves, $accounts, $guards);
     }
 
     /**
