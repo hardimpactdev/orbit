@@ -44,7 +44,7 @@ use RuntimeException;
  *   live digest;
  * - `probe-<i>`: the TLS handshake with each serving Node under the new name;
  * - `dnsread-<i>-<file>`, `dnsguard-<i>`, `dnsunlink-<i>-<file>`, `dns-<i>`: route.destroy's DNS steps on each VPN Node
- *   (RouteDestroyEngineFlow::dnsSteps): both files read with `file.read`, both guards checked before either changes, a link
+ *   (RouteWithdrawalSteps): both files read with `file.read`, both guards checked before either changes, a link
  *   removed, then one `config.apply` guarded by the digests the Gateway rendered from at admission ([self::dnsInput]);
  * - `cutover`: the Gateway commits the replacement authoritative and the old Route `retiring` ([self::cutover]);
  * - `grace`: the DNS grace, 31 s from the stored DNS receipts, as route.destroy's resumable wait ([EngineWait]);
@@ -130,10 +130,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
                 $before[] = "probe-{$index}";
             }
             foreach (RouteExecutionProof::objects($plan['dns']) as $index => $row) {
-                RouteEngineFlow::fits(self::dnsInput($operation, $index, $row, null));
-                // route.destroy's DNS steps (RouteDestroyEngineFlow::dnsSteps), with the Gateway's guard of both files before either
-                // changes.
-                $steps = [...$steps, ...RouteDestroyEngineFlow::dnsSteps($index, ValidatedData::integer($row['node_id']), $before, [], true)];
+                $steps = [...$steps, ...self::dnsSteps($operation, $plan, $index, $before)];
                 $before[] = "dns-{$index}";
             }
             $steps[] = new StepSpec('cutover', 0, 'route.cutover', 'gateway', $before, budgetMs: 30_000, resendMs: self::LocalResendMs);
@@ -199,7 +196,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
     public function needed(Operation $operation, string $step, EngineRun $run): bool
     {
         if (str_starts_with($step, 'dnsunlink-')) {
-            return RouteDestroyEngineFlow::dnsNeeded($step, $run);
+            return RouteWithdrawalSteps::needed(self::dnsWithdrawal(self::source($operation, $run)['operation']), $step, $run);
         }
 
         return ! str_contains($step, '-unlink-') || RouteHostSteps::linked($run->output(str_replace('-unlink-', '-read-', $step)));
@@ -238,8 +235,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
             'site' => $this->create->hostInput(ValidatedData::object($plan['publish']), (int) $index, (string) $part, $output, 'site'),
             'lasting' => $this->create->hostInput(ValidatedData::object($plan['retire']), (int) $index, (string) $part, $output, 'lasting'),
             'final' => $this->create->hostInput(ValidatedData::object($plan['retire']), (int) $index, (string) $part, $output, 'final', 'lasting'),
-            'dnsread', 'dnsunlink' => RouteDestroyEngineFlow::dnsStepInput($step, $run),
-            'dns' => self::dnsInput($source['operation'], (int) $index, RouteExecutionProof::objects($plan['dns'])[(int) $index], $run),
+            'dnsread', 'dnsunlink', 'dns' => RouteWithdrawalSteps::input(self::dnsWithdrawal($source['operation']), $step, $run),
             'withdraw' => $this->withdrawInput($operation, $plan, (int) $index, (string) $part, $output),
             default => throw new LogicException("Step [{$step}] is a Gateway step."),
         };
@@ -253,8 +249,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
 
         return match ($parts[0]) {
             'current' => self::assertCurrent($operation),
-            'dnsguard' => RouteDestroyEngineFlow::dnsGuard($source['operation']->id, (int) $parts[1], RouteExecutionProof::objects($plan['dns'])[(int) $parts[1]],
-                self::dnsGuards($source['operation'], RouteExecutionProof::objects($plan['dns'])[(int) $parts[1]]), $run),
+            'dnsguard' => RouteWithdrawalSteps::dnsGuard(self::dnsWithdrawal($source['operation']), (int) $parts[1], $run),
             // route.create's account and trust checks for a phase (RouteEngineFlow::checkSteps).
             'site', 'lasting' => RouteEngineFlow::check(ValidatedData::object($plan[$parts[0] === 'site' ? 'publish' : 'retire']), (int) $parts[1],
                 explode('-', $parts[1], 2)[1] ?? '', $run, $parts[0]),
@@ -465,32 +460,56 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
     }
 
     /**
-     * A VPN Node's records and catalog as route.destroy writes them (RouteDestroyEngineFlow::guardedDns): one config.apply under
-     * the DNS lock, each file guarded by the digest the Gateway rendered from at admission (`route_update.dns_guards`,
-     * RouteFileGuards::capture), unless its read found the desired bytes or, for the catalog, the admitted state in Swamp's or the
-     * canonical serialization. Without a run it renders the order only to measure it. A VPN Node without captured digests starts
-     * on Swamp.
-     *
-     * @param  array<string, mixed>  $row
-     * @return array<string, mixed>
+     * The private DNS move as route.destroy's withdrawal composes it (RouteWithdrawalSteps over a DNS-only RouteWithdrawal): each
+     * VPN Node's records and catalog after the move, guarded by the digests the Gateway rendered from at admission
+     * (`route_update.dns_guards`, RouteFileGuards::capture). A VPN Node without captured digests starts on Swamp.
      */
-    private static function dnsInput(Operation $operation, int $index, array $row, ?EngineRun $run): array
+    private static function dnsWithdrawal(Operation $operation): RouteWithdrawal
     {
-        return RouteDestroyEngineFlow::guardedDns($operation->id, "dns-{$index}", $row, self::dnsGuards($operation, $row),
-            $run === null ? null : RouteDestroyEngineFlow::read($run, "dnsread-{$index}-records"), $run === null ? null : RouteDestroyEngineFlow::read($run, "dnsread-{$index}-catalog"));
+        $rows = RouteExecutionProof::objects(self::plan($operation)['dns'] ?? []);
+        $guards = ValidatedData::object($operation->input['route_update'] ?? [])['dns_guards'] ?? [];
+
+        return new RouteWithdrawal($operation->id, [], array_map(static fn (array $row): array => ['node' => ValidatedData::integer($row['node_id']),
+            'records' => ValidatedData::string($row['records']), 'catalog' => ValidatedData::string($row['catalog'])], $rows), [], [], [], [], [],
+            is_array($guards) ? $guards : []);
     }
 
     /**
-     * @param  array<string, mixed>  $row
-     * @return array<string, mixed>
+     * One VPN Node's DNS steps: the shared composition's `dnsread-<i>-…`, `dnsunlink-<i>-…` and `dns-<i>` (RouteWithdrawalSteps::steps),
+     * after `$before`, with `dnsguard-<i>` between both reads and either unlink (RouteWithdrawalSteps::dnsGuard).
+     *
+     * @param  array<string, mixed>  $plan
+     * @param  list<string>  $before
+     * @return list<StepSpec>
      */
-    private static function dnsGuards(Operation $operation, array $row): array
+    private static function dnsSteps(Operation $operation, array $plan, int $index, array $before): array
     {
-        $vpn = ValidatedData::integer($row['node_id']);
-        $guards = ValidatedData::object($operation->input['route_update'] ?? [])['dns_guards'] ?? [];
+        $vpn = ValidatedData::integer(RouteExecutionProof::objects($plan['dns'])[$index]['node_id']);
+        $shared = array_values(array_filter(RouteWithdrawalSteps::steps(self::dnsWithdrawal($operation), static fn (): array => []),
+            static fn (StepSpec $step): bool => in_array($step->name, ["dnsread-{$index}-records", "dnsread-{$index}-catalog", "dnsunlink-{$index}-records",
+                "dnsunlink-{$index}-catalog", "dns-{$index}"], true)));
+        $steps = [];
+        foreach ($shared as $step) {
+            $after = match (true) {
+                str_starts_with($step->name, 'dnsread-') => $before,
+                str_starts_with($step->name, 'dnsunlink-') => ["dnsguard-{$index}"],
+                default => $step->after,
+            };
+            $steps[] = new StepSpec($step->name, $step->node, $step->action, $step->target, $after, $step->budgetMs, $step->resendMs, $step->onFailure,
+                $step->optional, $step->features, $step->success);
+            if ($step->name === "dnsread-{$index}-catalog") {
+                $steps[] = new StepSpec("dnsguard-{$index}", 0, 'route.guard', 'gateway', ["dnsread-{$index}-records", "dnsread-{$index}-catalog"], budgetMs: 30_000,
+                    resendMs: self::LocalResendMs);
+            }
+        }
+        // Listed in the order they run: both reads, the guard, both link removals, the write.
+        $order = ["dnsread-{$index}-records", "dnsread-{$index}-catalog", "dnsguard-{$index}", "dnsunlink-{$index}-records", "dnsunlink-{$index}-catalog", "dns-{$index}"];
+        usort($steps, static fn (StepSpec $a, StepSpec $b): int => array_search($a->name, $order, true) <=> array_search($b->name, $order, true));
+        if (count($steps) !== 6 || $vpn !== $steps[0]->node) {
+            throw new LogicException("The DNS steps of VPN Node {$vpn} are not the shared composition's.");
+        }
 
-        return is_array($guards) && is_array($guards[$vpn] ?? null) ? ValidatedData::object($guards[$vpn])
-            : throw new EngineUnsupported("VPN Node {$vpn} has no captured DNS digests.");
+        return $steps;
     }
 
     /**
@@ -537,9 +556,9 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
             // The final step wrote this file: its digest is both the guard and the desired bytes, so a sibling Route that changed it
             // since refuses `owned_revision_conflict`, and Caddy reloads on every run.
             'caddy' => RouteHostSteps::caddy($content, hash('sha256', $content)),
-            'leaf' => [...RouteHostSteps::absent(RouteDestroyEngineFlow::Certificates.'/'.$leaves[(int) $index]), 'recursive' => true],
+            'leaf' => [...RouteHostSteps::absent(RouteWithdrawalSteps::Certificates.'/'.$leaves[(int) $index]), 'recursive' => true],
             'copy' => [...RouteHostSteps::absent($home().'/.orbit/certificates/'.$leaves[(int) $index]), 'recursive' => true],
-            'check' => ['url' => RouteDestroyEngineFlow::Admin, 'budget_ms' => RouteDestroyEngineFlow::AdminBudgetMs, 'lacks' => ['"'.self::oldDomain($operation).'"']],
+            'check' => ['url' => RouteWithdrawalSteps::Admin, 'budget_ms' => RouteWithdrawalSteps::AdminBudgetMs, 'lacks' => ['"'.self::oldDomain($operation).'"']],
             default => throw new LogicException("Withdrawal step [{$part}] has no input."),
         };
     }

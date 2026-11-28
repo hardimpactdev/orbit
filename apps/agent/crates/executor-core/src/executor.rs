@@ -827,6 +827,7 @@ mod tests {
         assert!(fenced(Action::DockerContainerRestart), "DockerContainerRestart is fenced");
         assert!(fenced(Action::DotenvEnsure), "DotenvEnsure is fenced");
         assert!(fenced(Action::FileEnsure), "FileEnsure is fenced");
+        assert!(fenced(Action::FileLineEnsure), "FileLineEnsure is fenced");
         assert!(fenced(Action::GitCheckout), "GitCheckout is fenced");
         assert!(fenced(Action::GitFetch), "GitFetch is fenced");
         assert!(fenced(Action::GitRefEnsure), "GitRefEnsure is fenced");
@@ -836,6 +837,7 @@ mod tests {
         assert!(fenced(Action::InstanceDestroy), "InstanceDestroy is fenced");
         assert!(fenced(Action::InstanceFetchBranch), "InstanceFetchBranch is fenced");
         assert!(fenced(Action::InstanceSyncBase), "InstanceSyncBase is fenced");
+        assert!(fenced(Action::JsonEnsure), "JsonEnsure is fenced");
         assert!(fenced(Action::PosixAclEnsure), "PosixAclEnsure is fenced");
         assert!(fenced(Action::ProcessEnsureState), "ProcessEnsureState is fenced");
         assert!(fenced(Action::ProcessReadInstance), "ProcessReadInstance is fenced");

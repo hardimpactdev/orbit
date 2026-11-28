@@ -29,8 +29,9 @@ use RuntimeException;
  *
  * - `csr-<i>`: `tls.ensure_csr` on the leaf's Node, which answers a request for a key that never leaves it;
  * - `sign-<i>`: the Gateway signs the request against the admitted leaf, as `operation:direct:certificate-sign` does;
- * - `site-<node>`: `route.publish_site` on each Node with Route work;
- * - `dns-<i>`: `dns.publish_records` on each VPN Node whose private DNS records change;
+ * - `site-<node>-<part>`: the host primitives of each Node with Route work, in route.publish_site's order ([hostParts]);
+ * - `dns-<i>-read-<file>`, `dns-<i>-unlink-<file>`, `dns-<i>`: on each VPN Node whose private DNS records change, `file.read` of
+ *   the records and catalog, `file.ensure` absent of a link found in a file's place, then `config.apply` of both files;
  * - `probe-<i>`: the Gateway's TLS handshake with each serving Node, by its WireGuard address and the Route's name.
  *
  * A Route that needs the Ingress edge, a LAN rule, a production `.env` or awake markers starts on Swamp

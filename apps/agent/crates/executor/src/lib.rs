@@ -83,6 +83,7 @@ impl Run for Families {
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
+            Action::FileLineEnsure => host(order, orbit_executor_host::line_ensure, applied),
             Action::FileRead => host(order, orbit_executor_host::file_read, json),
             Action::GitCheckout => git(order, orbit_executor_git::checkout),
             Action::GitFetch => git(order, orbit_executor_git::fetch),
@@ -111,6 +112,7 @@ impl Run for Families {
             Action::InstanceSyncBase => instance(order, orbit_executor_instance::sync_base, output),
             Action::InstanceT3 => instance(order, orbit_executor_instance::t3, output),
             Action::InstanceWorkRead => work_read(order),
+            Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::ProcessEnsureState => process(order),
             Action::ProcessReadInstance => process(order),
@@ -120,7 +122,7 @@ impl Run for Families {
             Action::RouteWithdrawSite => route(order, orbit_executor_route::withdraw_site, applied),
             Action::ScheduleEnsureTimer => process(order),
             Action::Sleep => self.sleep(order),
-            Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure, applied),
+            Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
             Action::SystemdUnitRestart => host(order, orbit_executor_host::unit_restart, output),
             Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
@@ -402,6 +404,11 @@ fn ufw(order: &VerifiedOrder) -> Outcome {
 /// A primitive's count of changes as its answer.
 fn applied(changes: u32) -> Outcome {
     Outcome::Applied { changes }
+}
+
+/// `systemd.unit.ensure`'s answer: its changes, or with `report` its read-back as JSON in the receipt's output.
+fn ensured(ensured: orbit_executor_host::Ensured) -> Outcome {
+    ensured.report.map_or(Outcome::Applied { changes: ensured.changes }, |stdout| Outcome::Output { stdout })
 }
 
 /// A primitive's text as its answer.

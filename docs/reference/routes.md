@@ -335,7 +335,7 @@ Every Caddy build renders from stored state: creation sets the publication flag 
 
 #### Withdrawal grace period
 
-Private DNS answers carry a 30-second TTL, so transitions wait 31 seconds after moving DNS before withdrawing the old site (releasing locks during the wait). `instance:destroy` skips the grace wait because the domain is being deleted permanently. On the [Gateway engine](/reference/gateway-engine#routedestroy), `route:destroy` measures the wait from the stored DNS receipt time: a restart during it waits only what is left, and a cancel during it withdraws nothing.
+Private DNS answers carry a 30-second TTL, so transitions wait 31 seconds after moving DNS before withdrawing the old site (releasing locks during the wait). `instance:destroy` skips the grace wait because the domain is being deleted permanently; on the engine it runs `route:destroy`'s other steps. On the [Gateway engine](/reference/gateway-engine#routedestroy), `route:destroy` measures the wait from the stored DNS receipt time: a restart during it waits only what is left, and a cancel during it withdraws nothing.
 
 ## Publish each service on its own hostname
 
@@ -389,6 +389,8 @@ An engine-run `route.update` or `route.destroy` and any other Route write never 
 A timed-out write whose run is not proven stopped counts as writing its Nodes until it settles. An Ingress or Router move (`node.role_relocate`, `cluster.router_set`, `cluster.router_unset`) and an Instance registration (`instance.register`) learn their Nodes only at their step, so they and an engine-run update refuse each other fleet-wide.
 
 On each Node, shared withdrawals and container clone site publications acquire `/etc/caddy/.orbit-publish.lock` and `/run/lock/orbit-dnsmasq.lock` (30-second wait; `caddy.publish_busy` / `dns.publish_busy`), validate candidates (`caddy validate`, `php-fpm -t`, `dnsmasq --test`), back up previous files to `/var/lib/orbit/route-previous/`, verify no foreign block changed (`route.withdraw_foreign_change` / `route.publish_foreign_change` / `route.live_changed`), and reload services atomically.
+
+A shared withdrawal merges the private DNS catalog key by key and drops a requester's override map that it leaves empty, as the Gateway's render omits it. It writes the catalog in the canonical form the Gateway hashes (`RouteFileGuards::canonicalCatalog`): every key in byte order at every level, whatever order the file had. DNS answers do not change, and the engine's catalog guard finds the admitted state by its canonical digest.
 
 Cluster Router changes serialize per Cluster with a 30-second wait (`cluster.router_busy`), and projection builds serialize on `$ORBIT_HOME/.dnsmasq-projections.lock` (30-second wait). Operations that need multiple locks acquire them in fixed order (Node lifecycle, `app-dev` source, Cluster Router, Metrics, projection, remote host) without holding DB transactions during remote work.
 
