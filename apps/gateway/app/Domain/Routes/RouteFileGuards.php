@@ -157,10 +157,13 @@ final readonly class RouteFileGuards
      */
     public static function swampWithdrawnCatalog(string $catalog): string
     {
-        $fields = get_object_vars(json_decode(self::swampCatalog($catalog), false, 512, JSON_THROW_ON_ERROR));
-        $ordered = array_key_exists('records', $fields) ? ['records' => $fields['records'], ...$fields] : $fields;
+        $written = json_decode(self::swampCatalog($catalog), false, 512, JSON_THROW_ON_ERROR);
+        if (! $written instanceof \stdClass || ! property_exists($written, 'records')) {
+            return self::swampCatalog($catalog);
+        }
+        $fields = get_object_vars($written);
 
-        return json_encode((object) $ordered, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
+        return json_encode((object) ['records' => $fields['records'], ...$fields], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
     }
 
     /**
