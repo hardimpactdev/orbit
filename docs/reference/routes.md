@@ -390,7 +390,7 @@ A timed-out write whose run is not proven stopped counts as writing its Nodes un
 
 On each Node, shared withdrawals and container clone site publications acquire `/etc/caddy/.orbit-publish.lock` and `/run/lock/orbit-dnsmasq.lock` (30-second wait; `caddy.publish_busy` / `dns.publish_busy`), validate candidates (`caddy validate`, `php-fpm -t`, `dnsmasq --test`), back up previous files to `/var/lib/orbit/route-previous/`, verify no foreign block changed (`route.withdraw_foreign_change` / `route.publish_foreign_change` / `route.live_changed`), and reload services atomically.
 
-A shared withdrawal merges the private DNS catalog key by key and drops a requester's override map that it leaves empty, as the Gateway's render omits it. An empty map answers nothing, so DNS answers do not change. The engine's guarded `dns.publish_records` then finds the same canonical catalog it rendered from.
+A shared withdrawal merges the private DNS catalog key by key and drops a requester's override map that it leaves empty, as the Gateway's render omits it. An empty map answers nothing, so DNS answers do not change. The engine's catalog guard then finds the admitted state in the bytes Swamp writes (`catalog_swamp`).
 
 Cluster Router changes serialize per Cluster with a 30-second wait (`cluster.router_busy`), and projection builds serialize on `$ORBIT_HOME/.dnsmasq-projections.lock` (30-second wait). Operations that need multiple locks acquire them in fixed order (Node lifecycle, `app-dev` source, Cluster Router, Metrics, projection, remote host) without holding DB transactions during remote work.
 

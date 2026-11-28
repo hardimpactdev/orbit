@@ -223,8 +223,7 @@ final readonly class NativeRouteCreatePlan
         $dns = is_array($before) ? $before : [];
 
         return ['records' => is_string($dns['records'] ?? null) ? hash('sha256', $dns['records']) : null,
-            // The catalog's canonical digest, which dns.publish_records computes over the live file in any writer's serialization.
-            'catalog' => is_string($dns['catalog'] ?? null) ? RouteFileGuards::catalogDigest($dns['catalog']) : null];
+            'catalog' => is_string($dns['catalog'] ?? null) ? hash('sha256', $dns['catalog']) : null];
     }
 
     /**

@@ -39,11 +39,15 @@ sequenceDiagram
       N-->>EN: Account
     end
     opt domain outside the TLD
-      EN->>V: Write records and catalog<br/>dns.publish_records · dns-i
-      %%> The records and catalog rendered without the Route under the DNS lock `/run/lock/orbit-dnsmasq.lock`, with `dns.guarded_records` (RouteHostSteps::dns): the records guarded by their admitted digest, the catalog by the admitted state's canonical digest, which the executor computes over the live file in any writer's serialization; the admitted or the desired state passes
-      %%> config.apply compares raw bytes and no catalogue primitive reads content, so DNS stays on this action until a canonical guard primitive lands
+      EN->>V: Read records and catalog<br/>file.read · dnsread-i
+      %%> Two reads, never following a link: the digest, type, owner and mode of `/etc/dnsmasq.d/orbit-records.conf` and `/var/lib/orbit/private-dns/catalog.json`; the receipt is the step's output, so a retry sends the same guard
+      %%> A link in a file's place is removed without following it (`file.ensure` absent, `dnsunlink-i-file`), only then; the step is done without an order otherwise; any other kind refuses
+      V-->>EN: Digest or absent
+      EN->>V: Write records and catalog<br/>config.apply · dns-i
+      %%> The records and catalog rendered without the Route, owner `root:root 0644`, under the DNS lock `/run/lock/orbit-dnsmasq.lock`; each guarded (`from_sha256`) by the digest of the bytes the Gateway rendered from at admission (`records`, `catalog_file`), or by the read digest when the read already found the desired bytes; a file that was a link is written unguarded
       %%> A file changed after admission, by another Route or any other publisher, refuses before any write (`owned_revision_conflict`), as on main; a sibling added since is never erased
-      %%> `dnsmasq --test`, then `dnsmasq` and `orbit-private-dns` restart on every run; a failed test puts the old files back (`dns.check_failed`)
+      %%> `dnsmasq --test` with `/etc/dnsmasq.conf` and `/etc/dnsmasq.d`, then `dnsmasq` and `orbit-private-dns` restart on every run; a failed test or restart puts the old files back and loads them again
+      %%> The prior state is recorded in `/var/lib/orbit/executor/recovery/operation-<id>/dns-<i>`, so a run that stopped is undone by its replay
       V-->>EN: Files and restart<br/>applied
       Note over EN: Wait the DNS grace<br/>31 s: TTL 30 s + 1 s
       %%> A Gateway step (`grace`) after every `dns-i`: it runs no earlier than 31 s after the last recorded DNS receipt (`done_ms`), as Swamp's `route-dns-grace`; a redelivered receipt or a resend never moves that time

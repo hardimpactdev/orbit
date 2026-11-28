@@ -3,62 +3,52 @@
 declare(strict_types=1);
 
 use App\Domain\Engine\EngineRun;
-use App\Domain\Operations\OperationStatus;
 use App\Domain\Routes\RouteDestroyEngineFlow;
-use App\Domain\Routes\RouteEngineFlow;
 use App\Domain\Routes\RouteFileGuards;
-use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Models\Operation;
-use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use App\Models\OperationEngineStep;
 
-uses(LazilyRefreshDatabase::class);
+// A VPN Node's catalog as Swamp's real writers leave it (orbit_route_withdraw.merge_dns, mergeDns), beside the Gateway's render of
+// the same state. route.destroy and the clone withdrawal (one composition, RouteWithdrawalSteps) read the catalog with file.read and
+// write it with config.apply, guarded by the read digest only when it is the admitted state in the Gateway's or Swamp's bytes.
+function swampCatalogFixture(string $name): array
+{
+    return json_decode((string) file_get_contents(base_path("tests/Fixtures/PrivateDns/{$name}.json")), true, 512, JSON_THROW_ON_ERROR);
+}
 
-// A VPN Node's catalog as Swamp's Route withdrawal wrote it (`records` first, each empty array `{}`): the real output of
-// orbit_route_withdraw.merge_dns. Every Route kind writes private DNS with the guarded dns.publish_records, whose catalog guard is
-// the admitted state's canonical digest, which the executor computes over the live file (dns::catalog_sha256): the Swamp bytes
-// pass on the first try, and a catalog whose content changed refuses.
-it('guards the first DNS write of route.create, route.update, route.destroy and the clone withdrawal by the admitted catalog\'s canonical digest, which Swamp\'s bytes match', function (): void {
-    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-withdrawal-plan-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
-    ['gateway_render' => $admitted, 'written' => $swamp] = $fixture;
+/** route.destroy's DNS write after the reads found these records and catalog, with the admission's digests of `$admitted`. */
+function swampCatalogGuard(string $admitted, string $live): ?string
+{
     $records = "address=/other.example/10.44.0.8\n";
-    $canonical = RouteFileGuards::catalogDigest($admitted);
-    $changed = str_replace('"10.44.0.8"', '"10.44.0.9"', $swamp);
-
-    $create = (new Operation)->forceFill(['id' => 41, 'kind' => 'route.create', 'input' => ['route_create' => ['dns' => [['node_id' => 1,
-        'records' => "address=/shop.orbit/10.44.0.2\n", 'catalog' => "{}\n", 'from' => ['records' => hash('sha256', $records), 'catalog' => $canonical]]]]]]);
-    $destroy = (new Operation)->forceFill(['id' => 51, 'kind' => 'route.destroy', 'input' => [
+    $read = static fn (string $content): string => json_encode(['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $content), 'uid' => 0, 'gid' => 0, 'mode' => '0644'], JSON_THROW_ON_ERROR);
+    $operation = (new Operation)->forceFill(['id' => 51, 'kind' => 'route.destroy', 'input' => [
         'route_removal' => ['routes' => [['route_id' => 9, 'domain' => 'shop.orbit', 'replacement_of' => null]]],
         'route_lifecycle' => ['plan' => ['dns' => [['node_id' => 1, 'records' => "\n", 'catalog' => "{}\n"]], 'retire_nodes' => [], 'pools' => [], 'retire' => [], 'cleanup' => []]],
-        'route_guards' => ['1' => ['records' => hash('sha256', $records), 'catalog' => $canonical]],
+        'route_guards' => ['1' => ['records' => hash('sha256', $records), 'catalog' => RouteFileGuards::catalogDigest($admitted),
+            'catalog_file' => hash('sha256', $admitted), 'catalog_swamp' => hash('sha256', RouteFileGuards::swampCatalog($admitted))]],
     ]]);
-    $update = Operation::query()->forceCreate(['kind' => 'route.update', 'status' => OperationStatus::Running, 'target_type' => 'route', 'target_id' => 9,
-        'node_id' => null, 'input' => ['route_update' => ['route_id' => 9, 'plan' => ['dns' => [['node_id' => 1, 'records' => "\n", 'catalog' => "{}\n"]]],
-            'dns_guards' => [1 => ['records' => hash('sha256', $records), 'catalog' => $canonical]]]], 'state' => []]);
-    $run = static fn (int $id): EngineRun => new EngineRun($id, [], 0, null);
-    $catalogGuard = static fn (array $input): string => $input['catalog']['from_sha256'];
+    $run = new EngineRun(51, [
+        'dnsread-0-records' => (new OperationEngineStep)->forceFill(['name' => 'dnsread-0-records', 'status' => 'done', 'output' => $read($records)]),
+        'dnsread-0-catalog' => (new OperationEngineStep)->forceFill(['name' => 'dnsread-0-catalog', 'status' => 'done', 'output' => $read($live)]),
+    ], 0, null);
 
-    // The clone withdrawal composes route.destroy's steps (RouteWithdrawalSteps), so its DNS input is route.destroy's.
-    expect(hash('sha256', $swamp))->not->toBe(hash('sha256', $admitted))
-        ->and(RouteFileGuards::catalogDigest($swamp))->toBe($canonical)
-        ->and(RouteFileGuards::catalogDigest($changed))->not->toBe($canonical)
-        ->and($catalogGuard(app(RouteEngineFlow::class)->input($create, 'dns-0', $run(41))))->toBe($canonical)
-        ->and($catalogGuard(app(RouteDestroyEngineFlow::class)->input($destroy, 'dns-0', $run(51))))->toBe($canonical)
-        ->and($catalogGuard(app(RouteUpdateEngineFlow::class)->input($update, 'dns-0', $run($update->id))))->toBe($canonical);
+    return app(RouteDestroyEngineFlow::class)->input($operation, 'dns-0', $run)['files'][1]['from_sha256'];
+}
+
+it('takes the catalog Swamp\'s Route withdrawal wrote as the admitted state on the first try, and refuses changed content', function (): void {
+    ['gateway_render' => $admitted, 'written' => $swamp] = swampCatalogFixture('swamp-withdrawal-plan-catalog');
+
+    // The admitted catalog_swamp is the writer's bytes, so the read digest guards the write; changed content keeps the
+    // admission digest, which the live file no longer holds, and config.apply refuses.
+    expect(hash('sha256', RouteFileGuards::swampCatalog($admitted)))->toBe(hash('sha256', $swamp))
+        ->and(swampCatalogGuard($admitted, $swamp))->toBe(hash('sha256', $swamp))
+        ->and(swampCatalogGuard($admitted, str_replace('"10.44.0.8"', '"10.44.0.9"', $swamp)))->toBe(hash('sha256', $admitted));
 });
 
-it('matches the catalog a Swamp LAN-Route withdrawal writes to the Gateway render by the canonical digest the guard sends', function (): void {
-    // merge_dns's output once it drops the requester map the withdrawal empties (`"overrides":{}`), beside the Gateway's render.
-    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-lan-withdrawal-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
+it('leaves no empty requester map after a Swamp LAN-Route withdrawal, also when a retired answer of the same requester goes', function (string $name): void {
+    // The writers' fix: the requester the withdrawal empties goes, so the catalog's content equals the Gateway's render.
+    $fixture = swampCatalogFixture($name);
 
-    expect(hash('sha256', $fixture['written']))->not->toBe(hash('sha256', $fixture['gateway_render']))
-        ->and(RouteFileGuards::catalogDigest($fixture['written']))->toBe(RouteFileGuards::catalogDigest($fixture['gateway_render']))
-        ->and(RouteFileGuards::catalogDigest(str_replace('"overrides":{}', '"overrides":{"10.44.0.9":{}}', $fixture['written'])))
-        ->not->toBe(RouteFileGuards::catalogDigest($fixture['gateway_render']));
-});
-
-it('matches the catalog a Swamp withdrawal writes while it retires a stale answer of the same requester to the Gateway render', function (): void {
-    // mergeDns's output: the requester the withdrawal and withdrawRetired leave empty goes; the other requester's answer stays.
-    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-lan-retired-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
-
-    expect(RouteFileGuards::catalogDigest($fixture['written']))->toBe(RouteFileGuards::catalogDigest($fixture['gateway_render']));
-});
+    expect($fixture['written'])->not->toContain('"10.44.0.9":{}')
+        ->and(RouteFileGuards::catalogDigest($fixture['written']))->toBe(RouteFileGuards::catalogDigest($fixture['gateway_render']));
+})->with(['swamp-lan-withdrawal-catalog', 'swamp-lan-retired-catalog']);

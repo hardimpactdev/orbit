@@ -29,8 +29,9 @@ use RuntimeException;
  *
  * - `csr-<i>`: `tls.ensure_csr` on the leaf's Node, which answers a request for a key that never leaves it;
  * - `sign-<i>`: the Gateway signs the request against the admitted leaf, as `operation:direct:certificate-sign` does;
- * - `site-<node>`: `route.publish_site` on each Node with Route work;
- * - `dns-<i>`: `dns.publish_records` on each VPN Node whose private DNS records change;
+ * - `site-<node>-<part>`: the host primitives of each Node with Route work, in route.publish_site's order ([hostParts]);
+ * - `dns-<i>-read-<file>`, `dns-<i>-unlink-<file>`, `dns-<i>`: on each VPN Node whose private DNS records change, `file.read` of
+ *   the records and catalog, `file.ensure` absent of a link found in a file's place, then `config.apply` of both files;
  * - `probe-<i>`: the Gateway's TLS handshake with each serving Node, by its WireGuard address and the Route's name.
  *
  * A Route that needs the Ingress edge, a LAN rule, a production `.env` or awake markers starts on Swamp
@@ -129,10 +130,14 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         // WireGuard address, so it waits for the sites alone.
         foreach (array_keys(RouteExecutionProof::objects($plan['dns'] ?? [])) as $index) {
             $vpn = ValidatedData::integer(RouteExecutionProof::objects($plan['dns'])[$index]['node_id']);
-            // The guarded publication (RouteHostSteps::dns): the admitted records and the admitted catalog's canonical digest.
-            self::fits(self::dnsInput(RouteExecutionProof::objects($plan['dns'])[$index]));
-            $steps[] = new StepSpec("dns-{$index}", $vpn, RouteHostSteps::DnsAction, (string) $vpn, $signed, budgetMs: 120_000, resendMs: 20_000,
-                features: [RouteHostSteps::DnsGuarded]);
+            // Each file's live digest, read under the hold, is the guard its write sends.
+            $steps[] = new StepSpec("dns-{$index}-read-records", $vpn, 'file.read', (string) $vpn, $signed, budgetMs: 30_000, resendMs: 10_000);
+            $steps[] = new StepSpec("dns-{$index}-read-catalog", $vpn, 'file.read', (string) $vpn, ["dns-{$index}-read-records"], budgetMs: 30_000, resendMs: 10_000);
+            // A link in a file's place is removed first, never followed (EngineSkip runs it only for a link the read found).
+            $steps[] = new StepSpec("dns-{$index}-unlink-records", $vpn, 'file.ensure', (string) $vpn, ["dns-{$index}-read-catalog"], budgetMs: 30_000, resendMs: 10_000);
+            $steps[] = new StepSpec("dns-{$index}-unlink-catalog", $vpn, 'file.ensure', (string) $vpn, ["dns-{$index}-unlink-records"], budgetMs: 30_000, resendMs: 10_000);
+            self::fits(self::dnsInput(RouteExecutionProof::objects($plan['dns'])[$index], self::PlannedOutput['site'], self::PlannedOutput['site']));
+            $steps[] = new StepSpec("dns-{$index}", $vpn, 'config.apply', (string) $vpn, ["dns-{$index}-unlink-catalog"], budgetMs: 120_000, resendMs: 20_000);
         }
         foreach (array_keys(RouteExecutionProof::objects($plan['probes'])) as $index) {
             $steps[] = new StepSpec("probe-{$index}", 0, 'route.probe', 'gateway', $last, budgetMs: 60_000);
@@ -251,7 +256,14 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         return match ($parts[0]) {
             'csr' => self::csrInput(RouteExecutionProof::objects($plan['leaves'])[(int) $parts[1]]),
             'site' => $this->hostInput($plan, (int) $parts[1], $parts[2] ?? '', $run->output(...)),
-            'dns' => self::dnsInput(RouteExecutionProof::objects($plan['dns'])[(int) $parts[1]]),
+            'dns' => match ($parts[2] ?? null) {
+                'read-records' => RouteHostSteps::read(RouteHostSteps::Records),
+                'read-catalog' => RouteHostSteps::read(RouteHostSteps::Catalog),
+                'unlink-records' => RouteHostSteps::absent(RouteHostSteps::Records),
+                'unlink-catalog' => RouteHostSteps::absent(RouteHostSteps::Catalog),
+                null => self::dnsInput(RouteExecutionProof::objects($plan['dns'])[(int) $parts[1]], $run->output("{$step}-read-records"), $run->output("{$step}-read-catalog")),
+                default => throw new LogicException("Step [{$step}] has no input."),
+            },
             default => throw new LogicException("Step [{$step}] is a Gateway step."),
         };
     }
@@ -312,20 +324,20 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     }
 
     /**
-     * A VPN Node's guarded publication, from the digests the admission recorded (NativeRouteCreatePlan::dnsDigests): a payload
-     * that went stale while the create waited for its hold refuses without writing, as route.update and route.destroy guard theirs.
-     * A plan without both digests runs on Swamp.
+     * A VPN Node's records and catalog, as the Gateway rendered them at admission, each guarded by its admission digest.
      *
      * @param  array<string, mixed>  $row
      * @return array<string, mixed>
      */
-    private static function dnsInput(array $row): array
+    private static function dnsInput(array $row, ?string $records, ?string $catalog): array
     {
+        // The guard is the admission digest, as route.update and route.destroy guard theirs: a payload that went stale while the
+        // create waited for its hold refuses without writing. config.apply still keeps a file that already holds the payload. A
+        // link the read found was removed first, so that file takes no guard.
         $from = is_array($row['from'] ?? null) ? $row['from'] : [];
-        $digest = static fn (string $file): string => is_string($from[$file] ?? null) && preg_match('/\A[0-9a-f]{64}\z/D', $from[$file]) === 1
-            ? $from[$file] : throw new EngineUnsupported("A private DNS write without its admitted {$file} digest runs on Swamp.");
+        $guard = static fn (string $file, ?string $read): ?string => RouteHostSteps::linked($read) || ! is_string($from[$file] ?? null) ? null : $from[$file];
 
-        return RouteHostSteps::dns(ValidatedData::string($row['records']), ValidatedData::string($row['catalog']), $digest('records'), $digest('catalog'));
+        return RouteHostSteps::dns(ValidatedData::string($row['records']), ValidatedData::string($row['catalog']), $guard('records', $records), $guard('catalog', $catalog));
     }
 
     /**

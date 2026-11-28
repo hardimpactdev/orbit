@@ -56,6 +56,9 @@ final readonly class RouteHostSteps
         return is_array($answer) && ($answer['state'] ?? null) === 'present' && ($answer['type'] ?? null) === 'symlink';
     }
 
+    /** The configuration dnsmasq.service loads: Debian's unit reads the folder without its package leftovers. */
+    private const array DnsmasqSkip = ['.dpkg-dist', '.dpkg-old', '.dpkg-new'];
+
     /**
      * A config.apply input: whole files under one lock, their validators, and the units to load on every run.
      *
@@ -128,25 +131,19 @@ final readonly class RouteHostSteps
             [['kind' => 'caddy', 'config' => self::Caddyfile, 'user' => 'caddy']], [['unit' => 'caddy.service', 'load' => 'reload']]);
     }
 
-    /** The action every Route kind writes a VPN Node's private DNS with, and the input feature its guard needs. */
-    public const string DnsAction = 'dns.publish_records';
-
-    public const string DnsGuarded = 'dns.guarded_records';
-
     /**
-     * The guarded `dns.publish_records` input every Route kind sends for a VPN Node's records and catalog: the records guarded by
-     * the digest of the bytes the Gateway rendered from at admission, the catalog by that state's canonical digest
-     * (RouteFileGuards::catalogDigest), which the executor computes over the live file (`dns::catalog_sha256`). Each file must
-     * hold its admitted state or already the desired one, the catalog in any writer's serialization (Swamp reorders keys and
-     * writes `{}`); any third state refuses `owned_revision_conflict` before a write. config.apply compares raw bytes, and no
-     * catalogue primitive reads content, so the catalog stays on this action until a canonical guard primitive lands.
+     * A VPN Node's records and catalog under the DNS lock, checked as dnsmasq.service loads them, then dnsmasq and the private DNS
+     * listener restart on every run.
      *
-     * @return array{records: array<string, mixed>, catalog: array<string, mixed>}
+     * @return array<string, mixed>
      */
-    public static function dns(string $records, string $catalog, string $recordsFrom, string $catalogFrom): array
+    public static function dns(string $records, string $catalog, ?string $recordsFrom, ?string $catalogFrom): array
     {
-        return ['records' => ['blob' => ['content' => $records], 'from_sha256' => $recordsFrom],
-            'catalog' => ['blob' => ['content' => $catalog], 'from_sha256' => $catalogFrom]];
+        return self::apply(self::DnsLock, 'dns', [
+            self::file(self::Records, $records, $recordsFrom, 'root', 'root', '0644'),
+            self::file(self::Catalog, $catalog, $catalogFrom, 'root', 'root', '0644'),
+        ], [['kind' => 'dnsmasq', 'conf_file' => '/etc/dnsmasq.conf', 'conf_dir' => '/etc/dnsmasq.d', 'skip_suffixes' => self::DnsmasqSkip]],
+            [['unit' => 'dnsmasq.service', 'load' => 'restart'], ['unit' => 'orbit-private-dns.service', 'load' => 'restart']]);
     }
 
     /** @return array<string, mixed> */

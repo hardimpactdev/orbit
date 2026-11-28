@@ -190,27 +190,36 @@ it('sends a retried write byte-identical input, because its reads are recorded o
     $retry = new EngineRun(41, routeRun()->steps, 99_000, null);
 
     foreach (['site-3-pools', 'site-3-reload', 'site-3-caddy', 'dns-0'] as $step) {
-        $plan = routePlan(['dns' => [['node_id' => 1, 'records' => "address=/.test/10.44.0.7\n", 'catalog' => "{}\n", 'from' => ['records' => str_repeat('2', 64), 'catalog' => str_repeat('3', 64)]]]]);
+        $plan = routePlan(['dns' => [['node_id' => 1, 'records' => "address=/.test/10.44.0.7\n", 'catalog' => "{}\n"]]]);
         expect(json_encode($flow->input(routeOperation($plan), $step, $retry)))->toBe(json_encode($flow->input(routeOperation($plan), $step, routeRun())));
     }
 });
 
-it('publishes private DNS on the VPN Node with the guarded publication after the signature, beside the site, and probes after the site alone', function (): void {
+it('publishes private DNS on the VPN Node under its lock after the signature, beside the site, and probes after the site alone', function (): void {
     $plan = routePlan(['dns' => [['node_id' => 1, 'records' => "address=/.test/10.44.0.7\n", 'catalog' => "{}\n",
         'from' => ['records' => str_repeat('2', 64), 'catalog' => str_repeat('3', 64)]]]]);
     $steps = app(RouteEngineFlow::class)->steps(routeOperation($plan));
-    $dns = array_values(array_filter($steps, static fn ($step): bool => str_starts_with($step->name, 'dns-')));
 
-    expect(array_map(static fn ($step): array => [$step->name, $step->node, $step->action, $step->after, $step->features], $dns))
-        ->toBe([['dns-0', 1, 'dns.publish_records', ['sign-0'], ['dns.guarded_records']]])
-        ->and(end($steps)->after)->toBe(['site-3-caddy'])
-        // The records by their admitted digest, the catalog by its admitted canonical digest (RouteHostSteps::dns).
-        ->and(app(RouteEngineFlow::class)->input(routeOperation($plan), 'dns-0', routeRun()))->toBe([
-            'records' => ['blob' => ['content' => "address=/.test/10.44.0.7\n"], 'from_sha256' => str_repeat('2', 64)],
-            'catalog' => ['blob' => ['content' => "{}\n"], 'from_sha256' => str_repeat('3', 64)],
+    expect(array_values(array_map(static fn ($step): array => [$step->name, $step->node, $step->action, $step->after],
+        array_filter($steps, static fn ($step): bool => str_starts_with($step->name, 'dns-')))))->toBe([
+            ['dns-0-read-records', 1, 'file.read', ['sign-0']],
+            ['dns-0-read-catalog', 1, 'file.read', ['dns-0-read-records']],
+            ['dns-0-unlink-records', 1, 'file.ensure', ['dns-0-read-catalog']],
+            ['dns-0-unlink-catalog', 1, 'file.ensure', ['dns-0-unlink-records']],
+            ['dns-0', 1, 'config.apply', ['dns-0-unlink-catalog']],
         ])
-        ->and(fn () => app(RouteEngineFlow::class)->steps(routeOperation(routePlan(['dns' => [['node_id' => 1, 'records' => "r\n", 'catalog' => "{}\n"]]]))))
-        ->toThrow(EngineUnsupported::class);
+        ->and(app(RouteEngineFlow::class)->input(routeOperation($plan), 'dns-0-read-catalog', routeRun()))->toBe(['path' => '/var/lib/orbit/private-dns/catalog.json'])
+        ->and(end($steps)->after)->toBe(['site-3-caddy'])
+        ->and(app(RouteEngineFlow::class)->input(routeOperation($plan), 'dns-0', routeRun()))->toBe([
+            'lock' => '/run/lock/orbit-dnsmasq.lock', 'recovery_dir' => '/var/lib/orbit/executor/config-recovery/dns', 'files' => [
+                ['path' => '/etc/dnsmasq.d/orbit-records.conf', 'content' => ['blob' => ['content' => "address=/.test/10.44.0.7\n"]], 'from_sha256' => str_repeat('2', 64),
+                    'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']],
+                ['path' => '/var/lib/orbit/private-dns/catalog.json', 'content' => ['blob' => ['content' => "{}\n"]], 'from_sha256' => str_repeat('3', 64),
+                    'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']],
+            ],
+            'validators' => [['kind' => 'dnsmasq', 'conf_file' => '/etc/dnsmasq.conf', 'conf_dir' => '/etc/dnsmasq.d', 'skip_suffixes' => ['.dpkg-dist', '.dpkg-old', '.dpkg-new']]],
+            'units' => [['unit' => 'dnsmasq.service', 'load' => 'restart'], ['unit' => 'orbit-private-dns.service', 'load' => 'restart']],
+        ]);
 });
 
 it('names every site step of a Node as the chart\'s iteration of its Node', function (string $step, string $chart): void {
@@ -311,7 +320,7 @@ it('renders a shared pool with the account\'s group and home in place of the ren
 
 it('removes a link found in place of each file it writes, without following it, then writes it with no guard', function (string $read, string $unlink, string $write, string $path): void {
     $flow = app(RouteEngineFlow::class);
-    $plan = routePlan(['dns' => [['node_id' => 1, 'records' => "address=/.test/10.44.0.7\n", 'catalog' => "{}\n", 'from' => ['records' => str_repeat('2', 64), 'catalog' => str_repeat('3', 64)]]]]);
+    $plan = routePlan(['dns' => [['node_id' => 1, 'records' => "address=/.test/10.44.0.7\n", 'catalog' => "{}\n"]]]);
     $link = json_encode(['state' => 'present', 'type' => 'symlink', 'uid' => 0, 'gid' => 0, 'mode' => '0777']);
     $linked = routeRun([$read => $link]);
     $files = $flow->input(routeOperation($plan), $write, $linked)['files'];
@@ -324,15 +333,17 @@ it('removes a link found in place of each file it writes, without following it, 
 })->with([
     'the Caddyfile' => ['site-3-read-caddy', 'site-3-unlink-caddy', 'site-3-caddy', '/etc/caddy/Caddyfile'],
     'a pool' => ['site-3-read-pool-0', 'site-3-unlink-pool-0', 'site-3-pools', '/etc/php/8.4/fpm/pool.d/orbit-scopes.conf'],
+    'the records' => ['dns-0-read-records', 'dns-0-unlink-records', 'dns-0', '/etc/dnsmasq.d/orbit-records.conf'],
+    'the catalog' => ['dns-0-read-catalog', 'dns-0-unlink-catalog', 'dns-0', '/var/lib/orbit/private-dns/catalog.json'],
 ]);
 
 it('gives each config.apply step its own recovery folder, so a pending record blocks only a replay of its own order', function (): void {
     $flow = app(RouteEngineFlow::class);
-    $plan = routePlan(['dns' => [['node_id' => 1, 'records' => "r\n", 'catalog' => "{}\n", 'from' => ['records' => str_repeat('2', 64), 'catalog' => str_repeat('3', 64)]]]]);
-    $folders = array_map(static fn (string $step): string => $flow->input(routeOperation($plan), $step, routeRun())['recovery_dir'], ['site-3-pools', 'site-3-reload', 'site-3-caddy']);
+    $plan = routePlan(['dns' => [['node_id' => 1, 'records' => "r\n", 'catalog' => "{}\n"]]]);
+    $folders = array_map(static fn (string $step): string => $flow->input(routeOperation($plan), $step, routeRun())['recovery_dir'], ['site-3-pools', 'site-3-reload', 'site-3-caddy', 'dns-0']);
 
     expect($folders)->toBe(['/var/lib/orbit/executor/config-recovery/pool-install', '/var/lib/orbit/executor/config-recovery/pool-reload',
-        '/var/lib/orbit/executor/config-recovery/caddy'])
+        '/var/lib/orbit/executor/config-recovery/caddy', '/var/lib/orbit/executor/config-recovery/dns'])
         // An ordinary retry after a failed reload sends the reload byte for byte, so the executor replays its recorded order.
         ->and(json_encode($flow->input(routeOperation($plan), 'site-3-reload', new EngineRun(41, routeRun()->steps, 99_000, null))))
         ->toBe(json_encode($flow->input(routeOperation($plan), 'site-3-reload', routeRun())));
@@ -399,12 +410,13 @@ it('guards the DNS write with the admission digests, so a payload that went stal
     $second = routePlan(['dns' => [['node_id' => 1, 'records' => $before['records']."address=/c.test/10.44.0.4\n", 'catalog' => "{\"a.test\":\"10.44.0.2\",\"c.test\":\"10.44.0.4\"}\n",
         'from' => ['records' => hash('sha256', $before['records']), 'catalog' => hash('sha256', $before['catalog'])]]]]);
     // The first create wrote its payload; the second one, which waited for the hold, reads the first's bytes.
-    $input = $flow->input(routeOperation($second), 'dns-0', routeRun());
+    $read = routeRun(['dns-0-read-records' => routeRead(hash('sha256', $first['dns'][0]['records'])), 'dns-0-read-catalog' => routeRead(hash('sha256', $first['dns'][0]['catalog']))]);
+    $files = $flow->input(routeOperation($second), 'dns-0', $read)['files'];
 
-    // Its guard is still the admission digest, which the live files no longer hold: dns.publish_records refuses before any write,
-    // and the Route records the DNS step's code. Its payload, which lacks b.test, never replaces the first create's records.
-    expect([$input['records']['from_sha256'], $input['catalog']['from_sha256']])->toBe([hash('sha256', $before['records']), hash('sha256', $before['catalog'])])
-        ->and($input['records']['from_sha256'])->not->toBe(hash('sha256', $first['dns'][0]['records']))
+    // Its guard is still the admission digest, which the live files no longer hold: config.apply refuses before any write, and
+    // the Route records the DNS step's code. Its payload, which lacks b.test, never replaces the first create's records.
+    expect(array_column($files, 'from_sha256'))->toBe([hash('sha256', $before['records']), hash('sha256', $before['catalog'])])
+        ->and(array_column($files, 'from_sha256'))->not->toContain(hash('sha256', $first['dns'][0]['records']))
         ->and(RouteEngineFlow::chartStep('dns-0'))->toBe('Publish private DNS-0');
 });
 

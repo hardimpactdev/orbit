@@ -51,8 +51,11 @@ final readonly class RouteFileGuards
                 ...($after === null ? [] : ['php_versions_after' => implode(',', array_keys((array) (ValidatedData::object(
                     $this->publications->snapshot($node, $after, true)['php'])['configurations'] ?? [])))]),
                 'records' => $dns === null ? null : hash('sha256', ValidatedData::string($dns['records'])),
-                // The catalog's canonical digest, which dns.publish_records computes over the live file in any writer's serialization.
-                'catalog' => $dns === null ? null : self::catalogDigest(ValidatedData::string($dns['catalog']))], is_string(...));
+                'catalog' => $dns === null ? null : self::catalogDigest(ValidatedData::string($dns['catalog'])),
+                // The catalog's bytes as rendered, and as Swamp's withdrawal writes the same state: config.apply compares the live
+                // file byte for byte, so the engine takes either serialization as the state it rendered from.
+                'catalog_file' => $dns === null ? null : hash('sha256', ValidatedData::string($dns['catalog'])),
+                'catalog_swamp' => $dns === null ? null : hash('sha256', self::swampCatalog(ValidatedData::string($dns['catalog'])))], is_string(...));
         }
 
         return $guards;
@@ -125,6 +128,30 @@ final readonly class RouteFileGuards
 
         return hash('sha256', json_encode($canonical(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR)),
             JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n");
+    }
+
+    /**
+     * A catalog as Swamp's withdrawal writes it (`orbit_route_withdraw.merge_dns`, its sibling `mergeDns`): Python's compact
+     * `json.dumps` with `ensure_ascii=False`, each empty array read as an empty map, and one newline. Each writer orders keys by
+     * first appearance across the plan's before and after states, then the live file: a Route plan's DNS states name `records`,
+     * so it comes first and the other keys follow in the render's order.
+     */
+    public static function swampCatalog(string $catalog): string
+    {
+        $maps = static function (mixed $value) use (&$maps): mixed {
+            if ($value instanceof \stdClass) {
+                return (object) array_map($maps, get_object_vars($value));
+            }
+
+            return $value === [] ? new \stdClass : $value;
+        };
+        $written = $maps(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR));
+        if ($written instanceof \stdClass && property_exists($written, 'records')) {
+            $fields = get_object_vars($written);
+            $written = (object) ['records' => $fields['records'], ...$fields];
+        }
+
+        return json_encode($written, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
     }
 
     /**
