@@ -70,7 +70,7 @@ The engine runs the admitted `route_create` plan as host catalogue primitives th
 | `trust` | `ca.trust.ensure` | Trusts the Orbit root |
 | `caddy` | `config.apply` | Applies the Caddyfile and reloads Caddy |
 
-The Gateway renders every file whole and sends each Caddyfile and pool with the digest a `file.read` step recorded just before its write. The records and the catalog take the digest of the files as the sites rendered them at admission, as `route.update` and `route.destroy` guard theirs: a payload that went stale while the create waited for its hold refuses without writing.
+The Gateway renders every file whole and sends each Caddyfile and pool with the digest a `file.read` step recorded just before its write. The records and the catalog take the digest of the files as the sites rendered them at admission, as `route.update` and `route.destroy` guard theirs: a payload that went stale while the create waited for its hold refuses without writing. The catalog guard also takes that state in the bytes a Swamp writer leaves, as `route.destroy`'s does (`RouteFileGuards::catalogFrom`), so a create right after a Swamp DNS write passes.
 
 The write replaces what the Node held at the read, as `route.publish_site` did. Its guard refuses only when the file changed between the read and the write. A read that finds a link in the file's place runs that file's unlink step, `file.ensure` absent, which never follows the link; the write then sends no guard. For any other read, the engine marks the unlink step done without an order.
 

@@ -52,12 +52,7 @@ final readonly class RouteFileGuards
                     $this->publications->snapshot($node, $after, true)['php'])['configurations'] ?? [])))]),
                 'records' => $dns === null ? null : hash('sha256', ValidatedData::string($dns['records'])),
                 'catalog' => $dns === null ? null : self::catalogDigest(ValidatedData::string($dns['catalog'])),
-                // The catalog's bytes as rendered, and as Swamp's withdrawal writes the same state: config.apply compares the live
-                // file byte for byte, so the engine takes either serialization as the state it rendered from.
-                'catalog_file' => $dns === null ? null : hash('sha256', ValidatedData::string($dns['catalog'])),
-                'catalog_swamp' => $dns === null ? null : hash('sha256', self::swampCatalog(ValidatedData::string($dns['catalog']))),
-                // The same state as a Swamp Route withdrawal wrote it over a Gateway-rendered file (merge_dns, mergeDns).
-                'catalog_withdrawn' => $dns === null ? null : hash('sha256', self::swampWithdrawnCatalog(ValidatedData::string($dns['catalog'])))], is_string(...));
+                ...($dns === null ? [] : self::catalogForms(ValidatedData::string($dns['catalog'])))], is_string(...));
         }
 
         return $guards;
@@ -148,6 +143,32 @@ final readonly class RouteFileGuards
 
         return json_encode($maps(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR)),
             JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
+    }
+
+    /**
+     * The digests of one catalog state in each serialization a writer leaves on a VPN Node: the Gateway's render (`catalog_file`),
+     * Swamp's in the render's key order (`catalog_swamp`), and a Swamp Route withdrawal's over a Gateway-rendered file
+     * (`catalog_withdrawn`). config.apply compares the live file byte for byte, so the engine takes each as that state.
+     *
+     * @return array{catalog_file: string, catalog_swamp: string, catalog_withdrawn: string}
+     */
+    public static function catalogForms(string $catalog): array
+    {
+        return ['catalog_file' => hash('sha256', $catalog), 'catalog_swamp' => hash('sha256', self::swampCatalog($catalog)),
+            'catalog_withdrawn' => hash('sha256', self::swampWithdrawnCatalog($catalog))];
+    }
+
+    /**
+     * A catalog write's guard: the live digest a read found when it is the admitted state in one of its forms ([catalogForms], or
+     * the canonical form), else the admission digest, which then refuses a catalog whose content changed.
+     *
+     * @param  array<array-key, mixed>  $guard  The admission's digests: [catalogForms], and `catalog` as the canonical digest.
+     */
+    public static function catalogFrom(array $guard, ?string $live, ?string $admitted): ?string
+    {
+        $forms = array_filter([$guard['catalog_file'] ?? null, $guard['catalog_swamp'] ?? null, $guard['catalog_withdrawn'] ?? null, $guard['catalog'] ?? null], is_string(...));
+
+        return $live !== null && in_array($live, $forms, true) ? $live : $admitted;
     }
 
     /**

@@ -335,8 +335,12 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         // link the read found was removed first, so that file takes no guard.
         $from = is_array($row['from'] ?? null) ? $row['from'] : [];
         $guard = static fn (string $file, ?string $read): ?string => RouteHostSteps::linked($read) || ! is_string($from[$file] ?? null) ? null : $from[$file];
+        // The catalog may hold the admitted state as a Swamp writer left it; changed content keeps the admission digest and refuses.
+        $live = is_string($catalog) ? json_decode($catalog, true) : null;
+        $catalogFrom = $guard('catalog', $catalog) === null ? null
+            : RouteFileGuards::catalogFrom($from, is_array($live) && ($live['type'] ?? null) === 'file' && is_string($live['sha256'] ?? null) ? $live['sha256'] : null, $guard('catalog', $catalog));
 
-        return RouteHostSteps::dns(ValidatedData::string($row['records']), ValidatedData::string($row['catalog']), $guard('records', $records), $guard('catalog', $catalog));
+        return RouteHostSteps::dns(ValidatedData::string($row['records']), ValidatedData::string($row['catalog']), $guard('records', $records), $catalogFrom);
     }
 
     /**
