@@ -56,10 +56,8 @@ sequenceDiagram
     EN->>N: Read the Caddyfile<br/>file.read · read-caddy
     EN->>N: Apply the Caddyfile<br/>config.apply · site-node-caddy
     %%> Under `/etc/caddy/.orbit-publish.lock`: the whole Caddyfile, root:caddy 0640, with the digest its read recorded; validated as `caddy`; Caddy reloads on every run; a failed validation or reload restores the file
-    EN->>V: Read records, catalog<br/>file.read · dns-i-read-…
-    %%> The reads find a link in a file's place, which the unlink step removes first
-    EN->>V: Publish private DNS<br/>config.apply · dns-i
-    %%> Beside the sites, after the signatures. Under `/run/lock/orbit-dnsmasq.lock`: records and catalog, root:root 0644, each guarded by its admission digest (the catalog also in the bytes a Swamp writer leaves, RouteFileGuards::catalogFrom), so a payload that went stale while the create waited refuses without writing (`private_dns.publication_failed`); a file already holding the payload is kept; the `dnsmasq` validator over `/etc/dnsmasq.conf` and `/etc/dnsmasq.d`; dnsmasq and the private DNS listener restart on every run
+    EN->>V: Publish private DNS<br/>dns.publish_records · dns-i
+    %%> Beside the sites, after the signatures. Under `/run/lock/orbit-dnsmasq.lock`: records and catalog with `dns.guarded_records` (RouteHostSteps::dns): the records by their admission digest, the catalog by its canonical digest in any writer's serialization, so a payload that went stale while the create waited refuses without writing (`private_dns.publication_failed`); a file already holding the payload is kept; the `dnsmasq` validator over `/etc/dnsmasq.conf` and `/etc/dnsmasq.d`; dnsmasq and the private DNS listener restart on every run
     Note over EN: Probe the site over TLS<br/>Gateway step · probe-i
     %%> After each Node's last site step: a TLS handshake by WireGuard address, trusting only the Orbit root
     %%> A read that finds a link in a file's place runs that file's unlink step (`file.ensure` absent, never following it), and the write then sends no guard; for any other read the unlink step is done without an order (EngineSkip)

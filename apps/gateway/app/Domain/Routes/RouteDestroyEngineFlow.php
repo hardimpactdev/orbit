@@ -47,7 +47,7 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
     public const int GraceMs = 31_000;
 
     /** Each step prefix's Swamp chart label (NativeRouteRemovalProjection::StepCodes): a read and a check belong to their write. */
-    private const array Labels = ['dns' => 'Remove private DNS', 'dnsread' => 'Remove private DNS', 'dnsunlink' => 'Remove private DNS',
+    private const array Labels = ['dns' => 'Remove private DNS',
         'grace' => 'Wait the DNS grace', 'caddyread' => 'Withdraw site, remove cert', 'guard' => 'Withdraw site, remove cert',
         'caddyunlink' => 'Withdraw site, remove cert', 'withdraw' => 'Withdraw site, remove cert', 'account' => 'Withdraw site, remove cert',
         'identity' => 'Withdraw site, remove cert', 'caddyback' => 'Converge PHP-FPM pools',

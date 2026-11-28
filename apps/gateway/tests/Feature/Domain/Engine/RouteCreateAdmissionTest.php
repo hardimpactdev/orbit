@@ -43,7 +43,7 @@ function admissionPlan(array $overrides = []): array
             'directory' => '/etc/caddy/orbit-certificates/app-instance-7/versions/0123456789abcdef',
             'current' => '/etc/caddy/orbit-certificates/app-instance-7/current', 'target' => 'versions/0123456789abcdef', 'user' => 'orbit']],
         'caddy' => [['node_id' => 3, 'content' => "shop.orbit {\n}\n"]], 'url_lines' => [], 'env_files' => [], 'probes' => [], 'ingress' => [],
-        'dns' => [['node_id' => 1, 'records' => "address=/shop.orbit/10.44.0.3\n", 'catalog' => "{}\n"]], 'awake' => [],
+        'dns' => [['node_id' => 1, 'records' => "address=/shop.orbit/10.44.0.3\n", 'catalog' => "{}\n", 'from' => ['records' => str_repeat('2', 64), 'catalog' => str_repeat('3', 64)]]], 'awake' => [],
         'leaf_indexes' => [0], 'trust' => [3], 'root_certificate' => "-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n",
         'site_nodes' => [3], 'nodes' => ['3' => ['account' => 'orbit']],
     ], ...$overrides];
@@ -59,8 +59,8 @@ beforeEach(function (): void {
     $this->dev = admissionNode(3, [RoleName::AppDev]);
     $this->vpn = admissionNode(1, [RoleName::Gateway, RoleName::Vpn]);
     $bus = Mockery::mock(MachineBus::class);
-    $bus->shouldReceive('nodeActions')->andReturn(['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure']);
-    $bus->shouldReceive('nodeFeatures')->andReturn(['tls.csr_input']);
+    $bus->shouldReceive('nodeActions')->andReturn(['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'dns.publish_records']);
+    $bus->shouldReceive('nodeFeatures')->andReturn(['tls.csr_input', 'dns.guarded_records']);
     $this->app->instance(MachineBus::class, $bus);
     $this->routes = fn (Operation $operation): bool => app(EngineKinds::class)->routes($operation);
 });

@@ -51,8 +51,8 @@ final readonly class RouteFileGuards
                 ...($after === null ? [] : ['php_versions_after' => implode(',', array_keys((array) (ValidatedData::object(
                     $this->publications->snapshot($node, $after, true)['php'])['configurations'] ?? [])))]),
                 'records' => $dns === null ? null : hash('sha256', ValidatedData::string($dns['records'])),
-                'catalog' => $dns === null ? null : self::catalogDigest(ValidatedData::string($dns['catalog'])),
-                ...($dns === null ? [] : self::catalogForms(ValidatedData::string($dns['catalog'])))], is_string(...));
+                // The catalog's canonical digest, which dns.publish_records computes over the live file in any writer's serialization.
+                'catalog' => $dns === null ? null : self::catalogDigest(ValidatedData::string($dns['catalog']))], is_string(...));
         }
 
         return $guards;
@@ -125,66 +125,6 @@ final readonly class RouteFileGuards
 
         return hash('sha256', json_encode($canonical(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR)),
             JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n");
-    }
-
-    /**
-     * A catalog as Swamp's withdrawal writes it (`orbit_route_withdraw.merge_dns`): Python's compact `json.dumps` with
-     * `ensure_ascii=False`, in the render's key order, each empty array read as an empty map, and one newline.
-     */
-    public static function swampCatalog(string $catalog): string
-    {
-        $maps = static function (mixed $value) use (&$maps): mixed {
-            if ($value instanceof \stdClass) {
-                return (object) array_map($maps, get_object_vars($value));
-            }
-
-            return $value === [] ? new \stdClass : $value;
-        };
-
-        return json_encode($maps(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR)),
-            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
-    }
-
-    /**
-     * The digests of one catalog state in each serialization a writer leaves on a VPN Node: the Gateway's render (`catalog_file`),
-     * Swamp's in the render's key order (`catalog_swamp`), and a Swamp Route withdrawal's over a Gateway-rendered file
-     * (`catalog_withdrawn`). config.apply compares the live file byte for byte, so the engine takes each as that state.
-     *
-     * @return array{catalog_file: string, catalog_swamp: string, catalog_withdrawn: string}
-     */
-    public static function catalogForms(string $catalog): array
-    {
-        return ['catalog_file' => hash('sha256', $catalog), 'catalog_swamp' => hash('sha256', self::swampCatalog($catalog)),
-            'catalog_withdrawn' => hash('sha256', self::swampWithdrawnCatalog($catalog))];
-    }
-
-    /**
-     * A catalog write's guard: the live digest a read found when it is the admitted state in one of its forms ([catalogForms], or
-     * the canonical form), else the admission digest, which then refuses a catalog whose content changed.
-     *
-     * @param  array<array-key, mixed>  $guard  The admission's digests: [catalogForms], and `catalog` as the canonical digest.
-     */
-    public static function catalogFrom(array $guard, ?string $live, ?string $admitted): ?string
-    {
-        $forms = array_filter([$guard['catalog_file'] ?? null, $guard['catalog_swamp'] ?? null, $guard['catalog_withdrawn'] ?? null, $guard['catalog'] ?? null], is_string(...));
-
-        return $live !== null && in_array($live, $forms, true) ? $live : $admitted;
-    }
-
-    /**
-     * A catalog as a Swamp Route withdrawal writes it (`orbit_route_withdraw.merge_dns`, its sibling `mergeDns`): each writer
-     * orders keys by first appearance across the plan's before and after states, then the live file. A Route plan's DNS states
-     * name only `records`, so it comes first and the other keys follow in the live file's order, written as [swampCatalog].
-     */
-    public static function swampWithdrawnCatalog(string $catalog): string
-    {
-        $written = json_decode(self::swampCatalog($catalog), false, 512, JSON_THROW_ON_ERROR);
-        if (! $written instanceof \stdClass || ! property_exists($written, 'records')) {
-            return self::swampCatalog($catalog);
-        }
-        $fields = get_object_vars($written);
-
-        return json_encode((object) ['records' => $fields['records'], ...$fields], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
     }
 
     /**

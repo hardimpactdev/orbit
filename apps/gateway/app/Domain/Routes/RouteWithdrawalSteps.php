@@ -16,8 +16,6 @@ use LogicException;
  * Route steps share (docs/cli/route/engine/destroy.mmd):
  *
  * - `account-<node>`, `identity-<node>`: `account.read` of the account whose pools or leaves change, refused when absent;
- * - `dnsread-<i>-records`, `dnsread-<i>-catalog`: `file.read` of each VPN Node's dnsmasq records and private DNS catalog;
- * - `dnsunlink-<i>-records`, `dnsunlink-<i>-catalog`: `file.ensure` absent of a link a read found in a file's place, only then;
  * - `dns-<i>`: `config.apply` of both files under the DNS lock, guarded by the digests the Gateway rendered from at admission;
  *   dnsmasq tests them and both DNS services restart;
  * - `caddyread-<node>`, `poolread-<node>-<i>`: `file.read` of the Caddyfile and each pool on each Node that served the Route;
@@ -40,12 +38,6 @@ final readonly class RouteWithdrawalSteps
 
     public const string Certificates = '/etc/caddy/orbit-certificates';
 
-    public const string Records = '/etc/dnsmasq.d/orbit-records.conf';
-
-    public const string Catalog = '/var/lib/orbit/private-dns/catalog.json';
-
-    public const string DnsLock = '/run/lock/orbit-dnsmasq.lock';
-
     /** The executor's recovery records: one stable folder per Operation and step, outside every managed path. */
     public const string Recovery = '/var/lib/orbit/executor/recovery';
 
@@ -58,7 +50,7 @@ final readonly class RouteWithdrawalSteps
     public const int PoolFormScopes = 8;
 
     /** The step kinds this composition runs, which a flow maps onto its chart. */
-    public const array Kinds = ['account', 'identity', 'dnsread', 'dnsunlink', 'dns', 'caddyread', 'poolread', 'guard', 'caddyunlink',
+    public const array Kinds = ['account', 'identity', 'dns', 'caddyread', 'poolread', 'guard', 'caddyunlink',
         'withdraw', 'poll', 'pools', 'caddyback', 'leaf', 'leafhome', 'sibling'];
 
     /**
@@ -80,15 +72,9 @@ final readonly class RouteWithdrawalSteps
             }
         }
         foreach ($withdrawal->vpns() as $index => $vpn) {
-            RouteDestroyEngineFlow::digest($withdrawal->guard($vpn), 'records');
-            RouteDestroyEngineFlow::digest($withdrawal->guard($vpn), 'catalog_file');
-            $unlinks = [];
-            foreach (['records', 'catalog'] as $file) {
-                $steps[] = new StepSpec("dnsread-{$index}-{$file}", $vpn, 'file.read', (string) $vpn, budgetMs: 60_000, resendMs: 10_000);
-                $steps[] = new StepSpec($unlinks[] = "dnsunlink-{$index}-{$file}", $vpn, 'file.ensure', (string) $vpn, ["dnsread-{$index}-{$file}", ...$identities], budgetMs: 60_000, resendMs: 10_000);
-            }
-            RouteEngineFlow::fits(self::dnsInput($withdrawal, $index, null));
-            $steps[] = $dns[] = new StepSpec("dns-{$index}", $vpn, 'config.apply', (string) $vpn, $unlinks, budgetMs: 120_000, resendMs: 20_000);
+            RouteEngineFlow::fits(self::dnsInput($withdrawal, $index));
+            $steps[] = $dns[] = new StepSpec("dns-{$index}", $vpn, RouteHostSteps::DnsAction, (string) $vpn, $identities, budgetMs: 120_000, resendMs: 20_000,
+                features: [RouteHostSteps::DnsGuarded]);
         }
         $extra = $between(array_map(static fn (StepSpec $step): string => $step->name, $dns));
         array_push($steps, ...$extra);
@@ -142,10 +128,9 @@ final readonly class RouteWithdrawalSteps
         $index = (int) ($parts[1] ?? 0);
 
         return match ($parts[0]) {
-            'dnsread' => ['path' => $parts[2] === 'records' ? self::Records : self::Catalog],
-            'dns' => self::dnsInput($withdrawal, $index, $run),
+            'dns' => self::dnsInput($withdrawal, $index),
             'caddyread' => ['path' => self::Caddyfile],
-            'dnsunlink', 'caddyunlink' => self::unlink($step, $run),
+            'caddyunlink' => self::unlink($step, $run),
             'account' => ['user' => $withdrawal->account($index)],
             'poolread' => ['path' => $withdrawal->pools($index)[(int) $parts[2]]['path']],
             'pools' => self::poolsInput($withdrawal, $index, $run),
@@ -158,8 +143,8 @@ final readonly class RouteWithdrawalSteps
     }
 
     /**
-     * The public code of a failed step, as main's `dns.publish_records` and `route.withdraw_site` answered it for the same work:
-     * a DNS write's dnsmasq test is `dns.check_failed`, its restart `dns.restart_failed`; a pool's `route.pool_failed`; the
+     * The public code of a failed step, as main's `dns.publish_records` and `route.withdraw_site` answered it for the same work
+     * (the DNS step is `dns.publish_records` itself, so its codes stay): a pool's `route.pool_failed`; the
      * Caddy read-back `route.withdraw_unverified`; any other write or read of the site, or an absent account, `route.withdraw_failed`. A guard conflict
      * and the sibling probe keep their own codes; the primitive's code stays in the journal.
      */
@@ -170,12 +155,6 @@ final readonly class RouteWithdrawalSteps
         }
 
         return match (explode('-', $step, 2)[0]) {
-            'dns', 'dnsread', 'dnsunlink' => match ($code) {
-                'config.validate_failed' => 'dns.check_failed',
-                'config.load_failed' => 'dns.restart_failed',
-                'config.recovery_pending' => 'dns.publish_busy',
-                default => 'dns.write_failed',
-            },
             'pools', 'caddyback' => 'route.pool_failed',
             'poll' => 'route.withdraw_unverified',
             'sibling' => $code,
@@ -200,7 +179,7 @@ final readonly class RouteWithdrawalSteps
             return self::poolsInput($withdrawal, (int) explode('-', $step)[1], $run)['files'] !== [];
         }
 
-        return ! in_array($kind, ['dnsunlink', 'caddyunlink'], true) || ! in_array(self::read($run, self::readOf($step))['kind'], ['absent', 'file'], true);
+        return $kind !== 'caddyunlink' || ! in_array(self::read($run, self::readOf($step))['kind'], ['absent', 'file'], true);
     }
 
     /** A Gateway step of the composition; each flow probes its own `sibling-<node>` (RouteDestroyEngineFlow::probeSibling). */
@@ -263,35 +242,19 @@ final readonly class RouteWithdrawalSteps
     }
 
     /**
-     * A VPN Node's records and catalog without the Route. Each must still hold the bytes the Gateway rendered from at admission,
-     * unless its read already found the desired bytes; the catalog may hold that state as Swamp's withdrawal or the canonical form
-     * writes it; a link that `dnsunlink` removed is written without a guard. Before the
-     * reads, a null run renders the order only to measure it.
+     * A VPN Node's records and catalog without the Route, as the guarded publication every Route kind sends (RouteHostSteps::dns):
+     * each file must hold the state the Gateway rendered from at admission or already the desired one, the catalog in any
+     * writer's serialization; a third state refuses `owned_revision_conflict` before a write. A retry, or a Route whose names were
+     * never published, finds the desired state and changes nothing.
      *
      * @return array<string, mixed>
      */
-    private static function dnsInput(RouteWithdrawal $withdrawal, int $index, ?EngineRun $run): array
+    private static function dnsInput(RouteWithdrawal $withdrawal, int $index): array
     {
         $row = $withdrawal->dnsRow($index);
         $guard = $withdrawal->guard($row['node']);
-        $file = static function (string $path, string $content, string $file, string $admitted) use ($run, $index, $guard): array {
-            $read = $run === null ? null : self::read($run, "dnsread-{$index}-{$file}");
-            $from = match (true) {
-                $read === null => RouteDestroyEngineFlow::digest($guard, $admitted),
-                $read['kind'] === 'link' => null,
-                $read['kind'] === 'file' && $read['sha256'] === hash('sha256', $content) => $read['sha256'],
-                // The admitted catalog in another writer's bytes (RouteFileGuards::catalogFrom).
-                $file === 'catalog' => RouteFileGuards::catalogFrom($guard, $read['kind'] === 'file' ? $read['sha256'] : null, RouteDestroyEngineFlow::digest($guard, $admitted)),
-                default => RouteDestroyEngineFlow::digest($guard, $admitted),
-            };
 
-            return ['path' => $path, 'content' => ['blob' => ['content' => $content]], 'from_sha256' => $from, 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']];
-        };
-
-        return ['lock' => self::DnsLock, 'recovery_dir' => self::Recovery."/operation-{$withdrawal->operationId}/dns-{$index}",
-            'files' => [$file(self::Records, $row['records'], 'records', 'records'), $file(self::Catalog, $row['catalog'], 'catalog', 'catalog_file')],
-            'validators' => [['kind' => 'dnsmasq', 'conf_file' => '/etc/dnsmasq.conf', 'conf_dir' => '/etc/dnsmasq.d', 'skip_suffixes' => ['.dpkg-dist', '.dpkg-old', '.dpkg-new']]],
-            'units' => [['unit' => 'dnsmasq.service', 'load' => 'restart'], ['unit' => 'orbit-private-dns.service', 'load' => 'restart']]];
+        return RouteHostSteps::dns($row['records'], $row['catalog'], RouteDestroyEngineFlow::digest($guard, 'records'), RouteDestroyEngineFlow::digest($guard, 'catalog'));
     }
 
     /**
@@ -325,7 +288,7 @@ final readonly class RouteWithdrawalSteps
         }
         $parts = explode('-', $step);
 
-        return ['state' => 'absent', 'path' => $parts[0] === 'caddyunlink' ? self::Caddyfile : ($parts[2] === 'records' ? self::Records : self::Catalog)];
+        return ['state' => 'absent', 'path' => self::Caddyfile];
     }
 
     /**
@@ -486,10 +449,10 @@ final readonly class RouteWithdrawalSteps
         return ['state' => 'absent', 'recursive' => true, 'path' => $home ? self::identity($run, $node)['home']."/.orbit/certificates/{$scope}" : self::Certificates."/{$scope}"];
     }
 
-    /** The read step an unlink step follows: `dnsunlink-0-records` → `dnsread-0-records`, `caddyunlink-3` → `caddyread-3`. */
+    /** The read step an unlink step follows: `caddyunlink-3` → `caddyread-3`. */
     private static function readOf(string $step): string
     {
-        return str_replace(['dnsunlink-', 'caddyunlink-'], ['dnsread-', 'caddyread-'], $step);
+        return str_replace('caddyunlink-', 'caddyread-', $step);
     }
 
     /**

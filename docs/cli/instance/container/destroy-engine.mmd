@@ -35,8 +35,8 @@ sequenceDiagram
     opt clone owns a Route
       EN->>N: Read the account<br/>account.read
       %%> `account-node` and Gateway step `identity-node`, only when the clone's Node has pools or leaves that change: an absent account refuses (`account.absent`) before any file changes
-      EN->>N: Write the DNS files<br/>config.apply
-      %%> On each VPN Node with a change: `dnsread-i-records` and `dnsread-i-catalog`, `dnsunlink-i-*` only for a link in a file's place, then `dns-i`: `config.apply` of both files under the DNS lock, guarded by the admission's digests, tested by dnsmasq, both DNS services restarted
+      EN->>N: Write the DNS files<br/>dns.publish_records
+      %%> On each VPN Node with a change, `dns-i`: route.destroy's guarded `dns.publish_records` (RouteHostSteps::dns), the records by their admitted digest and the catalog by its canonical digest; the files as admitted or already withdrawn (a retry, or names never published: no change) pass, a third state refuses `owned_revision_conflict`
       %%> No DNS grace: a destroyed name has no new target, as instance/destroy.mmd decides; the Caddyfile is read once every DNS write holds
       EN->>N: Withdraw the sites<br/>config.apply · poll
       %%> `caddyread-node` and `poolread-node-i`, then Gateway step `guard-node`: a Caddyfile holding neither the admission render nor the desired one refuses (`owned_revision_conflict`), as a changed shared pool does

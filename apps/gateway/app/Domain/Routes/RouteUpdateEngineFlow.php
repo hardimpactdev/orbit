@@ -372,8 +372,8 @@ final readonly class RouteUpdateEngineFlow implements EngineDefinition, EngineWa
         $guard = is_array($guards) && is_array($guards[$vpn] ?? null) ? ValidatedData::object($guards[$vpn])
             : throw new EngineUnsupported("VPN Node {$vpn} has no captured DNS digests.");
 
-        return ['records' => ['blob' => ['content' => ValidatedData::string($row['records'])], 'from_sha256' => RouteDestroyEngineFlow::digest($guard, 'records')],
-            'catalog' => ['blob' => ['content' => ValidatedData::string($row['catalog'])], 'from_sha256' => RouteDestroyEngineFlow::digest($guard, 'catalog')]];
+        return RouteHostSteps::dns(ValidatedData::string($row['records']), ValidatedData::string($row['catalog']),
+            RouteDestroyEngineFlow::digest($guard, 'records'), RouteDestroyEngineFlow::digest($guard, 'catalog'));
     }
 
     /**

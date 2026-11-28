@@ -11,7 +11,6 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Routes\RouteDestroyEngineFlow;
-use App\Domain\Routes\RouteFileGuards;
 use App\Domain\Routes\RouteWithdrawalSteps;
 use App\Models\Node;
 use App\Models\Operation;
@@ -49,8 +48,7 @@ function routeDestroyOperation(array $plan = [], array $input = []): Operation
             'nodes' => [['node_id' => 3, 'production_instance_ids' => []]]],
         'route_lifecycle' => ['plan' => $plan],
         'route_guards' => ['3' => ['caddy' => hash('sha256', DestroyBefore), 'php_versions' => '8.4', 'php_versions_after' => '8.4'],
-            '1' => ['records' => hash('sha256', "address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n"), 'catalog' => hash('sha256', "{\"shop\":1}\n"), 'catalog_file' => hash('sha256', "{\"shop\":1}\n"),
-                'catalog_swamp' => hash('sha256', "{\"shop\":1,\"x\":{}}\n")]],
+            '1' => ['records' => hash('sha256', "address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n"), 'catalog' => hash('sha256', "{\"shop\":1}\n")]],
     ], ...$input]]);
 }
 
@@ -80,11 +78,7 @@ function plainFile(string $content): array
 
 it('reads and withdraws DNS on the VPN Node, waits the grace, then reads, guards, withdraws, polls and probes a sibling', function (): void {
     expect(destroySteps(routeDestroyOperation()))->toBe([
-        ['dnsread-0-records', 1, 'file.read', []],
-        ['dnsunlink-0-records', 1, 'file.ensure', ['dnsread-0-records']],
-        ['dnsread-0-catalog', 1, 'file.read', []],
-        ['dnsunlink-0-catalog', 1, 'file.ensure', ['dnsread-0-catalog']],
-        ['dns-0', 1, 'config.apply', ['dnsunlink-0-records', 'dnsunlink-0-catalog']],
+        ['dns-0', 1, 'dns.publish_records', []],
         ['grace', 0, 'route.dns_grace', ['dns-0']],
         ['caddyread-3', 3, 'file.read', ['grace']],
         ['guard-3', 0, 'route.guard', ['caddyread-3']],
@@ -103,19 +97,13 @@ it('withdraws the site at once when the Route has no private DNS answers', funct
 it('sends every path, lock, owner, validator and unit, guarded by the digests the Gateway rendered from', function (): void {
     $flow = app(RouteDestroyEngineFlow::class);
     $records = "address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n";
-    $run = destroyRun(['dnsread-0-records' => plainFile($records), 'dnsread-0-catalog' => ['state' => 'absent'], 'caddyread-3' => plainFile(DestroyBefore)]);
+    $run = destroyRun(['caddyread-3' => plainFile(DestroyBefore)]);
 
-    expect($flow->input(routeDestroyOperation(), 'dnsread-0-records', $run))->toBe(['path' => '/etc/dnsmasq.d/orbit-records.conf'])
-        ->and($flow->input(routeDestroyOperation(), 'dnsread-0-catalog', $run))->toBe(['path' => '/var/lib/orbit/private-dns/catalog.json'])
-        ->and($flow->input(routeDestroyOperation(), 'dns-0', $run))->toBe([
-            'lock' => '/run/lock/orbit-dnsmasq.lock', 'recovery_dir' => '/var/lib/orbit/executor/recovery/operation-51/dns-0',
-            'files' => [
-                ['path' => '/etc/dnsmasq.d/orbit-records.conf', 'content' => ['blob' => ['content' => "address=/other.example/10.44.0.8\n"]], 'from_sha256' => hash('sha256', $records), 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']],
-                ['path' => '/var/lib/orbit/private-dns/catalog.json', 'content' => ['blob' => ['content' => "{}\n"]], 'from_sha256' => hash('sha256', "{\"shop\":1}\n"), 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']],
-            ],
-            'validators' => [['kind' => 'dnsmasq', 'conf_file' => '/etc/dnsmasq.conf', 'conf_dir' => '/etc/dnsmasq.d', 'skip_suffixes' => ['.dpkg-dist', '.dpkg-old', '.dpkg-new']]],
-            'units' => [['unit' => 'dnsmasq.service', 'load' => 'restart'], ['unit' => 'orbit-private-dns.service', 'load' => 'restart']],
-        ])
+    // DNS goes through the guarded publication: the records by their admitted digest, the catalog by its canonical one.
+    expect($flow->input(routeDestroyOperation(), 'dns-0', $run))->toBe([
+        'records' => ['blob' => ['content' => "address=/other.example/10.44.0.8\n"], 'from_sha256' => hash('sha256', $records)],
+        'catalog' => ['blob' => ['content' => "{}\n"], 'from_sha256' => hash('sha256', "{\"shop\":1}\n")],
+    ])
         ->and($flow->input(routeDestroyOperation(), 'withdraw-3', $run))->toBe([
             'lock' => '/etc/caddy/.orbit-publish.lock', 'recovery_dir' => '/var/lib/orbit/executor/recovery/operation-51/withdraw-3',
             'files' => [['path' => '/etc/caddy/Caddyfile', 'content' => ['blob' => ['content' => DestroyAfter]], 'from_sha256' => hash('sha256', DestroyBefore), 'owner' => ['user' => 'root', 'group' => 'caddy', 'mode' => '0640']]],
@@ -147,67 +135,15 @@ it('refuses a Caddyfile changed outside the Route as owned_revision_conflict, an
         ->and($guard(['state' => 'present', 'type' => 'symlink', 'uid' => 0, 'gid' => 0, 'mode' => '0777']))->toContain('link');
 });
 
-it('keeps main\'s DNS refusal: a file changed after admission, such as a sibling added since, is guarded by the admission digest', function (): void {
-    $flow = app(RouteDestroyEngineFlow::class);
-    $admitted = hash('sha256', "address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n");
-    $sibling = "address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\naddress=/new.example/10.44.0.9\n";
-    $files = fn (array $records, array $catalog): array => $flow->input(routeDestroyOperation(), 'dns-0',
-        destroyRun(['dnsread-0-records' => $records, 'dnsread-0-catalog' => $catalog]))['files'];
-
-    // config.apply refuses the write (owned_revision_conflict) because the live bytes are not the admission render.
-    expect(array_column($files(plainFile($sibling), plainFile("{\"shop\":1,\"new\":1}\n")), 'from_sha256'))->toBe([$admitted, hash('sha256', "{\"shop\":1}\n")])
-        // A retry that finds the desired bytes already written keeps them.
-        ->and(array_column($files(plainFile("address=/other.example/10.44.0.8\n"), plainFile("{}\n")), 'from_sha256'))
-        ->toBe([hash('sha256', "address=/other.example/10.44.0.8\n"), hash('sha256', "{}\n")]);
-});
-
-it('takes the admitted catalog in Swamp\'s bytes as the state it rendered from, and nothing else', function (): void {
-    $flow = app(RouteDestroyEngineFlow::class);
-    $catalog = fn (string $live): ?string => $flow->input(routeDestroyOperation(), 'dns-0', destroyRun([
-        'dnsread-0-records' => plainFile("address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n"), 'dnsread-0-catalog' => plainFile($live)]))['files'][1]['from_sha256'];
-
-    expect($catalog("{\"shop\":1,\"x\":{}}\n"))->toBe(hash('sha256', "{\"shop\":1,\"x\":{}}\n"))
-        ->and($catalog("{\"shop\":1,\"new\":1}\n"))->toBe(hash('sha256', "{\"shop\":1}\n"));
-});
-
-it('takes the admitted catalog as a Swamp Route withdrawal wrote it, and refuses it once its content changed', function (): void {
-    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-withdrawal-plan-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
-    $rendered = $fixture['gateway_render'];
-    $operation = routeDestroyOperation();
-    $input = $operation->input;
-    $input['route_guards']['1'] = [...$input['route_guards']['1'], 'catalog' => RouteFileGuards::catalogDigest($rendered), 'catalog_file' => hash('sha256', $rendered),
-        'catalog_swamp' => hash('sha256', RouteFileGuards::swampCatalog($rendered)), 'catalog_withdrawn' => hash('sha256', RouteFileGuards::swampWithdrawnCatalog($rendered))];
-    $operation->forceFill(['input' => $input]);
-    $catalog = fn (string $live): ?string => app(RouteDestroyEngineFlow::class)->input($operation, 'dns-0', destroyRun([
-        'dnsread-0-records' => plainFile("address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n"), 'dnsread-0-catalog' => plainFile($live)]))['files'][1]['from_sha256'];
-    $changed = str_replace('"10.44.0.8"', '"10.44.0.9"', $fixture['written']);
-
-    expect($catalog($fixture['written']))->toBe(hash('sha256', $fixture['written']))
-        // Changed content after admission keeps the admission digest, which the Node's live file no longer holds.
-        ->and($catalog($changed))->toBe(hash('sha256', $rendered));
-});
-
-it('removes a link in a file\'s place without following it, then writes the file without a guard', function (): void {
+it('removes a link in the Caddyfile\'s place without following it, then writes the file without a guard', function (): void {
     $flow = app(RouteDestroyEngineFlow::class);
     $link = ['state' => 'present', 'type' => 'symlink', 'uid' => 0, 'gid' => 0, 'mode' => '0777'];
-    $run = destroyRun(['dnsread-0-records' => $link, 'dnsread-0-catalog' => plainFile("{\"shop\":1}\n"), 'caddyread-3' => $link]);
+    $run = destroyRun(['caddyread-3' => $link]);
 
-    expect($flow->needed(routeDestroyOperation(), 'dnsunlink-0-records', $run))->toBeTrue()
-        ->and($flow->needed(routeDestroyOperation(), 'dnsunlink-0-catalog', $run))->toBeFalse()
-        ->and($flow->needed(routeDestroyOperation(), 'caddyunlink-3', $run))->toBeTrue()
-        ->and($flow->needed(routeDestroyOperation(), 'dns-0', $run))->toBeTrue()
-        ->and($flow->input(routeDestroyOperation(), 'dnsunlink-0-records', $run))->toBe(['state' => 'absent', 'path' => '/etc/dnsmasq.d/orbit-records.conf'])
+    expect($flow->needed(routeDestroyOperation(), 'caddyunlink-3', $run))->toBeTrue()
+        ->and($flow->needed(routeDestroyOperation(), 'caddyunlink-3', destroyRun(['caddyread-3' => plainFile(DestroyBefore)])))->toBeFalse()
         ->and($flow->input(routeDestroyOperation(), 'caddyunlink-3', $run))->toBe(['state' => 'absent', 'path' => '/etc/caddy/Caddyfile'])
-        ->and(array_column($flow->input(routeDestroyOperation(), 'dns-0', $run)['files'], 'from_sha256'))->toBe([null, hash('sha256', "{\"shop\":1}\n")])
         ->and($flow->input(routeDestroyOperation(), 'withdraw-3', $run)['files'][0]['from_sha256'])->toBeNull();
-});
-
-it('refuses any other kind in a DNS file\'s place', function (): void {
-    $flow = app(RouteDestroyEngineFlow::class);
-    $run = destroyRun(['dnsread-0-records' => ['state' => 'present', 'type' => 'directory', 'uid' => 0, 'gid' => 0, 'mode' => '0755']]);
-
-    expect($flow->needed(routeDestroyOperation(), 'dnsunlink-0-records', $run))->toBeTrue()
-        ->and(fn () => $flow->input(routeDestroyOperation(), 'dnsunlink-0-records', $run))->toThrow(EngineStepRefusal::class);
 });
 
 it('leaves a removal the engine cannot reproduce exactly to Swamp', function (array $plan, array $input): void {
@@ -248,7 +184,7 @@ function leafAndPoolOperation(): Operation
 const DestroyAccount = ['state' => 'present', 'user' => 'orbit', 'uid' => 1000, 'gid' => 1001, 'group' => 'staff', 'home' => '/home/orbit'];
 
 it('reads the account and each pool, then withdraws Caddy, converges the pools and removes both leaf copies', function (): void {
-    expect(array_column(destroySteps(leafAndPoolOperation()), 0))->toBe(['account-3', 'identity-3', 'dnsread-0-records', 'dnsunlink-0-records', 'dnsread-0-catalog', 'dnsunlink-0-catalog', 'dns-0', 'grace',
+    expect(array_column(destroySteps(leafAndPoolOperation()), 0))->toBe(['account-3', 'identity-3', 'dns-0', 'grace',
         'caddyread-3', 'poolread-3-0', 'guard-3', 'caddyunlink-3', 'withdraw-3', 'poll-3', 'pools-3', 'caddyback-3', 'leaf-3-0', 'leafhome-3-0', 'sibling-3'])
         ->and(array_column(destroySteps(leafAndPoolOperation()), 2, 0)['account-3'])->toBe('account.read')
         ->and(RouteDestroyEngineFlow::chartStep('pools-3'))->toBe('Converge PHP-FPM pools-3')
@@ -319,7 +255,7 @@ it('starts on the engine only when every Node with work reports its primitives',
 
         public function nodeFeatures(int $node): array
         {
-            return [];
+            return ['dns.guarded_records'];
         }
 
         public function nodeTargetActions(int $node): array
@@ -336,11 +272,11 @@ it('starts on the engine only when every Node with work reports its primitives',
 
     expect(app(EngineKinds::class)->routes($leaf ? leafAndPoolOperation() : routeDestroyOperation()))->toBe($engine);
 })->with([
-    'both report' => [[1 => ['file.read', 'file.ensure', 'config.apply'], 3 => ['file.read', 'file.ensure', 'config.apply', 'http.probe']], true],
-    'a leaf on a Route Node before account.read' => [[1 => ['file.read', 'file.ensure', 'config.apply'], 3 => ['file.read', 'file.ensure', 'config.apply', 'http.probe']], false, true],
-    'a leaf on a Route Node with account.read' => [[1 => ['file.read', 'file.ensure', 'config.apply'], 3 => ['file.read', 'file.ensure', 'config.apply', 'http.probe', 'account.read']], true, true],
-    'a VPN Node before agent 0.36.0' => [[1 => ['dns.publish_records'], 3 => ['file.read', 'file.ensure', 'config.apply', 'http.probe']], false],
-    'a Route Node without http.probe' => [[1 => ['file.read', 'file.ensure', 'config.apply'], 3 => ['file.read', 'file.ensure', 'config.apply']], false],
+    'both report' => [[1 => ['dns.publish_records'], 3 => ['file.read', 'file.ensure', 'config.apply', 'http.probe']], true],
+    'a leaf on a Route Node before account.read' => [[1 => ['dns.publish_records'], 3 => ['file.read', 'file.ensure', 'config.apply', 'http.probe']], false, true],
+    'a leaf on a Route Node with account.read' => [[1 => ['dns.publish_records'], 3 => ['file.read', 'file.ensure', 'config.apply', 'http.probe', 'account.read']], true, true],
+    'a VPN Node without dns.publish_records' => [[1 => ['file.read', 'file.ensure', 'config.apply'], 3 => ['file.read', 'file.ensure', 'config.apply', 'http.probe']], false],
+    'a Route Node without http.probe' => [[1 => ['dns.publish_records'], 3 => ['file.read', 'file.ensure', 'config.apply']], false],
 ]);
 
 it('ends the grace 31 s after the last DNS receipt, and fails it without one', function (): void {
@@ -359,8 +295,6 @@ it('ends the grace 31 s after the last DNS receipt, and fails it without one', f
 
 it('names a failed step as the Swamp chart\'s iteration, so the Route records the same error code', function (): void {
     expect(RouteDestroyEngineFlow::chartStep('dns-0'))->toBe('Remove private DNS-0')
-        ->and(RouteDestroyEngineFlow::chartStep('dnsread-0-catalog'))->toBe('Remove private DNS-0')
-        ->and(RouteDestroyEngineFlow::chartStep('dnsunlink-0-records'))->toBe('Remove private DNS-0')
         ->and(RouteDestroyEngineFlow::chartStep('caddyunlink-3'))->toBe('Withdraw site, remove cert-3')
         ->and(RouteDestroyEngineFlow::chartStep('grace'))->toBe('Wait the DNS grace-0')
         ->and(RouteDestroyEngineFlow::chartStep('caddyread-3'))->toBe('Withdraw site, remove cert-3')
@@ -407,25 +341,11 @@ it('signs every order in the wire shape the host primitives decode', function ()
         }
     };
     $flow = app(RouteDestroyEngineFlow::class);
-    $run = destroyRun(['dnsread-0-records' => ['state' => 'absent'], 'dnsread-0-catalog' => ['state' => 'absent'], 'caddyread-3' => plainFile(DestroyBefore)]);
+    $run = destroyRun(['caddyread-3' => plainFile(DestroyBefore)]);
     $withdraw = EngineContent::upload($bus, 3, $flow->input(routeDestroyOperation(), 'withdraw-3', $run));
 
     expect($withdraw['files'][0]['content'])->toBe(['blob' => ['sha256' => hash('sha256', DestroyAfter)]])
-        ->and(EngineContent::upload($bus, 1, $flow->input(routeDestroyOperation(), 'dns-0', $run))['files'][1]['content'])->toBe(['blob' => ['sha256' => hash('sha256', "{}\n")]]);
-});
-
-it('accepts on the first try a catalog in Gateway form that Swamp\'s withdrawal rewrote since', function (): void {
-    // Written by swamp/ansible/module_utils/orbit_route_withdraw.py merge_dns from a catalog in Gateway form.
-    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-withdrawn-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
-    $rendered = $fixture['gateway_render'];
-    $operation = routeDestroyOperation();
-    $input = $operation->input;
-    $input['route_guards']['1'] = [...$input['route_guards']['1'], 'catalog' => RouteFileGuards::catalogDigest($rendered),
-        'catalog_file' => hash('sha256', $rendered), 'catalog_swamp' => hash('sha256', RouteFileGuards::swampCatalog($rendered))];
-    $run = destroyRun(['dnsread-0-records' => plainFile("address=/shop.example/10.44.0.7\naddress=/other.example/10.44.0.8\n"), 'dnsread-0-catalog' => plainFile($fixture['written'])]);
-
-    expect(app(RouteDestroyEngineFlow::class)->input($operation->forceFill(['input' => $input]), 'dns-0', $run)['files'][1]['from_sha256'])
-        ->toBe(hash('sha256', $fixture['written']));
+        ->and(EngineContent::upload($bus, 1, $flow->input(routeDestroyOperation(), 'dns-0', $run))['catalog']['blob'])->toHaveKey('sha256');
 });
 
 it('accepts each pool form the writers produce from the recorded scopes, and refuses an intervening write', function (): void {
@@ -479,9 +399,9 @@ it('reads the account and refuses an absent one before any step that changes a f
         }
         $waits[$name] = array_keys($seen);
     }
-    $writes = $steps->filter(static fn ($step): bool => in_array($step->action, ['file.ensure', 'config.apply'], true) && ! $step->onFailure)->keys();
+    $writes = $steps->filter(static fn ($step): bool => in_array($step->action, ['file.ensure', 'config.apply', 'dns.publish_records'], true) && ! $step->onFailure)->keys();
 
-    expect($writes->all())->toContain('dnsunlink-0-records', 'dns-0', 'withdraw-3', 'pools-3', 'leaf-3-0')
+    expect($writes->all())->toContain('dns-0', 'withdraw-3', 'pools-3', 'leaf-3-0')
         ->and($writes->reject(static fn (string $name): bool => in_array('identity-3', $waits[$name], true))->values()->all())->toBe([])
         ->and(fn () => app(RouteDestroyEngineFlow::class)->local(leafAndPoolOperation(), 'identity-3', destroyRun(['account-3' => ['state' => 'absent']])))
         ->toThrow(EngineStepRefusal::class);
