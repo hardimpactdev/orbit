@@ -63,6 +63,12 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     /** The feature of `posix.acl.ensure` with `scope: tree` (agent 0.38.0), which Caddy's access takes. */
     public const string TreeFeature = 'posix.acl.tree';
 
+    /**
+     * The feature of the tree options Caddy's access sends to match main's `setfacl` (`mask`, `owner`, `walk`, typed skips; #4283).
+     * An executor that reports `posix.acl.tree` alone refuses them, so a Route with access rows needs both.
+     */
+    public const string TreeOptionsFeature = 'posix.acl.tree_options';
+
     public const string Domain = '/\A(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\z/D';
 
     /** Earlier outputs as a step's shape check reads them before anything runs: a certificate, and a present file, so each order is sized with a real 64-hex guard. */
@@ -120,6 +126,13 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             $after = $signed;
             foreach ($this->site($plan, $node) as [$part, $action, $features, $budget]) {
                 $name = "site-{$node}-{$part}";
+                if ($action === 'acl.check') {
+                    // The Gateway reads the tree order's answer before the Node's next step (RouteHostSteps::refusal).
+                    $steps[] = new StepSpec($name, 0, $action, 'gateway', $after, budgetMs: $budget);
+                    $after = [$name];
+
+                    continue;
+                }
                 // Shapes the executor cannot take, or an order over its size, send the Route to Swamp now, before anything starts.
                 self::fits($this->hostInput($plan, $node, $part, static fn (string $step): string => str_contains($step, '-account-')
                     ? self::PlannedAccount : self::PlannedOutput[explode('-', $step, 2)[0]]));
@@ -195,8 +208,8 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
                 throw new EngineUnsupported("Node {$node} lacks tls.csr_input; the Route runs on Swamp.");
             }
             if (in_array($node, $access, true) && (! in_array('posix.acl.ensure', $this->bus->nodeActions($node), true)
-                || ! in_array(self::TreeFeature, $this->bus->nodeFeatures($node), true))) {
-                throw new EngineUnsupported("Node {$node} lacks posix.acl.tree; the Route runs on Swamp.");
+                || array_diff([self::TreeFeature, self::TreeOptionsFeature], $this->bus->nodeFeatures($node)) !== [])) {
+                throw new EngineUnsupported("Node {$node} lacks posix.acl.tree with its options; the Route runs on Swamp.");
             }
         }
     }
@@ -211,8 +224,11 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     {
         $mine = self::mine($plan, $node);
         $parts = [];
-        foreach (array_keys(RouteHostSteps::access(array_map(self::access(...), $mine('acl')))) as $index) {
-            $parts[] = ["acl-{$index}", 'posix.acl.ensure', [self::TreeFeature], 150_000];
+        foreach (RouteHostSteps::access(array_map(self::access(...), $mine('acl'))) as $index => $order) {
+            $parts[] = ["acl-{$index}", 'posix.acl.ensure', [self::TreeFeature, self::TreeOptionsFeature], 150_000];
+            if ($order['scope'] === 'tree') {
+                $parts[] = ["aclcheck-{$index}", 'acl.check', [], 10_000];
+            }
         }
         foreach (array_keys($mine('url_lines')) as $index) {
             $parts[] = ["url-{$index}", 'dotenv.ensure', [], 60_000];
@@ -279,7 +295,11 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         return match ($kind) {
             'sign' => $this->sign($operation, RouteExecutionProof::objects($plan['leaves'])[(int) $index], $run->output("csr-{$index}") ?? '', $run),
             'probe' => $this->probe(RouteExecutionProof::objects($plan['probes'])[(int) $index]),
-            'site' => str_ends_with($index, '-trustcheck') ? self::trustCheck($plan, (int) $index, $run) : self::accounts($plan, (int) $index, $run),
+            'site' => match (true) {
+                str_ends_with($index, '-trustcheck') => self::trustCheck($plan, (int) $index, $run),
+                str_contains($index, '-aclcheck-') => self::aclCheck($index, $run),
+                default => self::accounts($plan, (int) $index, $run),
+            },
             default => throw new LogicException("Step [{$step}] runs on a Node."),
         };
     }
@@ -432,6 +452,21 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
      *
      * @param  array<string, mixed>  $plan
      */
+    /**
+     * A tree order of Caddy's access must have changed every path main's command changes: any skip that command would have
+     * treated refuses the Route with main's code for a failed access command, before the Node's next step.
+     */
+    private static function aclCheck(string $index, EngineRun $run): string
+    {
+        $order = 'site-'.str_replace('-aclcheck-', '-acl-', $index);
+        $refusal = RouteHostSteps::refusal($run->output($order));
+        if ($refusal !== null) {
+            throw new EngineStepRefusal('route.publish_failed', "{$order}: {$refusal}");
+        }
+
+        return "{$order} left out nothing main changes";
+    }
+
     private static function trustCheck(array $plan, int $node, EngineRun $run): string
     {
         $read = $run->output("site-{$node}-read-trust");

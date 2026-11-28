@@ -119,7 +119,7 @@ class AccessLane(RouteLane):
             output = json.loads(step['output'] or 'null')
             entry = journal.get(f'{operation}:{step["name"]}')
             require(step['status'] == 'done' and step['error_code'] is None and step['sends'] == 1 and isinstance(output, dict)
-                    and set(output) == ACL_OUTPUT and entry and entry['outcome']['status'] == 'output',
+                    and ACL_OUTPUT <= set(output) and entry and entry['outcome']['status'] == 'output',
                     f'step {step["name"]} of {operation} has no signed output receipt: {step} {entry}')
             receipts.append({'step': step['name'], 'output': output, 'journal': entry['outcome']})
         require(max(receipt['output']['changes'] for receipt in receipts) > 1024,

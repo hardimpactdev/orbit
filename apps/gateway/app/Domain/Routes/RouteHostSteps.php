@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Domain\Routes;
 
+use LogicException;
+
 /**
  * The inputs of the host catalogue primitives (docs/reference/executor.md#the-host-family) for a Route's files on one Node.
  * The Gateway renders every file whole and sends each path, owner, mode, unit, lock and the live digest a `file.read` step
@@ -179,30 +181,69 @@ final readonly class RouteHostSteps
     }
 
     /** Each access kind's `posix.acl.ensure` entry for Caddy, after RouteWebRootCommands::access: `[perms, default, scope]`. */
-    private const array AccessEntries = ['deny_defaults' => ['---', true, 'tree'], 'deny' => ['---', false, 'tree'], 'passage' => ['--x', false, 'path'],
-        'grant_defaults' => ['r-x', true, 'tree'], 'grant' => ['r-X', false, 'tree']];
+    /**
+     * Each access kind's `posix.acl.ensure` entry for Caddy, as main's command for it (RouteWebRootCommands::access):
+     * `[perms, default, scope, mask, as the row's account]`. `find … -exec setfacl -m d:…` recalculates the default mask, and
+     * `setfacl -R -n -m` keeps the access mask; both run as the checkout account. The passage is root's `setfacl -m`.
+     */
+    private const array AccessEntries = ['deny_defaults' => ['---', true, 'tree', 'recalculate', true], 'deny' => ['---', false, 'tree', 'keep', true],
+        'passage' => ['--x', false, 'path', 'recalculate', false], 'grant_defaults' => ['r-x', true, 'tree', 'recalculate', true],
+        'grant' => ['r-X', false, 'tree', 'keep', true]];
+
+    /**
+     * Skips of a tree order that main's command would have treated, so the Route refuses on them (RouteHostSteps::refusal):
+     * `setfacl -R -P` changes files with more than one name and paths on another mount, and `setfacl` or `find` run as the
+     * checkout account fails on a path of another owner, a folder it cannot read and search, and a root it cannot reach.
+     * Links are never followed or changed by either, so they are accepted. Special files take the access entry here as with
+     * `setfacl -R -P` (`walk.special_files`); a default order, like `find -type d`, never applies to them.
+     */
+    private const array RefusedSkips = ['skipped_hard_links', 'skipped_mounts', 'skipped_foreign_owner', 'skipped_inaccessible', 'skipped_unreachable'];
 
     /**
      * Caddy's access to one Route's files, in RouteWebRootCommands::access's order: one `posix.acl.ensure` order per row and
      * path. The deny and grant rows recurse over a checkout or its served roots (`setfacl -R`, `find -type d`), so they take
-     * `scope: tree`; the passage through the folders above the roots stays on each folder alone. A path outside a row's
-     * required folders is optional, as main skips it when it is missing.
+     * `scope: tree`, guarded by the checkout account as `owner`, as main runs them under `runuser`; the passage through the
+     * folders above the roots stays on each folder alone, as root. A path outside a row's required folders is optional, as
+     * main skips it when it is missing.
      *
      * @param  list<array{kind: string, user: ?string, paths: list<string>, optional_paths: list<string>}>  $rows
-     * @return list<array{path: string, user: string, perms: string, default: bool, optional: bool, scope: string}>
+     * @return list<array<string, mixed>>
      */
     public static function access(array $rows): array
     {
         $orders = [];
         foreach ($rows as $row) {
-            [$perms, $default, $scope] = self::AccessEntries[$row['kind']];
+            [$perms, $default, $scope, $mask, $guarded] = self::AccessEntries[$row['kind']];
             foreach ($row['paths'] as $path) {
                 $orders[] = ['path' => $path, 'user' => 'caddy', 'perms' => $perms, 'default' => $default,
-                    'optional' => in_array($path, $row['optional_paths'], true), 'scope' => $scope];
+                    'optional' => in_array($path, $row['optional_paths'], true), 'scope' => $scope, 'mask' => $mask,
+                    ...($guarded ? ['owner' => $row['user'] ?? throw new LogicException("Access kind [{$row['kind']}] needs its account.")] : []),
+                    ...($scope === 'tree' && ! $default ? ['walk' => ['special_files' => true]] : [])];
             }
         }
 
         return $orders;
+    }
+
+    /**
+     * Why a tree order's answer refuses the Route, or null: any skip main's command would have treated (RefusedSkips).
+     */
+    public static function refusal(?string $output): ?string
+    {
+        $answer = is_string($output) ? json_decode($output, true) : null;
+        if (! is_array($answer) || ! is_int($answer['changes'] ?? null)) {
+            return 'the order answered no change count';
+        }
+        $skipped = array_filter(array_map(static fn (string $key): mixed => $answer[$key] ?? null, array_combine(self::RefusedSkips, self::RefusedSkips)),
+            static fn (mixed $count): bool => $count !== 0);
+        if ($skipped === []) {
+            return null;
+        }
+        $named = array_map(static fn (mixed $skip): string => is_array($skip) ? ($skip['reason'] ?? '?').' '.($skip['path'] ?? '?') : '?',
+            array_slice(is_array($answer['skipped'] ?? null) ? $answer['skipped'] : [], 0, 5));
+
+        return 'the tree left out paths main changes: '.implode(', ', array_map(static fn (string $key, mixed $count): string => $key.'='.json_encode($count),
+            array_keys($skipped), $skipped)).($named === [] ? '' : ' ('.implode('; ', $named).')');
     }
 
     /** @return array{path: string} */
@@ -221,10 +262,10 @@ final readonly class RouteHostSteps
         $answer = is_string($read) ? json_decode($read, true) : null;
 
         return match (true) {
-            ! is_array($answer) => throw new \LogicException('A file read has no recorded answer.'),
+            ! is_array($answer) => throw new LogicException('A file read has no recorded answer.'),
             ($answer['state'] ?? null) === 'absent' => null,
             ($answer['state'] ?? null) === 'present' => is_string($answer['sha256'] ?? null) && preg_match('/\A[0-9a-f]{64}\z/', $answer['sha256']) === 1 ? $answer['sha256'] : null,
-            default => throw new \LogicException('A file read answered an unknown state.'),
+            default => throw new LogicException('A file read answered an unknown state.'),
         };
     }
 }

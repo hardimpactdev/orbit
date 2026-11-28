@@ -229,34 +229,105 @@ it('names every site step of a Node as the chart\'s iteration of its Node', func
     ['dns-0-read-catalog', 'Publish private DNS-0'], ['csr-0', 'Make a CSR on the Node-0'], ['sign-1', 'Sign the CSR-1'], ['probe-0', 'Probe the site over TLS-0'],
 ]);
 
-it('sends Caddy access as one posix.acl.ensure order per row and path, with scope tree for main\'s recursive rows', function (): void {
+it('sends Caddy access as one posix.acl.ensure order per row and path, each with main\'s mask, account and walk', function (): void {
     $operation = routeOperation(routePlan(['acl' => routeAccess()]));
     $steps = app(RouteEngineFlow::class)->steps($operation);
-    $acl = array_values(array_filter($steps, static fn ($step): bool => str_starts_with($step->name, 'site-3-acl-')));
+    $acl = array_values(array_filter($steps, static fn ($step): bool => preg_match('/\Asite-3-acl-\d+\z/', $step->name) === 1));
     $orders = array_map(static fn ($step): array => app(RouteEngineFlow::class)->input($operation, $step->name, routeRun()), $acl);
-    $caddy = static fn (string $path, string $perms, bool $default, string $scope, bool $optional = false): array => ['path' => $path, 'user' => 'caddy',
-        'perms' => $perms, 'default' => $default, 'optional' => $optional, 'scope' => $scope];
+    // `find … -exec setfacl -m d:…` as the account: a recalculated default mask over every folder.
+    $defaults = static fn (string $path, string $perms, bool $optional = false): array => ['path' => $path, 'user' => 'caddy', 'perms' => $perms,
+        'default' => true, 'optional' => $optional, 'scope' => 'tree', 'mask' => 'recalculate', 'owner' => 'orbit'];
+    // `setfacl -P -R -n -m` as the account: the kept access mask on every path, special files included.
+    $tree = static fn (string $path, string $perms, bool $optional = false): array => ['path' => $path, 'user' => 'caddy', 'perms' => $perms,
+        'default' => false, 'optional' => $optional, 'scope' => 'tree', 'mask' => 'keep', 'owner' => 'orbit', 'walk' => ['special_files' => true]];
+    // Root's `setfacl -m u:caddy:--x` on one folder: a recalculated mask, no account.
+    $passage = static fn (string $path, bool $optional = false): array => ['path' => $path, 'user' => 'caddy', 'perms' => '--x', 'default' => false,
+        'optional' => $optional, 'scope' => 'path', 'mask' => 'recalculate'];
 
     expect(array_column($acl, 'action'))->each->toBe('posix.acl.ensure')
-        ->and(array_map(static fn ($step): array => $step->features, $acl))->each->toBe(['posix.acl.tree'])
+        ->and(array_map(static fn ($step): array => $step->features, $acl))->each->toBe(['posix.acl.tree', 'posix.acl.tree_options'])
         ->and($orders)->toBe([
             // The deny over the checkout: the default entry on every folder, then the access entry on every path.
-            $caddy('/home/orbit/apps/shop', '---', true, 'tree'),
-            $caddy('/home/orbit/apps/shop', '---', false, 'tree'),
+            $defaults('/home/orbit/apps/shop', '---'),
+            $tree('/home/orbit/apps/shop', '---'),
             // Passage through each folder above the served roots, on that folder alone.
-            $caddy('/home/orbit/apps/shop', '--x', false, 'path'),
-            $caddy('/home/orbit/apps', '--x', false, 'path'),
-            $caddy('/home/orbit', '--x', false, 'path'),
-            $caddy('/home', '--x', false, 'path'),
-            $caddy('/home/orbit/apps/shop/storage/app', '--x', false, 'path', true),
-            $caddy('/home/orbit/apps/shop/storage', '--x', false, 'path', true),
+            $passage('/home/orbit/apps/shop'),
+            $passage('/home/orbit/apps'),
+            $passage('/home/orbit'),
+            $passage('/home'),
+            $passage('/home/orbit/apps/shop/storage/app', true),
+            $passage('/home/orbit/apps/shop/storage', true),
             // The grant over the served roots, the public storage behind its link optional.
-            $caddy('/home/orbit/apps/shop/public', 'r-x', true, 'tree'),
-            $caddy('/home/orbit/apps/shop/storage/app/public', 'r-x', true, 'tree', true),
-            $caddy('/home/orbit/apps/shop/public', 'r-X', false, 'tree'),
-            $caddy('/home/orbit/apps/shop/storage/app/public', 'r-X', false, 'tree', true),
+            $defaults('/home/orbit/apps/shop/public', 'r-x'),
+            $defaults('/home/orbit/apps/shop/storage/app/public', 'r-x', true),
+            $tree('/home/orbit/apps/shop/public', 'r-X'),
+            $tree('/home/orbit/apps/shop/storage/app/public', 'r-X', true),
         ]);
 });
+
+it('checks each tree order on the Gateway before the Node\'s next step, and no passage order', function (): void {
+    $steps = array_values(array_filter(app(RouteEngineFlow::class)->steps(routeOperation(routePlan(['acl' => routeAccess()]))),
+        static fn ($step): bool => str_starts_with($step->name, 'site-3-acl')));
+    $chain = array_map(static fn ($step): array => [$step->name, $step->node, $step->action, $step->after], $steps);
+
+    expect(array_column($chain, 0))->toBe(['site-3-acl-0', 'site-3-aclcheck-0', 'site-3-acl-1', 'site-3-aclcheck-1', 'site-3-acl-2', 'site-3-acl-3',
+        'site-3-acl-4', 'site-3-acl-5', 'site-3-acl-6', 'site-3-acl-7', 'site-3-acl-8', 'site-3-aclcheck-8', 'site-3-acl-9', 'site-3-aclcheck-9',
+        'site-3-acl-10', 'site-3-aclcheck-10', 'site-3-acl-11', 'site-3-aclcheck-11'])
+        ->and($chain[1])->toBe(['site-3-aclcheck-0', 0, 'acl.check', ['site-3-acl-0']])
+        ->and($chain[2][3])->toBe(['site-3-aclcheck-0'])
+        ->and(RouteEngineFlow::chartStep('site-3-aclcheck-0'))->toBe('Install cert, publish site-3');
+});
+
+/** A tree order's answer, as the executor records it, with the given skip counts. */
+function aclAnswer(array $counts = [], array $named = []): string
+{
+    return json_encode([...['changes' => 14131, 'skipped_mounts' => 0, 'skipped_hard_links' => 0, 'skipped_links' => 0, 'skipped_special_files' => 0,
+        'skipped_foreign_owner' => 0, 'skipped_inaccessible' => 0, 'skipped_unreachable' => 0, 'skipped' => $named], ...$counts], JSON_THROW_ON_ERROR);
+}
+
+it('refuses the Route with main\'s code when a tree order left out a path main\'s command treats', function (string $count, string $reason): void {
+    $operation = routeOperation(routePlan(['acl' => routeAccess()]));
+    $run = routeRun(['site-3-acl-1' => aclAnswer([$count => 2], [['path' => '/home/orbit/apps/shop/vendor/x', 'reason' => $reason]])]);
+
+    try {
+        app(RouteEngineFlow::class)->local($operation, 'site-3-aclcheck-1', $run);
+        test()->fail('The check passed.');
+    } catch (EngineStepRefusal $refusal) {
+        expect($refusal->errorCode)->toBe('route.publish_failed')
+            ->and($refusal->getMessage())->toContain("{$count}=2", "{$reason} /home/orbit/apps/shop/vendor/x");
+    }
+})->with([
+    // setfacl -R -P changes a file with more than one name.
+    'a hard link' => ['skipped_hard_links', 'hard_link'],
+    // setfacl -R and find cross into another mount.
+    'another mount' => ['skipped_mounts', 'mount'],
+    // setfacl as the account fails on a path of another owner.
+    'a foreign owner' => ['skipped_foreign_owner', 'foreign_owner'],
+    // find and setfacl as the account fail on a folder they cannot read and search.
+    'an inaccessible folder' => ['skipped_inaccessible', 'inaccessible'],
+    // ... and on a root the account cannot reach.
+    'an unreachable root' => ['skipped_unreachable', 'unreachable'],
+]);
+
+it('accepts a tree order that left out only what main\'s command never changes', function (array $counts): void {
+    $run = routeRun(['site-3-acl-1' => aclAnswer($counts), 'site-3-acl-0' => aclAnswer(['skipped_special_files' => 3])]);
+    $flow = app(RouteEngineFlow::class);
+    $operation = routeOperation(routePlan(['acl' => routeAccess()]));
+
+    expect($flow->local($operation, 'site-3-aclcheck-1', $run))->toBe('site-3-acl-1 left out nothing main changes')
+        // A default order, as find -type d, applies to folders only: its special files are not main's either.
+        ->and($flow->local($operation, 'site-3-aclcheck-0', $run))->toBe('site-3-acl-0 left out nothing main changes');
+})->with([
+    'nothing' => [[]],
+    // Neither setfacl -P nor find -P follows or changes a link.
+    'links' => [['skipped_links' => 4]],
+    // An optional root that is missing answers no change.
+    'a missing optional root' => [['changes' => 0]],
+]);
+
+it('refuses a tree order whose answer has no change count', function (): void {
+    app(RouteEngineFlow::class)->local(routeOperation(routePlan(['acl' => routeAccess()])), 'site-3-aclcheck-1', routeRun(['site-3-acl-1' => '{}']));
+})->throws(EngineStepRefusal::class, 'no change count');
 
 it('leaves a Route that needs a part the engine does not run to Swamp', function (string $list, array $row): void {
     app(RouteEngineFlow::class)->steps(routeOperation(routePlan([$list => [$row]])));
