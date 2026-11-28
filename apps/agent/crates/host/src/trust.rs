@@ -28,10 +28,11 @@ enum Input {
 const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 /// Places or removes the certificate, runs the plain `update-ca-certificates` after a change (never `--fresh`, which would
-/// rebuild every consumer's links), and verifies the effect with `openssl verify -CAfile <bundle>`: trusted, with a
-/// subject-hash link to a file that holds it, for `present`; not trusted for `absent`. Before a `present` update it removes
-/// the source's own name link, so the update rehashes: after a same-name replacement, and after a repair of a source that
-/// holds the bytes without their subject-hash link. Answers `1` on a change or repair and `0` on a repeat.
+/// rebuild every consumer's links), and verifies the effect with `openssl verify`: for `present`, trusted by the bundle
+/// (`-CAfile`) and by the folder lookup (`-CApath`) through the source's own name and hash links; for `absent`, not trusted
+/// by the bundle. When the source's own links no longer lead to its bytes, `present` removes exactly those links, found by
+/// `readlink`, before the update, and puts them back when the update or the read-back fails. Answers `1` on a change or
+/// repair and `0` on a repeat.
 ///
 /// # Errors
 ///
@@ -74,30 +75,52 @@ fn converge(system: &impl System, input: &Input, dest: &std::path::Path, candida
         return Err(failed("openssl gave no subject hash".to_owned()));
     }
     let bundle = system.path(BUNDLE).to_string_lossy().into_owned();
+    let folder = system.path(TRUSTED);
+    let folder_arg = folder.to_string_lossy().into_owned();
     // Trust in the named bundle only: openssl's default folder and store stay out. Only a conclusive answer counts; a
     // timeout, a command that cannot start or any other failure fails the action.
-    let trusted = || match system.run(30, &strings(&["/usr/bin/openssl", "verify", "-no-CApath", "-no-CAstore", "-CAfile", &bundle, &candidate])) {
-        Ok(out) if out.trim_end().ends_with(": OK") => Ok(true),
-        Err(detail) if detail.contains("verification failed") => Ok(false),
-        Ok(out) => Err(failed(format!("openssl verify gave no answer: {out}"))),
-        Err(detail) => Err(failed(format!("openssl verify: {detail}"))),
+    let verify = |store: &[&str], file: &str| {
+        let argv: Vec<&str> = ["/usr/bin/openssl", "verify"].into_iter().chain(store.iter().copied()).chain([file]).collect();
+        match system.run(30, &strings(&argv)) {
+            Ok(out) if out.trim_end().ends_with(": OK") => Ok(true),
+            Err(detail) if detail.contains("verification failed") => Ok(false),
+            Ok(out) => Err(failed(format!("openssl verify gave no answer: {out}"))),
+            Err(detail) => Err(failed(format!("openssl verify: {detail}"))),
+        }
     };
-    let hashed = || (0..10).any(|index| std::fs::read(system.path(&format!("{TRUSTED}{hash}.{index}"))).is_ok_and(|held| one_certificate(&held).as_deref() == Some(body)));
+    let trusted = || verify(&["-no-CApath", "-no-CAstore", "-CAfile", &bundle], &candidate);
     let update = || system.run(60, &strings(&["/usr/sbin/update-ca-certificates"])).map_err(failed);
     match input {
         Input::Present { owner, .. } => {
             let ids = owner.ids(system, "trust.ensure_failed")?;
-            let held = || Ok::<bool, Failure>(trusted()? && hashed());
+            let source = dest.to_string_lossy().into_owned();
+            // The folder lookup as openssl does it, then this source's own links: a name link that leads to the source, and a
+            // hash link under the subject's hash that leads to that name link, which the lookup reaches and which holds the bytes.
+            let linked = || {
+                let (names, hashes) = own_links(&folder, dest).map_err(|error| failed(error.to_string()))?;
+                let reached = |path: &std::path::Path| {
+                    let index = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_prefix(&format!("{hash}."))).and_then(|index| index.parse::<u32>().ok());
+                    index.is_some_and(|index| (0..index).all(|earlier| std::fs::metadata(folder.join(format!("{hash}.{earlier}"))).is_ok()))
+                        && std::fs::read(path).is_ok_and(|held| one_certificate(&held).as_deref() == Some(body))
+                };
+                Ok::<bool, Failure>(!names.is_empty() && !hashes.is_empty() && hashes.iter().all(|(path, _)| reached(path)))
+            };
+            let held = || Ok::<bool, Failure>(trusted()? && verify(&["-no-CAfile", "-no-CAstore", "-CApath", &folder_arg], &source)? && linked()?);
             let changed = fs::ensure(dest, bytes, ids).map_err(|error| failed(error.to_string()))?;
             if !changed && held()? {
                 return Ok(0);
             }
-            unlink_name(system, dest).map_err(|error| failed(error.to_string()))?;
-            update()?;
-            if !held()? {
-                return Err(unconverged("the update left the certificate untrusted or without its subject-hash link"));
+            // Links that still lead to the bytes stay, so a mode or bundle repair unlinks nothing. Otherwise only this source's
+            // own links go, recorded first: the plain update then adds the name link again and rehashes.
+            let removed = if linked()? { Vec::new() } else { unlink(&folder, dest).map_err(|error| failed(error.to_string()))? };
+            let result = update().and_then(|_| if held()? { Ok(1) } else { Err(unconverged("the update left the certificate untrusted or without its subject-hash link")) });
+            match result {
+                Err(failure) if !removed.is_empty() => Err(match restore(&removed) {
+                    Ok(()) => failure,
+                    Err(error) => Failure::new(failure.code, format!("{}; restoring its links: {error}", failure.detail)),
+                }),
+                result => result,
             }
-            Ok(1)
         }
         Input::Absent { .. } => {
             // Only the source that holds this certificate goes; other bytes under the name are someone else's.
@@ -121,19 +144,58 @@ fn converge(system: &impl System, input: &Input, dest: &std::path::Path, candida
     }
 }
 
-/// Removes this source's own name link, `<stem>.pem` when it points at `dest`; any other file under that name stays.
-/// `update-ca-certificates` rehashes only when a name link comes or goes, so a source rewritten under the same name keeps
-/// its old subject-hash link and gains none: without the name link, the plain update adds it again and rehashes, which
-/// drops the stale hash link and adds the new one. Other certificates' links stay as they are.
-fn unlink_name(system: &impl System, dest: &std::path::Path) -> std::io::Result<()> {
-    let Some(stem) = dest.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".crt")) else { return Ok(()) };
-    let link = system.path(&format!("{TRUSTED}{stem}.pem"));
-    match std::fs::read_link(&link) {
-        Ok(target) if target == dest => std::fs::remove_file(&link),
-        Ok(_) => Ok(()),
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) => Ok(()),
-        Err(error) => Err(error),
+/// A link in the trusted folder: its path and its target exactly as `readlink` gives it.
+type Link = (std::path::PathBuf, std::path::PathBuf);
+
+/// The source's own links, by `readlink` alone and never by subject: the name links whose target resolves to `dest`, and
+/// the hash links whose target resolves to one of those. Other sources' links are never among them, even with the same
+/// subject or when stale.
+fn own_links(folder: &std::path::Path, dest: &std::path::Path) -> std::io::Result<(Vec<Link>, Vec<Link>)> {
+    let mut links = Vec::new();
+    let entries = match std::fs::read_dir(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        entries => entries?,
+    };
+    for entry in entries {
+        let path = entry?.path();
+        match std::fs::read_link(&path) {
+            Ok(target) => links.push((path, target)),
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) => {}
+            Err(error) => return Err(error),
+        }
     }
+    let names: Vec<Link> = links.iter().filter(|(_, target)| folder.join(target) == dest).cloned().collect();
+    let hashes = links.into_iter().filter(|(_, target)| names.iter().any(|(name, _)| folder.join(target) == *name)).collect();
+    Ok((names, hashes))
+}
+
+/// Removes the source's own links and answers what it removed, so a failed order can put them back.
+fn unlink(folder: &std::path::Path, dest: &std::path::Path) -> std::io::Result<Vec<Link>> {
+    let (names, hashes) = own_links(folder, dest)?;
+    let mut removed = Vec::new();
+    for link in hashes.into_iter().chain(names) {
+        if let Err(error) = std::fs::remove_file(&link.0) {
+            restore(&removed)?;
+            return Err(error);
+        }
+        removed.push(link);
+    }
+    Ok(removed)
+}
+
+/// Puts removed links back as they were: a link already back with its target stays, anything else under its name goes.
+fn restore(removed: &[Link]) -> std::io::Result<()> {
+    for (path, target) in removed {
+        if std::fs::read_link(path).is_ok_and(|now| now == *target) {
+            continue;
+        }
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        std::os::unix::fs::symlink(target, path)?;
+    }
+    Ok(())
 }
 
 /// The base64 body of `bytes` when they are exactly one PEM certificate block, with nothing but blank space around it.

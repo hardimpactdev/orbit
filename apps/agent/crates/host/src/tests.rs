@@ -117,6 +117,13 @@ impl System for Fake {
                 let file = words.last().expect("a file");
                 let file = if file.starts_with(&*self.root().to_string_lossy()) { Path::new(file).to_path_buf() } else { self.path(file) };
                 // `verify -CAfile <bundle> <file>`: trusted when the bundle holds the file's certificate.
+                // `verify -CApath <folder> <file>`: openssl's folder lookup, `<hash>.0`, `<hash>.1`… until the first gap.
+                if words.contains(&"verify") && words.contains(&"-CApath") {
+                    let folder = Path::new(words[words.iter().position(|arg| *arg == "-CApath").expect("-CApath") + 1]);
+                    let held = fs::read(&file).unwrap_or_default();
+                    let found = (0..100).map(|index| folder.join(format!("{}.{index}", subject_hash(&held)))).take_while(|link| fs::metadata(link).is_ok()).any(|link| fs::read(link).is_ok_and(|bytes| squash_pem(&bytes) == squash_pem(&held)));
+                    return if found && !held.is_empty() { Ok(format!("{}: OK\n", file.display())) } else { Err(format!("error 20 at 0 depth lookup: unable to get local issuer certificate\nerror {}: verification failed", file.display())) };
+                }
                 if words.contains(&"verify") {
                     let squash = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).split_whitespace().collect::<String>().replace("-----BEGINCERTIFICATE-----", "").replace("-----ENDCERTIFICATE-----", "");
                     let held = squash(fs::read(&file).unwrap_or_default());
@@ -125,7 +132,7 @@ impl System for Fake {
                     return if !held.is_empty() && bundle.contains(&held) { Ok(format!("{}: OK\n", file.display())) } else { Err(format!("error 20 at 0 depth lookup: unable to get local issuer certificate\nerror {}: verification failed", file.display())) };
                 }
                 match fs::read(file) {
-                    Ok(bytes) if bytes.starts_with(b"-----BEGIN CERTIFICATE-----") => Ok(format!("{}\n", &sha256(&bytes)[..8])),
+                    Ok(bytes) if bytes.starts_with(b"-----BEGIN CERTIFICATE-----") => Ok(format!("{}\n", subject_hash(&bytes))),
                     _ => Err("unable to load certificate".to_owned()),
                 }
             }
@@ -158,19 +165,17 @@ impl System for Fake {
                     }
                 }
                 if added {
-                    // `openssl rehash`: a hash link that no longer names its certificate's hash goes, a missing one comes.
-                    let hash_of = |path: &Path| fs::read(path).ok().map(|bytes| sha256(&bytes)[..8].to_owned());
+                    // `openssl rehash`: every hash link goes, then each certificate link takes the first free index of its hash.
                     for entry in fs::read_dir(&links).expect("links") {
                         let path = entry.expect("entry").path();
-                        let file = path.file_name().expect("name").to_string_lossy().into_owned();
-                        if file.ends_with(".0") && file.len() == 10 && hash_of(&path).as_deref() != Some(&file[..8]) { fs::remove_file(&path).expect("stale hash link"); }
+                        if is_hash_name(&path.file_name().expect("name").to_string_lossy()) { fs::remove_file(&path).expect("hash link"); }
                     }
-                    for entry in fs::read_dir(&links).expect("links") {
-                        let path = entry.expect("entry").path();
-                        if path.extension().is_some_and(|ext| ext == "pem") {
-                            let hashed = links.join(format!("{}.0", hash_of(&path).expect("a linked certificate")));
-                            if fs::symlink_metadata(&hashed).is_err() { std::os::unix::fs::symlink(&path, &hashed).expect("hash link"); }
-                        }
+                    let mut pems: Vec<_> = fs::read_dir(&links).expect("links").map(|entry| entry.expect("entry").path()).filter(|path| path.extension().is_some_and(|ext| ext == "pem")).collect();
+                    pems.sort();
+                    for pem in pems {
+                        let Ok(bytes) = fs::read(&pem) else { continue };
+                        let hashed = (0..100).map(|index| links.join(format!("{}.{index}", subject_hash(&bytes)))).find(|link| fs::symlink_metadata(link).is_err()).expect("a free index");
+                        std::os::unix::fs::symlink(pem.file_name().expect("name"), &hashed).expect("hash link");
                     }
                 }
                 fs::write(links.join("ca-certificates.crt"), bundle).expect("bundle");
@@ -829,9 +834,28 @@ fn trust_ensure_reads_back_the_bundle_and_hash_links_after_rotation_and_removal(
     assert_eq!(trust_ensure(&fake, &absent), Ok(0));
 }
 
-/// Where the fake update links a certificate by its subject hash.
+/// The fake's subject: the body up to its first `+`, so two certificates can share one; without a `+`, the whole content.
+fn subject_hash(bytes: &[u8]) -> String {
+    let body = squash_pem(bytes);
+    match body.split_once('+') {
+        Some((subject, _)) => sha256(subject.as_bytes())[..8].to_owned(),
+        None => sha256(bytes)[..8].to_owned(),
+    }
+}
+
+/// The base64 body of a PEM certificate, without its markers or blank space.
+fn squash_pem(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).split_whitespace().collect::<String>().replace("-----BEGINCERTIFICATE-----", "").replace("-----ENDCERTIFICATE-----", "")
+}
+
+/// A name `openssl rehash` gives: eight hex digits, a dot and an index.
+fn is_hash_name(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(hash, index)| hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) && !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Where the fake update first links a certificate by its subject hash.
 fn hash_link(fake: &Fake, bytes: &[u8]) -> PathBuf {
-    fake.path(&format!("/etc/ssl/certs/{}.0", &sha256(bytes)[..8]))
+    fake.path(&format!("/etc/ssl/certs/{}.0", subject_hash(bytes)))
 }
 
 #[test]
@@ -885,6 +909,136 @@ fn trust_ensure_repairs_a_matching_source_without_its_hash_link() {
     assert_eq!(trust_ensure(&fake, &input), Ok(0));
     assert_eq!(fs::read_link(hash_link(&fake, other)).expect("hash link"), other_link);
     assert!(fake.ran.borrow().iter().all(|argv| !argv.contains(&"--fresh".to_owned())));
+}
+
+fn pem(body: &str) -> Vec<u8> {
+    format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n").into_bytes()
+}
+
+/// A trust store whose sources are in place and linked by the plain update.
+fn trust_store(sources: &[(&str, &[u8])]) -> Fake {
+    let fake = Fake::new();
+    fs::create_dir_all(fake.path("/usr/local/share/ca-certificates")).expect("store");
+    for (name, bytes) in sources {
+        fake.write(&format!("/usr/local/share/ca-certificates/{name}"), bytes);
+        // The mode `owner()` asks for, so only the links can differ.
+        fs::set_permissions(fake.path(&format!("/usr/local/share/ca-certificates/{name}")), fs::Permissions::from_mode(0o644)).expect("mode");
+    }
+    assert_eq!(fake.run(60, &strings(&["/usr/sbin/update-ca-certificates"])), Ok(String::new()));
+    fake
+}
+
+/// Whether openssl's folder lookup trusts these bytes.
+fn looked_up(fake: &Fake, bytes: &[u8]) -> bool {
+    fake.write("/probe/c.crt", bytes);
+    let folder = fake.path("/etc/ssl/certs").to_string_lossy().into_owned();
+    fake.run(30, &strings(&["/usr/bin/openssl", "verify", "-no-CAfile", "-no-CAstore", "-CApath", &folder, "/probe/c.crt"])).is_ok()
+}
+
+/// Every link in the trusted folder with its target.
+fn links(fake: &Fake) -> BTreeMap<String, PathBuf> {
+    fs::read_dir(fake.path("/etc/ssl/certs")).expect("links").map(|entry| entry.expect("entry").path())
+        .filter_map(|path| fs::read_link(&path).ok().map(|target| (path.file_name().expect("name").to_string_lossy().into_owned(), target))).collect()
+}
+
+fn link_inode(fake: &Fake, name: &str) -> u64 {
+    fs::symlink_metadata(fake.path(&format!("/etc/ssl/certs/{name}"))).expect("link").ino()
+}
+
+fn present_r(fake: &mut Fake, bytes: &[u8]) -> serde_json::Value {
+    json!({"state": "present", "name": "r.crt", "certificate": fake.put(bytes), "owner": owner()})
+}
+
+#[test]
+fn trust_ensure_repairs_a_hash_link_the_lookup_cannot_reach() {
+    let b = pem("ROOTB");
+    let mut fake = trust_store(&[("r.crt", &b)]);
+    // Review counterexample: `.0` missing with B at `.1`; openssl's lookup stops at the gap.
+    let hash = subject_hash(&b);
+    fs::rename(fake.path(&format!("/etc/ssl/certs/{hash}.0")), fake.path(&format!("/etc/ssl/certs/{hash}.1"))).expect("move");
+    assert!(!looked_up(&fake, &b));
+    let input = present_r(&mut fake, &b);
+    assert_eq!(trust_ensure(&fake, &input), Ok(1));
+    assert!(looked_up(&fake, &b));
+    assert_eq!(links(&fake).get(&format!("{hash}.0")).map(|target| target.as_os_str().to_owned()), Some("r.pem".into()));
+    assert!(!links(&fake).contains_key(&format!("{hash}.1")));
+    assert_eq!(trust_ensure(&fake, &input), Ok(0));
+}
+
+#[test]
+fn trust_ensure_finds_its_hash_link_past_ten_same_subject_siblings() {
+    let siblings: Vec<(String, Vec<u8>)> = (0..10).map(|index| (format!("s{index}.crt"), pem(&format!("SAME+{index}")))).collect();
+    let a = pem("ROOTA");
+    let mut sources: Vec<(&str, &[u8])> = siblings.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice())).collect();
+    sources.push(("t.crt", &a));
+    let mut fake = trust_store(&sources);
+    let names: Vec<_> = (0..10).map(|index| links(&fake)[&format!("s{index}.pem")].clone()).collect();
+    // Review counterexample: the new root shares its subject with ten others, so its hash link is `.10`.
+    let b = pem("SAME+T");
+    let input = json!({"state": "present", "name": "t.crt", "certificate": fake.put(&b), "owner": owner()});
+    assert_eq!(trust_ensure(&fake, &input), Ok(1));
+    assert_eq!(links(&fake).get(&format!("{}.10", subject_hash(&b))).map(|target| target.as_os_str().to_owned()), Some("t.pem".into()));
+    assert!(looked_up(&fake, &b) && !looked_up(&fake, &a));
+    assert_eq!(trust_ensure(&fake, &input), Ok(0));
+    for (index, (_, bytes)) in siblings.iter().enumerate() {
+        assert!(looked_up(&fake, bytes), "sibling {index} still trusted");
+        assert_eq!(links(&fake)[&format!("s{index}.pem")], names[index]);
+    }
+}
+
+#[test]
+fn trust_ensure_puts_its_links_back_when_the_update_fails_and_keeps_a_same_subject_root() {
+    // Review counterexamples: A at `.0` with an unrelated same-subject root at `.1`, and an update that fails after the unlink.
+    let (a, unrelated, b) = (pem("SUBJ+A"), pem("SUBJ+U"), pem("ROOTB"));
+    let mut fake = trust_store(&[("r.crt", &a), ("u.crt", &unrelated)]);
+    assert_eq!(links(&fake)[&format!("{}.1", subject_hash(&unrelated))].as_os_str(), "u.pem");
+    let before = links(&fake);
+    let input = present_r(&mut fake, &b);
+    fake.fail.borrow_mut().push("/usr/sbin/update-ca-certificates");
+    assert_eq!(trust_ensure(&fake, &input).expect_err("the update fails").code, "trust.ensure_failed");
+    assert_eq!(links(&fake), before, "the removed links are back as they were");
+    assert!(looked_up(&fake, &unrelated), "the sibling behind the restored `.0` still verifies");
+    fake.fail.borrow_mut().clear();
+    assert_eq!(trust_ensure(&fake, &input), Ok(1));
+    assert!(looked_up(&fake, &b) && !looked_up(&fake, &a) && looked_up(&fake, &unrelated));
+    assert_eq!(links(&fake)["u.pem"], before["u.pem"]);
+    assert_eq!(trust_ensure(&fake, &input), Ok(0));
+}
+
+#[test]
+fn trust_ensure_leaves_another_rotated_source_alone() {
+    let (a, b, first, second) = (pem("ROOTA"), pem("ROOTB"), pem("OTHERA"), pem("OTHERB"));
+    let mut fake = trust_store(&[("r.crt", &a), ("s.crt", &first)]);
+    // Review counterexample: another source rotated independently under its own name; its stale links are not this order's.
+    fake.write("/usr/local/share/ca-certificates/s.crt", &second);
+    assert_eq!(fake.run(60, &strings(&["/usr/sbin/update-ca-certificates"])), Ok(String::new()));
+    let (stale, inode) = (format!("{}.0", subject_hash(&first)), link_inode(&fake, "s.pem"));
+    let before = links(&fake);
+    let input = present_r(&mut fake, &b);
+    fake.fail.borrow_mut().push("/usr/sbin/update-ca-certificates");
+    assert_eq!(trust_ensure(&fake, &input).expect_err("the update fails").code, "trust.ensure_failed");
+    assert_eq!(links(&fake), before);
+    assert_eq!(links(&fake)[&stale].as_os_str(), "s.pem", "the other source's stale hash link stays");
+    fake.fail.borrow_mut().clear();
+    assert_eq!(trust_ensure(&fake, &input), Ok(1));
+    assert_eq!(link_inode(&fake, "s.pem"), inode, "the other source's name link is never removed");
+    assert_eq!(fake.read("/usr/local/share/ca-certificates/s.crt"), second);
+    assert!(looked_up(&fake, &b) && !looked_up(&fake, &a));
+}
+
+#[test]
+fn trust_ensure_repairs_mode_and_bundle_drift_without_unlinking_a_working_name_link() {
+    let b = pem("ROOTB");
+    let mut fake = trust_store(&[]);
+    let input = present_r(&mut fake, &b);
+    assert_eq!(trust_ensure(&fake, &input), Ok(1));
+    let inode = link_inode(&fake, "r.pem");
+    fs::set_permissions(fake.path("/usr/local/share/ca-certificates/r.crt"), fs::Permissions::from_mode(0o600)).expect("mode");
+    assert_eq!(trust_ensure(&fake, &input), Ok(1), "a mode drift is a change");
+    fs::write(fake.path("/etc/ssl/certs/ca-certificates.crt"), b"").expect("bundle");
+    assert_eq!(trust_ensure(&fake, &input), Ok(1), "a bundle drift is a change");
+    assert_eq!(link_inode(&fake, "r.pem"), inode);
+    assert_eq!(trust_ensure(&fake, &input), Ok(0));
 }
 
 #[test]
@@ -1050,7 +1204,10 @@ fn trust_ensure_counts_only_a_conclusive_answer_from_the_named_bundle() {
     // Review counterexample 3: the bundle lost the CA while its hash link stays; only the named bundle counts.
     fs::write(fake.path("/etc/ssl/certs/ca-certificates.crt"), b"").expect("bundle");
     assert_eq!(trust_ensure(&fake, &present), Ok(1), "a bundle without the CA is not trust");
-    assert!(fake.ran.borrow().iter().filter(|argv| argv.contains(&"verify".to_owned())).all(|argv| argv.contains(&"-no-CApath".to_owned()) && argv.contains(&"-no-CAstore".to_owned())));
+    // Each verify reads one named store, the bundle or the hash folder, and never openssl's defaults.
+    let has = |argv: &Vec<String>, flag: &str| argv.iter().any(|arg| arg == flag);
+    assert!(fake.ran.borrow().iter().filter(|argv| has(argv, "verify")).all(|argv| has(argv, "-no-CAstore")
+        && ((has(argv, "-no-CApath") && has(argv, "-CAfile")) || (has(argv, "-no-CAfile") && has(argv, "-CApath")))));
     // Review counterexample 2: a verify that times out is no answer, for removal and for its retry.
     fake.fail.borrow_mut().push("verify");
     assert_eq!(trust_ensure(&fake, &absent).expect_err("no answer").code, "trust.ensure_failed");
