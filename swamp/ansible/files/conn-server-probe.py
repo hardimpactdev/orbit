@@ -12,7 +12,6 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 
 
