@@ -73,6 +73,22 @@ describe(ShowDesiredFleetStateRequest::class, function (): void {
             ->and($state->cli->commit)->not->toBe($state->commit);
     });
 
+    it('parses multi-segment asset platform identifiers in desired fleet state responses', function (): void {
+        $body = desired_fleet_state_fixture_body('self-update/available');
+        $body['data']['agent']['assets'][] = [
+            'platform' => 'executor-linux-x86_64',
+            'name' => 'orbit-executor-linux-x86_64',
+            'url' => 'https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11021.0/orbit-executor-linux-x86_64',
+            'sha256' => str_repeat('b', 64),
+        ];
+
+        $state = send_desired_fleet_state($body);
+
+        expect($state)->toBeInstanceOf(DesiredFleetStateResponse::class)
+            ->and($state->toArray())->toBe($body['data'])
+            ->and($state->agent->asset('executor-linux-x86_64')?->name)->toBe('orbit-executor-linux-x86_64');
+    });
+
     it('rejects a desired state it cannot trust', function (Closure $change): void {
         $body = desired_fleet_state_fixture_body('self-update/available');
         $body['data'] = $change($body['data']);

@@ -92,7 +92,7 @@
     health_rounds: 60
     health_delay: 2
     health_seconds: 180
-    # The owner of a Linux Node's `releases` folder.
+    # The owner of a Linux Node's `releases` folder and of every release in it.
     linux_releases_owner: root
     # The TCC prompts that the Conn Server may raise on its start, matched in lower case against the prompt's texts.
     tcc_expected: [removable volume, network volume, documents folder, desktop folder, downloads folder, local network, files on]

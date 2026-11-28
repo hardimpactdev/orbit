@@ -25,20 +25,22 @@ final class DesiredAgentData extends Data
         public array $assets,
     ) {}
 
-    /** The agent build that this Gateway release delivers; only artifacts with a release URL can be pulled. */
+    /** The agent build that this Gateway release delivers; only `orbit-agent` platform artifacts with a release URL can be pulled. */
     public static function fromDelivery(AgentDelivery $delivery): self
     {
         $assets = [];
 
         foreach ($delivery->artifacts() as $platform => $artifact) {
-            if (isset($artifact['url'])) {
-                $assets[] = new FleetReleaseAssetData(
-                    platform: $platform,
-                    name: basename($artifact['url']),
-                    url: $artifact['url'],
-                    sha256: $artifact['sha256'],
-                );
+            if (! isset($artifact['url']) || str_starts_with($platform, 'executor-') || preg_match('/\A[a-z0-9]+-[a-z0-9_]+\z/D', $platform) !== 1) {
+                continue;
             }
+
+            $assets[] = new FleetReleaseAssetData(
+                platform: $platform,
+                name: basename($artifact['url']),
+                url: $artifact['url'],
+                sha256: $artifact['sha256'],
+            );
         }
 
         return new self($delivery->version(), $delivery->commit(), $assets);
