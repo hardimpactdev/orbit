@@ -78,7 +78,7 @@ final readonly class NativeRouteUpdateInput
         unset($metadata['workloads']);
 
         // The VPN Nodes' records and catalog as rendered now: the engine's guarded DNS step writes only over these bytes, the catalog
-        // also in Swamp's or the canonical serialization of the same state (RouteDestroyEngineFlow::guardedDns).
+        // also in Swamp's or the canonical serialization of the same state (RouteWithdrawalSteps).
         $dnsNodes = array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['dns']));
         $guards = $dnsNodes === [] || ! RouteFileGuards::wanted('route.update') ? [] : array_map(
             static fn (array $guard): array => array_intersect_key($guard, array_flip(['records', 'catalog', 'catalog_file', 'catalog_swamp'])), app(RouteFileGuards::class)->capture($dnsNodes));

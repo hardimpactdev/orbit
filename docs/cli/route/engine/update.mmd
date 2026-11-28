@@ -58,9 +58,9 @@ sequenceDiagram
       %%> TLS handshake over the WireGuard address, trusting only the Orbit root, as route.create's probe
       opt domain outside the TLD
         EN->>V: Read records and catalog<br/>file.read · dnsread-i-file
-        %%> route.destroy's DNS steps (RouteDestroyEngineFlow::dnsSteps), with the guard: both files read, digest and type, never content
+        %%> route.destroy's withdrawal composition (RouteWithdrawalSteps over a DNS-only RouteWithdrawal), with route.update's guard: both files read, digest and type, never content
         Note over EN: Guard both DNS files<br/>Gateway step · dnsguard-i
-        %%> Before either file changes: each must be a link, or a plain file holding the admitted state (the rendered bytes, or the catalog in Swamp's serialization of the render or the canonical one) or the desired bytes as rendered; anything else, at either path, refuses `owned_revision_conflict` and leaves both
+        %%> RouteWithdrawalSteps::dnsGuard, before either file changes: each must be a link, or a plain file holding the admitted state (the rendered bytes, or the catalog in Swamp's serialization of the render or the canonical one) or the desired state (the rendered bytes, or the catalog in its canonical bytes, which is kept as it is); anything else, at either path, refuses `owned_revision_conflict` and leaves both
         EN->>V: Move the DNS answers<br/>config.apply · dns-i
         %%> A link the read found is removed first, never followed (file.ensure absent · dnsunlink-i-file); then both files under the DNS lock, each guarded by its read's digest, `dnsmasq --test`, and dnsmasq and the private DNS listener restart on every run; a failed check or restart puts back the files config.apply replaced, but not a link removed before it
         V-->>EN: Files and restart<br/>applied
