@@ -1123,7 +1123,7 @@ fn acl_ensure_path_scope_sets_one_entry_on_one_path_and_repeats_with_zero() {
     let fake = Fake::new();
     let paths = app_tree(&fake);
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r-x"});
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 1, skipped_mounts: 0, skipped_hard_links: 0 }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 1, ..Acl::default() }));
     assert_eq!(listed(&fake, "/srv/app", acl::ACCESS), Some(vec![(1, NONE, 7), (2, WEB, 5), (4, NONE, 5), (0x10, NONE, 5), (0x20, NONE, 5)]));
     assert!(paths[1..].iter().all(|path| listed(&fake, path, acl::ACCESS).is_none()), "nothing below the path changes");
     assert_eq!(changes(acl_ensure(&fake, &input)), 0);
@@ -1166,7 +1166,7 @@ fn acl_ensure_tree_converges_one_entry_on_every_folder_and_file() {
     let fake = Fake::new();
     let paths = app_tree(&fake);
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"});
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 6, skipped_mounts: 0, skipped_hard_links: 0 }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 6, ..Acl::default() }));
     for path in &paths {
         let search = !["/srv/app/top.txt", "/srv/app/a/b/file"].contains(path);
         assert_eq!(listed(&fake, path, acl::ACCESS).expect("acl")[1], (2, WEB, if search { 5 } else { 4 }), "{path}");
@@ -1300,12 +1300,112 @@ fn acl_ensure_tree_leaves_hard_linked_files_and_keeps_raw_names() {
     fs::write(&raw, "x").expect("non-UTF-8 name");
     fs::write(fake.path("/srv/app/back\\slash"), "x").expect("backslash name");
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r--", "scope": "tree"});
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 8, skipped_mounts: 0, skipped_hard_links: 1 }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 8, skipped_hard_links: 1, skipped: vec![Skipped { path: "/srv/app/shared".to_owned(), reason: Reason::HardLink }], ..Acl::default() }));
     assert!(listed(&fake, "/outside/shared", acl::ACCESS).is_none(), "a file with a name outside the tree is left as it is");
     let file = fs::File::open(&raw).expect("open");
     assert!(acl::read_xattr(std::os::fd::AsFd::as_fd(&file), acl::ACCESS).expect("read").is_some());
     assert!(listed(&fake, "/srv/app/back\\slash", acl::ACCESS).is_some());
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 0, skipped_mounts: 0, skipped_hard_links: 1 }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 0, skipped_hard_links: 1, skipped: vec![Skipped { path: "/srv/app/shared".to_owned(), reason: Reason::HardLink }], ..Acl::default() }));
+}
+
+#[test]
+fn acl_ensure_tree_keep_mask_records_an_entry_a_restrictive_mask_cuts_as_setfacl_n_does() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    fs::write(fake.path("/srv/app/secret"), "s").expect("file");
+    fs::set_permissions(fake.path("/srv/app/secret"), fs::Permissions::from_mode(0o600)).expect("mode 0600");
+    let narrow = [(1, NONE, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 5), (0x20, NONE, 5)];
+    put(&fake, "/srv/app/a", acl::ACCESS, &narrow);
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "rwX", "scope": "tree", "mask": "keep"});
+    assert_eq!(changes(acl_ensure(&fake, &input)), 7);
+    // `setfacl -n` records `rw-` and gives a list without a mask the group's bits: a 0600 file leaves the entry `---`.
+    assert_eq!(listed(&fake, "/srv/app/secret", acl::ACCESS), Some(vec![(1, NONE, 6), (2, WEB, 6), (4, NONE, 0), (0x10, NONE, 0), (0x20, NONE, 0)]));
+    assert_eq!(mode_of(&fake, "/srv/app/secret"), 0o600);
+    assert_eq!(listed(&fake, "/srv/app/a", acl::ACCESS), Some(vec![(1, NONE, 7), (2, WEB, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 5), (0x20, NONE, 5)]), "the mask stays");
+    assert_eq!(listed(&fake, "/srv/app/top.txt", acl::ACCESS), Some(vec![(1, NONE, 6), (2, WEB, 6), (4, NONE, 4), (0x10, NONE, 4), (0x20, NONE, 4)]));
+    assert_eq!(changes(acl_ensure(&fake, &input)), 0, "a cut entry is converged");
+}
+
+#[test]
+fn acl_ensure_default_entries_set_the_default_mask_as_setfacl_does() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    for folder in ["/srv/app", "/srv/app/a"] {
+        fs::set_permissions(fake.path(folder), fs::Permissions::from_mode(0o750)).expect("mode");
+        put(&fake, folder, acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 7), (0x20, NONE, 0)]);
+    }
+    // `setfacl -d -m` starts a default list from the owner, group and other entries, and its mask is the union.
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "rwx", "default": true, "scope": "tree", "mask": "recalculate"});
+    put(&fake, "/srv/app/a", acl::DEFAULT, &[(1, NONE, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 0), (0x20, NONE, 0)]);
+    assert_eq!(changes(acl_ensure(&fake, &input)), 3);
+    assert_eq!(listed(&fake, "/srv/app", acl::DEFAULT), Some(vec![(1, NONE, 7), (2, WEB, 7), (4, NONE, 5), (0x10, NONE, 7), (0x20, NONE, 0)]));
+    assert_eq!(listed(&fake, "/srv/app/a", acl::DEFAULT), Some(vec![(1, NONE, 7), (2, WEB, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 7), (0x20, NONE, 0)]), "a cut mask is recalculated");
+    assert_eq!(changes(acl_ensure(&fake, &input)), 0);
+    // With `-n` a new default list takes the group's bits as its mask.
+    fs::create_dir(fake.path("/srv/c")).expect("folder");
+    fs::set_permissions(fake.path("/srv/c"), fs::Permissions::from_mode(0o750)).expect("mode");
+    assert_eq!(changes(acl_ensure(&fake, &json!({"path": "/srv/c", "user": "web", "perms": "rwx", "default": true, "mask": "keep"}))), 1);
+    assert_eq!(listed(&fake, "/srv/c", acl::DEFAULT), Some(vec![(1, NONE, 7), (2, WEB, 7), (4, NONE, 5), (0x10, NONE, 5), (0x20, NONE, 0)]));
+}
+
+#[test]
+fn acl_ensure_recalculated_mask_never_refuses_a_passage() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    put(&fake, "/srv/app", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 7), (4, NONE, 4), (0x10, NONE, 4), (0x20, NONE, 5)]);
+    let passage = json!({"path": "/srv/app", "user": "web", "perms": "--x"});
+    assert_eq!(acl_ensure(&fake, &passage).expect_err("would widen").code, "acl.ensure_failed");
+    // `setfacl -m u:web:--x` recalculates the mask from every group-class entry and accepts the change.
+    let passage = json!({"path": "/srv/app", "user": "web", "perms": "--x", "mask": "recalculate"});
+    assert_eq!(changes(acl_ensure(&fake, &passage)), 1);
+    assert_eq!(listed(&fake, "/srv/app", acl::ACCESS), Some(vec![(1, NONE, 7), (2, WEB, 1), (2, OTHER_USER, 7), (4, NONE, 4), (0x10, NONE, 7), (0x20, NONE, 5)]));
+    assert_eq!(mode_of(&fake, "/srv/app"), 0o775, "the group bits show the mask; owner and other stay");
+    assert_eq!(changes(acl_ensure(&fake, &passage)), 0);
+}
+
+#[test]
+fn acl_ensure_tree_reports_each_skip_by_reason_and_walks_hard_links_and_special_files_when_asked() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    fs::create_dir_all(fake.path("/outside")).expect("outside");
+    fs::write(fake.path("/outside/shared"), "s").expect("shared");
+    fs::hard_link(fake.path("/outside/shared"), fake.path("/srv/app/shared")).expect("hard link");
+    assert!(std::process::Command::new("mkfifo").arg(fake.path("/srv/app/a/pipe")).status().expect("mkfifo").success());
+    std::os::unix::fs::symlink(fake.path("/outside"), fake.path("/srv/app/to-folder")).expect("link");
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"});
+    let skipped = |path: &str, reason| Skipped { path: path.to_owned(), reason };
+    let held = acl_ensure(&fake, &input).expect("applied");
+    assert_eq!((held.changes, held.skipped_hard_links, held.skipped_special_files, held.skipped_links), (6, 1, 1, 1));
+    assert_eq!(held.skipped, vec![skipped("/srv/app/a/pipe", Reason::SpecialFile), skipped("/srv/app/shared", Reason::HardLink), skipped("/srv/app/to-folder", Reason::Link)]);
+    let output: serde_json::Value = serde_json::from_str(&serde_json::to_string(&held).expect("json")).expect("parse");
+    assert_eq!(output["skipped"][1], json!({"path": "/srv/app/shared", "reason": "hard_link"}));
+    // As `setfacl -R -P` does: hard links and special files change, a link is still never followed.
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "walk": {"hard_links": true, "special_files": true}});
+    let held = acl_ensure(&fake, &input).expect("applied");
+    assert_eq!((held.changes, held.skipped_links, held.skipped.len()), (2, 1, 1));
+    assert_eq!(listed(&fake, "/outside/shared", acl::ACCESS).expect("acl")[1], (2, WEB, 4));
+    let pipe = raw(&fake, "/srv/app/a/pipe");
+    assert_eq!((u16::from_le_bytes([pipe[12], pipe[13]]), u32::from_le_bytes([pipe[16], pipe[17], pipe[18], pipe[19]])), (2, WEB));
+    assert!(listed(&fake, "/outside", acl::ACCESS).is_none(), "the link is not followed");
+    assert_eq!(acl_ensure(&fake, &input).expect("applied").changes, 0);
+    let path_scope = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "walk": {"hard_links": true}});
+    assert_eq!(acl_ensure(&fake, &path_scope).expect_err("tree only").code, "host.input_invalid");
+}
+
+#[test]
+fn acl_ensure_owner_guard_leaves_and_reports_foreign_paths_but_walks_their_folders() {
+    let fake = Fake::new();
+    let paths = app_tree(&fake);
+    // Every path belongs to the test's user: `other` owns none of them, `app` all of them.
+    let foreign = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "owner": "other"});
+    let before = snapshot(&fake, &paths);
+    let held = acl_ensure(&fake, &foreign).expect("applied");
+    assert_eq!((held.changes, held.skipped_foreign_owner), (0, 6), "the walk enters a foreign folder");
+    assert_eq!(held.skipped[0], Skipped { path: "/srv/app".to_owned(), reason: Reason::ForeignOwner });
+    assert_eq!(snapshot(&fake, &paths), before);
+    let own = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "owner": "app"});
+    assert_eq!(acl_ensure(&fake, &own), Ok(Acl { changes: 6, ..Acl::default() }));
+    assert_eq!(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "owner": "ghost"})).expect_err("no such owner").code, "acl.ensure_failed");
 }
 
 #[test]

@@ -57,6 +57,42 @@ struct Input {
     /// The one path, or the folder tree below it too.
     #[serde(default)]
     scope: Scope,
+    /// How a changed list's mask is set.
+    #[serde(default)]
+    mask: MaskRule,
+    /// What else the tree walk changes; only with the tree scope.
+    #[serde(default)]
+    walk: Walk,
+    /// The user every changed path must belong to: a path of another owner is left as it is and reported, as `setfacl`
+    /// run as that user fails on it. Without it, every path changes.
+    #[serde(default)]
+    owner: Option<String>,
+}
+
+/// What a tree walk changes beyond folders and plain files with one name. A symbolic link is never followed or changed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Walk {
+    /// Plain files with more than one name, as `setfacl -R` changes them.
+    #[serde(default)]
+    hard_links: bool,
+    /// FIFOs, sockets and device nodes, which take an access entry as `setfacl -R` gives it.
+    #[serde(default)]
+    special_files: bool,
+}
+
+/// How the mask of a changed list is set; owner and other entries never change.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MaskRule {
+    /// Widened by the bits the entry needs, so it takes effect. For one path, only where no other entry holds a bit the
+    /// mask cut.
+    #[default]
+    Widen,
+    /// Left as it is, as `setfacl -n` leaves it; a list without one gets the owning group's bits, so the entry can be cut.
+    Keep,
+    /// The union of every group-class entry, as `setfacl -m` without `-n` sets it; it may narrow or widen.
+    Recalculate,
 }
 
 /// What the entry is converged on.
@@ -70,8 +106,11 @@ enum Scope {
     Tree,
 }
 
-/// What an order changed and what its walk left out.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+/// The most skipped paths an answer names; the counts cover every one.
+const NAMED: usize = 32;
+
+/// What an order changed and what its walk left out, by reason. A caller that needs every path compares the counts to `0`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Acl {
     /// Paths whose list changed; `0` on a repeat.
     pub changes: u32,
@@ -79,6 +118,56 @@ pub struct Acl {
     pub skipped_mounts: u32,
     /// Plain files with more than one name, which may be outside the tree, that the walk left as they were.
     pub skipped_hard_links: u32,
+    /// Symbolic links below the root, never followed or changed.
+    pub skipped_links: u32,
+    /// FIFOs, sockets and device nodes below the root that an access entry left as they were.
+    pub skipped_special_files: u32,
+    /// Paths of another owner than `owner`, left as they were; a folder's contents are still walked.
+    pub skipped_foreign_owner: u32,
+    /// The first skipped paths, in walk order, each with its reason.
+    pub skipped: Vec<Skipped>,
+}
+
+/// One path the walk left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    /// The path, with any bytes that are not UTF-8 replaced.
+    pub path: String,
+    /// Why it was left out.
+    pub reason: Reason,
+}
+
+/// Why a path was left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Reason {
+    /// On another mount than the root.
+    Mount,
+    /// A plain file with more than one name.
+    HardLink,
+    /// A symbolic link.
+    Link,
+    /// A FIFO, socket or device node.
+    SpecialFile,
+    /// Not owned by `owner`.
+    ForeignOwner,
+}
+
+impl Acl {
+    fn skip(&mut self, reason: Reason, path: &std::path::Path) {
+        let count = match reason {
+            Reason::Mount => &mut self.skipped_mounts,
+            Reason::HardLink => &mut self.skipped_hard_links,
+            Reason::Link => &mut self.skipped_links,
+            Reason::SpecialFile => &mut self.skipped_special_files,
+            Reason::ForeignOwner => &mut self.skipped_foreign_owner,
+        };
+        *count = count.saturating_add(1);
+        if self.skipped.len() < NAMED {
+            self.skipped.push(Skipped { path: path.to_string_lossy().into_owned(), reason });
+        }
+    }
 }
 
 /// One list: `(tag, id, perm)` entries, sorted by tag and id as the kernel requires.
@@ -135,6 +224,11 @@ impl List {
         self.get(MASK, UNDEFINED)
     }
 
+    /// The union of every group-class entry, the mask `setfacl` calculates.
+    fn union(&self) -> u16 {
+        self.0.iter().filter(|(tag, _, _)| [GROUP_OBJ, USER, GROUP].contains(tag)).fold(0, |held, (_, _, perm)| held | perm)
+    }
+
     /// Whether `subject` holds exactly `want`, also after the mask.
     fn holds(&self, subject: (u16, u32), want: u16) -> bool {
         self.get(subject.0, subject.1).is_some_and(|perm| perm == want && self.mask().is_none_or(|mask| perm & mask == want))
@@ -153,6 +247,10 @@ struct Run<'a, S: System> {
     perms: &'a str,
     default: bool,
     tree: bool,
+    mask: MaskRule,
+    walk: Walk,
+    /// The uid every changed path must have.
+    owner: Option<u32>,
     /// The root's file system and mount; the walk never leaves them.
     device: u64,
     mount: u64,
@@ -184,8 +282,11 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     let ((Some(name), None) | (None, Some(name))) = (&input.user, &input.group) else {
         return Err(invalid("acl subject"));
     };
-    if !absolute(&input.path) || !NAME.is_match(name) || !PERMS.is_match(&input.perms) {
+    if !absolute(&input.path) || !NAME.is_match(name) || !PERMS.is_match(&input.perms) || input.owner.as_deref().is_some_and(|owner| !NAME.is_match(owner)) {
         return Err(invalid("acl"));
+    }
+    if input.scope == Scope::Path && input.walk != Walk::default() {
+        return Err(invalid("acl walk options without the tree scope"));
     }
     let failed = |detail: String| Failure::new("acl.ensure_failed", detail);
     let tree = input.scope == Scope::Tree;
@@ -207,8 +308,22 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     }
     // The subject is resolved only once there is a path its entry applies to.
     let subject = if input.user.is_some() { (USER, system.user(name).map_err(failed)?) } else { (GROUP, system.group(name).map_err(failed)?) };
+    let owner = input.owner.as_deref().map(|owner| system.user(owner)).transpose().map_err(failed)?;
     let mount = mount_of(&fd, c"").map_err(|error| failed(format!("{}: {error}", input.path)))?;
-    let mut run = Run { system, subject, perms: &input.perms, default: input.default, tree, device: stat.st_dev, mount, changed: Vec::new(), acl: Acl::default() };
+    let mut run = Run {
+        system,
+        subject,
+        perms: &input.perms,
+        default: input.default,
+        tree,
+        mask: input.mask,
+        walk: input.walk,
+        owner,
+        device: stat.st_dev,
+        mount,
+        changed: Vec::new(),
+        acl: Acl::default(),
+    };
     let root = PathBuf::from(&input.path);
     let result = if kind.is_dir() { run.folder(&fd, &stat, &root) } else { run.path(&fd, &stat, &root) };
     match result {
@@ -306,22 +421,30 @@ impl<S: System> Run<'_, S> {
             let shown = |error: &dyn std::fmt::Display| format!("{}: {error}", named.display());
             let stat = rustix::fs::statat(fd, child.as_c_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(|error| shown(&error))?;
             let kind = FileType::from_raw_mode(stat.st_mode);
-            // Folders always; plain files for an access entry; links and every other type never.
-            let applies = kind.is_dir() || (kind.is_file() && !self.default);
-            if !applies {
+            // A link is never followed or changed.
+            if kind == FileType::Symlink {
+                self.acl.skip(Reason::Link, &named);
+                continue;
+            }
+            // Folders always; plain files, and FIFOs, sockets and devices when asked, for an access entry only.
+            if !kind.is_dir() && self.default {
+                continue;
+            }
+            if !kind.is_dir() && !kind.is_file() && !self.walk.special_files {
+                self.acl.skip(Reason::SpecialFile, &named);
                 continue;
             }
             // A mount point, also a bind mount from the same file system, is not entered or changed.
             if stat.st_dev != self.device || mount_of(fd, child.as_c_str()).map_err(|error| shown(&error))? != self.mount {
-                self.acl.skipped_mounts += 1;
+                self.acl.skip(Reason::Mount, &named);
                 continue;
             }
             if kind.is_dir() {
                 let below = open(fd, OsStr::from_bytes(child.to_bytes()), &stat, Open::List).map_err(|error| shown(&error))?;
                 self.folder(&below, &stat, &named)?;
             } else {
-                if stat.st_nlink > 1 {
-                    self.acl.skipped_hard_links += 1;
+                if kind.is_file() && stat.st_nlink > 1 && !self.walk.hard_links {
+                    self.acl.skip(Reason::HardLink, &named);
                     continue;
                 }
                 let file = open(fd, OsStr::from_bytes(child.to_bytes()), &stat, Open::Path).map_err(|error| shown(&error))?;
@@ -338,6 +461,10 @@ impl<S: System> Run<'_, S> {
         if self.default && !folder {
             return Ok(());
         }
+        if self.owner.is_some_and(|owner| owner != stat.st_uid) {
+            self.acl.skip(Reason::ForeignOwner, name);
+            return Ok(());
+        }
         let mode = stat.st_mode;
         let want = bits(self.perms, mode);
         let attribute = if self.default { DEFAULT } else { ACCESS };
@@ -351,25 +478,34 @@ impl<S: System> Run<'_, S> {
             // other, and the group-class bits as the mask), so every other subject keeps what new files inherit.
             (None, true) => {
                 let base = |tag: u16| access_list.get(tag, UNDEFINED).ok_or_else(|| shown(&"no owner, group or other entry"));
+                // `setfacl` starts it from the owner, group and other entries alone, and sets the mask by its own rule.
                 let group = base(GROUP_OBJ)?;
-                List(vec![(USER_OBJ, UNDEFINED, base(USER_OBJ)?), (GROUP_OBJ, UNDEFINED, group), (MASK, UNDEFINED, access_list.mask().unwrap_or(group)), (OTHER, UNDEFINED, base(OTHER)?)])
+                let mut seed = List(vec![(USER_OBJ, UNDEFINED, base(USER_OBJ)?), (GROUP_OBJ, UNDEFINED, group), (OTHER, UNDEFINED, base(OTHER)?)]);
+                if self.mask == MaskRule::Widen {
+                    seed.set(MASK, UNDEFINED, access_list.mask().unwrap_or(group));
+                }
+                seed
             }
         };
-        if list.holds(self.subject, want) {
-            return Ok(());
-        }
-        // The mask is shared by every group-class entry and is written explicitly. It only widens, by the bits this entry
-        // needs. For one path it widens only where no other entry holds a bit the mask cut; a tree grant may widen it so the
-        // entry takes effect, as `setfacl -R -m` does. Owner and other entries never change.
-        let others = list.others(self.subject);
-        let current = list.mask().unwrap_or_else(|| others.iter().fold(0, |held, (_, _, perm)| held | perm));
-        let widened = current | want;
-        if !self.tree && list.mask().is_some() && others.iter().any(|(_, _, perm)| perm & current != perm & widened) {
-            return Err(shown(&"the mask would widen another entry's permissions"));
-        }
-        let mut wanted = list;
-        wanted.set(self.subject.0, self.subject.1, want);
-        wanted.set(MASK, UNDEFINED, widened);
+        let wanted = match self.mask {
+            MaskRule::Widen => {
+                if list.holds(self.subject, want) {
+                    return Ok(());
+                }
+                self.widened(&list, want).map_err(|error| shown(&error))?
+            }
+            MaskRule::Keep | MaskRule::Recalculate => {
+                let mut wanted = list.clone();
+                wanted.set(self.subject.0, self.subject.1, want);
+                let group = wanted.get(GROUP_OBJ, UNDEFINED).ok_or_else(|| shown(&"no group entry"))?;
+                let mask = if self.mask == MaskRule::Keep { wanted.mask().unwrap_or(group) } else { wanted.union() };
+                wanted.set(MASK, UNDEFINED, mask);
+                if wanted == list {
+                    return Ok(());
+                }
+                wanted
+            }
+        };
         let fd = fd.try_clone().map_err(|error| shown(&error))?;
         self.changed.push(Changed { fd, attribute, prior, mode });
         let fd = &self.changed.last().expect("just pushed").fd;
@@ -381,6 +517,22 @@ impl<S: System> Run<'_, S> {
             return Err(shown(&"read-back"));
         }
         Ok(())
+    }
+
+    /// `list` with the entry set and the mask widened, which is shared by every group-class entry and written explicitly. It
+    /// only widens, by the bits this entry needs. For one path it widens only where no other entry holds a bit the mask cut;
+    /// a tree grant may widen it so the entry takes effect, as `setfacl -R -m` does.
+    fn widened(&self, list: &List, want: u16) -> Result<List, &'static str> {
+        let others = list.others(self.subject);
+        let current = list.mask().unwrap_or_else(|| others.iter().fold(0, |held, (_, _, perm)| held | perm));
+        let widened = current | want;
+        if !self.tree && list.mask().is_some() && others.iter().any(|(_, _, perm)| perm & current != perm & widened) {
+            return Err("the mask would widen another entry's permissions");
+        }
+        let mut wanted = list.clone();
+        wanted.set(self.subject.0, self.subject.1, want);
+        wanted.set(MASK, UNDEFINED, widened);
+        Ok(wanted)
     }
 
     /// Puts every changed path back to its prior bytes and mode, last first, and answers the failure's detail.

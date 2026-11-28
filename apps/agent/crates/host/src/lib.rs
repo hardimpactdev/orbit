@@ -49,7 +49,7 @@ use serde::Deserialize;
 
 pub use account::{account_read, Account};
 pub use account_ensure::account_ensure;
-pub use acl::{acl_ensure, Acl};
+pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
