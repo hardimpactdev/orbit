@@ -1102,10 +1102,10 @@ fn trust_ensure_drops_the_replaced_roots_hash_entry_both_ways() {
     let mut fake = trust_store(&[("mm.crt", &b), ("r.crt", &a)]);
     fake.write("/usr/local/share/ca-certificates/r.crt", &b);
     fs::set_permissions(fake.path("/usr/local/share/ca-certificates/r.crt"), fs::Permissions::from_mode(0o644)).expect("mode");
-    assert!(!entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &a).is_empty());
+    assert_eq!(entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &a).len(), 1, "the old entry before the order");
     let to_b = present_r(&mut fake, &b);
     assert_eq!(trust_ensure(&fake, &to_b), Ok(1), "a stale entry is a repair");
-    assert!(entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &a).is_empty());
+    assert_eq!(entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &a), Vec::<String>::new());
     assert_eq!(trust_ensure(&fake, &to_b), Ok(0));
 }
 
