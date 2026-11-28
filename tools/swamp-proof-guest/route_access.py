@@ -74,7 +74,8 @@ class AccessLane(RouteLane):
         path = '/home/orbit/' + label
         self.guest(self.node, 'sh', '-c', 'test ! -e "$1"', 'sh', path)
         self.guest(self.node, 'runuser', '-u', 'orbit', '--', 'sh', '-eu', '-c', 'mkdir "$1"; tar xzf /run/orbit-proof-access.tgz -C "$1"', 'sh', path, timeout=120)
-        instance = int(self.helper('host-route-instance', self.host_project, self.node_id, label, path)['instance'])
+        branch, commit = (self.guest(self.node, 'runuser', '-u', 'orbit', '--', 'git', '-C', path, 'rev-parse', *flag, 'HEAD') for flag in (['--abbrev-ref'], []))
+        instance = int(self.helper('host-route-instance', self.host_project, self.node_id, label, path, branch, commit)['instance'])
         self.hosts[name] = {'instance': instance, 'label': label, 'path': path}
         paths = int(self.guest(self.node, 'sh', '-c', 'find "$1" | wc -l', 'sh', path))
         before_acl = self.acl(path)
