@@ -72,7 +72,10 @@ function catalog(
                 maps[2][key],
                 maps.slice(3).map((row) => row[key]),
             );
-            if (value !== undefined) result[key] = value;
+            // A nested map the merge leaves empty, such as a requester's overrides after its last answer goes, is dropped as the
+            // Gateway's render omits it: an empty map answers nothing, so DNS answers are unchanged and only the bytes normalise.
+            // A top-level section stays, empty or not.
+            if (value !== undefined && (top || !(object(value) && Object.keys(value).length === 0))) result[key] = value;
         }
         return result;
     }

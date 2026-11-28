@@ -149,3 +149,15 @@ Deno.test("a retired requester answer that both snapshots omit leaves the live c
         "192.168.1.4",
     );
 });
+
+Deno.test("a LAN Route withdrawal drops the requester map it empties, as the Gateway render and merge_dns do", async () => {
+    // The fixture is merge_dns's output for the same withdrawal: both writers must leave the same canonical catalog.
+    const fixture = JSON.parse(await Deno.readTextFile(new URL("../../../../../../apps/gateway/tests/Fixtures/PrivateDns/swamp-lan-withdrawal-catalog.json", import.meta.url)));
+    const records = "# Managed by Orbit.\nhost-record=lan.example,10.44.0.7\nhost-record=other.example,10.44.0.8\n";
+    const before = { records, catalog: JSON.stringify({ records: { "lan.example": "10.44.0.7" }, overrides: { "10.44.0.9": { "lan.example": "192.168.1.7" } } }) };
+    const after = { records: "# Managed by Orbit.\nhost-record=other.example,10.44.0.8\n", catalog: JSON.stringify({ records: {}, overrides: { "10.44.0.9": {} } }) };
+    const written = JSON.parse(mergeDns(before, after, { records, catalog: fixture.live_before }).catalog);
+
+    assertEquals(written.overrides, {});
+    assertEquals(written, JSON.parse(fixture.written));
+});

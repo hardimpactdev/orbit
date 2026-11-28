@@ -45,3 +45,13 @@ it('guards the first DNS write of route.create, route.update, route.destroy and 
         ->and($catalogGuard(app(RouteDestroyEngineFlow::class)->input($destroy, 'dns-0', $run(51))))->toBe($canonical)
         ->and($catalogGuard(app(RouteUpdateEngineFlow::class)->input($update, 'dns-0', $run($update->id))))->toBe($canonical);
 });
+
+it('matches the catalog a Swamp LAN-Route withdrawal writes to the Gateway render by the canonical digest the guard sends', function (): void {
+    // merge_dns's output once it drops the requester map the withdrawal empties (`"overrides":{}`), beside the Gateway's render.
+    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-lan-withdrawal-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
+
+    expect(hash('sha256', $fixture['written']))->not->toBe(hash('sha256', $fixture['gateway_render']))
+        ->and(RouteFileGuards::catalogDigest($fixture['written']))->toBe(RouteFileGuards::catalogDigest($fixture['gateway_render']))
+        ->and(RouteFileGuards::catalogDigest(str_replace('"overrides":{}', '"overrides":{"10.44.0.9":{}}', $fixture['written'])))
+        ->not->toBe(RouteFileGuards::catalogDigest($fixture['gateway_render']));
+});

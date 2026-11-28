@@ -204,7 +204,10 @@ def _catalog(before, after, current, alternatives, top=False):
                 continue
             value = _catalog(maps[0].get(key, MISSING), maps[1].get(key, MISSING), maps[2].get(key, MISSING),
                              [row.get(key, MISSING) for row in maps[3:]])
-            if value is not MISSING:
+            # A nested map the merge leaves empty, such as a requester's overrides after its last answer goes, is dropped as the
+            # Gateway's render omits it: an empty map answers nothing, so DNS answers are unchanged and only the bytes normalise.
+            # A top-level section stays, empty or not.
+            if value is not MISSING and (top or value != {}):
                 result[key] = value
         return result
     def leaf(value):
