@@ -9,6 +9,8 @@ use serde_json::json;
 
 use super::*;
 
+mod json;
+
 /// What a command answers: its exit code, `None` for a signal, and its output bytes.
 type Answer = (Option<i32>, Vec<u8>);
 

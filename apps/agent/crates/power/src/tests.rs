@@ -312,6 +312,7 @@ impl orbit_executor_core::executor::Run for Runner {
             | orbit_executor_core::action::Action::ScheduleEnsureTimer
             | orbit_executor_core::action::Action::FileEnsure
             | orbit_executor_core::action::Action::DotenvEnsure
+            | orbit_executor_core::action::Action::JsonEnsure
             | orbit_executor_core::action::Action::PosixAclEnsure
             | orbit_executor_core::action::Action::CaTrustEnsure
             | orbit_executor_core::action::Action::SystemdUnitEnsure

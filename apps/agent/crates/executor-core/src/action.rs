@@ -94,6 +94,8 @@ pub enum Action {
     FileEnsure,
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
     DotenvEnsure,
+    /// Converge keys of one JSON file, each present with a value or absent (ADR 0271 N3). Its target is the Node.
+    JsonEnsure,
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure,
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
@@ -142,7 +144,7 @@ pub enum TargetKind {
 
 impl Action {
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -174,6 +176,7 @@ impl Action {
         Self::ScheduleEnsureTimer,
         Self::FileEnsure,
         Self::DotenvEnsure,
+        Self::JsonEnsure,
         Self::PosixAclEnsure,
         Self::CaTrustEnsure,
         Self::SystemdUnitEnsure,
@@ -218,6 +221,7 @@ impl Action {
             Self::ProcessEnsureState | Self::ProcessReadInstance | Self::ProcessRestart | Self::ScheduleEnsureTimer => Family::Process,
             Self::FileEnsure
             | Self::DotenvEnsure
+            | Self::JsonEnsure
             | Self::PosixAclEnsure
             | Self::CaTrustEnsure
             | Self::SystemdUnitEnsure
@@ -256,6 +260,7 @@ impl Action {
             | Self::ScheduleEnsureTimer
             | Self::FileEnsure
             | Self::DotenvEnsure
+            | Self::JsonEnsure
             | Self::PosixAclEnsure
             | Self::CaTrustEnsure
             | Self::SystemdUnitEnsure
@@ -309,6 +314,7 @@ impl Action {
                 | Self::ScheduleEnsureTimer
                 | Self::FileEnsure
                 | Self::DotenvEnsure
+                | Self::JsonEnsure
                 | Self::PosixAclEnsure
                 | Self::CaTrustEnsure
                 | Self::SystemdUnitEnsure
@@ -354,6 +360,7 @@ impl Action {
             Self::ScheduleEnsureTimer => "schedule.ensure_timer",
             Self::FileEnsure => "file.ensure",
             Self::DotenvEnsure => "dotenv.ensure",
+            Self::JsonEnsure => "json.ensure",
             Self::PosixAclEnsure => "posix.acl.ensure",
             Self::CaTrustEnsure => "ca.trust.ensure",
             Self::SystemdUnitEnsure => "systemd.unit.ensure",
@@ -414,6 +421,7 @@ impl FromStr for Action {
             "schedule.ensure_timer" => Ok(Self::ScheduleEnsureTimer),
             "file.ensure" => Ok(Self::FileEnsure),
             "dotenv.ensure" => Ok(Self::DotenvEnsure),
+            "json.ensure" => Ok(Self::JsonEnsure),
             "posix.acl.ensure" => Ok(Self::PosixAclEnsure),
             "ca.trust.ensure" => Ok(Self::CaTrustEnsure),
             "systemd.unit.ensure" => Ok(Self::SystemdUnitEnsure),
@@ -472,7 +480,7 @@ pub enum Family {
     Instance,
     /// A Process's run state and a Schedule's Node timer (ADR 0271).
     Process,
-    /// Host-resource primitives: files, dotenv keys, access lists, trust, units, configuration sets, HTTP probes, file and account reads (ADR 0271 N3).
+    /// Host-resource primitives: files, dotenv and JSON keys, access lists, trust, units, configuration sets, HTTP probes, file and account reads (ADR 0271 N3).
     Host,
     /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read (ADR 0271 N3).
     Git,
@@ -561,6 +569,8 @@ mod tests {
         assert!(Enabled::parse("process\n").expect("valid file").allows(Action::ProcessEnsureState));
         assert!(!Enabled::parse("instance\n").expect("valid file").allows(Action::ProcessEnsureState));
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
+        assert_eq!("json.ensure".parse(), Ok(Action::JsonEnsure));
+        assert!(Enabled::parse("host\n").expect("valid file").allows(Action::JsonEnsure));
         assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));
         assert_eq!("PROOF.NOOP".parse::<Action>(), Err(UnknownActionError));

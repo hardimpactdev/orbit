@@ -5,6 +5,7 @@
 //! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, read only.
 //! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
+//! - [`json_ensure`] (`json.ensure`): keys of one JSON file, each present with a value or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped.
@@ -21,6 +22,7 @@ mod config;
 mod dotenv;
 mod file;
 mod fs;
+mod json;
 mod lock;
 mod probe;
 mod read;
@@ -43,6 +45,7 @@ pub use acl::{acl_ensure, Acl};
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
+pub use json::json_ensure;
 pub use probe::probe;
 pub use read::{file_read, Read};
 pub use trust::trust_ensure;
