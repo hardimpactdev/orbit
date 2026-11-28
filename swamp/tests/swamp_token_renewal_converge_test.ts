@@ -55,3 +55,36 @@ Deno.test("the role add starts token renewal through the same file, and worker r
         assert(!/"ansible\.builtin\.systemd":\{"name":"orbit-swamp-[a-z-]+\.timer"/.test(text), path);
     }
 });
+
+// Instance 2454's nested Gateway, 2026-11-28: token renewal failed with exit 78 because no task wrote ~/.config/swamp/env.sh.
+Deno.test("a fresh Swamp Node gets the serve account's private credential env, and an existing one is kept", async () => {
+    const tasks = read("tasks/swamp-worker-renewal.yml");
+    const names = ["Find the Swamp serve account", "Make the Swamp serve account config folder", "Write the Swamp credential env when missing"];
+    assertEquals(named(tasks, names[0])["ansible.builtin.getent"], { database: "passwd", key: "{{ rt.swamp.user }}" });
+    assert(position(tasks, "Install the Swamp credential env wrapper") < position(tasks, names[2]));
+    const folder = await Deno.makeTempDir();
+    try {
+        const user = Deno.env.get("USER")!;
+        const group = new TextDecoder().decode((await new Deno.Command("id", { args: ["-g"] }).output()).stdout).trim();
+        // The fixture account's home is a temp folder, so the play reads no passwd entry and never touches the real home.
+        const fixture = JSON.parse(JSON.stringify(names.slice(1).map((name) => named(tasks, name)))
+            .replaceAll("ansible_facts.getent_passwd[rt.swamp.user][4]", "fixture_home")
+            .replaceAll("ansible_facts.getent_passwd[rt.swamp.user][2]", "fixture_group"));
+        const home = `${folder}/home`;
+        await Deno.writeTextFile(`${folder}/play.json`, JSON.stringify([{ hosts: "localhost", connection: "local", gather_facts: false,
+            vars: { rt: { swamp: { user } }, fixture_home: home, fixture_group: group }, tasks: fixture }]));
+        const play = async () => {
+            const result = await new Deno.Command("ansible-playbook", { args: ["-i", "localhost,", `${folder}/play.json`],
+                env: { ANSIBLE_NOCOLOR: "1" }, stdout: "piped", stderr: "piped" }).output();
+            assertEquals(result.code, 0, new TextDecoder().decode(result.stdout) + new TextDecoder().decode(result.stderr));
+        };
+        await play();
+        const env = `${home}/.config/swamp/env.sh`;
+        assertEquals(await Deno.readTextFile(env), `export SWAMP_API_KEY_FILE="${home}/.config/swamp/api-key"\n`
+            + "export SWAMP_NO_UPDATE_CHECK=1\nexport SWAMP_NO_TELEMETRY=1\n");
+        assertEquals((await Deno.stat(env)).mode! & 0o777, 0o600);
+        await Deno.writeTextFile(env, "export SWAMP_API_KEY_FILE=/kept\n");
+        await play();
+        assertEquals(await Deno.readTextFile(env), "export SWAMP_API_KEY_FILE=/kept\n");
+    } finally { await Deno.remove(folder, { recursive: true }); }
+});

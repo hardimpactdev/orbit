@@ -35,6 +35,29 @@
     owner: root
     group: root
     mode: '0755'
+# swamp-env refuses to run swamp without ~/.config/swamp/env.sh (exit 78), and nothing else writes it: a fresh Node, such as the
+# nested Gateway of Instance 2454 on 2026-11-28, failed token renewal until it was written by hand. The file names the api-key path
+# and holds no secret. An existing file is left as it is.
+- name: Find the Swamp serve account
+  ansible.builtin.getent: { database: passwd, key: "{{ rt.swamp.user }}" }
+- name: Make the Swamp serve account config folder
+  ansible.builtin.file:
+    path: "{{ ansible_facts.getent_passwd[rt.swamp.user][4] }}/.config/swamp"
+    state: directory
+    owner: "{{ rt.swamp.user }}"
+    group: "{{ ansible_facts.getent_passwd[rt.swamp.user][2] }}"
+- name: Write the Swamp credential env when missing
+  vars: { swamp_config: "{{ ansible_facts.getent_passwd[rt.swamp.user][4] }}/.config/swamp" }
+  ansible.builtin.copy:
+    dest: "{{ swamp_config }}/env.sh"
+    content: |
+      export SWAMP_API_KEY_FILE="{{ swamp_config }}/api-key"
+      export SWAMP_NO_UPDATE_CHECK=1
+      export SWAMP_NO_TELEMETRY=1
+    owner: "{{ rt.swamp.user }}"
+    group: "{{ ansible_facts.getent_passwd[rt.swamp.user][2] }}"
+    mode: '0600'
+    force: false
 - name: Write worker renewal units
   ansible.builtin.copy:
     dest: "/etc/systemd/system/{{ item.name }}"
