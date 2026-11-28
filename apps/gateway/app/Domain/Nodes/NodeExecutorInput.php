@@ -34,12 +34,14 @@ final readonly class NodeExecutorInput
      * (ADR 0271, Actions that predate the rule), so it goes where Route steps run: app-dev and vpn. `incus` holds the Incus primitives (instances, network
      * ACLs, instance devices, storage volumes) and goes where Incus holds the instances: app-dev.
      * `git` holds the Git primitives (one ref fetched, one work tree's branch, one ref compared and set, one work tree read) that
-     * replace the Instance checkout and task sync actions, which run on app-dev only.
+     * replace the Instance checkout and task sync actions, which run on app-dev only. `docker` holds the Docker primitives (one container) and goes where Processes run as host
+     * Docker containers: app-dev.
      *
      * @var array<string, list<string>>
      */
     public const array RoleFamilies = [
         RoleName::AppDev->value => [
+            'docker',
             'firewall',
             'git',
             'host',
@@ -67,6 +69,7 @@ final readonly class NodeExecutorInput
      * @var array<string, string>
      */
     public const array FamilySince = [
+        'docker' => '0.42.0',
         'dns' => '0.18.0',
         'firewall' => '0.16.0',
         'git' => '0.41.0',

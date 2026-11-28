@@ -15,7 +15,7 @@ covers:
 
 ## Where it runs
 
-Node convergence installs the executor on any Linux Node whose roles enable at least one action family: `app-dev` enables `firewall`, `host`, `incus`, `instance`, `power`, `process`, `proof`, and `route`; `vpn` enables `dns` and `host`; `gateway` enables `proof`.
+Node convergence installs the executor on any Linux Node whose roles enable at least one action family: `app-dev` enables `docker`, `firewall`, `host`, `incus`, `instance`, `power`, `process`, `proof`, and `route`; `vpn` enables `dns` and `host`; `gateway` enables `proof`.
 
 | Path | Content |
 | --- | --- |
@@ -132,8 +132,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `discard` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
-| `docker.container.ensure` | One Docker container | Planned | The container branches of the process family |
-| `docker.container.restart` | One Docker container | Planned | The container branches of the process family |
+| `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link: content from a blob or from another plain file on the same host, owner, mode, an optional digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy` and `instance.clear_base` |
 | `file.line.ensure` | One line or one marked block of lines in a file | Planned | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
@@ -195,11 +195,11 @@ The Gateway's `ExecutorOrderSigner::Actions`, as PHP reads it, must name exactly
 
 #### Where a new action goes
 
-Each list of actions holds one entry per line in wire-name order, ending in its separator, so two pull requests that add actions in different places of that order insert separate lines and merge without a conflict. Two additions that sort into the same gap, between the same two neighbours, still conflict; the second to merge places its line beside the first. The enum, `Action::ALL`, the wire name, its parse, the family, the target kind and the four flags all come from the action's one line in the `actions!` table.
+Each list of actions holds one entry per line in wire-name order, ending in its separator, so two pull requests that add actions in different places of that order insert separate lines and merge without a conflict. Two additions that sort into the same gap, between the same two neighbours, still conflict; the second to merge places its line beside the first. The enum, `Action::ALL`, the wire name, its parse, the family, the target kind and the five flags all come from the action's one line in the `actions!` table.
 
 | Place | The one line to insert |
 | --- | --- |
-| The `actions!` table in `apps/agent/crates/executor-core/src/action.rs` | `Variant = "wire.name", Family, Target;` under its doc comment, with its flags after the target: `fenced`, `read_only`, `issues_once`, `at_most_once` |
+| The `actions!` table in `apps/agent/crates/executor-core/src/action.rs` | `Variant = "wire.name", Family, Target;` under its doc comment, with its flags after the target: `fenced`, `read_only`, `issues_once`, `at_most_once`, `once_per_order` |
 | The dispatch in `apps/agent/crates/executor/src/lib.rs` | `Action::Variant => family(order, crate::primitive, answer),` in `Families::run`, which names each action's own primitive |
 | `ExecutorOrderSigner::Actions` in the Gateway | `'wire.name',` |
 | The catalogue above | Its own row, marked Built |
@@ -625,6 +625,53 @@ Every input is typed. An unknown field, a name that is not one plain path part (
 
 They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incus resource, a program on the host with its own interface. Its name and input describe the ACL, device or volume, and the Gateway sends every project, pool, name, device, rule and key; the Rust code holds only the Incus default socket and the `user.source` and `user.source.copying` keys. Each is desired state with a read-back. Each sends only typed JSON that it builds itself, never a command from the order.
 
+### The docker family
+
+The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. No flow sends it yet. Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container, and its receipt is fenced like the host primitives that change a resource.
+
+| Action | Input | What it does |
+| --- | --- | --- |
+| `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). |
+| `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`). |
+
+The input refuses an unknown field, so it carries no command, image or argument list. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
+
+Each read is `GET /containers/<name>/json`; a 404 is a missing container. Docker also resolves an ID prefix, so an answer whose `Name` is not `/<name>` fails `docker.api_failed` before any change. So does an answer without `HostConfig.AutoRemove`. Every change addresses the container by the `Id` that read answered.
+
+Docker deletes a container with `HostConfig.AutoRemove` once it stops, so a start, a stop or a restart of it would be a deletion, and a delete would race Docker's own removal. Before any of them, `absent` included, for every status and with or without `force`, the primitive refuses such a container with `docker.container_auto_remove`.
+
+| Found | Ordered | Change |
+| --- | --- | --- |
+| Missing | `running` or `stopped` | Refuses `docker.container_missing`: the primitive never creates a container |
+| `exited` or `created` | `running` | `POST /containers/<id>/start`; a 304, Docker's answer for a container already running, counts 0 changes |
+| `running` | `stopped` | `POST /containers/<id>/stop?t=<stop_seconds>`; a 304 counts 0 changes |
+| `running` or `exited` as ordered | the same | Nothing: 0 changes |
+| Any other status, such as `paused` or `restarting` | `running` or `stopped` | Refuses `docker.container_state_unsupported` |
+| Not `exited` or `created` | `absent` | Refuses `docker.container_running` without `force` |
+| Present | `absent` | `DELETE /containers/<id>?v=false&force=<force>`, exactly that container and never a volume: its volumes stay, and a flow removes one with its own primitive. A 404 means it went meanwhile |
+| Missing | `absent` | Nothing: 0 changes |
+
+The read-back requires the same `Id` at `running` or `exited` exactly; `absent` succeeds only when the final read finds no container. Otherwise it fails `docker.readback_mismatch`.
+
+A restart is bound to its order. Its `open` record is synced to disk before it runs (`Journal::append_synced`). Before it calls Docker, `docker.container.restart` writes a `note` record to the executor's [journal](#journal-and-recovery) and syncs it; when the sync is not confirmed, it fails `docker.record_failed` and sends no restart. The note holds the container's `Id` and `State.StartedAt`, under the order's nonce and its `operation`, `action` and `target`. Each order has its own note, whatever its Operation reference holds. Then it sends `POST /containers/<id>/restart?t=<stop_seconds>`. The journal keeps the note while the order is open, through compaction, and hands it to the order's repeat after a crash. The `done` record ends it.
+
+| On the Node | What it does | `restarted` |
+| --- | --- | --- |
+| No note, and a fresh order | Records the run, restarts it | `now` |
+| No note, and an order the journal handed back for recovery | Refuses `docker.restart_unresolved`: it never restarts again | |
+| A note with an `Id` and a `StartedAt` | Never restarts again: it reads for a newer run | `recovered` |
+| A note without both, or a `StartedAt` Docker would not write | Refuses `docker.record_invalid`: it neither restarts nor proves a restart | |
+
+Only a missing note of a fresh order allows the restart. When the `done` record of a restart cannot be written, the executor keeps the result in memory: a resend of the same step, with a fresh nonce, gets that result and writes its `done` record, and never runs again.
+
+Either way it reads the container every 250 ms until the same `Id` is `running` with a `StartedAt` later than the recorded one, within the budget. Without one it fails `docker.restart_unverified`, or `docker.restart_unresolved` after an earlier attempt. A crash between the note and the restart leaves the order spent too: its repeat fails `docker.restart_unresolved`, and the Gateway decides. A note that cannot be journaled fails `docker.record_failed` before any restart. A resend whose `done` record exists gets the journal's stored result, as for every fenced action.
+
+The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it; past it the order fails `docker.timeout`. A Docker error, an unreachable socket or an answer that is not JSON fails `docker.api_failed`.
+
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name. `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows. The input is typed and carries no command; the Rust code fixes every request.
+
+An executor reports them in its actions from agent 0.42.0, so the Gateway admits a flow that uses them only on Nodes that report them.
+
 ### The instance family
 
 The `instance` family (enabled on `app-dev`) executes clone lifecycle steps from Gateway-rendered inputs with no delivered scripts:
@@ -692,9 +739,9 @@ The calls, their environment and their overrides are exactly the SSH reader's, s
 
 ## Journal and recovery
 
-The executor appends JSON records to `/var/lib/orbit/executor/journal`: `seen` on acceptance, `open` before execution, and `done` after completion (orders that expire while waiting for a target lock record `executor.order_expired` without acting). A background syncer fsyncs once per second and compacts live records (active nonces, open orders, and 24 hours of done records) every 10 minutes or 10,000 writes.
+The executor appends JSON records to `/var/lib/orbit/executor/journal`: `seen` on acceptance, `open` before execution, `note` when an open order's action records what it found before it changes its resource (`docker.container.restart`), and `done` after completion (orders that expire while waiting for a target lock record `executor.order_expired` without acting). A background syncer fsyncs once per second and compacts live records (active nonces, open orders, and 24 hours of done records) every 10 minutes or 10,000 writes.
 
-At startup, the executor creates the `journal.accepts` marker, marks any `seen`-without-`open` order as `executor.order_expired`, and replays any `open`-without-`done` order under its target lock before accepting new work on that target.
+At startup, the executor creates the `journal.accepts` marker, marks any `seen`-without-`open` order as `executor.order_expired`, and replays any `open`-without-`done` order under its target lock before accepting new work on that target, with the `note` its earlier execution wrote.
 
 An `open`-without-`done` `conn.session.issue` or `conn.pairing.issue` is never replayed: it may have made its item. Recovery records `conn.issue_outcome_unknown` for it instead ([The Conn Server primitives](#the-conn-server-primitives)).
 

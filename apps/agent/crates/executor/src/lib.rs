@@ -57,6 +57,15 @@ impl Run for Families {
         }
         self.0.target_exists(target.as_str())
     }
+    // The docker family journals a restart's record; every other action runs as `run`. `run` alone has no journal, so a
+    // restart there refuses `docker.record_failed` before it calls Docker.
+    fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+        match order.action() {
+            Action::DockerContainerEnsure => docker_ensure(order),
+            Action::DockerContainerRestart => docker_restart(order, note),
+            _ => self.run(order),
+        }
+    }
     #[expect(clippy::match_same_arms, reason = "one line per action, so an added action is one inserted line")]
     fn run(&self, order: &VerifiedOrder) -> Outcome {
         // One line per action in wire-name order, each to its own primitive (docs/reference/executor.md#where-a-new-action-goes).
@@ -70,6 +79,8 @@ impl Run for Families {
             Action::ConnSessionIssue => host(order, orbit_executor_host::session_issue, json),
             Action::Discard => self.discard(order),
             Action::DnsPublishRecords => dns(order),
+            Action::DockerContainerEnsure => docker_ensure(order),
+            Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
             Action::FileRead => host(order, orbit_executor_host::file_read, json),
@@ -461,6 +472,29 @@ fn incus(order: &VerifiedOrder, primitive: fn(&serde_json::Value) -> Result<u32,
         },
         applied,
     )
+}
+
+/// `docker.container.ensure` of the docker family (ADR 0271 N3): one Docker container per order through the Docker Engine API,
+/// its name from the input. A failure's code goes to the Gateway, its detail only to the log.
+fn docker_ensure(order: &VerifiedOrder) -> Outcome {
+    orbit_executor_docker::container_ensure(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied)
+}
+
+/// `docker.container.restart` of the docker family (ADR 0271 N3): a restart journals its record through `note`, and a repeat
+/// of the order reads it back from the journal.
+fn docker_restart(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+    let attempt = if order.is_recovered() {
+        orbit_executor_docker::Attempt::Recovered(order.note())
+    } else {
+        orbit_executor_docker::Attempt::Fresh
+    };
+    orbit_executor_docker::container_restart(order.input(), attempt, note).map_or_else(|failure| docker_failed(order, &failure), json)
+}
+
+/// A docker primitive's failure: its code goes to the Gateway, its detail only to the log.
+fn docker_failed(order: &VerifiedOrder, failure: &orbit_executor_docker::Failure) -> Outcome {
+    log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+    Outcome::failed(failure.code)
 }
 
 /// `incus.instance.read` of the incus family: the instance's state, configuration and snapshots, or `absent`, as JSON in the

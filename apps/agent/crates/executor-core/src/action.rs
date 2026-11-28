@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Declares every action in one table: one sorted line per action gives its variant, wire name, family and target kind,
 /// and its flags among `fenced` ([`Action::receipt_fenced`]), `read_only` ([`Action::read_only`]), `issues_once`
-/// ([`Action::issues_once`]) and `at_most_once` ([`Action::at_most_once`]). The enum, [`Action::ALL`], its names, their parse and each property come from it, so an added
+/// ([`Action::issues_once`]), `at_most_once` ([`Action::at_most_once`]) and `once_per_order` ([`Action::once_per_order`]). The enum, [`Action::ALL`], its names, their parse and each property come from it, so an added
 /// action is one inserted line here (docs/reference/executor.md#where-a-new-action-goes).
 macro_rules! actions {
     ($($(#[$doc:meta])* $variant:ident = $name:literal, $family:ident, $target:ident $(, $flag:ident)*;)*) => {
@@ -49,6 +49,14 @@ macro_rules! actions {
             pub fn at_most_once(self) -> bool {
                 match self {
                     $(Self::$variant => flag!(at_most_once; $($flag)*),)*
+                }
+            }
+
+            /// Whether the action runs at most once per order: its open record and its note are synced to disk before it acts, and
+            /// a result whose `done` record failed stays in memory, so neither a recovery nor a resend acts twice.
+            pub const fn once_per_order(self) -> bool {
+                match self {
+                    $(Self::$variant => flag!(once_per_order; $($flag)*),)*
                 }
             }
 
@@ -105,10 +113,12 @@ macro_rules! flag {
     (read_only; read_only $($rest:ident)*) => { true };
     (issues_once; issues_once $($rest:ident)*) => { true };
     (at_most_once; at_most_once $($rest:ident)*) => { true };
+    (once_per_order; once_per_order $($rest:ident)*) => { true };
     ($asked:ident; fenced $($rest:ident)*) => { flag!($asked; $($rest)*) };
     ($asked:ident; read_only $($rest:ident)*) => { flag!($asked; $($rest)*) };
     ($asked:ident; issues_once $($rest:ident)*) => { flag!($asked; $($rest)*) };
     ($asked:ident; at_most_once $($rest:ident)*) => { flag!($asked; $($rest)*) };
+    ($asked:ident; once_per_order $($rest:ident)*) => { flag!($asked; $($rest)*) };
 }
 
 actions! {
@@ -133,6 +143,11 @@ actions! {
     /// Place a VPN Node's private DNS records and catalog, then restart dnsmasq and the listener (ADR 0271). Its target
     /// is the Node, so the Node's DNS publications run one at a time.
     DnsPublishRecords = "dns.publish_records", Dns, Node, fenced;
+    /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
+    /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
+    DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
+    /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
+    DockerContainerRestart = "docker.container.restart", Docker, Node, fenced, once_per_order;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
     DotenvEnsure = "dotenv.ensure", Host, Node, fenced;
     /// Converge one file, folder or link, or its absence (ADR 0271 N3). Its target is the Node.
@@ -307,6 +322,8 @@ pub enum Family {
     /// Incus primitives through the Incus API over its unix socket: instances, network ACLs, instance devices and storage volumes
     /// (ADR 0271 N3).
     Incus,
+    /// Docker primitives through the Docker Engine API over its unix socket: one container (ADR 0271 N3).
+    Docker,
 }
 
 /// The family name is unknown to this executor.
@@ -330,6 +347,7 @@ impl Family {
             "host" => Some(Self::Host),
             "git" => Some(Self::Git),
             "incus" => Some(Self::Incus),
+            "docker" => Some(Self::Docker),
             _ => None,
         }
     }
@@ -443,6 +461,7 @@ mod tests {
             assert_eq!(action.read_only(), flag("read_only"), "{variant}");
             assert_eq!(action.issues_once(), flag("issues_once"), "{variant}");
             assert_eq!(action.at_most_once(), flag("at_most_once"), "{variant}");
+            assert_eq!(action.once_per_order(), flag("once_per_order"), "{variant}");
         }
     }
 
