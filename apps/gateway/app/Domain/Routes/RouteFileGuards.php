@@ -140,6 +140,9 @@ final readonly class RouteFileGuards
     public static function swampCatalogRecordsFirst(string $catalog): string
     {
         $state = json_decode(self::swampCatalog($catalog), false, 512, JSON_THROW_ON_ERROR);
+        if (! $state instanceof \stdClass) {
+            return self::swampCatalog($catalog);
+        }
         $fields = get_object_vars($state);
         if (array_key_exists('records', $fields)) {
             $fields = ['records' => $fields['records'], ...array_diff_key($fields, ['records' => true])];
