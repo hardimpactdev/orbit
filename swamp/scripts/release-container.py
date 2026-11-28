@@ -101,24 +101,40 @@ def host_gateway_memory():
     return total, total, 0
 
 
+def host_gateway_usage():
+    tree = Path("/home/orbit/orbit").resolve()
+    return int(subprocess.check_output(["du", "-scxb", "--", str(tree)], text=True).splitlines()[-1].split()[0])
+
+
+def disk_usage(record):
+    return int((((record.get("state") or {}).get("disk") or {}).get("root") or {}).get("usage", 0))
+
+
 def capacity(target, live, host_gateway):
     prep = preparer(target)
     if host_gateway and target != "gateway":
         raise ValueError("host PHP-FPM measurement applies only to the Gateway migration")
-    served = host_gateway_memory() if host_gateway else memory_use(release(target, live))
+    if host_gateway:
+        served, size = host_gateway_memory(), host_gateway_usage()
+    else:
+        serving = release(target, live)
+        served, size = memory_use(serving), disk_usage(serving)
     preparation = memory_use(prep)
     if max(preparation[0], served[0]) <= 0:
         raise ValueError("cannot estimate candidate memory")
+    # The build writes a release the size of the serving one into the preparer. Take the largest
+    # known size, so an unbuilt preparer never hides the release this deploy is going to write.
+    size = max(size, disk_usage(prep))
     # The Gateway preparer becomes the candidate and is never frozen, so it reclaims nothing to swap.
-    return capacity_estimate(preparation, served, prep["expanded_devices"]["root"]["pool"], reclaim=target != "gateway")
+    return capacity_estimate(preparation, served, prep["expanded_devices"]["root"]["pool"], size, reclaim=target != "gateway")
 
 
 def has_swap():
     return len(Path("/proc/swaps").read_text().splitlines()) > 1
 
 
-def capacity_estimate(preparation, served, pool, reclaim=True, release=None):
-    """Check the Node for one deploy. release is the pool space its clone and copies add, when it is measured."""
+def capacity_estimate(preparation, served, pool, release, reclaim=True):
+    """Check the Node for one deploy. release is the pool space its clone and copies add."""
     prep_need, prep_resident, prep_swap = preparation
     live_need, live_resident, _live_swap = served
     working = max(prep_need, live_need)
@@ -140,14 +156,10 @@ def capacity_estimate(preparation, served, pool, reclaim=True, release=None):
     )
     space = json.loads(pool_info)["space"]
     available = {"ram": meminfo["MemAvailable"], "swap": meminfo["SwapFree"], "pool": space["total"] - space.get("used", 0)}
-    if release is None:
-        # The Gateway admission measures no release, so it keeps a fixed floor.
-        disk = 10 * 1024**3
-    else:
-        # ZFS already withholds its slop space from the free count. Keep a further tenth of
-        # the pool, and at least 1 GiB, free for live's writes during the deploy and for
-        # copy-on-write metadata, so the pool never runs near full.
-        disk = release + max(1024**3, space["total"] // 10)
+    # ZFS already withholds its slop space from the free count. Keep a further tenth of
+    # the pool, and at least 1 GiB, free for live's writes during the deploy and for
+    # copy-on-write metadata, so the pool never runs near full.
+    disk = release + max(1024**3, space["total"] // 10)
     required = {"ram": ram, "swap": swap, "pool": disk}
     for resource, need in required.items():
         if available[resource] < need:

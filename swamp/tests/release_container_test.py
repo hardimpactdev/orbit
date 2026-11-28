@@ -58,9 +58,9 @@ class ReleaseTest(unittest.TestCase):
                 "state": {"memory": {"usage": 0, "swap_usage": gib}},
                 "expanded_devices": {"root": {"pool": "selected-pool"}}}
         live = {"name": "instance-8-" + SHA[:12], "status": "Running", "expanded_config": {"limits.memory": "2GiB"},
-                "state": {"memory": {"usage": gib, "swap_usage": 0, "total": 2 * gib}}}
+                "state": {"memory": {"usage": gib, "swap_usage": 0, "total": 2 * gib}, "disk": {"root": {"usage": 3 * gib}}}}
         args = ["capacity", "instance-8", "--live", SHA[:12]]
-        for ram, swap, disk, shortage in [(6, 1, 10, None), (5, 1, 10, "ram"), (6, 0, 10, "swap"), (6, 1, 9, "pool")]:
+        for ram, swap, disk, shortage in [(6, 1, 10, None), (5, 1, 10, "ram"), (6, 0, 10, "swap"), (6, 1, 3, "pool")]:
             meminfo = f"MemAvailable: {ram * gib // 1024} kB\nSwapFree: {swap * gib // 1024} kB"
             pool = json.dumps({"space": {"total": disk * gib, "used": 0}})
             with self.subTest(shortage=shortage), patch.object(release, "preparer", return_value=prep), \
@@ -70,7 +70,7 @@ class ReleaseTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f"deployment.node_capacity: {shortage} needs"):
                         release.main(args)
                 else:
-                    self.assertEqual(release.main(args)["required_bytes"], {"ram": 6 * gib, "swap": gib, "pool": 10 * gib})
+                    self.assertEqual(release.main(args)["required_bytes"], {"ram": 6 * gib, "swap": gib, "pool": 4 * gib})
                 self.assertEqual(query.call_args.args[0][-1], "/1.0/storage-pools/selected-pool/resources")
                 power.assert_not_called()
 
@@ -516,7 +516,51 @@ class ReleaseTest(unittest.TestCase):
         meminfo = f"MemAvailable: {6 * gib // 1024} kB\nSwapFree: 0 kB"
         pool = json.dumps({"space": {"total": 20 * gib, "used": 0}})
         with patch.object(Path, "read_text", return_value=meminfo), patch("subprocess.check_output", return_value=pool):
-            self.assertEqual(release.capacity_estimate((0, 0, 0), (2 * gib, gib, 0), "pool", reclaim=False)["required_bytes"]["swap"], 0)
+            self.assertEqual(release.capacity_estimate((0, 0, 0), (2 * gib, gib, 0), "pool", gib, reclaim=False)["required_bytes"]["swap"], 0)
+
+    def gateway_node(self, *, pool_used, prep_usage=0, host_tree=None):
+        """A swap-less Gateway Node with a 5 GiB pool, a 270 MB release and, for the first move, its host tree."""
+        gib, release_bytes = 1024**3, 270 * 1000**2
+        prep = {"name": "prepare-gateway", "status": "Running", "expanded_config": {},
+                "state": {"memory": {"usage": gib, "swap_usage": 0}, "disk": {"root": {"usage": prep_usage}}},
+                "expanded_devices": {"root": {"pool": "releases"}}}
+        live = {"name": "gateway-" + SHA[:12], "status": "Running", "expanded_config": {},
+                "state": {"memory": {"usage": gib, "swap_usage": 0}, "disk": {"root": {"usage": release_bytes}}}}
+        pool = json.dumps({"space": {"total": 5 * gib, "used": pool_used}})
+        du = f"{release_bytes}\t{host_tree}\n{release_bytes}\ttotal\n"
+        stack = __import__("contextlib").ExitStack()
+        stack.enter_context(patch.object(release, "preparer", return_value=prep))
+        stack.enter_context(patch.object(release, "release", return_value=live))
+        stack.enter_context(patch.object(release, "host_gateway_memory", return_value=(gib, gib, 0)))
+        stack.enter_context(patch.object(Path, "resolve", return_value=Path(host_tree or "/unused")))
+        stack.enter_context(patch.object(Path, "read_text", return_value=f"MemAvailable: {6 * gib // 1024} kB\nSwapFree: 0 kB"))
+        power = stack.enter_context(patch.object(release, "power"))
+        query = stack.enter_context(patch("subprocess.check_output", side_effect=lambda argv, **_: du if argv[0] == "du" else pool))
+        return stack, query, power
+
+    def test_gateway_admission_sizes_the_pool_by_the_live_release(self):
+        gib, release_bytes = 1024**3, 270 * 1000**2
+        args = ["capacity", "gateway", "--live", SHA[:12]]
+        stack, _query, _power = self.gateway_node(pool_used=gib // 2, prep_usage=100 * 1000**2)
+        with stack:
+            self.assertEqual(release.main(args)["required_bytes"]["pool"], release_bytes + gib)
+        # A preparer larger than live counts, and a pool without room for the release refuses before anything wakes.
+        stack, _query, power = self.gateway_node(pool_used=4 * gib, prep_usage=release_bytes + 1)
+        with stack, self.assertRaisesRegex(ValueError, f"gateway.release_node_capacity: pool needs {release_bytes + 1 + gib} bytes"):
+            release.main(args)
+        power.assert_not_called()
+
+    def test_first_gateway_move_sizes_the_pool_by_the_serving_host_tree(self):
+        gib, release_bytes = 1024**3, 270 * 1000**2
+        args = ["capacity", "gateway", "--host-gateway"]
+        stack, query, _power = self.gateway_node(pool_used=0, host_tree="/home/orbit/releases/r1")
+        with stack:
+            self.assertEqual(release.main(args)["required_bytes"]["pool"], release_bytes + gib)
+        self.assertIn(call(["du", "-scxb", "--", "/home/orbit/releases/r1"], text=True), query.call_args_list)
+        stack, _query, power = self.gateway_node(pool_used=4 * gib, host_tree="/home/orbit/releases/r1")
+        with stack, self.assertRaisesRegex(ValueError, "gateway.release_node_capacity: pool needs"):
+            release.main(args)
+        power.assert_not_called()
 
     def node(self, *, swap, pool_total, pool_used=0, ram=6):
         """A Node whose files say how much memory and swap it has, and a pool of the given size."""

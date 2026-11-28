@@ -67,7 +67,9 @@ Before waking preparation, deploys and checkout migrations verify three host res
 
 - **RAM:** Covers `2 × working - prep_resident + max(0, live_need - live_resident) + 1 GiB` headroom.
 - **Swap:** On swap-enabled hosts, covers `working - prep_swap` for preparation reclaim (`0` on swapless hosts or for Gateways).
-- **Pool space:** Covers release size plus `max(1 GiB, pool_total / 10)` headroom (`10 GiB` fixed floor for Gateways), plus shared data and SQLite copy size during a first checkout migration.
+- **Pool space:** Covers release size plus `max(1 GiB, pool_total / 10)` headroom, plus shared data and SQLite copy size during a first checkout migration.
+
+The release size is the largest known size. A deploy takes it from its recorded builds, its preparation container, and the legacy checkout on a first move. A Gateway takes the larger of its preparation and live containers, or of preparation and the serving host tree `/home/orbit/orbit` on its first move from the host.
 
 ## Host paths
 
