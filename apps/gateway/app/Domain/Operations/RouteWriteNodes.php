@@ -111,16 +111,16 @@ final readonly class RouteWriteNodes
     }
 
     /**
-     * The Nodes an Operation writes, with those of the cutover it resumes when it is a Route update, from `write_nodes` alone.
+     * The Nodes an Operation writes, from `write_nodes` alone. A Route update that resumes a committed cutover runs only the
+     * cutover owner's plan (RouteUpdateEngineFlow::cutoverOwner), so its Nodes are the owner's alone: a Node only on this attempt's
+     * plan is never written and fences no other Route write.
      *
      * @return list<int>
      */
     public static function written(Operation $operation): array
     {
-        $nodes = $operation->write_nodes ?? [];
-        if ($operation->kind === RouteUpdateEngineFlow::Kind) {
-            $nodes = [...$nodes, ...(RouteUpdateEngineFlow::cutoverOwner($operation, self::Columns)->write_nodes ?? [])];
-        }
+        $owner = $operation->kind === RouteUpdateEngineFlow::Kind ? RouteUpdateEngineFlow::cutoverOwner($operation, self::Columns) : null;
+        $nodes = ($owner ?? $operation)->write_nodes ?? [];
         $nodes = array_values(array_unique($nodes));
         sort($nodes);
 

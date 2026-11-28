@@ -222,3 +222,25 @@ it('binds beside live-sized Operation history without reading any Operation inpu
         ->and($inputs)->toBe([])
         ->and($held)->toBeLessThan(100);
 });
+
+it('fences only the cutover owner\'s Nodes once a resumed update runs the owner\'s plan, never a Node on its own plan alone', function (): void {
+    $owner = routeWriter('route.update', engineUpdateInput('serving', 8), engine: true);
+    $owner->forceFill(['status' => OperationStatus::Failed, 'finished_at' => now()->subHour()])->save();
+    // The open engine retry was admitted with a plan on Node 9, which the owner's plan lacks.
+    $retry = routeWriter('route.update', engineUpdateInput('serving', 9), engine: true);
+    $writer = static fn (int $node): Operation => swampWriter('serving', $node);
+
+    // Before the cutover commits, the retry runs its own plan: Node 9 is fenced.
+    expect(RouteWriteNodes::written($retry))->toBe([9])
+        ->and(fn () => RouteWriteNodes::refuseBesideEngine($writer(9)))->toThrow(fn (ResourceOperationException $exception) => expect($exception->details['operation_id'] ?? null)->toBe($retry->id));
+
+    OperationEngineStep::query()->forceCreate(['operation_id' => $owner->id, 'name' => 'cutover', 'node_id' => 0, 'action' => 'route.cutover', 'target' => 'gateway',
+        'after' => [], 'budget_ms' => 30_000, 'resend_ms' => 60_000, 'status' => 'done', 'output' => 'cutover 1 to 2']);
+
+    // After it, only the owner's plan runs: Node 9 is free for another Route write, Node 8 stays fenced.
+    $free = $writer(9);
+    RouteWriteNodes::refuseBesideEngine($free);
+    expect(RouteWriteNodes::written($retry))->toBe([8])
+        ->and($free->refresh()->status)->not->toBe(OperationStatus::Failed)
+        ->and(fn () => RouteWriteNodes::refuseBesideEngine($writer(8)))->toThrow(fn (ResourceOperationException $exception) => expect($exception->details['operation_id'] ?? null)->toBe($retry->id));
+});

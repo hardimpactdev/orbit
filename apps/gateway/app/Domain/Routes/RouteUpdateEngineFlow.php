@@ -355,7 +355,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
 
     /**
      * Refuses the start, in its bind transaction, while another open Route write on either engine writes a Node this update
-     * writes (RouteWriteNodes): the serving, edge and retired Nodes and the VPN Nodes, of this plan and of the plan it resumes.
+     * writes (RouteWriteNodes): the serving, edge and retired Nodes and the VPN Nodes, of this plan, or after a committed cutover of the plan it resumes alone.
      */
     public static function holdNodes(Operation $operation): void
     {
