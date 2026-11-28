@@ -666,7 +666,7 @@ mod tests {
             Action::GitFetch, Action::GitCheckout, Action::GitRefEnsure, Action::IncusInstanceEnsure] {
             assert!(action.receipt_fenced() && !action.read_only(), "{action} is fenced");
         }
-        for action in [Action::HttpProbe, Action::FileRead, Action::AccountRead, Action::GitWorktreeRead] {
+        for action in [Action::HttpProbe, Action::FileRead, Action::AccountRead, Action::GitWorktreeRead, Action::IncusInstanceRead] {
             assert!(action.read_only() && !action.receipt_fenced(), "{action} reads only");
         }
     }
