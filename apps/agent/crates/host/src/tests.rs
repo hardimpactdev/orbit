@@ -201,6 +201,10 @@ impl System for Fake {
         Ok(())
     }
 
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.run(seconds, argv)
+    }
+
     fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         self.ran.borrow_mut().push(argv.to_vec());
         let [program, dashes, database, key] = argv else { return Err("not a getent call".to_owned()) };
@@ -698,6 +702,10 @@ impl System for Late {
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
         *self.reads.borrow_mut() += 1;
         self.fake.run(seconds, argv)
+    }
+
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.fake.change(seconds, argv)
     }
 
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {

@@ -152,7 +152,7 @@ impl Run for Families {
             Action::TlsEnsureCsr | Action::RoutePublishSite | Action::RouteWithdrawSite => route(order),
             Action::DnsPublishRecords => dns(order),
             Action::FileEnsure | Action::DotenvEnsure | Action::PosixAclEnsure | Action::CaTrustEnsure | Action::SystemdUnitEnsure
-            | Action::ConfigApply | Action::HttpProbe | Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue => host(order),
+            | Action::ConfigApply | Action::HttpProbe | Action::AccountEnsure | Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue => host(order),
             Action::FileRead | Action::AccountRead => host_read(order),
             Action::GitFetch | Action::GitCheckout | Action::GitRefEnsure | Action::GitWorktreeRead => git(order),
             Action::IncusInstanceEnsure | Action::IncusAclEnsure | Action::IncusDeviceEnsure | Action::IncusVolumeEnsure => incus(order),
@@ -379,6 +379,7 @@ fn host(order: &VerifiedOrder) -> Outcome {
         Action::CaTrustEnsure => orbit_executor_host::trust_ensure,
         Action::SystemdUnitEnsure => orbit_executor_host::unit_ensure,
         Action::ConfigApply => orbit_executor_host::config_apply,
+        Action::AccountEnsure => orbit_executor_host::account_ensure,
         _ => orbit_executor_host::probe,
     };
     primitive(&system, order.input()).map_or_else(
