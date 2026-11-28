@@ -139,12 +139,13 @@
         fail_msg: conn_server.backup_exists
         quiet: true
 
+    # Root owns the release, never the service user: the orbit-agent runs only a root-owned conn-server (conn.binary_untrusted).
     - name: Unpack the tarball
       ansible.builtin.unarchive:
         src: "{{ linux_stage }}/conn-server.tar.gz"
         dest: "{{ linux_release }}"
         remote_src: true
-        owner: "{{ server.user }}"
+        owner: "{{ linux_releases_owner }}"
         extra_opts: [--strip-components=1]
       become: true
       timeout: 120
