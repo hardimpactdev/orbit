@@ -1373,6 +1373,13 @@ fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
                     (*stderr).to_owned(),
                 )
             })
+            // A guest repository whose configuration sets no refused key, unless a rule above says otherwise.
+            .chain(std::iter::once((
+                "config --list --null --show-scope --includes".to_owned(),
+                Some(0),
+                String::new(),
+                String::new(),
+            )))
             .collect(),
     });
     system
@@ -1514,10 +1521,15 @@ fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
         "--untracked-files=all".to_owned(),
         "--no-renames".to_owned()
     ]));
-    // The repository's own configuration is honoured inside the instance: no config listing runs there.
-    assert!(!calls
+    // Inside the instance the repository's configuration is read for refused keys before any other Git call.
+    let first_git = calls
         .iter()
-        .any(|argv| argv.iter().any(|part| part == "--show-scope")));
+        .find(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .expect("git");
+    assert!(
+        first_git.iter().any(|part| part == "--show-scope"),
+        "{first_git:?}"
+    );
 }
 
 #[test]
@@ -2301,7 +2313,7 @@ fn a_repository_below_a_file_or_through_a_link_loop_is_missing_as_on_the_base() 
 }
 
 #[test]
-fn a_refused_key_that_moves_the_top_still_refuses_as_itself() {
+fn on_the_node_the_folder_is_compared_before_the_configuration_as_on_main() {
     let s = scratch();
     let (tree, _, _) = work(&s);
     std::fs::create_dir(s.at("elsewhere")).expect("folder");
@@ -2314,17 +2326,19 @@ fn a_refused_key_that_moves_the_top_still_refuses_as_itself() {
         ],
     );
     let tree = tree.display().to_string();
+    // `core.worktree` moves the top: the work tree's own check fails first, with the action's own code, as on main.
     assert_eq!(
         code(worktree_read(&s.system, &json!({"worktree": tree}))),
-        "git.repository_refused"
+        "git.read_failed"
     );
     assert_eq!(
-        code(history_read(
+        code(checkout(
             &s.system,
-            &json!({"repository": tree, "budget_ms": 10_000, "queries": [{"holds": []}]})
+            &json!({"worktree": tree, "branch": "main"})
         )),
-        "git.repository_refused"
+        "git.checkout_failed"
     );
+    // A repository's Git folder is still its own, so the configuration refuses, as on main.
     assert_eq!(
         code(ref_ensure(
             &s.system,
@@ -2335,25 +2349,214 @@ fn a_refused_key_that_moves_the_top_still_refuses_as_itself() {
 }
 
 #[test]
-fn a_folder_whose_name_ends_in_a_space_is_its_own_top() {
+fn on_the_node_linked_work_trees_gitfiles_and_names_ending_in_a_space_answer_as_on_main() {
     let s = scratch();
-    let tree = s.at("work ");
-    std::fs::create_dir(&tree).expect("work");
-    git(&tree, &["init", "--quiet"]);
-    std::fs::write(tree.join("a.txt"), "a\n").expect("file");
-    git(&tree, &["add", "a.txt"]);
-    git(&tree, &["commit", "--quiet", "-m", "a"]);
-    let head = git(&tree, &["rev-parse", "HEAD"]);
-    let name = tree.display().to_string();
+    let (tree, first, _) = work(&s);
+    let linked = s.at("linked");
+    git(
+        &tree,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            linked.to_str().expect("path"),
+            &first,
+        ],
+    );
+    let gitfile = s.at("gitfile");
+    git(
+        s.dir.path(),
+        &[
+            "init",
+            "--quiet",
+            "--separate-git-dir",
+            s.at("separate.git").to_str().expect("path"),
+            gitfile.to_str().expect("path"),
+        ],
+    );
+    for repository in [&linked, &gitfile] {
+        let name = repository.display().to_string();
+        assert_eq!(
+            code(ref_ensure(
+                &s.system,
+                &json!({"repository": name, "ref": "refs/heads/x", "state": "absent", "expect": null})
+            )),
+            "git.ref_failed",
+            "{name}"
+        );
+        assert_eq!(
+            code(fetch(
+                &s.system,
+                &json!({"repository": name, "ref": "refs/heads/main", "into": "refs/heads/x",
+                "source": {"bundle": {"path": s.at("none.bundle").display().to_string()}}})
+            )),
+            "git.fetch_failed",
+            "{name}"
+        );
+    }
+    // A work tree read on a linked work tree's own root holds, as on main.
+    let read = serde_json::to_value(
+        worktree_read(
+            &s.system,
+            &json!({"worktree": linked.display().to_string()}),
+        )
+        .expect("linked"),
+    )
+    .expect("json");
+    assert_eq!(read["head"], json!(first));
+    // Main trims Git's answer, so a work tree whose name ends in a space reads as no work tree's own folder.
+    let spaced = s.at("work ");
+    std::fs::create_dir(&spaced).expect("work");
+    git(&spaced, &["init", "--quiet"]);
+    assert_eq!(
+        code(worktree_read(
+            &s.system,
+            &json!({"worktree": spaced.display().to_string()})
+        )),
+        "git.read_failed"
+    );
+}
+
+#[test]
+fn inside_an_instance_a_folder_is_compared_as_exact_bytes() {
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-printf %y%Y", Some(0), "dd", ""),
+        ("--show-toplevel", Some(0), "/home/agent/ws \n", ""),
+        ("--absolute-git-dir", Some(0), "/home/agent/ws /.git\n", ""),
+        ("-name sharedindex.*", Some(0), "", ""),
+        ("symbolic-ref --quiet --no-recurse HEAD", Some(1), "", ""),
+        (
+            "status --porcelain=v2",
+            Some(0),
+            "# branch.oid (initial)\0",
+            "",
+        ),
+        ("for-each-ref", Some(0), "", ""),
+        ("symbolic-ref --quiet -- refs/stash", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/stash",
+            Some(1),
+            "",
+            "fatal: 'refs/stash' - not a valid ref",
+        ),
+    ]);
     let read =
-        serde_json::to_value(worktree_read(&s.system, &json!({"worktree": name})).expect("read"))
-            .expect("json");
-    assert_eq!(read["head"], json!(head));
-    let history = history(&s, &tree, &json!([{"holds": [head]}])).expect("history");
-    assert_eq!(history["answers"][0], json!([head]));
-    let ensured = ref_ensure(&s.system, &json!({"repository": name, "ref": "refs/heads/kept", "state": "present", "commit": head, "expect": null}))
-        .expect("ref");
-    assert_eq!(ensured.changes, 1);
+        worktree_read(&system, &json!({"worktree": "/home/agent/ws ", "at": at()})).expect("read");
+    assert_eq!(
+        serde_json::to_value(read).expect("json")["state"],
+        "present"
+    );
+    let other = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-printf %y%Y", Some(0), "dd", ""),
+        ("--show-toplevel", Some(0), "/home/agent/ws\n", ""),
+    ]);
+    assert_eq!(
+        code(worktree_read(
+            &other,
+            &json!({"worktree": "/home/agent/ws ", "at": at()})
+        )),
+        "git.read_failed"
+    );
+}
+
+/// One primitive run on a system, its answer dropped.
+type Action = dyn Fn(&NodeSystem) -> Result<(), Failure>;
+
+#[test]
+fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
+    let keys = [
+        "url.ext::sh -c touch% /tmp/pwned.insteadof",
+        "url.https://elsewhere/.pushinsteadof",
+        "protocol.ext.allow",
+        "credential.helper",
+        "http.proxy",
+        "filter.lfs.smudge",
+        "filter.lfs.clean",
+        "merge.ours.driver",
+        "diff.pdf.command",
+        "diff.pdf.textconv",
+        "diff.external",
+        "remote.origin.uploadpack",
+        "remote.origin.receivepack",
+        "remote.origin.proxy",
+        "uploadpack.packobjectshook",
+        "core.fsmonitor",
+        "core.hookspath",
+        "core.sshcommand",
+        "core.askpass",
+        "core.gitproxy",
+        "core.worktree",
+        "include.path",
+        "includeif.gitdir:/srv/.path",
+    ];
+    for key in keys {
+        let listing = format!("local\0{key}\nvalue\0");
+        let calls_for = |run: &Action| {
+            let system = recording(&[
+                ("incus query", Some(0), RUNNING, ""),
+                ("-printf %y%Y", Some(0), "dd", ""),
+                (
+                    "config --list --null --show-scope --includes",
+                    Some(0),
+                    listing.as_str(),
+                    "",
+                ),
+            ]);
+            let failure = run(&system);
+            (code(failure), calls(&system))
+        };
+        let actions: [(&str, &Action); 5] = [
+            ("worktree.read", &|system| {
+                worktree_read(system, &json!({"worktree": "/srv/workspace", "at": at()})).map(drop)
+            }),
+            ("checkout", &|system| {
+                checkout(
+                    system,
+                    &json!({"worktree": "/srv/workspace", "branch": "main", "at": at()}),
+                )
+                .map(drop)
+            }),
+            ("ref.ensure", &|system| {
+                ref_ensure(system, &json!({"repository": "/srv/workspace", "ref": "refs/heads/x", "state": "absent", "expect": null, "at": at()})).map(drop)
+            }),
+            ("fetch", &|system| {
+                fetch(system, &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/x",
+                    "source": {"url": {"url": "https://example.com/r.git"}}, "at": at()})).map(drop)
+            }),
+            ("history.read", &|system| {
+                history_read(system, &json!({"repository": "/srv/workspace", "budget_ms": 5000, "queries": [{"holds": []}], "at": at()})).map(drop)
+            }),
+        ];
+        for (name, action) in actions {
+            let (answer, calls) = calls_for(action);
+            assert_eq!(answer, "git.repository_refused", "{name} with {key}");
+            let gits: Vec<&Vec<String>> = calls
+                .iter()
+                .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+                .collect();
+            assert_eq!(
+                gits.len(),
+                1,
+                "{name} with {key}: only the configuration was read: {gits:?}"
+            );
+            assert!(gits[0].ends_with(&[
+                "config".to_owned(),
+                "--list".to_owned(),
+                "--null".to_owned(),
+                "--show-scope".to_owned(),
+                "--includes".to_owned()
+            ]));
+            // Every guest Git call allows the file transport alone after `protocol.allow=never`.
+            assert!(gits[0]
+                .windows(2)
+                .any(|pair| pair == ["-c", "protocol.allow=never"]));
+            assert!(gits[0]
+                .windows(2)
+                .any(|pair| pair == ["-c", "protocol.file.allow=always"]));
+        }
+    }
 }
 
 #[test]
@@ -2363,7 +2566,12 @@ fn a_call_killed_before_the_deadline_is_a_read_failure_and_only_a_passed_deadlin
         let system = recording(&[
             ("incus query", Some(0), RUNNING, ""),
             ("-printf %y%Y", Some(0), "dd", ""),
-            ("rev-parse --show-toplevel", Some(killed), "", ""),
+            (
+                "config --list --null --show-scope --includes",
+                Some(killed),
+                "",
+                "",
+            ),
         ]);
         assert_eq!(
             code(worktree_read(

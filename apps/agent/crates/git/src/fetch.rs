@@ -124,8 +124,16 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
         _ => Vec::new(),
     };
     let system = &system.targeted(input.at.as_ref(), None)?;
-    if let Checked::Bundle(bundle) = &source {
-        // The bundle must be a plain file itself: a final link is never followed, on the Node or inside the instance.
+    if let (Checked::Bundle(bundle), false) = (&source, system.in_guest()) {
+        let plain = std::fs::symlink_metadata(bundle)
+            .map_err(|error| Failure::new(CODE, format!("bundle: {error}")))?
+            .is_file();
+        if !plain {
+            return Err(invalid("bundle is not a plain file"));
+        }
+    }
+    if let (Checked::Bundle(bundle), true) = (&source, system.in_guest()) {
+        // Inside the instance too the bundle must be a plain file itself: a final link is never followed.
         match system.probe(CODE, Path::new(bundle))?.0 {
             crate::Entry::Missing => {
                 return Err(Failure::new(CODE, "bundle: No such file or directory"))

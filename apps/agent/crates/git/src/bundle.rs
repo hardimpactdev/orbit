@@ -85,7 +85,7 @@ pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Fail
             repository.display().to_string(),
         ));
     }
-    require_repository(system, CODE, &repository, crate::Kind::Repository)?;
+    require_repository(system, CODE, &repository, crate::Kind::Root)?;
     if resolve(system, CODE, &repository, reference)?.is_none() {
         return Err(Failure::new(
             "git.ref_missing",

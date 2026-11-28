@@ -390,9 +390,16 @@ impl NodeSystem {
             git.push(KILL.to_owned());
         }
         git.extend([bound, GIT.to_owned(), "--no-optional-locks".to_owned()]);
+        // Inside an instance every call also allows the file transport alone, after `protocol.allow=never`: whatever the
+        // guest's Git would make of a URL, it reaches neither `ext::` nor the network unless the order allowed it.
+        let guest_only = self
+            .guest
+            .as_ref()
+            .map(|_| "protocol.file.allow=always".to_owned());
         for setting in FIXED
             .iter()
             .map(|setting| (*setting).to_owned())
+            .chain(guest_only)
             .chain(settings.iter().cloned())
         {
             git.push("-c".to_owned());
@@ -982,6 +989,9 @@ pub(crate) enum Kind {
     WorkTree,
     /// A bare repository, or a work tree whose `.git` is the repository.
     Repository,
+    /// A bare repository, or the top of any work tree of one, a linked work tree's root included: what the actions this
+    /// family added later read, which no older contract binds.
+    Root,
 }
 
 /// Configuration a repository may not hold, by lowercase key prefix and suffix: each can redirect a transport, start a
@@ -1012,39 +1022,75 @@ const REFUSED: [(&str, &str); 21] = [
 ];
 
 /// The repository's own top folder: the named path must be the work tree (or the bare repository) itself, and its own
-/// configuration must hold no refused key.
+/// configuration must hold no refused key. On the Node the folder is compared first and the configuration second, as
+/// before `at` existed. Inside an instance the configuration is read before any other Git call, so no refused key ever
+/// takes effect there (the guest's work tree and Git folder are then compared as exact bytes).
 pub(crate) fn require_repository(
     system: &NodeSystem,
     code: &'static str,
     at: &Path,
     kind: Kind,
 ) -> Result<(), Failure> {
-    // The refused keys are read before the top is compared, so a key such as `core.worktree`, which moves the top, still
-    // refuses as itself. A non-root user in its own instance runs Git under the repository's own configuration, as Git
-    // there always does: the refused keys protect root on the Node.
-    if !system.in_guest() {
+    if system.in_guest() {
         refuse_configuration(system, code, at)?;
+        return guest_identity(system, code, at, kind);
     }
     let work_tree = kind == Kind::WorkTree;
+    let flag = if work_tree {
+        "--show-toplevel"
+    } else {
+        "--absolute-git-dir"
+    };
+    let top = PathBuf::from(system.text(code, at, &["rev-parse", flag])?.trim());
+    let named = std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?;
     let bare = !work_tree
         && system
             .text(code, at, &["rev-parse", "--is-bare-repository"])?
             .trim()
             == "true";
-    // A work tree, a linked work tree's root included, is its own top; a bare repository is its own Git folder.
-    let flag = if bare {
-        "--absolute-git-dir"
+    let held = if work_tree || bare {
+        top == named
+    } else if kind == Kind::Root {
+        Path::new(
+            system
+                .text(code, at, &["rev-parse", "--show-toplevel"])?
+                .trim(),
+        ) == named
     } else {
-        "--show-toplevel"
+        top == named.join(".git")
     };
-    let top = line_path(&system.bytes(code, at, &["rev-parse", flag])?);
-    // Inside an instance the guest's Git resolves the path; a named path that is a link reads as another folder and refuses.
-    let named = if system.in_guest() {
-        at.to_path_buf()
-    } else {
-        std::fs::canonicalize(at).map_err(|error| Failure::new(code, error.to_string()))?
+    if !held {
+        return Err(Failure::new(
+            code,
+            format!("{} is not a repository's own folder", at.display()),
+        ));
+    }
+    refuse_configuration(system, code, at)
+}
+
+/// The identity check of [`require_repository`] inside an instance: the guest's Git resolves the path, which is compared as
+/// the exact bytes Git printed, its line terminator dropped.
+fn guest_identity(
+    system: &NodeSystem,
+    code: &'static str,
+    at: &Path,
+    kind: Kind,
+) -> Result<(), Failure> {
+    let printed = |flag: &str| -> Result<PathBuf, Failure> {
+        Ok(line_path(&system.bytes(code, at, &["rev-parse", flag])?))
     };
-    // Paths compare as their exact bytes: a folder whose name ends in a space is its own top.
+    let bare = kind != Kind::WorkTree
+        && system
+            .text(code, at, &["rev-parse", "--is-bare-repository"])?
+            .trim()
+            == "true";
+    let (top, named) = match (kind, bare) {
+        (Kind::WorkTree, _) | (Kind::Root, false) => {
+            (printed("--show-toplevel")?, at.to_path_buf())
+        }
+        (_, true) => (printed("--absolute-git-dir")?, at.to_path_buf()),
+        (Kind::Repository, false) => (printed("--absolute-git-dir")?, at.join(".git")),
+    };
     if top.as_os_str().as_encoded_bytes() != named.as_os_str().as_encoded_bytes() {
         return Err(Failure::new(
             code,
@@ -1060,7 +1106,9 @@ pub(crate) fn line_path(printed: &[u8]) -> PathBuf {
     PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(printed))
 }
 
-/// Refuses (`git.repository_refused`) a repository whose own configuration sets a refused key.
+/// Refuses (`git.repository_refused`) a repository whose own configuration sets a refused key, on the Node and inside an
+/// instance alike: inside one the repository's configuration could otherwise rewrite a URL to `ext::`, start a filter or
+/// a diff program, or redirect a transport, as the order's user.
 fn refuse_configuration(system: &NodeSystem, code: &'static str, at: &Path) -> Result<(), Failure> {
     let listed = system.bytes(
         code,

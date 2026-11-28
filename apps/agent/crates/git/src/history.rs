@@ -92,7 +92,7 @@ pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failu
         check(query)?;
     }
     let system = &system.targeted(input.at.as_ref(), Some(input.budget_ms))?;
-    require_repository(system, CODE, &repository, crate::Kind::Repository)?;
+    require_repository(system, CODE, &repository, crate::Kind::Root)?;
     let mut answers = Vec::with_capacity(input.queries.len());
     let mut changed = Vec::new();
     let mut reached = Vec::new();
