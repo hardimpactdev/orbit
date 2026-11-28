@@ -37,7 +37,7 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `route.destroy` | `dnsread-<i>-<file>`, `dnsunlink-<i>-<file>`, `dns-<i>`, `grace`, `caddyread-<node>`, `account-<node>`, `poolread-<node>-<k>`, `guard-<node>`, `caddyunlink-<node>`, `withdraw-<node>`, `poll-<node>`, `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`, `sibling-<node>` | `file.read`, `account.read`, `file.ensure`, `config.apply`, `http.probe` |
 | `route.update` | `current`, `csr-<i>`, `sign-<i>`, `site-<node>`, `probe-<i>`, `dns-<i>`, `cutover`, `grace`, `final-<node>`, `withdraw-<node>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `route.publish_site`, `dns.publish_records` (with `dns.guarded_records`), `route.withdraw_site` |
 | `instance.create` | `clone`, `fetch`, `copy_volume`, `prepare`, `start`, `club_key`, `checkout`, `spare`, `t3`, `stop` | `instance.clone`, `instance.fetch_branch`, `instance.copy_volume`, `instance.prepare`, `instance.start`, `instance.club_key`, `instance.checkout`, `instance.spare_volume`, `instance.t3`, `instance.stop` |
-| `instance.destroy` | `dns-<node>`, `withdraw-<node>`, `sibling-<node>`, `release` (a clone with Routes), `remove` | `dns.publish_records`, `route.withdraw_site`, `instance.destroy` |
+| `instance.destroy` | route.destroy's Route steps without `grace` (a clone with Routes), `release`, `remove` | `file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read`, `instance.destroy` |
 | `process.start`, `process.stop` | `converge` on the Process's Node | `process.ensure_state` |
 | `process.restart` | `read`, then `restart`, on the Process's Node | `process.read_instance`, `process.restart` |
 | `schedule.enable` | `timer` on the Schedule's Node | `schedule.ensure_timer` |
@@ -157,13 +157,14 @@ The Gateway unseals the sessions without using a vault and records `route_public
 
 The engine accepts `--force` for one container clone in development. The clone cannot be the default and must have a saved Incus identity. The plan cannot require database or Valkey cleanup, Process or Schedule teardown, custom teardown, a CI hold release, or waiting for a create or completion. The Node must advertise `instance.destroy`, independently of `instance.create`. Other removals keep their full Swamp workflow.
 
-A clone that owns private Routes withdraws them first, when the admission rendered each Node's whole state without them (`route_engine`). LAN rules, the Ingress edge, and a PHP version whose shared pool empties stay on Swamp. The withdrawal reuses `route.destroy`'s steps without the DNS grace:
+A clone that owns private Routes withdraws them first, when the admission rendered each Node's whole state without them (`route_engine`) and captured the files it replaces (`route_guards`, as `route.destroy`'s admission does). LAN rules, the Ingress edge, and a PHP version whose shared pool empties stay on Swamp, as does a Node that lacks one of the host primitives. The withdrawal runs [route.destroy](#routedestroy)'s steps and guards, composed by the same `RouteWithdrawalSteps`, without the DNS grace (a destroyed name has no new target):
 
-1. `dns-<node>`: The guarded `dns.publish_records` removes the Routes' answers.
-2. `withdraw-<node>`, `sibling-<node>`: `route.withdraw_site` removes the sites, pools and leaves, then another Route on the Node must still answer.
-3. `release`: The Gateway records `route_withdrawn_at` on the removal and frees the Route Nodes, as the Swamp run's release step does.
+1. `account-<node>`, `identity-<node>`: the account is read when the clone's Node has a pool or a leaf to change.
+2. `dnsread-<i>-<file>`, `dnsunlink-<i>-<file>`, `dns-<i>`: `config.apply` writes each VPN Node's DNS files without the Routes' answers.
+3. `caddyread-<node>`, `poolread-<node>-<k>`, `guard-<node>`, `caddyunlink-<node>`, `withdraw-<node>`, `poll-<node>`, `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`, `sibling-<node>`: the sites, pools and leaves leave the clone's Node, then another Route on the Node must still answer.
+4. `release`: The Gateway records `route_withdrawn_at` on the removal and frees the Route Nodes, as the Swamp run's release step does.
 
-Every Route must be served by the clone's own Node. The removal holds every Node whose files it replaces alone, DNS Nodes included, until `release` frees them. A removal promoted after waiting runs on Swamp. A failed withdrawal fails as `route.withdrawal_failed` at `Withdraw the Route` before `remove` runs. A retry of a removal that already withdrew its Routes runs `remove` alone.
+Every Route must be served by the clone's own Node. The removal holds every Node whose files it replaces alone, DNS Nodes included, until `release` frees them. A removal promoted after waiting runs on Swamp. A failed withdrawal step, any of the steps above but `release`, fails as `route.withdrawal_failed` at `Withdraw the Route` with the step's own code as `withdrawal_error_code`, before `remove` runs. A retry of a removal that already withdrew its Routes runs `remove` alone.
 
 The Gateway binds the `remove` step and takes the Instance's Operation lock in the same transaction, before publishing the start. The executor takes the same target lock it uses for sleep and wake, force-stops and removes the saved clone, and discards both engines' freeze artifacts. The existing removal projection deletes the records only after the Node confirms the removal.
 

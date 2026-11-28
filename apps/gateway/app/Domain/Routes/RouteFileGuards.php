@@ -23,13 +23,16 @@ final readonly class RouteFileGuards
      * With `$after`, the sites the Nodes serve once the write is done, each Node also records the PHP versions its shared pools
      * keep (`php_versions_after`), so a withdrawal can tell a version that disappears from one it leaves untouched.
      *
+     * With `$before`, the sites the Nodes serve now, which a removal that renders its withdrawn Routes' sites in passes.
+     *
      * @param  list<int>  $nodes
      * @param  Collection<int, DevelopmentSite>|null  $after
+     * @param  Collection<int, DevelopmentSite>|null  $before
      * @return array<int, array<string, string>>
      */
-    public function capture(array $nodes, ?Collection $after = null): array
+    public function capture(array $nodes, ?Collection $after = null, ?Collection $before = null): array
     {
-        $sites = $this->sites->all();
+        $sites = $before ?? $this->sites->all();
         $guards = [];
         foreach (array_values(array_unique($nodes)) as $id) {
             $node = Node::query()->find($id);

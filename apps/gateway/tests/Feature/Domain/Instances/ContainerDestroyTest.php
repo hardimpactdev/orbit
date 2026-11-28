@@ -12,6 +12,7 @@ use App\Domain\DatabaseServers\DatabaseStatements;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineKinds;
 use App\Domain\Engine\EngineRun;
+use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Executor\ExecutorOrderSigner;
@@ -1142,34 +1143,76 @@ function routeOwningDestroy(Instance $clone, array $engine = []): Operation
         'dns' => ['records' => ['from_sha256' => hash('sha256', "a\nb\n"), 'content' => "b\n"], 'catalog' => ['from_sha256' => hash('sha256', "{\"a\":1}\n"), 'content' => "{}\n"]],
     ]] : $engine;
     $input['route_engine_hold'] = ['publications' => [['node_id' => $node, 'serves_routes' => true]]];
+    $input['route_guards'] = [$node => ['caddy' => hash('sha256', "feature.outside.test {\n}\nother.test {\n}\n"), 'caddy_content' => "feature.outside.test {\n}\nother.test {\n}\n",
+        'php_versions' => '8.4', 'php_versions_after' => '8.4', 'php:8.4' => "[feature]\n[other]\n", 'records' => hash('sha256', "a\nb\n"), 'catalog_file' => hash('sha256', "{\"a\":1}\n")]];
     $operation->input = $input;
 
     return $operation;
 }
 
-it('withdraws an owned private Route before the signed removal, and frees its Nodes in between', function (): void {
+/** The host primitives engine route.destroy's composition sends, which a Node reports to take the withdrawal. */
+const DestroyRoutePrimitives = ['instance.destroy', 'file.read', 'file.ensure', 'config.apply', 'http.probe', 'account.read'];
+
+it('withdraws an owned private Route with engine route.destroy\'s primitives before the signed removal, and frees its Nodes in between', function (): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->andReturn(['instance.destroy', 'route.withdraw_site', 'dns.publish_records']);
-    $bus->shouldReceive('nodeFeatures')->andReturn(['dns.guarded_records']);
+    $bus->shouldReceive('nodeActions')->andReturn(DestroyRoutePrimitives);
+    $bus->shouldReceive('nodeFeatures')->andReturn([]);
     $operation = routeOwningDestroy($clone);
     $node = $clone->node_id;
     $flow = app(InstanceDestroyEngineFlow::class);
+    $account = ['state' => 'present', 'user' => 'orbit', 'uid' => 1000, 'gid' => 1001, 'group' => 'staff', 'home' => '/home/orbit'];
+    $file = static fn (string $content): string => json_encode(['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', $content)], JSON_THROW_ON_ERROR);
+    $run = new EngineRun($operation->id, array_map(static fn (string $output): OperationEngineStep => (new OperationEngineStep)->forceFill(['status' => 'done', 'output' => $output]), [
+        "account-{$node}" => json_encode($account, JSON_THROW_ON_ERROR), 'dnsread-0-records' => $file("a\nb\n"), 'dnsread-0-catalog' => $file("{\"a\":1}\n"),
+        "caddyread-{$node}" => $file("feature.outside.test {\n}\nother.test {\n}\n"), "poolread-{$node}-0" => $file("[feature]\n[other]\n"),
+    ]), 0, null);
 
+    // No DNS grace: a destroyed name has no new target, so the Caddyfile is read once the DNS is written.
     expect(array_map(static fn ($step): array => [$step->name, $step->action, $step->after], $flow->steps($operation)))->toBe([
-        ["dns-{$node}", 'dns.publish_records', []],
-        ["withdraw-{$node}", 'route.withdraw_site', ["dns-{$node}"]],
-        ["sibling-{$node}", 'route.probe', ["withdraw-{$node}"]],
-        ['release', 'route.release', ["dns-{$node}", "sibling-{$node}"]],
+        ["account-{$node}", 'account.read', []],
+        ["identity-{$node}", 'route.guard', ["account-{$node}"]],
+        ['dnsread-0-records', 'file.read', []],
+        ['dnsunlink-0-records', 'file.ensure', ['dnsread-0-records', "identity-{$node}"]],
+        ['dnsread-0-catalog', 'file.read', []],
+        ['dnsunlink-0-catalog', 'file.ensure', ['dnsread-0-catalog', "identity-{$node}"]],
+        ['dns-0', 'config.apply', ['dnsunlink-0-records', 'dnsunlink-0-catalog']],
+        ["caddyread-{$node}", 'file.read', ["identity-{$node}", 'dns-0']],
+        ["poolread-{$node}-0", 'file.read', ["identity-{$node}", 'dns-0']],
+        ["guard-{$node}", 'route.guard', ["caddyread-{$node}", "identity-{$node}", "poolread-{$node}-0"]],
+        ["caddyunlink-{$node}", 'file.ensure', ["guard-{$node}"]],
+        ["withdraw-{$node}", 'config.apply', ["caddyunlink-{$node}"]],
+        ["poll-{$node}", 'http.probe', ["withdraw-{$node}"]],
+        ["pools-{$node}", 'config.apply', ["poll-{$node}"]],
+        ["caddyback-{$node}", 'config.apply', ["withdraw-{$node}"]],
+        ["leaf-{$node}-0", 'file.ensure', ["pools-{$node}"]],
+        ["leafhome-{$node}-0", 'file.ensure', ["pools-{$node}"]],
+        ["sibling-{$node}", 'route.probe', ["leaf-{$node}-0", "leafhome-{$node}-0"]],
+        ['release', 'route.release', ['dns-0', "sibling-{$node}"]],
         ['remove', 'instance.destroy', ['release']],
     ])->and(app(EngineKinds::class)->routes($operation))->toBeTrue()
-        ->and($flow->input($operation, "withdraw-{$node}", new EngineRun($operation->id, [], 0, null)))->toBe([
-            'account' => 'orbit', 'domains' => ['feature.outside.test'], 'leaves' => ['app-instance-'.$clone->id],
-            'php' => [['version' => '8.4', 'user' => null, 'content' => ['blob' => ['content' => "[other]\n"]], 'from' => ['blob' => ['content' => "[feature]\n[other]\n"]]]],
-            'caddy' => ['from_sha256' => hash('sha256', "feature.outside.test {\n}\nother.test {\n}\n"), 'content' => ['blob' => ['content' => "other.test {\n}\n"]]],
-        ])
-        ->and($flow->input($operation, "dns-{$node}", new EngineRun($operation->id, [], 0, null))['records'])
-        ->toBe(['blob' => ['content' => "b\n"], 'from_sha256' => hash('sha256', "a\nb\n")]);
+        ->and($flow->local($operation, "guard-{$node}", $run))->toBe('the Caddyfile holds the render it was captured from')
+        ->and($flow->input($operation, "withdraw-{$node}", $run)['files'])->toBe([['path' => '/etc/caddy/Caddyfile', 'content' => ['blob' => ['content' => "other.test {\n}\n"]],
+            'from_sha256' => hash('sha256', "feature.outside.test {\n}\nother.test {\n}\n"), 'owner' => ['user' => 'root', 'group' => 'caddy', 'mode' => '0640']]])
+        ->and($flow->input($operation, "pools-{$node}", $run)['files'][0])->toMatchArray(['path' => '/etc/php/8.4/fpm/pool.d/orbit-scopes.conf', 'content' => ['blob' => ['content' => "[other]\n"]],
+            'from_sha256' => hash('sha256', "[feature]\n[other]\n")])
+        ->and($flow->input($operation, "leafhome-{$node}-0", $run)['path'])->toBe('/home/orbit/.orbit/certificates/app-instance-'.$clone->id)
+        ->and($flow->input($operation, 'dns-0', $run)['files'][0])->toMatchArray(['path' => '/etc/dnsmasq.d/orbit-records.conf', 'content' => ['blob' => ['content' => "b\n"]],
+            'from_sha256' => hash('sha256', "a\nb\n")])
+        ->and($flow->needed($operation, 'dnsunlink-0-records', $run))->toBeFalse()
+        ->and($flow->needed($operation, 'release', $run))->toBeTrue();
+});
+
+it('refuses a Caddyfile changed outside the clone\'s Routes before any write, as engine route.destroy does', function (): void {
+    $clone = destroyClone(destroyDefault());
+    destroyBus();
+    $operation = routeOwningDestroy($clone);
+    $node = $clone->node_id;
+    $run = new EngineRun($operation->id, ["caddyread-{$node}" => (new OperationEngineStep)->forceFill(['status' => 'done',
+        'output' => json_encode(['state' => 'present', 'type' => 'file', 'sha256' => hash('sha256', "changed\n")], JSON_THROW_ON_ERROR)])], 0, null);
+
+    expect(fn () => app(InstanceDestroyEngineFlow::class)->local($operation, "guard-{$node}", $run))
+        ->toThrow(EngineStepRefusal::class, "The Caddyfile on Node {$node} changed outside this Route.");
 });
 
 it('keeps the shipped clone removal without a Route as one signed remove step', function (): void {
@@ -1195,12 +1238,13 @@ it('removes at once on a retry whose earlier run withdrew the Route', function (
 it('leaves a Route-owning removal the engine cannot reproduce to Swamp', function (string $case): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->andReturn(['instance.destroy', 'route.withdraw_site', 'dns.publish_records']);
-    $bus->shouldReceive('nodeFeatures')->andReturn($case === 'an older VPN executor' ? [] : ['dns.guarded_records']);
+    $bus->shouldReceive('nodeActions')->andReturn($case === 'a Node without the host primitives' ? ['instance.destroy', 'route.withdraw_site', 'dns.publish_records'] : DestroyRoutePrimitives);
+    $bus->shouldReceive('nodeFeatures')->andReturn([]);
     $operation = routeOwningDestroy($clone, $case === 'a PHP version whose pool empties' ? [$clone->node_id => ['pool_removed' => true]] : []);
     $input = $operation->input;
     match ($case) {
         'no rendered after-state' => $input['route_engine'] = [],
+        'no captured file digests' => $input['route_guards'] = [],
         'a LAN rule' => data_set($input, 'native_destroy.route_mutations.forward.retire_lan', [['node_id' => 3, 'rules' => [['port' => 80, 'ensure' => 'absent']]]]),
         'the Ingress edge' => data_set($input, 'native_destroy.route_mutations.forward.retire_ingress', [['node_id' => 6, 'rules' => [['port' => 443, 'ensure' => 'absent']]]]),
         'an order over the signer\'s limit' => data_set($input, 'native_destroy.route_mutations.restore.routes', array_map(static fn (int $i): array => ['route_id' => 42,
@@ -1215,7 +1259,7 @@ it('leaves a Route-owning removal the engine cannot reproduce to Swamp', functio
     }
 
     expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
-})->with(['no rendered after-state', 'a LAN rule', 'the Ingress edge', 'a PHP version whose pool empties', 'an older VPN executor', 'an order over the signer\'s limit',
+})->with(['no rendered after-state', 'no captured file digests', 'a LAN rule', 'the Ingress edge', 'a PHP version whose pool empties', 'a Node without the host primitives', 'an order over the signer\'s limit',
     'a DNS Node the removal does not hold', 'a Route served by another Node', 'a removal promoted after waiting for its Nodes']);
 
 it('records the withdrawal and frees the held Route Nodes at the release step, and reports a release only when a hold was freed', function (): void {
@@ -1232,12 +1276,12 @@ it('records the withdrawal and frees the held Route Nodes at the release step, a
         ->and($release())->toBe(['route_hold_released' => false, 'http_status' => '000']);
 });
 
-it('projects a failed withdrawal step as the Swamp run\'s Route withdrawal failure', function (): void {
+it('projects a failed withdrawal step as the Swamp run\'s Route withdrawal failure', function (string $name): void {
     $clone = destroyClone(destroyDefault());
     destroyBus();
     $operation = routeOwningDestroy($clone);
     $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id)]])->save();
-    $failed = (new OperationEngineStep)->forceFill(['name' => "withdraw-{$clone->node_id}", 'node_id' => $clone->node_id, 'status' => 'failed', 'error_code' => 'owned_revision_conflict']);
+    $failed = (new OperationEngineStep)->forceFill(['name' => str_replace('<node>', (string) $clone->node_id, $name), 'node_id' => $clone->node_id, 'status' => 'failed', 'error_code' => 'owned_revision_conflict']);
 
     app(DevelopmentInstanceDestroyProjection::class)->applyEngine($operation, new EngineRun($operation->id, [$failed->name => $failed], 1_800_000_000_000, 1_800_000_001_000));
 
@@ -1246,7 +1290,7 @@ it('projects a failed withdrawal step as the Swamp run\'s Route withdrawal failu
         ->and($operation->result)->toMatchArray(['failed_step' => 'Withdraw the Route', 'withdrawal_error_code' => 'owned_revision_conflict'])
         ->and(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])->failed_step)->toBe(InstanceRemovalStep::RouteTargetClear)
         ->and(Instance::query()->find($clone->id))->not->toBeNull();
-});
+})->with(['withdraw-<node>', 'dnsread-0-records', 'dns-0', 'guard-<node>', 'pools-<node>', 'leafhome-<node>-0', 'sibling-<node>']);
 
 it('renders the whole after-state of a Route-owning clone at admission, without its Route, for the engine', function (): void {
     $clone = destroyClone(destroyDefault());
@@ -1263,7 +1307,12 @@ it('renders the whole after-state of a Route-owning clone at admission, without 
         ->and($row['caddy']['content'])->not->toContain('feature.outside.test')
         ->and($row['dns']['records']['content'])->not->toContain('feature.outside.test')
         ->and(array_map(static fn ($step): string => $step->name, app(InstanceDestroyEngineFlow::class)->steps($operation)))
-        ->toBe(["dns-{$clone->node_id}", "withdraw-{$clone->node_id}", "sibling-{$clone->node_id}", 'release', 'remove']);
+        ->toBe(["account-{$clone->node_id}", "identity-{$clone->node_id}", 'dnsread-0-records', 'dnsunlink-0-records', 'dnsread-0-catalog', 'dnsunlink-0-catalog', 'dns-0',
+            "caddyread-{$clone->node_id}", "guard-{$clone->node_id}", "caddyunlink-{$clone->node_id}", "withdraw-{$clone->node_id}", "poll-{$clone->node_id}",
+            "leaf-{$clone->node_id}-0", "leafhome-{$clone->node_id}-0", "sibling-{$clone->node_id}", 'release', 'remove'])
+        // The admission captured the digests of the files it rendered from, so the guards hold the live render.
+        ->and($operation->input['route_guards'][$clone->node_id]['caddy'])->toBe($row['caddy']['from_sha256'])
+        ->and($operation->input['route_guards'][$clone->node_id]['records'])->toBe($row['dns']['records']['from_sha256']);
 });
 
 it('keeps the release outcome and the container\'s own failure when the removal fails after a withdrawal', function (bool $released): void {
@@ -1293,7 +1342,7 @@ it('withdraws a Route-owning clone through the engine, keeps it fenced across a 
     $sent = [];
     destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload('{"actions":["instance.destroy","route.withdraw_site","dns.publish_records"],"features":["dns.guarded_records"]}');
+            return new Payload(json_encode(['actions' => DestroyRoutePrimitives, 'features' => []], JSON_THROW_ON_ERROR));
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
@@ -1308,18 +1357,36 @@ it('withdraws a Route-owning clone through the engine, keeps it fenced across a 
     app(StartSwampRun::class)->start($operation);
     $engine = app(Engine::class);
     $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $guard = $operation->input['route_guards'][$node];
     $receipt = static fn (array $order, array $result): array => ['node' => $node, 'line' => ['action' => $order['action'], 'target' => $order['target'],
         'operation' => $order['operation'], ...$result]];
+    // Each primitive answers as the Node would: a read finds the file the Gateway rendered from, the account resolves.
+    $answer = static fn (array $order): array => match ($order['action']) {
+        'file.read' => ['status' => 'output', 'stdout' => json_encode(['state' => 'present', 'type' => 'file', 'sha256' => match ($order['input']['path']) {
+            '/etc/caddy/Caddyfile' => $guard['caddy'], '/etc/dnsmasq.d/orbit-records.conf' => $guard['records'], default => $guard['catalog_file'],
+        }], JSON_THROW_ON_ERROR)],
+        'account.read' => ['status' => 'output', 'stdout' => json_encode(['state' => 'present', 'user' => 'orbit', 'uid' => 1000, 'gid' => 1001, 'group' => 'staff', 'home' => '/home/orbit'], JSON_THROW_ON_ERROR)],
+        default => ['status' => 'applied', 'changes' => 1],
+    };
+    $step = static fn (string $name): string => $operation->id.':'.$name;
+    $answered = [];
+    $drive = function (string $until) use (&$sent, &$answered, $engine, $receipt, $answer, $step): void {
+        while (($order = array_values(array_filter($sent, static fn (array $order): bool => ! in_array($order['operation'], $answered, true)))[0] ?? null) !== null
+            && $order['operation'] !== $step($until)) {
+            $answered[] = $order['operation'];
+            $engine->onReceipt($receipt($order, $answer($order)));
+        }
+    };
 
-    expect(array_column($sent, 'operation'))->toBe([$operation->id.":dns-{$node}"])
-        ->and($sent[0]['input']['records'])->toHaveKeys(['blob', 'from_sha256'])->and($sent[0]['input']['records']['blob'])->toHaveKey('sha256');
-    $engine->onReceipt($receipt($sent[0], ['status' => 'applied', 'changes' => 2]));
-    expect(array_column($sent, 'operation'))->toBe([$operation->id.":dns-{$node}", $operation->id.":withdraw-{$node}"]);
+    $drive("withdraw-{$node}");
+    expect(array_column($sent, 'operation'))->toBe(array_map($step, ["account-{$node}", 'dnsread-0-records', 'dnsread-0-catalog', 'dns-0', "caddyread-{$node}", "withdraw-{$node}"]))
+        ->and(array_column($sent, 'action', 'operation')[$step('dns-0')])->toBe('config.apply')
+        ->and(array_column($sent, 'input', 'operation')[$step('dns-0')]['files'][0]['from_sha256'])->toBe($guard['records']);
 
     // The withdrawal's receipt is lost: the deadline sends the same step again, and the Instance stays fenced meanwhile.
     $this->travel(31)->seconds();
     $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
-    $withdrawals = array_values(array_filter($sent, static fn (array $order): bool => $order['operation'] === $operation->id.":withdraw-{$node}"));
+    $withdrawals = array_values(array_filter($sent, static fn (array $order): bool => $order['operation'] === $step("withdraw-{$node}")));
     expect($withdrawals)->toHaveCount(2)->and($withdrawals[1]['nonce'])->not->toBe($withdrawals[0]['nonce'])
         ->and($withdrawals[1]['input'])->toBe($withdrawals[0]['input'])
         ->and($operation->refresh()->lock_key)->toBe(OperationStore::lockKey('instance', $clone->id))
@@ -1332,10 +1399,13 @@ it('withdraws a Route-owning clone through the engine, keeps it fenced across a 
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', "withdraw-{$node}")->value('status'))->toBe('sent');
 
     // The Node's journal answers the second send with the stored result of the one execution.
+    $answered[] = $step("withdraw-{$node}");
     $engine->onReceipt($receipt($withdrawals[1], ['status' => 'refused', 'reason' => 'replayed_nonce',
-        'first' => ['action' => 'route.withdraw_site', 'target' => (string) $node, 'operation' => $operation->id.":withdraw-{$node}", 'status' => 'applied', 'changes' => 3, 'repeat' => true]]));
+        'first' => ['action' => 'config.apply', 'target' => (string) $node, 'operation' => $step("withdraw-{$node}"), 'status' => 'applied', 'changes' => 3, 'repeat' => true]]));
+    $drive('remove');
     $remove = array_values(array_filter($sent, static fn (array $order): bool => $order['action'] === 'instance.destroy'));
     expect($remove)->toHaveCount(1)
+        ->and(array_column($sent, 'operation'))->toContain($step("poll-{$node}"), $step("leaf-{$node}-0"), $step("leafhome-{$node}-0"))
         ->and(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])->route_withdrawn_at)->not->toBeNull()
         // The Route Nodes are free once withdrawn; the Instance stays fenced by its own lock until the removal's receipt.
         ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->exists())->toBeFalse()

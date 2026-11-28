@@ -12,6 +12,7 @@ use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Routes\RouteDestroyEngineFlow;
 use App\Domain\Routes\RouteFileGuards;
+use App\Domain\Routes\RouteWithdrawalSteps;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -414,12 +415,12 @@ it('accepts each pool form the writers produce from the recorded scopes, and ref
     // Written by Swamp's mergePhp (sections.ts) from the Gateway's render.
     $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/swamp-pool-forms.json')), true, 512, JSON_THROW_ON_ERROR);
     foreach ($fixture['cases'] as $case) {
-        expect(RouteDestroyEngineFlow::forms($case['gateway_render'], ['1001', 'staff']))->toContain($case['written']);
+        expect(RouteWithdrawalSteps::forms($case['gateway_render'], ['1001', 'staff']))->toContain($case['written']);
     }
     // route.withdraw_site's output in route/src/tests.rs (a_withdrawal_keeps_a_sibling_scope_byte_for_byte_across_the_render_separator):
     // the removed scope's separator stays after the scope that is now last.
-    expect(RouteDestroyEngineFlow::forms("[seven]\ngroup = __ORBIT_NODE_GROUP__\n", ['1001', 'staff']))->toContain("[seven]\ngroup = staff\n\n")
-        ->and(RouteDestroyEngineFlow::forms("[seven]\ngroup = __ORBIT_NODE_GROUP__\n", ['1001', 'staff']))->not->toContain("[seven]\ngroup = staff\nchanged = 1\n");
+    expect(RouteWithdrawalSteps::forms("[seven]\ngroup = __ORBIT_NODE_GROUP__\n", ['1001', 'staff']))->toContain("[seven]\ngroup = staff\n\n")
+        ->and(RouteWithdrawalSteps::forms("[seven]\ngroup = __ORBIT_NODE_GROUP__\n", ['1001', 'staff']))->not->toContain("[seven]\ngroup = staff\nchanged = 1\n");
 });
 
 it('puts the captured Caddyfile back only after a pool failed, guarded by the withdrawal it wrote', function (): void {
