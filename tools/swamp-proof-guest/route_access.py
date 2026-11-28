@@ -55,6 +55,15 @@ class AccessLane(RouteLane):
                 subprocess.run(['tar', 'czf', str(archive), '-C', str(checkout), '.'], check=True, timeout=120)
         return archive
 
+    def route_create(self, name, clone, web_root=None):
+        """The sibling's Route runs on Swamp: the VPN Node without the host family keeps it there, so the sibling stands apart
+        from the engine's DNS step (ORB-6408)."""
+        self.set_dns(True, host=False)
+        try:
+            super().route_create(name, clone, web_root)
+        finally:
+            self.set_dns(True)
+
     @traced
     def host_route(self, name, via, sibling):
         """One host checkout, its Instance row, and its Route through `via`. The VPN Node without the host family keeps the whole
