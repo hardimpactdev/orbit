@@ -417,7 +417,11 @@ fn reachable(system: &impl System, path: &str, account: &Account) -> std::io::Re
             };
         }
         let stat = rustix::fs::fstat(&at)?;
-        let access = system.xattr(at.as_fd(), ACCESS)?;
+        // A file system without ACLs, such as ramfs, checks the mode alone.
+        let access = match system.xattr(at.as_fd(), ACCESS) {
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error()) => None,
+            held => held?,
+        };
         let list = access.as_deref().map_or_else(|| Ok(List::from_mode(stat.st_mode)), List::decode).map_err(std::io::Error::other)?;
         if !account.may(&list, &stat, 1) {
             return Ok(false);

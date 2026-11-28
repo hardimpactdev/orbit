@@ -367,7 +367,9 @@ Both compare the whole list, so a cut entry that is recorded answers `0` on a re
 
 `owner` names the user every changed path must belong to. A path of another owner is left as it is and reported, as `setfacl` run as the checkout account fails on it.
 
-Before anything changes, the account must have search on the system root and every ancestor of the tree root, by each one's mode and access list. A root it cannot reach, such as one below its own `0600` folder, changes nothing and answers one skip with reason `unreachable`, as `find` and `setfacl` run as it change nothing there. A typed skip, not a failure, so the caller refuses on the count as for every other skip.
+Before anything changes, the account must have search on the system root and every ancestor of the tree root, by each one's mode and access list. An ancestor on a file system without ACLs, such as ramfs, whose read answers "not supported", is checked by its mode alone; any other read error fails the order.
+
+A root it cannot reach, such as one below its own `0600` folder, changes nothing and answers one skip with reason `unreachable`, as `find` and `setfacl` run as it change nothing there. A typed skip, not a failure, so the caller refuses on the count as for every other skip.
 
 The walk lists a folder only when that account, with its primary and supplementary groups, may read it and may search it after the change. Read and search are checked on their own, each in the kernel's order: owner, named user, then the owning and named groups, where any matching group that holds the bit under the mask grants it, then other. So a foreign folder it reads through one group and searches through another is walked.
 

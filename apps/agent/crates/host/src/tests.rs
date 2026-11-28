@@ -49,6 +49,8 @@ struct Fake {
     synced: RefCell<Vec<std::path::PathBuf>>,
     /// The groups the test's own account is in instead of its group, for an owner guard.
     own_groups: RefCell<Option<Vec<u32>>>,
+    /// A path whose attribute reads fail with this error number, as on a file system without ACLs.
+    unsupported: RefCell<Option<(&'static str, i32)>>,
 }
 
 /// How the fake's next `set_hostname` misbehaves.
@@ -62,7 +64,7 @@ enum HostnameFault {
 
 impl Fake {
     fn new() -> Self {
-        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default(), own_groups: RefCell::default() }
+        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default(), own_groups: RefCell::default(), unsupported: RefCell::default() }
     }
 
     fn put(&mut self, content: &[u8]) -> serde_json::Value {
@@ -217,6 +219,12 @@ impl System for Fake {
     fn xattr(&self, fd: std::os::fd::BorrowedFd<'_>, name: &str) -> std::io::Result<Option<Vec<u8>>> {
         if self.fail_next_read.replace(false) {
             return Err(std::io::Error::other("scripted read failure"));
+        }
+        let at = fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd))).expect("descriptor path");
+        if let Some((path, errno)) = self.unsupported.borrow().as_ref() {
+            if at == self.path(path) {
+                return Err(std::io::Error::from_raw_os_error(*errno));
+            }
         }
         acl::read_xattr(fd, name)
     }
@@ -1694,6 +1702,37 @@ fn acl_ensure_owner_guard_checks_listing_and_search_each_through_any_group() {
     let held = acl_ensure(&fake, &input).expect("applied");
     assert_eq!(held.skipped_inaccessible, 1);
     assert!(held.skipped.iter().any(|skipped| (skipped.path.as_str(), skipped.reason) == ("/srv/app/split", Reason::Inaccessible)));
+}
+
+#[test]
+fn acl_ensure_owner_guard_reads_the_mode_of_an_ancestor_without_acls() {
+    let fake = Fake::new();
+    let paths = app_tree(&fake);
+    reachable_root(&fake);
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "app"});
+    // `/srv` answers "not supported", as ramfs does: its 0755 mode grants search.
+    fake.unsupported.replace(Some(("/srv", 95)));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 6, ..Acl::default() }));
+    // Its 0600 mode does not, also with an ACL that a file system without ACLs cannot hold.
+    let fresh = Fake::new();
+    let fresh_paths = app_tree(&fresh);
+    reachable_root(&fresh);
+    put(&fresh, "/srv", acl::ACCESS, &[(1, NONE, 7), (4, NONE, 0), (0x20, NONE, 0)]);
+    fs::set_permissions(fresh.path("/srv"), fs::Permissions::from_mode(0o600)).expect("mode 0600");
+    fresh.unsupported.replace(Some(("/srv", 95)));
+    let held = acl_ensure(&fresh, &input).expect("answered");
+    assert_eq!((held.changes, held.skipped_unreachable), (0, 1));
+    fs::set_permissions(fresh.path("/srv"), fs::Permissions::from_mode(0o755)).expect("mode 0755");
+    assert!(fresh_paths.iter().all(|path| listed(&fresh, path, acl::ACCESS).is_none()), "nothing changed");
+    // Every other read error fails the order and writes nothing.
+    let failing = Fake::new();
+    let failing_paths = app_tree(&failing);
+    reachable_root(&failing);
+    failing.unsupported.replace(Some(("/srv", 5)));
+    assert_eq!(acl_ensure(&failing, &input).expect_err("EIO").code, "acl.ensure_failed");
+    failing.unsupported.replace(None);
+    assert!(failing_paths.iter().all(|path| listed(&failing, path, acl::ACCESS).is_none()));
+    assert_eq!(paths.len(), 6);
 }
 
 #[test]
