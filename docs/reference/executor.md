@@ -553,7 +553,9 @@ Without `strict`, `systemd.unit.ensure` accepts a unit systemd has not loaded, c
 
 `"strict": true` keeps the unit rules of `process.ensure_state` and `schedule.ensure_timer`. An executor with the host family reports the `systemd.unit.strict` feature, so admission sends a strict order only to a Node that names it. An executor whose strict order runs as this section says also reports `systemd.unit.strict_parity`. Agent `0.42.0` reports only `systemd.unit.strict`: its strict order waits for a settled state within one deadline, so a flow that replaces those actions sends a strict order only to a Node that reports `systemd.unit.strict_parity`.
 
-A strict order reads the unit once, changes only what differs, and reads it once more. It never waits for a transition. Every call is its own `systemctl <verb> -- <unit>` with a clean environment, and each call may take `budget_ms` to itself, as each of the old actions' calls had `timeout 20`. No deadline spans the order, so the Gateway sends `budget_ms: 20000` to keep the old limits.
+A strict order reads the unit once, changes only what differs, and reads it once more. It never waits for a transition. Every call is its own `systemctl <verb> -- <unit>` in the executor's own environment, as the old actions' calls were, so `SYSTEMD_OFFLINE` and `TZ` reach it alike. Each call runs under `timeout` with the whole `budget_ms` as its limit, as each of the old actions' calls had `timeout 20`. No deadline spans the order, so the Gateway sends `budget_ms: 20000` to keep the old limits.
+
+Only `timeout`'s exit says a call ran out: exit 124, or 137 when it had to kill the call. A call that exited `0` is its answer, however late the executor sees it.
 
 | Step | Call | Failure |
 | --- | --- | --- |

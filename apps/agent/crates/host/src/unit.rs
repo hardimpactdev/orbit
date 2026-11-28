@@ -9,8 +9,9 @@ use std::time::Duration;
 use regex::Regex;
 use serde::Deserialize;
 
-use crate::unit_once::Unit;
 use crate::{invalid, parse, strings, Failure, System};
+
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
 static UNIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@_.:-]{1,200}\.(service|timer|socket)$").expect("a valid pattern"));
 
@@ -137,7 +138,8 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
 }
 
 /// The process family's unit rules, as `process.ensure_state` and `schedule.ensure_timer` keep them. Each call is its own
-/// `systemctl ... -- <unit>`, bounded by `budget_ms` alone; no deadline spans the order, and nothing waits for a transition.
+/// `systemctl ... -- <unit>` in the executor's environment, bounded by `budget_ms` alone; no deadline spans the order, and
+/// nothing waits for a transition.
 /// The first read is taken as found: it must answer `LoadState`, `ActiveState`, `SubState` and `UnitFileState` and, with
 /// `report`, `NextElapseUSecRealtime`, and then be `loaded`. Only an exact differing `UnitFileState` (`enabled` or `disabled`)
 /// changes the boot policy, and only an exact differing `ActiveState` (`active` or `inactive`) runs a blocking start or stop,
@@ -156,9 +158,16 @@ fn strict(system: &impl System, input: &Input) -> Result<Ensured, Failure> {
         return Err(invalid("final_stop"));
     }
     let limit = Duration::from_millis(input.budget_ms);
-    // Each call gets the whole limit to itself, as each of the process family's calls got `timeout 20`.
+    // Each call gets the whole limit to itself, in the executor's own environment, as each of the process family's calls got
+    // `timeout 20`. Only `timeout`'s exit says whether the limit ended the call: a late wakeup after an answer is the answer.
     let systemctl = |args: &[&str], code: &'static str| {
-        Unit { system, name: &input.unit, deadline: system.now() + limit }.systemctl(args).map_err(|call| call.into_failure(code, code, &input.unit))
+        let exit = system.run_for(limit, &[strings(&[SYSTEMCTL]), strings(args), strings(&["--", &input.unit])].concat()).map_err(|error| Failure::new(code, error))?;
+        match exit.code {
+            Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
+            // `timeout` exits 124 when the limit ended the call, and 137 when it had to kill it.
+            Some(124 | 137) => Err(Failure::new(code, format!("{}: systemctl {} outlasted {} ms", input.unit, args[0], input.budget_ms))),
+            _ => Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
+        }
     };
     let before = shown(&systemctl, input, "unit.apply_failed")?;
     if before.load != "loaded" {

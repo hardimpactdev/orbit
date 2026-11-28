@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::{unit_ensure, unit_ensure_answer, System};
+use crate::{unit_ensure, unit_ensure_answer, Exit, System};
 
 /// One unit as `systemctl show` reports it, the verbs that fail, every `systemctl` argv it was given with its time limit, and
 /// a clock that each call moves by its cost, up to the call's time limit.
@@ -31,8 +31,12 @@ struct Units {
     cost: Cell<Duration>,
     costs: RefCell<Vec<(&'static str, Duration)>>,
     calls: RefCell<Vec<Vec<String>>>,
-    /// The time limit each clean call was given.
+    /// The time limit each strict call was given.
     limits: RefCell<Vec<Duration>>,
+    /// How much later than its exit a call's parent wakes, on the clock.
+    late: Cell<Duration>,
+    /// Properties every read after the first answers instead.
+    back: RefCell<Vec<(&'static str, &'static str)>>,
     clock: RefCell<std::time::Instant>,
 }
 
@@ -53,6 +57,8 @@ impl Units {
             costs: RefCell::default(),
             calls: RefCell::default(),
             limits: RefCell::default(),
+            late: Cell::default(),
+            back: RefCell::default(),
             clock: RefCell::new(std::time::Instant::now()),
         }
     }
@@ -92,7 +98,11 @@ impl Units {
                 let asked = |name: &str| argv.iter().filter_map(|arg| arg.strip_prefix("--property=")).any(|list| list.split(',').any(|part| part == name));
                 let next = self.next_elapse.borrow().map(|next| ("NextElapseUSecRealtime", next));
                 let properties = [("LoadState", *self.load.borrow()), ("ActiveState", active), ("SubState", sub), ("UnitFileState", *self.file.borrow())];
-                Ok(properties.into_iter().chain(next).filter(|(name, _)| asked(name) && !self.omitted(name)).map(|(name, value)| [name, "=", value, "\n"].concat()).collect())
+                let back = |(name, value): (&'static str, &'static str)| {
+                    let changed = self.back.borrow().iter().find(|(changed, _)| *changed == name).map(|(_, value)| *value);
+                    (name, changed.filter(|_| self.reads.get() > 1).unwrap_or(value))
+                };
+                Ok(properties.into_iter().chain(next).map(back).filter(|(name, _)| asked(name) && !self.omitted(name)).map(|(name, value)| [name, "=", value, "\n"].concat()).collect())
             }
             "enable" => {
                 *self.file.borrow_mut() = "enabled";
@@ -135,18 +145,26 @@ impl System for Units {
         Err("no status".to_owned())
     }
 
-    fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
+    fn run_clean(&self, _limit: Duration, _argv: &[String]) -> Result<String, String> {
+        Err("the clean runner".to_owned())
+    }
+
+    /// As `timeout`: exit 124 when the call's cost outlasts its limit, else the answer's exit; the parent wakes `late` after.
+    fn run_for(&self, limit: Duration, argv: &[String]) -> Result<Exit, String> {
         if argv.iter().position(|arg| arg == "--") != Some(argv.len() - 2) {
             return Err(format!("the unit is not the one operand after --: {argv:?}"));
         }
         self.limits.borrow_mut().push(limit);
         let cost = self.costs.borrow().iter().find(|(verb, _)| *verb == argv[1]).map_or(self.cost.get(), |(_, cost)| *cost);
-        *self.clock.borrow_mut() += cost.min(limit);
+        *self.clock.borrow_mut() += cost.min(limit) + self.late.get();
         if cost > limit {
             self.calls.borrow_mut().push(argv.to_vec());
-            return Err("timeout ended the call".to_owned());
+            return Ok(Exit { code: Some(124), stdout: Vec::new(), stderr: Vec::new() });
         }
-        self.answer(argv)
+        Ok(match self.answer(argv) {
+            Ok(stdout) => Exit { code: Some(0), stdout: stdout.into_bytes(), stderr: Vec::new() },
+            Err(stderr) => Exit { code: Some(1), stdout: Vec::new(), stderr: stderr.into_bytes() },
+        })
     }
 
     fn blob(&self, _sha256: &str) -> Result<Vec<u8>, String> {
@@ -230,7 +248,8 @@ fn strict_stops_an_activating_unit_at_once() {
 
 #[test]
 fn strict_gives_each_call_its_own_limit() {
-    // Every call gets the order's `budget_ms` to itself, as each process family call got `timeout 20`: five 15 s calls pass.
+    // Every call gets the order's whole `budget_ms` to itself, as each process family call got `timeout 20`: five 15 s
+    // calls pass.
     let units = Units::new("loaded", "active", "disabled");
     units.cost.set(Duration::from_secs(15));
     assert_eq!(unit_ensure(&units, &strict(&json!({"enabled": true, "state": "stopped", "final_stop": true}))), Ok(2));
@@ -244,6 +263,15 @@ fn strict_gives_each_call_its_own_limit() {
     let units = Units::new("loaded", "inactive", "enabled");
     units.costs.borrow_mut().push(("stop", Duration::from_secs(23)));
     assert_eq!(code(&units, &strict(&json!({"state": "stopped", "final_stop": true}))), "unit.stop_failed");
+}
+
+#[test]
+fn strict_counts_an_answer_that_its_parent_saw_late() {
+    // Each call exits within its limit, but the parent wakes 30 s later each time: the exit decides, not the clock.
+    let units = Units::new("loaded", "active", "disabled");
+    units.late.set(Duration::from_secs(30));
+    assert_eq!(unit_ensure(&units, &strict(&json!({"enabled": true, "state": "stopped", "final_stop": true}))), Ok(2));
+    assert_eq!(units.changes(), ["enable", "stop", "stop"]);
 }
 
 #[test]
@@ -275,6 +303,13 @@ fn strict_answers_one_code_per_phase() {
     assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.read_failed");
     let units = Units::new("loaded", "failed", "enabled");
     assert_eq!(code(&units, &strict(&json!({"state": "stopped"}))), "unit.state_mismatch");
+    // A read-back that differs only in its load state, or only in its boot policy.
+    for (property, value) in [("LoadState", "error"), ("UnitFileState", "enabled-runtime")] {
+        let units = Units::new("loaded", "active", "enabled");
+        units.back.borrow_mut().push((property, value));
+        assert_eq!(code(&units, &strict(&json!({"state": "running"}))), "unit.state_mismatch", "{property}");
+        assert_eq!(units.changes(), Vec::<String>::new());
+    }
     // Without strict every phase stays `unit.ensure_failed`.
     let units = Units::new("loaded", "inactive", "disabled");
     units.fail.borrow_mut().push("start");
@@ -333,6 +368,11 @@ fn strict_report_answers_the_timer_read_back() {
     // An empty next elapse is answered empty.
     *units.next_elapse.borrow_mut() = Some("");
     assert_eq!(report(&units, &timer()), json!({"changes": 0, "load_state": "loaded", "active_state": "active", "unit_file_state": "enabled", "next_elapse": ""}));
+    // A next elapse that moves between the reads is answered as the read-back found it.
+    let units = Units::new("loaded", "active", "enabled");
+    *units.next_elapse.borrow_mut() = Some("Sat 2026-11-28 17:00:00 UTC");
+    units.back.borrow_mut().push(("NextElapseUSecRealtime", "Sun 2026-11-29 17:00:00 UTC"));
+    assert_eq!(report(&units, &timer()), json!({"changes": 0, "load_state": "loaded", "active_state": "active", "unit_file_state": "enabled", "next_elapse": "Sun 2026-11-29 17:00:00 UTC"}));
     // Without report the answer stays the count, and the next elapse is read but not required, as for a process unit.
     let units = Units::new("loaded", "active", "enabled");
     let input = json!({"unit": "web.service", "enabled": true, "state": "running", "budget_ms": 20000, "strict": true});
