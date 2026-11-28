@@ -1,15 +1,31 @@
 //! `file.line.ensure`: one line, or one block of lines between a begin and an end marker, in one existing file, present or
 //! absent. Every other byte of the file stays as it is: its lines, their order, their whitespace and the final newline.
 //! Written with `file.ensure`'s guards: the file opens without following a link, `from_sha256` guards it, the new bytes
-//! go beside it and move in place, the folder is synced, and the file is read back.
+//! go beside it with the old owner, mode and access list and move in place only while the old file is still as read, the
+//! folder is synced, and the file is read back.
 
 use std::fs as stdfs;
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
+use std::os::unix::fs::{fchown, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::acl::ACCESS;
 use crate::fs;
 use crate::{absolute, invalid, parse, sha256, Failure, Ids, System, DIGEST};
+
+/// What one plain file holds, read through one descriptor opened without following a link.
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    content: Vec<u8>,
+    ids: Ids,
+    identity: fs::Identity,
+    links: u64,
+    /// Its access list, `None` when it has only its mode bits.
+    acl: Option<Vec<u8>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,32 +83,58 @@ pub fn line_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     let failed = |detail: String| Failure::new("file.line_failed", detail);
     let path = &input.path;
     let dest = system.path(path);
-    let Some((current, ids, identity)) = held(&dest, path)? else {
+    let Some(before) = held(system, &dest, path)? else {
         // A missing file holds no line: absent holds already, present has no file to edit.
         return match input.state {
             State::Absent => Ok(0),
             State::Present => Err(Failure::new("file.line_missing", format!("{path} is missing"))),
         };
     };
-    let wanted = render(&current, &target, input.state).map_err(|detail| Failure::new("file.line_ambiguous", format!("{path}: {detail}")))?;
+    let wanted = render(&before.content, &target, input.state).map_err(|detail| Failure::new("file.line_ambiguous", format!("{path}: {detail}")))?;
     if let Some(from) = &input.from_sha256 {
-        if sha256(&current) != *from && wanted.is_some() {
+        if sha256(&before.content) != *from && wanted.is_some() {
             return Err(Failure::new("owned_revision_conflict", format!("{path} changed outside this render")));
         }
     }
     let Some(wanted) = wanted else {
         return Ok(0);
     };
-    // The file must still be the one read, byte for byte, when its replacement moves in.
-    if held(&dest, path)? != Some((current, ids, identity)) {
-        return Err(Failure::new("owned_revision_conflict", format!("{path} changed while it was edited")));
-    }
-    fs::replace(&dest, &wanted, ids).map_err(|error| failed(error.to_string()))?;
+    swap(system, &dest, path, &wanted, &before)?;
     system.sync_dir(dest.parent().unwrap_or_else(|| Path::new("/"))).map_err(|error| failed(error.to_string()))?;
-    match fs::read_linked(&dest).map_err(|error| failed(error.to_string()))? {
-        Some((content, held, _, 1)) if content == wanted && held == ids => Ok(1),
+    match read(system, &dest, path)? {
+        Some(after) if after.content == wanted && after.ids == before.ids && after.links == 1 && after.acl == before.acl => Ok(1),
         _ => Err(failed(format!("{path} read-back"))),
     }
+}
+
+/// Writes `wanted` to a new file beside `dest` with the owner, mode and access list of `before`, exactly: an access list
+/// the folder's default list gave the new file goes when `before` had none. It moves in place only when the live file is
+/// still `before`, checked after the new file is synced, right before the rename.
+fn swap(system: &impl System, dest: &Path, shown: &str, wanted: &[u8], before: &Held) -> Result<(), Failure> {
+    let failed = |error: std::io::Error| Failure::new("file.line_failed", format!("{shown}: {error}"));
+    let open = |path: &Path| stdfs::File::options().write(true).create_new(true).custom_flags(fs::NOFOLLOW).mode(0o600).open(path);
+    let (temporary, mut stream) = fs::scratch(dest, "partial", open).map_err(failed)?;
+    let Ids { uid, gid, mode } = before.ids;
+    let result = (|| {
+        fchown(&stream, Some(uid), Some(gid)).map_err(failed)?;
+        stream.set_permissions(stdfs::Permissions::from_mode(mode)).map_err(failed)?;
+        system.set_xattr(stream.as_fd(), ACCESS, before.acl.as_deref()).map_err(failed)?;
+        stream.write_all(wanted).and_then(|()| stream.sync_all()).map_err(failed)?;
+        let staged = stream.metadata().map_err(failed)?;
+        let acl = system.xattr(stream.as_fd(), ACCESS).map_err(failed)?;
+        if (staged.uid(), staged.gid(), staged.mode() & 0o7777) != (uid, gid, mode) || acl != before.acl {
+            return Err(Failure::new("file.line_failed", format!("{shown}: the new file does not hold the old owner, mode and access list")));
+        }
+        // Any change to the live file since it was read, its link count and access list included, stops the rename.
+        if !matches!(read(system, dest, shown), Ok(Some(live)) if live == *before) {
+            return Err(Failure::new("owned_revision_conflict", format!("{shown} changed while it was edited")));
+        }
+        stdfs::rename(&temporary, dest).map_err(failed)
+    })();
+    if result.is_err() {
+        let _ = stdfs::remove_file(&temporary);
+    }
+    result
 }
 
 /// The checked target, or `host.input_invalid`.
@@ -118,8 +160,8 @@ fn target(input: &Input) -> Result<Target<'_>, Failure> {
     }
 }
 
-/// The plain file at `dest`, with its owner, mode and identity, opened without following a link; `None` when missing.
-fn held(dest: &Path, shown: &str) -> Result<Option<(Vec<u8>, Ids, fs::Identity)>, Failure> {
+/// The plain file at `dest` with one link, opened without following a link; `None` when missing.
+fn held(system: &impl System, dest: &Path, shown: &str) -> Result<Option<Held>, Failure> {
     match stdfs::symlink_metadata(dest) {
         Ok(meta) if meta.file_type().is_symlink() => return Err(Failure::new("file.line_link", format!("{shown} is a link"))),
         Ok(meta) if !meta.file_type().is_file() => return Err(Failure::new("file.line_not_file", format!("{shown} is not a plain file"))),
@@ -127,11 +169,30 @@ fn held(dest: &Path, shown: &str) -> Result<Option<(Vec<u8>, Ids, fs::Identity)>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Failure::new("file.line_failed", format!("{shown}: {error}"))),
     }
-    match fs::read_linked(dest).map_err(|error| Failure::new("file.line_failed", format!("{shown}: {error}")))? {
+    match read(system, dest, shown)? {
         // A new file moved in place of a shared inode would leave its other names with the old bytes.
-        Some((_, _, _, links)) if links > 1 => Err(Failure::new("file.line_shared", format!("{shown} has {links} hard links"))),
-        held => Ok(held.map(|(content, ids, identity, _)| (content, ids, identity))),
+        Some(held) if held.links > 1 => Err(Failure::new("file.line_shared", format!("{shown} has {} hard links", held.links))),
+        held => Ok(held),
     }
+}
+
+/// What the plain file at `dest` holds, from one descriptor opened with `O_NOFOLLOW`; `None` when missing.
+fn read(system: &impl System, dest: &Path, shown: &str) -> Result<Option<Held>, Failure> {
+    let failed = |error: std::io::Error| Failure::new("file.line_failed", format!("{shown}: {error}"));
+    let mut stream = match stdfs::File::options().read(true).custom_flags(fs::NOFOLLOW).open(dest) {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    };
+    let meta = stream.metadata().map_err(failed)?;
+    if !meta.file_type().is_file() {
+        return Err(Failure::new("file.line_not_file", format!("{shown} is not a plain file")));
+    }
+    let mut content = Vec::new();
+    stream.read_to_end(&mut content).map_err(failed)?;
+    let acl = system.xattr(stream.as_fd(), ACCESS).map_err(failed)?;
+    let ids = Ids { uid: meta.uid(), gid: meta.gid(), mode: meta.mode() & 0o7777 };
+    Ok(Some(Held { content, ids, identity: (meta.dev(), meta.ino()), links: meta.nlink(), acl }))
 }
 
 /// A line's first field: the bytes after any leading spaces and tabs, up to the next one.

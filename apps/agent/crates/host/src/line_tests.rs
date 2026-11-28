@@ -6,12 +6,25 @@ use serde_json::json;
 
 use super::*;
 
+/// What a test does to the scratch root while a replacement is staged: the first `set_xattr` is on the new file.
+type Staging = Box<dyn FnOnce(&Path)>;
+
+/// A change to the scratch root, by name.
+type Change = (&'static str, fn(&Path));
+
 /// A scratch root and nothing else: `file.line.ensure` runs no command and reads no blob, so each would fail.
-struct Root(tempfile::TempDir);
+struct Root(tempfile::TempDir, std::cell::RefCell<Option<Staging>>);
 
 impl System for Root {
     fn root(&self) -> &Path {
         self.0.path()
+    }
+
+    fn set_xattr(&self, fd: std::os::fd::BorrowedFd<'_>, name: &str, value: Option<&[u8]>) -> std::io::Result<()> {
+        if let Some(staging) = self.1.borrow_mut().take() {
+            staging(self.0.path());
+        }
+        crate::acl::write_xattr(fd, name, value)
     }
 
     fn run(&self, _: u32, argv: &[String]) -> Result<String, String> {
@@ -39,7 +52,7 @@ const HOSTS: &str = "127.0.0.1\tlocalhost\n  ::1   localhost ip6-localhost\n\n# 
 const NSSWITCH: &str = "# /etc/nsswitch.conf\npasswd:         files systemd\ngroup:          files systemd\nhosts:          files dns\nnetworks:       files\n";
 
 fn root(path: &str, content: &str) -> Root {
-    let root = Root(tempfile::tempdir().expect("a scratch root"));
+    let root = Root(tempfile::tempdir().expect("a scratch root"), std::cell::RefCell::default());
     let dest = root.path(path);
     fs::create_dir_all(dest.parent().expect("a parent")).expect("parent");
     fs::write(&dest, content).expect("write");
@@ -219,4 +232,84 @@ fn bytes_that_are_not_utf8_stay_as_they_are() {
     let input = json!({"path": "/etc/hosts", "state": "present", "line": "added"});
     assert_eq!(twice(&root, &input), 1);
     assert_eq!(fs::read(root.path("/etc/hosts")).expect("read"), b"\xff\xfe raw\r\nkeep\nadded\n");
+}
+
+/// An access or default list in the kernel's version 2 format: owner `rw`, user 65534 `r`, group `r`, mask `r`, other none.
+fn named_reader() -> Vec<u8> {
+    let entries: [(u16, u16, u32); 5] = [(0x01, 6, u32::MAX), (0x02, 4, 65534), (0x04, 4, u32::MAX), (0x10, 4, u32::MAX), (0x20, 0, u32::MAX)];
+    entries.iter().fold(2_u32.to_le_bytes().to_vec(), |mut bytes, (tag, perm, id)| {
+        bytes.extend_from_slice(&tag.to_le_bytes());
+        bytes.extend_from_slice(&perm.to_le_bytes());
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes
+    })
+}
+
+fn attribute(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).expect("open");
+    crate::acl::read_xattr(std::os::fd::AsFd::as_fd(&file), name).expect("xattr")
+}
+
+fn set_attribute(path: &Path, name: &str, value: &[u8]) {
+    let file = fs::File::open(path).expect("open");
+    crate::acl::write_xattr(std::os::fd::AsFd::as_fd(&file), name, Some(value)).expect("set xattr");
+}
+
+#[test]
+fn an_edit_keeps_the_access_list_the_file_had() {
+    let root = root("/etc/hosts", "a\n");
+    set_attribute(&root.path("/etc/hosts"), crate::acl::ACCESS, &named_reader());
+    let mode = fs::metadata(root.path("/etc/hosts")).expect("meta").mode() & 0o7777;
+    assert_eq!(twice(&root, &json!({"path": "/etc/hosts", "state": "present", "line": "b"})), 1);
+    assert_eq!(text(&root, "/etc/hosts"), "a\nb\n");
+    assert_eq!(attribute(&root.path("/etc/hosts"), crate::acl::ACCESS), Some(named_reader()), "the named reader stays");
+    assert_eq!(fs::metadata(root.path("/etc/hosts")).expect("meta").mode() & 0o7777, mode);
+}
+
+#[test]
+fn an_edit_takes_no_access_list_from_the_folders_default_list() {
+    let root = root("/etc/hosts", "a\n");
+    set_attribute(&root.path("/etc"), crate::acl::DEFAULT, &named_reader());
+    assert_eq!(attribute(&root.path("/etc/hosts"), crate::acl::ACCESS), None);
+    assert_eq!(twice(&root, &json!({"path": "/etc/hosts", "state": "absent", "line": "a"})), 1);
+    assert_eq!(text(&root, "/etc/hosts"), "");
+    assert_eq!(attribute(&root.path("/etc/hosts"), crate::acl::ACCESS), None, "no named reader joins");
+    assert_eq!(fs::metadata(root.path("/etc/hosts")).expect("meta").mode() & 0o7777, 0o640);
+}
+
+#[test]
+fn a_file_that_changes_while_its_replacement_is_staged_is_never_replaced() {
+    let held = "127.0.1.1 a\nhosts: files\n# B\nx\n# E\n";
+    let block = |lines: Option<&[&str]>| {
+        let mut block = json!({"begin": "# B", "end": "# E"});
+        if let Some(lines) = lines {
+            block["lines"] = json!(lines);
+        }
+        block
+    };
+    let inputs = [
+        json!({"path": "/etc/hosts", "state": "present", "line": "new"}),
+        json!({"path": "/etc/hosts", "state": "absent", "line": "hosts: files"}),
+        json!({"path": "/etc/hosts", "state": "present", "key": "127.0.1.1", "line": "127.0.1.1 b"}),
+        json!({"path": "/etc/hosts", "state": "absent", "key": "127.0.1.1"}),
+        json!({"path": "/etc/hosts", "state": "present", "block": block(Some(&["y"]))}),
+        json!({"path": "/etc/hosts", "state": "absent", "block": block(None)}),
+    ];
+    let changes: [Change; 4] = [
+        ("bytes", |root| fs::write(root.join("etc/hosts"), "changed\n").expect("write")),
+        ("mode", |root| fs::set_permissions(root.join("etc/hosts"), fs::Permissions::from_mode(0o644)).expect("chmod")),
+        ("access list", |root| set_attribute(&root.join("etc/hosts"), crate::acl::ACCESS, &named_reader())),
+        ("hard link", |root| fs::hard_link(root.join("etc/hosts"), root.join("etc/other")).expect("link")),
+    ];
+    for input in &inputs {
+        for (what, change) in changes {
+            let root = root("/etc/hosts", held);
+            *root.1.borrow_mut() = Some(Box::new(change));
+            assert_eq!(line_ensure(&root, input).map_err(|failure| failure.code), Err("owned_revision_conflict"), "{what}: {input}");
+            let after = text(&root, "/etc/hosts");
+            assert!(after == held || after == "changed\n", "{what}: {input}: the replacement never moved in");
+            let left: Vec<_> = fs::read_dir(root.path("/etc")).expect("list").map(|entry| entry.expect("entry").file_name()).collect();
+            assert!(left.iter().all(|name| !name.to_string_lossy().contains("partial")), "{what}: {input}: no scratch file stays");
+        }
+    }
 }

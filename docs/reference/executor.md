@@ -307,6 +307,8 @@ So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one a
 
 A line's first field is its bytes after any leading spaces and tabs, up to the next space or tab, such as `127.0.1.1` in `/etc/hosts` or `hosts:` in `/etc/nsswitch.conf`. With a key, the line's own first field must be the key. Lines and markers match whole lines, byte for byte, without the `\n`. Appended lines each end with `\n`. A last line without one gains it first, so it stays its own line. The end marker of a replaced block keeps the ending it had.
 
+Lines end with `\n` only. A file with CRLF endings keeps its `\r` as part of each line, so a line or marker sent without it does not match.
+
 Every value is one line: a `\n`, `\r` or NUL refuses. The line, key and markers must not be empty, the markers must differ, and no line of a block may be a marker. An unknown field or any other combination refuses `host.input_invalid`. Content outside UTF-8 stays byte for byte.
 
 It refuses before any write:
@@ -318,9 +320,13 @@ It refuses before any write:
 - `file.line_shared`: a file with more than one hard link. The new file moves in place of the old one, so the other names would keep the old bytes.
 - `file.line_missing`: a missing file for `present`. For `absent`, a missing file holds no line and answers `0`.
 - `owned_revision_conflict`: a live file that holds neither `from_sha256` nor already the result, as for `file.ensure`.
-- `owned_revision_conflict` too: a file whose bytes, owner, mode or inode changed between the read and the moment its replacement is ready.
+- `owned_revision_conflict` too: a file that changed after the read, checked again right before the rename.
 
-It uses `file.ensure`'s write. The new bytes go to a file it creates beside the old one, with the old owner and mode, synced and moved in place. It then syncs the folder and reads the file back through `O_NOFOLLOW`: the bytes, owner and mode it wrote, and one link. Any failed read, write, sync or read-back answers `file.line_failed`. The new file carries no extended attribute of the old one, such as an access list.
+That last check runs after the replacement is synced. It compares the bytes, owner, mode, inode, link count and access list.
+
+The new bytes go to a file it creates beside the old one, through `file.ensure`'s scratch name. That file takes the old owner and mode and exactly the old access list (`system.posix_acl_access`). When the old file had none, an access list inherited from the folder's default list is removed. A new file that does not hold them answers `file.line_failed` before the rename.
+
+It then syncs the folder and reads the file back through `O_NOFOLLOW`: the bytes, owner, mode and access list it wrote, and one link. Any failed read, write, sync or read-back answers `file.line_failed`. Other extended attributes of the old file are not carried.
 
 It meets the [five conditions](#what-a-primitive-may-be):
 
