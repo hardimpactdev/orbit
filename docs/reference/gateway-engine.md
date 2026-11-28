@@ -38,8 +38,8 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `route.update` | `current`, `csr-<i>`, `sign-<i>`, `site-<node>`, `probe-<i>`, `dns-<i>`, `cutover`, `grace`, `final-<node>`, `withdraw-<node>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `route.publish_site`, `dns.publish_records` (with `dns.guarded_records`), `route.withdraw_site` |
 | `instance.create` | `clone`, `fetch`, `copy_volume`, `prepare`, `start`, `club_key`, `checkout`, `spare`, `t3`, `stop` | `instance.clone`, `instance.fetch_branch`, `instance.copy_volume`, `instance.prepare`, `instance.start`, `instance.club_key`, `instance.checkout`, `instance.spare_volume`, `instance.t3`, `instance.stop` |
 | `instance.destroy` | `dns-<node>`, `withdraw-<node>`, `sibling-<node>`, `release` (a clone with Routes), `remove` | `dns.publish_records`, `route.withdraw_site`, `instance.destroy` |
-| `process.start`, `process.stop` | `converge` on the Process's Node | `process.ensure_state` |
-| `process.restart` | `read`, then `restart`, on the Process's Node | `process.read_instance`, `process.restart` |
+| `process.start`, `process.stop` | `converge` on the Process's Node | `systemd.unit.ensure` (with `systemd.unit.strict`) or `docker.container.ensure` |
+| `process.restart` | a unit's `boot`, then `restart`; a container's `restart`; on the Process's Node | `systemd.unit.ensure` (with `systemd.unit.strict`) and `systemd.unit.restart`, or `docker.container.restart` |
 | `schedule.enable` | `timer` on the Schedule's Node | `schedule.ensure_timer` |
 | `instance.fleet` (engine-only; follows `instance.create`) | `fleet_ready` | `instance.fleet_ready` |
 | `instance.complete` (follows `instance.create`) | zero steps (when nothing remains on the Node) | none |
@@ -211,7 +211,11 @@ A terminal receipt, including the original result in a nonce replay, must match 
 
 ### process.start and process.stop
 
-The engine runs a start or stop of a host systemd unit or a host Docker container, of a Node Process or an app-dev Instance Process, on a non-production Node only. One step, `converge`, sends `process.ensure_state` with the desired state and the boot policy Swamp's `Set boot policy` applies: enabled at boot only for a running Process that is not on demand. The executor's [process family](/reference/executor#the-process-family) converges and reads the state back.
+The engine runs a start or stop of a host systemd unit or a host Docker container, of a Node Process or an app-dev Instance Process, on a non-production Node only. 
+
+One step, `converge`, composes one catalogue primitive. A unit gets `systemd.unit.ensure` in its strict form (`strict: true`: a loaded unit, exact states and a code per phase) with the desired state and the boot policy Swamp's `Set boot policy` applies: enabled at boot only for a running Process that is not on demand. A stop also sets `final_stop`, Swamp's plain `Stop the unit`. A container gets `docker.container.ensure` with its name, state and image. The Gateway sends every name and a 60 s settle budget, and the primitive reads the state back.
+
+The Node must report the step's action, and for a unit the `systemd.unit.strict` feature; every agent before the 0.42.0 pin lacks them, so its Node takes the whole Swamp path.
 
 Eligibility comes from the Process and its placement, for both verbs, so one Process never splits its lifecycle across engines. These throw `EngineUnsupported` and run their whole Swamp workflow:
 
@@ -232,17 +236,17 @@ A collector of the AI router checks the lock before it writes or calls its Node 
 
 No budget fails a sent step and no expiry ends the Operation. A lost receipt is resent under the same step ID with a fresh nonce, and the Node's journal answers the stored result. The Process stays fenced until a terminal receipt. The step settles only on an `applied` receipt from its own Node, action and target.
 
-The end goes through `ProcessControlProjection`, so the success rows and result (`ready`, `state`) are the ones a Swamp run records. A failure records `operation.native_failed` with the Swamp step its phase stands for. That is the change (`Start the Process`, `Stop the container` …), `Stop the unit`, the check (`Check the unit`, `Check the container`) or the assert (`Verify the state`). A cancel waits for a published order's receipt, then records no error code, as a cancelled Swamp run does.
+The end goes through `ProcessControlProjection`, so the success rows and result (`ready`, `state`) are the ones a Swamp run records. A failure records `operation.native_failed` with the Swamp step its phase stands for. That is the change (`unit.missing`, `unit.apply_failed`, `container.missing`, `container.apply_failed`: `Start the Process`, `Stop the container` …), `Stop the unit` (`unit.stop_failed`), the check (`Check the unit`, `Check the container`) or the assert (`Verify the state`). A cancel waits for a published order's receipt, then records no error code, as a cancelled Swamp run does.
 
 ### process.restart
 
-The engine restarts the shapes it starts and stops, with the same eligibility, lock and fence; everything else runs `operation-process-control`. The Node must report both `process.read_instance` and `process.restart`; a Node on an older agent takes the whole Swamp path. Two steps run on the Process's Node part (`<node>:process-<id>`).
+The engine restarts the shapes it starts and stops, with the same eligibility, lock and fence; everything else runs `operation-process-control`. The Node must report each primitive the restart composes: for a unit `systemd.unit.ensure` with `systemd.unit.strict` and `systemd.unit.restart`, for a container `docker.container.restart` (the `docker` family, agent 0.42.0). A Node on an older agent takes the whole Swamp path. The steps run on the Process's Node part (`<node>:process-<id>`).
 
-The `read` step sends `process.read_instance`, which answers the run in place without changing anything. The `restart` step waits for it and sends `process.restart` with that run pinned in its input. The input also carries the Process's boot policy, as for a start and disabled on demand, or the container's image. Every send of the step rebuilds the same input from the recorded `read` output.
+A unit's `boot` step sends `systemd.unit.ensure` with the boot policy alone and no state, as Swamp's `Set boot policy` does: it never starts or stops the unit. The `restart` step waits for it and sends `systemd.unit.restart` with the unit and its budget. A container has one `restart` step, `docker.container.restart` with its name, image and budget. The restart primitive pins the run in place in an attempt for its order, so every send of the step restarts at most once.
 
-Each step settles only on an `output` receipt that is its evidence (`ProcessControlEngineFlow::evidence`): `{"instance": …}` for `read`, and `{"restarted": "now"|"already"|"recovered", "instance": <non-empty>}` for `restart`. Any other answer fails the step `engine.receipt_invalid`. A lost receipt is resent under the same step ID, and the Node's journal and the order's attempt file keep it to one restart ([the process family](/reference/executor#the-process-family)). A new Operation reads a new run and restarts once more.
+The `restart` step settles only on an `output` receipt that is its evidence (`ProcessControlEngineFlow::evidence`): `{"restarted": "now"|"already"|"recovered"}` with a non-empty `invocation` for a unit or `instance` for a container. Any other answer fails the step `engine.receipt_invalid`. A lost receipt is resent under the same step ID, and the Node's journal and the order's attempt keep it to one restart. A new Operation pins a new run and restarts once more.
 
-The end records through `ProcessControlProjection`, as a Swamp restart's does: `ready` and `state` `active` or `running`, and the desired state `running`. A failed `read` records the first Swamp step on the Process (`Set boot policy` for a unit, `Restart the container`). A restart's `process.boot_failed` also records `Set boot policy`. A failed `restart` otherwise records the change (`Restart the Process`, `Restart the container`), including its read before the restart, the check (`Check the unit`, `Check the container`) for a read after it, or `Verify the state` for a read-back in another state or on the pinned run. The evidence check takes the members in any order.
+The end records through `ProcessControlProjection`, as a Swamp restart's does: `ready` and `state` `active` or `running`, and the desired state `running`. A failed `boot` records `Set boot policy`. A failed `restart` records the change (`Restart the Process`, `Restart the container`), including its read before the restart and an unresolved earlier attempt, the check (`Check the unit`, `Check the container`) for a read after it, or `Verify the state` for a read-back in another state or on the pinned run. The evidence check takes the members in any order.
 
 ### schedule.enable
 
