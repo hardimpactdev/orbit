@@ -3,9 +3,10 @@ cases = [
   "the shared start enables and starts token renewal, then fails unless its timer is active and enabled",
   "the converge roles phase starts token renewal after the runtime writes and reloads its units",
   "the role add starts token renewal through the same file, and worker renewal only after all workers",
+  "a fresh Swamp Node gets the serve account's private credential env, and an existing one is kept",
 ]
 file = "swamp/tests/swamp_token_renewal_converge_test.ts"
-cost = 1
+cost = 3 # ESTIMATE: previous 1s plus about 1s locally x 2.1 for the ansible-playbook credential env case.
 inputs = [
   "bin/swamp-shape-gate",
   "swamp/ansible/ansible.cfg",
