@@ -62,7 +62,7 @@ final class ProcessEngineBus implements MachineBus
     public array $actions = ['systemd.unit.ensure', 'process.ensure_state', 'process.read_instance', 'process.restart'];
 
     /** @var list<string> */
-    public array $features = ['systemd.unit.strict'];
+    public array $features = ['systemd.unit.strict', 'systemd.unit.strict_parity'];
 
     /** @var array<string, string> */
     public array $contents = [];
@@ -170,7 +170,7 @@ it('starts a host unit on the engine with one strict systemd.unit.ensure step an
     expect($payload['action'])->toBe('systemd.unit.ensure')
         ->and($payload['target'])->toBe("{$this->node->id}:process-{$process->id}")
         ->and($payload['operation'])->toBe("{$operation->id}:converge")
-        ->and($payload['input'])->toBe(['unit' => "orbit-process-{$process->id}-web.service", 'enabled' => true, 'budget_ms' => 60_000, 'strict' => true,
+        ->and($payload['input'])->toBe(['unit' => "orbit-process-{$process->id}-web.service", 'enabled' => true, 'budget_ms' => 20_000, 'strict' => true,
             'state' => 'running']);
 
     // A lost receipt: at its resend deadline the step goes again with a fresh nonce and the same step ID; the executor's journal
@@ -196,7 +196,7 @@ it('starts a host unit on the engine with one strict systemd.unit.ensure step an
 it('stops a unit disabled at boot and fails the Process with the read-back code', function (): void {
     $process = ($this->process)();
     $operation = ($this->operation)($process, 'process.stop');
-    expect(($this->input)($operation))->toBe(['unit' => "orbit-process-{$process->id}-web.service", 'enabled' => false, 'budget_ms' => 60_000, 'strict' => true,
+    expect(($this->input)($operation))->toBe(['unit' => "orbit-process-{$process->id}-web.service", 'enabled' => false, 'budget_ms' => 20_000, 'strict' => true,
         'state' => 'stopped', 'final_stop' => true]);
 
     app(StartSwampRun::class)->start($operation);
@@ -265,7 +265,11 @@ it('takes the whole Swamp path when the Node does not report the action or the k
     // A Node whose unit primitive lacks the strict input keeps the whole Operation on Swamp.
     $this->bus->features = [];
     expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
+    // Agent 0.42.0 reports strict mode without its parity convergence (ORB-6436): the whole Operation stays on Swamp.
     $this->bus->features = ['systemd.unit.strict'];
+    expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
+    $this->bus->features = ['systemd.unit.strict', 'systemd.unit.strict_parity'];
+    expect(app(EngineKinds::class)->routes($operation))->toBeTrue();
     config(['orbit.engine.kinds' => ['process.stop']]);
     expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
 });
@@ -283,7 +287,7 @@ it('enables a host Node timer with one strict reporting systemd.unit.ensure step
     $payload = $this->bus->payload(0);
     expect($payload['action'])->toBe('systemd.unit.ensure')
         ->and($payload['target'])->toBe("{$this->node->id}:schedule-{$schedule->id}")
-        ->and($payload['input'])->toBe(['unit' => "orbit-schedule-{$schedule->id}.timer", 'enabled' => true, 'state' => 'running', 'budget_ms' => 30_000,
+        ->and($payload['input'])->toBe(['unit' => "orbit-schedule-{$schedule->id}.timer", 'enabled' => true, 'state' => 'running', 'budget_ms' => 20_000,
             'strict' => true, 'report' => true]);
 
     // A success that is not the timer's read-back settles nothing.
@@ -313,6 +317,8 @@ it('records the Schedule result Swamp records from the timer read-back', functio
     $this->bus->features = [];
     expect(app(EngineKinds::class)->routes($operation->replicate()))->toBeFalse();
     $this->bus->features = ['systemd.unit.strict'];
+    expect(app(EngineKinds::class)->routes($operation->replicate()))->toBeFalse();
+    $this->bus->features = ['systemd.unit.strict', 'systemd.unit.strict_parity'];
     $this->bus->actions = ['schedule.ensure_timer'];
     expect(app(EngineKinds::class)->routes($operation->replicate()))->toBeFalse();
     $this->bus->actions = ['systemd.unit.ensure'];

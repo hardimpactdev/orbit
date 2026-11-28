@@ -54,12 +54,17 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
     public const string StrictFeature = 'systemd.unit.strict';
 
     /**
-     * The inputs a Node's executor must report before a unit's start or stop runs on systemd.unit.ensure: one list, so the
-     * convergence feature of strict mode's next release (ORB-6436) joins it in one line.
+     * Strict mode converging as the process family did (ORB-6436): a blocking start or stop, each call bounded by `budget_ms`
+     * as the base's `timeout 20`, the final-stop job, and its read-back properties. An executor without it goes to Swamp.
+     */
+    public const string ParityFeature = 'systemd.unit.strict_parity';
+
+    /**
+     * The inputs a Node's executor must report before a unit's start or stop runs on systemd.unit.ensure.
      *
      * @var list<string>
      */
-    public const array UnitFeatures = [self::StrictFeature];
+    public const array UnitFeatures = [self::StrictFeature, self::ParityFeature];
 
     /**
      * The process family's code each strict unit code stands for. The public detail names the action and code a base run
@@ -75,8 +80,8 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
 
     public const string RestartAction = 'process.restart';
 
-    /** How long a unit may take to settle, within its step's budget. */
-    private const int SettleMs = 60_000;
+    /** Each systemctl call's limit, which parity strict mode applies per call: the base's `timeout 20`. */
+    private const int CallMs = 20_000;
 
     private const string Step = 'converge';
 
@@ -116,7 +121,7 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         $action = ($run->steps[$step] ?? throw new LogicException("The Process step [{$step}] is not bound."))->action;
         if ($action === self::UnitAction) {
             // A stop ends with Swamp's plain `Stop the unit`, on every run.
-            $unit = ['unit' => ValidatedData::string($input['name']), 'enabled' => $enabled, 'budget_ms' => self::SettleMs, 'strict' => true];
+            $unit = ['unit' => ValidatedData::string($input['name']), 'enabled' => $enabled, 'budget_ms' => self::CallMs, 'strict' => true];
 
             return $running ? [...$unit, 'state' => 'running'] : [...$unit, 'state' => 'stopped', 'final_stop' => true];
         }

@@ -43,13 +43,15 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
     /** The strict input of systemd.unit.ensure, which carries `report`. */
     public const string StrictFeature = 'systemd.unit.strict';
 
+    /** Strict mode converging as the process family did (ORB-6436), each call bounded by `budget_ms`. */
+    public const string ParityFeature = 'systemd.unit.strict_parity';
+
     /**
-     * The inputs the Schedule's Node must report: one list, so the convergence feature of strict mode's next release
-     * (ORB-6436) joins it in one line.
+     * The inputs the Schedule's Node must report beside the action; an executor without them goes to Swamp.
      *
      * @var list<string>
      */
-    public const array Features = [self::StrictFeature];
+    public const array Features = [self::StrictFeature, self::ParityFeature];
 
     /** The process family's code each strict unit code stands for, which the public detail and failed step read. */
     private const array BaseCodes = ['host.input_invalid' => 'schedule.input_invalid', 'unit.missing' => 'schedule.timer_missing',
@@ -83,7 +85,7 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
         }
 
         // As Swamp's `enabled: true, ensure: running`, with the read-back the timer answers (`report`).
-        return ['unit' => "orbit-schedule-{$id}.timer", 'enabled' => true, 'state' => 'running', 'budget_ms' => 30_000, 'strict' => true, 'report' => true];
+        return ['unit' => "orbit-schedule-{$id}.timer", 'enabled' => true, 'state' => 'running', 'budget_ms' => 20_000, 'strict' => true, 'report' => true];
     }
 
     /**

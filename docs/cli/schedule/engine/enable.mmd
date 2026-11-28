@@ -27,7 +27,7 @@ sequenceDiagram
     alt the engine admits the whole Operation
       %%> Admission, one decision per Operation (EngineKinds::routes):
       %%> - `schedule.enable` is in `ORBIT_ENGINE_KINDS`
-      %%> - every Node a step touches reports its action in `$KV.NODES`: the Schedule's Node reports `systemd.unit.ensure` and every feature of `ScheduleEnableEngineFlow::Features` (today `systemd.unit.strict`, agent 0.42.0); a Node without them takes the Swamp branch
+      %%> - every Node a step touches reports its action in `$KV.NODES`: the Schedule's Node reports `systemd.unit.ensure` and every feature of `ScheduleEnableEngineFlow::Features` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone, such as agent 0.42.0, takes the Swamp branch); a Node without them takes the Swamp branch
       %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
       %%> - eligible plan: a host timer on the Schedule's Node, no `production_control` and no `container`; by placement, the Schedule's Node is an app-dev Node the Gateway places in development, and an Instance's timer needs an Instance placed on app-dev, so a production-placed timer stays on Swamp whatever its intent carries
       Note over GW: Bind steps, take the lock<br/>commit, publish the start
@@ -35,7 +35,7 @@ sequenceDiagram
       %%> - binding refuses `operation.target_busy` while another open Operation acts on this Schedule; while the lock is held, any admission for this Schedule, a create's reservation included, refuses `operation.target_busy` before it changes the row
       GW-->>CLI: 202 Accepted<br/>task ID
       EN->>N: Enable and start the timer<br/>owned unit only
-      %%> Step `timer` (`systemd.unit.ensure`): `{unit, enabled: true, state: running, budget_ms: 30000, strict: true, report: true}`; the Schedule's own timer is enabled and active; an already-running timer only gets its enablement checked
+      %%> Step `timer` (`systemd.unit.ensure`): `{unit, enabled: true, state: running, budget_ms: 20000, strict: true, report: true}`; the Schedule's own timer is enabled and active; an already-running timer only gets its enablement checked
       %%> The Gateway names the unit, `orbit-schedule-<uuid>.timer`, from the admitted Schedule; Rust holds no Schedule name
       N-->>EN: Observed timer<br/>enabled · active · next elapse
       %%> The Node verifies the read-back in the same primitive, as Swamp's `Check the timer`: LoadState=loaded, UnitFileState=enabled, ActiveState=active exactly, and NextElapseUSecRealtime answered (empty when the calendar has none left); a property systemd leaves out fails the step

@@ -27,8 +27,8 @@ sequenceDiagram
   alt the engine admits the whole Operation
     %%> Admission, one decision per Operation (EngineKinds::routes):
     %%> - `process.stop` is in `ORBIT_ENGINE_KINDS`
-    %%> - every Node a step touches reports its action in `$KV.NODES`: `systemd.unit.ensure` with every feature of `ProcessControlEngineFlow::UnitFeatures` (today `systemd.unit.strict`, agent 0.42.0) for a unit, `process.ensure_state` for a container; a Node without them takes the Swamp branch
-    %%> - the Gateway validates the intent and sends, for a unit, the unit name, the boot policy and the settle budget (`budget_ms` 60000); Rust holds no Process name or path
+    %%> - every Node a step touches reports its action in `$KV.NODES`: `systemd.unit.ensure` with every feature of `ProcessControlEngineFlow::UnitFeatures` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone, such as agent 0.42.0, takes the Swamp branch) for a unit, `process.ensure_state` for a container; a Node without them takes the Swamp branch
+    %%> - the Gateway validates the intent and sends, for a unit, the unit name, the boot policy and `budget_ms` 20000, the limit parity strict mode applies to each `systemctl` call, as the base's `timeout 20`; Rust holds no Process name or path
     %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
     %%> - eligible plans: a host systemd unit or a host Docker container of a Node Process or an app-dev Instance Process
     Note over GW: Bind steps, take the lock<br/>commit, publish the start
