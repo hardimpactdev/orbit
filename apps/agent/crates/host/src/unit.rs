@@ -34,6 +34,9 @@ struct Input {
     final_stop: Option<bool>,
 }
 
+/// The fields the positional form takes: `unit`, `enabled`, `state` and `budget_ms`.
+const POSITIONAL: usize = 4;
+
 /// The longest settle budget an order may give.
 const MAX_BUDGET_MS: u64 = 300_000;
 
@@ -78,8 +81,11 @@ pub fn unit_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
 /// `host.input_invalid` for a unit name, budget or field outside the admitted shape, and `unit.ensure_failed` for a failed
 /// change, a unit still in transition when its budget ends, or a read-back that differs. A strict order answers its own codes.
 pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Result<Ensured, Failure> {
-    // `null` is not absence: only an omitted field takes its default.
-    if ["state", "report", "final_stop"].iter().any(|field| input.get(field).is_some_and(serde_json::Value::is_null)) {
+    // `null` is not absence: only an omitted field takes its default. The positional form keeps its four fields, so a
+    // new field is only ever named.
+    if ["state", "report", "final_stop"].iter().any(|field| input.get(field).is_some_and(serde_json::Value::is_null))
+        || input.as_array().is_some_and(|fields| fields.len() > POSITIONAL)
+    {
         return Err(invalid("state, report and final_stop"));
     }
     let input: Input = parse(input)?;
@@ -132,7 +138,8 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
 /// The process family's unit rules: the unit must be `loaded` before any change, and the read-back must be `loaded` with the
 /// exact `UnitFileState` (`enabled` or `disabled`) and, when the order names a state, the exact `ActiveState` (`active` or
 /// `inactive`). A `failed` unit is neither, and `enabled-runtime` is not `enabled`. A start or a stop waits for its job, as
-/// the old action did: a blocking `systemctl start|stop -- <unit>` bounded by what is left of the budget. Without a state
+/// the old action did: a blocking `systemctl start|stop -- <unit>` bounded by what is left of the budget. The final stop is
+/// dispatched with `--no-block` once that job has finished, and the read-back waits for the unit to settle. Without a state
 /// only the boot policy converges, and the activity is reported as found, never waited for. `NextElapseUSecRealtime` is read,
 /// and required, only with `report`.
 ///
@@ -140,7 +147,7 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
 ///
 /// `host.input_invalid` for a present `final_stop` without `state: stopped`; `unit.missing` for a first read that is not
 /// `loaded`; `unit.apply_failed` for a failed first read or change, a job that fails or outlasts the budget, or a unit still
-/// in transition when the budget ends; `unit.stop_failed` for a failed final stop; `unit.read_failed` for a failed read-back
+/// in transition when the budget ends; `unit.stop_failed` for a final stop systemd did not accept; `unit.read_failed` for a failed read-back
 /// or one that leaves a property out; `unit.state_mismatch` for a read-back that differs.
 fn strict(system: &impl System, input: &Input) -> Result<Ensured, Failure> {
     if input.final_stop.is_some() && input.state != Some(State::Stopped) {
@@ -163,8 +170,8 @@ fn strict(system: &impl System, input: &Input) -> Result<Ensured, Failure> {
     }
     if input.final_stop == Some(true) {
         // A plain stop after the converge's job has finished, every time, so a unit that came back stops again. It counts
-        // no change.
-        unit.systemctl(&["stop"]).map_err(call("unit.stop_failed"))?;
+        // no change, and is only queued: the read-back waits for the unit to settle within the budget.
+        unit.systemctl(&["stop", "--no-block"]).map_err(call("unit.stop_failed"))?;
     }
     let after = settled(&unit, input, Phase::Back)?;
     if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) {

@@ -219,7 +219,7 @@ fn strict_waits_for_each_job_and_the_final_stop_follows_it() {
     let units = Units::new("loaded", "active", "enabled");
     assert_eq!(unit_ensure(&units, &strict(&json!({"state": "stopped", "final_stop": true}))), Ok(1));
     let verbs: Vec<Vec<String>> = units.calls.borrow().iter().filter(|argv| argv[1] != "show").cloned().collect();
-    assert_eq!(verbs, [["/usr/bin/systemctl", "stop", "--", "web.service"], ["/usr/bin/systemctl", "stop", "--", "web.service"]], "a blocking stop job, then the final stop");
+    assert_eq!(verbs, [vec!["/usr/bin/systemctl", "stop", "--", "web.service"], vec!["/usr/bin/systemctl", "stop", "--no-block", "--", "web.service"]], "a blocking stop job, then the queued final stop");
     let units = Units::new("loaded", "inactive", "disabled");
     assert_eq!(unit_ensure(&units, &strict(&json!({"state": "running"}))), Ok(2));
     let start = units.calls.borrow().iter().find(|argv| argv[1] == "start").cloned().expect("a start");
@@ -288,11 +288,23 @@ fn strict_refuses_fields_outside_their_shape_before_any_call() {
         json!({"unit": "web.service", "enabled": true, "state": "stopped", "budget_ms": 1000, "final_stop": null}),
         json!({"unit": "web.service", "enabled": true, "state": null, "budget_ms": 1000}),
         json!({"unit": "web.service", "enabled": true, "budget_ms": 1000}),
+        // The positional form keeps base's four fields: no new field, and no null, comes in by position.
+        json!(["web.service", false, "running", 2000, true, null, null]),
+        json!(["web.service", false, "running", 2000, true]),
+        json!(["web.service", true, "stopped", 2000, false, null, null]),
+        json!(["web.service", true, "stopped", 2000, false]),
+        json!(["web.service", true, null, 2000]),
     ] {
         let units = Units::new("loaded", "inactive", "enabled");
         assert_eq!(code(&units, &input), "host.input_invalid", "{input}");
         assert_eq!(units.calls.borrow().len(), 0);
     }
+}
+
+#[test]
+fn the_positional_form_keeps_its_four_fields() {
+    let units = Units::new("loaded", "inactive", "disabled");
+    assert_eq!(unit_ensure(&units, &json!(["web.service", true, "running", 1000])), Ok(2));
 }
 
 #[test]
