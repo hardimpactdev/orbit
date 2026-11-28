@@ -68,6 +68,8 @@ The Gateway holds two 30-day Swamp access tokens: `ORBIT_SWAMP_READ_TOKEN` (`use
 3. Verifies a workflow-history read, writes a mode-`0600` backup, atomically updates `shared/gateway.env`, and runs `gateway:release:configure`.
 4. Revokes a predecessor generation once the serving config holds the new name and all long-running Gateway processes have restarted since the env changed.
 
+On a Gateway that runs from a plain checkout (a real `current` folder, no `shared` folder and no release containers, as a nested fleet's Gateway does), the command prints `gateway.swamp_credentials_plain_checkout` and exits 0 without calling the Swamp Node: the fleet that runs that Gateway renews its tokens.
+
 Long-running Gateway processes checked for restart are `orbit-agent-view`, Horizon, engine, and `schedule-work`. On [release containers](/reference/gateway-recovery#move-the-gateway-to-release-containers), `swamp/scripts/gateway-swamp-token-install.py` and `orbit-gateway-environment refresh` publish the updated read-only mount. `swamp access token rotate` is never used because it ends active sessions immediately.
 
 During a Gateway release, `Renew Swamp tokens` starts `orbit-swamp-token-renewal` on the Swamp Node ([Swamp token renewal](/reference/node-provisioning#swamp-token-renewal)), renews due Gateway tokens, and re-caches candidate config. It prints `gateway.swamp_node_renewal_not_installed` if the Swamp Node unit is absent, and fails with `gateway.release_swamp_token_expiring` if any live consumer still holds a token expiring within 3 days. After handover, `Revoke replaced tokens` runs `--revoke`. If hourly renewal fails and an installed Gateway token expires within 3 days, the Gateway opens an operator assistance request on the `orbit` Project.
