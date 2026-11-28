@@ -2,18 +2,23 @@
 //! through the Incus REST API over its unix socket. No primitive here runs the `incus` command.
 //!
 //! - [`instance_ensure`] (`incus.instance.ensure`): one Incus instance, copied from a snapshot, running, stopped or absent.
+//! - [`instance_read`] (`incus.instance.read`): the state, configuration and snapshots of one Incus instance, read only.
 //!
 //! The Gateway sends every project, instance, snapshot and profile name. The socket is the Incus default unless the input
 //! names another one.
 
 mod api;
 mod instance;
+mod read;
 
+#[cfg(test)]
+mod read_tests;
 #[cfg(test)]
 mod tests;
 
 pub use api::NodeSystem;
 pub use instance::instance_ensure;
+pub use read::{instance_read, InstanceRead, Snapshot};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -155,6 +155,7 @@ impl Run for Families {
             | Action::ConfigApply | Action::HttpProbe => host(order),
             Action::FileRead | Action::AccountRead => host_read(order),
             Action::IncusInstanceEnsure => incus(order),
+            Action::IncusInstanceRead => incus_read(order),
             Action::InstanceDestroy => self.destroy(order),
             Action::InstanceWorkRead => work_read(order),
             Action::InstanceClone | Action::InstancePrepare | Action::InstanceStart | Action::InstanceFetchBranch | Action::InstanceCheckout | Action::InstanceT3
@@ -395,6 +396,18 @@ fn incus(order: &VerifiedOrder) -> Outcome {
             Outcome::failed(failure.code)
         },
         |changes| Outcome::Applied { changes },
+    )
+}
+
+/// `incus.instance.read` of the incus family: the instance's state, configuration and snapshots, or `absent`, as JSON in the
+/// receipt's output. It changes nothing.
+fn incus_read(order: &VerifiedOrder) -> Outcome {
+    orbit_executor_incus::instance_read(order.input()).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        |read| Outcome::Output { stdout: serde_json::json!(read).to_string() },
     )
 }
 

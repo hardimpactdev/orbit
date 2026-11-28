@@ -659,7 +659,7 @@ mod tests {
         for action in [Action::FileEnsure, Action::DotenvEnsure, Action::PosixAclEnsure, Action::CaTrustEnsure, Action::SystemdUnitEnsure, Action::ConfigApply, Action::IncusInstanceEnsure] {
             assert!(action.receipt_fenced() && !action.read_only(), "{action} is fenced");
         }
-        for action in [Action::HttpProbe, Action::FileRead, Action::AccountRead] {
+        for action in [Action::HttpProbe, Action::FileRead, Action::AccountRead, Action::IncusInstanceRead] {
             assert!(action.read_only() && !action.receipt_fenced(), "{action} reads only");
         }
     }
