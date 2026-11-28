@@ -1486,30 +1486,21 @@ fn with_at_each_git_call_keeps_its_argv_inside_incus_exec_as_the_user() {
         ]
     );
     assert!(
-        status[15..git - 5].iter().all(|part| part.contains('=')),
+        status[15..git - 3].iter().all(|part| part.contains('=')),
         "only the fixed environment: {status:?}"
     );
-    // Under a budget Git leads a session of its own, under `timeout`, and names this call's token.
+    // Under a budget the guest's `timeout` kills Git with what is left of the budget, to the millisecond.
     assert_eq!(
-        status[git - 5..git - 1],
-        [
-            "/usr/bin/setsid",
-            "--wait",
-            "/usr/bin/timeout",
-            "--signal=KILL"
-        ]
+        status[git - 3..git - 1],
+        ["/usr/bin/timeout", "--signal=KILL"]
     );
-    assert_eq!(status[git + 2], "-c");
-    assert!(status[git + 3].starts_with("deadline.token="), "{status:?}");
-    // The guest's `timeout` is a backstop: the budget's remainder plus 5 s, to the millisecond. The Node kills the session
-    // at the deadline itself.
     assert!(
         status[git - 1]
             .split_once('.')
             .is_some_and(|(_, ms)| ms.len() == 3)
             && status[git - 1]
                 .parse::<f64>()
-                .is_ok_and(|seconds| seconds > 5.0 && seconds <= 7.0),
+                .is_ok_and(|seconds| seconds > 0.0 && seconds <= 2.0),
         "{status:?}"
     );
     assert_eq!(status[git + 1], "--no-optional-locks");
@@ -2118,8 +2109,9 @@ fn with_at_a_bundle_is_read_inside_the_instance_and_checkout_walks_its_disk_ther
         "%y%Y".to_owned()
     ]));
     assert!(
-        probe[..probe.len() - 9].ends_with(&["/usr/bin/env".to_owned(), "-i".to_owned()])
-            && probe[probe.len() - 9..probe.len() - 7] == ["/usr/bin/timeout", "--signal=KILL"],
+        probe[..probe.len() - 10].ends_with(&["/usr/bin/env".to_owned(), "-i".to_owned()])
+            && probe[probe.len() - 10..probe.len() - 7]
+                == ["LC_ALL=C", "/usr/bin/timeout", "--signal=KILL"],
         "find takes no environment and runs under the bound: {probe:?}"
     );
 
@@ -2365,54 +2357,114 @@ fn a_folder_whose_name_ends_in_a_space_is_its_own_top() {
 }
 
 #[test]
-fn a_budgeted_guest_call_past_its_deadline_kills_its_session_in_the_instance() {
-    let system = recording(&[
-        ("incus query", Some(0), RUNNING, ""),
-        ("-printf %y%Y", Some(0), "dd", ""),
-        ("/usr/bin/pgrep", Some(0), "4242\n", ""),
-        ("/usr/bin/pkill", Some(0), "", ""),
-        // Git never ends before `timeout` stops it: the exec answers `timeout`'s killed group.
-        ("rev-parse --show-toplevel", Some(137), "", ""),
-    ]);
+fn a_call_killed_before_the_deadline_is_a_read_failure_and_only_a_passed_deadline_a_timeout() {
+    // Inside an instance: `timeout`'s or another KILL (137) while the budget still runs is no timeout.
+    for killed in [137, 124] {
+        let system = recording(&[
+            ("incus query", Some(0), RUNNING, ""),
+            ("-printf %y%Y", Some(0), "dd", ""),
+            ("rev-parse --show-toplevel", Some(killed), "", ""),
+        ]);
+        assert_eq!(
+            code(worktree_read(
+                &system,
+                &json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 5000})
+            )),
+            "git.read_failed"
+        );
+    }
+    // On the Node: a call that dies of a signal early is a failure; one still running at the deadline is a timeout.
+    let s = scratch();
+    let mut system = s.system;
+    system.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+    let killed = system
+        .exec(
+            &[
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "kill -KILL $$".to_owned(),
+            ],
+            &[],
+            &[],
+        )
+        .expect("ran");
+    assert_eq!(code(system.expired(killed)), "git.read_failed");
+    system.deadline = Some(std::time::Instant::now() + std::time::Duration::from_millis(100));
     assert_eq!(
-        code(worktree_read(
-            &system,
-            &json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 2000})
-        )),
+        code(system.exec(&["/bin/sleep".to_owned(), "5".to_owned()], &[], &[])),
         "git.read_timeout"
     );
-    let calls = calls(&system);
-    let git = calls
-        .iter()
-        .find(|argv| argv.iter().any(|part| part == "--show-toplevel"))
-        .expect("git");
-    let token = git
-        .iter()
-        .find(|part| part.starts_with("deadline.token="))
-        .expect("token")
-        .clone();
-    let pgrep = calls
-        .iter()
-        .find(|argv| argv.iter().any(|part| part == "/usr/bin/pgrep"))
-        .expect("pgrep");
-    assert!(pgrep.ends_with(&[
-        "/usr/bin/pgrep".to_owned(),
-        "-u".to_owned(),
-        "agent".to_owned(),
-        "-f".to_owned(),
-        "--".to_owned(),
-        token
-    ]));
-    let pkill = calls
-        .iter()
-        .find(|argv| argv.iter().any(|part| part == "/usr/bin/pkill"))
-        .expect("pkill");
-    assert!(pkill.ends_with(&[
-        "/usr/bin/pkill".to_owned(),
-        "-KILL".to_owned(),
-        "-u".to_owned(),
-        "agent".to_owned(),
-        "-s".to_owned(),
-        "4242".to_owned()
-    ]));
+}
+
+#[test]
+fn a_probe_reads_the_reason_alone_so_a_path_named_like_one_never_reads_as_missing() {
+    for name in [
+        "No such file or directory",
+        "Not a directory",
+        "Too many levels of symbolic links",
+    ] {
+        let path = format!("/srv/private/{name}");
+        let denied = format!("/usr/bin/find: '{path}': Permission denied\n");
+        let system = || {
+            recording(&[
+                ("incus query", Some(0), RUNNING, ""),
+                ("-printf %y%Y", Some(1), "", denied.as_str()),
+            ])
+        };
+        assert_eq!(
+            code(worktree_read(
+                &system(),
+                &json!({"worktree": path, "at": at(), "budget_ms": 5000})
+            )),
+            "git.read_failed",
+            "{name}"
+        );
+        for (repository, bundle) in [(path.as_str(), "/srv/b.bundle"), ("/srv/r", path.as_str())] {
+            let fetch_system = recording(&[
+                ("incus query", Some(0), RUNNING, ""),
+                ("-printf %y%Y", Some(1), "", denied.as_str()),
+            ]);
+            assert_eq!(
+                code(fetch(
+                    &fetch_system,
+                    &json!({"repository": repository, "ref": "refs/heads/x", "into": "refs/heads/x",
+                        "source": {"bundle": {"path": bundle}}, "at": at()})
+                )),
+                "git.fetch_failed",
+                "{name}: {repository} {bundle}"
+            );
+        }
+        // On the Node, the same names below a folder the reader cannot search fail too.
+        let s = scratch();
+        let private = s.at("private");
+        std::fs::create_dir(&private).expect("folder");
+        std::fs::create_dir(private.join(name)).expect("named");
+        std::fs::set_permissions(&private, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .expect("chmod");
+        let read = worktree_read(
+            &s.system,
+            &json!({"worktree": private.join(name).display().to_string()}),
+        );
+        std::fs::set_permissions(
+            &private,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("chmod back");
+        assert_eq!(code(read), "git.read_failed", "{name} on the Node");
+    }
+    // The exact reason, for the exact path, still reads as missing.
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        (
+            "-printf %y%Y",
+            Some(1),
+            "",
+            "/usr/bin/find: '/srv/gone': No such file or directory\n",
+        ),
+    ]);
+    let read = serde_json::to_value(
+        worktree_read(&system, &json!({"worktree": "/srv/gone", "at": at()})).expect("absent"),
+    )
+    .expect("json");
+    assert_eq!(read, json!({"state": "absent"}));
 }

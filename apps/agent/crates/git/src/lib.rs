@@ -43,17 +43,8 @@ const INCUS: &str = "/usr/bin/incus";
 const RUNUSER: &str = "/usr/sbin/runuser";
 const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
-const SETSID: &str = "/usr/bin/setsid";
-const PGREP: &str = "/usr/bin/pgrep";
-const PKILL: &str = "/usr/bin/pkill";
-/// The `-c` key that carries a budgeted guest call's token: Git ignores a key it does not know.
-const TOKEN_KEY: &str = "deadline.token";
-/// `timeout`'s signal under a budget: it goes to `timeout`'s whole process group where the work runs.
+/// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
 const KILL: &str = "--signal=KILL";
-/// How far past the deadline a budgeted guest Git call's own `timeout` stops it, should the Node not.
-const GUEST_BACKSTOP: Duration = Duration::from_secs(5);
-/// How long the Node waits past the deadline for `incus exec` to end once the guest's own `timeout` has killed its group.
-const GUEST_GRACE: Duration = Duration::from_secs(2);
 /// A local call's bound; a remote call has its own.
 const LOCAL_SECONDS: u32 = 60;
 const REMOTE_SECONDS: u32 = 120;
@@ -63,6 +54,8 @@ const REMOTE_SECONDS: u32 = 120;
 pub struct Failure {
     /// The stable failure code.
     pub code: &'static str,
+    /// Set when a guest path probe found that the path does not resolve, which [`NodeSystem::exists`] answers as `false`.
+    pub(crate) unresolved: bool,
     /// What went wrong, for the log only. It never holds a credential: URL user information is masked.
     pub detail: String,
 }
@@ -71,8 +64,14 @@ impl Failure {
     pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
+            unresolved: false,
             detail: redact(&detail.into(), &[]),
         }
+    }
+
+    fn unresolved(mut self) -> Self {
+        self.unresolved = true;
+        self
     }
 
     /// The same failure with every given secret masked in its detail.
@@ -193,17 +192,19 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-/// A token no other call shares: the time, this process and a counter, as hex.
-fn session_token() -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |at| at.as_nanos());
-    format!(
-        "{nanos:x}{:x}{:x}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    )
+/// `find`'s reason for a path that is not there.
+const MISSING: &str = "No such file or directory";
+/// `find`'s reasons for a path that does not resolve: below a regular file, or through a link loop.
+const UNRESOLVED: [&str; 2] = ["Not a directory", "Too many levels of symbolic links"];
+
+/// The reason `find` gave for the one path it was asked about: its message must be exactly `/usr/bin/find: '<path>':
+/// <reason>` on one line, so text inside the path can never read as the reason. Any other message answers `None`.
+fn find_reason<'a>(stderr: &'a str, path: &Path) -> Option<&'a str> {
+    let prefix = format!("{FIND}: '{}': ", path.display());
+    stderr
+        .strip_prefix(&prefix)?
+        .strip_suffix('\n')
+        .filter(|reason| !reason.contains('\n'))
 }
 
 /// A path as a `find -path` pattern that matches only itself.
@@ -294,15 +295,6 @@ impl Entry {
     }
 }
 
-/// What a call past its deadline gets before its client is killed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ending {
-    /// A short grace for the guest's own `timeout` to end it.
-    Grace,
-    /// Nothing: the caller stops what it left in the instance.
-    Now,
-}
-
 /// What one Git call answered.
 #[derive(Debug)]
 pub(crate) struct Ran {
@@ -388,8 +380,7 @@ impl NodeSystem {
         let ceiling = at.parent().unwrap_or(at).display().to_string();
         let bound = self.bound(seconds)?;
         let mut git: Vec<String> = vec![TIMEOUT.to_owned()];
-        // Under a budget `timeout` kills, so no descendant in its process group, such as a filter the repository's own
-        // configuration starts inside an instance, ignores the stop.
+        // Under a budget `timeout` kills, so a Git that ignores TERM still ends at the deadline.
         if self.deadline.is_some() {
             git.push(KILL.to_owned());
         }
@@ -433,89 +424,9 @@ impl NodeSystem {
             .iter()
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
-        if self.deadline.is_none() {
-            tail.extend(git);
-            return self.in_instance(guest, at, Ending::Grace, tail);
-        }
-        // Under a budget the guest's `timeout` may stop only its own child, so a filter Git starts could outlive it. So Git
-        // runs as the leader of a session of its own (`setsid --wait`), its argument list names a token of this call, and at
-        // the deadline the Node kills that whole session inside the instance before it answers. The guest's `timeout` is
-        // only a backstop, past the deadline, so the session's leader still runs when the Node looks for it.
-        let token = session_token();
-        let mut git = git.into_iter();
-        tail.extend(git.by_ref().take(2)); // `timeout` and its signal; its bound is the backstop instead.
-        git.next();
-        tail.push(self.backstop());
-        tail.insert(tail.len() - 3, SETSID.to_owned());
-        tail.insert(tail.len() - 3, "--wait".to_owned());
-        tail.extend(git.by_ref().take(2)); // Git and `--no-optional-locks`.
-        tail.extend(["-c".to_owned(), format!("{TOKEN_KEY}={token}")]);
         tail.extend(git);
-        match self
-            .in_instance(guest, at, Ending::Now, tail)
-            .and_then(|ran| self.expired(ran))
-        {
-            Err(failure) if failure.code == "git.read_timeout" => {
-                self.stop_session(guest, &token);
-                Err(failure)
-            }
-            other => other,
-        }
-    }
-
-    /// The guest's `timeout` bound under a budget: what is left of it plus [`GUEST_BACKSTOP`], to the millisecond.
-    fn backstop(&self) -> String {
-        let left = self.deadline.map_or(Duration::ZERO, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        }) + GUEST_BACKSTOP;
-        format!("{}.{:03}", left.as_secs(), left.subsec_millis())
-    }
-
-    /// Kills, inside the instance, the session of the Git call that names `token`, and waits until none of it is left.
-    fn stop_session(&self, guest: &Guest, token: &str) {
-        let mut unbounded = self.clone();
-        unbounded.deadline = None;
-        let pattern = format!("{TOKEN_KEY}={token}");
-        for _ in 0..50 {
-            let Ok(found) = unbounded.in_instance(
-                guest,
-                Path::new("/"),
-                Ending::Now,
-                vec![
-                    PGREP.to_owned(),
-                    "-u".to_owned(),
-                    guest.user.clone(),
-                    "-f".to_owned(),
-                    "--".to_owned(),
-                    pattern.clone(),
-                ],
-            ) else {
-                return;
-            };
-            let leaders: Vec<String> = String::from_utf8_lossy(&found.stdout)
-                .split_whitespace()
-                .filter(|pid| pid.bytes().all(|byte| byte.is_ascii_digit()))
-                .map(str::to_owned)
-                .collect();
-            if leaders.is_empty() {
-                return;
-            }
-            for leader in leaders {
-                let _ = unbounded.in_instance(
-                    guest,
-                    Path::new("/"),
-                    Ending::Now,
-                    vec![
-                        PKILL.to_owned(),
-                        "-KILL".to_owned(),
-                        "-u".to_owned(),
-                        guest.user.clone(),
-                        "-s".to_owned(),
-                        leader,
-                    ],
-                );
-            }
-        }
+        let ran = self.in_instance(guest, at, tail)?;
+        self.expired(ran)
     }
 
     /// `timeout`'s bound for one call: the call's own seconds, or what is left of the order's budget to the millisecond, so
@@ -539,28 +450,29 @@ impl NodeSystem {
         ))
     }
 
-    /// Under a budget, `timeout`'s own exits (124, or 137 when its group is killed with it) are the deadline, and a call
-    /// that ends after the deadline answers nothing.
+    /// Under a budget a call answers `git.read_timeout` only once the deadline has passed, measured on the Node. A call that
+    /// `timeout` or anything else killed before then (124, or 137 for `KILL`) is no timeout: it fails `git.read_failed`.
     fn expired(&self, ran: Ran) -> Result<Ran, Failure> {
-        match self.deadline {
-            Some(deadline) if matches!(ran.code, Some(124 | 137)) || Instant::now() >= deadline => {
-                Err(Failure::new(
-                    "git.read_timeout",
-                    "stopped at the order's budget",
-                ))
-            }
-            _ => Ok(ran),
+        let Some(deadline) = self.deadline else {
+            return Ok(ran);
+        };
+        if Instant::now() >= deadline {
+            return Err(Failure::new(
+                "git.read_timeout",
+                "stopped at the order's budget",
+            ));
         }
+        if matches!(ran.code, Some(124 | 137) | None) {
+            return Err(Failure::new(
+                "git.read_failed",
+                format!("killed before the deadline: {}", ran.stderr.trim()),
+            ));
+        }
+        Ok(ran)
     }
 
     /// Runs one fixed program inside the instance as its user, with only the environment `tail` starts with.
-    fn in_instance(
-        &self,
-        guest: &Guest,
-        cwd: &Path,
-        ending: Ending,
-        tail: Vec<String>,
-    ) -> Result<Ran, Failure> {
+    fn in_instance(&self, guest: &Guest, cwd: &Path, tail: Vec<String>) -> Result<Ran, Failure> {
         let cwd = cwd.display().to_string();
         let mut argv: Vec<String> = [
             INCUS,
@@ -583,7 +495,7 @@ impl NodeSystem {
         .map(|part| (*part).to_owned())
         .collect();
         argv.extend(tail);
-        let ran = self.run_bounded(&argv, &[], ending)?;
+        let ran = self.exec(&argv, &[], &[])?;
         // Incus, `runuser`, `env` and `timeout` speak before Git does; none of their failures is Git's answer.
         if matches!(ran.code, Some(125..=127 | 255))
             || ran.stderr.starts_with("Error: ")
@@ -614,8 +526,8 @@ impl NodeSystem {
         let ran = self.in_instance(
             guest,
             Path::new("/"),
-            Ending::Grace,
             [
+                "LC_ALL=C",
                 TIMEOUT,
                 KILL,
                 &bound,
@@ -640,18 +552,15 @@ impl NodeSystem {
                 },
                 !matches!(followed, b'N' | b'L'),
             )),
-            // As on the Node: a path below a file, or through a link loop, holds nothing.
-            (Some(1), _)
-                if [
-                    "No such file",
-                    "Not a directory",
-                    "Too many levels of symbolic links",
-                ]
-                .iter()
-                .any(|reason| ran.stderr.contains(reason)) =>
-            {
-                Ok((Entry::Missing, false))
-            }
+            (Some(1), _) => match find_reason(&ran.stderr, path) {
+                Some(MISSING) => Ok((Entry::Missing, false)),
+                // As `Path::exists` on the Node: a path below a file, or through a link loop, does not resolve; what is at
+                // it fails as on the Node.
+                Some(reason) if UNRESOLVED.contains(&reason) => {
+                    Err(Failure::new(code, reason.to_owned()).unresolved())
+                }
+                _ => Err(Failure::new(code, format!("find: {}", ran.stderr.trim()))),
+            },
             _ => Err(Failure::new(code, format!("find: {}", ran.stderr.trim()))),
         }
     }
@@ -662,7 +571,11 @@ impl NodeSystem {
         if self.guest.is_none() {
             return Ok(path.exists());
         }
-        Ok(self.probe(code, path)?.1)
+        match self.probe(code, path) {
+            Ok((_, resolves)) => Ok(resolves),
+            Err(failure) if failure.unresolved => Ok(false),
+            Err(failure) => Err(failure),
+        }
     }
 
     /// Inside an instance, whether a Git folder holds a `sharedindex.*` file, read by the guest's `find` alone.
@@ -677,8 +590,8 @@ impl NodeSystem {
         let ran = self.in_instance(
             guest,
             Path::new("/"),
-            Ending::Grace,
             [
+                "LC_ALL=C",
                 TIMEOUT,
                 KILL,
                 &bound,
@@ -720,8 +633,8 @@ impl NodeSystem {
         let ran = self.in_instance(
             guest,
             Path::new("/"),
-            Ending::Grace,
             [
+                "LC_ALL=C",
                 TIMEOUT,
                 KILL,
                 &bound,
@@ -769,17 +682,6 @@ impl NodeSystem {
         argv: &[String],
         env: &[(String, String)],
         _stdin: &[u8],
-    ) -> Result<Ran, Failure> {
-        self.run_bounded(argv, env, Ending::Now)
-    }
-
-    /// [`Self::exec`]; with [`Ending::Grace`], an `incus exec` past the deadline gets a short grace to end with the guest's own
-    /// `timeout` before its client is killed.
-    fn run_bounded(
-        &self,
-        argv: &[String],
-        env: &[(String, String)],
-        ending: Ending,
     ) -> Result<Ran, Failure> {
         use std::os::unix::process::CommandExt as _;
         #[cfg(test)]
@@ -838,15 +740,6 @@ impl NodeSystem {
             }
         };
         let Some(status) = status else {
-            // Killing the `incus exec` client stops nothing inside the instance: there the guest's own `timeout`, bound to
-            // the same deadline, stops a `find`, which starts nothing. So its answer waits, for a short grace, until the exec
-            // has ended with it. A Git call's session is killed in the instance by the caller instead.
-            if ending == Ending::Grace && program == INCUS && self.guest.is_some() {
-                let until = Instant::now() + GUEST_GRACE;
-                while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            }
             if let Ok(group) = libc::pid_t::try_from(child.id()) {
                 // SAFETY: `kill` takes plain integers; the group is the unreaped child's own, so its id names no other process.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
