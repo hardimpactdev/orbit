@@ -345,6 +345,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reply_with_the_largest_output_that_fits_stays_under_the_reply_bound() {
+        use crate::relay::{output_fits, MAX_OUTPUT_BYTES, MAX_REPLY_BYTES};
+        // A quote encodes to two bytes, so this output is the worst case for escaping at the bound.
+        let stdout = "\"".repeat((MAX_OUTPUT_BYTES - 2) / 2);
+        assert!(output_fits(&stdout) && !output_fits(&format!("{stdout}\"")));
+        let id = "a".repeat(128);
+        let reply = crate::executor::Reply {
+            operation: id.parse().expect("an operation"),
+            action: crate::action::Action::IncusInstanceRead,
+            target: id.parse().expect("a target"),
+            outcome: crate::journal::Outcome::Output { stdout },
+            repeat: true,
+        };
+        let mut value = reply_value(&reply).expect("a reply");
+        value["node_clock_ms"] = u64::MAX.into();
+        let line = format!("{value}\n");
+        assert!(line.len() <= MAX_REPLY_BYTES, "{} bytes", line.len());
+    }
+
+    #[test]
     fn a_replay_log_line_names_the_first_result() {
         let replay = StateRefusal::ReplayedNonce { first: None };
         assert_eq!(
