@@ -210,21 +210,31 @@ final readonly class RouteUpdateEngineFlow implements EngineDefinition, EngineWa
     }
 
     /**
-     * The earlier unsettled attempts of the same Route and replacement that this Operation retries, oldest first.
+     * The earlier unsettled attempts of the same Route and replacement that this Operation retries, oldest first. The Route and
+     * replacement are matched in SQL, so `$columns` decides how much of each attempt is read: the engine bind reads no input.
      *
+     * @param  list<string>  $columns
      * @return list<Operation>
      */
-    public static function attempts(Operation $operation): array
+    public static function attempts(Operation $operation, array $columns = ['*']): array
     {
-        $intent = self::intent($operation);
-        if ($intent['route_id'] === $intent['result_route_id']) {
+        $result = self::resultRouteId($operation);
+        if ($result === null || $operation->target_id === $result) {
             return [];
         }
 
-        return array_values(Operation::query()->where('kind', self::Kind)->where('target_type', 'route')->where('target_id', $intent['route_id'])
-            ->where('id', '<', $operation->id)->where('status', '!=', OperationStatus::Succeeded->value)->orderBy('id')->get()
-            ->filter(static fn (Operation $earlier): bool => (ValidatedData::object($earlier->input['route_update'] ?? [])['result_route_id'] ?? null) === $intent['result_route_id'])
-            ->all());
+        return array_values(Operation::query()->select($columns)->where('kind', self::Kind)->where('target_type', 'route')->where('target_id', $operation->target_id)
+            ->where('id', '<', $operation->id)->where('status', '!=', OperationStatus::Succeeded->value)
+            ->where('input->route_update->result_route_id', $result)->orderBy('id')->get()->all());
+    }
+
+    /** The replacement Route, from the input or, on a row read without it, from its `result_route_id` column. */
+    private static function resultRouteId(Operation $operation): ?int
+    {
+        $result = array_key_exists('input', $operation->getAttributes())
+            ? (ValidatedData::object($operation->input['route_update'] ?? [])['result_route_id'] ?? null) : $operation->getAttribute('result_route_id');
+
+        return is_numeric($result) ? (int) $result : null;
     }
 
     /**
@@ -258,8 +268,7 @@ final readonly class RouteUpdateEngineFlow implements EngineDefinition, EngineWa
         if ($operation->kind !== self::Kind) {
             return;
         }
-        $resumed = self::cutoverOwner($operation);
-        RouteWriteNodes::refuseEngineBeside($operation, RouteWriteNodes::of([$operation->input ?? [], $resumed->input ?? []]));
+        RouteWriteNodes::refuseEngineBeside($operation, RouteWriteNodes::written($operation));
     }
 
     /**
@@ -276,10 +285,14 @@ final readonly class RouteUpdateEngineFlow implements EngineDefinition, EngineWa
         }
     }
 
-    /** The attempt whose cutover step is done: every later attempt resumes from its stored plan, leaves and receipts. */
-    public static function cutoverOwner(Operation $operation): ?Operation
+    /**
+     * The attempt whose cutover step is done: every later attempt resumes from its stored plan, leaves and receipts.
+     *
+     * @param  list<string>  $columns
+     */
+    public static function cutoverOwner(Operation $operation, array $columns = ['*']): ?Operation
     {
-        foreach (self::attempts($operation) as $earlier) {
+        foreach (self::attempts($operation, $columns) as $earlier) {
             if (Engine::owns($earlier) && self::committedCutover($earlier)) {
                 return $earlier;
             }

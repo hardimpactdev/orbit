@@ -20,6 +20,7 @@ use App\Models\Operation;
 use App\Models\Route;
 use App\Support\ValidatedData;
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -140,7 +141,30 @@ final class RoutePublicationHolds
     /** Whether the terminal state of the kind has holds to free. */
     public static function tracks(string $kind): bool
     {
-        return self::applies($kind) || self::holdsPerStep($kind) || in_array($kind, self::RunKinds, true);
+        return in_array($kind, self::trackedKinds(), true);
+    }
+
+    /**
+     * Every kind `tracks` names, for a query that filters by kind in SQL.
+     *
+     * @return list<string>
+     */
+    public static function trackedKinds(): array
+    {
+        return [...self::Kinds, ...self::StepKinds, ...self::RunKinds];
+    }
+
+    /**
+     * Narrows an Operation query in SQL to rows that may still keep their Nodes once terminal (`keepsNodes`): a timed-out run that
+     * still holds its target lock, or one that ended in the last `UnconfirmedMinutes`. The caller applies `keepsNodes` to the rows.
+     *
+     * @param  Builder<Operation>  $query
+     * @return Builder<Operation>
+     */
+    public static function mayKeepNodes(Builder $query): Builder
+    {
+        return $query->where('status', OperationStatus::Failed->value)->where('error_code', 'operation.timed_out')
+            ->where(static fn (Builder $kept) => $kept->whereNotNull('lock_key')->orWhere('finished_at', '>', now()->subMinutes(self::UnconfirmedMinutes)));
     }
 
     /**
