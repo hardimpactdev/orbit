@@ -140,9 +140,8 @@ if ($mode === 'configuration') {
     // to. The row is the proof's own, named for it, with its own Git checkout on the Node.
     $instance = new App\Models\Instance;
     $instance->forceFill(['project_id' => (int) $argv[2], 'node_id' => (int) $argv[3], 'name' => $argv[4], 'checkout_path' => $argv[5],
-        // The checkout's own branch and the commit it was made at, as every host Instance records them: its removal needs both.
-        'branch' => $argv[6], 'starting_commit' => $argv[7], 'status' => 'active', 'provisioning_step' => 'active',
-        'development_projection_pending' => false, 'source_is_laravel' => false])->save();
+        'branch' => 'main', 'status' => 'active', 'provisioning_step' => 'active', 'development_projection_pending' => false,
+        'source_is_laravel' => false])->save();
     $result = ['instance' => $instance->id];
 } elseif ($mode === 'host-instance-remove' && count($argv) === 4 && ctype_digit($argv[2]) && preg_match('/\Aproof-proc-[0-9a-f]{8}-[a-z]+\z/', $argv[3]) === 1) {
     $result = ['removed' => App\Models\Instance::query()->whereKey((int) $argv[2])->where('name', $argv[3])->delete()];
