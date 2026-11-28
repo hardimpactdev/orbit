@@ -7,11 +7,11 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 /// Declares every action in one table: one sorted line per action gives its variant, wire name, family and target kind,
-/// and at most one of `fenced` ([`Action::receipt_fenced`]), `read_only` ([`Action::read_only`]) and `issues_once`
-/// ([`Action::issues_once`]). The enum, [`Action::ALL`], its names, their parse and each property come from it, so an added
+/// and its flags among `fenced` ([`Action::receipt_fenced`]), `read_only` ([`Action::read_only`]), `issues_once`
+/// ([`Action::issues_once`]) and `at_most_once` ([`Action::at_most_once`]). The enum, [`Action::ALL`], its names, their parse and each property come from it, so an added
 /// action is one inserted line here (docs/reference/executor.md#where-a-new-action-goes).
 macro_rules! actions {
-    ($($(#[$doc:meta])* $variant:ident = $name:literal, $family:ident, $target:ident $(, $flag:ident)?;)*) => {
+    ($($(#[$doc:meta])* $variant:ident = $name:literal, $family:ident, $target:ident $(, $flag:ident)*;)*) => {
         /// Every action the executor can run. Nothing else is accepted.
         ///
         /// Slice 1 of ADR 0266 has one no-op action, `proof.noop`, that proves the order path end to end.
@@ -39,14 +39,23 @@ macro_rules! actions {
             /// Whether the action changes nothing: it runs outside the journal and the target lock, and a repeat is a fresh read.
             pub fn read_only(self) -> bool {
                 match self {
-                    $(Self::$variant => flag!(read_only $($flag)?),)*
+                    $(Self::$variant => flag!(read_only; $($flag)*),)*
+                }
+            }
+
+            /// Whether the action may act at most once per order, because a repeat would act again: a restart or a signal is no
+            /// desired state. Its open journal record marks it as spent, so start-up recovery never runs it again and answers
+            /// [`crate::executor::RUN_INTERRUPTED`]; a resend after its `done` record gets the recorded result.
+            pub fn at_most_once(self) -> bool {
+                match self {
+                    $(Self::$variant => flag!(at_most_once; $($flag)*),)*
                 }
             }
 
             /// Whether the action makes one new item per order, such as a session: crash recovery never runs it again.
             pub fn issues_once(self) -> bool {
                 match self {
-                    $(Self::$variant => flag!(issues_once $($flag)?),)*
+                    $(Self::$variant => flag!(issues_once; $($flag)*),)*
                 }
             }
 
@@ -64,7 +73,7 @@ macro_rules! actions {
             /// that change a resource replace them in the Route flows (ADR 0271, Actions that predate the rule), so they are fenced too.
             pub fn receipt_fenced(self) -> bool {
                 match self {
-                    $(Self::$variant => flag!(fenced $($flag)?),)*
+                    $(Self::$variant => flag!(fenced; $($flag)*),)*
                 }
             }
 
@@ -89,15 +98,17 @@ macro_rules! actions {
     };
 }
 
-/// Whether an action's flag in the [`actions!`] table is the one asked for. Any other word fails the build.
+/// Whether an action's flags in the [`actions!`] table hold the one asked for. Any other word fails the build.
 macro_rules! flag {
-    (fenced fenced) => { true };
-    (read_only read_only) => { true };
-    (issues_once issues_once) => { true };
-    ($asked:ident) => { false };
-    ($asked:ident fenced) => { false };
-    ($asked:ident read_only) => { false };
-    ($asked:ident issues_once) => { false };
+    ($asked:ident;) => { false };
+    (fenced; fenced $($rest:ident)*) => { true };
+    (read_only; read_only $($rest:ident)*) => { true };
+    (issues_once; issues_once $($rest:ident)*) => { true };
+    (at_most_once; at_most_once $($rest:ident)*) => { true };
+    ($asked:ident; fenced $($rest:ident)*) => { flag!($asked; $($rest)*) };
+    ($asked:ident; read_only $($rest:ident)*) => { flag!($asked; $($rest)*) };
+    ($asked:ident; issues_once $($rest:ident)*) => { flag!($asked; $($rest)*) };
+    ($asked:ident; at_most_once $($rest:ident)*) => { flag!($asked; $($rest)*) };
 }
 
 actions! {
@@ -221,6 +232,12 @@ actions! {
     Sleep = "sleep", Power, Instance;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
+    /// Restart one run of one systemd unit at most once per order and read a new active run back (ADR 0271 N3). Its target
+    /// is the Node.
+    SystemdUnitRestart = "systemd.unit.restart", Host, Node, fenced, at_most_once;
+    /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
+    /// is the Node.
+    SystemdUnitSignal = "systemd.unit.signal", Host, Node, fenced, at_most_once;
     /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.
     TlsEnsureCsr = "tls.ensure_csr", Route, Node, fenced;
     /// Converge one ufw rule to its desired state (ADR 0271). Its target is the Node itself, so the Node's firewall
@@ -283,7 +300,7 @@ pub enum Family {
     Instance,
     /// A Process's run state and a Schedule's Node timer (ADR 0271).
     Process,
-    /// Host-resource primitives: files, dotenv keys, access lists, trust, units, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
+    /// Host-resource primitives: files, dotenv keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
     /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read (ADR 0271 N3).
     Git,
@@ -371,6 +388,10 @@ mod tests {
         assert_eq!(Action::ScheduleEnsureTimer.family(), Family::Process);
         assert!(Enabled::parse("process\n").expect("valid file").allows(Action::ProcessEnsureState));
         assert!(!Enabled::parse("instance\n").expect("valid file").allows(Action::ProcessEnsureState));
+        assert_eq!("systemd.unit.restart".parse(), Ok(Action::SystemdUnitRestart));
+        assert_eq!("systemd.unit.signal".parse(), Ok(Action::SystemdUnitSignal));
+        assert!(Enabled::parse("host\n").expect("valid file").allows(Action::SystemdUnitSignal));
+        assert!(Action::SystemdUnitRestart.at_most_once() && !Action::SystemdUnitEnsure.at_most_once());
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
         assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));
@@ -381,7 +402,7 @@ mod tests {
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));
     }
 
-    /// The `actions!` table's rows as this file spells them: (variant, name, family, target, flag).
+    /// The `actions!` table's rows as this file spells them: (variant, name, family, target, flags separated by spaces).
     fn table_rows() -> Vec<[String; 5]> {
         let source = include_str!("action.rs");
         let start = source.find("\nactions! {\n").expect("the actions! table");
@@ -396,9 +417,8 @@ mod tests {
                 let mut cells = rest.strip_suffix(';').expect(line).split(", ");
                 let family = cells.next().expect(line);
                 let target = cells.next().expect(line);
-                let flag = cells.next().unwrap_or("");
-                assert!(cells.next().is_none(), "{line}");
-                [variant, name, family, target, flag].map(str::to_owned)
+                let flags = cells.collect::<Vec<_>>().join(" ");
+                [variant.to_owned(), name.to_owned(), family.to_owned(), target.to_owned(), flags]
             })
             .collect()
     }
@@ -411,16 +431,18 @@ mod tests {
         let variants: Vec<String> = rows.iter().map(|row| row[0].clone()).collect();
         assert_eq!(all, variants, "ALL lists the table's rows");
         assert!(rows.windows(2).all(|pair| pair[0][1] < pair[1][1]), "the table is in wire-name order");
-        for [variant, name, family, target, flag] in &rows {
+        for [variant, name, family, target, flags] in &rows {
+            let flag = |asked: &str| flags.split(' ').any(|flag| flag == asked);
             let action: Action = name.parse().expect(name);
             assert_eq!(format!("{action:?}"), *variant, "{name} parses to its row's action");
             assert_eq!(action.name(), name, "{variant}");
             assert_eq!(action.to_string(), *name, "{variant}");
             assert_eq!(format!("{:?}", action.family()), *family, "{variant}");
             assert_eq!(format!("{:?}", action.target_kind()), *target, "{variant}");
-            assert_eq!(action.receipt_fenced(), flag == "fenced", "{variant}");
-            assert_eq!(action.read_only(), flag == "read_only", "{variant}");
-            assert_eq!(action.issues_once(), flag == "issues_once", "{variant}");
+            assert_eq!(action.receipt_fenced(), flag("fenced"), "{variant}");
+            assert_eq!(action.read_only(), flag("read_only"), "{variant}");
+            assert_eq!(action.issues_once(), flag("issues_once"), "{variant}");
+            assert_eq!(action.at_most_once(), flag("at_most_once"), "{variant}");
         }
     }
 

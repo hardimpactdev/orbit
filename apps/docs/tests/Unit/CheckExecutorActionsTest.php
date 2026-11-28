@@ -34,7 +34,7 @@ JS);
     $predating = array_values(array_filter(array_map('trim', explode("\n", (string) file_get_contents("$root/docs/reference/executor-actions-predating.txt"))), static fn (string $line): bool => $line !== '' && ! str_starts_with($line, '#')));
     // The rows of the actions! table: [line, variant, name].
     $table = substr($source, (int) strpos($source, "\nactions! {\n"));
-    preg_match_all('/^    (\w+) = "([a-z0-9_.]+)", \w+, \w+(?:, \w+)?;$/m', substr($table, 0, (int) strpos($table, "\n}\n")), $rows, PREG_SET_ORDER);
+    preg_match_all('/^    (\w+) = "([a-z0-9_.]+)", \w+, \w+(?:, \w+)*;$/m', substr($table, 0, (int) strpos($table, "\n}\n")), $rows, PREG_SET_ORDER);
     $rows !== [] || throw new RuntimeException('no actions! table rows');
     // The catalogue rows: a row's first cell names its primitive, its third cell its state.
     $catalogue = substr($page, (int) strpos($page, "\n### The catalogue\n"));

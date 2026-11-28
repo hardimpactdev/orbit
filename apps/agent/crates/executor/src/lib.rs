@@ -110,6 +110,8 @@ impl Run for Families {
             Action::ScheduleEnsureTimer => process(order),
             Action::Sleep => self.sleep(order),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure, applied),
+            Action::SystemdUnitRestart => host(order, orbit_executor_host::unit_restart, output),
+            Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),
             Action::Wake => self.wake(order),
