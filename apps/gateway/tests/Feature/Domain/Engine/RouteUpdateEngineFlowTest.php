@@ -458,28 +458,28 @@ it('moves private DNS with route.destroy\'s composition: both reads, one guard b
     $operation = dnsUpdate("{\"old\":1}\n", "{\"new\":1}\n");
     $steps = collect(app(RouteUpdateEngineFlow::class)->steps($operation));
     $checks = ['current', 'site-3-accounts', 'lasting-3-accounts', 'probe-0'];
-    $run = new EngineRun($operation->id, ['dns-0-read-records' => dnsRead(hash('sha256', "address=/old.orbit/10.44.0.2\n")),
-        'dns-0-read-catalog' => dnsRead(hash('sha256', "{\"old\":1}\n"))], 0, null);
+    $run = new EngineRun($operation->id, ['dnsread-0-records' => dnsRead(hash('sha256', "address=/old.orbit/10.44.0.2\n")),
+        'dnsread-0-catalog' => dnsRead(hash('sha256', "{\"old\":1}\n"))], 0, null);
     $input = app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $run);
 
-    expect($steps->filter(fn ($step): bool => str_starts_with($step->name, 'dns-'))->map(fn ($step): array => [$step->name, $step->node, $step->action, $step->after])->values()->all())->toBe([
-        ['dns-0-read-records', 1, 'file.read', $checks],
-        ['dns-0-read-catalog', 1, 'file.read', $checks],
-        ['dns-0-guard', 0, 'route.guard', ['dns-0-read-records', 'dns-0-read-catalog']],
-        ['dns-0-unlink-records', 1, 'file.ensure', ['dns-0-guard']],
-        ['dns-0-unlink-catalog', 1, 'file.ensure', ['dns-0-guard']],
-        ['dns-0', 1, 'config.apply', ['dns-0-unlink-records', 'dns-0-unlink-catalog']],
+    expect($steps->filter(fn ($step): bool => str_starts_with($step->name, 'dns'))->map(fn ($step): array => [$step->name, $step->node, $step->action, $step->after])->values()->all())->toBe([
+        ['dnsread-0-records', 1, 'file.read', $checks],
+        ['dnsread-0-catalog', 1, 'file.read', $checks],
+        ['dnsguard-0', 0, 'route.guard', ['dnsread-0-records', 'dnsread-0-catalog']],
+        ['dnsunlink-0-records', 1, 'file.ensure', ['dnsguard-0']],
+        ['dnsunlink-0-catalog', 1, 'file.ensure', ['dnsguard-0']],
+        ['dns-0', 1, 'config.apply', ['dnsunlink-0-records', 'dnsunlink-0-catalog']],
     ])
         ->and($steps->pluck('action')->intersect(['dns.publish_records', 'route.publish_site', 'route.withdraw_site'])->all())->toBe([])
         ->and($steps->firstWhere('name', 'cutover')->after)->toContain('dns-0')
         ->and($steps->firstWhere('name', 'grace')->after)->toBe(['cutover'])
-        ->and(app(RouteUpdateEngineFlow::class)->local($operation, 'dns-0-guard', $run))->toBe('both DNS files hold what the update was admitted against')
-        ->and(app(RouteUpdateEngineFlow::class)->needed($operation, 'dns-0-unlink-records', $run))->toBeFalse()
+        ->and(app(RouteUpdateEngineFlow::class)->local($operation, 'dnsguard-0', $run))->toBe('both DNS files hold what the write was admitted against')
+        ->and(app(RouteUpdateEngineFlow::class)->needed($operation, 'dnsunlink-0-records', $run))->toBeFalse()
         ->and($input['lock'])->toBe('/run/lock/orbit-dnsmasq.lock')
         ->and($input['recovery_dir'])->toBe("/var/lib/orbit/executor/recovery/operation-{$operation->id}/dns-0")
         ->and(array_column($input['files'], 'from_sha256', 'path'))->toBe(['/etc/dnsmasq.d/orbit-records.conf' => hash('sha256', "address=/old.orbit/10.44.0.2\n"),
             '/var/lib/orbit/private-dns/catalog.json' => hash('sha256', "{\"old\":1}\n")])
-        ->and(RouteUpdateEngineFlow::chartStep('dns-0-guard', false))->toBe('Move private DNS');
+        ->and(RouteUpdateEngineFlow::chartStep('dnsguard-0', false))->toBe('Move private DNS');
 });
 
 it('guards the catalog captured on the nested VPN Node: its admitted state in any serialization and the desired bytes pass, a changed answer refuses', function (): void {
@@ -491,8 +491,8 @@ it('guards the catalog captured on the nested VPN Node: its admitted state in an
     $desired = json_encode($state, JSON_UNESCAPED_SLASHES)."\n";
     $operation = dnsUpdate($live, $desired);
     $records = dnsRead(hash('sha256', "address=/old.orbit/10.44.0.2\n"));
-    $catalog = static fn (string $bytes): EngineRun => new EngineRun($operation->id, ['dns-0-read-records' => $records, 'dns-0-read-catalog' => dnsRead(hash('sha256', $bytes))], 0, null);
-    $guard = static fn (string $bytes): string => app(RouteUpdateEngineFlow::class)->local($operation, 'dns-0-guard', $catalog($bytes));
+    $catalog = static fn (string $bytes): EngineRun => new EngineRun($operation->id, ['dnsread-0-records' => $records, 'dnsread-0-catalog' => dnsRead(hash('sha256', $bytes))], 0, null);
+    $guard = static fn (string $bytes): string => app(RouteUpdateEngineFlow::class)->local($operation, 'dnsguard-0', $catalog($bytes));
     $from = static fn (string $bytes): ?string => app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $catalog($bytes))['files'][1]['from_sha256'];
     $changed = str_replace('"swamp.orbit":"10.45.0.1"', '"swamp.orbit":"10.45.0.9"', $live);
 
@@ -508,13 +508,13 @@ it('guards the catalog captured on the nested VPN Node: its admitted state in an
 it('refuses a symlinked catalog and a conflict on the second file before either DNS file changes', function (): void {
     $operation = dnsUpdate("{\"old\":1}\n", "{\"new\":1}\n");
     $records = dnsRead(hash('sha256', "address=/old.orbit/10.44.0.2\n"));
-    $run = static fn (OperationEngineStep $catalog): EngineRun => new EngineRun($operation->id, ['dns-0-read-records' => $records, 'dns-0-read-catalog' => $catalog], 0, null);
-    $refused = static fn (EngineRun $run) => fn () => app(RouteUpdateEngineFlow::class)->local($operation, 'dns-0-guard', $run);
+    $run = static fn (OperationEngineStep $catalog): EngineRun => new EngineRun($operation->id, ['dnsread-0-records' => $records, 'dnsread-0-catalog' => $catalog], 0, null);
+    $refused = static fn (EngineRun $run) => fn () => app(RouteUpdateEngineFlow::class)->local($operation, 'dnsguard-0', $run);
     $steps = collect(app(RouteUpdateEngineFlow::class)->steps($operation))->keyBy('name');
 
     // Every step that changes either file waits for the guard: a refusal there leaves both files untouched.
-    expect($steps['dns-0-unlink-records']->after)->toBe(['dns-0-guard'])->and($steps['dns-0-unlink-catalog']->after)->toBe(['dns-0-guard'])
-        ->and($steps['dns-0']->after)->toBe(['dns-0-unlink-records', 'dns-0-unlink-catalog'])
+    expect($steps['dnsunlink-0-records']->after)->toBe(['dnsguard-0'])->and($steps['dnsunlink-0-catalog']->after)->toBe(['dnsguard-0'])
+        ->and($steps['dns-0']->after)->toBe(['dnsunlink-0-records', 'dnsunlink-0-catalog'])
         // The records still hold the admitted bytes; the catalog alone changed.
         ->and($refused($run(dnsRead(str_repeat('e', 64)))))->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('owned_revision_conflict'))
         // A directory, or anything but a file or a link, in the catalog's place.
@@ -522,10 +522,10 @@ it('refuses a symlinked catalog and a conflict on the second file before either 
 
     // A link in the catalog's place passes the guard and is removed, never followed, before the unguarded write.
     $linked = $run(dnsRead('', 'symlink'));
-    expect(app(RouteUpdateEngineFlow::class)->local($operation, 'dns-0-guard', $linked))->toBeString()
-        ->and(app(RouteUpdateEngineFlow::class)->needed($operation, 'dns-0-unlink-catalog', $linked))->toBeTrue()
-        ->and(app(RouteUpdateEngineFlow::class)->needed($operation, 'dns-0-unlink-records', $linked))->toBeFalse()
-        ->and(app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0-unlink-catalog', $linked))->toBe(['state' => 'absent', 'path' => '/var/lib/orbit/private-dns/catalog.json'])
+    expect(app(RouteUpdateEngineFlow::class)->local($operation, 'dnsguard-0', $linked))->toBeString()
+        ->and(app(RouteUpdateEngineFlow::class)->needed($operation, 'dnsunlink-0-catalog', $linked))->toBeTrue()
+        ->and(app(RouteUpdateEngineFlow::class)->needed($operation, 'dnsunlink-0-records', $linked))->toBeFalse()
+        ->and(app(RouteUpdateEngineFlow::class)->input($operation, 'dnsunlink-0-catalog', $linked))->toBe(['state' => 'absent', 'path' => '/var/lib/orbit/private-dns/catalog.json'])
         ->and(array_column(app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $linked)['files'], 'from_sha256'))->toBe([hash('sha256', "address=/old.orbit/10.44.0.2\n"), null]);
 });
 
@@ -543,4 +543,43 @@ it('checks the trust anchor before its first request and refuses a root rotation
         ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('route.trust_rotation'))
         ->and(RouteUpdateEngineFlow::chartStep('site-3-trustcheck', false))->toBe('Install cert, publish site')
         ->and(RouteUpdateEngineFlow::chartStep('lasting-3-accounts', false))->toBe('Install cert, publish site');
+});
+
+it('accepts the nested catalog reordered or in Swamp\'s serialization, admitted or already desired, and still refuses a changed answer', function (): void {
+    $fixture = json_decode((string) file_get_contents(base_path('tests/Fixtures/PrivateDns/nested-vpn-catalog.json')), true, 512, JSON_THROW_ON_ERROR);
+    $live = $fixture['live'];
+    $canonical = static function (mixed $value) use (&$canonical): mixed {
+        if (! is_array($value)) {
+            return $value;
+        }
+        if ($value === []) {
+            return new stdClass;
+        }
+        if (! array_is_list($value)) {
+            ksort($value, SORT_STRING);
+        }
+
+        return array_map($canonical, $value);
+    };
+    // The admitted state with its keys in byte order: the canonical form the Gateway's guard names.
+    $reordered = json_encode($canonical(json_decode($live, true, 512, JSON_THROW_ON_ERROR)), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n";
+    $state = json_decode($live, true, 512, JSON_THROW_ON_ERROR);
+    $state['records']['new.orbit'] = '10.45.0.2';
+    $desired = json_encode($state, JSON_UNESCAPED_SLASHES)."\n";
+    $operation = dnsUpdate($live, $desired);
+    $records = dnsRead(hash('sha256', "address=/old.orbit/10.44.0.2\n"));
+    $run = static fn (string $bytes): EngineRun => new EngineRun($operation->id, ['dnsread-0-records' => $records, 'dnsread-0-catalog' => dnsRead(hash('sha256', $bytes))], 0, null);
+    $catalog = static fn (string $bytes): array => app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $run($bytes))['files'][1];
+    $guard = static fn (string $bytes): string => app(RouteUpdateEngineFlow::class)->local($operation, 'dnsguard-0', $run($bytes));
+    $swampDesired = RouteFileGuards::swampCatalog($desired);
+
+    expect($reordered)->not->toBe($live)->and(hash('sha256', $reordered))->toBe(RouteFileGuards::catalogDigest($live))
+        ->and($guard($reordered))->toBeString()->and($catalog($reordered)['from_sha256'])->toBe(hash('sha256', $reordered))
+        // The desired state in Swamp's serialization is kept as it is: config.apply finds the live file already desired and writes nothing.
+        ->and($swampDesired)->not->toBe($desired)
+        ->and($guard($swampDesired))->toBeString()
+        ->and($catalog($swampDesired))->toBe(['path' => '/var/lib/orbit/private-dns/catalog.json', 'content' => ['blob' => ['content' => $swampDesired]],
+            'from_sha256' => hash('sha256', $swampDesired), 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']])
+        ->and(fn () => $guard(str_replace('"swamp.orbit":"10.45.0.1"', '"swamp.orbit":"10.45.0.9"', $swampDesired)))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('owned_revision_conflict'));
 });

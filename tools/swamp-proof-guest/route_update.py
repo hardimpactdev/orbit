@@ -120,7 +120,7 @@ class UpdateLane(RouteLane):
                     and [entry['outcome']['status'] for entry in mine if entry['record'] == 'done'] in (['applied'], ['output']),
                     f'step {step["name"]} of {operation} did not execute once in the Node journal: {mine}')
         skipped = [step['name'] for step in summary['steps'] if step['target'] != 'gateway' and step['first_sent_ms'] is None and not step['on_failure']]
-        require(all('-unlink-' in name for name in skipped), f'{operation} skipped Node steps other than a link removal: {skipped}')
+        require(all('unlink-' in name for name in skipped), f'{operation} skipped Node steps other than a link removal: {skipped}')
         return journal
 
     def admit_update(self, route, domain, key):
@@ -291,7 +291,7 @@ class UpdateLane(RouteLane):
                     f'route.update {operation} did not finish its engine steps')
             first_final = min(step['first_sent_ms'] for step in finals)
             if fault == 'partial':
-                require('cutover' not in steps and not any(name.startswith(('csr-', 'sign-', 'site-', 'probe-', 'dns-')) for name in steps),
+                require('cutover' not in steps and not any(name.startswith(('csr-', 'sign-', 'site-', 'probe-', 'dns')) for name in steps),
                         f'the retry {operation} ran pre-cutover steps')
             else:
                 require({'cutover', f'site-{node}-caddy', f'site-{node}-accounts', 'probe-0'} <= set(steps)
@@ -307,7 +307,7 @@ class UpdateLane(RouteLane):
                 require(grace_ms >= GRACE_MS, f'route.update {operation} wrote the lasting site {grace_ms} ms after the DNS receipt')
                 result['grace_ms'] = grace_ms
             else:
-                require(not any(name.startswith('dns-') for name in steps), f'route.update {operation} moved DNS for a name inside the TLD')
+                require(not any(name.startswith('dns') for name in steps), f'route.update {operation} moved DNS for a name inside the TLD')
             result['journal'] = self.engine_receipts(summary, operation)
             if fault == 'receipt':
                 dropped = steps[interrupted['step']]

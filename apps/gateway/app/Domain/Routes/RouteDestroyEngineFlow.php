@@ -147,17 +147,14 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
         foreach ($vpns as $index => $vpn) {
             self::digest(self::guard($operation, $vpn), 'records');
             self::digest(self::guard($operation, $vpn), 'catalog_file');
-            $unlinks = [];
-            foreach (['records', 'catalog'] as $file) {
-                $steps[] = new StepSpec("dnsread-{$index}-{$file}", $vpn, 'file.read', (string) $vpn, budgetMs: 60_000, resendMs: 10_000);
-                $steps[] = new StepSpec($unlinks[] = "dnsunlink-{$index}-{$file}", $vpn, 'file.ensure', (string) $vpn, ["dnsread-{$index}-{$file}", ...$identities], budgetMs: 60_000, resendMs: 10_000);
-            }
             RouteEngineFlow::fits(self::dnsInput($operation, $index, null));
-            $steps[] = $dns[] = new StepSpec("dns-{$index}", $vpn, 'config.apply', (string) $vpn, $unlinks, budgetMs: 120_000, resendMs: 20_000);
+            $built = self::dnsSteps($index, $vpn, [], $identities, false);
+            $steps = [...$steps, ...$built];
+            $dns[] = "dns-{$index}";
         }
         $after = $identities;
         if ($dns !== []) {
-            $steps[] = new StepSpec('grace', 0, 'route.dns_grace', 'gateway', array_map(static fn (StepSpec $step): string => $step->name, $dns), budgetMs: 60_000);
+            $steps[] = new StepSpec('grace', 0, 'route.dns_grace', 'gateway', $dns, budgetMs: 60_000);
             $after = ['grace'];
         }
         foreach ($nodes as $node) {
@@ -202,6 +199,81 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
     }
 
     /**
+     * The steps that move one VPN Node's private DNS records and catalog with host primitives, shared by every engine Route write
+     * that moves private DNS (route.destroy; route.update; the clone withdrawal of instance.destroy reuses it):
+     *
+     * - `dnsread-<i>-records`, `dnsread-<i>-catalog`: `file.read` of each file, after `$after`;
+     * - `dnsguard-<i>` (with `$guard`): a Gateway step after both reads that checks both files before either changes; the flow
+     *   answers it from [self::dnsGuard];
+     * - `dnsunlink-<i>-<file>`: `file.ensure` absent of a link a read found in the file's place, only then ([self::dnsNeeded]),
+     *   after its read (or the guard) and `$unlinkAfter`;
+     * - `dns-<i>`: one `config.apply` of both files under the DNS lock ([self::guardedDns]).
+     *
+     * Each step's input comes from [self::dnsStepInput] and the flow's own [self::guardedDns] call for `dns-<i>`.
+     *
+     * @param  list<string>  $after
+     * @param  list<string>  $unlinkAfter
+     * @return list<StepSpec> The last step is the `config.apply`.
+     */
+    public static function dnsSteps(int $index, int $vpn, array $after, array $unlinkAfter, bool $guard): array
+    {
+        $read = static fn (string $file): StepSpec => new StepSpec("dnsread-{$index}-{$file}", $vpn, 'file.read', (string) $vpn, $after, budgetMs: 60_000, resendMs: 10_000);
+        $unlink = static fn (string $file, string $after) => new StepSpec("dnsunlink-{$index}-{$file}", $vpn, 'file.ensure', (string) $vpn, [$after, ...$unlinkAfter],
+            budgetMs: 60_000, resendMs: 10_000);
+        $unlinks = ["dnsunlink-{$index}-records", "dnsunlink-{$index}-catalog"];
+        // Without a guard each link removal follows its own read (route.destroy's order); with one, both follow the guard.
+        $steps = $guard ? [$read('records'), $read('catalog'),
+            new StepSpec("dnsguard-{$index}", 0, 'route.guard', 'gateway', ["dnsread-{$index}-records", "dnsread-{$index}-catalog"], budgetMs: 30_000),
+            $unlink('records', "dnsguard-{$index}"), $unlink('catalog', "dnsguard-{$index}")]
+            : [$read('records'), $unlink('records', "dnsread-{$index}-records"), $read('catalog'), $unlink('catalog', "dnsread-{$index}-catalog")];
+        $steps[] = new StepSpec("dns-{$index}", $vpn, 'config.apply', (string) $vpn, $unlinks, budgetMs: 120_000, resendMs: 20_000);
+
+        return $steps;
+    }
+
+    /**
+     * The input of a [self::dnsSteps] read or link removal: the file's path, or its link's removal. The removal refuses
+     * `owned_revision_conflict` for anything but a link in the file's place.
+     *
+     * @return array<string, mixed>
+     */
+    public static function dnsStepInput(string $step, EngineRun $run): array
+    {
+        $parts = explode('-', $step);
+
+        return str_starts_with($step, 'dnsread-') ? ['path' => $parts[2] === 'records' ? self::Records : self::Catalog] : self::unlink($step, $run);
+    }
+
+    /**
+     * The `dnsguard-<i>` step of [self::dnsSteps], after both reads and before either file changes: each file is a link (removed
+     * next, never followed) or a plain file that [self::guardedDns] admits, the admitted state as rendered or in Swamp's or the
+     * canonical serialization, or the desired state as rendered or in Swamp's serialization. Anything else, a changed answer or
+     * another kind at either path, refuses `owned_revision_conflict`, so a conflict on either file leaves both as they were.
+     *
+     * @param  array<string, mixed>  $row  The rendered records and catalog.
+     * @param  array<string, mixed>  $guard
+     */
+    public static function dnsGuard(int $operationId, int $index, array $row, array $guard, EngineRun $run): string
+    {
+        $reads = ['records' => self::read($run, "dnsread-{$index}-records"), 'catalog' => self::read($run, "dnsread-{$index}-catalog")];
+        $files = array_column(RouteExecutionProof::objects(self::guardedDns($operationId, "dns-{$index}", $row, $guard, $reads['records'], $reads['catalog'])['files']),
+            'from_sha256', 'path');
+        foreach ([self::Records => 'records', self::Catalog => 'catalog'] as $path => $file) {
+            if ($reads[$file]['kind'] !== 'link' && ($reads[$file]['kind'] !== 'file' || $files[$path] !== $reads[$file]['sha256'])) {
+                throw new EngineStepRefusal('owned_revision_conflict', "The {$file} file on VPN Node ".ValidatedData::integer($row['node_id']).' changed outside this Route.');
+            }
+        }
+
+        return 'both DNS files hold what the write was admitted against';
+    }
+
+    /** Whether a [self::dnsSteps] link removal runs: only when its read found something other than a plain file or nothing. */
+    public static function dnsNeeded(string $step, EngineRun $run): bool
+    {
+        return ! in_array(self::read($run, self::readOf($step))['kind'], ['absent', 'file'], true);
+    }
+
+    /**
      * Refuses the start, in its bind transaction, while another open Route write on either engine writes or holds a Node this
      * removal reads or writes (RouteWriteNodes): the serving Nodes and the VPN Nodes. The engine rewrites their whole files.
      */
@@ -218,10 +290,11 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
         $index = (int) ($parts[1] ?? 0);
 
         return match ($parts[0]) {
-            'dnsread' => ['path' => $parts[2] === 'records' ? self::Records : self::Catalog],
+            'dnsread' => self::dnsStepInput($step, $run),
             'dns' => self::dnsInput($operation, $index, $run),
             'caddyread' => ['path' => self::Caddyfile],
-            'dnsunlink', 'caddyunlink' => self::unlink($step, $run),
+            'dnsunlink' => self::dnsStepInput($step, $run),
+            'caddyunlink' => self::unlink($step, $run),
             'account' => ['user' => self::account($operation, $index)],
             'poolread' => ['path' => self::pools($operation, $index)[(int) $parts[2]]['path']],
             'pools' => self::poolsInput($operation, $index, $run),
@@ -246,7 +319,11 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
             return self::poolsInput($operation, (int) explode('-', $step)[1], $run)['files'] !== [];
         }
 
-        return ! in_array($kind, ['dnsunlink', 'caddyunlink'], true) || ! in_array(self::read($run, self::readOf($step))['kind'], ['absent', 'file'], true);
+        return match ($kind) {
+            'dnsunlink' => self::dnsNeeded($step, $run),
+            'caddyunlink' => ! in_array(self::read($run, self::readOf($step))['kind'], ['absent', 'file'], true),
+            default => true,
+        };
     }
 
     public function local(Operation $operation, string $step, EngineRun $run): string
@@ -420,6 +497,10 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
         $reads = ['records' => $records, 'catalog' => $catalog];
         $file = static function (string $path, string $content, string $file, string $admitted) use ($reads, $guard): array {
             $read = $reads[$file];
+            // The desired catalog already in Swamp's serialization stays as it is: the same state, so nothing is written.
+            if ($file === 'catalog' && $read !== null && $read['kind'] === 'file' && $read['sha256'] === hash('sha256', RouteFileGuards::swampCatalog($content))) {
+                $content = RouteFileGuards::swampCatalog($content);
+            }
             $from = match (true) {
                 $read === null => self::digest($guard, $admitted),
                 $read['kind'] === 'link' => null,

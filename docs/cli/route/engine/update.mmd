@@ -52,17 +52,17 @@ sequenceDiagram
       EN->>N: Read the Caddyfile<br/>file.read · site-node-read-caddy
       %%> Digest, type, owner and mode, never content; a link in its place is removed first without following it (file.ensure absent, run only when the read found a link)
       EN->>N: Apply old and new site<br/>config.apply · site-node-caddy
-      %%> The whole Caddyfile serving both names, guarded by the read's digest under the publication lock, `caddy validate`, then Caddy reloads on every run; its own recovery folder (`config-recovery/caddy`)
+      %%> The whole Caddyfile serving both names, guarded by the read's digest under the publication lock, `caddy validate`, then Caddy reloads on every run; its recovery folder is `config-recovery/caddy`, which every Caddyfile write of the host family uses (RouteHostSteps::caddy): the lasting file and the withdrawal reload too
       N-->>EN: Files placed<br/>applied
       EN->>N: Probe the new site<br/>Gateway step · SNI new domain
       %%> TLS handshake over the WireGuard address, trusting only the Orbit root, as route.create's probe
       opt domain outside the TLD
-        EN->>V: Read records and catalog<br/>file.read · dns-i-read-file
-        %%> route.destroy's composition (RouteDestroyEngineFlow::guardedDns): both files read, digest and type, never content
-        Note over EN: Guard both DNS files<br/>Gateway step · dns-i-guard
-        %%> Before either file changes: each must be a link, or a plain file holding the admitted state (the rendered bytes, Swamp's or the canonical serialization of the catalog) or already the desired bytes; anything else, at either path, refuses `owned_revision_conflict` and leaves both
+        EN->>V: Read records and catalog<br/>file.read · dnsread-i-file
+        %%> route.destroy's DNS steps (RouteDestroyEngineFlow::dnsSteps), with the guard: both files read, digest and type, never content
+        Note over EN: Guard both DNS files<br/>Gateway step · dnsguard-i
+        %%> Before either file changes: each must be a link, or a plain file holding the admitted state (the rendered bytes, or the catalog in Swamp's or the canonical serialization) or the desired state (the rendered bytes, or the catalog in Swamp's serialization, which is kept as it is); anything else, at either path, refuses `owned_revision_conflict` and leaves both
         EN->>V: Move the DNS answers<br/>config.apply · dns-i
-        %%> A link the read found is removed first, never followed (file.ensure absent · dns-i-unlink-file); then both files under the DNS lock, each guarded by its read's digest, `dnsmasq --test`, and dnsmasq and the private DNS listener restart on every run; a failed check or restart puts the old files back
+        %%> A link the read found is removed first, never followed (file.ensure absent · dnsunlink-i-file); then both files under the DNS lock, each guarded by its read's digest, `dnsmasq --test`, and dnsmasq and the private DNS listener restart on every run; a failed check or restart puts back the files config.apply replaced, but not a link removed before it
         V-->>EN: Files and restart<br/>applied
       end
       Note over EN: Record the cutover<br/>replacement authoritative
@@ -82,9 +82,9 @@ sequenceDiagram
         EN->>N: Read Caddy, old name gone<br/>http.probe · check
         %%> Caddy's admin API on 127.0.0.1:2019 lacks the old name, read again for 5 s at most
         N-->>EN: Old site absent<br/>read back
-        EN->>N: Probe a sibling Route<br/>TLS over WireGuard
-        %%> On each retired Node, after its withdrawal or its lasting site: a TLS handshake with another site the Node serves, of any Route kind, by its WireGuard address; a Node that serves no other site passes, one without an address fails
       end
+      EN->>N: Probe a sibling Route<br/>Gateway step · sibling-node
+      %%> On each retired Node, after its withdrawal, or after its lasting Caddyfile when no old leaf leaves it: a TLS handshake with another site the Node serves, of any Route kind, by its WireGuard address; a Node that serves no other site passes, one without an address fails
       opt the receipt is lost
         EN->>N: Resend the same step<br/>fresh nonce · same step ID
         %%> When:
@@ -94,6 +94,7 @@ sequenceDiagram
         %%> - the journal holds `done` for this Operation step, action and target: the executor answers the stored result with `repeat: true` and does not act again
         %%> - an order still `open` replays under the target lock first; an order that expired before the lock did nothing (`executor.order_expired`), and the step is sent again
         %%> - a replayed config.apply step reloads Caddy again, a replayed DNS step restarts dnsmasq again, so files placed before a crash always become live; a step's input is built from the plan and recorded reads alone, so a resend carries the same bytes
+        %%> - an order replay is the same Operation's step with the same recovery folder: config.apply first undoes an apply that stopped mid-run, from the restore point it recorded before its first write
         N-->>EN: Stored result<br/>repeat: true
       end
       alt every step verified
@@ -106,7 +107,8 @@ sequenceDiagram
         %%> What resolvers serve, per VPN Node; finished steps stay, no rollback:
         %%> - a Node whose DNS step succeeded answers the new name and no longer the old one
         %%> - a Node whose DNS step never reached it is untouched and still answers the old name
-        %%> - a Node whose DNS config.apply failed its check or restart has its old files back (config.apply restores and reloads them); one that stopped mid-run is undone by the next run under the same lock
+        %%> - a Node whose DNS config.apply failed its check or restart has the files it replaced back (config.apply restores and reloads them); a records or catalog link removed before it is not in that restore point and stays removed
+        %%> - an apply that stopped mid-run is undone when the same order replays (same Operation, same recovery folder `recovery/operation-<id>/dns-<i>`); a forward retry is a new Operation with a new folder, which undoes nothing and writes the desired files over what it reads
         %%> Only a successful forward retry brings every VPN Node to the new records
       else failure after the cutover
         EN--xGW: Failed step<br/>error_code · redacted detail
