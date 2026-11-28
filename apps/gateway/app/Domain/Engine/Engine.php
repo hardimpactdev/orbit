@@ -55,7 +55,10 @@ final readonly class Engine
     private const array ReceiptBound = [InstanceDestroyEngineFlow::Kind, TaskSyncEngineFlow::Kind, ...ProcessControlEngineFlow::Kinds, ScheduleEnableEngineFlow::Kind, 'route.destroy',
         RouteUpdateEngineFlow::Kind];
 
-    /** The one successful receipt status each fenced action answers; any other success status is not its result. */
+    /**
+     * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
+     * other success status is not its result.
+     */
     private const array FencedSuccess = ['instance.destroy' => 'done', 'dns.publish_records' => 'applied', 'route.withdraw_site' => 'applied', 'instance.fetch_branch' => 'output', 'instance.sync_base' => 'output',
         'instance.clear_base' => 'output', 'tls.ensure_csr' => 'output', 'route.publish_site' => 'applied', ProcessControlEngineFlow::Action => 'applied', ProcessControlEngineFlow::ReadAction => 'output', ProcessControlEngineFlow::RestartAction => 'output', ScheduleEnableEngineFlow::Action => 'output',
         // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
@@ -81,6 +84,7 @@ final readonly class Engine
                 OperationEngineStep::query()->firstOrCreate(['operation_id' => $operation->id, 'name' => $spec->name], [
                     'node_id' => $spec->node, 'action' => $spec->action, 'target' => $spec->target, 'after' => $spec->after,
                     'budget_ms' => $spec->budgetMs, 'resend_ms' => $spec->resendMs, 'on_failure' => $spec->onFailure, 'optional' => $spec->optional,
+                    'success' => $spec->success,
                 ]);
             }
             $state = $operation->refresh()->state ?? [];
@@ -235,7 +239,7 @@ final readonly class Engine
             return;
         }
         if ($receiptBound !== null) {
-            $success = self::FencedSuccess[$step->action] ?? 'done';
+            $success = $step->success ?? self::FencedSuccess[$step->action] ?? 'done';
             // An expired order and content the executor could not read never ran: only a terminal result settles the step.
             if (! in_array($status, [$success, 'failed', ...($success === 'done' ? [] : ['done', 'applied', 'output'])], true)
                 || ($line['action'] ?? null) !== $step->action || ($line['target'] ?? null) !== $step->target
