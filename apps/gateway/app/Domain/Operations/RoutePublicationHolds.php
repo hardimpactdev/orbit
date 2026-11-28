@@ -229,6 +229,19 @@ final class RoutePublicationHolds
                 }
             }
         }
+        // route.update's engine flow reads and writes on every Node of its plan: each phase's site Nodes, the leaf, VPN and retired Nodes.
+        $update = $operation->kind === 'route.update' && is_array($operation->input['route_update'] ?? null) ? $operation->input['route_update'] : [];
+        if (is_array($update['plan'] ?? null)) {
+            $plan = $update['plan'];
+            $phase = static fn (string $name): array => is_array($plan[$name] ?? null) ? (array) ($plan[$name]['site_nodes'] ?? []) : [];
+            foreach ([...$phase('publish'), ...$phase('retire'), ...(array) ($plan['retire_nodes'] ?? []),
+                ...array_column((array) ($plan['leaves'] ?? []), 'node_id'), ...array_column((array) ($plan['dns'] ?? []), 'node_id'),
+                ...array_column((array) ($plan['cleanup'] ?? []), 'node_id')] as $node) {
+                if (is_int($node)) {
+                    $nodes[] = $node;
+                }
+            }
+        }
         $nodes = array_values(array_unique($nodes));
         sort($nodes);
 

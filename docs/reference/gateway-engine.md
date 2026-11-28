@@ -35,7 +35,7 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | `ensure-0` on the rule's Node | `ufw.ensure_rule` |
 | `route.create` | `csr-<i>`, `sign-<i>`, `site-<node>-<part>`, `dns-<i>-read-<file>`, `dns-<i>`, `probe-<i>` | `tls.ensure_csr` (with `tls.csr_input`), `file.read`, `dotenv.ensure`, `file.ensure`, `config.apply`, `systemd.unit.ensure`, `ca.trust.ensure` |
 | `route.destroy` | `dns-<i>`, `grace`, `withdraw-<node>`, `sibling-<node>` | `dns.publish_records` (with `dns.guarded_records`), `route.withdraw_site` |
-| `route.update` | `current`, `csr-<i>`, `sign-<i>`, `site-<node>`, `probe-<i>`, `dns-<i>`, `cutover`, `grace`, `final-<node>`, `withdraw-<node>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `route.publish_site`, `dns.publish_records` (with `dns.guarded_records`), `route.withdraw_site` |
+| `route.update` | `current`, `csr-<i>`, `sign-<i>`, `site-<node>-<part>`, `probe-<i>`, `dns-<i>-<part>`, `dns-<i>`, `cutover`, `grace`, `final-<node>-<part>`, `withdraw-<node>-<part>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `account.read`, `file.read`, `file.ensure`, `ca.trust.ensure`, `config.apply`, `systemd.unit.ensure`, `http.probe`, and `posix.acl.ensure` (with `posix.acl.tree`) for Caddy access rows |
 | `instance.create` | `clone`, `fetch`, `copy_volume`, `prepare`, `start`, `club_key`, `checkout`, `spare`, `t3`, `stop` | `instance.clone`, `instance.fetch_branch`, `instance.copy_volume`, `instance.prepare`, `instance.start`, `instance.club_key`, `instance.checkout`, `instance.spare_volume`, `instance.t3`, `instance.stop` |
 | `instance.destroy` | `dns-<node>`, `withdraw-<node>`, `sibling-<node>`, `release` (a clone with Routes), `remove` | `dns.publish_records`, `route.withdraw_site`, `instance.destroy` |
 | `process.start`, `process.stop` | `converge` on the Process's Node | `process.ensure_state` |
@@ -106,24 +106,28 @@ A failed step records the Swamp chart's step name, such as `Withdraw site, remov
 
 ### route.update
 
-`RouteUpdateEngineFlow` runs a `--domain` change of a private Route from the admitted `route_update` plan (docs/cli/route/engine/update.mmd). Its steps run in this order:
+`RouteUpdateEngineFlow` runs a `--domain` change of a private Route from the admitted `route_update` plan (docs/cli/route/engine/update.mmd). It composes host catalogue primitives, reusing `route.create`'s site parts and file rules ([route.create](#routecreate)). Its steps run in this order:
 
 | Step | Work |
 | --- | --- |
 | `current` | Under the Node hold, before any other step: the stored Caddyfiles still equal what the catalog renders now |
 | `csr-<i>`, `sign-<i>` | The leaves, as for `route.create` |
-| `site-<node>` | `route.publish_site` with the early leaves and a Caddyfile that serves the old and the new name side by side |
+| `site-<node>-<part>` | `route.create`'s site parts with the early leaves, and a Caddyfile that serves the old and the new name side by side |
 | `probe-<i>` | The TLS handshake with each serving Node under the new name |
-| `dns-<i>` | The guarded `dns.publish_records` on each VPN Node |
+| `dns-<i>-<part>`, `dns-<i>` | Each VPN Node's records and catalog read, a link in their place removed, then one `config.apply` guarded by the digests captured at admission |
 | `cutover` | A Gateway transaction that marks the replacement `active` and the old Route `retiring`; its `done` row is the acknowledgement |
 | `grace` | A [wait](#waits) that ends 31 s after the latest stored DNS receipt; a resend or retry never shortens it |
-| `final-<node>` | `route.publish_site` with the lasting Caddyfile and the late leaves, validated and read back |
-| `withdraw-<node>` | `route.withdraw_site` for the old name and its staging leaves, over the lasting Caddyfile |
+| `final-<node>-<part>` | The same site parts with the lasting Caddyfile and the late leaves |
+| `withdraw-<node>-<part>` | `account.read`, the lasting Caddyfile through `config.apply` under its own digest, each old leaf's folders removed with `file.ensure`, and `http.probe` on Caddy's admin API without the old name |
 | `sibling-<node>` | Another site the Node serves, of any Route kind, still answers over TLS; a Node that serves none passes, one without an address fails |
 
-The lasting Caddyfile is both the rendered-from and the desired file of `withdraw-<node>`, so a sibling change since then refuses `owned_revision_conflict`. The action reloads Caddy and reads back that the old name is gone.
+The lasting Caddyfile is both the rendered-from and the desired file of `withdraw-<node>-caddy`, so a sibling change since then refuses `owned_revision_conflict`; otherwise it writes nothing and reloads Caddy. The leaf folders go after that reload, and `withdraw-<node>-check` reads the admin API for 5 s at most until the old name is gone.
 
-A failure after the committed cutover is labelled `Withdraw the old site` or `Wait the DNS grace`, so `NativeRouteUpdateProjection` keeps the replacement authoritative and the old Route `retiring`; it never demotes it. A retry of the same Route and replacement is forward only: when the chain's earlier engine Operation committed the cutover, the retry runs only `current`, `grace`, `final-<node>`, `withdraw-<node>` and `sibling-<node>`, from that Operation's stored plan, signed leaves and DNS receipt times.
+A DNS file's guard is the digest captured at admission (`route_update.dns_guards`), unless its read found the desired bytes already. A file that holds neither refuses `owned_revision_conflict` before either file is written. That code reaches the Operation unchanged; every other failure keeps its step's code, as on main.
+
+The engine admits an update only through `route.create`'s gate (`RouteEngineFlow::admitNodes`), over every Node the update reads or writes. A Node that is not an app-dev Node, a DNS Node without the vpn role, a target outside development, a production placement or `production_control` keeps it on Swamp. The publication hold covers the same Nodes.
+
+A failure after the committed cutover is labelled `Withdraw the old site` or `Wait the DNS grace`, so `NativeRouteUpdateProjection` keeps the replacement authoritative and the old Route `retiring`; it never demotes it. A retry of the same Route and replacement is forward only: when the chain's earlier engine Operation committed the cutover, the retry runs only `current`, `grace`, `final-<node>-<part>`, `withdraw-<node>-<part>` and `sibling-<node>`, from that Operation's stored plan, signed leaves and DNS receipt times.
 
 One chain never mixes engines: a retry of an update that was bound to Swamp, or whose Swamp start was uncertain or timed out unbound, stays on Swamp, and `StartSwampRun` refuses a Swamp start of an engine-started chain with `route.update_engine_chain`. A retry resumes from the attempt that committed the cutover, past any later attempt. Under the Node hold, it refuses with `route.publication_stale` when the Caddyfile the catalog renders for that Node differs from the stored lasting one, because a sibling Route changed there.
 

@@ -30,6 +30,9 @@ final readonly class RouteHostSteps
 
     public const string Caddyfile = '/etc/caddy/Caddyfile';
 
+    /** Each leaf's folder lies here, one per scope (`tls.ensure_csr`'s directory). */
+    public const string Certificates = '/etc/caddy/orbit-certificates';
+
     public const string Records = '/etc/dnsmasq.d/orbit-records.conf';
 
     public const string Catalog = '/var/lib/orbit/private-dns/catalog.json';
