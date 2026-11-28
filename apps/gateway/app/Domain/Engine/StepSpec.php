@@ -9,7 +9,8 @@ namespace App\Domain\Engine;
  * for. `target` is the resource the primitive acts on and the executor's lock: the Node itself for a ufw rule. An `onFailure`
  * step runs only after another step failed, and only when its own `after` steps are done; otherwise it is skipped. An
  * `optional` step runs when its `after` steps are done, but its Operation neither waits for it nor fails by it. `features` are
- * inputs the Node's executor must report beside the action before admission routes the Operation to the engine.
+ * inputs the Node's executor must report beside the action before admission routes the Operation to the engine. `success` is
+ * the one receipt status that settles a fenced step, when it differs from its action's own, such as a reporting order's `output`.
  */
 final readonly class StepSpec
 {
@@ -28,5 +29,6 @@ final readonly class StepSpec
         public bool $onFailure = false,
         public bool $optional = false,
         public array $features = [],
+        public ?string $success = null,
     ) {}
 }
