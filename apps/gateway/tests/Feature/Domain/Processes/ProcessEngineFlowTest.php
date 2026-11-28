@@ -17,6 +17,7 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineTargetFence;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\MachineBus;
+use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Nodes\NodeExecutorInput;
 use App\Domain\Nodes\RoleName;
@@ -146,7 +147,13 @@ beforeEach(function (): void {
         app(Engine::class)->onReceipt(['node' => $row->node_id, 'line' => ['action' => $row->action, 'target' => $row->target,
             'operation' => "{$operation->id}:{$step}", ...$line]]);
     };
-    $this->input = fn (Operation $operation): array => app(ProcessControlEngineFlow::class)->input($operation, 'converge', new EngineRun($operation->id, [], 0, null));
+    // The converge input as the engine builds it: from the action its step was bound with, the flow's own unless named.
+    $this->input = function (Operation $operation, ?string $action = null): array {
+        $flow = app(ProcessControlEngineFlow::class);
+        $step = new OperationEngineStep(['name' => 'converge', 'action' => $action ?? $flow->steps($operation)[0]->action]);
+
+        return $flow->input($operation, 'converge', new EngineRun($operation->id, ['converge' => $step], 0, null));
+    };
 });
 
 it('starts a host unit on the engine with one strict systemd.unit.ensure step and projects what a Swamp run projects', function (): void {
@@ -311,6 +318,73 @@ it('records the Schedule result Swamp records from the timer read-back', functio
     $this->bus->actions = ['systemd.unit.ensure'];
     expect(app(EngineKinds::class)->routes($operation->replicate()))->toBeTrue();
     $schedule->update(['trigger' => 'swamp']);
+    expect(app(EngineKinds::class)->routes($operation->replicate()))->toBeFalse();
+});
+
+it('records the public failure a base timer run records for each failed phase', function (string $code, string $step, string $detail): void {
+    $schedule = Schedule::query()->create(['target_type' => Node::class, 'target_id' => $this->node->id, 'host_node_id' => $this->node->id,
+        'name' => 'nightly', 'calendar' => '*-*-* 03:00:00', 'command' => 'true', 'timeout_seconds' => 60,
+        'desired_timer_state' => 'enabled', 'status' => 'active', 'trigger' => 'node']);
+    $operation = Operation::query()->create(['kind' => 'schedule.enable', 'target_type' => 'node_schedules', 'target_id' => $this->node->id, 'node_id' => $this->node->id,
+        'status' => OperationStatus::Queued, 'input' => ['id' => $schedule->id, 'node_id' => $this->node->id]]);
+    app(StartSwampRun::class)->start($operation);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    ($this->receipt)($operation, 'timer', ['status' => 'failed', 'code' => $code]);
+
+    expect($operation->refresh()->failed_step)->toBe($step)
+        ->and($operation->error_code)->toBe('operation.native_failed')
+        ->and($operation->state['native_failure'])->toBe(['failed_step' => $step, 'detail' => $detail, 'stderr_recorded' => false])
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->sole()->error_code)->toBe($code);
+})->with([
+    'input' => ['host.input_invalid', 'timer', 'schedule.ensure_timer schedule.input_invalid'],
+    'missing timer' => ['unit.missing', 'timer', 'schedule.ensure_timer schedule.timer_missing'],
+    'change' => ['unit.apply_failed', 'timer', 'schedule.ensure_timer schedule.apply_failed'],
+    'read-back read' => ['unit.read_failed', 'check_timer', 'schedule.ensure_timer schedule.read_failed'],
+    'read-back state' => ['unit.state_mismatch', 'Check the timer', 'schedule.ensure_timer schedule.state_mismatch'],
+    'invalid receipt' => ['engine.receipt_invalid', 'timer', 'schedule.ensure_timer engine.receipt_invalid'],
+]);
+
+it('finishes a timer step bound before the release under the timer action it was bound with', function (): void {
+    $schedule = Schedule::query()->create(['target_type' => Node::class, 'target_id' => $this->node->id, 'host_node_id' => $this->node->id,
+        'name' => 'nightly', 'calendar' => '*-*-* 03:00:00', 'command' => 'true', 'timeout_seconds' => 60,
+        'desired_timer_state' => 'enabled', 'status' => 'active', 'trigger' => 'node']);
+    $operation = Operation::query()->create(['kind' => 'schedule.enable', 'target_type' => 'node_schedules', 'target_id' => $this->node->id, 'node_id' => $this->node->id,
+        'status' => OperationStatus::Queued, 'input' => ['id' => $schedule->id, 'node_id' => $this->node->id]]);
+    app(StartSwampRun::class)->start($operation);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->update(['action' => 'schedule.ensure_timer', 'success' => null]);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    expect($this->bus->payload(0))->toMatchArray(['action' => 'schedule.ensure_timer',
+        'input' => ['schedule_id' => $schedule->id, 'unit' => "orbit-schedule-{$schedule->id}.timer"]]);
+
+    // The base action's success rule: its read-back output, as the base executor serializes it.
+    ($this->receipt)($operation, 'timer', ['status' => 'output',
+        'stdout' => '{"changes":1,"unit_file_state":"enabled","active_state":"active","next_elapse":"Thu 2026-11-26 03:00:00 UTC"}']);
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result)->toBe(['ready' => true]);
+});
+
+it('keeps a timer outside an app-dev development placement on Swamp, whatever its intent carries', function (): void {
+    $schedule = Schedule::query()->create(['target_type' => Node::class, 'target_id' => $this->node->id, 'host_node_id' => $this->node->id,
+        'name' => 'nightly', 'calendar' => '*-*-* 03:00:00', 'command' => 'true', 'timeout_seconds' => 60,
+        'desired_timer_state' => 'enabled', 'status' => 'active', 'trigger' => 'node']);
+    $operation = Operation::query()->create(['kind' => 'schedule.enable', 'target_type' => 'node_schedules', 'target_id' => $this->node->id, 'node_id' => $this->node->id,
+        'status' => OperationStatus::Queued, 'input' => ['id' => $schedule->id, 'node_id' => $this->node->id]]);
+    expect(app(EngineKinds::class)->routes($operation))->toBeTrue();
+
+    // A production placement of the Instance the timer belongs to, with no production_control or container field.
+    $prod = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'prod', 'status' => 'active', 'platform' => 'linux',
+        'wireguard_ip' => '10.44.0.4', 'public_ssh_host' => '10.44.0.4', 'user' => 'orbit']));
+    $prod->roles()->create(['role' => RoleName::AppProd, 'status' => 'active']);
+    $project = Project::query()->create(['name' => 'shop', 'slug' => 'shop', 'type' => ProjectType::NodePackage, 'repository_url' => 'https://github.com/nckrtl/shop.git',
+        'default_branch' => 'main', 'root' => '.', 'is_laravel' => false]);
+    $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $prod->id, 'name' => 'live', 'checkout_path' => '/home/orbit/apps/live',
+        'branch' => 'main', 'vite_port' => 5173, 'status' => 'active', 'provisioning_step' => 'active', 'first_setup_pending' => false, 'source_is_laravel' => false]);
+    $schedule->update(['target_type' => $instance->getMorphClass(), 'target_id' => $instance->id]);
+    expect(app(EngineKinds::class)->routes($operation->replicate()))->toBeFalse();
+
+    // The Schedule's Node itself placed in production.
+    $schedule->update(['target_type' => Node::class, 'target_id' => $this->node->id]);
+    $this->node->roles()->where('role', RoleName::AppDev)->update(['role' => RoleName::AppProd]);
     expect(app(EngineKinds::class)->routes($operation->replicate()))->toBeFalse();
 });
 
@@ -486,26 +560,52 @@ it('runs a Process on the engine only on a Node the Gateway places in developmen
         ->and(fn () => app(ProcessControlEngineFlow::class)->steps($gone))->toThrow(EngineUnsupported::class);
 })->with(['process.start', 'process.stop', 'process.restart']);
 
-it('names the Swamp step each failed phase stands for, and records a cancel as Swamp does', function (string $runtime, string $kind, string $code, string $step): void {
+it('records the public failure a base run records for each failed phase', function (string $runtime, string $kind, string $code, string $step, string $detail): void {
     $operation = ($this->operation)(($this->process)(runtime: $runtime), $kind);
     app(StartSwampRun::class)->start($operation);
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
     ($this->receipt)($operation, 'converge', ['status' => 'failed', 'code' => $code]);
 
+    // The primitive's own code stays on the engine step; the public failure names the base action and code.
     expect($operation->refresh()->failed_step)->toBe($step)
-        ->and($operation->error_code)->toBe('operation.native_failed');
+        ->and($operation->error_code)->toBe('operation.native_failed')
+        ->and($operation->state['native_failure'])->toBe(['failed_step' => $step, 'detail' => $detail, 'stderr_recorded' => false])
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->sole()->error_code)->toBe($code);
 })->with([
-    'unit start change' => ['systemd', 'process.start', 'unit.apply_failed', 'Start the Process'],
-    'unit missing' => ['systemd', 'process.start', 'unit.missing', 'Start the Process'],
-    'unit stop change' => ['systemd', 'process.stop', 'unit.apply_failed', 'Stop the Process'],
-    'unit plain stop' => ['systemd', 'process.stop', 'unit.stop_failed', 'Stop the unit'],
-    'unit read' => ['systemd', 'process.start', 'unit.read_failed', 'Check the unit'],
-    'unit assert' => ['systemd', 'process.stop', 'unit.state_mismatch', 'Verify the state'],
-    'container start' => ['docker', 'process.start', 'process.container_missing', 'Start the container'],
-    'container stop' => ['docker', 'process.stop', 'process.apply_failed', 'Stop the container'],
-    'container read' => ['docker', 'process.stop', 'process.read_failed', 'Check the container'],
-    'container assert' => ['docker', 'process.start', 'process.state_mismatch', 'Verify the state'],
+    'unit input' => ['systemd', 'process.start', 'host.input_invalid', 'Start the Process', 'process.ensure_state process.input_invalid'],
+    'unit missing' => ['systemd', 'process.start', 'unit.missing', 'Start the Process', 'process.ensure_state process.unit_missing'],
+    'unit start change' => ['systemd', 'process.start', 'unit.apply_failed', 'Start the Process', 'process.ensure_state process.apply_failed'],
+    'unit stop change' => ['systemd', 'process.stop', 'unit.apply_failed', 'Stop the Process', 'process.ensure_state process.apply_failed'],
+    'unit plain stop' => ['systemd', 'process.stop', 'unit.stop_failed', 'Stop the unit', 'process.ensure_state process.unit_stop_failed'],
+    'unit read' => ['systemd', 'process.start', 'unit.read_failed', 'Check the unit', 'process.ensure_state process.read_failed'],
+    'unit assert' => ['systemd', 'process.stop', 'unit.state_mismatch', 'Verify the state', 'process.ensure_state process.state_mismatch'],
+    'unit expired order' => ['systemd', 'process.start', 'engine.receipt_invalid', 'Start the Process', 'process.ensure_state engine.receipt_invalid'],
+    'container start' => ['docker', 'process.start', 'process.container_missing', 'Start the container', 'process.ensure_state process.container_missing'],
+    'container stop' => ['docker', 'process.stop', 'process.apply_failed', 'Stop the container', 'process.ensure_state process.apply_failed'],
+    'container read' => ['docker', 'process.stop', 'process.read_failed', 'Check the container', 'process.ensure_state process.read_failed'],
+    'container assert' => ['docker', 'process.start', 'process.state_mismatch', 'Verify the state', 'process.ensure_state process.state_mismatch'],
 ]);
+
+it('finishes a unit step bound before the release under the contract it was bound with', function (): void {
+    $process = ($this->process)();
+    $stop = ($this->operation)($process, 'process.stop');
+
+    // The step row carries the base action: its order keeps the base input, and its failure reads as a base run's.
+    expect(($this->input)($stop, 'process.ensure_state'))->toBe(['process_id' => $process->id, 'runtime' => 'systemd',
+        'name' => "orbit-process-{$process->id}-web.service", 'state' => 'stopped', 'boot' => 'disabled']);
+    app(StartSwampRun::class)->start($stop);
+    OperationEngineStep::query()->where('operation_id', $stop->id)->update(['action' => 'process.ensure_state']);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $stop->id]);
+    expect($this->bus->payload(0))->toMatchArray(['action' => 'process.ensure_state', 'input' => ['process_id' => $process->id, 'runtime' => 'systemd',
+        'name' => "orbit-process-{$process->id}-web.service", 'state' => 'stopped', 'boot' => 'disabled']]);
+    ($this->receipt)($stop, 'converge', ['status' => 'failed', 'code' => 'process.unit_stop_failed']);
+    expect($stop->refresh()->failed_step)->toBe('Stop the unit')
+        ->and($stop->state['native_failure']['detail'])->toBe('process.ensure_state process.unit_stop_failed');
+
+    // A new admission binds only the strict primitive.
+    $start = ($this->operation)($process->refresh(), 'process.start');
+    expect(array_map(fn (StepSpec $spec): string => $spec->action, app(ProcessControlEngineFlow::class)->steps($start)))->toBe(['systemd.unit.ensure']);
+});
 
 it('records a cancelled engine run with the result a cancelled Swamp run records', function (): void {
     $operation = ($this->operation)(($this->process)(), 'process.start');
@@ -727,7 +827,8 @@ it('restarts a host unit with a read and a restart bound to the read run, and pr
 });
 
 it('pins the container run and keeps an on-demand unit disabled at boot on a restart', function (): void {
-    $run = fn (Operation $operation): EngineRun => new EngineRun($operation->id, ['read' => new OperationEngineStep(['name' => 'read', 'output' => '{"instance":"c1@T1"}'])], 0, null);
+    $run = fn (Operation $operation): EngineRun => new EngineRun($operation->id, ['read' => new OperationEngineStep(['name' => 'read', 'action' => 'process.read_instance', 'output' => '{"instance":"c1@T1"}']),
+        'restart' => new OperationEngineStep(['name' => 'restart', 'action' => 'process.restart'])], 0, null);
     $container = ($this->operation)($docker = ($this->process)(runtime: 'docker'), 'process.restart');
     $unit = ($this->operation)(($this->process)(), 'process.restart', ['on_demand' => true]);
 

@@ -9,6 +9,9 @@ use App\Domain\Engine\EngineEvidence;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\StepSpec;
+use App\Domain\Nodes\RoleName;
+use App\Models\Instance;
+use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Schedule;
 use App\Support\ValidatedData;
@@ -21,6 +24,9 @@ use LogicException;
  * timer` did. The end records through the Schedule's own projection. A Node that does not report the primitive with
  * `systemd.unit.strict` keeps the whole Operation on Swamp (EngineKinds::routes).
  *
+ * A step bound with the process family's `schedule.ensure_timer` before a release keeps that action's input, success rule and
+ * failed steps until it ends; a new admission binds only `systemd.unit.ensure`.
+ *
  * A native cron Schedule never reaches here (NativeSchedules sets its Swamp trigger and records the Operation); a timer in a
  * production release (`production_control`) or one that requests a run inside an Instance container (`container`) stays on
  * Swamp (EngineUnsupported).
@@ -31,8 +37,24 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
 
     public const string Action = 'systemd.unit.ensure';
 
+    /** The process family's timer action, which a step bound before the release still carries. */
+    public const string LegacyAction = 'schedule.ensure_timer';
+
     /** The strict input of systemd.unit.ensure, which carries `report`. */
     public const string StrictFeature = 'systemd.unit.strict';
+
+    /**
+     * The inputs the Schedule's Node must report: one list, so the convergence feature of strict mode's next release
+     * (ORB-6436) joins it in one line.
+     *
+     * @var list<string>
+     */
+    public const array Features = [self::StrictFeature];
+
+    /** The process family's code each strict unit code stands for, which the public detail and failed step read. */
+    private const array BaseCodes = ['host.input_invalid' => 'schedule.input_invalid', 'unit.missing' => 'schedule.timer_missing',
+        'unit.apply_failed' => 'schedule.apply_failed', 'unit.stop_failed' => 'schedule.apply_failed', 'unit.read_failed' => 'schedule.read_failed',
+        'unit.state_mismatch' => 'schedule.state_mismatch'];
 
     private const string Step = 'timer';
 
@@ -45,7 +67,7 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
 
         // The target is the Node's part for this Schedule.
         return [new StepSpec(self::Step, $node, self::Action, "{$node}:schedule-{$id}", budgetMs: 60_000, resendMs: 10_000,
-            features: [self::StrictFeature], success: 'output')];
+            features: self::Features, success: 'output')];
     }
 
     public function input(Operation $operation, string $step, EngineRun $run): array
@@ -55,6 +77,10 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
         }
         self::admitted($operation);
         $id = ValidatedData::string($operation->input['id']);
+        // The input follows the action the step was bound with, so a step bound before a release keeps its own contract.
+        if (($run->steps[$step] ?? throw new LogicException('The Schedule step is not bound.'))->action === self::LegacyAction) {
+            return ['schedule_id' => $id, 'unit' => "orbit-schedule-{$id}.timer"];
+        }
 
         // As Swamp's `enabled: true, ensure: running`, with the read-back the timer answers (`report`).
         return ['unit' => "orbit-schedule-{$id}.timer", 'enabled' => true, 'state' => 'running', 'budget_ms' => 30_000, 'strict' => true, 'report' => true];
@@ -85,13 +111,16 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
     public function finish(Operation $operation, EngineRun $run): void
     {
         $failed = $run->failed();
+        // A strict unit step reads as the `schedule.ensure_timer` step it replaces, with the process family's code.
+        $code = (string) $failed?->error_code;
+        $code = $failed?->action === self::Action ? self::BaseCodes[$code] ?? $code : $code;
         $data = match (true) {
             $failed !== null => ['status' => 'failed', 'error_code' => 'operation.native_failed',
-                'failure' => ['failed_step' => match ($failed->error_code) {
-                    'unit.state_mismatch' => 'Check the timer',
-                    'unit.read_failed' => 'check_timer',
+                'failure' => ['failed_step' => match ($code) {
+                    'schedule.state_mismatch' => 'Check the timer',
+                    'schedule.read_failed' => 'check_timer',
                     default => 'timer',
-                }, 'detail' => self::Action.' '.$failed->error_code, 'stderr_recorded' => false]],
+                }, 'detail' => self::LegacyAction.' '.$code, 'stderr_recorded' => false]],
             $run->succeeded() => ['status' => 'succeeded', 'error_code' => null],
             default => ['status' => 'cancelled', 'error_code' => null],
         };
@@ -113,6 +142,13 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
         $schedule = Schedule::query()->find($id);
         if ($schedule === null || $schedule->trigger !== ScheduleTrigger::Node) {
             throw new EngineUnsupported('Only a retained host Node timer runs on the engine.');
+        }
+        // Production stays on Swamp by placement, as the process family's app-dev-only timer action kept it: the Schedule's
+        // Node must be an app-dev Node the Gateway places in development, and an Instance's timer needs an app-dev Instance.
+        $host = Node::query()->find($node);
+        if ($host?->placementEnvironment() !== 'development' || ! $host->roles->contains('role', RoleName::AppDev)
+            || (Instance::isMorphType($schedule->target_type) && Instance::query()->find($schedule->target_id)?->placedOnAppDev() !== true)) {
+            throw new EngineUnsupported('A timer outside an app-dev development placement stays on Swamp.');
         }
 
         return $node;

@@ -7,7 +7,7 @@ cases:
   - id: signed-and-swamp-process-control
     batch: fresh-fleet
     covers: ["path:engine", "path:receipt-lost", "path:step-failed", "path:swamp", "path:refused"]
-    summary: Stop and start a host systemd, a host Docker and an on-demand host-Instance Process, and enable two retained Node timers, through the signed executor; replay a dropped stop receipt (also with the parent Instance's destroy fenced) and a dropped enable receipt; retry a start that failed half-applied (boot policy enabled, start refused); run the same shapes on Swamp with the family absent; keep a Horizon-shaped stop on Swamp, and a native cron enable on Swamp that sets its serve trigger; a sibling Process keeps its main PID and activation time after every verb.
+    summary: Stop and start a host systemd, a host Docker and an on-demand host-Instance Process, and enable two retained Node timers, through the signed executor; replay a dropped stop receipt (also with the parent Instance's destroy fenced) and a dropped enable receipt; retry a start that failed half-applied (boot policy enabled, start refused); run the same shapes on Swamp with the family absent; keep a Horizon-shaped stop on Swamp, and a native cron enable on Swamp that sets its serve trigger; a sibling Process keeps its main PID and activation time after every verb, and a distinct sibling host Instance keeps its row, its running Process's run and its disabled timer through every engine start, stop and enable.
     exclusive: true
     fails_on_base: true
     timeout: 1800
@@ -15,6 +15,8 @@ cases:
       - process_fixture: {}
     act:
       - host_instance: {name: host}
+      - host_instance: {name: peer}
+      - process_create: {name: peerunit, start: true, instance: peer}
       - process_create: {name: sibling, start: true}
       - process_create: {name: unit, start: true}
       - process_create: {name: box, runtime: docker, start: true}
@@ -25,11 +27,12 @@ cases:
       - schedule_create: {name: dropped, calendar: "*-*-* 05:00:00", retained: true, instance: host}
       - schedule_create: {name: legacytimer, calendar: "*-*-* 04:00:00", retained: true, instance: host}
       - schedule_create: {name: cron, calendar: "0 3 * * *"}
-      - process_control: {name: unit, via: engine, sibling: sibling}
+      - schedule_create: {name: peertimer, calendar: "*-*-* 02:00:00", retained: true, instance: peer}
+      - process_control: {name: unit, via: engine, sibling: sibling, peer: peer}
       - process_control: {name: box, via: engine, sibling: sibling}
-      - process_control: {name: hosted, via: engine, sibling: sibling, on_demand: true}
-      - schedule_enable: {name: timer, via: engine}
-      - schedule_enable: {name: dropped, via: engine, fault: receipt}
+      - process_control: {name: hosted, via: engine, sibling: sibling, on_demand: true, peer: peer}
+      - schedule_enable: {name: timer, via: engine, peer: peer}
+      - schedule_enable: {name: dropped, via: engine, fault: receipt, peer: peer}
       - process_replay: {name: unit}
       - process_replay: {name: hosted, parent: host}
       - process_retry: {name: unit}

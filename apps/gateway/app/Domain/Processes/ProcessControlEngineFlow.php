@@ -53,6 +53,22 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
     /** The strict input of systemd.unit.ensure: loaded unit, exact states, phase codes and the final stop. */
     public const string StrictFeature = 'systemd.unit.strict';
 
+    /**
+     * The inputs a Node's executor must report before a unit's start or stop runs on systemd.unit.ensure: one list, so the
+     * convergence feature of strict mode's next release (ORB-6436) joins it in one line.
+     *
+     * @var list<string>
+     */
+    public const array UnitFeatures = [self::StrictFeature];
+
+    /**
+     * The process family's code each strict unit code stands for. The public detail names the action and code a base run
+     * records, so a unit step reads exactly as `process.ensure_state` did; the primitive's own code stays on the engine step.
+     */
+    private const array BaseCodes = ['host.input_invalid' => 'process.input_invalid', 'unit.missing' => 'process.unit_missing',
+        'unit.apply_failed' => 'process.apply_failed', 'unit.stop_failed' => 'process.unit_stop_failed', 'unit.read_failed' => 'process.read_failed',
+        'unit.state_mismatch' => 'process.state_mismatch'];
+
     public const string Action = 'process.ensure_state';
 
     public const string ReadAction = 'process.read_instance';
@@ -81,7 +97,7 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
                 new StepSpec(self::RestartStep, $node, self::RestartAction, $target, after: [self::ReadStep], budgetMs: 120_000, resendMs: 15_000)];
         }
 
-        return [self::unit($operation) ? new StepSpec(self::Step, $node, self::UnitAction, $target, budgetMs: 120_000, resendMs: 15_000, features: [self::StrictFeature])
+        return [self::unit($operation) ? new StepSpec(self::Step, $node, self::UnitAction, $target, budgetMs: 120_000, resendMs: 15_000, features: self::UnitFeatures)
             : new StepSpec(self::Step, $node, self::Action, $target, budgetMs: 120_000, resendMs: 15_000)];
     }
 
@@ -96,7 +112,9 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         $running = $operation->kind !== 'process.stop';
         // As Swamp's `Set boot policy`: enabled at boot only while running and not on demand.
         $enabled = $running && $input['on_demand'] !== true;
-        if (! $restart && self::unit($operation)) {
+        // The input follows the action the step was bound with, so a step bound before a release keeps its own contract.
+        $action = ($run->steps[$step] ?? throw new LogicException("The Process step [{$step}] is not bound."))->action;
+        if ($action === self::UnitAction) {
             // A stop ends with Swamp's plain `Stop the unit`, on every run.
             $unit = ['unit' => ValidatedData::string($input['name']), 'enabled' => $enabled, 'budget_ms' => self::SettleMs, 'strict' => true];
 
@@ -165,8 +183,7 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         $failed = $run->failed();
         $data = match (true) {
             $failed !== null => ['status' => 'failed', 'error_code' => 'operation.native_failed',
-                'failure' => ['failed_step' => self::swampStep($operation, $failed->name, (string) $failed->error_code),
-                    'detail' => $failed->action.' '.$failed->error_code, 'stderr_recorded' => false]],
+                'failure' => self::failure($operation, $failed->name, $failed->action, (string) $failed->error_code)],
             $run->succeeded() => ['status' => 'succeeded', 'error_code' => null],
             default => ['status' => 'cancelled', 'error_code' => null],
         };
@@ -174,10 +191,24 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
     }
 
     /**
+     * The failure a base run records for the same phase: a strict unit step reads as the `process.ensure_state` step it replaces,
+     * with the process family's code, in its failed step and its detail.
+     *
+     * @return array{failed_step: string, detail: string, stderr_recorded: false}
+     */
+    private static function failure(Operation $operation, string $step, string $action, string $code): array
+    {
+        if ($action === self::UnitAction) {
+            [$action, $code] = [self::Action, self::BaseCodes[$code] ?? $code];
+        }
+
+        return ['failed_step' => self::swampStep($operation, $step, $code), 'detail' => $action.' '.$code, 'stderr_recorded' => false];
+    }
+
+    /**
      * The step of operation-process-start, -stop or -control whose failure the primitive's phase stands for: the change, a stop's
      * plain `Stop the unit`, the check that reads the state back, or the assert on what it read. A restart's read stands for
-     * the first step Swamp runs on the Process: a unit's `Set boot policy`, a container's restart. The strict unit primitive's
-     * codes stand for the same phases as the process family's.
+     * the first step Swamp runs on the Process: a unit's `Set boot policy`, a container's restart.
      */
     private static function swampStep(Operation $operation, string $step, string $code): string
     {
@@ -190,9 +221,9 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
 
         return match (true) {
             $step === self::ReadStep, $code === 'process.boot_failed' => $docker ? 'Restart the container' : 'Set boot policy',
-            in_array($code, ['process.state_mismatch', 'process.restart_unverified', 'unit.state_mismatch'], true) => 'Verify the state',
-            in_array($code, ['process.read_failed', 'unit.read_failed'], true) => $docker ? 'Check the container' : 'Check the unit',
-            in_array($code, ['process.unit_stop_failed', 'unit.stop_failed'], true) => 'Stop the unit',
+            in_array($code, ['process.state_mismatch', 'process.restart_unverified'], true) => 'Verify the state',
+            $code === 'process.read_failed' => $docker ? 'Check the container' : 'Check the unit',
+            $code === 'process.unit_stop_failed' => 'Stop the unit',
             $docker => "{$verb} the container",
             default => "{$verb} the Process",
         };
