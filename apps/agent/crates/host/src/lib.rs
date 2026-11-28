@@ -1,11 +1,12 @@
 //! Host-resource primitives of the executor (ADR 0271 N3; docs/reference/executor.md#primitives). Each acts on one resource
 //! that any Linux host can have, and the Gateway sends every path, name, owner, mode, lock, unit and digest.
 //!
-//! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence.
+//! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence, on the Node or inside one Incus instance on it.
 //! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, read only.
 //! - [`session_issue`], [`project_ensure`], [`pairing_issue`] (`conn.session.issue`, `conn.project.ensure`,
 //!   `conn.pairing.issue`): one session, one project and one pairing link of a Conn Server.
-//! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS.
+//! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS, or
+//!   from the account files of one Incus instance on it.
 //! - [`account_ensure`] (`account.ensure`): one local user account and its primary group, or their absence.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
@@ -24,6 +25,7 @@
 mod account;
 mod account_ensure;
 mod acl;
+mod at;
 mod conn;
 mod config;
 mod dotenv;
@@ -43,6 +45,8 @@ mod conn_tests;
 mod tests;
 #[cfg(test)]
 mod account_tests;
+#[cfg(test)]
+mod at_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

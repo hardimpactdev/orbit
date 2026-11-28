@@ -1,5 +1,8 @@
 //! `file.ensure`: one file, folder or link, with its owner and mode, or its absence. Lifted from `Site::file`, `Site::link`
 //! and `replace` of the route family. A file's content is a blob, or the bytes of another plain file on the same host.
+//!
+//! With `at`, the path is inside one Incus instance on the Node, reached through `incus file` alone ([`crate::at`]): a file
+//! with a numeric owner and content from a blob or a plain file on the Node (`node_file`), a folder, or the absence of either.
 
 use std::fs as stdfs;
 use std::io::Read as _;
@@ -8,6 +11,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::at::{At, Ids};
 use crate::fs;
 use crate::{absolute, invalid, parse, sha256, BlobRef, Failure, Owner, System, DIGEST};
 
@@ -44,7 +48,39 @@ enum Input {
     },
 }
 
-/// Converges the path and answers how many changes it made: `0` on a repeat.
+/// What an order with `at` asks for inside the instance.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+enum InInput {
+    /// A plain file with this content, written whole with the owner and mode. A `node_file` must hash to `source_sha256`
+    /// when it is set.
+    File { at: At, path: String, content: InContent, source_sha256: Option<String>, owner: Ids },
+    /// A folder, made when missing, with the owner and mode; its parent must exist.
+    Directory { at: At, path: String, owner: Ids },
+    /// Nothing at the path. `incus file delete --force` removes a folder with its content, so the order must say `recursive`.
+    Absent {
+        at: At,
+        path: String,
+        #[serde(default)]
+        recursive: bool,
+    },
+}
+
+/// A file's content inside an instance: a blob, or the bytes of the plain file at an absolute path on the Node.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum InContent {
+    Blob(BlobRef),
+    Node(NodeFile),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NodeFile {
+    node_file: String,
+}
+
+/// Converges the path and answers how many changes it made: `0` on a repeat. With `at`, see [`file_in`].
 ///
 /// # Errors
 ///
@@ -53,6 +89,9 @@ enum Input {
 /// for a source path that is not a plain file of its own with the named digest, `owned_revision_conflict` when a guarded
 /// file changed outside the render, and `file.ensure_failed` for any failed change, read or read-back.
 pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    if input.get("at").is_some() {
+        return file_in(system, parse(input)?);
+    }
     let input: Input = parse(input)?;
     let failed = |detail: String| Failure::new("file.ensure_failed", detail);
     match input {
@@ -151,6 +190,55 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
             };
             removed.map_err(|error| failed(error.to_string()))?;
             Ok(1)
+        }
+    }
+}
+
+/// Converges the path inside the instance through `incus file`, and answers 1 for a write or a removal and 0 for a path that
+/// was already absent. A present file or folder is written each time: `incus file` reads no owner or mode, so a repeat
+/// cannot tell what the path already holds. A written file is pulled back and must hash to the content.
+///
+/// # Errors
+///
+/// `host.input_invalid` for a name, path or mode outside the admitted shape and for a removal without `recursive`; the
+/// source and blob failures of the content; `file.ensure_failed` for a failed `incus file` call or read-back.
+fn file_in(system: &impl System, input: InInput) -> Result<u32, Failure> {
+    let failed = |detail: String| Failure::new("file.ensure_failed", detail);
+    match input {
+        InInput::File { at, path, content, source_sha256, owner } => {
+            let digest = source_sha256.as_ref().is_some_and(|digest| !DIGEST.is_match(digest));
+            let (true, true, false, Some(mode)) = (at.valid(), absolute(&path), digest, owner.mode()) else {
+                return Err(invalid("file"));
+            };
+            let bytes = match content {
+                InContent::Blob(blob) if source_sha256.is_none() => blob.bytes(system)?,
+                InContent::Node(NodeFile { node_file }) if absolute(&node_file) => {
+                    let (bytes, _) = source(&system.path(&node_file), &node_file)?;
+                    if source_sha256.as_ref().is_some_and(|expected| sha256(&bytes) != *expected) {
+                        return Err(Failure::new("file.source_mismatch", format!("{node_file} does not hash to source_sha256")));
+                    }
+                    bytes
+                }
+                _ => return Err(invalid("file content")),
+            };
+            at.push(system, &path, &bytes, owner.uid, owner.gid, &mode).map_err(failed)?;
+            match at.pull(system, &path).map_err(failed)? {
+                Some(held) if held == bytes => Ok(1),
+                _ => Err(failed(format!("{path} read-back"))),
+            }
+        }
+        InInput::Directory { at, path, owner } => {
+            let (true, true, Some(mode)) = (at.valid(), absolute(&path), owner.mode()) else {
+                return Err(invalid("directory"));
+            };
+            at.directory(system, &path, owner.uid, owner.gid, &mode).map_err(failed)?;
+            Ok(1)
+        }
+        InInput::Absent { at, path, recursive } => {
+            if !at.valid() || !absolute(&path) || !recursive {
+                return Err(invalid("absent"));
+            }
+            at.delete(system, &path).map(u32::from).map_err(failed)
         }
     }
 }
