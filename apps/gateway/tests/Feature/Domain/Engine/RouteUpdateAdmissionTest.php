@@ -45,7 +45,7 @@ function updateAdmissionIntent(int $site = 3, array $phase = []): array
 
     return ['route_id' => 9, 'result_route_id' => 10, 'mode' => 'replace_domain', 'effectful' => true, 'public_activated' => false,
         'before' => ['publication' => 'private'], 'selected' => ['publication' => 'private', 'web_root' => null],
-        'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('b', 64)]],
+        'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('8', 64), 'catalog_file' => str_repeat('b', 64), 'catalog_swamp' => str_repeat('9', 64)]],
         'plan' => ['leaves' => [$leaf], 'leaf_indexes' => [0], 'nodes' => [(string) $site => ['account' => 'orbit']], 'probes' => [], 'ingress' => [], 'ingress_ports' => [],
             'dns' => [['node_id' => 1, 'records' => "address=/new.orbit/10.44.0.{$site}\n", 'catalog' => "{}\n"]], 'grace' => [['seconds' => 31]],
             'publish' => $lists("old.orbit {\n}\nnew.orbit {\n}\n", [0]), 'app_url' => [...$lists('', []), 'caddy' => []],

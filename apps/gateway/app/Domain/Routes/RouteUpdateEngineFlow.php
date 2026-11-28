@@ -490,11 +490,13 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
                 return null;
             }
             $live = RouteHostSteps::digest($read);
-            $admitted = RouteDestroyEngineFlow::digest($guard, $file);
+            // The records' digest is of their bytes; the catalog's admitted bytes are the render's or Swamp's serialization of it.
+            $admitted = $file === 'records' ? [RouteDestroyEngineFlow::digest($guard, 'records')]
+                : [RouteDestroyEngineFlow::digest($guard, 'catalog_file'), ...array_filter([$guard['catalog_swamp'] ?? null], is_string(...))];
 
-            // The live file is the admitted one or already the desired one: config.apply takes either. Anything else keeps the
+            // The live file is an admitted one or already the desired one: config.apply takes either. Anything else keeps the
             // admitted digest, which config.apply refuses with `owned_revision_conflict` before any write.
-            return $live === hash('sha256', $content[$file]) ? $live : $admitted;
+            return $live === hash('sha256', $content[$file]) || in_array($live, $admitted, true) ? $live : $admitted[0];
         };
 
         return RouteHostSteps::dns($content['records'], $content['catalog'], $from('records', $records), $from('catalog', $catalog));

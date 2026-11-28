@@ -439,7 +439,7 @@ it('runs a real domain change of a Route without URL writes on the engine, withd
 
 it('moves private DNS with file.read and one guarded config.apply, from the digests captured at admission', function (): void {
     $dns = [['node_id' => 1, 'records' => "address=/new.orbit/10.44.0.2\n", 'catalog' => "{}\n"]];
-    $intent = [...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]), 'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('b', 64)]]];
+    $intent = [...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]), 'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('8', 64), 'catalog_file' => str_repeat('b', 64), 'catalog_swamp' => str_repeat('9', 64)]]];
     $operation = updateOperation($intent);
 
     $steps = collect(app(RouteUpdateEngineFlow::class)->steps($operation));
@@ -466,6 +466,10 @@ it('moves private DNS with file.read and one guarded config.apply, from the dige
     $changed = new EngineRun($operation->id, ['dns-0-read-records' => $read(str_repeat('e', 64)), 'dns-0-read-catalog' => $read(str_repeat('f', 64))], 0, null);
     expect(array_column(app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $changed)['files'], 'from_sha256'))->toBe([str_repeat('a', 64), str_repeat('b', 64)]);
 
+    // The catalog in Swamp's serialization of the admitted state is admitted too: config.apply compares bytes, as route.destroy's.
+    $swamp = new EngineRun($operation->id, ['dns-0-read-records' => $read(str_repeat('a', 64)), 'dns-0-read-catalog' => $read(str_repeat('9', 64))], 0, null);
+    expect(array_column(app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $swamp)['files'], 'from_sha256'))->toBe([str_repeat('a', 64), str_repeat('9', 64)]);
+
     // A link in a file's place is removed first, never followed.
     $linked = new EngineRun($operation->id, ['dns-0-read-records' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"symlink","uid":0,"gid":0,"mode":"0777"}'])], 0, null);
     expect(app(RouteUpdateEngineFlow::class)->needed($operation, 'dns-0-unlink-records', $linked))->toBeTrue()
@@ -490,7 +494,7 @@ it('checks the trust anchor before its first request and refuses a root rotation
 
 it('writes a DNS file whose read found a link without a guard, once the link is gone', function (): void {
     $dns = [['node_id' => 1, 'records' => "address=/new.orbit/10.44.0.2\n", 'catalog' => "{}\n"]];
-    $operation = updateOperation([...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]), 'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('b', 64)]]]);
+    $operation = updateOperation([...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]), 'dns_guards' => [1 => ['records' => str_repeat('a', 64), 'catalog' => str_repeat('8', 64), 'catalog_file' => str_repeat('b', 64), 'catalog_swamp' => str_repeat('9', 64)]]]);
     $run = new EngineRun($operation->id, [
         'dns-0-read-records' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"symlink","uid":0,"gid":0,"mode":"0777"}']),
         'dns-0-read-catalog' => (new OperationEngineStep)->forceFill(['output' => '{"state":"present","type":"file","sha256":"'.str_repeat('b', 64).'","uid":0,"gid":0,"mode":"0644"}']),
