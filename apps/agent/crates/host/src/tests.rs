@@ -1467,6 +1467,10 @@ fn acl_ensure_tree_reports_each_skip_by_reason_and_never_changes_a_name_outside_
     assert!(listed(&fake, "/outside/shared", acl::ACCESS).is_none(), "the outside name of a file stays untouched");
     let fifo = rustix::fs::open(fake.path("/outside/fifo"), rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW, rustix::fs::Mode::empty()).expect("open");
     assert!(acl::read_xattr(std::os::fd::AsFd::as_fd(&fifo), acl::ACCESS).expect("read").is_none(), "the outside name of a FIFO stays untouched");
+    // Without special-file traversal the same FIFO is a special file: one reason per path.
+    let plain = acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"})).expect("applied");
+    assert_eq!((plain.skipped_hard_links, plain.skipped_special_files), (1, 2));
+    assert!(plain.skipped.contains(&skipped("/srv/app/fifo", Reason::SpecialFile)));
     let pipe = raw(&fake, "/srv/app/a/pipe");
     assert_eq!((u16::from_le_bytes([pipe[12], pipe[13]]), u32::from_le_bytes([pipe[16], pipe[17], pipe[18], pipe[19]])), (2, WEB));
     assert!(listed(&fake, "/outside", acl::ACCESS).is_none(), "the link is not followed");
