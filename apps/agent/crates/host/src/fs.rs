@@ -22,6 +22,9 @@ pub(crate) struct Previous {
 /// A file's device and inode: the same file under any of its names.
 pub(crate) type Identity = (u64, u64);
 
+/// A plain file's bytes, owner and mode, identity and number of hard links.
+pub(crate) type Counted = (Vec<u8>, Ids, Identity, u64);
+
 /// Why a write refused: the destination is the file it must leave alone, under another name.
 #[derive(Debug)]
 pub(crate) struct Alias;
@@ -49,6 +52,11 @@ pub(crate) fn read(dest: &Path) -> std::io::Result<Option<(Vec<u8>, Ids)>> {
 
 /// [`read`] with the identity of the file it read: owner, mode and identity come from the opened file, not its name.
 pub(crate) fn read_held(dest: &Path) -> std::io::Result<Option<(Vec<u8>, Ids, Identity)>> {
+    Ok(read_counted(dest)?.map(|(content, ids, identity, _)| (content, ids, identity)))
+}
+
+/// [`read_held`] with the opened file's number of hard links.
+pub(crate) fn read_counted(dest: &Path) -> std::io::Result<Option<Counted>> {
     let meta = match fs::symlink_metadata(dest) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -64,7 +72,7 @@ pub(crate) fn read_held(dest: &Path) -> std::io::Result<Option<(Vec<u8>, Ids, Id
     }
     let mut content = Vec::new();
     stream.read_to_end(&mut content)?;
-    Ok(Some((content, Ids { uid: held.uid(), gid: held.gid(), mode: held.mode() & 0o7777 }, (held.dev(), held.ino()))))
+    Ok(Some((content, Ids { uid: held.uid(), gid: held.gid(), mode: held.mode() & 0o7777 }, (held.dev(), held.ino()), held.nlink())))
 }
 
 /// Writes a file only when its bytes differ, and repairs owner and mode on an unchanged one. Answers whether it changed.

@@ -111,6 +111,7 @@ impl Run for Families {
             Action::InstanceSyncBase => instance(order, orbit_executor_instance::sync_base, output),
             Action::InstanceT3 => instance(order, orbit_executor_instance::t3, output),
             Action::InstanceWorkRead => work_read(order),
+            Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
             Action::ProcessEnsureState => process(order),
             Action::ProcessReadInstance => process(order),
