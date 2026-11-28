@@ -451,7 +451,8 @@ function dnsUpdate(string $live, string $desired, string $records = "address=/ol
     $dns = [['node_id' => 1, 'records' => "address=/new.orbit/10.44.0.2\n", 'catalog' => $desired]];
 
     return updateOperation([...updateIntent(['dns' => $dns, 'grace' => [['seconds' => 31]]]), 'dns_guards' => [1 => ['records' => hash('sha256', $records),
-        'catalog' => RouteFileGuards::catalogDigest($live), 'catalog_file' => hash('sha256', $live), 'catalog_swamp' => hash('sha256', RouteFileGuards::swampCatalog($live))]]]);
+        'catalog' => RouteFileGuards::catalogDigest($live), 'catalog_file' => hash('sha256', $live), 'catalog_swamp' => hash('sha256', RouteFileGuards::swampCatalog($live)),
+        'catalog_swamp_records' => hash('sha256', RouteFileGuards::swampCatalogRecordsFirst($live))]]]);
 }
 
 it('moves private DNS with route.destroy\'s composition: both reads, one guard before any change, a link removal, one config.apply', function (): void {
@@ -582,4 +583,37 @@ it('accepts the nested catalog reordered or in Swamp\'s serialization, admitted 
             'from_sha256' => hash('sha256', $swampDesired), 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']])
         ->and(fn () => $guard(str_replace('"swamp.orbit":"10.45.0.1"', '"swamp.orbit":"10.45.0.9"', $swampDesired)))
         ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('owned_revision_conflict'));
+});
+
+// The catalog Swamp's withdrawal wrote on the nested VPN Node and the Gateway's render of the same state, verbatim from the dns
+// crate (crates/dns/src/tests.rs, SWAMP_CATALOG and GATEWAY_CATALOG).
+const UPDATE_SWAMP_CATALOG = '{"records":{"gateway.orbit":"10.45.0.1","reverb.orbit":"10.45.0.1","swamp.orbit":"10.45.0.1"},"requesters":{"10.45.0.1":1,"10.45.0.10":2,"10.45.0.2":3,"10.45.0.3":4},"suffixes":{"nested-dev":"10.45.0.2","nested-prod":"10.45.0.3"},"overrides":{}}'."\n";
+const UPDATE_GATEWAY_CATALOG = '{"requesters":{"10.45.0.1":1,"10.45.0.10":2,"10.45.0.2":3,"10.45.0.3":4},"records":{"gateway.orbit":"10.45.0.1","reverb.orbit":"10.45.0.1","swamp.orbit":"10.45.0.1"},"suffixes":{"nested-dev":"10.45.0.2","nested-prod":"10.45.0.3"},"overrides":[]}'."\n";
+
+it('takes the catalog Swamp really wrote on the nested VPN Node, admitted or already desired, and refuses a changed answer', function (): void {
+    $records = dnsRead(hash('sha256', "address=/old.orbit/10.44.0.2\n"));
+    $run = static fn (Operation $operation, string $bytes): EngineRun => new EngineRun($operation->id, ['dnsread-0-records' => $records, 'dnsread-0-catalog' => dnsRead(hash('sha256', $bytes))], 0, null);
+    $guard = static fn (Operation $operation, string $bytes): string => app(RouteUpdateEngineFlow::class)->local($operation, 'dnsguard-0', $run($operation, $bytes));
+    $catalog = static fn (Operation $operation, string $bytes): array => app(RouteUpdateEngineFlow::class)->input($operation, 'dns-0', $run($operation, $bytes))['files'][1];
+
+    // Swamp's form is its own: neither the render's bytes nor the render with `{}` for its empty maps.
+    expect(UPDATE_SWAMP_CATALOG)->not->toBe(UPDATE_GATEWAY_CATALOG)->not->toBe(RouteFileGuards::swampCatalog(UPDATE_GATEWAY_CATALOG))
+        ->and(RouteFileGuards::swampCatalogRecordsFirst(UPDATE_GATEWAY_CATALOG))->toBe(UPDATE_SWAMP_CATALOG)
+        ->and(RouteFileGuards::catalogDigest(UPDATE_SWAMP_CATALOG))->toBe('141b5eab6c46db1a9c5e2615fc229b8b9bf0253d3f4079b95e6ce4470a03baba');
+
+    // Admitted: the update was rendered from the Gateway's form of the state Swamp wrote.
+    $admitted = dnsUpdate(UPDATE_GATEWAY_CATALOG, "{\"records\":{\"new.orbit\":\"10.45.0.2\"}}\n");
+    expect($guard($admitted, UPDATE_SWAMP_CATALOG))->toBeString()
+        ->and($catalog($admitted, UPDATE_SWAMP_CATALOG)['from_sha256'])->toBe(hash('sha256', UPDATE_SWAMP_CATALOG));
+
+    // Already desired: the update's catalog is that state, so the file Swamp wrote is kept byte for byte and config.apply changes nothing.
+    $desired = dnsUpdate("{\"records\":{\"old.orbit\":\"10.44.0.2\"}}\n", UPDATE_GATEWAY_CATALOG);
+    expect($guard($desired, UPDATE_SWAMP_CATALOG))->toBeString()
+        ->and($catalog($desired, UPDATE_SWAMP_CATALOG))->toBe(['path' => '/var/lib/orbit/private-dns/catalog.json', 'content' => ['blob' => ['content' => UPDATE_SWAMP_CATALOG]],
+            'from_sha256' => hash('sha256', UPDATE_SWAMP_CATALOG), 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']]);
+
+    // A changed answer in Swamp's form refuses, admitted or desired.
+    $changed = str_replace('"swamp.orbit":"10.45.0.1"', '"swamp.orbit":"10.45.0.9"', UPDATE_SWAMP_CATALOG);
+    expect(fn () => $guard($admitted, $changed))->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('owned_revision_conflict'))
+        ->and(fn () => $guard($desired, $changed))->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('owned_revision_conflict'));
 });

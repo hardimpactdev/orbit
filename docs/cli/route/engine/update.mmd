@@ -60,7 +60,7 @@ sequenceDiagram
         EN->>V: Read records and catalog<br/>file.read · dnsread-i-file
         %%> route.destroy's DNS steps (RouteDestroyEngineFlow::dnsSteps), with the guard: both files read, digest and type, never content
         Note over EN: Guard both DNS files<br/>Gateway step · dnsguard-i
-        %%> Before either file changes: each must be a link, or a plain file holding the admitted state (the rendered bytes, or the catalog in Swamp's or the canonical serialization) or the desired state (the rendered bytes, or the catalog in Swamp's serialization, which is kept as it is); anything else, at either path, refuses `owned_revision_conflict` and leaves both
+        %%> Before either file changes: each must be a link, or a plain file holding the admitted state (the rendered bytes, or the catalog in either of Swamp's serializations or the canonical one) or the desired state (the rendered bytes, or the catalog in either of Swamp's serializations, which is kept as it is); anything else, at either path, refuses `owned_revision_conflict` and leaves both
         EN->>V: Move the DNS answers<br/>config.apply · dns-i
         %%> A link the read found is removed first, never followed (file.ensure absent · dnsunlink-i-file); then both files under the DNS lock, each guarded by its read's digest, `dnsmasq --test`, and dnsmasq and the private DNS listener restart on every run; a failed check or restart puts back the files config.apply replaced, but not a link removed before it
         V-->>EN: Files and restart<br/>applied
@@ -108,7 +108,7 @@ sequenceDiagram
         %%> - a Node whose DNS step succeeded answers the new name and no longer the old one
         %%> - a Node whose DNS step never reached it is untouched and still answers the old name
         %%> - a Node whose DNS config.apply failed its check or restart has the files it replaced back (config.apply restores and reloads them); a records or catalog link removed before it is not in that restore point and stays removed
-        %%> - an apply that stopped mid-run is undone when the same order replays (same Operation, same recovery folder `recovery/operation-<id>/dns-<i>`); a forward retry is a new Operation with a new folder, which undoes nothing and writes the desired files over what it reads
+        %%> - an apply that stopped mid-run is undone when the same order replays (same Operation, same recovery folder `recovery/operation-<id>/dns-<i>`); a forward retry is a new Operation with a new folder, which undoes nothing; its `dnsguard-i` must pass first, so if a rollback left the records or the catalog path absent, the guard refuses `owned_revision_conflict` before any config.apply and a retry cannot repair that absence
         %%> Only a successful forward retry brings every VPN Node to the new records
       else failure after the cutover
         EN--xGW: Failed step<br/>error_code · redacted detail
