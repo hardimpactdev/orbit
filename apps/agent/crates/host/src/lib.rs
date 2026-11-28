@@ -1,12 +1,13 @@
 //! Host-resource primitives of the executor (ADR 0271 N3; docs/reference/executor.md#primitives). Each acts on one resource
 //! that any Linux host can have, and the Gateway sends every path, name, owner, mode, lock, unit and digest.
 //!
-//! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence.
+//! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence, on the Node or inside one Incus instance on it.
 //! - [`line_ensure`] (`file.line.ensure`): one line or one marked block of lines in one file, present or absent.
 //! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, read only.
 //! - [`session_issue`], [`project_ensure`], [`pairing_issue`] (`conn.session.issue`, `conn.project.ensure`,
 //!   `conn.pairing.issue`): one session, one project and one pairing link of a Conn Server.
-//! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS.
+//! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS, or
+//!   from the account files of one Incus instance on it.
 //! - [`account_ensure`] (`account.ensure`): one local user account and its primary group, or their absence.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
 //! - [`json_ensure`] (`json.ensure`): keys of one JSON file, each present with a value or absent.
@@ -26,6 +27,7 @@
 mod account;
 mod account_ensure;
 mod acl;
+mod at;
 mod conn;
 mod config;
 mod dotenv;
@@ -49,6 +51,8 @@ mod line_tests;
 mod tests;
 #[cfg(test)]
 mod account_tests;
+#[cfg(test)]
+mod at_tests;
 #[cfg(test)]
 mod unit_tests;
 
@@ -183,6 +187,17 @@ pub trait System {
     fn group(&self, name: &str) -> Result<u32, String> {
         let line = self.run(10, &strings(&["/usr/bin/getent", "group", name]))?;
         line.trim().split(':').nth(2).and_then(|gid| gid.parse().ok()).ok_or_else(|| format!("no group {name}"))
+    }
+
+    /// The uid, gid and permission bits of a path, without following a final link.
+    ///
+    /// # Errors
+    ///
+    /// The system error.
+    fn owner_of(&self, path: &Path) -> Result<(u32, u32, u32), String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        Ok((meta.uid(), meta.gid(), meta.mode() & 0o7777))
     }
 
     /// Every group id a user is in: its primary group and each supplementary group.
