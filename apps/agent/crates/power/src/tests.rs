@@ -334,7 +334,9 @@ impl orbit_executor_core::executor::Run for Runner {
             | orbit_executor_core::action::Action::HostnameEnsure
             | orbit_executor_core::action::Action::ConnSessionIssue
             | orbit_executor_core::action::Action::ConnProjectEnsure
-            | orbit_executor_core::action::Action::ConnPairingIssue => {
+            | orbit_executor_core::action::Action::ConnPairingIssue
+            | orbit_executor_core::action::Action::DockerContainerEnsure
+            | orbit_executor_core::action::Action::DockerContainerRestart => {
                 panic!("power actions only")
             }
         }
