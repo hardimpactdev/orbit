@@ -24,7 +24,7 @@ The Gateway exposes the target CLI and agent binaries for its deployed commit as
 | --- | --- |
 | `commit` | Full SHA of the Gateway's commit, or `null` for non-commit versions. |
 | `cli` | [CLI release](/reference/cli-binaries#release-contract-for-clients) metadata: `status`, `reason`, `version`, `tag`, `commit`, `checksums_url`, and platform `assets` (`linux-x86_64`, `macos-arm64`). |
-| `agent` | Pinned [`orbit-agent`](/reference/node-agent#install-and-upgrade) `version`, `commit`, and platform `assets` (`linux-x86_64`, `executor-linux-x86_64`, `macos-aarch64`, `macos-x86_64`). `self-update` ignores this field. |
+| `agent` | Pinned [`orbit-agent`](/reference/node-agent#install-and-upgrade) `version`, `commit`, and platform `assets` (`linux-x86_64`, `macos-aarch64`, `macos-x86_64`; `executor-*` artifacts are excluded for backward compatibility with older CLIs). Clients validate each asset, though `self-update` does not install `orbit-agent`. |
 
 Each asset carries `platform`, `name`, HTTPS `url`, and lowercase hex `sha256`.
 

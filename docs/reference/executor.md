@@ -125,7 +125,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | Primitive | Resource | State | Replaces |
 | --- | --- | --- | --- |
 | `account.ensure` | One local user account and its primary group: present with a uid, gid, home and shell, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
-| `account.read` | The uid, primary group and home of one account, read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them |
+| `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
@@ -135,7 +135,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
-| `file.ensure` | One file, folder or link: content from a blob or from another plain file on the same host, owner, mode, an optional digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy` and `instance.clear_base` |
+| `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
 | `file.line.ensure` | One line or one marked block of lines in a file, present or absent | Built ([contract](#one-line-of-a-file)) | The `/etc/hosts` and NSS edits of `instance.start` and `instance.prepare` |
 | `file.read` | The digest, type, owner and mode of one path, read only; never its content | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
@@ -243,7 +243,7 @@ An executor with the `dns` family reports the `dns.guarded_records` feature. `dn
 
 ### The host family
 
-The `host` family (`crates/host`) holds the host-resource primitives of the [catalogue](#the-catalogue). App-dev and vpn enable it from agent 0.36.0 (`NodeExecutorInput::FamilySince`), because the Route steps run there. `route.create`'s flow composes them; a Route with Caddy access rows runs on Swamp until `posix.acl.ensure` takes a tree scope ([gateway engine](/reference/gateway-engine#routecreate)). The Route rewrite moves `route.create`, `route.destroy` and `route.update` onto them ([ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#actions-that-predate-the-rule)). Each targets the Node. The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
+The `host` family (`crates/host`) holds the host-resource primitives of the [catalogue](#the-catalogue). App-dev and vpn enable it from agent 0.36.0 (`NodeExecutorInput::FamilySince`), because the Route steps run there. `route.create`'s flow composes them; a Route with Caddy access rows runs on Swamp until `posix.acl.ensure` takes a tree scope ([gateway engine](/reference/gateway-engine#routecreate)). The Route rewrite moves `route.create`, `route.destroy` and `route.update` onto them ([ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#actions-that-predate-the-rule)). Each targets the Node; `file.ensure` and `account.read` may instead act inside one Incus instance on it ([Inside an instance](#inside-an-instance)). The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
 
 | Primitive | Input | Work |
 | --- | --- | --- |
@@ -251,15 +251,15 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
-| `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner` and `walk` `{special_files}` | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
+| `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner` and `walk` `{special_files}` (`mask`, `owner` and `walk` need feature `posix.acl.tree_options`) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
-| `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (feature `systemd.unit.strict`) also `report`, `final_stop` and an absent `state` | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
+| `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state` | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks` | Reads the URL with `curl` until an answer meets the expectation, within the budget. Reads only, outside the journal. |
 | `file.read` | `path`, absolute | Opens the path without following a final link and answers what it holds as JSON (`output`). Reads only, outside the journal, and runs no command. |
-| `account.read` | `{"user": name}`, a user name | Resolves the user through the host's NSS via `getent` (fixed argv) and answers it as JSON (`output`). Reads only, outside the journal. |
+| `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
 | `hostname.ensure` | `{"hostname": name}`, an RFC 1123 host name | Sets the kernel's host name and `/etc/hostname` where each differs, reads both back, and answers its changes. Runs no command. |
 | `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
@@ -338,6 +338,60 @@ It runs only these fixed commands, built in Rust:
 Only an account or group that neither NSS nor its local file holds is absent and may be created. It manages the home field only. It never makes, fills, re-owns or removes a home folder. Each command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order.
+
+#### Inside an instance
+
+`file.ensure` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+
+Only an omitted `at` selects the Node. An `at` of `null`, and a positional array for `at`, `instance`, `owner`, `content` or `blob`, fails `host.input_invalid` before any lookup or write. The names must be ones Incus admits.
+
+An instance name, as Incus 7.0.2 admits it, holds 1 to 63 ASCII letters, digits or `-`. It has no `-` at either end, and it is not a decimal number that fits u64.
+
+A project name, as Incus 7.0.2 admits it, holds 1 to 64 bytes. Its first and last byte is ASCII alphanumeric. It holds no Unicode white space anywhere, and none of `_`, `/`, `$`, `?`, `&`, `+`, `"`, `'`, `*` or a backtick. `:`, control characters and DEL are admitted.
+
+Apart from the naming rule, a project name with a NUL fails too, because no command argument can carry one. The executor passes each name as one argument of `incus`.
+
+Each state first reads what the entry at the path is, itself, without following a final link ([how](#how-the-entry-is-read)).
+
+| State with `at` | Input | Work |
+| --- | --- | --- |
+| `file` | `path`; `content` a blob or `{"node_file": path}`, an absolute plain file on the Node, opened without following a link; optional `source_sha256`, which a `node_file` must hash to; `owner` `{uid, gid, mode}`, numeric ids inside the instance | See [A file](#a-file) |
+| `directory` | `path`, `owner` `{uid, gid, mode}` | See [A folder](#a-folder) |
+| `absent` | `path`, optional `recursive` | See [Absent](#absent) |
+
+`node_file` is valid only with `at`; on the Node, `source_path` names a Node file. `link` and `from_sha256` are not admitted with `at`. The answer keeps its shape: the number of changes.
+
+##### A file
+
+A file that is there is pulled with `incus file pull --archive`, which keeps its uid, gid and mode, into a private folder under the Node's `/tmp`. It is hashed and compared, and the folder is removed.
+
+When the digest, uid, gid and mode all match, the answer is 0 and nothing is written. Otherwise, and for a missing file in a parent folder, `incus file push` writes the bytes the executor read and hashed, from standard input, with the owner and mode. A read-back of the same four facts must match, else `file.ensure_failed`, and the answer is 1. A link, a folder or a parent that is not a folder fails `file.ensure_failed`, and nothing is written.
+
+##### A folder
+
+A folder that is there answers 0 without an owner or mode check, because no `incus file` command reads a folder's own owner and mode. That limit is accepted. It never repairs an existing folder's owner or mode: a flow that needs them known removes the folder first, as `instance.sync_base` does.
+
+A missing folder is made with `incus file create --type directory` and the owner and mode, only in a parent that is a folder, because Incus would also make the missing parents. Its owner and mode are then read back from a `--archive` copy of the new, empty folder. Incus sets an owner it cannot map as `0:0` and reports success, so a read-back that differs fails `file.ensure_failed`. A link or a file in the folder's place fails too, because `incus file create` would follow the link.
+
+##### Absent
+
+A missing path answers 0. A file or a link is removed itself with `incus file delete`; a link's target stays. A folder is removed with its tree by `incus file delete --force` only when `recursive` is set; without it, `file.input_invalid`. `--force` follows a final link, so it is only used on an entry read as a folder. The path is read again and must be gone.
+
+##### How the entry is read
+
+`incus file pull --archive` keeps a final link as a link. Into a Node folder that does not exist, it fails before it copies anything, on its client's first local call for the entry: `mkdir` for a folder, `symlink` for a link, `open` for anything else. The client exits 1 for every failure, so its messages are the only signs, as `file does not exist` is for a missing path.
+
+Known limits of `incus file`, which no subcommand can lift:
+
+- A device or a pipe reads as a plain file. The client opens it as one, and `--archive` copies it as an empty file.
+- So a device or a pipe at the destination can satisfy a matching `file` order, which then answers 0, or receive a push.
+- No subcommand reads the link count. A file with another hard link cannot be told from one without, and a write changes every name of the file.
+- `incus file push` truncates and writes the file in place. No subcommand renames, so an interrupted push can leave a partial file.
+- After a partial push, the next run reads a digest that differs and writes the file again.
+
+The entry is read in one call and changed in the next, so an entry swapped in between is not seen.
+
+`account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node. It takes the line of the user's name, then the group line whose gid, read as a number, is the primary gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` with `at`.
 
 #### One line of a file
 
@@ -487,39 +541,37 @@ The root of a tree must be a folder. A plain file or anything else refuses `host
 
 Before it writes a path, it keeps the path's prior attribute bytes, in a buffer of exactly their size, and its mode beside the open descriptor. A read error anywhere in the walk, or a failed write or read-back, puts every changed path back to those bytes and that mode through the same descriptors and fails `acl.ensure_failed`, so a failed order leaves no write behind.
 
-Each changed path holds one descriptor until the order ends, so one order can change at most as many paths as the executor may keep open. Only a missing root with `optional` answers `0`. An executor with the host family reports the `posix.acl.tree` feature, so admission can require it.
+Each changed path holds one descriptor until the order ends, so one order can change at most as many paths as the executor may keep open. Only a missing root with `optional` answers `0`. An executor with the host family reports the `posix.acl.tree` feature, so admission can require it. It also reports the `posix.acl.tree_options` feature, and the Gateway sends `mask`, `owner` or `walk` only to a Node that reports it. Executors before 0.42.0, such as 0.39.0, refuse these fields with `host.input_invalid`. Agent 0.42.0 accepts them but does not report the feature.
 
 `ca.trust.ensure` takes the certificate for `present` and `absent` alike, and refuses anything but exactly one PEM certificate before any change. Route creation needs it: it installs the managed root CA, as `route.publish_site` does today. After a change it runs the plain `update-ca-certificates`, never `--fresh`. It then checks with `openssl verify -no-CApath -no-CAstore -CAfile /etc/ssl/certs/ca-certificates.crt`, so only the named bundle counts, that the certificate is trusted and has a subject-hash link (`present`), or is not trusted (`absent`). Only a conclusive answer counts: a timeout, a command that cannot start or another failure answers `trust.ensure_failed`.
 
 `absent` removes the named source only when it holds the given certificate; other bytes fail `trust.source_mismatch` and nothing changes. When the plain updater leaves the trust other than asked, for example after the last source's removal or a rotation it does not converge, the primitive fails `trust.not_converged` and changes nothing more. It never rebuilds the whole store.
 
-`systemd.unit.ensure` never counts `activating` or `deactivating` as running or stopped. It starts and stops with `--no-block`, bounds every `systemctl` call by the time left, and waits for a settled state within `budget_ms`, or fails.
+Without `strict`, `systemd.unit.ensure` never counts `activating` or `deactivating` as running or stopped. It starts and stops with `--no-block`, bounds every `systemctl` call by the time left of `budget_ms`, and waits for a settled state within it, or fails.
 
 Without `strict`, `systemd.unit.ensure` accepts a unit systemd has not loaded, counts `failed` as stopped, `reloading` as running and `enabled-runtime` as enabled, and fails every phase `unit.ensure_failed`. Its answer is `applied` with the count. A `report` or `final_stop` without `strict`, or a missing `state`, fails `host.input_invalid`. An explicit `null` for `state`, `report` or `final_stop` is not an omitted field and fails `host.input_invalid`, strict or not. The positional form keeps its four fields (`unit`, `enabled`, `state`, `budget_ms`); a longer array fails `host.input_invalid`.
 
-`"strict": true` keeps the process family's unit rules. An executor with the host family reports the `systemd.unit.strict` feature, so admission sends a strict order only to a Node that names it.
+`"strict": true` keeps the unit rules of `process.ensure_state` and `schedule.ensure_timer`. An executor with the host family reports the `systemd.unit.strict` feature, so admission sends a strict order only to a Node that names it. An executor whose strict order runs as this section says also reports `systemd.unit.strict_parity`. Agent `0.42.0` reports only `systemd.unit.strict`: its strict order waits for a settled state within one deadline, so a flow that replaces those actions sends a strict order only to a Node that reports `systemd.unit.strict_parity`.
 
-The first read must be `LoadState=loaded` exactly. Any other load state, `not-found` and `masked` included, fails `unit.missing` before any change and before any other property is required.
+A strict order reads the unit once, changes only what differs, and reads it once more. It never waits for a transition. Every call is its own `systemctl <verb> -- <unit>` in the executor's own environment, as the old actions' calls were, so `SYSTEMD_OFFLINE` and `TZ` reach it alike. Each call runs under `timeout` with the whole `budget_ms` as its limit, as each of the old actions' calls had `timeout 20`. No deadline spans the order, so the Gateway sends `budget_ms: 20000` to keep the old limits.
 
-A strict start or stop waits for its job, as the process family's action did. It runs a blocking `systemctl start -- <unit>` or `systemctl stop -- <unit>`, bounded by what is left of the budget. A job that fails or outlasts the budget fails `unit.apply_failed`. A finished job that leaves another state fails `unit.state_mismatch`.
+Only `timeout`'s exit says a call ran out: exit 124, or 137 when it had to kill the call. A call that exited `0` is its answer, however late the executor sees it.
 
-The states are exact. Running is `active`, stopped is `inactive`, enabled is `enabled` and disabled is `disabled`. A stop of a `failed` unit runs `stop` and then fails `unit.state_mismatch`. A start of an `enabled-runtime` unit runs `enable`. The action waits within `budget_ms` while the unit reports any other `ActiveState`, such as `reloading`, `activating` or `deactivating`.
+| Step | Call | Failure |
+| --- | --- | --- |
+| First read | `show --property=LoadState --property=ActiveState --property=SubState --property=UnitFileState --property=NextElapseUSecRealtime` | `unit.apply_failed` when it fails or leaves out `LoadState`, `ActiveState`, `SubState` or `UnitFileState`, or, with `report`, `NextElapseUSecRealtime`; then `unit.missing` when `LoadState` is not `loaded` |
+| Boot policy | `enable` or `disable`, when `UnitFileState` is not exactly `enabled` or `disabled` as asked | `unit.apply_failed` |
+| State | a blocking `start` or `stop`, when `state` is named and `ActiveState` is not exactly `active` or `inactive` as asked | `unit.apply_failed`, also when the job outlasts `budget_ms` |
+| Final stop | with `final_stop: true`, a blocking `stop` on every run, which counts no change | `unit.stop_failed`, also when the job outlasts `budget_ms` |
+| Read-back | the first read's `show` | `unit.read_failed` as the first read; then `unit.state_mismatch` unless `loaded`, the exact `UnitFileState` and, with `state`, the exact `ActiveState` |
 
-Only an omitted `state` selects the boot policy alone. Then only `enabled` converges, and the action never waits for the unit's activity. The read-back still requires `loaded` and the exact `UnitFileState`, and reports `ActiveState` as found.
+The states are exact. Running is `active`, stopped is `inactive`, enabled is `enabled` and disabled is `disabled`. A unit that is `activating`, `deactivating`, `reloading` or `failed` runs the start or stop at once. A stop of a `failed` unit runs `stop` and then fails `unit.state_mismatch`. A start of an `enabled-runtime` unit runs `enable`. A start whose job leaves the unit `activating` fails `unit.state_mismatch`.
 
-A present `final_stop`, `false` included, needs `strict` and `state: stopped`. After the converge's job has finished, `true` queues one more `systemctl stop --no-block -- <unit>` on every run, which counts no change. The action then waits for the unit to settle within the budget and reads back.
+Only an omitted `state` selects the boot policy alone. Then only `enabled` converges, and the read-back reports `ActiveState` as found.
 
-`report` answers `output` with `{changes, load_state, active_state, unit_file_state, next_elapse}`. `next_elapse` is `NextElapseUSecRealtime` as systemd answers it, or `""`. Only timers use `report`. Without `report` the answer stays `applied` with the count, and `NextElapseUSecRealtime` is neither read nor required.
+A present `final_stop`, `false` included, needs `strict` and `state: stopped`.
 
-| Strict code | When |
-| --- | --- |
-| `unit.missing` | The first read is not `loaded` |
-| `unit.apply_failed` | The first read fails, an `enable`, `disable`, `start` or `stop` fails or outlasts the budget, or the budget ends while the unit is in transition, during a wait or a read |
-| `unit.stop_failed` | systemd does not accept the final stop |
-| `unit.read_failed` | The read-back fails or leaves out `LoadState`, `ActiveState` or `UnitFileState`, or, with `report`, `NextElapseUSecRealtime` |
-| `unit.state_mismatch` | The read-back differs |
-
-A strict call runs `systemctl <verb> -- <unit>` with a clean environment, bounded by what is left of the budget, as `systemd.unit.restart` does.
+`report` answers `output` with `{changes, load_state, active_state, unit_file_state, next_elapse}`. `next_elapse` is `NextElapseUSecRealtime` as systemd answers it, or `""`. Only timers use `report`. Without `report` the answer stays `applied` with the count, and `NextElapseUSecRealtime` is read but not required.
 
 `systemd.unit.restart` and `systemd.unit.signal` act on one run of one unit. A restart or a signal is not a desired state, so each is bound to its order: it acts at most once per order.
 

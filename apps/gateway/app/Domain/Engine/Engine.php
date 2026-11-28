@@ -56,6 +56,14 @@ final readonly class Engine
         RouteUpdateEngineFlow::Kind];
 
     /**
+     * Actions a kind no longer sends, with the code a step bound to one ends with: an Operation bound before the release that retired
+     * them still names them. [retire] fails such a step while it is pending or sent, whatever its receipt, deadline or retry, so it
+     * never unlocks a later step, signs or publishes; a step that already ended keeps its outcome.
+     */
+    private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
+        InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed']];
+
+    /**
      * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
      * other success status is not its result.
      */
@@ -139,9 +147,28 @@ final readonly class Engine
             if ($step === null || $step->node_id !== $node) {
                 return; // A receipt from another Node is not this step's.
             }
-            self::record($step, $line, self::requiresReceipt($operation) ? $operation : null);
+            // A receipt for a retired step still in flight settles nothing: the step fails as retired (retire).
+            if (! self::retire($operation, $step, self::nowMs())) {
+                self::record($step, $line, self::requiresReceipt($operation) ? $operation : null);
+            }
         });
         $this->advance($operationId);
+    }
+
+    /**
+     * Retirement stops only a new use of a retired action (RetiredActions): a step bound to one that is still pending or sent fails
+     * with the kind's code, before a receipt, deadline or retry settles or resends it, so no later step unlocks. A step that already
+     * ended stays as it ended, and every later step then decides its own outcome as before. Answers whether it failed the step.
+     */
+    private static function retire(Operation $operation, OperationEngineStep $step, int $now): bool
+    {
+        $retired = self::RetiredActions[$operation->kind][$step->action] ?? null;
+        if ($retired === null || ! in_array($step->status, ['pending', 'sent'], true)) {
+            return false;
+        }
+        $step->update(['status' => 'failed', 'done_ms' => $now, 'resend_at_ms' => null, 'error_code' => $retired]);
+
+        return true;
     }
 
     /**
@@ -311,6 +338,9 @@ final readonly class Engine
             }
             $now = self::nowMs();
             $steps = self::steps($operationId, lock: true);
+            foreach ($steps as $step) {
+                self::retire($operation, $step, $now);
+            }
             $definition = $this->kinds->definition($operation->kind);
             // A waiting Gateway step's time, from the steps as recorded now: null when it may run at once.
             $until = static fn (OperationEngineStep $step): ?int => $step->node_id === 0 && $definition instanceof EngineWait

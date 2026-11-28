@@ -387,6 +387,67 @@ class RouteWithdrawTest(unittest.TestCase):
         self.assertEqual(json.loads(self.catalog.read_text()), {"records": {"shop.example": "10.44.0.7"}})
         self.assertEqual((self.previous / "orbit-records.conf").read_text(), records("i7.test", "shop.example"))
 
+    def test_merge_dns_writes_the_gateways_canonical_catalog_whatever_order_the_live_file_had(self):
+        # The fixtures mergeDns's test runs too: a requesters-first live file, a records-first one, a LAN Route's withdrawal, and one
+        # that retires an answer of the same requester. The output is the Gateway's canonical render of the same content, byte for
+        # byte (RouteFileGuards::canonicalCatalog), so the engine's guard finds the admitted state.
+        def gateway_canonical(text):
+            def walk(value):
+                if isinstance(value, dict):
+                    return {key: walk(value[key]) for key in sorted(value)}
+                return ({} if not value else [walk(item) for item in value]) if isinstance(value, list) else value
+            return json.dumps(walk(json.loads(text)), separators=(",", ":"), ensure_ascii=False) + "\n"
+
+        folder = Path(__file__).resolve().parents[2] / "apps/gateway/tests/Fixtures/PrivateDns"
+        for name in ("swamp-requesters-first-catalog", "swamp-withdrawal-plan-catalog", "swamp-lan-withdrawal-catalog", "swamp-lan-retired-catalog"):
+            with self.subTest(name=name):
+                fixture = json.loads((folder / f"{name}.json").read_text())
+                written = WITHDRAW.merge_dns(fixture["before"], fixture["after"], {"records": fixture["before"]["records"], "catalog": fixture["live_before"]})["catalog"]
+                self.assertEqual(written, fixture["written"])
+                self.assertEqual(written, gateway_canonical(fixture["gateway_render"]))
+
+    def test_canonical_bytes_are_no_foreign_dns_change(self):
+        # Base withdrew both: requesters in the Gateway's order (10.44.0.9 before 10.44.0.10), and another requester's empty override
+        # map. The canonical writer reorders the one and drops the other; neither changes an answer, so the withdrawal goes through.
+        for live, kept in (({"requesters": {"10.44.0.9": 1, "10.44.0.10": 2}}, {"requesters": {"10.44.0.10": 2, "10.44.0.9": 1}}),
+                           ({"overrides": {"10.44.0.7": {}}}, {"overrides": {}})):
+            with self.subTest(live=live):
+                self.records.write_text(records("i7.test", "shop.example"))
+                self.catalog.write_text(json.dumps({"records": {"i7.test": "10.44.0.7", "shop.example": "10.44.0.7"}, **live}) + "\n")
+                self.withdraw(plan(7, caddy=False, dns=True))
+                self.assertEqual(json.loads(self.catalog.read_text()), {"records": {"shop.example": "10.44.0.7"}, **kept})
+                self.assertEqual(self.catalog.read_text(), WITHDRAW.canonical_catalog(json.loads(self.catalog.read_text())))
+
+    def test_a_changed_answer_outside_the_withdrawal_still_refuses(self):
+        # Captured states that disagree about another name's answer make the merge change it: that is no answer of this withdrawal.
+        value = plan(7, caddy=False, dns=True)
+        moved = {"records": records(), "catalog": json.dumps({"records": {"kept.example": "10.44.0.99"}}) + "\n"}
+        value["dns"]["chain"] = [{"records": records("i7.test"), "catalog": json.dumps({"records": {"i7.test": "10.44.0.7", "kept.example": "10.44.0.7"}}) + "\n"}] + [moved] * 3
+        self.records.write_text(records("i7.test", "shop.example"))
+        live = json.dumps({"records": {"i7.test": "10.44.0.7", "kept.example": "10.44.0.7", "shop.example": "10.44.0.7"}}) + "\n"
+        self.catalog.write_text(live)
+        with self.assertRaises(WITHDRAW.WithdrawFailure) as refused:
+            self.withdraw(value)
+        self.assertEqual(refused.exception.code, "route.withdraw_foreign_change")
+        self.assertEqual(self.catalog.read_text(), live)
+
+    def test_a_planned_retired_answer_goes_only_while_it_holds_its_retired_address(self):
+        # The fixture mergeDns and planWithdrawal share: a LAN Route's withdrawal that retires sync.example.com of the same requester.
+        fixture = json.loads((Path(__file__).resolve().parents[2] / "apps/gateway/tests/Fixtures/PrivateDns/swamp-lan-retired-catalog.json").read_text())
+        value = {**plan(7, caddy=False), "dns": {"chain": [fixture["before"]] + [fixture["after"]] * 3, "steps": [0]}}
+        self.records.write_text(fixture["before"]["records"])
+        self.catalog.write_text(fixture["live_before"])
+        self.withdraw(value)
+        self.assertEqual(self.catalog.read_text(), fixture["written"])
+        self.assertEqual(json.loads(self.catalog.read_text())["overrides"], {"10.44.0.10": {"kept.example": "192.168.1.5"}})
+        # An answer that moved since keeps its new address: it is no longer the one retired.
+        moved = json.loads(fixture["live_before"])
+        moved["overrides"]["10.44.0.9"]["sync.example.com"] = "192.168.1.99"
+        self.records.write_text(fixture["before"]["records"])
+        self.catalog.write_text(json.dumps(moved) + "\n")
+        self.withdraw(value)
+        self.assertEqual(json.loads(self.catalog.read_text())["overrides"]["10.44.0.9"], {"sync.example.com": "192.168.1.99"})
+
     def test_equal_dns_states_write_nothing_so_the_workflow_skips_that_visit(self):
         # An in-TLD Route captures four equal DNS states (no line of its own; NativeRoutePublicationArtifacts::scope). Applied, they
         # change no byte and restart nothing, also when the live file still holds a line an older render wrote for the Route
