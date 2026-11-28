@@ -72,7 +72,7 @@ final readonly class NodeExecutorInput
         'docker' => '0.42.0',
         'dns' => '0.18.0',
         'firewall' => '0.16.0',
-        'git' => '0.41.0',
+        'git' => '0.42.0',
         'host' => '0.36.0',
         'incus' => '0.39.0',
         'instance' => '0.19.0',
