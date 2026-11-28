@@ -250,6 +250,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
         features.push("posix.acl.tree");
     }
+    // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it.
+    if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
+        features.push("systemd.unit.strict");
+    }
     serde_json::json!({
         "actions": actions,
         "node_targets": node_targets,
@@ -585,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_report_lists_the_acl_tree_scope_with_the_host_family() {
+    fn capability_report_lists_the_acl_tree_scope_and_strict_units_with_the_host_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -596,7 +600,7 @@ mod tests {
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
         };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree"]));
+        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "systemd.unit.strict"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
     }
 }

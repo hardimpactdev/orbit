@@ -374,12 +374,14 @@ fn host(order: &VerifiedOrder) -> Outcome {
     if matches!(order.action(), Action::ConnSessionIssue | Action::ConnProjectEnsure | Action::ConnPairingIssue) {
         return conn(order);
     }
+    if order.action() == Action::SystemdUnitEnsure {
+        return unit_ensure(order);
+    }
     let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
     let primitive: fn(&orbit_executor_host::NodeSystem, &serde_json::Value) -> Result<u32, orbit_executor_host::Failure> = match order.action() {
         Action::FileEnsure => orbit_executor_host::file_ensure,
         Action::DotenvEnsure => orbit_executor_host::dotenv_ensure,
         Action::CaTrustEnsure => orbit_executor_host::trust_ensure,
-        Action::SystemdUnitEnsure => orbit_executor_host::unit_ensure,
         Action::ConfigApply => orbit_executor_host::config_apply,
         Action::HostnameEnsure => orbit_executor_host::hostname_ensure,
         Action::AccountEnsure => orbit_executor_host::account_ensure,
@@ -391,6 +393,18 @@ fn host(order: &VerifiedOrder) -> Outcome {
             Outcome::failed(failure.code)
         },
         |changes| Outcome::Applied { changes },
+    )
+}
+
+/// `systemd.unit.ensure` of the host family: its changes, or with `report` its read-back as JSON in the receipt's output.
+fn unit_ensure(order: &VerifiedOrder) -> Outcome {
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    orbit_executor_host::unit_ensure_answer(&system, order.input()).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        |ensured| ensured.report.map_or(Outcome::Applied { changes: ensured.changes }, |stdout| Outcome::Output { stdout }),
     )
 }
 

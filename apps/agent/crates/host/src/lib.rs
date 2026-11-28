@@ -43,6 +43,8 @@ mod conn_tests;
 mod tests;
 #[cfg(test)]
 mod account_tests;
+#[cfg(test)]
+mod unit_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,7 +65,7 @@ pub use hostname::hostname_ensure;
 pub use probe::probe;
 pub use read::{file_read, Read};
 pub use trust::trust_ensure;
-pub use unit::unit_ensure;
+pub use unit::{unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
