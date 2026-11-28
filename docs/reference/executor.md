@@ -251,7 +251,7 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner` and `walk` `{special_files}` | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
-| `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails |
+| `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (feature `systemd.unit.strict`) also `report`, `final_stop` and an absent `state` | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
@@ -329,7 +329,7 @@ It reads both back and answers `applied` with the number of the two that changed
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one resource, the host name of one machine. Its only fixed path is `/etc/hostname`, part of every Linux host, and it holds no Orbit name. The Gateway sends the name. It is desired state with a read-back. Its input is one typed name, never a command. It acts on the machine the executor runs on; the name inside an Incus instance, which `instance.start` and `instance.names` set today, needs the instance's own executor or a later Incus-side input, which the Instance rewrite settles.
 
-An executor reports `hostname.ensure` in its actions from the agent release after 0.41.0, so the Gateway admits a flow that uses it only on Nodes that report it. No flow sends it yet.
+An executor reports `hostname.ensure` in its actions from agent 0.42.0, so the Gateway admits a flow that uses it only on Nodes that report it. No flow sends it yet.
 
 #### The Conn Server primitives
 
@@ -425,6 +425,32 @@ Each changed path holds one descriptor until the order ends, so one order can ch
 
 `systemd.unit.ensure` never counts `activating` or `deactivating` as running or stopped. It starts and stops with `--no-block`, bounds every `systemctl` call by the time left, and waits for a settled state within `budget_ms`, or fails.
 
+Without `strict`, `systemd.unit.ensure` accepts a unit systemd has not loaded, counts `failed` as stopped, `reloading` as running and `enabled-runtime` as enabled, and fails every phase `unit.ensure_failed`. Its answer is `applied` with the count. A `report` or `final_stop` without `strict`, or a missing `state`, fails `host.input_invalid`. An explicit `null` for `state`, `report` or `final_stop` is not an omitted field and fails `host.input_invalid`, strict or not. The positional form keeps its four fields (`unit`, `enabled`, `state`, `budget_ms`); a longer array fails `host.input_invalid`.
+
+`"strict": true` keeps the process family's unit rules. An executor with the host family reports the `systemd.unit.strict` feature, so admission sends a strict order only to a Node that names it.
+
+The first read must be `LoadState=loaded` exactly. Any other load state, `not-found` and `masked` included, fails `unit.missing` before any change and before any other property is required.
+
+A strict start or stop waits for its job, as the process family's action did. It runs a blocking `systemctl start -- <unit>` or `systemctl stop -- <unit>`, bounded by what is left of the budget. A job that fails or outlasts the budget fails `unit.apply_failed`. A finished job that leaves another state fails `unit.state_mismatch`.
+
+The states are exact. Running is `active`, stopped is `inactive`, enabled is `enabled` and disabled is `disabled`. A stop of a `failed` unit runs `stop` and then fails `unit.state_mismatch`. A start of an `enabled-runtime` unit runs `enable`. The action waits within `budget_ms` while the unit reports any other `ActiveState`, such as `reloading`, `activating` or `deactivating`.
+
+Only an omitted `state` selects the boot policy alone. Then only `enabled` converges, and the action never waits for the unit's activity. The read-back still requires `loaded` and the exact `UnitFileState`, and reports `ActiveState` as found.
+
+A present `final_stop`, `false` included, needs `strict` and `state: stopped`. After the converge's job has finished, `true` queues one more `systemctl stop --no-block -- <unit>` on every run, which counts no change. The action then waits for the unit to settle within the budget and reads back.
+
+`report` answers `output` with `{changes, load_state, active_state, unit_file_state, next_elapse}`. `next_elapse` is `NextElapseUSecRealtime` as systemd answers it, or `""`. Only timers use `report`. Without `report` the answer stays `applied` with the count, and `NextElapseUSecRealtime` is neither read nor required.
+
+| Strict code | When |
+| --- | --- |
+| `unit.missing` | The first read is not `loaded` |
+| `unit.apply_failed` | The first read fails, an `enable`, `disable`, `start` or `stop` fails or outlasts the budget, or the budget ends while the unit is in transition, during a wait or a read |
+| `unit.stop_failed` | systemd does not accept the final stop |
+| `unit.read_failed` | The read-back fails or leaves out `LoadState`, `ActiveState` or `UnitFileState`, or, with `report`, `NextElapseUSecRealtime` |
+| `unit.state_mismatch` | The read-back differs |
+
+A strict call runs `systemctl <verb> -- <unit>` with a clean environment, bounded by what is left of the budget, as `systemd.unit.restart` does.
+
 `systemd.unit.restart` and `systemd.unit.signal` act on one run of one unit. A restart or a signal is not a desired state, so each is bound to its order: it acts at most once per order.
 
 The executor's open journal record for the order marks it as spent. For these two actions, the executor syncs that record to disk before the first `systemctl` call, so it survives a power loss. A journal that holds only the order's accept record proves that it never acted.
@@ -476,7 +502,7 @@ Deviation from main, for safety: a file with a PEM block openssl cannot read (en
 
 ### The git family
 
-The `git` family (`crates/git`, agent 0.41.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree or one ref on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` reads only, outside the journal, and the three others are receipt-fenced like the actions they replace.
+The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree or one ref on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` reads only, outside the journal, and the three others are receipt-fenced like the actions they replace.
 
 | Action | Input | Answer |
 | --- | --- | --- |
@@ -538,7 +564,7 @@ Git's askpass is the fixed `/usr/bin/printenv`, and the answers sit in two envir
 
 Git refuses a repository that the executor's user does not own (`safe.directory`), and the family never relaxes that, so a repository or work tree it acts on belongs to root. A work tree inside an Incus instance is not covered yet. The bundle transfer covered is the import of a bundle file that is already on the Node.
 
-An executor reports the git actions from agent 0.41.0, and the Gateway enables the family on app-dev Nodes from that version (`NodeExecutorInput::FamilySince`).
+An executor reports the git actions from agent 0.41.0; the Gateway enables the family on app-dev Nodes from agent 0.42.0, the first pinned delivery that carries it (`NodeExecutorInput::FamilySince`).
 
 ### The incus family
 
