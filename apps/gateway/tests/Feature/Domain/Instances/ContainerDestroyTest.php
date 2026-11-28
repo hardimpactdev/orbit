@@ -1307,6 +1307,34 @@ it('projects a failed withdrawal step as the Swamp run\'s Route withdrawal failu
         ->and(Instance::query()->find($clone->id))->not->toBeNull();
 })->with(['withdraw-<node>', 'dnsread-0-records', 'dns-0', 'guard-<node>', 'pools-<node>', 'leafhome-<node>-0', 'sibling-<node>']);
 
+it('projects a failed withdrawal primitive under main\'s public code, and keeps the primitive\'s detail', function (string $name, string $code, string $main): void {
+    $clone = destroyClone(destroyDefault());
+    destroyBus();
+    $operation = routeOwningDestroy($clone);
+    $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id)]])->save();
+    $failed = (new OperationEngineStep)->forceFill(['name' => str_replace('<node>', (string) $clone->node_id, $name), 'node_id' => $clone->node_id,
+        'status' => 'failed', 'error_code' => $code, 'error_detail' => 'dnsmasq: bad line 3']);
+
+    app(DevelopmentInstanceDestroyProjection::class)->applyEngine($operation, new EngineRun($operation->id, [$failed->name => $failed], 1_800_000_000_000, 1_800_000_001_000));
+
+    expect($operation->refresh()->error_code)->toBe('route.withdrawal_failed')
+        ->and($operation->result)->toMatchArray(['failed_step' => 'Withdraw the Route', 'withdrawal_error_code' => $main]);
+})->with([
+    'dnsmasq test' => ['dns-0', 'config.validate_failed', 'dns.check_failed'],
+    'DNS restart' => ['dns-0', 'config.load_failed', 'dns.restart_failed'],
+    'DNS write' => ['dns-0', 'config.write_failed', 'dns.write_failed'],
+    'DNS read' => ['dnsread-0-catalog', 'file.read_failed', 'dns.write_failed'],
+    'pool test' => ['pools-<node>', 'config.validate_failed', 'route.pool_failed'],
+    'pool reload' => ['pools-<node>', 'config.load_failed', 'route.pool_failed'],
+    'Caddy read-back' => ['poll-<node>', 'http.probe_unmet', 'route.withdraw_unverified'],
+    'Caddy validation' => ['withdraw-<node>', 'config.validate_failed', 'route.withdraw_failed'],
+    'Caddyfile busy' => ['withdraw-<node>', 'config.recovery_pending', 'caddy.publish_busy'],
+    'leaf removal' => ['leafhome-<node>-0', 'file.ensure_failed', 'route.withdraw_failed'],
+    'account read' => ['account-<node>', 'account.read_failed', 'route.withdraw_failed'],
+    'guard conflict' => ['guard-<node>', 'owned_revision_conflict', 'owned_revision_conflict'],
+    'absent account' => ['identity-<node>', 'account.absent', 'route.withdraw_failed'],
+]);
+
 it('renders the whole after-state of a Route-owning clone at admission, without its Route, for the engine', function (): void {
     $clone = destroyClone(destroyDefault());
     $clone->node->roles()->create(['role' => 'vpn', 'status' => 'active']);

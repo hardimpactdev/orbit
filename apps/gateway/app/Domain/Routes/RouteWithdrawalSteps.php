@@ -157,6 +157,32 @@ final readonly class RouteWithdrawalSteps
         };
     }
 
+    /**
+     * The public code of a failed step, as main's `dns.publish_records` and `route.withdraw_site` answered it for the same work:
+     * a DNS write's dnsmasq test is `dns.check_failed`, its restart `dns.restart_failed`; a pool's `route.pool_failed`; the
+     * Caddy read-back `route.withdraw_unverified`; any other write or read of the site, or an absent account, `route.withdraw_failed`. A guard conflict
+     * and the sibling probe keep their own codes; the primitive's code stays in the journal.
+     */
+    public static function mainCode(string $step, ?string $code): ?string
+    {
+        if ($code === null || ! preg_match('/\A(config|file|account|http)\./', $code)) {
+            return $code;
+        }
+
+        return match (explode('-', $step, 2)[0]) {
+            'dns', 'dnsread', 'dnsunlink' => match ($code) {
+                'config.validate_failed' => 'dns.check_failed',
+                'config.load_failed' => 'dns.restart_failed',
+                'config.recovery_pending' => 'dns.publish_busy',
+                default => 'dns.write_failed',
+            },
+            'pools', 'caddyback' => 'route.pool_failed',
+            'poll' => 'route.withdraw_unverified',
+            'sibling' => $code,
+            default => $code === 'config.recovery_pending' ? 'caddy.publish_busy' : 'route.withdraw_failed',
+        };
+    }
+
     /** A removal of a link runs only when the read found a link in the file's place (or another kind, which its input refuses). */
     public static function needed(RouteWithdrawal $withdrawal, string $step, EngineRun $run): bool
     {

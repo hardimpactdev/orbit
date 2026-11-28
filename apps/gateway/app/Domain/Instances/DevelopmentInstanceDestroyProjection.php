@@ -149,7 +149,7 @@ final readonly class DevelopmentInstanceDestroyProjection implements DirectOpera
                 'detail' => $detail ?? 'The Node refused or could not complete the signed removal.', 'stderr_recorded' => $detail !== null]])];
         $result = match (true) {
             $removed => ['removed' => true, ...Arr::only($operation->input, ['retained_git_path', 'retained_git_at']), ...$release],
-            $failure !== null => ['removed' => false, 'failed_step' => $label, 'error_code' => $code, ...($withdrawal ? ['withdrawal_error_code' => $failure] : []), ...$release],
+            $failure !== null => ['removed' => false, 'failed_step' => $label, 'error_code' => $code, ...($withdrawal ? ['withdrawal_error_code' => RouteWithdrawalSteps::mainCode($step->name, $failure)] : []), ...$release],
             default => [],
         };
         if ($removed && ! $operation->status->terminal()) {
