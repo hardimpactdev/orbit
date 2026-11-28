@@ -159,7 +159,7 @@ The engine accepts `--force` for one container clone in development. The clone c
 
 A clone that owns private Routes withdraws them first, when the admission rendered each Node's whole state without them (`route_engine`) and captured the files it replaces (`route_guards`, as `route.destroy`'s admission does). LAN rules, the Ingress edge, and a PHP version whose shared pool empties stay on Swamp, as does a Node that lacks one of the host primitives. The withdrawal runs [route.destroy](#routedestroy)'s steps and guards, composed by the same `RouteWithdrawalSteps`, without the DNS grace (a destroyed name has no new target):
 
-1. `account-<node>`, `identity-<node>`: the account is read when the clone's Node has a pool or a leaf to change.
+1. `account-<node>`, `identity-<node>`: the account is read for a pool or a leaf to change on the clone's Node.
 2. `dnsread-<i>-<file>`, `dnsunlink-<i>-<file>`, `dns-<i>`: `config.apply` writes each VPN Node's DNS files without the Routes' answers.
 3. `caddyread-<node>`, `poolread-<node>-<k>`, `guard-<node>`, `caddyunlink-<node>`, `withdraw-<node>`, `poll-<node>`, `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`, `sibling-<node>`: the sites, pools and leaves leave the clone's Node, then another Route on the Node must still answer.
 4. `release`: The Gateway records `route_withdrawn_at` on the removal and frees the Route Nodes, as the Swamp run's release step does.

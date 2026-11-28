@@ -33,12 +33,12 @@ sequenceDiagram
     %%> Cancel still works during order preparation, deadline scheduling and the Node consumer's setup; just before the first publish the Gateway checks cancel and records the first order's signed expiry under the same lock
     GW-->>CLI: 202 Accepted<br/>task #5132
     opt clone owns a Route
-      EN->>N: Read the account<br/>account.read · route.guard
+      EN->>N: Read the account<br/>account.read
       %%> `account-node` and Gateway step `identity-node`, only when the clone's Node has pools or leaves that change: an absent account refuses (`account.absent`) before any file changes
-      EN->>N: Write the DNS files<br/>file.read · config.apply
+      EN->>N: Write the DNS files<br/>config.apply
       %%> On each VPN Node with a change: `dnsread-i-records` and `dnsread-i-catalog`, `dnsunlink-i-*` only for a link in a file's place, then `dns-i`: `config.apply` of both files under the DNS lock, guarded by the admission's digests, tested by dnsmasq, both DNS services restarted
       %%> No DNS grace: a destroyed name has no new target, as instance/destroy.mmd decides; the Caddyfile is read once every DNS write holds
-      EN->>N: Withdraw the sites<br/>file.read · config.apply · http.probe
+      EN->>N: Withdraw the sites<br/>config.apply · poll
       %%> `caddyread-node` and `poolread-node-i`, then Gateway step `guard-node`: a Caddyfile holding neither the admission render nor the desired one refuses (`owned_revision_conflict`), as a changed shared pool does
       %%> `caddyunlink-node` only for a link, `withdraw-node`: `config.apply` of the Caddyfile under the publication lock, validated by Caddy and reloaded; `poll-node`: Caddy's admin API names no withdrawn name
       %%> `pools-node` converges the shared pools with the account's gid and home; a failed pool goes back and `caddyback-node` puts the captured Caddyfile back, so the Routes keep serving
