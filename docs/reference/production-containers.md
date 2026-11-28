@@ -69,7 +69,7 @@ Before waking preparation, deploys and checkout migrations verify three host res
 - **Swap:** On swap-enabled hosts, covers `working - prep_swap` for preparation reclaim (`0` on swapless hosts or for Gateways).
 - **Pool space:** Covers release size plus `max(1 GiB, pool_total / 10)` headroom, plus shared data and SQLite copy size during a first checkout migration.
 
-The release size is the largest known size. A deploy takes it from its recorded builds, its preparation container, and the legacy checkout on a first move. A Gateway takes the larger of its preparation and live containers, or of preparation and the serving host tree `/home/orbit/orbit` on its first move from the host.
+The release size is the largest known size. A deploy takes it from its recorded builds, its preparation container, and the legacy checkout on a first move. A Gateway takes the ZFS referenced size of its live container, which counts the blocks a clone shares with its origin. On its first move from the host, it sums the serving tree `/home/orbit/orbit` with its Composer dependencies, the web build `/home/orbit/web/current`, and the packed Git history of `/home/orbit/shared/orbit.git`. A Gateway without a positive measurement refuses with `gateway.release_node_capacity`.
 
 ## Host paths
 

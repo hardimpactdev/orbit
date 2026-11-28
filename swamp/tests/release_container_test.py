@@ -58,14 +58,15 @@ class ReleaseTest(unittest.TestCase):
                 "state": {"memory": {"usage": 0, "swap_usage": gib}},
                 "expanded_devices": {"root": {"pool": "selected-pool"}}}
         live = {"name": "instance-8-" + SHA[:12], "status": "Running", "expanded_config": {"limits.memory": "2GiB"},
-                "state": {"memory": {"usage": gib, "swap_usage": 0, "total": 2 * gib}, "disk": {"root": {"usage": 3 * gib}}}}
+                "state": {"memory": {"usage": gib, "swap_usage": 0, "total": 2 * gib}}}
         args = ["capacity", "instance-8", "--live", SHA[:12]]
         for ram, swap, disk, shortage in [(6, 1, 10, None), (5, 1, 10, "ram"), (6, 0, 10, "swap"), (6, 1, 3, "pool")]:
             meminfo = f"MemAvailable: {ram * gib // 1024} kB\nSwapFree: {swap * gib // 1024} kB"
             pool = json.dumps({"space": {"total": disk * gib, "used": 0}})
             with self.subTest(shortage=shortage), patch.object(release, "preparer", return_value=prep), \
                     patch.object(release, "release", return_value=live), patch.object(Path, "read_text", return_value=meminfo), \
-                    patch("subprocess.check_output", return_value=pool) as query, patch.object(release, "power") as power:
+                    patch("subprocess.check_output", return_value=pool) as query, patch.object(release, "power") as power, \
+                    patch.object(release, "datasets", return_value="tank"), patch.object(release, "zfs", return_value=f"{3 * gib}\n"):
                 if shortage:
                     with self.assertRaisesRegex(ValueError, f"deployment.node_capacity: {shortage} needs"):
                         release.main(args)
@@ -518,49 +519,69 @@ class ReleaseTest(unittest.TestCase):
         with patch.object(Path, "read_text", return_value=meminfo), patch("subprocess.check_output", return_value=pool):
             self.assertEqual(release.capacity_estimate((0, 0, 0), (2 * gib, gib, 0), "pool", gib, reclaim=False)["required_bytes"]["swap"], 0)
 
-    def gateway_node(self, *, pool_used, prep_usage=0, host_tree=None):
-        """A swap-less Gateway Node with a 5 GiB pool, a 270 MB release and, for the first move, its host tree."""
-        gib, release_bytes = 1024**3, 270 * 1000**2
+    def gateway_node(self, *, pool_used, referenced="270000000\n", root="tank/releases"):
+        """A swap-less Gateway Node with a 5 GiB pool, a live release, and a host that serves the Gateway itself."""
+        gib = 1024**3
         prep = {"name": "prepare-gateway", "status": "Running", "expanded_config": {},
-                "state": {"memory": {"usage": gib, "swap_usage": 0}, "disk": {"root": {"usage": prep_usage}}},
-                "expanded_devices": {"root": {"pool": "releases"}}}
+                "state": {"memory": {"usage": gib, "swap_usage": 0}}, "expanded_devices": {"root": {"pool": "releases"}}}
+        # Incus reports the used size of a clone, which leaves out what it shares with its origin. It is not read.
         live = {"name": "gateway-" + SHA[:12], "status": "Running", "expanded_config": {},
-                "state": {"memory": {"usage": gib, "swap_usage": 0}, "disk": {"root": {"usage": release_bytes}}}}
+                "state": {"memory": {"usage": gib, "swap_usage": 0}, "disk": {"root": {"usage": 1}}}}
         pool = json.dumps({"space": {"total": 5 * gib, "used": pool_used}})
-        du = f"{release_bytes}\t{host_tree}\n{release_bytes}\ttotal\n"
+        resolved = {"/home/orbit/orbit": "/home/orbit/releases/r1", "/home/orbit/web/current": "/home/orbit/web/releases/r1"}
+        outputs = {"du": "150000000\t/home/orbit/releases/r1\n30000000\t/home/orbit/web/releases/r1\n180000000\ttotal\n",
+                   "git": "count: 0\nsize: 40\nin-pack: 9000\npacks: 1\nsize-pack: 110000\nprune-packable: 0\ngarbage: 0\nsize-garbage: 0\n"}
         stack = __import__("contextlib").ExitStack()
         stack.enter_context(patch.object(release, "preparer", return_value=prep))
         stack.enter_context(patch.object(release, "release", return_value=live))
+        stack.enter_context(patch.object(release, "datasets", return_value=root))
+        zfs = stack.enter_context(patch.object(release, "zfs", return_value=referenced))
         stack.enter_context(patch.object(release, "host_gateway_memory", return_value=(gib, gib, 0)))
-        stack.enter_context(patch.object(Path, "resolve", return_value=Path(host_tree or "/unused")))
+        stack.enter_context(patch.object(Path, "resolve", autospec=True, side_effect=lambda path: Path(resolved[str(path)])))
         stack.enter_context(patch.object(Path, "read_text", return_value=f"MemAvailable: {6 * gib // 1024} kB\nSwapFree: 0 kB"))
         power = stack.enter_context(patch.object(release, "power"))
-        query = stack.enter_context(patch("subprocess.check_output", side_effect=lambda argv, **_: du if argv[0] == "du" else pool))
-        return stack, query, power
+        query = stack.enter_context(patch("subprocess.check_output", side_effect=lambda argv, **_: outputs.get(argv[0], pool)))
+        return stack, {"zfs": zfs, "query": query, "power": power}
 
-    def test_gateway_admission_sizes_the_pool_by_the_live_release(self):
-        gib, release_bytes = 1024**3, 270 * 1000**2
+    def test_gateway_admission_sizes_the_pool_by_the_referenced_live_release(self):
+        gib = 1024**3
         args = ["capacity", "gateway", "--live", SHA[:12]]
-        stack, _query, _power = self.gateway_node(pool_used=gib // 2, prep_usage=100 * 1000**2)
+        stack, mocks = self.gateway_node(pool_used=gib // 2)
         with stack:
-            self.assertEqual(release.main(args)["required_bytes"]["pool"], release_bytes + gib)
-        # A preparer larger than live counts, and a pool without room for the release refuses before anything wakes.
-        stack, _query, power = self.gateway_node(pool_used=4 * gib, prep_usage=release_bytes + 1)
-        with stack, self.assertRaisesRegex(ValueError, f"gateway.release_node_capacity: pool needs {release_bytes + 1 + gib} bytes"):
+            self.assertEqual(release.main(args)["required_bytes"]["pool"], 270000000 + gib)
+        mocks["zfs"].assert_called_once_with("get", "-Hp", "-o", "value", "referenced", "tank/releases/containers/orbit-releases_gateway-" + SHA[:12])
+        # A pool without room for the release refuses before anything wakes.
+        stack, mocks = self.gateway_node(pool_used=4 * gib)
+        with stack, self.assertRaisesRegex(ValueError, f"gateway.release_node_capacity: pool needs {270000000 + gib} bytes"):
             release.main(args)
-        power.assert_not_called()
+        mocks["power"].assert_not_called()
 
-    def test_first_gateway_move_sizes_the_pool_by_the_serving_host_tree(self):
-        gib, release_bytes = 1024**3, 270 * 1000**2
+    def test_gateway_admission_refuses_without_a_positive_release_measurement(self):
+        args = ["capacity", "gateway", "--live", SHA[:12]]
+        for case, reading, root in (("missing", "-\n", "tank"), ("negative", "-1\n", "tank"), ("zero", "0\n", "tank"),
+                                    ("no zfs", "270000000\n", None)):
+            stack, mocks = self.gateway_node(pool_used=0, referenced=reading, root=root)
+            with self.subTest(case), stack, self.assertRaisesRegex(ValueError, "gateway.release_node_capacity: (cannot measure|invalid literal)"):
+                release.main(args)
+            mocks["power"].assert_not_called()
+
+    def test_first_gateway_move_sizes_the_pool_by_what_preparation_writes(self):
+        gib = 1024**3
+        # The checkout with its dependencies and the web build, plus the mirror's packed and loose objects in KiB.
+        written = 180000000 + (110000 + 40) * 1024
         args = ["capacity", "gateway", "--host-gateway"]
-        stack, query, _power = self.gateway_node(pool_used=0, host_tree="/home/orbit/releases/r1")
+        stack, mocks = self.gateway_node(pool_used=0)
         with stack:
-            self.assertEqual(release.main(args)["required_bytes"]["pool"], release_bytes + gib)
-        self.assertIn(call(["du", "-scxb", "--", "/home/orbit/releases/r1"], text=True), query.call_args_list)
-        stack, _query, power = self.gateway_node(pool_used=4 * gib, host_tree="/home/orbit/releases/r1")
-        with stack, self.assertRaisesRegex(ValueError, "gateway.release_node_capacity: pool needs"):
+            self.assertEqual(release.main(args)["required_bytes"]["pool"], written + gib)
+        self.assertIn(call(["du", "-scxb", "--", "/home/orbit/releases/r1", "/home/orbit/web/releases/r1"], text=True, timeout=120),
+                      mocks["query"].call_args_list)
+        mirror = "/home/orbit/shared/orbit.git"
+        self.assertIn(call(["git", "--no-replace-objects", "-c", "safe.directory=" + mirror, "-C", mirror, "count-objects", "-v"],
+                           text=True, timeout=30), mocks["query"].call_args_list)
+        stack, mocks = self.gateway_node(pool_used=4 * gib)
+        with stack, self.assertRaisesRegex(ValueError, f"gateway.release_node_capacity: pool needs {written + gib} bytes"):
             release.main(args)
-        power.assert_not_called()
+        mocks["power"].assert_not_called()
 
     def node(self, *, swap, pool_total, pool_used=0, ram=6):
         """A Node whose files say how much memory and swap it has, and a pool of the given size."""

@@ -102,12 +102,24 @@ def host_gateway_memory():
 
 
 def host_gateway_usage():
-    tree = Path("/home/orbit/orbit").resolve()
-    return int(subprocess.check_output(["du", "-scxb", "--", str(tree)], text=True).splitlines()[-1].split()[0])
+    """What the first move writes into preparation: the checkout with its Composer dependencies, the Git history it
+    imports from the mirror, and the web build. The database and gateway-storage stay on the host, behind symlinks."""
+    paths = [str(Path(path).resolve()) for path in ("/home/orbit/orbit", "/home/orbit/web/current")]
+    usage = subprocess.check_output(["du", "-scxb", "--", *paths], text=True, timeout=120)
+    mirror = "/home/orbit/shared/orbit.git"
+    objects = subprocess.check_output(
+        ["git", "--no-replace-objects", "-c", "safe.directory=" + mirror, "-C", mirror, "count-objects", "-v"], text=True, timeout=30,
+    )
+    counts = dict(line.split(": ", 1) for line in objects.splitlines())
+    return int(usage.splitlines()[-1].split()[0]) + (int(counts["size-pack"]) + int(counts["size"])) * 1024
 
 
-def disk_usage(record):
-    return int((((record.get("state") or {}).get("disk") or {}).get("root") or {}).get("usage", 0))
+def live_release_size(record):
+    """The referenced size of live's dataset, which counts the blocks a clone shares with its origin."""
+    root = datasets(record)
+    if root is None:
+        raise ValueError("cannot measure the live release outside a ZFS pool")
+    return int(zfs("get", "-Hp", "-o", "value", "referenced", root + "/containers/" + PROJECT + "_" + record["name"]).strip())
 
 
 def capacity(target, live, host_gateway):
@@ -118,13 +130,12 @@ def capacity(target, live, host_gateway):
         served, size = host_gateway_memory(), host_gateway_usage()
     else:
         serving = release(target, live)
-        served, size = memory_use(serving), disk_usage(serving)
+        served, size = memory_use(serving), live_release_size(serving)
+    if size <= 0:
+        raise ValueError("cannot measure the release")
     preparation = memory_use(prep)
     if max(preparation[0], served[0]) <= 0:
         raise ValueError("cannot estimate candidate memory")
-    # The build writes a release the size of the serving one into the preparer. Take the largest
-    # known size, so an unbuilt preparer never hides the release this deploy is going to write.
-    size = max(size, disk_usage(prep))
     # The Gateway preparer becomes the candidate and is never frozen, so it reclaims nothing to swap.
     return capacity_estimate(preparation, served, prep["expanded_devices"]["root"]["pool"], size, reclaim=target != "gateway")
 
