@@ -7,6 +7,7 @@ namespace App\Domain\Instances;
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
+use App\Domain\Engine\EngineStepRetired;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Hibernation\RuntimeHibernation;
@@ -41,7 +42,7 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
 
     private const string Release = 'release';
 
-    /** The actions main bound a clone's Route steps to, which an Operation bound before this release still names. */
+    /** The actions main bound a clone's Route steps to, which an Operation bound before this release still names: never sent again. */
     private const string LegacyDns = 'dns.publish_records';
 
     private const string LegacyWithdraw = 'route.withdraw_site';
@@ -75,52 +76,13 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
             return Arr::only(self::container($operation), ['project', 'name', 'pool', 'acl', 'inner_volume']);
         }
 
-        // An Operation bound before the composed withdrawal keeps its `dns-<node>` and `withdraw-<node>` steps on the actions it bound
-        // them to; a resend must carry the same input, so it resumes as main ran it ([legacyInput]).
-        $action = ($run->steps[$step] ?? null)?->action;
-        if (in_array($action, [self::LegacyDns, self::LegacyWithdraw], true)) {
-            return self::legacyInput($operation, $step, $action);
+        // An Operation bound before the composed withdrawal still names main's actions for `dns-<node>` and `withdraw-<node>`: they are
+        // never sent again. The step fails as main's failed withdrawal does, and the Route stays; the destroy can run again.
+        if (in_array(($run->steps[$step] ?? null)?->action, [self::LegacyDns, self::LegacyWithdraw], true)) {
+            throw new EngineStepRetired('route.withdrawal_failed', "Step [{$step}] is bound to an action this release no longer sends; run the destroy again.");
         }
 
         return RouteWithdrawalSteps::input(self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal."), $step, $run);
-    }
-
-    /**
-     * The input main sent for a step bound before the composed withdrawal: `dns-<node>`, the guarded `dns.publish_records` from the
-     * admitted render (`route_engine`), and `withdraw-<node>`, `route.withdraw_site` with the sites, pools and leaves.
-     *
-     * @return array<string, mixed>
-     */
-    private static function legacyInput(Operation $operation, string $step, string $action): array
-    {
-        $input = $operation->input;
-        $node = (int) explode('-', $step, 2)[1];
-        $engine = is_array($input['route_engine'] ?? null) ? $input['route_engine'] : [];
-        $row = ValidatedData::object($engine[$node] ?? null);
-        if ($action === self::LegacyDns) {
-            $dns = ValidatedData::object($row['dns'] ?? null);
-            $file = static fn (string $name): array => ['blob' => ['content' => ValidatedData::string(ValidatedData::object($dns[$name])['content'])],
-                'from_sha256' => RouteDestroyEngineFlow::digest(['digest' => ValidatedData::object($dns[$name])['from_sha256']], 'digest')];
-
-            return ['records' => $file('records'), 'catalog' => $file('catalog')];
-        }
-        $mutations = ValidatedData::object(ValidatedData::object($input['native_destroy'] ?? [])['route_mutations'] ?? []);
-        $forward = ValidatedData::object($mutations['forward'] ?? []);
-        $account = null;
-        foreach (RouteExecutionProof::objects($forward['publications'] ?? []) as $publication) {
-            $account = ValidatedData::integer($publication['node_id']) === $node ? ValidatedData::string($publication['user']) : $account;
-        }
-        $leaves = array_values(array_unique(array_map(static fn (array $leaf): string => ValidatedData::string($leaf['scope']),
-            array_filter(RouteExecutionProof::objects($forward['cleanup'] ?? []), static fn (array $leaf): bool => ValidatedData::integer($leaf['node_id']) === $node))));
-        $domains = array_map(static fn (array $route): string => ValidatedData::string($route['domain']),
-            RouteExecutionProof::objects(ValidatedData::object($mutations['restore'] ?? [])['routes'] ?? []));
-        $caddy = ValidatedData::object($row['caddy']);
-
-        return ['account' => $account ?? throw new LogicException("Node {$node} has no account."), 'domains' => $domains, 'leaves' => $leaves,
-            'php' => array_map(static fn (array $pool): array => ['version' => ValidatedData::string($pool['version']), 'user' => null,
-                'content' => ['blob' => ['content' => ValidatedData::string($pool['content'])]],
-                'from' => ['blob' => ['content' => ValidatedData::string($pool['from'] ?? '')]]], RouteExecutionProof::objects($row['pools'] ?? [])),
-            'caddy' => ['from_sha256' => RouteDestroyEngineFlow::digest($caddy, 'from_sha256'), 'content' => ['blob' => ['content' => ValidatedData::string($caddy['content'])]]]];
     }
 
     public function needed(Operation $operation, string $step, EngineRun $run): bool

@@ -581,6 +581,10 @@ final readonly class Engine
     {
         try {
             $input = $definition->input($operation, $step->name, $run);
+        } catch (EngineStepRetired $retired) {
+            // Nothing is signed or published for a retired action, also when an earlier release already sent the step.
+            return DB::transaction(static fn (): bool => OperationEngineStep::query()->whereKey($step->id)->where('status', 'sent')
+                ->where('sends', $step->sends)->update(['status' => 'failed', 'done_ms' => self::nowMs(), 'error_code' => $retired->errorCode]) > 0);
         } catch (Throwable $exception) {
             report($exception);
 
