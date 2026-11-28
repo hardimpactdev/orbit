@@ -100,6 +100,9 @@ pub enum Action {
     CaTrustEnsure,
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure,
+    /// Converge the host name of the machine the executor runs on: the kernel's and `/etc/hostname` (ADR 0271 N3). Its target is
+    /// the Node.
+    HostnameEnsure,
     /// Apply one set of configuration files that share a lock: guard, write, validate, load, and roll back on failure
     /// (ADR 0271 N3). Its target is the Node, so the Node's sets apply one at a time.
     ConfigApply,
@@ -154,7 +157,7 @@ pub enum TargetKind {
 
 impl Action {
     /// Every action this executor knows, for the list a Node reports to the Gateway (ADR 0271).
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::ProofNoop,
         Self::Sleep,
         Self::Wake,
@@ -203,6 +206,7 @@ impl Action {
         Self::IncusAclEnsure,
         Self::IncusDeviceEnsure,
         Self::IncusVolumeEnsure,
+        Self::HostnameEnsure,
         Self::ConnSessionIssue,
         Self::ConnProjectEnsure,
         Self::ConnPairingIssue,
@@ -242,6 +246,7 @@ impl Action {
             | Self::HttpProbe
             | Self::FileRead
             | Self::AccountRead
+            | Self::HostnameEnsure
             | Self::AccountEnsure
             | Self::ConnSessionIssue
             | Self::ConnProjectEnsure
@@ -289,6 +294,7 @@ impl Action {
             | Self::HttpProbe
             | Self::FileRead
             | Self::AccountRead
+            | Self::HostnameEnsure
             | Self::AccountEnsure
             | Self::GitFetch
             | Self::GitCheckout
@@ -344,6 +350,7 @@ impl Action {
                 | Self::CaTrustEnsure
                 | Self::SystemdUnitEnsure
                 | Self::ConfigApply
+                | Self::HostnameEnsure
                 | Self::AccountEnsure
                 | Self::GitFetch
                 | Self::GitCheckout
@@ -403,6 +410,7 @@ impl Action {
             Self::IncusAclEnsure => "incus.acl.ensure",
             Self::IncusDeviceEnsure => "incus.device.ensure",
             Self::IncusVolumeEnsure => "incus.volume.ensure",
+            Self::HostnameEnsure => "hostname.ensure",
             Self::ConnSessionIssue => "conn.session.issue",
             Self::ConnProjectEnsure => "conn.project.ensure",
             Self::ConnPairingIssue => "conn.pairing.issue",
@@ -468,6 +476,7 @@ impl FromStr for Action {
             "incus.acl.ensure" => Ok(Self::IncusAclEnsure),
             "incus.device.ensure" => Ok(Self::IncusDeviceEnsure),
             "incus.volume.ensure" => Ok(Self::IncusVolumeEnsure),
+            "hostname.ensure" => Ok(Self::HostnameEnsure),
             "conn.session.issue" => Ok(Self::ConnSessionIssue),
             "conn.project.ensure" => Ok(Self::ConnProjectEnsure),
             "conn.pairing.issue" => Ok(Self::ConnPairingIssue),
@@ -605,6 +614,8 @@ mod tests {
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
         assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));
+        assert_eq!("hostname.ensure".parse(), Ok(Action::HostnameEnsure));
+        assert!(Enabled::parse("host\n").expect("valid file").allows(Action::HostnameEnsure));
         assert_eq!("PROOF.NOOP".parse::<Action>(), Err(UnknownActionError));
         // The proof's `unknown_action` order (tools/swamp-proof-guest/executor-order.php) relies on this name staying unknown.
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));
