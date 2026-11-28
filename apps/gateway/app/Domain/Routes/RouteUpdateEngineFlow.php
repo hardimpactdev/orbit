@@ -62,6 +62,14 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
 {
     public const string Kind = 'route.update';
 
+    /**
+     * The actions route.update sent before it composed host primitives, with the code a step bound to one ends with (Engine::retire):
+     * an update bound before that release still names them in its `site-<node>`, `dns-<i>`, `final-<node>` and `withdraw-<node>`
+     * steps. Each code is the one its chart step records (NativeRouteUpdateProjection::StepCodes).
+     */
+    public const array RetiredActions = ['route.publish_site' => 'route.publish_failed', 'dns.publish_records' => 'private_dns.publication_failed',
+        'route.withdraw_site' => 'route.withdraw_failed'];
+
     /** The primitives beyond route.create's host family that the withdrawal sends. */
     private const array Actions = ['http.probe'];
 

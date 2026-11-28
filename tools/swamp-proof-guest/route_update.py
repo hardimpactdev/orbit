@@ -183,10 +183,10 @@ class UpdateLane(RouteLane):
                 'old_name_state': old_state, 'old_name_known_page': served, 'sibling': self.healthy(sibling)}
 
     def without_host_on_vpn(self, route, domain, key):
-        """The VPN Node reports dns.publish_records but not the host primitives (an executor before them): admission takes the
+        """The VPN Node reports none of the host primitives: admission takes the
         whole DNS-moving update to Swamp."""
         report = self.set_dns(True, host=False)
-        require('dns.publish_records' in report['actions'] and 'file.read' not in report['actions'] and 'config.apply' not in report['actions'],
+        require('file.read' not in report['actions'] and 'config.apply' not in report['actions'],
                 'the VPN Node report still lists the host primitives')
         try:
             admitted = self.admit_update(route, domain, key)

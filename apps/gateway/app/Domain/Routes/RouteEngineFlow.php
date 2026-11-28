@@ -618,59 +618,6 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     }
 
     /**
-     * One Node's `route.publish_site` input. `$signed` gives a leaf's signed certificate by its index; content travels as
-     * blobs. Each access row must be one of the shapes RouteWebRootCommands renders, and each pool one of the two pool kinds.
-     *
-     * @param  array<string, mixed>  $plan
-     * @param  callable(int): string  $signed
-     * @param  list<int>|null  $indexes  The leaves this publication installs; null for every leaf of the plan.
-     * @return array<string, mixed>
-     */
-    public function siteInput(array $plan, int $node, callable $signed, ?array $indexes = null): array
-    {
-        $mine = static fn (string $list): array => array_values(array_filter(RouteExecutionProof::objects($plan[$list] ?? []),
-            static fn (array $row): bool => ValidatedData::integer($row['node_id']) === $node));
-        // JSON keys such as "3" are integer keys in a PHP array.
-        $nodes = is_array($plan['nodes'] ?? null) ? $plan['nodes'] : [];
-        $connection = $nodes[$node] ?? null;
-        if (! is_array($connection) || ! is_string($connection['account'] ?? null)) {
-            throw new EngineUnsupported("Node {$node} has no connection.");
-        }
-        $account = $connection['account'];
-        $named = static fn (string $name): string => preg_match(self::Name, $name) === 1 ? $name : throw new EngineUnsupported('An account outside the executor\'s shape runs on Swamp.');
-        $named($account);
-        $leaves = [];
-        foreach (RouteExecutionProof::objects($plan['leaves']) as $index => $leaf) {
-            if (ValidatedData::integer($leaf['node_id']) !== $node || ($indexes !== null && ! in_array($index, $indexes, true))) {
-                continue;
-            }
-            if (ValidatedData::string($leaf['user']) !== $account || preg_match('#\Aversions/([0-9a-f]{16})\z#', ValidatedData::string($leaf['target']), $version) !== 1
-                || preg_match(self::Scope, ValidatedData::string($leaf['scope'])) !== 1) {
-                throw new EngineUnsupported('A leaf outside the account or version shape runs on Swamp.');
-            }
-            $leaves[] = ['scope' => ValidatedData::string($leaf['scope']), 'version' => $version[1], 'certificate' => ['blob' => ['content' => self::leafPem($signed($index))]]];
-        }
-        $caddy = $mine('caddy');
-        $trusted = in_array($node, ValidatedData::integerList($plan['trust']), true);
-
-        return [
-            'account' => $account,
-            'acl' => array_map(self::access(...), $mine('acl')),
-            'url_lines' => array_map(static fn (array $row): array => ['path' => str_ends_with(ValidatedData::string($row['path']), '/.env') ? ValidatedData::string($row['path'])
-                : throw new EngineUnsupported('A URL line outside a .env runs on Swamp.'),
-                'url' => str_starts_with(ValidatedData::string($row['line']), 'APP_URL=') ? substr(ValidatedData::string($row['line']), 8)
-                    : throw new EngineUnsupported('A URL line outside APP_URL runs on Swamp.'),
-                'owner' => $named(ValidatedData::string($row['owner']))], $mine('url_lines')),
-            'links' => array_map(static fn (array $row): array => ['path' => ValidatedData::string($row['path']), 'target' => ValidatedData::string($row['target']),
-                'owner' => $named(ValidatedData::string($row['owner']))], $mine('links')),
-            'php' => self::pools($mine('php_files'), $mine('php_tests'), $mine('php_reloads')),
-            'leaves' => $leaves,
-            'root_certificate' => $trusted ? ['blob' => ['content' => ValidatedData::string($plan['root_certificate'])]] : null,
-            'caddy' => $caddy === [] ? null : ['blob' => ['content' => ValidatedData::string(end($caddy)['content'])]],
-        ];
-    }
-
-    /**
      * An access row as its typed kind. The kind's command, rebuilt as the executor builds it, must equal the admitted one.
      *
      * @param  array<string, mixed>  $row

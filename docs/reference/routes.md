@@ -361,7 +361,7 @@ The record moves to `retiring` just before it is deleted. So an additional web-r
 | `route.removal_check_failed` | Verify no site, cert, or rule remains |
 | `route.withdrawal_failed` | Any other removal failure |
 
-When `route.destroy` is enabled in `ORBIT_ENGINE_KINDS`, the [Gateway engine](/reference/gateway-engine#routedestroy) runs an ordinary private Route's removal with typed executor actions. Every Node must report the actions, and each VPN Node the `dns.guarded_records` feature. On the engine, the sibling check fails as `route.removal_check_failed`. `--offline`, replacements, LAN rules, the Ingress edge and `APP_URL` writes stay on Swamp.
+When `route.destroy` is enabled in `ORBIT_ENGINE_KINDS`, the [Gateway engine](/reference/gateway-engine#routedestroy) runs an ordinary private Route's removal with host catalogue primitives. Every Node must report each primitive a step sends. On the engine, the sibling check fails as `route.removal_check_failed`. `--offline`, replacements, LAN rules, the Ingress edge and `APP_URL` writes stay on Swamp.
 
 ### Remove a replacement that never activated
 

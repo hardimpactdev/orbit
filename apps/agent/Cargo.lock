@@ -1692,7 +1692,6 @@ dependencies = [
  "libc",
  "orbit-agent-contract",
  "orbit-executor-core",
- "orbit-executor-dns",
  "orbit-executor-docker",
  "orbit-executor-firewall",
  "orbit-executor-git",
@@ -1722,16 +1721,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
-]
-
-[[package]]
-name = "orbit-executor-dns"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
 ]
 
 [[package]]
@@ -1831,7 +1820,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 

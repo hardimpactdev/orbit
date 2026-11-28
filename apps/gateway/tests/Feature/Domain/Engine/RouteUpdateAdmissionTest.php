@@ -88,11 +88,11 @@ function updateAdmissionOperation(array $intent, array $input = []): Operation
 }
 
 /** @param  list<string>  $actions */
-function updateAdmissionBus(array $actions = [], array $features = ['tls.csr_input', 'dns.guarded_records']): void
+function updateAdmissionBus(array $actions = [], array $features = ['tls.csr_input']): void
 {
     $bus = Mockery::mock(MachineBus::class);
     $bus->shouldReceive('nodeActions')->andReturn($actions !== [] ? $actions : ['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply',
-        'systemd.unit.ensure', 'ca.trust.ensure', 'http.probe', 'dns.publish_records']);
+        'systemd.unit.ensure', 'ca.trust.ensure', 'http.probe']);
     $bus->shouldReceive('nodeFeatures')->andReturn($features);
     app()->instance(MachineBus::class, $bus);
 }
@@ -125,16 +125,16 @@ it('keeps a domain change on Swamp when one production or Node condition fails',
     'production control' => [fn () => updateAdmissionOperation(updateAdmissionIntent(), ['production_control' => ['instance_id' => 7, 'release' => 'current']])],
     'a production placement in the intent' => [fn () => updateAdmissionOperation([...updateAdmissionIntent(), 'workloads' => [['node_id' => 3, 'production' => true]]])],
     'a Node without account.read' => [function () {
-        updateAdmissionBus(['tls.ensure_csr', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'http.probe', 'dns.publish_records']);
+        updateAdmissionBus(['tls.ensure_csr', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'http.probe']);
 
         return updateAdmissionOperation(updateAdmissionIntent());
     }],
     'a VPN Node without the host primitives' => [function () {
         // An executor before the primitives on the VPN Node alone: the DNS step's reads and write need them there.
         $bus = Mockery::mock(MachineBus::class);
-        $bus->shouldReceive('nodeActions')->andReturnUsing(static fn (int $node): array => $node === 1 ? ['tls.ensure_csr', 'dns.publish_records']
+        $bus->shouldReceive('nodeActions')->andReturnUsing(static fn (int $node): array => $node === 1 ? ['tls.ensure_csr']
             : ['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'http.probe']);
-        $bus->shouldReceive('nodeFeatures')->andReturn(['tls.csr_input', 'dns.guarded_records']);
+        $bus->shouldReceive('nodeFeatures')->andReturn(['tls.csr_input']);
         app()->instance(MachineBus::class, $bus);
 
         return updateAdmissionOperation(updateAdmissionIntent());
@@ -146,12 +146,12 @@ it('keeps a domain change on Swamp when one production or Node condition fails',
         return updateAdmissionOperation($intent);
     }],
     'a Node without http.probe' => [function () {
-        updateAdmissionBus(['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'dns.publish_records']);
+        updateAdmissionBus(['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure']);
 
         return updateAdmissionOperation(updateAdmissionIntent());
     }],
     'Caddy access rows without posix.acl.tree' => [function () {
-        updateAdmissionBus(['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'http.probe', 'posix.acl.ensure', 'dns.publish_records']);
+        updateAdmissionBus(['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'http.probe', 'posix.acl.ensure']);
 
         return updateAdmissionOperation(updateAdmissionIntent(3, ['acl' => RouteWebRootCommands::access(3, ['user' => 'orbit', 'sites' => [['checkout' => '/home/orbit/apps/shop',
             'relative_root' => 'public', 'application' => '/home/orbit/apps/shop']]], (new Instance)->forceFill(['source_is_laravel' => true]))]));

@@ -165,6 +165,8 @@ Both checks are the `current` step, which every other step waits for. It renders
 
 The Operation then fails with that code and frees its lock and Nodes, on a first attempt and on a retry after the cutover alike. No Route projection runs, so neither Route changes.
 
+An update bound before route.update composed host primitives may still hold `site-<node>`, `dns-<i>`, `final-<node>` or `withdraw-<node>` steps on `route.publish_site`, `dns.publish_records` or `route.withdraw_site`, actions this release deletes from the executor. While such a step is pending or sent, the engine fails it with its chart step's code (`route.publish_failed`, `private_dns.publication_failed`, `route.withdraw_failed`) before it is signed or sent, as instance.destroy fails its old-shape steps (`Engine::retire`); a step that already ended keeps its outcome.
+
 The update is receipt-bound, as `instance.destroy` is. In one transaction the Gateway binds the steps and takes the Route's Operation lock. Neither a failure nor a cancel ends the run while an order it may have published has no terminal receipt; it sends no new order meanwhile. A Gateway step whose worker was lost after it was marked sent runs again at its next deadline or nudge.
 
 An engine-run `route.update` and any other Route write never queue behind each other: whichever is second is refused with `route.publication_held` when both write one Node (a serving or edge Node, a Node the old site leaves, or a VPN Node; `RouteWriteNodes`). The engine start checks in its bind transaction; any other Route write checks right after its record exists, before it holds or dispatches. Swamp writes among themselves keep their publication holds and queue as before.

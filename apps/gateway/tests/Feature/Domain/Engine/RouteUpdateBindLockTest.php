@@ -278,3 +278,29 @@ it('settles each host read on its JSON output and the admin read-back on its app
     'account.read' => ['account.read', ['status' => 'output', 'stdout' => '{"state":"present","uid":1000,"gid":1000,"group":"orbit","home":"/home/orbit"}']],
     'http.probe' => ['http.probe', ['status' => 'applied', 'changes' => 0]],
 ]);
+
+it('fails an update bound before the host primitives on a retired action, as its chart step, and never publishes one', function (string $action, string $code): void {
+    $operation = ($this->admit)();
+    app(StartSwampRun::class)->start($operation);
+    // The step main bound before this release, on the predating action, after the check every step waits for.
+    $rows = OperationEngineStep::query()->where('operation_id', $operation->id);
+    $template = (clone $rows)->where('name', 'current')->firstOrFail();
+    $name = ['route.publish_site' => "site-{$this->node->id}", 'dns.publish_records' => 'dns-0', 'route.withdraw_site' => "withdraw-{$this->node->id}"][$action];
+    (clone $rows)->whereNotIn('name', ['current'])->delete();
+    OperationEngineStep::query()->insert([...collect($template->getAttributes())->except(['id', 'created_at', 'updated_at'])->all(),
+        'name' => $name, 'action' => $action, 'node_id' => $this->node->id, 'target' => (string) $this->node->id, 'after' => json_encode(['current']), 'status' => 'pending', 'sends' => 0]);
+    $before = count($this->bus->orders);
+
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $this->travel(31)->seconds();
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+
+    $step = (clone $rows)->where('name', $name)->sole();
+    expect($step->status)->toBe('failed')->and($step->error_code)->toBe($code)
+        ->and(count($this->bus->orders))->toBe($before)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Failed);
+})->with([
+    'the old site publication' => ['route.publish_site', 'route.publish_failed'],
+    'the old DNS move' => ['dns.publish_records', 'private_dns.publication_failed'],
+    'the old withdrawal' => ['route.withdraw_site', 'route.withdraw_failed'],
+]);

@@ -124,7 +124,8 @@ class RouteLane(CloneLane):
         def advertised():
             found = self.helper('capabilities', VPN_NODE)
             actions = found['actions']
-            return found if ('proof.noop' in actions and ('dns.publish_records' in actions) is enabled
+            # The dns family holds no action since its records write left for the host primitives: only those show.
+            return found if ('proof.noop' in actions and 'dns.publish_records' not in actions
                              and all((action in actions) is host for action in ('file.read', 'file.ensure', 'config.apply'))) else None
 
         try:
@@ -436,10 +437,9 @@ class RouteLane(CloneLane):
         return {'args': answer['args'], 'rc': answer['rc'], 'secs': answer['secs'], 'operation': data.get('id'), 'status': data.get('status')}
 
     def without_feature(self, path, key):
-        """The VPN Node reports dns.publish_records but not the host primitives (an executor before them): admission must take the
-        whole removal to Swamp."""
+        """The VPN Node reports none of the host primitives: admission must take the whole removal to Swamp."""
         report = self.set_dns(True, host=False)
-        require('dns.publish_records' in report['actions'] and 'file.read' not in report['actions'] and 'config.apply' not in report['actions'],
+        require('file.read' not in report['actions'] and 'config.apply' not in report['actions'],
                 'the VPN Node report still lists the host primitives')
         return self.admitted('DELETE', path, {}, key), None, report
 

@@ -82,5 +82,5 @@ uncovered:
   "path:withdraw": "One Route Node. A Route served by two Nodes, a leaf-only Node, and a shared PHP-FPM pool kept for another Route are not covered."
   "path:dns": "One VPN Node, which is the Gateway in the nested fleet. Two VPN Nodes and a domain inside the TLD (no DNS step) are not covered."
   "path:failed": "The partial failure is a refused Caddy withdrawal (owned_revision_conflict) after the DNS step applied. A Caddy or PHP-FPM reload failure after a write is not covered."
-  "path:swamp": "Fallback is shown for a VPN Node without dns.publish_records, and for one that reports it without the host family (file.read, file.ensure, config.apply), as an executor before the primitives."
+  "path:swamp": "Fallback is shown for a VPN Node whose executor has neither the dns nor the host family, and for one with the dns family but without the host family (file.read, file.ensure, config.apply), as an executor before the primitives."
   "path:refused": "Public Routes, Process proxies, --offline, LAN rules and an Ingress edge take Swamp at admission; their refusals are covered by Gateway tests only."

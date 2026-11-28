@@ -78,7 +78,6 @@ impl Run for Families {
             Action::ConnProjectEnsure => host(order, orbit_executor_host::project_ensure, applied),
             Action::ConnSessionIssue => host(order, orbit_executor_host::session_issue, json),
             Action::Discard => self.discard(order),
-            Action::DnsPublishRecords => dns(order),
             Action::DockerContainerEnsure => docker_ensure(order),
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
@@ -118,8 +117,6 @@ impl Run for Families {
             Action::ProcessReadInstance => process(order),
             Action::ProcessRestart => process(order),
             Action::ProofNoop => Outcome::Done,
-            Action::RoutePublishSite => route(order, orbit_executor_route::publish_site, applied),
-            Action::RouteWithdrawSite => route(order, orbit_executor_route::withdraw_site, applied),
             Action::ScheduleEnsureTimer => process(order),
             Action::Sleep => self.sleep(order),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
@@ -435,19 +432,6 @@ fn route<T>(
             Outcome::failed(failure.code)
         },
         answer,
-    )
-}
-
-/// The dns family (ADR 0271): a VPN Node's private DNS records. A failure's code goes to the Gateway, its detail only to
-/// the log.
-fn dns(order: &VerifiedOrder) -> Outcome {
-    let system = orbit_executor_dns::NodeSystem::new(bus::BLOBS_PATH);
-    orbit_executor_dns::publish_records(&system, order.input()).map_or_else(
-        |failure| {
-            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
-            Outcome::failed(failure.code)
-        },
-        |changes| Outcome::Applied { changes },
     )
 }
 
