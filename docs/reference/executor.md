@@ -136,7 +136,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`) | Built | The `setfacl` calls of `route.publish_site` |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `hostname.ensure` | The host name of one machine | Planned | The host name steps of `instance.start` and `instance.names` |
-| `account.ensure` | One user account and its group | Planned | The app-account step of `instance.start` |
+| `account.ensure` | One local user account and its primary group: present with a uid, gid, home and shell, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account, read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
@@ -234,6 +234,7 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks` | Reads the URL with `curl` until an answer meets the expectation, within the budget. Reads only, outside the journal. |
 | `file.read` | `path`, absolute | Opens the path without following a final link and answers what it holds as JSON (`output`). Reads only, outside the journal, and runs no command. |
 | `account.read` | `{"user": name}`, a user name | Resolves the user through the host's NSS via `getent` (fixed argv) and answers it as JSON (`output`). Reads only, outside the journal. |
+| `account.ensure` | `present`: user, uid, group, gid, home, shell, `create_home`, `allow_id_change`. `absent`: user, group, `remove_home` | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 
 `file.read` answers `{"state": "absent"}` only when nothing is at the path. Otherwise it answers `{"state": "present", "type", "sha256", "uid", "gid", "mode"}`: `type` is `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`, `mode` the octal permission bits such as `0644`, and `sha256` the digest of a plain file's bytes, absent for any other type.
 
@@ -256,6 +257,26 @@ The input is exactly `{"user": "<name>"}`, and the name must be a plain user nam
 `getent` is a command, but a fixed one chosen in the Rust code, as `setfacl` is for `posix.acl.ensure` and `update-ca-certificates` for `ca.trust.ensure`. The order supplies only the checked name, as one separate argument after `--` and the database. So `account.read` stays within the [five conditions](#what-a-primitive-may-be): one account, no Orbit name or path, the name from the Gateway, read-only, and typed input with no command from the order.
 
 An executor reports `account.read` in its actions from agent 0.37.0, so the Gateway admits a flow that reads an account only on Nodes that report it.
+
+`account.ensure` converges one account and its primary group, and answers the number of changes. The input is typed and refuses unknown fields. `user` and `group` match the same name pattern as `account.read`, so a leading `-` is refused. `home` and `shell` are absolute paths without `:`, and `uid` and `gid` are below 4294967295. A refused input runs nothing.
+
+| Answer | When |
+| --- | --- |
+| `0` | The account and the group already hold the input, including an account another NSS source holds |
+| A count | One per group added or re-numbered, account added, field `usermod` changed, and account or group removed |
+| `account.not_local` | An account or group to change that is not in `/etc/passwd` or `/etc/group`, such as an LDAP or systemd dynamic user, or an alias of another name |
+| `account.id_change_refused` | An existing account's uid or primary gid, or its group's gid, differs and `allow_id_change` is not `true`. `usermod --uid` and `--gid` re-own the files in the home folder. |
+| `account.id_taken` | Another account holds the uid, or another group holds the gid |
+| `account.in_use` | `absent` for an account that a process in `/proc` runs as, by real, effective, saved or file-system uid |
+| `account.group_in_use` | `absent` for a group that is another local user's primary group or lists another member |
+| `account.group_conflict` | `absent` for an account whose primary group is not `group` |
+| `account.ensure_failed` | A lookup, a change command or the read-back fails |
+
+`present` runs `groupadd --gid <gid> -- <group>` or `groupmod --gid <gid> -- <group>` first. It then runs `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home -- <user>`, or `--create-home` only when `create_home` is `true`. An existing account takes one `usermod` with the fields that differ. `usermod --home` never moves or makes the folder. `absent` runs `userdel -- <user>`, with `--remove` only when `remove_home` is `true`. It runs `groupdel -- <group>` when the group is still there, because `userdel` removes it only by its `USERGROUPS_ENAB` setting.
+
+Every change command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
+
+So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order. An executor reports it from agent 0.46.0.
 
 A `file.ensure` file with `from_sha256` that holds neither that digest nor the desired content refuses `owned_revision_conflict` and changes nothing.
 
