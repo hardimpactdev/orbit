@@ -119,6 +119,8 @@ pub struct VerifiedOrder {
     expires_ms: u64,
     power_check: PowerCheck,
     input: serde_json::Value,
+    /// The note an earlier execution of this order journaled, for a recovered order.
+    note: Option<serde_json::Value>,
 }
 
 impl VerifiedOrder {
@@ -129,6 +131,7 @@ impl VerifiedOrder {
         key: &crate::journal::DoneKey,
         power_check: PowerCheck,
         input: serde_json::Value,
+        note: Option<serde_json::Value>,
     ) -> Self {
         Self {
             action: key.action,
@@ -138,7 +141,14 @@ impl VerifiedOrder {
             expires_ms: 0,
             power_check,
             input,
+            note,
         }
+    }
+
+    /// The note an earlier execution of this order journaled before it changed its resource. A fresh order, and a
+    /// recovered one whose earlier execution wrote none, have none: the journal holds every note of an open order.
+    pub fn note(&self) -> Option<&serde_json::Value> {
+        self.note.as_ref()
     }
 
     /// The allowlisted action.
@@ -330,6 +340,7 @@ pub fn check_with_target(
         expires_ms: payload.expires_ms,
         power_check: payload.power_check,
         input: payload.input,
+        note: None,
     })
 }
 

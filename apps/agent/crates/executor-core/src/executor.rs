@@ -25,6 +25,13 @@ pub trait Run: Send + Sync {
     /// Runs the action of a verified order and reports how it ended. It must be safe to run again for the
     /// same Operation, action and target, because crash recovery repeats an action that has no result.
     fn run(&self, order: &VerifiedOrder) -> Outcome;
+    /// Runs the action like [`Run::run`], with `note` to journal what the action found before it changes its resource. The
+    /// note is written to the journal before `note` returns, and a repeat of the order reads it from
+    /// [`VerifiedOrder::note`]. An action that keeps no note runs as [`Run::run`].
+    fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+        let _ = note;
+        self.run(order)
+    }
 }
 
 /// The code of an order that expired while it waited for its target's lock. It never acted.
@@ -278,8 +285,8 @@ impl<R: Run> Executor<R> {
         let mut recovered = Vec::new();
         for open in pending.0 {
             let key = open.key.clone();
-            let order = VerifiedOrder::recovered(open.nonce, &open.key, open.power_check, open.input);
-            let outcome = self.runner.run(&order);
+            let order = VerifiedOrder::recovered(open.nonce, &open.key, open.power_check, open.input, open.note);
+            let outcome = self.runner.run_noted(&order, &|note| self.note(&order, note));
             self.finish(open.nonce, &key, &outcome, (self.clock)())?;
             // The target's lock goes with its last repeat, so its new orders run without waiting for other targets.
             if left.get_mut(&key.target).is_some_and(|count| {
@@ -380,7 +387,7 @@ impl<R: Run> Executor<R> {
         self.journal
             .append(&open)
             .map_err(|_| StateRefusal::JournalWrite)?;
-        let outcome = self.runner.run(order);
+        let outcome = self.runner.run_noted(order, &|note| self.note(order, note));
         // The action ran; a lost done record only means a repeat runs it again after a crash, which every
         // action allows, so the result still goes back.
         let written = self.finish(order.nonce(), &key, &outcome, now_ms);
@@ -388,6 +395,14 @@ impl<R: Run> Executor<R> {
             written.map_err(|_| StateRefusal::JournalWrite)?;
         }
         Ok(reply(&key, outcome, Source::Ran))
+    }
+
+    /// Journals the note of an order that is running.
+    fn note(&self, order: &VerifiedOrder, note: &serde_json::Value) -> Result<(), String> {
+        let key = DoneKey { operation: order.operation().clone(), action: order.action(), target: order.target().clone() };
+        self.journal
+            .append(&Record::Note { nonce: order.nonce(), key, note: note.clone() })
+            .map_err(|error| error.to_string())
     }
 
     fn finished(&self, key: &DoneKey) -> Option<Finished> {
@@ -960,6 +975,62 @@ mod tests {
             *seen.lock().expect("inputs lock"),
             vec![serde_json::json!({"path": "/etc/example", "mode": "0644"})]
         );
+    }
+
+    /// One run's Operation and the note it found.
+    type Noted = (String, Option<serde_json::Value>);
+
+    /// Records each run's Operation and the note it found, and journals a note when it found none.
+    #[derive(Debug, Default)]
+    struct Noting(Arc<std::sync::Mutex<Vec<Noted>>>);
+
+    impl Run for Noting {
+        fn run(&self, _order: &VerifiedOrder) -> Outcome {
+            Outcome::Done
+        }
+        fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+            let operation = order.operation().to_string();
+            self.0.lock().expect("notes lock").push((operation.clone(), order.note().cloned()));
+            if order.note().is_none() {
+                note(&serde_json::json!({"operation": operation})).expect("the note is journaled");
+            }
+            Outcome::Done
+        }
+    }
+
+    #[test]
+    fn each_operation_reference_keeps_its_own_note_through_a_crash_and_a_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("j");
+        // References that a mapping of `:` to `-` would have merged, and `_` and `.` that a file name could not hold.
+        let operations = ["3730:rotate_worker.a", "3730:rotate:api", "3730:rotate-api"];
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let (executor, _) = Executor::start(&path, Noting(Arc::clone(&seen)), || NOW, |_| {}).expect("start");
+            for (nonce, operation) in [N1, N2, N3].into_iter().zip(operations) {
+                executor.handle(&order(nonce, operation), NOW).expect("runs");
+            }
+        }
+        // A crash after each note and before each done record: the journal keeps the open records and their notes.
+        let journal = std::fs::read_to_string(&path).expect("journal");
+        let crashed: Vec<&str> = journal.lines().filter(|line| !line.contains(r#""record":"done""#)).collect();
+        assert_eq!(crashed.iter().filter(|line| line.contains(r#""record":"note""#)).count(), 3);
+        // A compaction keeps every note with its open order.
+        let records: Vec<Record> = crashed.iter().filter(|line| !line.is_empty()).map(|line| serde_json::from_str(line).expect("a record")).collect();
+        let compacted = Live::from_records(Live::from_records(records).records());
+        let lines: Vec<String> = compacted.records().iter().map(|record| serde_json::to_string(record).expect("json")).collect();
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("journal");
+        seen.lock().expect("notes lock").clear();
+        let (_, recovered) = Executor::start(&path, Noting(Arc::clone(&seen)), || NOW + 1000, |_| {}).expect("recover");
+        assert_eq!(recovered.len(), 3);
+        let mut found = seen.lock().expect("notes lock").clone();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expected: Vec<Noted> = operations
+            .iter()
+            .map(|operation| ((*operation).to_owned(), Some(serde_json::json!({"operation": operation}))))
+            .collect();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(found, expected, "each recovered order reads its own note, and no other");
     }
 
     #[test]

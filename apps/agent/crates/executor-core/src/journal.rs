@@ -111,6 +111,8 @@ pub struct Unfinished {
     pub power_check: PowerCheck,
     /// The order's typed input.
     pub input: serde_json::Value,
+    /// The note its action wrote before it changed its resource, if it wrote one.
+    pub note: Option<serde_json::Value>,
 }
 
 /// One journal line.
@@ -143,6 +145,17 @@ pub enum Record {
         key: DoneKey,
         /// The order's expiry, in Unix milliseconds.
         expires_ms: u64,
+    },
+    /// Written by an open order's action before it changes its resource, so a repeat of the order reads what the action
+    /// found. Only the order's `done` record ends it.
+    Note {
+        /// The order's nonce.
+        nonce: Nonce,
+        /// The done record's key.
+        #[serde(flatten)]
+        key: DoneKey,
+        /// What the action recorded.
+        note: serde_json::Value,
     },
     /// Written after the action ran.
     Done {
@@ -182,6 +195,7 @@ impl Default for Compaction {
 pub struct Live {
     nonces: HashMap<Nonce, (DoneKey, u64)>,
     open: HashMap<Nonce, (PowerCheck, serde_json::Value)>,
+    notes: HashMap<Nonce, (DoneKey, serde_json::Value)>,
     done: HashMap<DoneKey, (Nonce, Outcome, u64)>,
 }
 
@@ -215,6 +229,11 @@ impl Live {
             } => {
                 self.nonces.insert(*nonce, (key.clone(), *expires_ms));
             }
+            Record::Note { nonce, key, note } => {
+                if self.open.contains_key(nonce) {
+                    self.notes.insert(*nonce, (key.clone(), note.clone()));
+                }
+            }
             Record::Done {
                 nonce,
                 key,
@@ -222,6 +241,7 @@ impl Live {
                 at_ms,
             } => {
                 self.open.remove(nonce);
+                self.notes.remove(nonce);
                 if outcome.ends_operation(key.action) {
                     self.done.insert(key.clone(), (*nonce, outcome.clone(), *at_ms));
                 }
@@ -240,6 +260,7 @@ impl Live {
                 .is_some_and(|(key, _)| !done.contains_key(key))
         });
         let open = &self.open;
+        self.notes.retain(|nonce, _| open.contains_key(nonce));
         self.nonces
             .retain(|nonce, (_, expires_ms)| *expires_ms > now_ms || open.contains_key(nonce));
         self.done
@@ -257,6 +278,7 @@ impl Live {
                     key: key.clone(),
                     power_check: *power_check,
                     input: input.clone(),
+                    note: self.notes.get(nonce).map(|(_, note)| note.clone()),
                 })
             })
             .filter(|open| !self.done.contains_key(&open.key))
@@ -328,6 +350,14 @@ impl Live {
             })
             .collect();
         records.sort_by_key(|record| matches!(record, Record::Seen { .. }));
+        // Each note follows the open records, so a compacted journal still hands it to its order's repeat.
+        let mut notes: Vec<(&Nonce, &(DoneKey, serde_json::Value))> = self.notes.iter().collect();
+        notes.sort_by_key(|(nonce, _)| **nonce);
+        let notes = notes
+            .into_iter()
+            .map(|(nonce, (key, note))| Record::Note { nonce: *nonce, key: key.clone(), note: note.clone() });
+        let seen = records.iter().position(|record| matches!(record, Record::Seen { .. })).unwrap_or(records.len());
+        records.splice(seen..seen, notes);
         records.extend(
             self.done
                 .iter()
@@ -990,7 +1020,7 @@ mod tests {
         live.prune(NOW + 1);
         assert_eq!(
             live.unfinished(),
-            vec![Unfinished { nonce: nonce(2), key: key("op-2"), power_check: PowerCheck::NoWeb, input: serde_json::Value::Null }]
+            vec![Unfinished { nonce: nonce(2), key: key("op-2"), power_check: PowerCheck::NoWeb, input: serde_json::Value::Null, note: None }]
         );
     }
 }

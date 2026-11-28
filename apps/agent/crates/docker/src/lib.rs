@@ -4,8 +4,8 @@
 //! - [`container_ensure`] (`docker.container.ensure`): one existing container, running, stopped or absent.
 //! - [`container_restart`] (`docker.container.restart`): one restart of one container, at most once per order.
 //!
-//! The Gateway sends every container name. The socket is the Docker default unless the input names another one. The
-//! executor gives the folder of the restart records ([`Attempts`]), so this crate holds no path of its own.
+//! The Gateway sends every container name. The socket is the Docker default unless the input names another one. A
+//! restart's record lives in the executor's journal, which hands it to the primitive, so this crate holds no other path.
 
 mod api;
 mod container;
@@ -14,7 +14,7 @@ mod container;
 mod tests;
 
 pub use api::NodeSystem;
-pub use container::{container_ensure, container_restart, Attempts, Restart};
+pub use container::{container_ensure, container_restart, Restart};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]
