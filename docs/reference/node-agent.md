@@ -36,9 +36,9 @@ Recent agent versions changed the executor as follows. This tree builds agent `0
 
 Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.ensure` to the [incus family](/reference/executor#the-incus-family) on app-dev. They speak the Incus API over its socket.
 
-Agent `0.43.0` is built but not pinned yet.
+The next pinned agent adds the following.
 
-- **Trust rotation:** Agent `0.43.0` makes `ca.trust.ensure` converge the subject-hash link of a source rotated under the same name, and repair matching bytes without their hash link ([the host family](/reference/executor#the-host-family)).
+- **Trust rotation:** `ca.trust.ensure` converges the subject-hash entry of a source rotated under the same name, and repairs matching bytes without a reachable entry ([the host family](/reference/executor#the-host-family)).
 
 The pinned executor has the host catalogue primitives `config.apply`, `file.ensure` (with a host-side `source_path`), `dotenv.ensure`, `posix.acl.ensure`, `ca.trust.ensure`, `systemd.unit.ensure` and `http.probe`.
 

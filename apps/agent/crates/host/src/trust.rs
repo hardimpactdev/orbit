@@ -28,10 +28,10 @@ enum Input {
 const BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 /// Places or removes the certificate and verifies the effect with `openssl verify`. For `present`, after a change or a
-/// failed read-back it runs `update-ca-certificates --fresh`, the system's rebuild of the bundle and the hash folder from
-/// its configured sources, and counts as converged when the bundle (`-CAfile`) and the folder lookup (`-CApath`) both trust
-/// the named source. For `absent`, after a change it runs the plain updater and checks that the bundle no longer trusts the
-/// certificate. Answers `1` on a change or repair and `0` on a repeat.
+/// failed read-back it runs the plain `update-ca-certificates`, and `openssl rehash` of the hash folder when the read-back
+/// still fails. It counts as converged when the bundle (`-CAfile`) and the folder lookup (`-CApath`) both trust the named
+/// source and no hash entry resolves to it under another subject's hash. For `absent`, after a change it runs the plain
+/// updater and checks that the bundle does not trust the certificate. Answers `1` on a change or repair and `0` on a repeat.
 ///
 /// # Errors
 ///
@@ -92,14 +92,20 @@ fn converge(system: &impl System, input: &Input, dest: &std::path::Path, candida
         Input::Present { owner, .. } => {
             let ids = owner.ids(system, "trust.ensure_failed")?;
             let source = dest.to_string_lossy().into_owned();
-            // Trusted by the bundle and by openssl's own folder lookup, whichever file there supplies the certificate.
-            let held = || Ok::<bool, Failure>(trusted()? && verify(&["-no-CAfile", "-no-CAstore", "-CApath", &folder], &source)?);
+            // Trusted by the bundle and by openssl's own folder lookup, whichever file there supplies the certificate, and no
+            // hash entry that resolves to the source under another subject's hash: the read-back only reads.
+            let current = || hash_entries_current(std::path::Path::new(&folder), dest, &hash).map_err(|error| failed(error.to_string()));
+            let held = || Ok::<bool, Failure>(trusted()? && verify(&["-no-CAfile", "-no-CAstore", "-CApath", &folder], &source)? && current()?);
             let changed = fs::ensure(dest, bytes, ids).map_err(|error| failed(error.to_string()))?;
             if !changed && held()? {
                 return Ok(0);
             }
-            // The system's own rebuild of the links from its configured sources: no link is chosen or removed here.
-            update(&["/usr/sbin/update-ca-certificates", "--fresh"])?;
+            // The plain updater, as main and Swamp run it on every root install, then at most one rehash of the hash entries
+            // alone when the read-back still fails: openssl recalculates every `XXXXXXXX.N` and leaves links of other names.
+            update(&["/usr/sbin/update-ca-certificates"])?;
+            if !held()? {
+                update(&["/usr/bin/openssl", "rehash", &folder])?;
+            }
             if !held()? {
                 return Err(unconverged("the update left the certificate untrusted by the bundle or the hash folder"));
             }
@@ -125,6 +131,26 @@ fn converge(system: &impl System, input: &Input, dest: &std::path::Path, candida
             Ok(1)
         }
     }
+}
+
+/// Whether every hash entry `XXXXXXXX.N` in `folder` that resolves to `dest` carries `hash`, the source's subject hash: an
+/// entry left from a replaced root under the same name holds the source under its old subject's hash.
+fn hash_entries_current(folder: &std::path::Path, dest: &std::path::Path, hash: &str) -> std::io::Result<bool> {
+    let dest = std::fs::canonicalize(dest)?;
+    let entries = match std::fs::read_dir(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        entries => entries?,
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+        let Some((prefix, index)) = name.split_once('.') else { continue };
+        let hashed = prefix.len() == 8 && prefix.chars().all(|c| c.is_ascii_hexdigit()) && !index.is_empty() && index.chars().all(|c| c.is_ascii_digit());
+        if hashed && prefix != hash && std::fs::canonicalize(&path).is_ok_and(|target| target == dest) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The base64 body of `bytes` when they are exactly one PEM certificate block, with nothing but blank space around it.

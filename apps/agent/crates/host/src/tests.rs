@@ -114,6 +114,10 @@ impl System for Fake {
                 }
             }
             Some(&"/usr/bin/openssl") => {
+                if words.get(1) == Some(&"rehash") {
+                    rehash(Path::new(words[2]));
+                    return Ok(String::new());
+                }
                 let file = words.last().expect("a file");
                 let file = if file.starts_with(&*self.root().to_string_lossy()) { Path::new(file).to_path_buf() } else { self.path(file) };
                 // `verify -CAfile <bundle> <file>`: trusted when the bundle holds the file's certificate.
@@ -137,23 +141,12 @@ impl System for Fake {
                 }
             }
             Some(&"/usr/sbin/update-ca-certificates") => {
-                // As the real script: `--fresh` first drops each link into the configured folders and each dangling link.
-                // Then name links `<stem>.pem` for the sources `/etc/ca-certificates.conf` lists and every local one, and
-                // the bundle from them. It rehashes only when a name link was added, as `openssl rehash`: every hash link
-                // goes, then each certificate takes the first free index of its subject hash, a duplicate none.
+                // As the plain script: name links `<stem>.pem` for the sources `/etc/ca-certificates.conf` lists and every
+                // local one, and the bundle from them. Only when it added a name link does it drop dangling links and rehash.
                 let store = self.path("/usr/local/share/ca-certificates");
                 let shared = self.path("/usr/share/ca-certificates");
                 let links = self.path("/etc/ssl/certs");
                 fs::create_dir_all(&links).expect("links");
-                for link in fs::read_dir(&links).expect("links") {
-                    let link = link.expect("link").path();
-                    let Ok(target) = fs::read_link(&link) else { continue };
-                    if words.contains(&"--fresh") && (target.starts_with(&store) || target.starts_with(&shared)) { fs::remove_file(&link).expect("managed link"); }
-                }
-                for link in fs::read_dir(&links).expect("links") {
-                    let link = link.expect("link").path();
-                    if fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()) && fs::metadata(&link).is_err() { fs::remove_file(&link).expect("stale link"); }
-                }
                 let listed = fs::read_to_string(self.path("/etc/ca-certificates.conf")).unwrap_or_default();
                 let mut certs: Vec<_> = listed.lines().filter(|line| !line.is_empty() && !line.starts_with(['#', '!'])).map(|line| shared.join(line)).collect();
                 let mut local: Vec<_> = fs::read_dir(&store).expect("store").map(|cert| cert.expect("cert").path()).collect();
@@ -174,20 +167,11 @@ impl System for Fake {
                     }
                 }
                 if added {
-                    for entry in fs::read_dir(&links).expect("links") {
-                        let path = entry.expect("entry").path();
-                        if is_hash_name(&path.file_name().expect("name").to_string_lossy()) { fs::remove_file(&path).expect("hash link"); }
+                    for link in fs::read_dir(&links).expect("links") {
+                        let link = link.expect("link").path();
+                        if fs::symlink_metadata(&link).is_ok_and(|meta| meta.file_type().is_symlink()) && fs::metadata(&link).is_err() { fs::remove_file(&link).expect("stale link"); }
                     }
-                    let mut pems: Vec<_> = fs::read_dir(&links).expect("links").map(|entry| entry.expect("entry").path()).filter(|path| path.extension().is_some_and(|ext| ext == "pem")).collect();
-                    pems.sort();
-                    let mut seen = Vec::new();
-                    for pem in pems {
-                        let Ok(bytes) = fs::read(&pem) else { continue };
-                        if seen.contains(&squash_pem(&bytes)) { continue; }
-                        seen.push(squash_pem(&bytes));
-                        let hashed = (0..100).map(|index| links.join(format!("{}.{index}", subject_hash(&bytes)))).find(|link| fs::symlink_metadata(link).is_err()).expect("a free index");
-                        std::os::unix::fs::symlink(pem.file_name().expect("name"), &hashed).expect("hash link");
-                    }
+                    rehash(&links);
                 }
                 fs::write(links.join("ca-certificates.crt"), bundle).expect("bundle");
                 Ok(String::new())
@@ -578,7 +562,8 @@ fn trust_ensure_rebuilds_the_bundle_only_on_a_change() {
     assert_eq!(trust_ensure(&fake, &input), Ok(1));
     assert_eq!(trust_ensure(&fake, &json!({"state": "absent", "name": "../x.crt", "certificate": certificate})).expect_err("name").code, "host.input_invalid");
     assert_eq!(trust_ensure(&fake, &json!({"state": "absent", "name": "a-root.crt", "certificate": certificate})), Ok(1));
-    assert!(fs::symlink_metadata(fake.path("/etc/ssl/certs/a-root.pem")).is_err());
+    // The plain updater adds no link here, so it sweeps none: the name link dangles (a known follow-up of `absent`).
+    assert!(fs::metadata(fake.path("/etc/ssl/certs/a-root.pem")).is_err());
     assert_eq!(trust_ensure(&fake, &json!({"state": "absent", "name": "a-root.crt", "certificate": certificate})), Ok(0));
     // Content openssl does not read never goes in place.
     let junk_text = json!({"state": "present", "name": "c.crt", "certificate": fake.put(b"not pem"), "owner": {"user": "u", "group": "g", "mode": "0644"}});
@@ -859,6 +844,25 @@ fn squash_pem(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).split_whitespace().collect::<String>().replace("-----BEGINCERTIFICATE-----", "").replace("-----ENDCERTIFICATE-----", "")
 }
 
+/// `openssl rehash <folder>`: every hash entry goes, then each certificate file other than the bundle takes the first free
+/// index of its subject hash, a duplicate none. Links of other names stay.
+fn rehash(links: &Path) {
+    for entry in fs::read_dir(links).expect("links") {
+        let path = entry.expect("entry").path();
+        if is_hash_name(&path.file_name().expect("name").to_string_lossy()) { fs::remove_file(&path).expect("hash link"); }
+    }
+    let mut files: Vec<_> = fs::read_dir(links).expect("links").map(|entry| entry.expect("entry").path()).filter(|path| path.extension().is_some_and(|ext| ext == "pem")).collect();
+    files.sort();
+    let mut seen = Vec::new();
+    for file in files {
+        let Ok(bytes) = fs::read(&file) else { continue };
+        if seen.contains(&squash_pem(&bytes)) { continue; }
+        seen.push(squash_pem(&bytes));
+        let hashed = (0..100).map(|index| links.join(format!("{}.{index}", subject_hash(&bytes)))).find(|link| fs::symlink_metadata(link).is_err()).expect("a free index");
+        std::os::unix::fs::symlink(file.file_name().expect("name"), &hashed).expect("hash link");
+    }
+}
+
 /// A name `openssl rehash` gives: eight hex digits, a dot and an index.
 fn is_hash_name(name: &str) -> bool {
     name.split_once('.').is_some_and(|(hash, index)| hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()) && !index.is_empty() && index.chars().all(|c| c.is_ascii_digit()))
@@ -919,7 +923,7 @@ fn trust_ensure_repairs_a_matching_source_without_its_hash_link() {
     assert!(hash_link(&fake, b).exists() && fs::symlink_metadata(hash_link(&fake, a)).is_err());
     assert_eq!(trust_ensure(&fake, &input), Ok(0));
     assert_eq!(fs::read_link(hash_link(&fake, other)).expect("hash link"), other_link);
-    assert!(fake.ran.borrow().iter().any(|argv| argv == &strings(&["/usr/sbin/update-ca-certificates", "--fresh"])), "the system's own rebuild");
+    assert!(fake.ran.borrow().iter().any(|argv| argv.get(1).is_some_and(|word| word == "rehash")), "one rehash of the hash entries");
 }
 
 fn pem(body: &str) -> Vec<u8> {
@@ -1073,6 +1077,89 @@ fn trust_ensure_keeps_a_client_alias_through_a_rotation() {
     assert_eq!(links(&fake)["client-root.pem"], fake.path("/opt/client/root.pem"));
     assert!(looked_up(&fake, &b) && !looked_up(&fake, &a) && looked_up(&fake, &client));
     assert_eq!(trust_ensure(&fake, &input), Ok(0));
+}
+
+/// The hash entries that resolve to the source under `bytes`' subject hash.
+fn entries_of(fake: &Fake, source: &str, bytes: &[u8]) -> Vec<String> {
+    let dest = fs::canonicalize(fake.path(source)).expect("source");
+    links(fake).keys().filter(|name| name.starts_with(&format!("{}.", subject_hash(bytes))) && fs::canonicalize(fake.path(&format!("/etc/ssl/certs/{name}"))).is_ok_and(|target| target == dest)).cloned().collect()
+}
+
+#[test]
+fn trust_ensure_drops_the_replaced_roots_hash_entry_both_ways() {
+    // Review finding 1: after A→B and B→A, no hash entry of the replaced root resolves to the source. A is the only root.
+    let (a, b) = (pem("ROOTA"), pem("ROOTB"));
+    let mut fake = trust_store(&[]);
+    let (to_a, to_b) = (present_r(&mut fake, &a), present_r(&mut fake, &b));
+    assert_eq!(trust_ensure(&fake, &to_a), Ok(1));
+    assert_eq!(trust_ensure(&fake, &to_b), Ok(1));
+    assert!(entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &a).is_empty() && !entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &b).is_empty());
+    assert_eq!(trust_ensure(&fake, &to_b), Ok(0));
+    assert_eq!(trust_ensure(&fake, &to_a), Ok(1));
+    assert!(entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &b).is_empty() && !entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &a).is_empty());
+    assert_eq!(trust_ensure(&fake, &to_a), Ok(0));
+    // Another file already supplies B, so the lookup trusts it; the old entry that still resolves to the source is stale.
+    let mut fake = trust_store(&[("mm.crt", &b), ("r.crt", &a)]);
+    fake.write("/usr/local/share/ca-certificates/r.crt", &b);
+    fs::set_permissions(fake.path("/usr/local/share/ca-certificates/r.crt"), fs::Permissions::from_mode(0o644)).expect("mode");
+    assert!(!entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &a).is_empty());
+    let to_b = present_r(&mut fake, &b);
+    assert_eq!(trust_ensure(&fake, &to_b), Ok(1), "a stale entry is a repair");
+    assert!(entries_of(&fake, "/usr/local/share/ca-certificates/r.crt", &a).is_empty());
+    assert_eq!(trust_ensure(&fake, &to_b), Ok(0));
+}
+
+/// A group the test's user belongs to besides its primary one, so a test can change a file's group without root.
+fn other_group() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("Groups:"))?;
+    line.split_whitespace().skip(1).filter_map(|gid| gid.parse().ok()).find(|gid| *gid != me().1)
+}
+
+/// Runs first placement, replace, repair, mode drift, bundle drift and owner drift, and checks `alias` after each.
+fn alias_survives(alias: &str, target: &Path, fake: &mut Fake) {
+    let link = fake.path(&format!("/etc/ssl/certs/{alias}"));
+    std::os::unix::fs::symlink(target, &link).expect("alias");
+    let held = |fake: &Fake, step: &str| assert_eq!(fs::read_link(fake.path(&format!("/etc/ssl/certs/{alias}"))).ok().as_deref(), Some(target), "{alias} after {step}");
+    let (a, b) = (pem("ROOTA"), pem("ROOTB"));
+    let (to_a, to_b) = (present_r(fake, &a), present_r(fake, &b));
+    let source = fake.path("/usr/local/share/ca-certificates/r.crt");
+    assert_eq!(trust_ensure(fake, &to_a), Ok(1));
+    held(fake, "first placement");
+    assert_eq!(trust_ensure(fake, &to_b), Ok(1));
+    held(fake, "replace");
+    fs::remove_file(fake.path(&format!("/etc/ssl/certs/{}.0", subject_hash(&b)))).expect("hash entry");
+    assert_eq!(trust_ensure(fake, &to_b), Ok(1));
+    held(fake, "repair");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).expect("mode");
+    assert_eq!(trust_ensure(fake, &to_b), Ok(1));
+    held(fake, "mode drift");
+    fs::write(fake.path("/etc/ssl/certs/ca-certificates.crt"), b"").expect("bundle");
+    assert_eq!(trust_ensure(fake, &to_b), Ok(1));
+    held(fake, "bundle drift");
+    if let Some(gid) = other_group() {
+        std::os::unix::fs::chown(&source, None, Some(gid)).expect("group");
+        assert_eq!(trust_ensure(fake, &to_b), Ok(1));
+        held(fake, "owner drift");
+    }
+    assert_eq!(trust_ensure(fake, &to_b), Ok(0));
+    held(fake, "a repeat");
+}
+
+#[test]
+fn trust_ensure_keeps_an_alias_to_an_unrelated_source() {
+    // Review finding 4: a link of another name straight to an unrelated `.crt`.
+    let mut fake = trust_store(&[("u.crt", &pem("UNRELATED"))]);
+    let target = fake.path("/usr/local/share/ca-certificates/u.crt");
+    alias_survives("u-alias.pem", &target, &mut fake);
+    assert!(looked_up(&fake, &pem("UNRELATED")));
+}
+
+#[test]
+fn trust_ensure_keeps_an_alias_through_a_name_link() {
+    // Review finding 4: a link of another name through the source's own `.pem`, in place before the first placement.
+    let mut fake = trust_store(&[("u.crt", &pem("UNRELATED"))]);
+    alias_survives("r-alias.pem", Path::new("r.pem"), &mut fake);
 }
 
 #[test]
