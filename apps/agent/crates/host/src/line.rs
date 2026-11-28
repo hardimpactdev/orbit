@@ -37,6 +37,7 @@ thread_local! {
 }
 
 /// `EIO` when a test made `step` fail; nothing outside the tests.
+#[cfg_attr(not(test), expect(clippy::unnecessary_wraps, reason = "the tests make a read step fail through it"))]
 fn fault(step: Step) -> std::io::Result<()> {
     #[cfg(test)]
     if FAULT.with(|fault| fault.get() == Some(step)) {
