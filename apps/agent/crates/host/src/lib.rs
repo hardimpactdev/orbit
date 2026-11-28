@@ -3,7 +3,10 @@
 //!
 //! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence.
 //! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, read only.
+//! - [`session_issue`], [`project_ensure`], [`pairing_issue`] (`conn.session.issue`, `conn.project.ensure`,
+//!   `conn.pairing.issue`): one session, one project and one pairing link of a Conn Server.
 //! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS.
+//! - [`account_ensure`] (`account.ensure`): one local user account and its primary group, or their absence.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
@@ -16,7 +19,9 @@
 //! checked by its SHA-256.
 
 mod account;
+mod account_ensure;
 mod acl;
+mod conn;
 mod config;
 mod dotenv;
 mod file;
@@ -28,7 +33,11 @@ mod trust;
 mod unit;
 
 #[cfg(test)]
+mod conn_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod account_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,7 +48,9 @@ use regex::Regex;
 use serde::Deserialize;
 
 pub use account::{account_read, Account};
+pub use account_ensure::account_ensure;
 pub use acl::{acl_ensure, Acl};
+pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
@@ -49,6 +60,8 @@ pub use trust::trust_ensure;
 pub use unit::unit_ensure;
 
 const TIMEOUT: &str = "/usr/bin/timeout";
+/// The only variable a change command's environment holds.
+const CLEAN_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// A user or group name.
 pub(crate) static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z_][a-z0-9_-]{0,31}$").expect("a valid pattern"));
@@ -89,6 +102,43 @@ pub trait System {
     ///
     /// A message when the command cannot start.
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String>;
+
+    /// Runs a command that changes the host, with a time limit and a clean environment that holds only a fixed `PATH`, and
+    /// returns its standard output.
+    ///
+    /// # Errors
+    ///
+    /// The command's standard error when it fails or cannot start.
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String>;
+
+    /// Runs a command with a time limit, an empty environment and `stdin` on its standard input, and returns how it exited.
+    ///
+    /// # Errors
+    ///
+    /// A message when the command cannot start.
+    fn exec(&self, seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        use std::io::Write as _;
+        let mut child = Command::new(TIMEOUT)
+            .arg(seconds.to_string())
+            .args(argv)
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        if let Some(mut input) = child.stdin.take() {
+            // A command that exits before it reads its input is judged by its exit, not by the broken pipe.
+            let _ = input.write_all(stdin.unwrap_or_default());
+        }
+        let output = child.wait_with_output().map_err(|error| error.to_string())?;
+        Ok(Exit { code: output.status.code(), stdout: output.stdout, stderr: output.stderr })
+    }
+
+    /// The owner a Conn Server binary and every folder above it must have: root on a Node.
+    fn binary_owner(&self) -> u32 {
+        0
+    }
 
     /// A user's id by name.
     ///
@@ -187,6 +237,15 @@ impl System for NodeSystem {
         }
     }
 
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        let output = Command::new(TIMEOUT).arg(seconds.to_string()).args(argv).env_clear().env("PATH", CLEAN_PATH).output().map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
+
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
         let output = Command::new(TIMEOUT).arg(seconds.to_string()).args(argv).output().map_err(|error| error.to_string())?;
         Ok((output.status.code(), output.stdout))
@@ -195,6 +254,17 @@ impl System for NodeSystem {
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         std::fs::read(self.blobs.join(sha256)).map_err(|error| error.to_string())
     }
+}
+
+/// How a command run by [`System::exec`] ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exit {
+    /// The exit code, `None` when a signal ended it.
+    pub code: Option<i32>,
+    /// Its standard output.
+    pub stdout: Vec<u8>,
+    /// Its standard error.
+    pub stderr: Vec<u8>,
 }
 
 /// A blob reference in an order: `{"blob": {"sha256": "…"}}`.
