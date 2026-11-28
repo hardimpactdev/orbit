@@ -31,9 +31,9 @@ final readonly class NodeExecutorInput
      * (`app-prod` gets `power` when ADR 0265 brings sleep to production). A VPN Node places the private DNS records (`dns`). `process`
      * (Process start and stop, Node-timer enable) is on app-dev only; app-prod joins in a later rollout. `host` holds the host-resource
      * primitives (files, dotenv keys, access lists, trust, units, configuration sets, HTTP probes) that the Route flows compose
-     * (ADR 0271, Actions that predate the rule), so it goes where Route steps run: app-dev and vpn. `incus` holds the Incus primitives (one instance) and goes where Incus holds
-     * the instances: app-dev. `docker` holds the Docker primitives (one container) and goes where Processes run as host Docker
-     * containers: app-dev.
+     * (ADR 0271, Actions that predate the rule), so it goes where Route steps run: app-dev and vpn. `incus` holds the Incus primitives (instances, network
+     * ACLs, instance devices, storage volumes) and goes where Incus holds the instances: app-dev. `docker` holds the Docker primitives (one container) and goes where
+     * Processes run as host Docker containers: app-dev.
      *
      * @var array<string, list<string>>
      */

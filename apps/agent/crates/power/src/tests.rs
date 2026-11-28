@@ -320,6 +320,9 @@ impl orbit_executor_core::executor::Run for Runner {
             | orbit_executor_core::action::Action::FileRead
             | orbit_executor_core::action::Action::AccountRead
             | orbit_executor_core::action::Action::IncusInstanceEnsure
+            | orbit_executor_core::action::Action::IncusAclEnsure
+            | orbit_executor_core::action::Action::IncusDeviceEnsure
+            | orbit_executor_core::action::Action::IncusVolumeEnsure
             | orbit_executor_core::action::Action::DockerContainerEnsure
             | orbit_executor_core::action::Action::DockerContainerRestart => {
                 panic!("power actions only")

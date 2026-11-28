@@ -162,7 +162,7 @@ impl Run for Families {
             Action::FileEnsure | Action::DotenvEnsure | Action::PosixAclEnsure | Action::CaTrustEnsure | Action::SystemdUnitEnsure
             | Action::ConfigApply | Action::HttpProbe => host(order),
             Action::FileRead | Action::AccountRead => host_read(order),
-            Action::IncusInstanceEnsure => incus(order),
+            Action::IncusInstanceEnsure | Action::IncusAclEnsure | Action::IncusDeviceEnsure | Action::IncusVolumeEnsure => incus(order),
             Action::DockerContainerEnsure | Action::DockerContainerRestart => docker(order, &|_| Err("no journal".to_owned())),
             Action::InstanceDestroy => self.destroy(order),
             Action::InstanceWorkRead => work_read(order),
@@ -395,10 +395,16 @@ fn host(order: &VerifiedOrder) -> Outcome {
     )
 }
 
-/// The incus family (ADR 0271 N3): one Incus instance per order through the Incus API, every name from the input. A failure's
-/// code goes to the Gateway, its detail only to the log.
+/// The incus family (ADR 0271 N3): one Incus resource per order through the Incus API, every name from the input. A
+/// failure's code goes to the Gateway, its detail only to the log.
 fn incus(order: &VerifiedOrder) -> Outcome {
-    orbit_executor_incus::instance_ensure(order.input()).map_or_else(
+    let primitive: fn(&serde_json::Value) -> Result<u32, orbit_executor_incus::Failure> = match order.action() {
+        Action::IncusAclEnsure => orbit_executor_incus::acl_ensure,
+        Action::IncusDeviceEnsure => orbit_executor_incus::device_ensure,
+        Action::IncusVolumeEnsure => orbit_executor_incus::volume_ensure,
+        _ => orbit_executor_incus::instance_ensure,
+    };
+    primitive(order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
             Outcome::failed(failure.code)
