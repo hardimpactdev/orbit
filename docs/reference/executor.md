@@ -376,7 +376,7 @@ It reads both back and answers `applied` with the number of the two that changed
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one resource, the host name of one machine. Its only fixed path is `/etc/hostname`, part of every Linux host, and it holds no Orbit name. The Gateway sends the name. It is desired state with a read-back. Its input is one typed name, never a command. It acts on the machine the executor runs on; the name inside an Incus instance, which `instance.start` and `instance.names` set today, needs the instance's own executor or a later Incus-side input, which the Instance rewrite settles.
 
-An executor reports `hostname.ensure` in its actions from the agent release after 0.41.0, so the Gateway admits a flow that uses it only on Nodes that report it. No flow sends it yet.
+An executor reports `hostname.ensure` in its actions from agent 0.42.0, so the Gateway admits a flow that uses it only on Nodes that report it. No flow sends it yet.
 
 #### The Conn Server primitives
 
@@ -549,7 +549,7 @@ Deviation from main, for safety: a file with a PEM block openssl cannot read (en
 
 ### The git family
 
-The `git` family (`crates/git`, agent 0.41.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree or one ref on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` reads only, outside the journal, and the three others are receipt-fenced like the actions they replace.
+The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree or one ref on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` reads only, outside the journal, and the three others are receipt-fenced like the actions they replace.
 
 | Action | Input | Answer |
 | --- | --- | --- |
@@ -611,7 +611,7 @@ Git's askpass is the fixed `/usr/bin/printenv`, and the answers sit in two envir
 
 Git refuses a repository that the executor's user does not own (`safe.directory`), and the family never relaxes that, so a repository or work tree it acts on belongs to root. A work tree inside an Incus instance is not covered yet. The bundle transfer covered is the import of a bundle file that is already on the Node.
 
-An executor reports the git actions from agent 0.41.0, and the Gateway enables the family on app-dev Nodes from that version (`NodeExecutorInput::FamilySince`).
+An executor reports the git actions from agent 0.41.0; the Gateway enables the family on app-dev Nodes from agent 0.42.0, the first pinned delivery that carries it (`NodeExecutorInput::FamilySince`).
 
 ### The incus family
 
