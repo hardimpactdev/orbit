@@ -222,7 +222,7 @@ The Gateway unseals the sessions without using a vault and records `route_public
 
 ### instance.destroy
 
-The engine accepts `--force` for one container clone in development. The clone cannot be the default and must have a saved Incus identity. The plan cannot require database or Valkey cleanup, Process or Schedule teardown, custom teardown, a CI hold release, or waiting for a create or completion. The Node must advertise `instance.destroy`, independently of `instance.create`. Other removals keep their full Swamp workflow.
+The engine accepts `--force` for one container clone in development. The clone cannot be the default and must have a saved Incus identity. The plan cannot require database or Valkey cleanup, Process or Schedule teardown, custom teardown, a CI hold release, or waiting for a create or completion. The Node must report every catalogue primitive the removal composes, and each feature it needs of them (below), independently of `instance.create`. Other removals keep their full Swamp workflow.
 
 A clone that owns private Routes withdraws them first, when the admission rendered each Node's whole state without them (`route_engine`) and captured the files it replaces (`route_guards`, as `route.destroy`'s admission does). LAN rules, the Ingress edge, and a PHP version whose shared pool empties stay on Swamp, as does a Node that lacks one of the host primitives. The withdrawal runs [route.destroy](#routedestroy)'s steps and guards, composed by the same `RouteWithdrawalSteps`, without the DNS grace (a destroyed name has no new target):
 
@@ -232,19 +232,47 @@ A clone that owns private Routes withdraws them first, when the admission render
 3. `caddyread-<node>`, `poolread-<node>-<k>`, `guard-<node>`, `caddyunlink-<node>`, `withdraw-<node>`, `poll-<node>`, `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`, `sibling-<node>`: the sites, pools and leaves leave the clone's Node, then another Route on the Node must still answer.
 4. `release`: The Gateway records `route_withdrawn_at` on the removal and frees the Route Nodes, as the Swamp run's release step does.
 
-Every Route must be served by the clone's own Node. The removal holds every Node whose files it replaces alone, DNS Nodes included, until `release` frees them. A removal promoted after waiting runs on Swamp. Only a serving Node with an active `app-dev` role and DNS Nodes with an active `vpn` role run here. A retry of a removal that already withdrew its Routes runs `remove` alone.
+Every Route must be served by the clone's own Node. The removal holds every Node whose files it replaces alone, DNS Nodes included, until `release` frees them. A removal promoted after waiting runs on Swamp. Only a serving Node with an active `app-dev` role and DNS Nodes with an active `vpn` role run here. A retry of a removal that already withdrew its Routes runs the container's removal alone.
 
-A failed withdrawal step, any of the steps above but `release`, fails as `route.withdrawal_failed` at `Withdraw the Route` before `remove` runs. Its `withdrawal_error_code` is main's code for the same work (`RouteWithdrawalSteps::mainCode`): `dns.check_failed`, `dns.restart_failed` or `dns.write_failed` for the DNS files, `route.pool_failed` for the pools, `route.withdraw_unverified` for the Caddy read-back, `caddy.publish_busy`, `route.publish_lock_invalid` or `route.publish_lock_failed` for the publication lock, and `route.withdraw_failed` for the other site steps. The journal keeps the primitive's code, and a guard conflict stays `owned_revision_conflict`. Any failed `pools-<node>` runs `caddyback`, which restores the Caddyfile captured at admission, as on main.
+A failed withdrawal step, any of the steps above but `release`, fails as `route.withdrawal_failed` at `Withdraw the Route` before the container's removal starts. Its `withdrawal_error_code` is main's code for the same work (`RouteWithdrawalSteps::mainCode`): `dns.check_failed`, `dns.restart_failed` or `dns.write_failed` for the DNS files, `route.pool_failed` for the pools, `route.withdraw_unverified` for the Caddy read-back, `caddy.publish_busy`, `route.publish_lock_invalid` or `route.publish_lock_failed` for the publication lock, and `route.withdraw_failed` for the other site steps. The journal keeps the primitive's code, and a guard conflict stays `owned_revision_conflict`. Any failed `pools-<node>` runs `caddyback`, which restores the Caddyfile captured at admission, as on main.
 
-An Operation bound before this release never sends its `dns-<node>` or `withdraw-<node>` step again. While such a step is pending or sent, the engine fails it first, before a receipt, deadline or retry can settle or resend it. It ends `route.withdrawal_failed`, `remove` never unlocks, and the Route stays, so the destroy runs again on the composed steps. A step that already ended keeps its outcome, and a published `remove` decides the Operation as on main.
+An Operation bound before this release never sends its `dns-<node>` or `withdraw-<node>` step again. While such a step is pending or sent, the engine fails it first, before a receipt, deadline or retry can settle or resend it. It ends `route.withdrawal_failed`, and the Route stays, so the destroy runs again on the composed steps. A step that already ended keeps its outcome.
 
-The Gateway binds the `remove` step and takes the Instance's Operation lock in the same transaction, before publishing the start. The executor takes the same target lock it uses for sleep and wake, force-stops and removes the saved clone, and discards both engines' freeze artifacts. The existing removal projection deletes the records only after the Node confirms the removal.
+The container's removal composes catalogue primitives on the clone's Node, in main's order:
+
+| Steps | Primitive | Work |
+| --- | --- | --- |
+| `read` | `incus.instance.read` with `expanded` | The container's status, type, `ephemeral` and expanded disks; a fresh read, no journal |
+| `check` | Gateway | Refuses an instance that is not a container on the admitted pool, or a custom volume that a profile attaches |
+| `stop` | `incus.instance.ensure` `stopped` with `force` | Only when the container is there and not `Stopped`, a `Frozen` one included; an ephemeral one goes with the delete |
+| `detach-0`…`detach-3` | `incus.device.ensure` absent | Each of the container's own custom-volume disks, such as `inner-pool` |
+| `delete` | `incus.instance.ensure` absent | The container with its snapshots; `force` for an ephemeral one |
+| `volumes`, `rules` | `incus.volume.list`, `ufw.rule.list` | The pool's volumes, and the rules under `orbit:instance-<id>-` |
+| `plan` | Gateway | Refuses a rule the list answers `unaddressable`, and a list longer than its slots |
+| `acl`, `inner`, `spare-0`…`spare-3`, `rule-0`…`rule-15` | `incus.acl.ensure`, `incus.volume.ensure` with `with_snapshots`, `ufw.ensure_rule` | The ACL in `default`; the inner volume, its builder and spares by main's names; each listed rule, sent back with `ensure: absent` |
+| `relist`, `verify` | `incus.volume.list`, Gateway | Refuses the container's volume or an owned custom volume that is still listed |
+| `discard` | `discard` with `legacy` | Both engines' freeze state, under the Instance's own target lock |
+| `file-*` | `file.ensure` absent, `recursive` | The mail folder, the mirror and its seed staging, the task base scratch, the hibernation files, and the executor's emptied freeze-state folder |
+
+The lists are known only at run time, so their deletions are bound slots that `needed` skips. Admission requires `incus.instance.read_expanded`, `incus.instance.stop_frozen`, `incus.device.ensure_fenced`, `incus.acl.ensure_fenced`, `ufw.ensure_rule_tuple`, `ufw.ensure_rule_fenced`, `discard.fenced` and `discard.legacy`, and for an inner volume also `incus.volume.ensure_fenced` and `incus.volume.absent_snapshots`. A failed `stop` answers `Stop the container`; any other failed step answers `Delete the container`. Both answer `instance.removal_incomplete`, as main's codes did.
+
+Known differences from main:
+
+- `instance.removal_dataset_taken` no longer occurs. Incus 7.0.2 deletes an instance or a volume whose dataset is missing, so main's dataset repair is gone; a refused delete answers `instance.removal_incomplete`.
+- `error.detail` is diagnostic text. The primitives log their detail on the Node, so a failed step usually answers the fixed sentence with `stderr_recorded: false`. The code and the failed step are main's.
+- A rule under the Instance's prefix in a shape `ufw.ensure_rule` cannot address refuses the removal at `plan`, where main deleted it by its text.
+- In legacy mode, `discard` can store `instance.restore_readers_busy` after the helper already discarded its state. The step fails, and a retry discards again: the helper's discard and the executor's are both repeatable.
+- A cancel stops the removal at the next step boundary, after each published order's receipt.
+
+An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. While it is pending or sent, the engine fails it as `instance.removal_incomplete` at `Delete the container` before any receipt, deadline or retry settles or resends it (`Engine::retire`). The Instance stays removing, and the retry runs the composed steps, which find absent what the earlier order already removed.
+
+The Gateway binds the steps and takes the Instance's Operation lock in the same transaction, before publishing the start. The existing removal projection deletes the records only after every step succeeds.
 
 The removal can still be cancelled during order preparation, deadline scheduling, and setup of the Node's order consumer. After setup and just before publishing, the Gateway checks cancellation and records the first order's signed expiry under the same Operation lock. From then on, a lost order acknowledgement, cancellation, expiry, or order refusal cannot release the Instance lock: none proves that the Node did not act.
 
 The Gateway resends the same step with a fresh nonce only within the Node journal's guaranteed replay window. A repeat must expire by the first order's expiry minus the Node's 10-second acceptance window plus 24 hours of journal retention. After that, the Operation stops issuing orders and stays fenced pending a matching terminal receipt or authoritative recovery. An absent record after compaction does not settle the removal.
 
-A terminal receipt, including the original result in a nonce replay, must match the Node, Operation step ID, action and target. A terminal failure keeps the removal intent for the existing retry rules and exposes a bounded, redacted diagnostic in `error.detail`. If no complete line fits in the tail, the error records that the diagnostic was omitted rather than exposing part of a line.
+A terminal receipt, including the original result in a nonce replay, must match the Node, Operation step ID, action and target. A terminal failure keeps the removal intent for the existing retry rules and exposes a bounded, redacted diagnostic in `error.detail` when the receipt carries one. If no complete line fits in the tail, the error records that the diagnostic was omitted rather than exposing part of a line.
 
 ### process.start and process.stop
 
