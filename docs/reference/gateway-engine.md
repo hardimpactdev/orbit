@@ -440,8 +440,9 @@ The git family's rules give accepted differences from `instance.work_read`, name
 - G5: a refused configuration key, a global ignore or attributes file, `safe.directory` and a split index.
 - G7: a symbolic ref under `refs/heads/` or at `refs/stash`.
 - G9: an `incus.instance.read` that fails on a snapshot read.
+- The default's index: main reads the default's refs and stash log without `git status`, and the composition reads its work tree. A default whose index Git cannot read leaves `baseline: none`.
 
-Two known limits stay. `head` can differ for branch names that decode alike or share a tag's short name, and a shown name is cut at 200 characters. A copy whose branches and stash labels pass the full read's 48 KiB bound reads `not_a_repository`.
+Two known limits stay. `head` can differ for a branch name that is not UTF-8, which the `counts_only` read cannot answer, and a shown name is cut at 200 characters. A copy whose branches and stash labels pass the full read's 48 KiB bound reads `not_a_repository`.
 
 ### Capability reporting
 

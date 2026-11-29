@@ -668,3 +668,11 @@ it('reads the first five names again without the heads when the answer\'s bound 
     expect($main['modified']['names'])->toHaveCount(5)->and($main['untracked']['names'])->toHaveCount(5)->and($composed)->toBe($main)
         ->and($trees->filter(fn (array $input): bool => isset($input['heads_bound']))->first()['heads_bound'])->toBe(['first' => 0, 'heads' => [], 'stashes' => []]);
 });
+
+it('leaves baseline none for a default whose index Git cannot read, the named difference from main, which reads its refs alone', function (): void {
+    composedCommit($this->folder.'/clone', 'own.txt', "own\n");
+    file_put_contents($this->folder.'/default/.git/index', 'garbage');
+    [$main, $composed] = composedBoth($this->clone);
+    expect($main['baseline'])->toBe('default_now')->and($composed['baseline'])->toBe('none')
+        ->and(Arr::except($composed, ['baseline', 'unpushed', 'commits', 'state', 'stashes']))->toBe(Arr::except($main, ['baseline', 'unpushed', 'commits', 'state', 'stashes']));
+});
