@@ -619,7 +619,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 
 | Action | Input | Answer |
 | --- | --- | --- |
-| `git.fetch` | `repository`, `ref`, `into`, `source`, `create` | `{"commit", "changes"}` |
+| `git.fetch` | `repository`, `ref`, optional `into`, `source`, `create` | `{"commit", "changes"}` |
 | `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms` | `{"state": "absent"}`, or the state of the work tree |
@@ -629,6 +629,10 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 `git.fetch`, `git.checkout`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
 `git.fetch` fetches `+<ref>:<into>`, both full refs, from a `source` that is either `{"url": {"url", "credential"}}`, with the credential optional, or `{"bundle": {"path"}}`. It reads the source's ref first, with `ls-remote` or `bundle list-heads`. A source that lacks `ref` answers `commit: null`, changes nothing and makes no repository.
+
+`into` may be left out with a bundle source, on the Node or with `at`. An explicit `"into": null`, a URL source or `create: true` then fails `git.input_invalid`. Without `into`, the fetch imports the bundle's objects for `ref` into the existing repository and writes no ref and no `FETCH_HEAD`. It runs `fetch --quiet --no-tags --no-write-fetch-head --no-recurse-submodules -- <bundle> <ref>`, with no destination. That call also sets `gc.auto=0` and `maintenance.auto=false`, beside the fixed settings and the bundle transport.
+
+The fetch checks the bundle's prerequisites before it writes any object, so a repository that lacks one fails `git.fetch_failed` with no change. The answer's `commit` is the bundle's object for `ref`. `changes` is 1 when the repository lacked `<commit>^{commit}` before (`rev-parse --verify --quiet`), else 0. A bundle that lacks `ref` answers `commit: null` with no change, and a missing repository fails `git.repository_missing`.
 
 An existing repository is checked before that first call. A repository path exists as `Path::exists` answers it: a dangling link, a link loop and a path below a regular file are missing. A missing one is read for and made from a private empty folder under the system temporary folder, so no other repository's configuration applies. `create` makes it bare, in the source's object format (SHA-1 or SHA-256, by the length of the id the source answers), and a repository this order made is removed again when its fetch fails. Without `create`, a missing repository fails `git.repository_missing`.
 
@@ -655,7 +659,7 @@ A reset or clean also refuses a work tree with assume-unchanged or skip-worktree
 
 Otherwise `git.ref.ensure` runs `update-ref --no-deref <ref> <new> <old>` or `update-ref --no-deref -d <ref> <old>`, Git's compare-and-swap under the ref's lock. A ref that holds neither value fails `git.ref_conflict` and stays as it is.
 
-No primitive acts through a symbolic ref. Each ref it reads is checked with `symbolic-ref --quiet` first: `into`, a branch, `HEAD`'s branch, `against`, every local branch and the ref of `git.ref.ensure`. A symbolic one refuses `git.ref_symbolic`, and its referent is never touched or certified.
+No primitive acts through a symbolic ref. Each ref it reads is checked with `symbolic-ref --quiet` first: `into`, a branch, `HEAD`'s branch, `against`, every local branch, the ref of `git.ref.ensure` and every ref of `git.history.read`. A symbolic one refuses `git.ref_symbolic`, and its referent is never touched or certified.
 
 `git.worktree.read` answers `{"state": "present", "head", "branch", "staged", "unstaged", "unmerged", "modified", "untracked", "stashes", "heads"}`. `ahead` and `behind`, against the full ref `against`, are added when asked. `modified` and `untracked` each hold the full `count`, the `paths` exactly as Git names them in Git's order, and `truncated`. The paths stop where the answer, as the receipt embeds it in a JSON string, would pass 48 KiB, which leaves 16 KiB of the relay's 64 KiB. `stashes` lists each stash entry newest first, with its `commit` and its reflog `label`. `heads` maps every ref under `refs/heads/` by its full name to its commit, so no two branches share a key. The Gateway compares these with its recorded baseline and decides whether the work is dirty or published.
 
@@ -707,8 +711,26 @@ When `path` already holds the same bytes, the new file is removed, `path` takes 
 | `{"is_ancestor": [X, Y]}` | Whether X is an ancestor of Y |
 | `{"changed_paths": {"from", "to"}}` | `{"count", "paths", "truncated"}`: the paths whose content differs, as `git.worktree.read` lists them |
 | `{"reachable": {"tips", "not"}}` | `{"commits", "truncated"}`: the commits `tips` reach and `not` does not, newest first |
+| `{"ref": R}` | The object id the full ref R names, as `show-ref --verify --hash` gives it, whatever the object's type, or `null` when R does not exist |
+| `{"common_paths": {"to", "base", "against", "names"}}` | `{"base_count", "count", "names"}`: how many paths `to` changed since `base`, how many of those also differ from `to` in every held revision of `against`, and the first `names` of them |
 
 A commit is a full object id. X, Y, `from`, `to`, `tips` and `not` each take a full object id or a full ref, and a ref is resolved one level first: a symbolic one refuses `git.ref_symbolic`. A list names at most 5,000 commits. `holds` and `reachable` skip a missing commit or ref (`--ignore-missing`), and any other query on one fails `git.read_failed`. `reachable` stops at 5,000 commits. Both `changed_paths` and `reachable` lists share the answer's 48 KiB bound in query order, whatever their kind, so a later list never takes an earlier one's share, and each says `truncated` when it stops early. The read takes no lock, writes nothing, and fails `git.read_timeout` at `budget_ms`.
+
+`ref` takes a full ref only, never an object id. A symbolic R fails the whole read with `git.ref_symbolic`, and a missing one answers `null`.
+
+`common_paths` reads Δ(X, `to`), the paths `diff-tree -r --no-renames --name-only -z` names between X and `to`, compared as raw bytes. `base_count` is |Δ(`base`, `to`)|. `count` is |Δ(`base`, `to`) ∩ Δ(a₁, `to`) ∩ …| over the revisions aᵢ of `against` that the repository holds, in order, full and never truncated; the read stops diffing once the intersection is empty.
+
+| Operand | Rule |
+| --- | --- |
+| `to`, `base` | Revisions. A missing one, or a ref that names nothing, fails `git.read_failed`. |
+| `against` | An ordered list of at most 5,000 revisions, or a blob of full object ids. A commit or ref of it that the repository lacks is skipped. |
+| `names` | 0 to 5: how many paths of the intersection the answer names, as lossy UTF-8 and sorted ascending. |
+
+A blob `against` is `{"blob": {"sha256"}}`, and its content is a JSON list of full object ids. The executor fetches it as it fetches a credential. A blob that is not cached, or whose bytes do not hash to its reference, fails `git.read_failed`. Content that is no such list fails `git.input_invalid`.
+
+Each name is decoded as lossy UTF-8, so a path that is not UTF-8 is counted and shown with U+FFFD, never a failure. The decoded names are sorted ascending, and the answer keeps the first `names`.
+
+The path sets stay in the executor's memory. A `ref` or `common_paths` answer is constant in size apart from its names, and the lists share what is left of the 48 KiB after it.
 
 #### Git inside an instance
 

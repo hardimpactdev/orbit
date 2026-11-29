@@ -3227,3 +3227,723 @@ fn every_bundle_uri_key_refuses_on_the_node_and_a_configured_bundle_uri_never_re
         "the fetch's settings import no bundle"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every answer and refusal of one query kind"
+)]
+fn a_ref_query_answers_the_object_or_null_on_a_work_tree_and_a_bare_mirror() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    git(&tree, &["tag", "-a", "-m", "t", "annotated", &first]);
+    let tag = git(&tree, &["rev-parse", "refs/tags/annotated"]);
+    let answered = history(
+        &s,
+        &tree,
+        &json!([
+            {"ref": "refs/heads/main"},
+            {"ref": "refs/remotes/origin/gone"},
+            {"ref": "refs/tags/annotated"},
+            {"holds": [first]},
+        ]),
+    )
+    .expect("history");
+    assert_eq!(
+        answered,
+        json!({"answers": [second, null, tag, [first]]}),
+        "the object the ref names, as show-ref gives it, whatever its type"
+    );
+    // The same as the old read, `for-each-ref --format=%(objectname)`, which answers nothing for a missing ref.
+    assert_eq!(
+        git(
+            &tree,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/tags/annotated"
+            ]
+        ),
+        tag
+    );
+    let mirror = s.at("mirror.git");
+    git(
+        s.dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            tree.to_str().expect("path"),
+            mirror.to_str().expect("path"),
+        ],
+    );
+    git(&mirror, &["update-ref", "refs/orbit/task-base-7", &first]);
+    assert_eq!(
+        history(
+            &s,
+            &mirror,
+            &json!([{"ref": "refs/orbit/task-base-7"}, {"ref": "refs/orbit/task-base-8"}])
+        ),
+        Ok(json!({"answers": [first, null]})),
+        "a bare mirror is a repository on the Node"
+    );
+
+    git(
+        &tree,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/main",
+            "refs/heads/main",
+        ],
+    );
+    assert_eq!(
+        code(history(
+            &s,
+            &tree,
+            &json!([{"ref": "refs/heads/main"}, {"ref": "refs/remotes/origin/main"}])
+        )),
+        "git.ref_symbolic",
+        "a symbolic ref fails the whole read"
+    );
+    for bad in [
+        json!([{"ref": first}]),
+        json!([{"ref": "HEAD"}]),
+        json!([{"ref": "main"}]),
+        json!([{"ref": "refs/heads/../x"}]),
+        json!([{"ref": "--all"}]),
+        json!([{"ref": null}]),
+        json!([{"ref": ["refs/heads/main"]}]),
+    ] {
+        assert_eq!(code(history(&s, &tree, &bad)), "git.input_invalid", "{bad}");
+    }
+    let many: Vec<serde_json::Value> = (0..65).map(|_| json!({"ref": "refs/heads/main"})).collect();
+    assert_eq!(
+        code(history(&s, &tree, &json!(many))),
+        "git.input_invalid",
+        "a ref query counts toward the 64"
+    );
+    assert_eq!(
+        code(history(
+            &s,
+            &s.at("nowhere"),
+            &json!([{"ref": "refs/heads/main"}])
+        )),
+        "git.read_failed"
+    );
+    let timed = s.system.targeted(None, Some(1)).expect("budget");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(
+        code(history_read(
+            &timed,
+            &json!({"repository": tree.display().to_string(), "budget_ms": 1, "queries": [{"ref": "refs/heads/main"}]})
+        )),
+        "git.read_timeout"
+    );
+}
+
+/// Test-side commit of the given files on the current branch; answers its id.
+fn commit_files(tree: &Path, files: &[(&[u8], &str)], message: &str) -> String {
+    for (name, content) in files {
+        std::fs::write(tree.join(std::ffi::OsStr::from_bytes(name)), content).expect("file");
+    }
+    git(tree, &["add", "--all"]);
+    git(tree, &["commit", "--quiet", "-m", message]);
+    git(tree, &["rev-parse", "HEAD"])
+}
+
+/// A root commit, a default branch `main` that changes b, c and d, and a branch `head` that changes a, then b, sets c to
+/// main's content, and adds a path that is not UTF-8 and x. Answers (root, main, published, head).
+fn diverged(s: &Scratch) -> (PathBuf, String, String, String, String) {
+    let tree = s.at("paths");
+    std::fs::create_dir(&tree).expect("tree");
+    git(&tree, &["init", "--quiet"]);
+    let root = commit_files(
+        &tree,
+        &[(b"a", "0"), (b"b", "0"), (b"c", "0"), (b"d", "0")],
+        "root",
+    );
+    let main = commit_files(&tree, &[(b"b", "m"), (b"c", "m"), (b"d", "m")], "main");
+    git(&tree, &["switch", "--quiet", "-c", "head", &root]);
+    let published = commit_files(&tree, &[(b"a", "h")], "published");
+    let head = commit_files(
+        &tree,
+        &[
+            (b"b", "h"),
+            (b"c", "m"),
+            (b"bad-\xff.txt", "h"),
+            (b"x", "h"),
+        ],
+        "head",
+    );
+    (tree, root, main, published, head)
+}
+
+#[test]
+fn common_paths_intersects_in_full_skips_missing_revisions_and_decodes_names_lossily() {
+    let s = scratch();
+    let (tree, root, main, published, head) = diverged(&s);
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    let answered = history(&s, &tree, &json!([
+        {"common_paths": {"to": head, "base": root, "against": [], "names": 5}},
+        {"common_paths": {"to": head, "base": root, "against": [main], "names": 5}},
+        {"common_paths": {"to": head, "base": root, "against": [main, missing, published], "names": 5}},
+        {"common_paths": {"to": "refs/heads/head", "base": root, "against": ["refs/heads/main", "refs/heads/gone", missing, published], "names": 2}},
+        {"common_paths": {"to": head, "base": root, "against": [main, published], "names": 0}},
+        {"common_paths": {"to": head, "base": head, "against": [main], "names": 5}},
+    ])).expect("history");
+    assert_eq!(
+        answered,
+        json!({"answers": [
+            {"base_count": 5, "count": 5, "names": ["a", "b", "bad-\u{fffd}.txt", "c", "x"]},
+            {"base_count": 5, "count": 4, "names": ["a", "b", "bad-\u{fffd}.txt", "x"]},
+            {"base_count": 5, "count": 3, "names": ["b", "bad-\u{fffd}.txt", "x"]},
+            {"base_count": 5, "count": 3, "names": ["b", "bad-\u{fffd}.txt"]},
+            {"base_count": 5, "count": 3, "names": []},
+            {"base_count": 0, "count": 0, "names": []},
+        ]}),
+        "a missing commit or ref of against is skipped; a path that is not UTF-8 is counted and shown lossily"
+    );
+    // Two paths that differ only in bytes the lossy decoding replaces stay two paths.
+    git(&tree, &["switch", "--quiet", "-c", "twins", &root]);
+    let twins = commit_files(&tree, &[(b"t-\xfe", "1"), (b"t-\xff", "1")], "twins");
+    assert_eq!(
+        history(
+            &s,
+            &tree,
+            &json!([{"common_paths": {"to": twins, "base": root, "against": [], "names": 5}}])
+        ),
+        Ok(
+            json!({"answers": [{"base_count": 2, "count": 2, "names": ["t-\u{fffd}", "t-\u{fffd}"]}]})
+        )
+    );
+}
+
+#[test]
+fn common_paths_takes_against_from_a_blob_of_full_ids() {
+    use sha2::Digest as _;
+    let s = scratch();
+    let (tree, root, main, published, head) = diverged(&s);
+    let blob = |content: &serde_json::Value| -> String {
+        let bytes = serde_json::to_vec(content).expect("json");
+        let digest: String =
+            sha2::Sha256::digest(&bytes)
+                .iter()
+                .fold(String::new(), |mut hex, byte| {
+                    let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+                    hex
+                });
+        std::fs::write(s.at("blobs").join(&digest), bytes).expect("blob");
+        digest
+    };
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    let listed = blob(&json!([main, missing, published]));
+    let query = |sha256: &str| json!([{"common_paths": {"to": head, "base": root, "against": {"blob": {"sha256": sha256}}, "names": 5}}]);
+    assert_eq!(
+        history(&s, &tree, &query(&listed)),
+        Ok(
+            json!({"answers": [{"base_count": 5, "count": 3, "names": ["b", "bad-\u{fffd}.txt", "x"]}]})
+        ),
+        "the same answer as the inline list"
+    );
+    // 5,000 ids, more than an order of 4 KB carries inline, with the held ones last.
+    let mut long: Vec<String> = (0..4998)
+        .map(|index| format!("{index:040x}").replace('0', "e"))
+        .collect();
+    long.extend([main.clone(), published]);
+    assert_eq!(
+        history(&s, &tree, &query(&blob(&json!(long)))),
+        Ok(
+            json!({"answers": [{"base_count": 5, "count": 3, "names": ["b", "bad-\u{fffd}.txt", "x"]}]})
+        )
+    );
+    long.push(missing.to_owned());
+    for bad in [
+        blob(&json!(long)),
+        blob(&json!(["refs/heads/main"])),
+        blob(&json!({"against": [main]})),
+        blob(&json!("not a list")),
+    ] {
+        assert_eq!(
+            code(history(&s, &tree, &query(&bad))),
+            "git.input_invalid",
+            "{bad}"
+        );
+    }
+    assert_eq!(code(history(&s, &tree, &query("Z"))), "git.input_invalid");
+    assert_eq!(
+        code(history(&s, &tree, &query(&"f".repeat(64)))),
+        "git.read_failed",
+        "a blob that is not cached"
+    );
+    let tampered = blob(&json!([main]));
+    std::fs::write(s.at("blobs").join(&tampered), b"[]").expect("tamper");
+    assert_eq!(
+        code(history(&s, &tree, &query(&tampered))),
+        "git.read_failed"
+    );
+}
+
+#[test]
+fn common_paths_counts_past_the_answer_bound_and_refuses_as_typed() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    // Paths whose names pass the 48 KiB bound together.
+    for index in 0..1000 {
+        std::fs::write(tree.join(format!("{index:04}-{}", "p".repeat(80))), "x").expect("file");
+    }
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "--quiet", "-m", "many"]);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    let answered = history(
+        &s,
+        &tree,
+        &json!([
+            {"common_paths": {"to": head, "base": first, "against": [first], "names": 5}},
+            {"changed_paths": {"from": first, "to": head}},
+        ]),
+    )
+    .expect("history");
+    let common = &answered["answers"][0];
+    assert_eq!(common["base_count"], 1001);
+    assert_eq!(common["count"], 1001, "never truncated");
+    assert_eq!(
+        common["names"],
+        json!((0..5)
+            .map(|index| format!("{index:04}-{}", "p".repeat(80)))
+            .collect::<Vec<_>>())
+    );
+    assert_eq!(answered["answers"][1]["count"], 1001);
+    assert_eq!(answered["answers"][1]["truncated"], true);
+    assert!(read::embedded(&answered) <= read::ANSWER_BYTES);
+
+    git(
+        &tree,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+    for (queries, expected) in [
+        (
+            json!([{"common_paths": {"to": "refs/heads/alias", "base": first, "against": [], "names": 5}}]),
+            "git.ref_symbolic",
+        ),
+        (
+            json!([{"common_paths": {"to": head, "base": "refs/heads/alias", "against": [], "names": 5}}]),
+            "git.ref_symbolic",
+        ),
+        (
+            json!([{"common_paths": {"to": head, "base": first, "against": ["refs/heads/alias"], "names": 5}}]),
+            "git.ref_symbolic",
+        ),
+        (
+            json!([{"common_paths": {"to": head, "base": missing, "against": [], "names": 5}}]),
+            "git.read_failed",
+        ),
+        (
+            json!([{"common_paths": {"to": missing, "base": first, "against": [], "names": 5}}]),
+            "git.read_failed",
+        ),
+        (
+            json!([{"common_paths": {"to": "refs/heads/gone", "base": first, "against": [], "names": 5}}]),
+            "git.read_failed",
+        ),
+        (
+            json!([{"common_paths": {"to": head, "base": first, "against": [], "names": 6}}]),
+            "git.input_invalid",
+        ),
+        (
+            json!([{"common_paths": {"to": head, "base": first, "against": ["main"], "names": 5}}]),
+            "git.input_invalid",
+        ),
+        (
+            json!([{"common_paths": {"to": "HEAD", "base": first, "against": [], "names": 5}}]),
+            "git.input_invalid",
+        ),
+        (
+            json!([{"common_paths": {"to": head, "base": first, "against": [], "names": 5, "limit": 1}}]),
+            "git.input_invalid",
+        ),
+        (
+            json!([{"common_paths": {"to": head, "base": first, "names": 5}}]),
+            "git.input_invalid",
+        ),
+        (
+            json!([{"common_paths": {"to": head, "base": first, "against": null, "names": 5}}]),
+            "git.input_invalid",
+        ),
+        (
+            json!([{"common_paths": {"to": head, "base": first, "against": vec![first.clone(); 5001], "names": 5}}]),
+            "git.input_invalid",
+        ),
+    ] {
+        assert_eq!(code(history(&s, &tree, &queries)), expected, "{queries}");
+    }
+    let timed = s.system.targeted(None, Some(1)).expect("budget");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(
+        code(history_read(
+            &timed,
+            &json!({"repository": tree.display().to_string(), "budget_ms": 1,
+            "queries": [{"common_paths": {"to": head, "base": first, "against": [], "names": 5}}]})
+        )),
+        "git.read_timeout"
+    );
+}
+
+/// Every ref of a repository with its object, and whether it holds `FETCH_HEAD`.
+fn refs_of(repository: &Path) -> (String, bool) {
+    (
+        git(
+            repository,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        ),
+        git(repository, &["rev-parse", "--git-dir"])
+            .parse::<PathBuf>()
+            .map_or(true, |folder| {
+                repository.join(folder).join("FETCH_HEAD").exists()
+            }),
+    )
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one import, its repeat and its every refusal"
+)]
+fn a_fetch_without_into_imports_the_objects_and_writes_no_ref_or_fetch_head() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    git(&tree, &["branch", "base", &first]);
+    let base = s.at("base.bundle");
+    let on = s.at("on.bundle");
+    git(
+        &tree,
+        &[
+            "bundle",
+            "create",
+            "--quiet",
+            base.to_str().expect("path"),
+            "base",
+        ],
+    );
+    git(
+        &tree,
+        &[
+            "bundle",
+            "create",
+            "--quiet",
+            on.to_str().expect("path"),
+            "main",
+            &format!("^{first}"),
+        ],
+    );
+    // A copy that holds the first commit only, under its own branch.
+    let copy = s.at("copy");
+    std::fs::create_dir(&copy).expect("copy");
+    git(&copy, &["init", "--quiet"]);
+    git(
+        &copy,
+        &[
+            "fetch",
+            "--quiet",
+            "--update-head-ok",
+            "--no-write-fetch-head",
+            base.to_str().expect("path"),
+            "base:refs/heads/main",
+        ],
+    );
+    git(&copy, &["reset", "--quiet", "--hard", "main"]);
+    let before = refs_of(&copy);
+    assert!(!before.1);
+    let import =
+        json!({"repository": copy, "source": {"bundle": {"path": on}}, "ref": "refs/heads/main"});
+    assert_eq!(
+        fetch(&s.system, &import),
+        Ok(fetch::Fetched {
+            commit: Some(second.clone()),
+            changes: 1
+        })
+    );
+    assert_eq!(refs_of(&copy), before, "no ref and no FETCH_HEAD");
+    git(&copy, &["cat-file", "-e", &format!("{second}^{{commit}}")]);
+    assert_eq!(
+        fetch(&s.system, &import),
+        Ok(fetch::Fetched {
+            commit: Some(second),
+            changes: 0
+        }),
+        "a repeat changes nothing"
+    );
+    assert_eq!(
+        fetch(
+            &s.system,
+            &json!({"repository": copy, "source": {"bundle": {"path": on}}, "ref": "refs/heads/gone"})
+        ),
+        Ok(fetch::Fetched {
+            commit: None,
+            changes: 0
+        }),
+        "a bundle that lacks the ref changes nothing"
+    );
+    assert_eq!(refs_of(&copy), before);
+
+    // A repository that lacks the bundle's prerequisite fails before any object is written.
+    let empty = s.at("empty");
+    std::fs::create_dir(&empty).expect("empty");
+    git(&empty, &["init", "--quiet"]);
+    let objects = || {
+        std::fs::read_dir(empty.join(".git/objects"))
+            .expect("objects")
+            .count()
+    };
+    let held = objects();
+    assert_eq!(
+        code(fetch(
+            &s.system,
+            &json!({"repository": empty, "source": {"bundle": {"path": on}}, "ref": "refs/heads/main"})
+        )),
+        "git.fetch_failed"
+    );
+    assert_eq!(objects(), held);
+    assert_eq!(refs_of(&empty), (String::new(), false));
+
+    for bad in [
+        json!({"repository": copy, "source": {"bundle": {"path": on}}, "ref": "refs/heads/main", "into": null}),
+        json!({"repository": copy, "source": {"bundle": {"path": on}}, "ref": "refs/heads/main", "create": true}),
+        json!({"repository": copy, "source": {"url": {"url": "https://example.com/r.git"}}, "ref": "refs/heads/main"}),
+        json!({"repository": copy, "source": {"bundle": {"path": on}}, "ref": "main"}),
+    ] {
+        assert_eq!(code(fetch(&s.system, &bad)), "git.input_invalid", "{bad}");
+    }
+    assert_eq!(
+        code(fetch(
+            &s.system,
+            &json!({"repository": s.at("gone"), "source": {"bundle": {"path": on}}, "ref": "refs/heads/main"})
+        )),
+        "git.repository_missing"
+    );
+    git(&copy, &["config", "url.ext::x.insteadOf", "file://"]);
+    assert_eq!(code(fetch(&s.system, &import)), "git.repository_refused");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one recorded import, its every call checked"
+)]
+fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destination() {
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-maxdepth 0 -printf %y%Y", Some(0), "fd", ""),
+        ("--is-bare-repository", Some(0), "false\n", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        (
+            "bundle list-heads",
+            Some(0),
+            "2222222222222222222222222222222222222222 refs/orbit/task-base-7\n",
+            "",
+        ),
+        ("--show-object-format", Some(0), "sha1\n", ""),
+        ("rev-parse --verify --quiet", Some(1), "", ""),
+        ("fetch --quiet", Some(0), "", ""),
+    ]);
+    let fetched = fetch(
+        &system,
+        &json!({"repository": "/srv/workspace", "ref": "refs/orbit/task-base-7",
+        "source": {"bundle": {"path": "/var/tmp/orbit-task-base-7/base.bundle"}}, "at": at()}),
+    );
+    assert_eq!(
+        fetched,
+        Ok(fetch::Fetched {
+            commit: Some("2222222222222222222222222222222222222222".to_owned()),
+            changes: 1
+        })
+    );
+    let recorded = calls(&system);
+    let gits: Vec<&Vec<String>> = recorded
+        .iter()
+        .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .collect();
+    assert!(
+        gits[0].iter().any(|part| part == "--show-scope"),
+        "the configuration is read first: {:?}",
+        gits[0]
+    );
+    let fetch_call = gits
+        .iter()
+        .find(|argv| argv.windows(2).any(|pair| pair == ["fetch", "--quiet"]))
+        .expect("fetch");
+    assert_eq!(
+        settings_of(fetch_call),
+        fixed(&[
+            "transfer.bundleURI=false",
+            "fetch.bundleURI=",
+            "protocol.file.allow=always",
+            "gc.auto=0",
+            "maintenance.auto=false"
+        ])
+    );
+    assert!(fetch_call.ends_with(&[
+        "fetch".to_owned(),
+        "--quiet".to_owned(),
+        "--no-tags".to_owned(),
+        "--no-write-fetch-head".to_owned(),
+        "--no-recurse-submodules".to_owned(),
+        "--".to_owned(),
+        "/var/tmp/orbit-task-base-7/base.bundle".to_owned(),
+        "refs/orbit/task-base-7".to_owned()
+    ]));
+    assert_eq!(fetch_call[..2], ["/usr/bin/incus", "--project"]);
+    let probe = gits
+        .iter()
+        .find(|argv| {
+            argv.iter().any(|part| part == "--quiet") && argv.iter().any(|part| part == "rev-parse")
+        })
+        .expect("probe");
+    assert!(probe.ends_with(&[
+        "rev-parse".to_owned(),
+        "--verify".to_owned(),
+        "--quiet".to_owned(),
+        "--end-of-options".to_owned(),
+        "2222222222222222222222222222222222222222^{commit}".to_owned()
+    ]));
+    for argv in gits.iter().filter(|argv| {
+        !argv
+            .windows(2)
+            .any(|pair| pair == ["fetch", "--quiet"] || pair == ["bundle", "list-heads"])
+    }) {
+        assert_eq!(settings_of(argv), fixed(&[]), "{argv:?}");
+    }
+
+    let lacking = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-maxdepth 0 -printf %y%Y", Some(0), "fd", ""),
+        ("--is-bare-repository", Some(0), "false\n", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        ("bundle list-heads", Some(0), "", ""),
+        (
+            "fetch --quiet",
+            Some(1),
+            "",
+            "error: Repository lacks these prerequisite commits:",
+        ),
+    ]);
+    assert_eq!(
+        fetch(
+            &lacking,
+            &json!({"repository": "/srv/workspace", "ref": "refs/orbit/task-base-7",
+            "source": {"bundle": {"path": "/var/tmp/orbit-task-base-7/base.bundle"}}, "at": at()}),
+        ),
+        Ok(fetch::Fetched {
+            commit: None,
+            changes: 0
+        }),
+        "a bundle that lacks the ref runs no fetch"
+    );
+    assert!(!calls(&lacking)
+        .iter()
+        .any(|argv| argv.windows(2).any(|pair| pair == ["fetch", "--quiet"])));
+    let unknown = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-maxdepth 0 -printf %y%Y", Some(0), "fd", ""),
+        ("--is-bare-repository", Some(0), "false\n", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        (
+            "bundle list-heads",
+            Some(0),
+            "2222222222222222222222222222222222222222 refs/orbit/task-base-7\n",
+            "",
+        ),
+        ("--show-object-format", Some(0), "sha1\n", ""),
+        (
+            "rev-parse --verify --quiet",
+            Some(128),
+            "",
+            "fatal: bad object",
+        ),
+    ]);
+    assert_eq!(
+        code(fetch(
+            &unknown,
+            &json!({"repository": "/srv/workspace", "ref": "refs/orbit/task-base-7",
+            "source": {"bundle": {"path": "/var/tmp/orbit-task-base-7/base.bundle"}}, "at": at()}),
+        )),
+        "git.fetch_failed",
+        "only a silent exit 1 reads as a commit the repository lacks"
+    );
+}
+
+#[test]
+fn with_at_ref_and_common_paths_run_inside_the_instance_after_the_configuration_read() {
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("--is-bare-repository", Some(0), "false\n", ""),
+        ("--show-toplevel", Some(0), "/srv/workspace\n", ""),
+        ("symbolic-ref --quiet -- refs/remotes/origin/main", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/remotes/origin/main",
+            Some(1),
+            "",
+            "fatal: 'refs/remotes/origin/main' - not a valid ref",
+        ),
+        ("rev-list --no-walk=unsorted", Some(0), "3333333333333333333333333333333333333333\n", ""),
+        (
+            "diff-tree -r -z --name-only --no-renames --end-of-options 1111111111111111111111111111111111111111",
+            Some(0),
+            "a\0b\0c\0",
+            "",
+        ),
+        (
+            "diff-tree -r -z --name-only --no-renames --end-of-options 3333333333333333333333333333333333333333",
+            Some(0),
+            "c\0b\0",
+            "",
+        ),
+    ]);
+    let answered = history_read(
+        &system,
+        &json!({"repository": "/srv/workspace", "at": at(), "budget_ms": 2000, "queries": [
+            {"ref": "refs/remotes/origin/main"},
+            {"common_paths": {"to": "2222222222222222222222222222222222222222", "base": "1111111111111111111111111111111111111111",
+                "against": ["3333333333333333333333333333333333333333", "4444444444444444444444444444444444444444"], "names": 1}},
+        ]}),
+    )
+    .map(|answer| serde_json::to_value(answer).expect("json"));
+    assert_eq!(
+        answered,
+        Ok(json!({"answers": [null, {"base_count": 3, "count": 2, "names": ["b"]}]}))
+    );
+    let recorded = calls(&system);
+    let gits: Vec<&Vec<String>> = recorded
+        .iter()
+        .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .collect();
+    assert!(
+        gits[0].iter().any(|part| part == "--show-scope"),
+        "{:?}",
+        gits[0]
+    );
+    for argv in &gits {
+        assert_eq!(
+            argv[..4],
+            ["/usr/bin/incus", "--project", "orbit-instances", "exec"]
+        );
+        assert_eq!(settings_of(argv), fixed(&[]), "{argv:?}");
+    }
+    let held = gits
+        .iter()
+        .find(|argv| argv.iter().any(|part| part == "--no-walk=unsorted"))
+        .expect("holds");
+    assert!(held.ends_with(&[
+        "--end-of-options".to_owned(),
+        "3333333333333333333333333333333333333333".to_owned(),
+        "4444444444444444444444444444444444444444".to_owned(),
+        "--".to_owned()
+    ]));
+    assert_eq!(
+        gits.iter()
+            .filter(|argv| argv.iter().any(|part| part == "diff-tree"))
+            .count(),
+        2,
+        "the missing revision is never diffed"
+    );
+}

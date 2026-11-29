@@ -822,7 +822,13 @@ pub(crate) struct BlobDigest {
 }
 
 impl BlobRef {
-    pub(crate) fn bytes(&self, system: &NodeSystem) -> Result<Vec<u8>, Failure> {
+    /// The blob's bytes, checked against its reference again; a blob that is not cached or no longer hashes to it fails
+    /// with `missing`.
+    pub(crate) fn bytes(
+        &self,
+        system: &NodeSystem,
+        missing: &'static str,
+    ) -> Result<Vec<u8>, Failure> {
         use sha2::Digest as _;
         if self.blob.sha256.len() != 64
             || !self
@@ -833,12 +839,9 @@ impl BlobRef {
         {
             return Err(invalid("blob reference"));
         }
-        let bytes = system.blob(&self.blob.sha256).map_err(|_| {
-            Failure::new(
-                "git.credential_missing",
-                "the credential blob is not cached",
-            )
-        })?;
+        let bytes = system
+            .blob(&self.blob.sha256)
+            .map_err(|_| Failure::new(missing, "the blob is not cached"))?;
         let digest = sha2::Sha256::digest(&bytes)
             .iter()
             .fold(String::new(), |mut hex, byte| {
@@ -847,7 +850,7 @@ impl BlobRef {
             });
         if digest != self.blob.sha256 {
             return Err(Failure::new(
-                "git.credential_missing",
+                missing,
                 "the blob does not hash to its reference",
             ));
         }
