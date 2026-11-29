@@ -92,7 +92,7 @@ class WorkComposeTest(unittest.TestCase):
         self.assertEqual(states, ['clean', 'behind main', 'local work', 'names that are not UTF-8', '5,000 lost commits paged'])
 
     def test_the_paged_step_needs_two_reachable_pages_past_skip_zero(self):
-        for pages in ((), (0,)):
+        for pages in ((), (0,), (0, 0)):
             with self.subTest(pages=pages), self.assertRaisesRegex(ProofFailure, 'over reachable pages at skips'):
                 Lane(pages=pages).work_compose('composed', 'sibling')
 

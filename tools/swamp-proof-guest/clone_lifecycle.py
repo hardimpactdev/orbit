@@ -1014,7 +1014,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                                  ' [ $i -eq 1 ] && printf "from %s\\n" "$head"; printf "\\n"; i=$((i + 1)); done | git fast-import --quiet; git reset --quiet --hard')
         paged = compare('5,000 lost commits paged', 'dirty')
         skips = rows[-1]['composed']['reachable_skips']
-        require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and len(skips) >= 2 and skips[0] == 0 and max(skips) > 0,
+        require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and len(skips) >= 2 and skips[0] == 0 and skips[1] > 0,
                 f'the paged held step read {paged["baseline"]} with {paged["unpushed"]} commits over reachable pages at skips {skips}')
         self.stop_watch()
         self.record('work-read-composed', {'instance': instance, 'sibling': other, 'sibling_answer': neighbour, 'states': rows})

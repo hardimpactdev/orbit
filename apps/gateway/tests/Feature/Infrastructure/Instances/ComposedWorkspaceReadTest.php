@@ -270,9 +270,12 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             return $values;
         }
 
+        /** @var array<string, int> each repository's object id width, read once */
+        private array $widths = [];
+
         private function width(string $repository): int
         {
-            return trim($this->git($repository, 'rev-parse', '--show-object-format')[1]) === 'sha256' ? 64 : 40;
+            return $this->widths[$repository] ??= trim($this->git($repository, 'rev-parse', '--show-object-format')[1]) === 'sha256' ? 64 : 40;
         }
 
         /** The executor's rule for a set query: `tips` is required, even empty. */
@@ -687,4 +690,26 @@ it('keeps main\'s result above 5,000 exclusions the copy holds, dropping those a
     $reached = collect($executor->orders)->where('action', 'git.history.read')->flatMap(fn (array $order): array => $order['input']['queries'])
         ->filter(fn (array $query): bool => isset($query['reached']));
     expect($main['state'])->toBe('clean')->and($main['unpushed'])->toBe(0)->and($composed)->toBe($main)->and($reached->count())->toBeGreaterThanOrEqual(4);
+});
+
+it('reads not_a_repository above 5,000 held exclusions none of which another reaches, the named difference from main', function (): void {
+    composedRecord($this->clone);
+    $clone = $this->folder.'/clone';
+    $base = trim(composedGit($clone, 'rev-parse', 'HEAD'));
+    $stream = '';
+    foreach (range(1, 5001) as $index) {
+        $stream .= "commit refs/heads/side{$index}\ncommitter Fixture <fixture@example.test> ".(1_700_000_000 + $index)." +0000\ndata 5\nside\nfrom {$base}\n\n";
+    }
+    $import = new LocalProcess(['git', 'fast-import', '--quiet'], $clone);
+    $import->setInput($stream);
+    $import->setTimeout(120);
+    $import->mustRun();
+    // 5,001 published siblings of one commit: none reaches another, and no branch holds them any more.
+    $published = array_values(array_filter(explode("\n", composedGit($clone, 'for-each-ref', '--format=%(objectname)', 'refs/heads/side*'))));
+    new LocalProcess(['sh', '-c', 'git for-each-ref --format="delete %(refname)" "refs/heads/side*" | git update-ref --stdin'], $clone)->mustRun();
+    composedCommit($clone, 'own.txt', "own\n");
+    // Main reads this copy as dirty with one unpushed commit; the composition has no list to carry the exclusions.
+    composedExecutor();
+    $composed = app(ContainerWorkspaceRead::class)->read($this->clone, $published);
+    expect($composed['state'])->toBe('unknown')->and($composed['reason'])->toBe('not_a_repository');
 });

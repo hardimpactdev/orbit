@@ -427,7 +427,7 @@ The features are `git.worktree.lossy_names`, `git.worktree.untracked_except`, `g
 | The commit counts | `git.history.read` `count_set`: `tips: []`, `tips_refs` `heads`, `not_remotes`, `ignore_missing` | Failed is `not_a_repository` |
 | The held step | `reachable` pages with `tips_refs` `heads`, `count_set`'s `not`, `not_remotes` and `skip`, then `reached` on the default | A default that cannot answer inherits nothing |
 
-`untracked_except` carries the baseline's untracked set and the root `.env` and `.env.testing`. The baseline's stashes are left out in PHP, as main compares them. `count_set`'s `not` holds the baseline heads and the published commits of the repository's own object format, as main's `--ignore-missing` skips the others. Above 5,000 of them, only those the copy holds stay, by `reached` of the list from itself. While they still pass 5,000, those another of them reaches are dropped, since main's `--not` excludes them anyway: `reached` checks each part of 5,000 against every other, in up to three partitions. More than 5,000 that none of the others reaches reads `not_a_repository`.
+`untracked_except` carries the baseline's untracked set and the root `.env` and `.env.testing`. The baseline's stashes are left out in PHP, as main compares them. `count_set`'s `not` holds the baseline heads and the published commits of the repository's own object format, as main's `--ignore-missing` skips the others. Above 5,000 of them, only those the copy holds stay, by `reached` of the list from itself. While they still pass 5,000, those another of them reaches are dropped, since main's `--not` excludes them anyway: `reached` checks each part of 5,000 against every other, in up to three partitions.
 
 With no lost commit, nothing more is read. Up to 5,000, `reachable` lists main's set page by page, so a branch counts exactly when the set holds its commit. For `default_now`, `reached` on the default then answers main's held step, and `count_set` subtracts it (`minus`). Above 5,000, main inherits nothing and lists nothing: each branch's membership is one commit less with its commit as `minus`. Own counts are read only for the five branches the answer names and the checked-out one, in main's byte order of names.
 
@@ -441,6 +441,8 @@ The git family's rules give accepted differences from `instance.work_read`, name
 - G7: a symbolic ref under `refs/heads/` or at `refs/stash`.
 - G9: an `incus.instance.read` that fails on a snapshot read.
 - The default's index: main reads the default's refs and stash log without `git status`, and the composition reads its work tree. A default whose index Git cannot read leaves `baseline: none`.
+- Independent exclusions: more than 5,000 held exclusions that none of the others reaches read `not_a_repository`, where main reads the work.
+- Such a copy cannot be cancelled without discard. Exclusions on one line, as publishes leave them, reduce to fewer and read as main.
 
 Two known limits stay. `head` can differ for a branch name that is not UTF-8, which the `counts_only` read cannot answer, and a shown name is cut at 200 characters. A copy whose branches and stash labels pass the full read's 48 KiB bound reads `not_a_repository`.
 
