@@ -71,10 +71,17 @@ final readonly class ContainerWorkspaceRead
 
     /** The options of those reads it uses, each behind its own feature. */
     public const array ComposedFeatures = ['git.history.count_set', 'git.history.reachable_not_remotes', 'git.history.reachable_sets',
-        'git.history.reachable_skip', 'git.history.reached', 'git.worktree.lossy_names', 'git.worktree.stashes_except', 'git.worktree.untracked_except'];
+        'git.history.reachable_skip', 'git.history.reached', 'git.worktree.counts_only', 'git.worktree.heads_bound', 'git.worktree.lossy_names',
+        'git.worktree.untracked_except'];
 
     /** Main's bound on the commits handed to the default's held step: above it nothing is inherited. */
     public const int HeldCommits = 5000;
+
+    /** The most entries one list of `git.history.read` takes. */
+    private const int ListEntries = 5000;
+
+    /** The failure of an optional step whose resource Git or Incus could not read: it leaves the step's fallback. */
+    private const string Unreadable = 'unreadable';
 
     /** Orbit writes these two files at the workspace root; an untracked copy there is not work. */
     private const array OrbitFiles = ['.env', '.env.testing'];
@@ -294,9 +301,9 @@ final readonly class ContainerWorkspaceRead
     /**
      * The composed read (docs/reference/gateway-engine.md#the-workspace-read): main's `instance.work_read`, step by step, as
      * catalogue reads inside the same request budget. `incus.instance.read` tells a running copy from a stopped one, `file.read`
-     * the asleep marker; `git.worktree.read` reads the work tree and, for a copy that recorded no baseline, the default's;
-     * `git.history.read` counts the commits beyond the baseline, the published commits and every remote-tracking ref, lists them
-     * for the default's held step and asks that step. The answer is the reader's JSON, shaped as every other read.
+     * the asleep marker; `git.worktree.read` reads the work tree, `HEAD`'s short name and, for a copy that recorded no baseline,
+     * the default's; `git.history.read` counts and lists the commits beyond the baseline, the published commits and every
+     * remote-tracking ref, and asks the default's held step. The answer is the reader's JSON, shaped as every other read.
      *
      * @param  array<string, mixed>|null  $baseline
      * @param  list<string>  $published
@@ -306,7 +313,7 @@ final readonly class ContainerWorkspaceRead
     {
         $copy = ['project' => $runtime->incus_project, 'name' => $runtime->container_name];
         try {
-            if (! $this->running($instance, $copy, $deadline)) {
+            if (! $this->running($instance, $copy, $deadline, 'unreachable')) {
                 $marker = $this->call($instance, 'file.read', static fn (): array => ['path' => RuntimeHibernation::asleepPath(RuntimeHibernation::key($instance->id))],
                     $deadline, 'stopped');
 
@@ -314,10 +321,8 @@ final readonly class ContainerWorkspaceRead
             }
             $kind = $baseline !== null ? 'recorded' : 'none';
             $known = is_array($baseline['untracked'] ?? null) ? array_values(array_filter($baseline['untracked'], is_string(...))) : [];
-            $tree = $this->worktree($instance, $copy, $deadline, 'not_a_repository', [
-                'untracked_except' => $this->carry($instance, array_values(array_unique([...$known, ...self::OrbitFiles])), $deadline),
-                'stashes_except' => $this->carry($instance, self::oids($baseline['stashes'] ?? []), $deadline),
-            ]);
+            $except = ['untracked_except' => $this->carry($instance, array_values(array_unique([...$known, ...self::OrbitFiles])), $deadline)];
+            $tree = $this->worktree($instance, $copy, $deadline, 'not_a_repository', $except);
             $defaultHeads = [];
             if ($baseline === null && $default !== null) {
                 $found = $this->defaultBaseline($instance, $default, $deadline);
@@ -340,16 +345,12 @@ final readonly class ContainerWorkspaceRead
                     $heads[] = [self::text(substr($head['ref'], strlen('refs/heads/'))), $commit];
                 }
             }
-            // A commit that a publish pushed is on origin, and so is its history: a copy never fetches, so no remote ref names it.
-            $negative = array_values(array_unique([...self::oids($baseline['heads'] ?? []), ...self::oids($published)]));
-            sort($negative);
-            $tips = array_values(array_unique(array_column($heads, 1)));
-            sort($tips);
-            [$count, $own] = $tips === [] ? [0, []] : $this->unpushed($instance, $copy, $default, $tips, $negative, $kind === 'default_now' ? $defaultHeads : null, $deadline);
-            $branches = array_values(array_filter($heads, static fn (array $head): bool => ($own[$head[1]] ?? 0) > 0));
-            usort($branches, static fn (array $a, array $b): int => [$a[0], $a[1]] <=> [$b[0], $b[1]]);
-            $counted = array_map(static fn (array $head): array => ['name' => $head[0], 'count' => $own[$head[1]]], array_slice($branches, 0, self::Names));
-            $branch = is_string($tree['branch'] ?? null) && trim($tree['branch'], " \t\n\r\v\f") !== '' ? self::text($tree['branch']) : null;
+            $tips = self::sorted(array_column($heads, 1));
+            // Main's rev-list skips an id it cannot find (--ignore-missing), so one of the other object format counts for nothing.
+            $width = $tips === [] ? 0 : strlen($tips[0]);
+            $negative = self::sorted(array_filter([...self::oids($baseline['heads'] ?? []), ...self::oids($published)],
+                static fn (string $oid): bool => strlen($oid) === $width));
+            $branch = $this->head($instance, $copy, $tree, $deadline);
             $current = null;
             foreach ($heads as [$name, $commit]) {
                 if ($name === $branch) {
@@ -357,13 +358,22 @@ final readonly class ContainerWorkspaceRead
                     break;
                 }
             }
-            $modified = self::paths($tree['modified'] ?? null);
-            $untracked = self::paths($tree['untracked'] ?? null);
+            [$count, $members, $own] = $tips === [] ? [0, [], []]
+                : $this->unpushed($instance, $copy, $default, $heads, $tips, $negative, $kind === 'default_now' ? $defaultHeads : null, $current, $deadline);
+            $branches = self::ordered(array_values(array_filter($heads, static fn (array $head): bool => isset($members[$head[1]]))));
+            $counted = array_map(static fn (array $head): array => ['name' => $head[0], 'count' => $own[$head[1]] ?? 0], array_slice($branches, 0, self::Names));
+            [$modified, $untracked] = [self::paths($tree['modified'] ?? null), self::paths($tree['untracked'] ?? null)];
+            if (self::cut($modified) || self::cut($untracked)) {
+                // The heads took the answer's room before the fifth name: read the names again without them.
+                $named = $this->worktree($instance, $copy, $deadline, 'not_a_repository', [...$except, 'heads_bound' => ['first' => 0, 'heads' => [], 'stashes' => []]]);
+                [$modified, $untracked] = [self::paths($named['modified'] ?? null), self::paths($named['untracked'] ?? null)];
+            }
             $dirty = $modified['count'] + $untracked['count'] + $count + count($stashes) > 0;
 
             return ['state' => $dirty ? 'dirty' : 'clean', 'reason' => null, 'baseline' => $kind, 'head' => $branch, 'head_commit' => $current,
-                'modified' => $modified, 'untracked' => $untracked,
-                'commits' => ['count' => $count, 'branch_count' => count($branches), 'branches' => $counted, 'head' => $current === null ? 0 : ($own[$current] ?? 0)],
+                'modified' => self::names($modified), 'untracked' => self::names($untracked),
+                'commits' => ['count' => $count, 'branch_count' => count($branches), 'branches' => $counted,
+                    'head' => $current !== null && isset($members[$current]) ? ($own[$current] ?? 0) : 0],
                 'stashes' => ['count' => count($stashes), 'names' => array_slice($stashes, 0, self::Names)]];
         } catch (WorkspaceReadUnknown $unknown) {
             return ['state' => 'unknown', 'reason' => $unknown->reason];
@@ -371,17 +381,17 @@ final readonly class ContainerWorkspaceRead
     }
 
     /**
-     * Whether the container runs, by `incus.instance.read`, which never starts it. A container Incus does not hold, or a read
-     * that fails, is `unreachable`, as main's state query.
+     * Whether the container runs, by `incus.instance.read`, which never starts it. A container Incus does not hold, or an Incus
+     * failure, is `$failure`; a read that was not delivered is `unreachable` or `timeout`.
      *
      * @param  array{project: string, name: string}  $container
      */
-    private function running(Instance $instance, array $container, float $deadline): bool
+    private function running(Instance $instance, array $container, float $deadline, string $failure): bool
     {
         $read = $this->call($instance, 'incus.instance.read', static fn (int $budgetMs): array => [...$container, 'timeout_seconds' => max(1, intdiv($budgetMs + 999, 1000))],
-            $deadline, 'unreachable');
+            $deadline, $failure);
         if (($read['state'] ?? null) !== 'present') {
-            throw new WorkspaceReadUnknown('unreachable');
+            throw new WorkspaceReadUnknown($failure);
         }
 
         return ($read['status'] ?? null) === 'Running';
@@ -389,7 +399,7 @@ final readonly class ContainerWorkspaceRead
 
     /**
      * One `git.worktree.read` of `/srv/workspace` as `agent`, every name decoded as main decodes it (`lossy_names`). An absent
-     * work tree, or a read that fails, is `$failure`.
+     * work tree, or a Git failure, is `$failure`.
      *
      * @param  array{project: string, name: string}  $container
      * @param  array<string, mixed>  $options
@@ -407,8 +417,31 @@ final readonly class ContainerWorkspaceRead
     }
 
     /**
+     * `HEAD`'s branch as main reads it, `symbolic-ref --short`: `heads/<name>` where another ref holds the short name. The
+     * `counts_only` read answers that call; a branch name that is not UTF-8 fails it, and the full read's decoded name stands.
+     *
+     * @param  array{project: string, name: string}  $copy
+     * @param  array<string, mixed>  $tree
+     */
+    private function head(Instance $instance, array $copy, array $tree, float $deadline): ?string
+    {
+        try {
+            $counted = $this->call($instance, 'git.worktree.read', static fn (int $budgetMs): array => ['worktree' => self::Workspace,
+                'at' => ['instance' => $copy, 'user' => 'agent'], 'budget_ms' => min(10_000, $budgetMs), 'counts_only' => true], $deadline, self::Unreadable);
+            $branch = ($counted['state'] ?? null) === 'present' ? ($counted['branch'] ?? null) : ($tree['branch'] ?? null);
+        } catch (WorkspaceReadUnknown $unknown) {
+            if ($unknown->reason !== self::Unreadable) {
+                throw $unknown;
+            }
+            $branch = $tree['branch'] ?? null;
+        }
+
+        return is_string($branch) && trim($branch, " \t\n\r\v\f") !== '' ? self::text($branch) : null;
+    }
+
+    /**
      * The default's branch heads and stashes now, as the baseline of a copy that recorded none; null when the default does not run
-     * or cannot be read, unless the budget ran out.
+     * or Git cannot read it. A read that was not delivered, or ran out of time, ends the whole read.
      *
      * @return array{heads: list<string>, stashes: list<string>, untracked: null}|null
      */
@@ -416,67 +449,139 @@ final readonly class ContainerWorkspaceRead
     {
         $container = ['project' => $default->incus_project, 'name' => $default->container_name];
         try {
-            if (! $this->running($instance, $container, $deadline)) {
+            if (! $this->running($instance, $container, $deadline, self::Unreadable)) {
                 return null;
             }
-            $tree = $this->worktree($instance, $container, $deadline, 'unreadable');
+            $tree = $this->worktree($instance, $container, $deadline, self::Unreadable);
         } catch (WorkspaceReadUnknown $unknown) {
-            if ($unknown->reason === 'timeout') {
+            if ($unknown->reason !== self::Unreadable) {
                 throw $unknown;
             }
 
             return null;
         }
-        $heads = self::oids(array_map(static fn (mixed $head): mixed => is_array($head) ? ($head['commit'] ?? null) : null, is_array($tree['heads'] ?? null) ? $tree['heads'] : []));
-        $heads = array_values(array_unique($heads));
-        sort($heads);
+        $heads = self::sorted(self::oids(array_map(static fn (mixed $head): mixed => is_array($head) ? ($head['commit'] ?? null) : null,
+            is_array($tree['heads'] ?? null) ? $tree['heads'] : [])));
         $stashes = self::oids(array_map(static fn (mixed $stash): mixed => is_array($stash) ? ($stash['commit'] ?? null) : null, is_array($tree['stashes'] ?? null) ? $tree['stashes'] : []));
 
         return ['heads' => $heads, 'stashes' => $stashes, 'untracked' => null];
     }
 
     /**
-     * The commits the copy's branches reach beyond `$negative` and every remote-tracking ref, less those the default still holds
-     * and reaches (`$defaultHeads`, only for a `default_now` baseline): their count, and each tip's own count. A tip that the
-     * exclusions reach counts 0, so a branch counts exactly when main's `lost` holds its commit.
+     * Main's `lost`: the commits the copy's branches reach beyond `$negative` and every remote-tracking ref, less those the default
+     * still holds and reaches (`$defaultHeads`, only for `default_now`). Answers their count, the tips main's set holds (`members`)
+     * and the own count of each tip the answer names. With no lost commit nothing more is read. Up to 5,000 the set is listed, as
+     * main hands it to the held step; above, main inherits nothing, and each tip's membership is one commit less with it as `minus`.
      *
      * @param  array{project: string, name: string}  $copy
+     * @param  list<array{string, string}>  $heads
      * @param  list<string>  $tips
      * @param  list<string>  $negative
      * @param  list<string>|null  $defaultHeads
-     * @return array{int, array<string, int>}
+     * @return array{int, array<string, true>, array<string, int>}
      */
-    private function unpushed(Instance $instance, array $copy, ?InstanceRuntime $default, array $tips, array $negative, ?array $defaultHeads, float $deadline): array
+    private function unpushed(Instance $instance, array $copy, ?InstanceRuntime $default, array $heads, array $tips, array $negative, ?array $defaultHeads,
+        ?string $current, float $deadline): array
     {
-        $not = $this->carry($instance, $negative, $deadline);
-        // The total takes main's tips as a kind, every ref under refs/heads/; each tip's own count takes the tip alone.
-        $set = static fn (array $tips, array $minus): array => ['count_set' => [...$tips, 'not' => $not, 'not_remotes' => true, 'ignore_missing' => true,
+        $not = $this->carry($instance, $this->heldByCopy($instance, $copy, $negative, $deadline), $deadline);
+        $query = static fn (array $tips, bool $branches, array $minus): array => ['count_set' => ['tips' => $tips,
+            ...($branches ? ['tips_refs' => ['heads']] : []), 'not' => $not, 'not_remotes' => true, 'ignore_missing' => true,
             ...($minus === [] ? [] : ['minus' => $minus])]];
-        $inherited = [];
-        if ($defaultHeads !== null && $defaultHeads !== [] && $default !== null) {
-            $lost = self::number($this->history($instance, $copy, [$set(['tips_refs' => ['heads']], [])], $deadline)[0]);
-            if ($lost > 0 && $lost <= self::HeldCommits) {
-                $inherited = $this->held($instance, $default, $this->lost($instance, $copy, $not, $deadline), $defaultHeads, $deadline);
-            }
+        $total = self::number($this->history($instance, $copy, [$query([], true, [])], $deadline)[0]);
+        if ($total === 0) {
+            return [0, [], []];
         }
+        $inherited = [];
+        if ($total <= self::HeldCommits) {
+            $lost = $this->lost($instance, $copy, $not, $deadline);
+            if ($defaultHeads !== null && $defaultHeads !== [] && $default !== null) {
+                $inherited = $this->held($instance, $default, $lost, $defaultHeads, $deadline);
+            }
+            $kept = array_flip(array_diff($lost, $inherited));
+            $members = array_fill_keys(array_values(array_filter($tips, static fn (string $tip): bool => isset($kept[$tip]))), true);
+            $count = $total - count($inherited);
+        } else {
+            $answers = [];
+            foreach (self::batches(array_map(static fn (string $tip): array => $query([], true, [$tip]), $tips)) as $batch) {
+                array_push($answers, ...$this->history($instance, $copy, $batch, $deadline));
+            }
+            $members = [];
+            foreach ($tips as $index => $tip) {
+                if ($total - self::number($answers[$index] ?? null) === 1) {
+                    $members[$tip] = true;
+                }
+            }
+            $count = $total;
+        }
+        // Main counts own commits only for the branches it names and the checked-out one.
+        $named = array_slice(self::ordered(array_values(array_filter($heads, static fn (array $head): bool => isset($members[$head[1]])))), 0, self::Names);
+        $asked = self::sorted([...array_column($named, 1), ...($current !== null && isset($members[$current]) ? [$current] : [])]);
         $minus = $this->carry($instance, $inherited, $deadline);
-        $queries = [$set(['tips_refs' => ['heads']], $minus), ...array_map(static fn (string $tip): array => $set(['tips' => [$tip]], $minus), $tips)];
+        $answers = [];
+        foreach (self::batches(array_map(static fn (string $tip): array => $query([$tip], false, $minus), $asked)) as $batch) {
+            array_push($answers, ...$this->history($instance, $copy, $batch, $deadline));
+        }
+        $own = [];
+        foreach ($asked as $index => $tip) {
+            $own[$tip] = self::number($answers[$index] ?? null);
+        }
+
+        return [$count, $members, $own];
+    }
+
+    /**
+     * Branches in main's order: (name, commit) pairs by code point, which is the byte order of UTF-8, never as numbers.
+     *
+     * @param  list<array{string, string}>  $heads
+     * @return list<array{string, string}>
+     */
+    private static function ordered(array $heads): array
+    {
+        usort($heads, static fn (array $a, array $b): int => strcmp($a[0], $b[0]) ?: strcmp($a[1], $b[1]));
+
+        return $heads;
+    }
+
+    /**
+     * The exclusions as one list within the primitives' 5,000 entries. Main's rev-list skips an id the copy lacks
+     * (`--ignore-missing`), so above 5,000 only the ids the copy holds stay: `reached` of the ids from themselves, 5,000 at a time.
+     *
+     * @param  array{project: string, name: string}  $copy
+     * @param  list<string>  $negative
+     * @return list<string>
+     */
+    private function heldByCopy(Instance $instance, array $copy, array $negative, float $deadline): array
+    {
+        if (count($negative) <= self::ListEntries) {
+            return $negative;
+        }
+        $chunks = array_chunk($negative, self::ListEntries);
+        $queries = [];
+        foreach ($chunks as $chunk) {
+            $list = $this->carry($instance, $chunk, $deadline);
+            $queries[] = ['reached' => ['commits' => $list, 'from' => $list]];
+        }
         $answers = [];
         foreach (self::batches($queries) as $batch) {
             array_push($answers, ...$this->history($instance, $copy, $batch, $deadline));
         }
-        $own = [];
-        foreach ($tips as $index => $tip) {
-            $own[$tip] = self::number($answers[$index + 1] ?? null);
+        $held = [];
+        foreach ($chunks as $index => $chunk) {
+            array_push($held, ...self::masked($chunk, $answers[$index] ?? null));
+        }
+        $held = self::sorted($held);
+        if (count($held) > self::ListEntries) {
+            // More than 5,000 exclusions the copy holds: no list of the primitives carries them.
+            throw new WorkspaceReadUnknown('not_a_repository');
         }
 
-        return [self::number($answers[0] ?? null), $own];
+        return $held;
     }
 
     /**
-     * The commits main hands the default's held step, `rev-list <tips> --not --remotes <negative>`, page by page, at most
-     * `HeldCommits`. The tips are every ref under refs/heads/ (`tips_refs`) and `$not` is carried as `count_set` takes it, so no
-     * number of branches or baseline heads passes the order's 4 KiB.
+     * The commits main hands the default's held step, `rev-list <tips> --not --remotes <negative>`, page by page. The tips are
+     * every ref under refs/heads/ (`tips_refs`) and `$not` is carried as `count_set` takes it, so no number of branches or baseline
+     * heads passes the order's 4 KiB.
      *
      * @param  array{project: string, name: string}  $copy
      * @param  list<string>|array{blob: array{sha256: string}}  $not
@@ -487,19 +592,19 @@ final readonly class ContainerWorkspaceRead
         $lost = [];
         $skip = 0;
         do {
-            $page = $this->history($instance, $copy, [['reachable' => ['tips_refs' => ['heads'], 'not' => $not, 'not_remotes' => true, 'skip' => $skip]]], $deadline)[0];
+            $page = $this->history($instance, $copy, [['reachable' => ['tips' => [], 'tips_refs' => ['heads'], 'not' => $not, 'not_remotes' => true, 'skip' => $skip]]], $deadline)[0];
             $commits = is_array($page) ? self::oids($page['commits'] ?? []) : [];
             array_push($lost, ...$commits);
             $more = is_array($page) && ($page['truncated'] ?? false) === true && is_int($page['next_skip'] ?? null) && $page['next_skip'] > $skip;
             $skip = $more ? $page['next_skip'] : $skip;
-        } while ($more && count($lost) < self::HeldCommits);
+        } while ($more);
 
         return array_values(array_unique($lost));
     }
 
     /**
-     * Main's held step: the lost commits the default holds and reaches from its branches now, by `reached`'s mask. A default that
-     * cannot be read inherits nothing, unless the budget ran out.
+     * Main's held step: the lost commits the default holds and reaches from its branches now, by `reached`'s mask. A default Git
+     * cannot read inherits nothing; a read that was not delivered, or ran out of time, ends the whole read.
      *
      * @param  list<string>  $lost
      * @param  list<string>  $defaultHeads
@@ -513,28 +618,39 @@ final readonly class ContainerWorkspaceRead
         $container = ['project' => $default->incus_project, 'name' => $default->container_name];
         try {
             $answer = $this->history($instance, $container, [['reached' => ['commits' => $this->carry($instance, $lost, $deadline),
-                'from' => $this->carry($instance, $defaultHeads, $deadline)]]], $deadline, 'unreadable')[0];
+                'from' => $this->carry($instance, array_slice($defaultHeads, 0, self::ListEntries), $deadline)]]], $deadline, self::Unreadable)[0];
         } catch (WorkspaceReadUnknown $unknown) {
-            if ($unknown->reason === 'timeout') {
+            if ($unknown->reason !== self::Unreadable) {
                 throw $unknown;
             }
 
             return [];
         }
-        $mask = is_array($answer) && is_string($answer['mask'] ?? null) ? $answer['mask'] : '';
-        $held = [];
-        foreach ($lost as $index => $commit) {
-            $digit = $mask[intdiv($index, 4)] ?? '0';
-            if ((hexdec($digit) & (8 >> ($index % 4))) !== 0) {
-                $held[] = $commit;
-            }
-        }
 
-        return $held;
+        return self::masked($lost, $answer);
     }
 
     /**
-     * One `git.history.read` of `/srv/workspace` as `agent`; its answers in order. A read that fails is `$failure`.
+     * The entries of `$commits` whose bit `reached`'s mask sets.
+     *
+     * @param  list<string>  $commits
+     * @return list<string>
+     */
+    private static function masked(array $commits, mixed $answer): array
+    {
+        $mask = is_array($answer) && is_string($answer['mask'] ?? null) ? $answer['mask'] : '';
+        $set = [];
+        foreach ($commits as $index => $commit) {
+            if ((hexdec($mask[intdiv($index, 4)] ?? '0') & (8 >> ($index % 4))) !== 0) {
+                $set[] = $commit;
+            }
+        }
+
+        return $set;
+    }
+
+    /**
+     * One `git.history.read` of `/srv/workspace` as `agent`; its answers in order. A Git failure is `$failure`.
      *
      * @param  array{project: string, name: string}  $container
      * @param  list<array<string, mixed>>  $queries
@@ -574,7 +690,7 @@ final readonly class ContainerWorkspaceRead
             $bytes += $size;
         }
 
-        return $batches;
+        return $batches === [[]] ? [] : $batches;
     }
 
     /**
@@ -602,8 +718,9 @@ final readonly class ContainerWorkspaceRead
     }
 
     /**
-     * One catalogue read: its output, or `WorkspaceReadUnknown` with `timeout` for a spent budget and `$failure` for any other
-     * failure of the read itself.
+     * One catalogue read: its output, or `WorkspaceReadUnknown`. A spent budget is `timeout`. A failure of the action's own
+     * family, the executor having read and found the resource unreadable, is `$failure`. Every other failure is a read that was
+     * not delivered, such as a blob it could not fetch or input it refused, and is `unreachable`, as main's signed read gives it.
      *
      * @param  callable(int): array<string, mixed>  $input
      * @return array<string, mixed>
@@ -615,10 +732,30 @@ final readonly class ContainerWorkspaceRead
             return $reply['output'];
         }
         if (isset($reply['failed'])) {
-            throw new WorkspaceReadUnknown(in_array($reply['failed'], ['git.read_timeout', 'incus.operation_timeout'], true) ? 'timeout' : $failure);
+            $code = $reply['failed'];
+            if (in_array($code, ['git.read_timeout', 'incus.operation_timeout'], true)) {
+                throw new WorkspaceReadUnknown('timeout');
+            }
+            $family = strstr($action, '.', true).'.';
+
+            throw new WorkspaceReadUnknown(str_starts_with($code, $family) && ! str_ends_with($code, '.input_invalid') ? $failure : 'unreachable');
         }
 
         throw new WorkspaceReadUnknown($reply['reason']);
+    }
+
+    /**
+     * Unique values in byte order, never compared as numbers.
+     *
+     * @param  array<array-key, string>  $values
+     * @return list<string>
+     */
+    private static function sorted(array $values): array
+    {
+        $values = array_values(array_unique($values, SORT_STRING));
+        sort($values, SORT_STRING);
+
+        return $values;
     }
 
     /** @return list<string> */
@@ -652,9 +789,9 @@ final readonly class ContainerWorkspaceRead
     }
 
     /**
-     * A path class of `git.worktree.read` as main counts it: the full count and the first names.
+     * A path class of `git.worktree.read`: the full count and the paths the answer holds.
      *
-     * @return array{count: int, names: list<string>}
+     * @return array{count: int, paths: list<string>}
      */
     private static function paths(mixed $class): array
     {
@@ -662,7 +799,28 @@ final readonly class ContainerWorkspaceRead
             throw new WorkspaceReadUnknown('not_a_repository');
         }
 
-        return ['count' => $class['count'], 'names' => array_map(self::text(...), array_slice(array_values(array_filter($class['paths'], is_string(...))), 0, self::Names))];
+        return ['count' => $class['count'], 'paths' => array_values(array_filter($class['paths'], is_string(...)))];
+    }
+
+    /**
+     * Whether the answer's bound cut a class before main's fifth name.
+     *
+     * @param  array{count: int, paths: list<string>}  $class
+     */
+    private static function cut(array $class): bool
+    {
+        return count($class['paths']) < min($class['count'], self::Names);
+    }
+
+    /**
+     * A path class as main answers it: the full count and the first names.
+     *
+     * @param  array{count: int, paths: list<string>}  $class
+     * @return array{count: int, names: list<string>}
+     */
+    private static function names(array $class): array
+    {
+        return ['count' => $class['count'], 'names' => array_map(self::text(...), array_slice($class['paths'], 0, self::Names))];
     }
 
     private function runtime(Instance $instance): ?InstanceRuntime

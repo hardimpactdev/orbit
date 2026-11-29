@@ -170,6 +170,12 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
         /** @var list<string> paths that hold an asleep marker */
         public array $markers = [];
 
+        /** @var array<string, string> a failure code by action, or by `<action> <container>`, answered instead of the read */
+        public array $failures = [];
+
+        /** Bytes a full worktree read without `heads_bound` leaves for paths after its heads and stashes; null for no bound. */
+        public ?int $room = null;
+
         public function __construct(public array $actions, public array $features, public int $page) {}
 
         public function capabilities(int $node, float $deadline): array
@@ -189,6 +195,11 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             $payload = json_decode((string) base64_decode(explode('.', $order->wire)[0], true), true, flags: JSON_THROW_ON_ERROR);
             $this->orders[] = ['action' => $payload['action'], 'input' => $payload['input']];
             $line = ['operation' => $order->operation, 'action' => $payload['action'], 'target' => $payload['target']];
+            $container = $payload['input']['at']['instance']['name'] ?? $payload['input']['name'] ?? '';
+            $failure = $this->failures[$payload['action'].' '.$container] ?? $this->failures[$payload['action']] ?? null;
+            if ($failure !== null) {
+                return [...$line, 'status' => 'failed', 'code' => $failure];
+            }
             try {
                 $output = match ($payload['action']) {
                     'incus.instance.read' => $this->instance($payload['input']),
@@ -243,21 +254,56 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             return $text;
         }
 
-        /** @return list<string> */
-        private function list(mixed $list): array
+        /**
+         * A list operand as the executor takes it: inline or a blob, at most `$limit` entries, object ids of the repository's own
+         * width when `$width` is given; anything else refuses `git.input_invalid`.
+         *
+         * @return list<string>
+         */
+        private function list(mixed $list, int $limit = 5000, ?int $width = null): array
         {
-            return is_array($list) && isset($list['blob']) ? json_decode($this->blobs[$list['blob']['sha256']], true, flags: JSON_THROW_ON_ERROR) : ($list ?? []);
+            $values = is_array($list) && isset($list['blob']) ? json_decode($this->blobs[$list['blob']['sha256']], true, flags: JSON_THROW_ON_ERROR) : ($list ?? []);
+            if (count($values) > $limit || ($width !== null && array_filter($values, static fn (string $value): bool => strlen($value) !== $width) !== [])) {
+                throw new RuntimeException('git.input_invalid');
+            }
+
+            return $values;
+        }
+
+        private function width(string $repository): int
+        {
+            return trim($this->git($repository, 'rev-parse', '--show-object-format')[1]) === 'sha256' ? 64 : 40;
+        }
+
+        /** The executor's rule for a set query: `tips` is required, even empty. */
+        private function sets(array $query): void
+        {
+            if (! array_key_exists('tips', $query)) {
+                throw new RuntimeException('git.input_invalid');
+            }
         }
 
         /** @return array<string, mixed> */
         private function worktree(array $input): array
         {
-            expect($input['lossy_names'] ?? false)->toBeTrue()->and($input)->not->toHaveKey('renames');
+            expect($input)->not->toHaveKey('renames')->not->toHaveKey('stashes_except');
             $repository = $this->repository($input);
             [$code] = $this->git($repository, 'rev-parse', '--show-toplevel');
-            if ($code !== 0) {
+            [$status, $listing] = $this->git($repository, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames');
+            if ($code !== 0 || $status !== 0) {
                 throw new RuntimeException('git.read_failed');
             }
+            [$code, $short] = $this->git($repository, 'symbolic-ref', '--quiet', '--short', 'HEAD');
+            [, $head] = $this->git($repository, 'rev-parse', '--verify', '--quiet', 'HEAD');
+            if ($input['counts_only'] ?? false) {
+                expect($input)->not->toHaveKey('lossy_names');
+                if ($code === 0 && ! mb_check_encoding($short, 'UTF-8')) {
+                    throw new RuntimeException('git.read_failed');
+                }
+
+                return ['state' => 'present', 'head' => trim($head) ?: null, 'branch' => $code === 0 ? rtrim($short, "\n") : null];
+            }
+            expect($input['lossy_names'] ?? false)->toBeTrue();
             [, $listed] = $this->git($repository, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/');
             $heads = [];
             foreach (array_filter(explode("\n", $listed)) as $line) {
@@ -266,10 +312,9 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             }
             [$code, $named] = $this->git($repository, 'symbolic-ref', '--quiet', '--no-recurse', 'HEAD');
             $branch = $code === 0 ? self::lossy(substr(rtrim($named, "\n"), strlen('refs/heads/'))) : null;
-            [, $status] = $this->git($repository, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames');
-            $except = $this->list($input['untracked_except'] ?? []);
+            $except = $this->list($input['untracked_except'] ?? [], 10_000);
             [$modified, $untracked] = [[], []];
-            foreach (array_filter(explode("\0", $status), static fn (string $entry): bool => $entry !== '') as $entry) {
+            foreach (array_filter(explode("\0", $listing), static fn (string $entry): bool => $entry !== '') as $entry) {
                 $path = self::lossy(substr($entry, 3));
                 if (! str_starts_with($entry, '??')) {
                     $modified[] = $path;
@@ -281,19 +326,41 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             [$code] = $this->git($repository, 'rev-parse', '--verify', '--quiet', 'refs/stash');
             if ($code === 0) {
                 [, $log] = $this->git($repository, 'log', '--walk-reflogs', '-z', '--format=%H %gd: %gs', 'refs/stash', '--');
-                $skip = $this->list($input['stashes_except'] ?? []);
                 foreach (array_filter(explode("\0", $log), static fn (string $entry): bool => $entry !== '') as $entry) {
                     [$commit, $label] = explode(' ', $entry, 2);
-                    if (! in_array($commit, $skip, true)) {
-                        $stashes[] = ['commit' => $commit, 'label' => self::lossy($label)];
-                    }
+                    $stashes[] = ['commit' => $commit, 'label' => self::lossy($label)];
                 }
             }
-            [, $head] = $this->git($repository, 'rev-parse', '--verify', '--quiet', 'HEAD');
+            $bound = $input['heads_bound'] ?? null;
+            if ($bound !== null) {
+                $heads = ['count' => count($heads), 'first' => array_slice($heads, 0, $bound['first']), 'named' => []];
+                $stashes = ['count' => count($stashes), 'first' => array_slice($stashes, 0, $bound['first']), 'named' => []];
+            }
+            // The answer's bound: the first five untracked paths keep their room, then modified paths, then the other untracked ones.
+            [$listedModified, $listedUntracked] = [$modified, $untracked];
+            if ($this->room !== null && $bound === null) {
+                $left = $this->room;
+                $take = static function (array $paths) use (&$left): array {
+                    $kept = [];
+                    foreach ($paths as $path) {
+                        $cost = strlen(json_encode($path, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)) + 1;
+                        if ($cost > $left) {
+                            break;
+                        }
+                        $left -= $cost;
+                        $kept[] = $path;
+                    }
+
+                    return $kept;
+                };
+                $first = $take(array_slice($untracked, 0, 5));
+                $listedModified = $take($modified);
+                $listedUntracked = count($first) < min(5, count($untracked)) ? $first : [...$first, ...$take(array_slice($untracked, 5))];
+            }
 
             return ['state' => 'present', 'head' => trim($head) ?: null, 'branch' => $branch, 'staged' => 0, 'unstaged' => 0, 'unmerged' => 0,
-                'modified' => ['count' => count($modified), 'paths' => $modified, 'truncated' => false],
-                'untracked' => ['count' => count($untracked), 'paths' => $untracked, 'truncated' => false],
+                'modified' => ['count' => count($modified), 'paths' => $listedModified, 'truncated' => count($listedModified) < count($modified)],
+                'untracked' => ['count' => count($untracked), 'paths' => $listedUntracked, 'truncated' => count($listedUntracked) < count($untracked)],
                 'stashes' => $stashes, 'heads' => $heads];
         }
 
@@ -316,23 +383,28 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
         private function countSet(string $repository, array $set): int
         {
             expect($set['not_remotes'])->toBeTrue()->and($set['ignore_missing'])->toBeTrue();
+            $this->sets($set);
+            $width = $this->width($repository);
             $arguments = ['rev-list', '--ignore-missing', ...(in_array('heads', $set['tips_refs'] ?? [], true) ? ['--branches'] : []),
-                '--not', '--remotes', '--not', '--end-of-options', ...$this->list($set['tips'] ?? []),
-                ...array_map(static fn (string $not): string => '^'.$not, $this->list($set['not'] ?? [])), '--'];
+                '--not', '--remotes', '--not', '--end-of-options', ...$this->list($set['tips'], width: $width),
+                ...array_map(static fn (string $not): string => '^'.$not, $this->list($set['not'] ?? [], width: $width)), '--'];
+            $minus = $this->list($set['minus'] ?? [], width: $width);
             [$code, $listed] = $this->git($repository, ...$arguments);
             if ($code !== 0) {
                 throw new RuntimeException('git.read_failed');
             }
 
-            return count(array_diff(array_filter(explode("\n", $listed)), $this->list($set['minus'] ?? [])));
+            return count(array_diff(array_filter(explode("\n", $listed)), $minus));
         }
 
         /** @return array{commits: list<string>, truncated: bool, next_skip: int} */
         private function reachable(string $repository, array $reachable): array
         {
             expect($reachable['not_remotes'])->toBeTrue();
+            $this->sets($reachable);
+            $width = $this->width($repository);
             $arguments = ['rev-list', '--ignore-missing', ...(in_array('heads', $reachable['tips_refs'] ?? [], true) ? ['--branches'] : []),
-                ...$this->list($reachable['tips'] ?? []), '--not', '--remotes', ...$this->list($reachable['not'] ?? [])];
+                ...$this->list($reachable['tips'], width: $width), '--not', '--remotes', ...$this->list($reachable['not'] ?? [], width: $width)];
             [, $listed] = $this->git($repository, ...$arguments);
             $all = array_values(array_filter(explode("\n", $listed)));
             $commits = array_slice($all, $reachable['skip'], $this->page);
@@ -343,10 +415,12 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
         /** @return array{count: int, mask: string} */
         private function reached(string $repository, array $reached): array
         {
-            $commits = $this->list($reached['commits']);
+            $width = $this->width($repository);
+            $commits = $this->list($reached['commits'], width: $width);
+            $from = $this->list($reached['from'], width: $width);
             [, $held] = $this->git($repository, ...['rev-list', '--no-walk=unsorted', '--ignore-missing', ...$commits]);
             $held = array_filter(explode("\n", $held));
-            [, $beyond] = $held === [] ? [0, ''] : $this->git($repository, ...['rev-list', '--ignore-missing', ...$held, '--not', ...$this->list($reached['from'])]);
+            [, $beyond] = $held === [] ? [0, ''] : $this->git($repository, ...['rev-list', '--ignore-missing', ...$held, '--not', ...$from]);
             $in = array_diff($held, array_filter(explode("\n", $beyond)));
             $bits = array_map(static fn (string $commit): int => in_array($commit, $in, true) ? 1 : 0, $commits);
             $mask = '';
@@ -363,11 +437,14 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
 }
 
 /** Main's answer, over the SSH path, and the composed answer, on the same repositories. */
-function composedBoth(Instance $instance, array $published = [], int $page = 1000): array
+function composedBoth(Instance $instance, array $published = [], int $page = 1000, ?Closure $setup = null): array
 {
     app()->instance(NodeReadBus::class, composedExecutor([], []));
     $main = app(ContainerWorkspaceRead::class)->read($instance, $published);
     $executor = composedExecutor(page: $page);
+    if ($setup !== null) {
+        $setup($executor);
+    }
     $composed = app(ContainerWorkspaceRead::class)->read($instance, $published);
     expect(array_unique(array_column($executor->orders, 'action')))->each->toBeIn(ContainerWorkspaceRead::ComposedActions);
 
@@ -386,7 +463,7 @@ it('reads a clean clone against its recorded baseline as main reads it, the stas
     [$main, $composed, $executor] = composedBoth($this->clone);
     expect($main['state'])->toBe('clean')->and($main['baseline'])->toBe('recorded')->and($composed)->toBe($main);
     $tree = collect($executor->orders)->firstWhere('action', 'git.worktree.read')['input'];
-    expect($tree['untracked_except'])->toBe(['notes.txt', '.env', '.env.testing'])->and($tree['stashes_except'])->toHaveCount(1);
+    expect($tree['untracked_except'])->toBe(['notes.txt', '.env', '.env.testing'])->and($tree)->not->toHaveKey('stashes_except');
 });
 
 it('counts local work as main counts it: commits, a branch, a tracked change, an untracked file and a new stash', function (): void {
@@ -443,7 +520,7 @@ it('reads a copy without a baseline against the default now, with the held step 
     [$main, $composed, $executor] = composedBoth($this->clone, $published, page: 1);
     $pages = collect($executor->orders)->map(fn (array $order): ?array => $order['input']['queries'][0]['reachable'] ?? null)->filter()->values();
     expect($main['baseline'])->toBe('default_now')->and($main['unpushed'])->toBe(1)->and($composed)->toBe($main)
-        ->and($pages)->toHaveCount(3)->and($pages[0]['tips_refs'])->toBe(['heads'])->and($pages[0])->not->toHaveKey('tips')
+        ->and($pages)->toHaveCount(3)->and($pages[0]['tips_refs'])->toBe(['heads'])->and($pages[0]['tips'])->toBe([])
         ->and(array_keys($pages[0]['not']))->toBe(['blob'])->and($pages->pluck('skip')->all())->toBe([0, 1, 2]);
 });
 
