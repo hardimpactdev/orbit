@@ -333,6 +333,10 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 `operation-task-copy-turn` drives container T3 turns using `swamp/ansible/t3_copy_rpc.mjs`.
 
+#### Idle task copies
+
+A task copy runs only Orbit's turns. When the Gateway builds a Node converge's input (`InstanceHostIntent`), it reads which copies' groups have a `tasks.copy_turn` open. Each copy without one gets `idle_since` in its `t3_files` entry: the time of that read, in UTC. A copy whose turn was cancelled or timed out, or whose group is parked, is idle. The converge's T3 restart then ignores that copy's runs that were requested before `idle_since` ([Skip a phase whose input did not change](/reference/node-provisioning#skip-a-phase-whose-input-did-not-change)).
+
 ### Turn model and effort
 
 Swamp passes the resolved `model` and `effort` ([Copy turn agents](/reference/tasks#copy-turn-agents)) on each turn request. Before checkout or launch, `task-copy-turn.yml` verifies the provider instance's driver in `settings.json` (`tasks.copy_turn_model_unverified` if unreadable or unknown). Claude and Codex check `model-manifest.json` (plus the Codex probe for uncatalogued Codex models). Because `agy` discovers models dynamically at runtime and T3's static cached `model-manifest.json` omits newer models such as `gemini-4-neon` and `gemini-4-hydrogen`, Antigravity validates the model and effort directly against Orbit's admitted Antigravity model map (`InstanceContainer::AntigravityModels`), failing unoffered models or efforts with `tasks.copy_turn_model_unoffered`.

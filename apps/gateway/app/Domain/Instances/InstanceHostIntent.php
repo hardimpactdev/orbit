@@ -312,7 +312,7 @@ final readonly class InstanceHostIntent
      * turns before it restarts T3 there, and its unit drop-ins as its create writes them (InstanceContainer::t3DropIns). A default
      * runs no T3. A task copy runs only Orbit's turns: one whose group has no `tasks.copy_turn` open names `idle_since`, this read's time,
      * and the converge ignores its runs requested before it, so a run that a cancelled, cut or parked turn left open cannot hold it; a
-     * run requested later is a new turn's and still defers (docs/reference/node-provisioning.md).
+     * run requested later is a new turn's and still defers (docs/reference/development-containers.md#idle-task-copies).
      *
      * @return list<array{project: string, container: string, program: string, idle_since: ?string, files: list<array{path: string, content: string, mode: string}>}>
      */

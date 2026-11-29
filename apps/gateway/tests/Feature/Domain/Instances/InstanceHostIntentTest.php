@@ -246,7 +246,7 @@ describe('the container branch of the app-dev converge', function (): void {
             ->and($files[1]['files'])->toBe(InstanceContainer::t3DropIns($conn, app(CurrentRecipe::class)->currentRecipe()->instances ?? throw new LogicException('no folders')));
     });
 
-    // docs/reference/node-provisioning.md: a cancelled, timed-out or parked copy's turn holds no converge, an open one does.
+    // docs/reference/development-containers.md#idle-task-copies: a cancelled, timed-out or parked copy's turn holds no converge, an open one does.
     it('names a task copy whose group has no copy turn open idle since this read, and a copy with an open turn or a clone of no group not', function (): void {
         $node = instanceHostNode();
         app(InstanceHostIntent::class)->prepare($node);
