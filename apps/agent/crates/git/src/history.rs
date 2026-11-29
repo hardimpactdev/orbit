@@ -46,7 +46,16 @@ enum Query {
     /// The paths that differ between two revisions.
     ChangedPaths { from: String, to: String },
     /// The commits `tips` reach and `not` do not, newest first; a missing commit is skipped.
-    Reachable { tips: Vec<String>, not: Vec<String> },
+    Reachable {
+        tips: Vec<String>,
+        not: Vec<String>,
+        /// Whether every ref under `refs/remotes/` excludes what it reaches too, as `count_set`'s does.
+        #[serde(default)]
+        not_remotes: bool,
+        /// How many commits of the list to pass over first; the answer then says where the next page starts.
+        #[serde(default, deserialize_with = "crate::given")]
+        skip: Option<u32>,
+    },
     /// The object a full ref names, or none.
     Ref(String),
     /// The paths `to` changed since `base` that also differ from `to` in every revision of `against` the repository
@@ -196,6 +205,9 @@ pub enum Answer {
         commits: Vec<String>,
         /// Whether more were reachable than `commits` holds.
         truncated: bool,
+        /// With `skip`, the `skip` of the next page: `skip` plus the commits answered. Left out without `skip`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        next_skip: Option<u64>,
     },
     /// `common_paths`.
     Common {
@@ -374,7 +386,8 @@ fn read(
 }
 
 /// Fills the lists' items in, within `left` bytes. Every list shares the bound in query order, whatever its kind: an
-/// earlier answer is never cut for a later one.
+/// earlier answer is never cut for a later one. A `reachable` page's `next_skip` was sized for every listed commit, so it
+/// only shrinks here, to `skip` plus the commits that fit.
 fn fill_lists(history: &mut History, mut pending: Vec<(usize, Vec<String>)>, mut left: usize) {
     pending.sort_by_key(|(at, _)| *at);
     for (at, items) in pending {
@@ -383,7 +396,11 @@ fn fill_lists(history: &mut History, mut pending: Vec<(usize, Vec<String>)>, mut
             Answer::Reachable {
                 commits: held,
                 truncated,
+                next_skip,
             } => {
+                if let Some(next) = next_skip {
+                    *next -= length(items.len());
+                }
                 for commit in items {
                     let cost = embedded(&commit).saturating_sub(2) + 1;
                     if cost > left {
@@ -392,6 +409,9 @@ fn fill_lists(history: &mut History, mut pending: Vec<(usize, Vec<String>)>, mut
                     }
                     left -= cost;
                     held.push(commit);
+                    if let Some(next) = next_skip {
+                        *next += 1;
+                    }
                 }
             }
             _ => {}
@@ -554,13 +574,10 @@ fn answer(
                 truncated: false,
             })
         }
-        Query::Reachable { tips, not } => {
-            let (commits, truncated) = reachable(system, repository, tips, not)?;
+        Query::Reachable { .. } => {
+            let (commits, answer) = page(system, repository, query)?;
             reached.push((index, commits));
-            Answer::Reachable {
-                commits: Vec::new(),
-                truncated,
-            }
+            answer
         }
         Query::Ref(reference) => Answer::Commit(resolve(system, CODE, repository, reference)?),
         Query::CommonPaths {
@@ -601,13 +618,13 @@ fn sets(
             } else {
                 Missing::Fail
             };
-            let remotes = if *not_remotes {
-                Remotes::Excluded
-            } else {
-                Remotes::Ignored
-            };
             Ok(Answer::Total(count_set(
-                system, repository, lists, tips_refs, remotes, missing,
+                system,
+                repository,
+                lists,
+                tips_refs,
+                Remotes::from(*not_remotes),
+                missing,
             )?))
         }
         Query::Reached { commits, from, not } => {
@@ -626,11 +643,33 @@ enum Missing {
     Fail,
 }
 
-/// Whether `count_set` excludes what every ref under `refs/remotes/` reaches.
+/// Whether `count_set` or `reachable` excludes what every ref under `refs/remotes/` reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Remotes {
     Excluded,
     Ignored,
+}
+
+impl From<bool> for Remotes {
+    fn from(not_remotes: bool) -> Self {
+        if not_remotes {
+            Self::Excluded
+        } else {
+            Self::Ignored
+        }
+    }
+}
+
+impl Remotes {
+    /// The `rev-list` options before `--end-of-options`: `--not --remotes --not` excludes what every ref under
+    /// `refs/remotes/` reaches, a symbolic one through its target, names none of them, and leaves the revisions after it
+    /// as they are.
+    fn arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::Excluded => &["--not", "--remotes", "--not"],
+            Self::Ignored => &[],
+        }
+    }
 }
 
 /// Refuses an object id that is not full in the repository's object format (`width` hex digits), so no shorter one resolves
@@ -731,9 +770,7 @@ fn count_set(
     if branches {
         args.push("--branches");
     }
-    if remotes == Remotes::Excluded {
-        args.extend(["--not", "--remotes", "--not"]);
-    }
+    args.extend(remotes.arguments());
     args.push("--end-of-options");
     args.extend(tips.iter().chain(&excluded).map(String::as_str));
     args.push("--");
@@ -828,6 +865,46 @@ fn mask(commits: &[String], held: &std::collections::HashSet<String>) -> (u32, S
         digits.extend(char::from_digit(digit, 16));
     }
     (count, digits)
+}
+
+/// `reachable`: its commits, and its answer with no commit yet. With `skip`, `next_skip` is sized for every listed commit
+/// here, and the fill lowers it to the commits that fit.
+fn page(
+    system: &NodeSystem,
+    repository: &Path,
+    query: &Query,
+) -> Result<(Vec<String>, Answer), Failure> {
+    let Query::Reachable {
+        tips,
+        not,
+        not_remotes,
+        skip,
+    } = query
+    else {
+        return Err(Failure::new(CODE, "no reachable query"));
+    };
+    let (commits, truncated) = reachable(
+        system,
+        repository,
+        tips,
+        not,
+        Remotes::from(*not_remotes),
+        *skip,
+    )?;
+    let next_skip = skip.map(|skip| u64::from(skip) + length(commits.len()));
+    Ok((
+        commits,
+        Answer::Reachable {
+            commits: Vec::new(),
+            truncated,
+            next_skip,
+        },
+    ))
+}
+
+/// A list's length as a JSON count.
+fn length(items: usize) -> u64 {
+    u64::try_from(items).unwrap_or(u64::MAX)
 }
 
 /// `common_paths`: Δ(base, to), then its intersection with Δ(c, to) for the commit c each held revision of `against` names,
@@ -937,7 +1014,13 @@ fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
         Query::Holds(commits) if commits.len() <= COMMITS => commits
             .iter()
             .try_for_each(|value| commit(value).map(|_| ())),
-        Query::Reachable { tips, not } if !tips.is_empty() && tips.len() + not.len() <= COMMITS => {
+        Query::Reachable {
+            tips, not, skip, ..
+        } if !tips.is_empty() && tips.len() + not.len() <= COMMITS => {
+            // `rev-list --skip` takes a C `int`: a larger skip would fail in Git, so it refuses here.
+            if skip.is_some_and(|skip| i32::try_from(skip).is_err()) {
+                return Err(invalid("skip is at most 2147483647"));
+            }
             tips.iter().chain(not.iter()).try_for_each(revision)
         }
         Query::Holds(_) | Query::Reachable { .. } => {
@@ -1087,12 +1170,16 @@ fn holds(
 }
 
 /// The commits `tips` reach and `not` do not, at most 5,000, newest first, and whether more were reachable. A missing ref
-/// or commit is skipped.
+/// or commit is skipped. With `remotes` excluded, no commit a ref under `refs/remotes/` reaches is listed either, as main's
+/// `rev-list <tips> --not --remotes <negatives>` lists them; with `skip`, the first `skip` of the list are passed over
+/// (`--skip`), so pages of one list read in its order.
 fn reachable(
     system: &NodeSystem,
     repository: &Path,
     tips: &[String],
     not: &[String],
+    remotes: Remotes,
+    skip: Option<u32>,
 ) -> Result<(Vec<String>, bool), Failure> {
     let mut revisions = Vec::new();
     for (value, excluded) in tips
@@ -1118,12 +1205,11 @@ fn reachable(
         return Ok((Vec::new(), false));
     }
     let limit = format!("--max-count={}", COMMITS + 1);
-    let mut args = vec![
-        "rev-list",
-        "--ignore-missing",
-        limit.as_str(),
-        "--end-of-options",
-    ];
+    let skipped = skip.map(|skip| format!("--skip={skip}"));
+    let mut args = vec!["rev-list", "--ignore-missing", limit.as_str()];
+    args.extend(skipped.as_deref());
+    args.extend(remotes.arguments());
+    args.push("--end-of-options");
     args.extend(revisions.iter().map(String::as_str));
     args.push("--");
     let listed = system.text(CODE, repository, &args)?;

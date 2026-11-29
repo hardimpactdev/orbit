@@ -1,0 +1,688 @@
+//! `reachable` with `not_remotes` and `skip`, paged as the Gateway pages it, against main's own
+//! `rev-list --ignore-missing <tips> --not --remotes <negatives>` (`instance/src/work.rs`) on the same repository.
+
+use super::*;
+
+/// How many ids the Gateway pages to, as main's `held` step takes at most.
+const HELD: usize = 5000;
+
+/// Main's list of lost commits, in its order.
+fn main_lost(repository: &Path, tips: &[String], negatives: &[String]) -> Vec<String> {
+    let mut args = vec!["rev-list", "--ignore-missing"];
+    args.extend(tips.iter().map(String::as_str));
+    args.extend(["--not", "--remotes"]);
+    args.extend(negatives.iter().map(String::as_str));
+    git(repository, &args).lines().map(str::to_owned).collect()
+}
+
+/// One page: the answer of a read with one `reachable` query that excludes the remotes and passes over `skip`.
+fn page(
+    s: &Scratch,
+    repository: &Path,
+    tips: &[String],
+    not: &[String],
+    skip: u32,
+) -> serde_json::Value {
+    let answered = history(
+        s,
+        repository,
+        &json!([{"reachable": {"tips": tips, "not": not, "not_remotes": true, "skip": skip}}]),
+    )
+    .expect("history");
+    assert!(read::embedded(&answered) <= read::ANSWER_BYTES, "{skip}");
+    answered["answers"][0].clone()
+}
+
+/// Pages as the Gateway does, until a page is not `truncated` or `cap` ids are read, checking each page's `next_skip`.
+/// Answers the ids, cut to `cap`, and how many pages it read.
+fn paged(cap: usize, mut ask: impl FnMut(u32) -> serde_json::Value) -> (Vec<String>, usize) {
+    let (mut ids, mut pages, mut skip) = (Vec::new(), 0, 0_u32);
+    loop {
+        let answer = ask(skip);
+        pages += 1;
+        let commits: Vec<String> =
+            serde_json::from_value(answer["commits"].clone()).expect("commits");
+        assert_eq!(
+            answer["next_skip"],
+            json!(u64::from(skip) + u64::try_from(commits.len()).expect("u64")),
+            "{skip}"
+        );
+        let truncated = answer["truncated"].as_bool().expect("truncated");
+        assert!(
+            !truncated || !commits.is_empty(),
+            "a truncated page moves on"
+        );
+        ids.extend(commits);
+        if !truncated || ids.len() >= cap {
+            ids.truncate(cap);
+            return (ids, pages);
+        }
+        skip = u32::try_from(answer["next_skip"].as_u64().expect("next_skip")).expect("u32");
+    }
+}
+
+/// A bare repository whose every commit has one committer time, so `rev-list` breaks every tie by the order it reads its
+/// revisions in: `main` of 30 commits, `side-0` to `side-3` of 3 commits each forking at 5, 12, 20 and 25, and on `main` a
+/// merge of `side-1`. Answers the repository and each branch's commits, oldest first, the merge last on `main`.
+fn tied(s: &Scratch) -> (PathBuf, Vec<String>, Vec<Vec<String>>) {
+    use std::fmt::Write as _;
+    let repository = s.at("tied");
+    std::fs::create_dir(&repository).expect("repository");
+    git(&repository, &["init", "--quiet", "--bare"]);
+    let mut stream = String::new();
+    let commit = |stream: &mut String,
+                  branch: &str,
+                  mark: usize,
+                  from: Option<usize>,
+                  merge: Option<usize>| {
+        // The mark is the message, so no two commits are the same object.
+        let message = mark.to_string();
+        let _ = write!(
+            stream,
+            "commit refs/heads/{branch}\nmark :{mark}\ncommitter T <t@t> 1000000000 +0000\ndata {}\n{message}\n",
+            message.len()
+        );
+        if let Some(from) = from {
+            let _ = writeln!(stream, "from :{from}");
+        }
+        if let Some(merge) = merge {
+            let _ = writeln!(stream, "merge :{merge}");
+        }
+        stream.push('\n');
+    };
+    for mark in 1..=30 {
+        commit(
+            &mut stream,
+            "main",
+            mark,
+            (mark > 1).then(|| mark - 1),
+            None,
+        );
+    }
+    for (side, fork) in [5, 12, 20, 25].into_iter().enumerate() {
+        for step in 0..3 {
+            let mark = 100 + side * 10 + step;
+            commit(
+                &mut stream,
+                &format!("side-{side}"),
+                mark,
+                Some(if step == 0 { fork } else { mark - 1 }),
+                None,
+            );
+        }
+    }
+    commit(&mut stream, "main", 200, Some(30), Some(112));
+    let marks = s.at("tied.marks");
+    let mut child = Command::new(GIT)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(&repository)
+        .args(["fast-import", "--quiet"])
+        .arg(format!("--export-marks={}", marks.display()))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("fast-import");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stream.as_bytes())
+        .expect("stream");
+    assert!(child.wait().expect("fast-import").success());
+    let ids: std::collections::HashMap<usize, String> = std::fs::read_to_string(&marks)
+        .expect("marks")
+        .lines()
+        .map(|line| {
+            let (mark, id) = line.split_once(' ').expect("mark");
+            (
+                mark.trim_start_matches(':').parse().expect("mark"),
+                id.to_owned(),
+            )
+        })
+        .collect();
+    let main = (1..=30)
+        .chain([200])
+        .map(|mark| ids[&mark].clone())
+        .collect();
+    let sides = (0..4)
+        .map(|side| {
+            (0..3)
+                .map(|step| ids[&(100 + side * 10 + step)].clone())
+                .collect()
+        })
+        .collect();
+    (repository, main, sides)
+}
+
+#[test]
+fn reachable_not_remotes_answers_main_lost_order_at_every_skip_through_a_symbolic_origin_head_with_tied_times(
+) {
+    let s = scratch();
+    let (repository, main, sides) = tied(&s);
+    // origin/main at commit 8, origin/HEAD a symbolic ref to it, and upstream/x at side 2's second commit.
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/origin/main", &main[7]],
+    );
+    git(
+        &repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/upstream/x", &sides[2][1]],
+    );
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+    // Tips out of any order, a missing id and a missing ref among them, one twice; main passes only object ids.
+    let tips = vec![
+        sides[3][2].clone(),
+        main[30].clone(),
+        missing.clone(),
+        sides[0][2].clone(),
+        "refs/heads/side-2".to_owned(),
+        "refs/heads/gone".to_owned(),
+        sides[0][2].clone(),
+    ];
+    let given: Vec<String> = tips
+        .iter()
+        .filter(|tip| *tip != "refs/heads/gone")
+        .map(|tip| {
+            if tip == "refs/heads/side-2" {
+                sides[2][2].clone()
+            } else {
+                tip.clone()
+            }
+        })
+        .collect();
+    let negatives = vec![sides[3][0].clone(), missing];
+    let lost = main_lost(&repository, &given, &negatives);
+    // upstream/x reaches main 1 to 20 and side 2's first two; side 3's first reaches main 1 to 25.
+    assert_eq!(
+        lost.len(),
+        5 + 1 + 3 + 1 + 3 + 2,
+        "main 26 to 30, the merge, side 1, side 2's last, side 0, side 3's last two"
+    );
+    // The times tie, so main's order hangs on the order of its tips: the same tips reversed list the same set otherwise.
+    let reversed: Vec<String> = given.iter().rev().cloned().collect();
+    let other = main_lost(&repository, &reversed, &negatives);
+    assert_ne!(other, lost);
+    assert_eq!(
+        other.iter().collect::<std::collections::BTreeSet<_>>(),
+        lost.iter().collect::<std::collections::BTreeSet<_>>()
+    );
+    // Every page of every skip is main's list from there, in its order, and the last skip past it is empty.
+    for skip in 0..=lost.len() + 1 {
+        let answer = page(
+            &s,
+            &repository,
+            &tips,
+            &negatives,
+            u32::try_from(skip).expect("skip"),
+        );
+        let rest = lost.get(skip..).unwrap_or_default();
+        assert_eq!(
+            answer,
+            json!({"commits": rest, "truncated": false, "next_skip": skip + rest.len()}),
+            "{skip}"
+        );
+    }
+    // The remotes exclude only with `not_remotes`: without it the list is main's without `--remotes`.
+    let mut plain = vec!["rev-list", "--ignore-missing"];
+    plain.extend(given.iter().map(String::as_str));
+    plain.push("--not");
+    plain.extend(negatives.iter().map(String::as_str));
+    let plain: Vec<String> = git(&repository, &plain)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        history(
+            &s,
+            &repository,
+            &json!([{"reachable": {"tips": tips, "not": negatives, "not_remotes": false, "skip": 0}}])
+        ),
+        Ok(json!({"answers": [{"commits": plain, "truncated": false, "next_skip": plain.len()}]}))
+    );
+    assert!(plain.len() > lost.len());
+    // A symbolic ref named as a revision still refuses: only `not_remotes` reads through one.
+    assert_eq!(
+        code(history(
+            &s,
+            &repository,
+            &json!([{"reachable": {"tips": [main[30]], "not": ["refs/remotes/origin/HEAD"], "not_remotes": true}}])
+        )),
+        "git.ref_symbolic"
+    );
+}
+
+#[test]
+fn reachable_pages_past_5000_lost_commits_to_main_first_5000_in_order() {
+    let s = scratch();
+    let (repository, chain, sides) = graph(&s, "paged", 6000, 1200);
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/origin/main", &chain[499]],
+    );
+    git(
+        &repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/upstream/x", &sides[700]],
+    );
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+    let tips: Vec<String> = [chain[5999].clone(), missing.clone()]
+        .into_iter()
+        .chain(sides[..80].iter().cloned())
+        .collect();
+    let negatives = vec![sides[1].clone(), missing];
+    let lost = main_lost(&repository, &tips, &negatives);
+    assert!(lost.len() > HELD + 300, "{}", lost.len());
+    let (ids, pages) = paged(HELD, |skip| page(&s, &repository, &tips, &negatives, skip));
+    assert_eq!(
+        ids,
+        lost[..HELD],
+        "the Gateway's 5,000 ids are main's first 5,000, in order"
+    );
+    assert!(
+        pages >= 5,
+        "each page holds at most what the 48 KiB bound fits: {pages}"
+    );
+    // Paged to the end, the pages are main's whole list, and the page after it is empty and not truncated.
+    let (all, _) = paged(usize::MAX, |skip| {
+        page(&s, &repository, &tips, &negatives, skip)
+    });
+    assert_eq!(all, lost);
+    let past = u32::try_from(lost.len()).expect("skip");
+    assert_eq!(
+        page(&s, &repository, &tips, &negatives, past),
+        json!({"commits": [], "truncated": false, "next_skip": lost.len()})
+    );
+    assert_eq!(
+        page(&s, &repository, &tips, &negatives, i32::MAX.unsigned_abs()),
+        json!({"commits": [], "truncated": false, "next_skip": i32::MAX})
+    );
+    // Two pages in one read share the bound in query order: the second holds what is left, and its next_skip says so.
+    let answered = history(
+        &s,
+        &repository,
+        &json!([
+            {"reachable": {"tips": tips, "not": negatives, "not_remotes": true, "skip": 0}},
+            {"reachable": {"tips": tips, "not": negatives, "not_remotes": true, "skip": 7}},
+        ]),
+    )
+    .expect("history");
+    assert!(read::embedded(&answered) <= read::ANSWER_BYTES);
+    let first = answered["answers"][0]["commits"]
+        .as_array()
+        .expect("commits")
+        .len();
+    let second = answered["answers"][1]["commits"]
+        .as_array()
+        .expect("commits")
+        .len();
+    assert!(first > 1000 && second < 100, "{first} {second}");
+    assert_eq!(answered["answers"][0]["next_skip"], json!(first));
+    assert_eq!(answered["answers"][1]["next_skip"], json!(7 + second));
+    assert_eq!(answered["answers"][1]["truncated"], true);
+    assert_eq!(
+        answered["answers"][1]["commits"],
+        json!(lost[7..7 + second])
+    );
+}
+
+#[test]
+fn reachable_skips_missing_tips_and_answers_an_empty_page_as_main_does() {
+    let s = scratch();
+    let (repository, chain, sides) = graph(&s, "missing", 40, 6);
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/origin/main", &chain[19]],
+    );
+    git(
+        &repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/upstream/x", &sides[2]],
+    );
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+    let cases: [(Vec<String>, Vec<String>, Vec<String>); 5] = [
+        // A missing id and a missing ref beside a tip: skipped, as main's `--ignore-missing` skips the id.
+        (
+            vec![
+                missing.clone(),
+                "refs/heads/gone".to_owned(),
+                chain[39].clone(),
+            ],
+            vec![chain[29].clone()],
+            vec![missing.clone(), chain[39].clone()],
+        ),
+        // Only missing tips: an empty page.
+        (
+            vec![missing.clone(), "refs/heads/gone".to_owned()],
+            vec![],
+            vec![missing.clone()],
+        ),
+        // Every tip is reached by a remote-tracking ref: an empty page.
+        (
+            vec![chain[19].clone(), sides[2].clone()],
+            vec![],
+            vec![chain[19].clone(), sides[2].clone()],
+        ),
+        // Every tip is excluded by `not`: an empty page.
+        (
+            vec![chain[39].clone()],
+            vec![chain[39].clone()],
+            vec![chain[39].clone()],
+        ),
+        // A missing exclusion is skipped too.
+        (
+            vec![chain[24].clone()],
+            vec![missing.clone()],
+            vec![chain[24].clone()],
+        ),
+    ];
+    for (tips, not, given) in cases {
+        let negatives: Vec<String> = not
+            .iter()
+            .filter(|value| !value.starts_with("refs/"))
+            .cloned()
+            .collect();
+        let lost = main_lost(&repository, &given, &negatives);
+        for skip in [0, 3] {
+            let rest = lost.get(skip..).unwrap_or_default();
+            assert_eq!(
+                page(
+                    &s,
+                    &repository,
+                    &tips,
+                    &not,
+                    u32::try_from(skip).expect("skip")
+                ),
+                json!({"commits": rest, "truncated": false, "next_skip": skip + rest.len()}),
+                "{tips:?} {skip}"
+            );
+        }
+    }
+    assert_eq!(
+        main_lost(&repository, &[chain[39].clone()], &[chain[29].clone()]).len(),
+        10
+    );
+    assert_eq!(
+        main_lost(&repository, &[missing], &[]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        main_lost(&repository, &[chain[19].clone(), sides[2].clone()], &[]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn reachable_without_the_new_inputs_answers_byte_for_byte_as_on_main() {
+    let s = scratch();
+    let (repository, chain, _) = graph(&s, "unchanged", 12, 2);
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/origin/main", &chain[5]],
+    );
+    let listed = |not: &str| -> Vec<String> {
+        git(&repository, &["rev-list", &chain[11], &format!("^{not}")])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let read = |query: serde_json::Value| -> String {
+        let answered = history_read(
+            &s.system,
+            &json!({"repository": repository.display().to_string(), "budget_ms": 10_000, "queries": [query]}),
+        )
+        .expect("history");
+        serde_json::to_string(&answered).expect("json")
+    };
+    // Main's text: the struct's own fields, in their order whatever serde_json's `preserve_order` says, and no next_skip.
+    let main = |commits: &[String]| {
+        format!(
+            r#"{{"answers":[{{"commits":{},"truncated":false}}]}}"#,
+            serde_json::to_string(commits).expect("json")
+        )
+    };
+    let all = listed(&chain[0]);
+    assert_eq!(
+        read(json!({"reachable": {"tips": [chain[11]], "not": [chain[0]]}})),
+        main(&all)
+    );
+    assert_eq!(
+        read(json!({"reachable": {"tips": [chain[11]], "not": [chain[0]], "not_remotes": false}})),
+        main(&all)
+    );
+    // `not_remotes` alone changes the list and keeps the shape: no next_skip without `skip`.
+    assert_eq!(
+        read(json!({"reachable": {"tips": [chain[11]], "not": [chain[0]], "not_remotes": true}})),
+        main(&listed(&chain[5]))
+    );
+    // Each new input is typed: a wrong type, a negative or fractional skip, one past what `--skip` takes, and null refuse.
+    for query in [
+        json!({"tips": [chain[11]], "not": [], "skip": null}),
+        json!({"tips": [chain[11]], "not": [], "skip": -1}),
+        json!({"tips": [chain[11]], "not": [], "skip": 1.5}),
+        json!({"tips": [chain[11]], "not": [], "skip": "1"}),
+        json!({"tips": [chain[11]], "not": [], "skip": 4_294_967_296_u64}),
+        json!({"tips": [chain[11]], "not": [], "skip": 2_147_483_648_u64}),
+        json!({"tips": [chain[11]], "not": [], "not_remotes": null}),
+        json!({"tips": [chain[11]], "not": [], "not_remotes": "true"}),
+        json!({"tips": [chain[11]], "not": [], "not_remotes": 1}),
+        json!({"tips": [chain[11]], "not": [], "page": 1}),
+    ] {
+        assert_eq!(
+            code(history(&s, &repository, &json!([{"reachable": query}]))),
+            "git.input_invalid",
+            "{query}"
+        );
+    }
+}
+
+/// The guest of the real `at` comparison, from `ORBIT_GIT_AT_PROOF=<project>/<instance>/<user>`, and its repository.
+struct Guest {
+    project: String,
+    name: String,
+    user: String,
+    repository: String,
+}
+
+impl Guest {
+    /// Test-side Git in the guest as its user, in the repository, never the primitive's own call.
+    fn git(&self, args: &[&str], stdin: Option<&str>) -> String {
+        let mut command = Command::new(INCUS);
+        command
+            .args([
+                "--project",
+                &self.project,
+                "exec",
+                &self.name,
+                "--",
+                RUNUSER,
+                "-u",
+                &self.user,
+                "--",
+                ENV,
+                "-i",
+            ])
+            .args(["GIT_CONFIG_GLOBAL=/dev/null", GIT, "-C", &self.repository])
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stdin(if stdin.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            });
+        let mut child = command.spawn().expect("incus");
+        if let Some(stdin) = stdin {
+            std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stdin.as_bytes())
+                .expect("stdin");
+        }
+        let out = child.wait_with_output().expect("incus");
+        assert!(out.status.success(), "guest git {:?}", args.first());
+        String::from_utf8(out.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_owned()
+    }
+
+    fn exec(&self, args: &[&str]) -> bool {
+        Command::new(INCUS)
+            .args(["--project", &self.project, "exec", &self.name, "--"])
+            .args(args)
+            .status()
+            .expect("incus")
+            .success()
+    }
+}
+
+/// The real `at` comparison: `ORBIT_GIT_AT_PROOF=<project>/<instance>/<user>` names a running Incus instance whose user
+/// has `/usr/bin/git`. The test makes a bare repository under `/tmp` there with remote-tracking refs, a symbolic
+/// `origin/HEAD` among them, pages `reachable` with `at` as the Gateway does, compares it with main's own `rev-list` run in
+/// the same instance, and removes the repository.
+#[test]
+#[ignore = "needs a running Incus instance: ORBIT_GIT_AT_PROOF=<project>/<instance>/<user>"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one guest repository, main's call in it, and the pages read with at"
+)]
+fn reachable_pages_with_at_as_main_rev_list_inside_an_incus_instance() {
+    use std::fmt::Write as _;
+    let proof = std::env::var("ORBIT_GIT_AT_PROOF").expect("ORBIT_GIT_AT_PROOF");
+    let [project, name, user]: [&str; 3] = proof
+        .split('/')
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("<project>/<instance>/<user>");
+    let guest = Guest {
+        project: project.to_owned(),
+        name: name.to_owned(),
+        user: user.to_owned(),
+        repository: format!("/tmp/orbit-git-at-reachable-{}", std::process::id()),
+    };
+    assert!(guest.exec(&[
+        RUNUSER,
+        "-u",
+        user,
+        "--",
+        GIT,
+        "init",
+        "--quiet",
+        "--bare",
+        &guest.repository
+    ]));
+    // 6,000 commits on main and 200 one-commit side branches, as `graph` makes them on the Node.
+    let (length, sides) = (6000, 200);
+    let mut stream = String::new();
+    for mark in 1..=length {
+        let _ = write!(
+            stream,
+            "commit refs/heads/main\nmark :{mark}\ncommitter T <t@t> {mark} +0000\ndata 0\n"
+        );
+        if mark > 1 {
+            let _ = writeln!(stream, "from :{}", mark - 1);
+        }
+        stream.push('\n');
+    }
+    for side in 0..sides {
+        let mark = length + 1 + side;
+        let _ = write!(
+            stream,
+            "commit refs/heads/side-{side}\nmark :{mark}\ncommitter T <t@t> {mark} +0000\ndata 0\nfrom :{}\n\n",
+            1 + side % length
+        );
+    }
+    guest.git(&["fast-import", "--quiet"], Some(&stream));
+    let chain: Vec<String> = guest
+        .git(&["rev-list", "--reverse", "refs/heads/main"], None)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let side_ids: Vec<String> = (0..sides)
+        .map(|side| guest.git(&["rev-parse", &format!("refs/heads/side-{side}")], None))
+        .collect();
+    guest.git(
+        &["update-ref", "refs/remotes/origin/main", &chain[499]],
+        None,
+    );
+    guest.git(
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+        None,
+    );
+    guest.git(
+        &["update-ref", "refs/remotes/upstream/x", &side_ids[150]],
+        None,
+    );
+    let main_lost = |tips: &[String], negatives: &[String]| -> Vec<String> {
+        let mut args = vec!["rev-list", "--ignore-missing"];
+        args.extend(tips.iter().map(String::as_str));
+        args.extend(["--not", "--remotes"]);
+        args.extend(negatives.iter().map(String::as_str));
+        guest.git(&args, None).lines().map(str::to_owned).collect()
+    };
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+    let tips: Vec<String> = [chain[5999].clone(), missing.clone()]
+        .into_iter()
+        .chain(side_ids.iter().cloned())
+        .collect();
+    let negatives = vec![side_ids[1].clone(), missing.clone()];
+    let lost = main_lost(&tips, &negatives);
+    let empty = main_lost(
+        &[chain[100].clone(), side_ids[150].clone(), missing.clone()],
+        &[],
+    );
+    let s = scratch();
+    let at = json!({"instance": {"project": project, "name": name}, "user": user});
+    let ask = |queries: serde_json::Value| -> serde_json::Value {
+        let answered = history_read(
+            &s.system,
+            &json!({"repository": guest.repository, "budget_ms": 10_000, "at": at, "queries": queries}),
+        )
+        .map(|answer| serde_json::to_value(answer).expect("json"))
+        .expect("history");
+        assert!(read::embedded(&answered) <= read::ANSWER_BYTES);
+        answered
+    };
+    let (ids, pages) = paged(HELD, |skip| {
+        ask(json!([{"reachable": {"tips": tips, "not": negatives, "not_remotes": true, "skip": skip}}]))["answers"][0].clone()
+    });
+    let emptied = ask(
+        json!([{"reachable": {"tips": [chain[100], side_ids[150], missing], "not": [], "not_remotes": true, "skip": 0}}]),
+    );
+    assert!(guest.exec(&["rm", "-rf", &guest.repository]));
+    println!(
+        "at {project}/{name} as {user}: main lost {}, paged {} in {pages} pages, empty {}",
+        lost.len(),
+        ids.len(),
+        empty.len()
+    );
+    assert!(lost.len() > HELD, "{}", lost.len());
+    assert_eq!(
+        ids,
+        lost[..HELD],
+        "the paged ids are main's first 5,000, in order"
+    );
+    assert_eq!(empty, Vec::<String>::new());
+    assert_eq!(
+        emptied,
+        json!({"answers": [{"commits": [], "truncated": false, "next_skip": 0}]})
+    );
+}
