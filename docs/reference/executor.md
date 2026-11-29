@@ -164,7 +164,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
-| `ufw.ensure_rule` | One ufw rule, port or route; with an exact comment its full tuple, owned by that comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
+| `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
 | `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 
@@ -237,12 +237,14 @@ The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action:
 
 ### The firewall family
 
-`ufw.ensure_rule` has two forms, chosen by its `comment`.
+`ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out` or `destination`) takes the exact form.
 
-| Comment | Form |
+| Input | Form |
 | --- | --- |
-| `orbit` or `orbit <text>` | The port rule `allow\|deny in proto <protocol> from <source> to any port <port>`, matched by its tuple in `ufw status numbered` and placed by Orbit's rule order. It refuses an inactive ufw and the exact form's fields. |
-| `orbit:<name>`, up to 58 letters, digits, `.`, `_`, `:` or `-` | The exact form: the full tuple, owned by this comment (feature `ufw.ensure_rule_tuple`). |
+| No tuple field; `comment` `orbit` or `orbit <text>` | The port rule `allow\|deny in proto <protocol> from <source> to any port <port>`, matched by its tuple in `ufw status numbered` and placed by Orbit's rule order. It refuses an inactive ufw. |
+| A tuple field | The exact form: the full tuple, owned by its exact `comment` (feature `ufw.ensure_rule_tuple`) |
+
+The exact form's `comment` and the list's `comment_prefix` come wholly from the order. The Rust code holds no owner prefix. Both take 1 to 255 bytes of printable ASCII without quotes, `#` or a newline. ufw sets no comment limit of its own, so 255 is the limit of iptables' comment match. The Gateway sends `orbit:instance-<id>-` as the prefix and `orbit:instance-<id>-<suffix>` as the comment.
 
 The exact form writes and deletes one shape, the one Orbit's rules take. Each new field may be left out, but never sent as `null`. So the positional inputs of six and seven values read as before.
 
@@ -276,7 +278,7 @@ A rule from and to anywhere writes `any` as `0.0.0.0/0` or `::/0`, so each famil
 
 #### Listing the rules under a prefix
 
-`ufw.rule.list` takes `comment_prefix`: `orbit:` and the characters of a name. In `orbit:instance-12-`, the trailing `-` keeps `orbit:instance-120-` out. It is read-only: no journal record and no target lock. It answers `{"rules": [...]}` in ufw's order, one entry for both families of a rule.
+`ufw.rule.list` takes `comment_prefix`, in a comment's shape. In `orbit:instance-12-`, the trailing `-` keeps `orbit:instance-120-` out. It is read-only: no journal record and no target lock. It answers `{"rules": [...]}` in ufw's order, one entry for both families of a rule.
 
 | Rule under the prefix | Entry |
 | --- | --- |

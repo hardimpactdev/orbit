@@ -36,7 +36,7 @@ pub struct Input {
     pub protocol: String,
     /// `any`, an address or a CIDR, IPv4 or IPv6.
     pub source: String,
-    /// `orbit` or `orbit <text>`; or an exact comment `orbit:<name>`, which owns the rule's lines ([`crate::owned`]).
+    /// `orbit` or `orbit <text>`; with the tuple fields, the exact comment that owns the rule's lines ([`crate::owned`]).
     pub comment: String,
     /// `present` or `absent`.
     pub ensure: String,

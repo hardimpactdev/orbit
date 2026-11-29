@@ -250,7 +250,7 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::TlsEnsureCsr) {
         features.push("tls.csr_input");
     }
-    // `ufw.ensure_rule` takes an exact comment `orbit:<name>` with its rule's tuple (owned by that comment), and is receipt-fenced.
+    // `ufw.ensure_rule` takes a rule's tuple, owned by its exact comment, and is receipt-fenced.
     let ufw = settings.enabled.allows(orbit_executor_core::action::Action::UfwEnsureRule);
     features.extend(ufw.then_some(["ufw.ensure_rule_tuple", "ufw.ensure_rule_fenced"]).into_iter().flatten());
     // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).

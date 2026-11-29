@@ -1,4 +1,5 @@
-//! Rules owned by their exact comment (ADR 0271): `ufw.ensure_rule` with a comment `orbit:<name>`, and `ufw.rule.list`.
+//! Rules owned by their exact comment (ADR 0271): `ufw.ensure_rule` with the tuple fields, and `ufw.rule.list`. The comment
+//! and the list's prefix come wholly from the order, checked by charset and length only.
 //!
 //! The primitive writes and deletes one shape, the one Orbit's rules take: an `allow`, plain or `route`, with exact
 //! interfaces, one address or `any` on each side, `tcp` or `udp`, one destination port and the exact comment. It reads ufw's
@@ -42,7 +43,7 @@ pub struct Tuple {
     pub port: String,
     /// `tcp` or `udp`.
     pub protocol: String,
-    /// The exact comment, `orbit:<name>`.
+    /// The exact comment, from the order.
     pub comment: String,
 }
 
@@ -93,13 +94,20 @@ struct Record {
     comment: String,
 }
 
-/// Whether `text` is an exact comment: `orbit:` and up to 58 letters, digits, `.`, `_`, `:` or `-`.
+/// The longest comment or prefix: ufw sets no limit of its own, so the limit of iptables' comment match.
+pub const MAX_COMMENT_BYTES: usize = 255;
+
+/// Whether `text` is a comment or a comment prefix this primitive takes: 1 to [`MAX_COMMENT_BYTES`] bytes of printable
+/// ASCII without quotes or `#`. A newline is never in it, so a comment ufw keeps over two lines never matches one.
 pub fn exact_comment(text: &str) -> bool {
-    text.strip_prefix("orbit:").is_some_and(|name| !name.is_empty() && name_shape(name))
+    (1..=MAX_COMMENT_BYTES).contains(&text.len())
+        && text.bytes().all(|b| (0x20..=0x7e).contains(&b) && !matches!(b, b'\'' | b'"' | b'#'))
 }
 
-fn name_shape(text: &str) -> bool {
-    text.len() <= 58 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+/// Whether the input takes the comment-owned form: it names any tuple field, `route`, `interface_in`, `interface_out` or
+/// `destination`. Each tuple `ufw.rule.list` answers names `route` and `destination`.
+pub fn addressed(input: &Input) -> bool {
+    input.route.is_some() || input.interface_in.is_some() || input.interface_out.is_some() || input.destination.is_some()
 }
 
 fn interface_shape(text: &str) -> bool {
@@ -376,12 +384,12 @@ pub fn ensure(ufw: &impl Ufw, input: Input) -> Result<u32, Failure> {
 ///
 /// # Errors
 ///
-/// `firewall.input_invalid` unless the prefix is `orbit:` and a name's characters; `firewall.read_failed`;
+/// `firewall.input_invalid` unless the prefix has a comment's shape ([`exact_comment`]); `firewall.read_failed`;
 /// `firewall.output_too_large` past [`MAX_RULES`].
 pub fn list(ufw: &impl Ufw, input: &serde_json::Value) -> Result<Listed, Failure> {
     let prefix = serde_json::from_value::<ListInput>(input.clone())
         .ok()
-        .filter(|input| input.comment_prefix.strip_prefix("orbit:").is_some_and(name_shape))
+        .filter(|input| exact_comment(&input.comment_prefix))
         .ok_or(Failure::from(BAD))?
         .comment_prefix;
     let mut rules: Vec<Entry> = Vec::new();

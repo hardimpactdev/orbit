@@ -3,8 +3,8 @@
 //!
 //! The Gateway sends one typed rule. The primitive reads the Node's own table, places the rule by Orbit's order
 //! ([`plan`]), applies each change as an argument list it builds itself, reads the table again and checks it. It
-//! answers how many changes it made. A rule with an exact comment `orbit:<name>` is addressed by its full tuple and owned by
-//! that comment ([`owned`]).
+//! answers how many changes it made. A rule that names the tuple fields is addressed by its full tuple and owned by its
+//! exact comment ([`owned`]).
 
 pub mod owned;
 pub mod plan;
@@ -160,11 +160,11 @@ fn file(path: &str) -> Result<String, Failure> {
 /// # Errors
 ///
 /// A [`Failure`] with `firewall.input_invalid`, `firewall.backend_inactive`, `firewall.read_failed`,
-/// `firewall.apply_failed`, `firewall.verify_failed` or `firewall.remove_verify_failed`; with an exact comment also
+/// `firewall.apply_failed`, `firewall.verify_failed` or `firewall.remove_verify_failed`; with the tuple fields also
 /// `firewall.rule_foreign` ([`owned::ensure`]).
 pub fn ensure_rule(ufw: &impl Ufw, input: &serde_json::Value) -> Result<u32, Failure> {
     let input = serde_json::from_value::<Input>(input.clone()).map_err(|_| Failure::from("firewall.input_invalid"))?;
-    if owned::exact_comment(&input.comment) {
+    if owned::addressed(&input) {
         return owned::ensure(ufw, input);
     }
     let rule = validated(input).map_err(Failure::from)?;
