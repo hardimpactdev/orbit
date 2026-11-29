@@ -396,6 +396,8 @@ A shared withdrawal merges the private DNS catalog key by key and drops a reques
 
 An engine withdrawal (`route.destroy`, and `instance.destroy`'s Route steps) on a Node that reports `file.read_content` reads the live Caddyfile's bytes and cuts only the Route's own site blocks out of them, as a merge publication places a Route's blocks. Every other byte, such as another Route's merged blocks and their order, keeps its place. An own block the Node still serves in another form refuses `owned_revision_conflict` ([engine route.destroy](/reference/gateway-engine#routedestroy)). The proof's `partial` fault edits that own block.
 
+The guard waits up to 8 seconds for a Node's executor report it cannot read; one that stays unread fails the withdrawal with `route.withdraw_failed`, never `owned_revision_conflict`. The proof's `report` fault purges the report before the guard runs.
+
 Cluster Router changes serialize per Cluster with a 30-second wait (`cluster.router_busy`), and projection builds serialize on `$ORBIT_HOME/.dnsmasq-projections.lock` (30-second wait). Operations that need multiple locks acquire them in fixed order (Node lifecycle, `app-dev` source, Cluster Router, Metrics, projection, remote host) without holding DB transactions during remote work.
 
 ### Publish a development site
