@@ -1548,6 +1548,30 @@ it('projects the failed operation\'s own step: the stop, the forced delete that 
     'main\'s remove that failed its delete' => ['remove', 'instance.removal_incomplete', null, 'Delete the container'],
 ]);
 
+it('refuses the named differences before the container goes: a dependent disk at its detach, a read over the reply bound', function (string $step, string $code, array $answered): void {
+    $clone = destroyClone(destroyDefault());
+    $bus = destroyBus();
+    $bus->shouldReceive('nodeActions')->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    $bus->shouldReceive('publishStart', 'nudge', 'scheduleDeadline');
+    $bus->shouldReceive('publishOrder')->andReturnUsing(static fn (int $node, SignedExecutorOrder $order, Closure $claim): bool => $claim());
+    $operation = signedDestroy($clone);
+    app(StartSwampRun::class)->start($operation);
+    $dependent = ['key' => 'data', 'pool' => 'orbit-instances', 'source' => 'data-'.$clone->id, 'path' => '/data', 'origin' => 'instance'];
+    $read = destroyRead(['disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance'], $dependent]]);
+
+    $sent = destroyAnswer(app(Engine::class), $operation, ['read' => $step === 'read' ? ['status' => 'failed', 'code' => $code] : ['status' => 'output', 'stdout' => $read],
+        $step => ['status' => 'failed', 'code' => $code]]);
+
+    expect($sent)->toBe($answered)->and($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('instance.removal_incomplete')->and($operation->failed_step)->toBe('Delete the container')
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'delete')->value('status'))->toBe('pending')
+        ->and($clone->fresh()?->status)->toBe(InstanceState::Removing);
+})->with([
+    'a dependent disk the Instance owns' => ['detach-0', 'incus.device_dependent', ['read', 'stop', 'detach-0']],
+    'a read over the 60 KiB reply bound' => ['read', 'incus.output_too_large', ['read']],
+]);
+
 it('leaves in place what main left when a step fails: a held inner volume keeps the ACL, the rules, the freeze state and the files', function (): void {
     $default = destroyDefault();
     $clone = destroyClone($default);

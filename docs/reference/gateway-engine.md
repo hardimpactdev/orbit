@@ -265,6 +265,10 @@ Known differences from main:
 - A rule under the Instance's prefix in a shape `ufw.ensure_rule` cannot address refuses the removal at `ruleplan`, where main deleted it by its text.
 - The custom-volume disks are detached before the delete. A delete that Incus refuses for a cause other than protection leaves them detached, where main's left them attached.
 - `guard` reads only the container's own configuration: a protection that a profile sets refuses at `delete`, after the detach.
+- A dependent disk that the Instance owns refuses at its `detach` (`incus.device_dependent`), and the container stays. Main's forced delete took the dependent volume with the container. Beast held none on 2026-11-29.
+- A `read` answer larger than the 60 KiB reply bound refuses at `read` (`incus.output_too_large`) and changes nothing. Main read the instance without that bound. Beast's largest read was about 16 KB on 2026-11-29.
+- The deletions run in slots: more than 4 own custom-volume disks, 4 spares or 16 rules refuses before any of them.
+- A custom volume that a profile attaches refuses at `check`, before any change.
 - In legacy mode, `discard` can store `instance.restore_readers_busy` after the helper already discarded its state. That step fails. A retry discards again, because both discards are repeatable.
 - A cancel stops the removal at the next step boundary, after each published order's receipt.
 
