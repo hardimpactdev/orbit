@@ -629,6 +629,9 @@ case "$action" in
     python3 <(src swamp/ansible/files/gateway-release-guest.py) --runtime "$operation" "$pinned_runtime" >&2
     bash <(src swamp/scripts/gateway-release-checkout.sh) "$mirror" "$sha" "$checkout" \
       "${incus_cli[@]}" exec "$prep" -- runuser -u orbit --
+    # The static PHP reads this for its cli SAPI only: every artisan process, Composer's scripts first, gets the host CLI's limits;
+    # the web keeps the Caddyfile's.
+    enter "$prep" install -D -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/php-cli.ini" /etc/orbit/php/php-cli.ini
     user "$prep" sh -eu -c '
       cd /home/orbit/orbit/apps/gateway
       rm -rf storage
@@ -647,8 +650,6 @@ case "$action" in
     enter "$prep" install -d -m 0755 /etc/orbit/gateway-web
     enter "$prep" install -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/Caddyfile" /etc/orbit/gateway-web/Caddyfile
     enter "$prep" install -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/orbit-gateway-web.service" /etc/systemd/system/orbit-gateway-web.service
-    # The static PHP reads this for its cli SAPI only: every artisan process gets the host CLI's limits, the web keeps the Caddyfile's.
-    enter "$prep" install -D -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/php-cli.ini" /etc/orbit/php/php-cli.ini
     # Prefix drop-ins reach the web, Horizon, schedule and Gateway Process units, also the Process units added later.
     for dropin in orbit-gateway-.service.d orbit-process-.service.d; do
       enter "$prep" install -D -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/orbit-fleet-proxy.conf" "/etc/systemd/system/$dropin/50-orbit-fleet-proxy.conf"
