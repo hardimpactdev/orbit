@@ -298,6 +298,25 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::GitFetch) {
         features.push("git.fetch.objects_only");
     }
+    // The incus writes are receipt-fenced: an expiry before the target lock settles nothing, and the answer goes back only
+    // after its `done` record.
+    if settings.enabled.allows(orbit_executor_core::action::Action::IncusAclEnsure) {
+        features.push("incus.acl.ensure_fenced");
+    }
+    if settings.enabled.allows(orbit_executor_core::action::Action::IncusDeviceEnsure) {
+        features.push("incus.device.ensure_fenced");
+    }
+    if settings.enabled.allows(orbit_executor_core::action::Action::IncusVolumeEnsure) {
+        features.push("incus.volume.ensure_fenced");
+    }
+    // `incus.instance.read` takes `expanded: true`: the type, `ephemeral` and the expanded disk devices.
+    if settings.enabled.allows(orbit_executor_core::action::Action::IncusInstanceRead) {
+        features.push("incus.instance.read_expanded");
+    }
+    // `incus.instance.ensure` `stopped` with `force` also stops a `Frozen` instance.
+    if settings.enabled.allows(orbit_executor_core::action::Action::IncusInstanceEnsure) {
+        features.push("incus.instance.stop_frozen");
+    }
     // `incus.volume.ensure` takes `with_snapshots` on `absent`: the delete takes the volume's snapshots and backups with it.
     if settings.enabled.allows(orbit_executor_core::action::Action::IncusVolumeEnsure) {
         features.push("incus.volume.absent_snapshots");
@@ -714,9 +733,40 @@ mod tests {
                 "git.history.ref",
                 "git.history.common_paths",
                 "git.fetch.objects_only",
+                "incus.acl.ensure_fenced",
+                "incus.device.ensure_fenced",
+                "incus.volume.ensure_fenced",
+                "incus.instance.read_expanded",
+                "incus.instance.stop_frozen",
                 "incus.volume.absent_snapshots"
             ])
         );
+    }
+
+    #[test]
+    fn capability_report_lists_the_fenced_incus_writes_the_expanded_read_and_the_frozen_stop_with_the_incus_family() {
+        use orbit_executor_core::action::Enabled;
+        use orbit_executor_core::caller::Policy;
+        use orbit_executor_core::order::PinnedKeys;
+
+        let settings = |families: &str| Settings {
+            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
+            enabled: Enabled::parse(families).expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        let incus = ["incus.acl.ensure_fenced", "incus.device.ensure_fenced", "incus.volume.ensure_fenced", "incus.instance.read_expanded", "incus.instance.stop_frozen"];
+        let mut reported = incus.to_vec();
+        reported.push("incus.volume.absent_snapshots");
+        assert_eq!(capability_report(&settings("incus"))["features"], serde_json::json!(reported));
+        let without = capability_report(&settings("host
+git
+docker
+instance
+power"));
+        for feature in incus {
+            assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)), "{feature}");
+        }
     }
 
     #[test]
@@ -732,7 +782,7 @@ mod tests {
             node: "7".parse().expect("node"),
         };
         let incus = capability_report(&settings("incus"));
-        assert_eq!(incus["features"], serde_json::json!(["incus.volume.absent_snapshots"]));
+        assert!(incus["features"].as_array().expect("features").contains(&serde_json::json!("incus.volume.absent_snapshots")));
         assert!(incus["actions"].as_array().expect("actions").contains(&serde_json::json!("incus.volume.list")));
         assert!(incus["node_targets"].as_array().expect("node_targets").contains(&serde_json::json!("incus.volume.list")));
         let without = capability_report(&settings("host

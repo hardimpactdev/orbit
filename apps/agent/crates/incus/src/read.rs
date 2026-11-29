@@ -1,4 +1,5 @@
-//! `incus.instance.read`: the state, configuration and snapshots of one Incus instance. It changes nothing.
+//! `incus.instance.read`: the state, configuration and snapshots of one Incus instance, and with `expanded` its type, whether it
+//! is ephemeral and its expanded disk devices. It changes nothing.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -18,6 +19,9 @@ struct Input {
     project: String,
     name: String,
     timeout_seconds: u64,
+    /// Also answer the type, `ephemeral` and the expanded disk devices.
+    #[serde(default)]
+    expanded: bool,
 }
 
 /// What the read answers, as the receipt's output.
@@ -35,7 +39,50 @@ pub enum InstanceRead {
         config: BTreeMap<String, String>,
         /// Its snapshots in the order Incus lists them.
         snapshots: Vec<Snapshot>,
+        /// With `expanded` only: its type, whether it is ephemeral and its expanded disk devices.
+        #[serde(flatten)]
+        expanded: Option<Expanded>,
     },
+}
+
+/// What `expanded` adds to a present instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct Expanded {
+    /// Incus's type of the instance, such as `container` or `virtual-machine`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Whether stopping the instance deletes it.
+    pub ephemeral: bool,
+    /// Every disk device of the expanded devices, the instance's own and its profiles', sorted by key.
+    pub disks: Vec<Disk>,
+}
+
+/// One disk device of the instance's expanded devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct Disk {
+    /// The device key, such as `root`.
+    pub key: String,
+    /// The storage pool, or `None` for a disk without one, such as a host folder.
+    pub pool: Option<String>,
+    /// The disk's `source`: a custom volume's name on its pool, a host path, or `None`, as for a root disk.
+    pub source: Option<String>,
+    /// The path inside the instance, `/` for the root disk, or `None` for a disk without one.
+    pub path: Option<String>,
+    /// Whether the device is the instance's own or one of its profiles adds.
+    pub origin: Origin,
+}
+
+/// Where a device of the expanded devices comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Origin {
+    /// The instance's own devices hold the key, so this is its own, also when a profile names the same key.
+    Instance,
+    /// Only a profile holds the key.
+    Profile,
 }
 
 /// One snapshot of the instance.
@@ -49,7 +96,8 @@ pub struct Snapshot {
 }
 
 /// Reads one instance with `GET /1.0/instances/<name>?project=<project>`, then its snapshot list without recursion, then
-/// each snapshot alone for its creation time. A recursive read would carry every snapshot's configuration at once, which
+/// each snapshot alone for its creation time. With `expanded`, the first answer also gives the type, `ephemeral` and the
+/// expanded devices; it needs no further request. A recursive read would carry every snapshot's configuration at once, which
 /// grows with the snapshot history far past what the answer needs; here each answer is one instance or one snapshot.
 ///
 /// # Errors
@@ -82,6 +130,7 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         .map(|(key, value)| value.as_str().map(|value| (key.clone(), value.to_owned())))
         .collect::<Option<BTreeMap<_, _>>>()
         .ok_or_else(|| malformed(&url, "a config value that is not a string"))?;
+    let expanded = if input.expanded { Some(expanded(&metadata).ok_or_else(|| malformed(&url, "no type, ephemeral or devices"))?) } else { None };
 
     // The list answers one URL per snapshot, `/1.0/instances/<name>/snapshots/<snapshot>`, its name not escaped.
     let list = format!("/1.0/instances/{}/snapshots?project={}", input.name, input.project);
@@ -113,7 +162,30 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         };
         snapshots.push(Snapshot { name, created_at });
     }
-    Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots })
+    Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots, expanded })
+}
+
+/// The type, `ephemeral` and the expanded disk devices of one instance answer, or `None` when one of them is missing or a disk
+/// field is not a string.
+fn expanded(metadata: &Value) -> Option<Expanded> {
+    let kind = metadata.get("type")?.as_str()?.to_owned();
+    let ephemeral = metadata.get("ephemeral")?.as_bool()?;
+    let own = metadata.get("devices")?.as_object()?;
+    let field = |device: &Value, name: &str| match device.get(name) {
+        None => Some(None),
+        Some(value) => value.as_str().map(|value| Some(value.to_owned())),
+    };
+    let mut disks = Vec::new();
+    for (key, device) in metadata.get("expanded_devices")?.as_object()? {
+        if device.get("type")?.as_str()? != "disk" {
+            continue;
+        }
+        let origin = if own.contains_key(key) { Origin::Instance } else { Origin::Profile };
+        disks.push(Disk { key: key.clone(), pool: field(device, "pool")?, source: field(device, "source")?, path: field(device, "path")?, origin });
+    }
+    // Sorted by key, so the answer is the same whatever order Incus or the JSON map keeps.
+    disks.sort_by(|left, right| left.key.cmp(&right.key));
+    Some(Expanded { kind, ephemeral, disks })
 }
 
 /// The snapshot name in one URL of the list, exactly as Incus lists it: Incus does not escape it, so a `%` is a `%`. The URL must
