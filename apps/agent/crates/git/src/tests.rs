@@ -5955,3 +5955,87 @@ fn the_new_options_refuse_counts_only_and_null_and_change_nothing_when_off() {
         "a blob the executor does not hold"
     );
 }
+
+#[test]
+fn with_at_the_new_options_read_the_configuration_first_and_take_only_the_fixed_settings() {
+    let oid = "1111111111111111111111111111111111111111";
+    let other = "2222222222222222222222222222222222222222";
+    let status = format!(
+        "# branch.oid {oid}\0# branch.head task-1\0\
+         1 .M N... 100644 100644 100644 {oid} {oid} kept.txt\0? base.txt\0? new.txt\0"
+    );
+    let heads = format!("{oid} \0refs/heads/task-1\0\n{other} \0refs/heads/zz\0\n");
+    let stashes =
+        format!("{oid} stash@{{0}}: On task-1: one\0{other} stash@{{1}}: On task-1: two\0");
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-printf %y%Y", Some(0), "dd", ""),
+        ("--show-toplevel", Some(0), "/srv/workspace\n", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        ("-name sharedindex.*", Some(0), "", ""),
+        (
+            "symbolic-ref --quiet --no-recurse HEAD",
+            Some(0),
+            "refs/heads/task-1\n",
+            "",
+        ),
+        ("symbolic-ref --quiet -- refs/heads/task-1", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/heads/task-1",
+            Some(0),
+            &format!("{oid}\n"),
+            "",
+        ),
+        ("status --porcelain=v2", Some(0), status.as_str(), ""),
+        ("for-each-ref", Some(0), heads.as_str(), ""),
+        ("symbolic-ref --quiet -- refs/stash", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/stash",
+            Some(0),
+            &format!("{oid}\n"),
+            "",
+        ),
+        ("--walk-reflogs", Some(0), stashes.as_str(), ""),
+    ]);
+    let input = json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 2000, "lossy_names": true,
+        "untracked_except": ["base.txt"], "heads_bound": {"first": 1, "heads": ["refs/heads/task-1"], "stashes": [other]}});
+    let read = serde_json::to_value(worktree_read(&system, &input).expect("read")).expect("json");
+    assert_eq!(read["branch"], "task-1");
+    assert_eq!(
+        read["untracked"],
+        json!({"count": 1, "paths": ["new.txt"], "truncated": false})
+    );
+    assert_eq!(
+        read["heads"],
+        json!({"count": 2, "first": [{"ref": "refs/heads/task-1", "commit": oid}],
+            "named": [{"ref": "refs/heads/task-1", "commit": oid}]})
+    );
+    assert_eq!(read["stashes"]["count"], 2);
+    assert_eq!(read["stashes"]["named"][0]["commit"], other);
+    let calls = calls(&system);
+    let gits: Vec<&Vec<String>> = calls
+        .iter()
+        .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .collect();
+    assert!(
+        gits[0].ends_with(&["--show-scope".to_owned(), "--includes".to_owned()]),
+        "the configuration is read first: {gits:?}"
+    );
+    for argv in &gits {
+        assert_eq!(
+            argv[..4],
+            ["/usr/bin/incus", "--project", "orbit-instances", "exec"]
+        );
+    }
+    for call in ["status", "for-each-ref"] {
+        let argv = gits
+            .iter()
+            .find(|argv| argv.iter().any(|part| part == call))
+            .expect("the call ran");
+        assert_eq!(
+            settings_of(argv),
+            fixed(&[]),
+            "{call}: only the fixed settings"
+        );
+    }
+}
