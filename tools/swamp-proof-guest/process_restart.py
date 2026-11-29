@@ -54,7 +54,8 @@ class RestartLane(ProcessLane):
         require([(step['name'], step['action'], step['status'], step['target']) for step in steps]
                 == [('read', read, 'done', target), ('restart', restart, status, target)], f'{name}: engine steps {steps}')
         journal = summary['journal']
-        records = lambda step, record: [item for item in journal if item['operation'].endswith(':' + step) and item['record'] == record]
+        def records(step, record):
+            return [item for item in journal if item['operation'].endswith(':' + step) and item['record'] == record]
         require(all(item['action'] == (read if item['operation'].endswith(':read') else restart) for item in journal)
                 and len(records('read', 'done')) == 1 and len(records('restart', 'open')) == 1, f'{name}: Node journal {journal}')
         if status != 'done':
