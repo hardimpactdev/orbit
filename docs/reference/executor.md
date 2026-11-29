@@ -622,7 +622,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.fetch` | `repository`, `ref`, optional `into`, `source`, `create` | `{"commit", "changes"}` |
 | `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
-| `git.worktree.read` | `worktree`, optional `against`, `budget_ms` | `{"state": "absent"}`, or the state of the work tree |
+| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`) | `{"state": "absent"}`, or the state of the work tree |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries` | `{"answers"}` |
 
@@ -664,6 +664,12 @@ Otherwise `git.ref.ensure` runs `update-ref --no-deref <ref> <new> <old>` or `up
 No primitive acts through a symbolic ref. Each ref it reads is checked with `symbolic-ref --quiet` first: `into`, a branch, `HEAD`'s branch, `against`, every local branch, the ref of `git.ref.ensure` and every ref of `git.history.read`. A symbolic one refuses `git.ref_symbolic`, and its referent is never touched or certified.
 
 `git.worktree.read` answers `{"state": "present", "head", "branch", "staged", "unstaged", "unmerged", "modified", "untracked", "stashes", "heads"}`. `ahead` and `behind`, against the full ref `against`, are added when asked. `modified` and `untracked` each hold the full `count`, the `paths` exactly as Git names them in Git's order, and `truncated`. The paths stop where the answer, as the receipt embeds it in a JSON string, would pass 48 KiB, which leaves 16 KiB of the relay's 64 KiB. `stashes` lists each stash entry newest first, with its `commit` and its reflog `label`. `heads` maps every ref under `refs/heads/` by its full name to its commit, so no two branches share a key. The Gateway compares these with its recorded baseline and decides whether the work is dirty or published.
+
+`"renames": true` detects renames as `git status --porcelain=v1` does with Git's defaults: renames, and no copies. The status call passes `--renames` instead of `--no-renames`. So a staged rename is one path of `modified`, its new path, and `modified.count`, `staged` and `unstaged` count it once, as porcelain v1 lists it in one `R` entry. A copied file stays one added path, as in porcelain v1. Unmerged and untracked paths read the same either way. `--renames` overrides the repository's `status.renames` and `diff.renames`, so the read keeps these defaults even where the repository sets `false` or `copies`. Only `false` would change porcelain v1's count.
+
+With `renames`, the answer adds `renamed_from`. It maps each renamed path that `modified.paths` lists to the path it was renamed from. A renamed path is listed only together with its entry there, and both take their bytes from the same 48 KiB bound. Without `renames`, or with `false`, the answer is exactly as before, with no `renamed_from`.
+
+An executor with the git family reports the `git.worktree.renames` feature. Agent 0.45.0 does not, and refuses the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature. With `at`, every rule of [Git inside an instance](#git-inside-an-instance) holds: the configuration is read for refused keys first, and the call takes the fixed settings and reaches no transport.
 
 The read parses Git's NUL-separated output as bytes. A path or a branch name that is not UTF-8 fails `git.read_failed` instead of being changed. Every call runs with `--no-optional-locks` and `core.untrackedCache=false`. A work tree whose index is split refuses. The read finds it in the index file itself, read in Rust: a `link` extension whose shared index id is not null. It runs no Git command for it, so the read writes no file under `.git`. A leftover `sharedindex.*` file or `core.splitIndex=false` alone does not refuse.
 

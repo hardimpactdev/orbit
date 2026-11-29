@@ -258,6 +258,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
         features.extend(["systemd.unit.strict", "systemd.unit.strict_parity"]);
     }
+    // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it.
+    if settings.enabled.allows(orbit_executor_core::action::Action::GitWorktreeRead) {
+        features.push("git.worktree.renames");
+    }
     // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
     if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
         features.push("docker.container.parity");
@@ -594,6 +598,26 @@ mod tests {
         let report = capability_report(&settings);
         assert_eq!(report["features"], serde_json::json!(["tls.csr_input"]));
         assert!(report["actions"].as_array().expect("actions").contains(&serde_json::json!("tls.ensure_csr")));
+    }
+
+    #[test]
+    fn capability_report_lists_worktree_renames_with_the_git_family() {
+        use orbit_executor_core::action::Enabled;
+        use orbit_executor_core::caller::Policy;
+        use orbit_executor_core::order::PinnedKeys;
+
+        let settings = |families: &str| Settings {
+            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
+            enabled: Enabled::parse(families).expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        let renames = serde_json::json!("git.worktree.renames");
+        assert!(capability_report(&settings("git"))["features"].as_array().expect("features").contains(&renames));
+        for other in ["host", "docker", "power"] {
+            let features = capability_report(&settings(other))["features"].clone();
+            assert!(!features.as_array().expect("features").contains(&renames), "{other}: {features}");
+        }
     }
 
     #[test]
