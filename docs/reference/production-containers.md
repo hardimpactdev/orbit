@@ -65,9 +65,11 @@ Shared paths (default `storage`) symlink from the checkout into `/srv/shared`. F
 
 Before waking preparation, deploys and checkout migrations verify three host resources (refusing with `deployment.node_capacity`, which retries without counting toward automatic-deploy commit blocks):
 
-- **RAM:** Covers `2 × working - prep_resident + max(0, live_need - live_resident) + 1 GiB` headroom.
+- **RAM:** Covers `2 × working - prep_resident + max(0, live_need - live_resident) + 1 GiB` headroom, or `1 × working` in place of `2 × working` for a Gateway.
 - **Swap:** On swap-enabled hosts, covers `working - prep_swap` for preparation reclaim (`0` on swapless hosts or for Gateways).
 - **Pool space:** Covers release size plus `max(1 GiB, pool_total / 10)` headroom, plus shared data and SQLite copy size during a first checkout migration.
+
+An Instance deploy reserves two extra working copies because preparation and a separate hot run beside live. On a forward Gateway release or the first move from the host, preparation itself becomes the candidate, so admission reserves one extra working copy. Rollback does not run this check. If a build is interrupted after preparation wakes, starting a rollback can briefly leave three containers running: live, preparation, and the rollback target.
 
 The memory a release holds is its cgroup's `memory.current` less `active_file` and `inactive_file` from `memory.stat`. File cache on those lists is left out because the kernel drops it on demand and MemAvailable already counts it as free. Anonymous, shared, locked, socket and kernel memory count in full.
 
