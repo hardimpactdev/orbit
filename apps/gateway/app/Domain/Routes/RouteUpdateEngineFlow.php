@@ -60,6 +60,17 @@ use RuntimeException;
  */
 final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDefinition, EngineSkip, EngineWait
 {
+    /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
+    public const bool ReceiptBound = true;
+
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        'tls.ensure_csr' => 'output',
+        'file.ensure' => 'applied',
+        'config.apply' => 'applied',
+        'http.probe' => 'applied',
+    ];
+
     public const string Kind = 'route.update';
 
     /**

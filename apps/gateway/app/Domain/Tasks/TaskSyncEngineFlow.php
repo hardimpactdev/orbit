@@ -43,6 +43,23 @@ use LogicException;
  */
 final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefinition, EngineEvidence, EngineSkip
 {
+    /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
+    public const bool ReceiptBound = true;
+
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        'instance.fetch_branch' => 'output',
+        'file.ensure' => 'applied',
+        'file.read' => 'output',
+        'account.read' => 'output',
+        // The git family (ADR 0271 N3) answers its JSON as output.
+        'git.bundle.ensure' => 'output',
+        'git.fetch' => 'output',
+        'git.history.read' => 'output',
+        'git.ref.ensure' => 'output',
+        'git.worktree.read' => 'output',
+    ];
+
     public const string Kind = 'tasks.sync';
 
     /** The executor input that seeds a missing mirror from the default's, which an older executor refuses. */

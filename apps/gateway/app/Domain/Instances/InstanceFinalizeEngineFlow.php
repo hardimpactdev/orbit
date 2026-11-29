@@ -18,6 +18,11 @@ use LogicException;
  */
 final readonly class InstanceFinalizeEngineFlow implements EngineDefinition
 {
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        'instance.fetch_branch' => 'output',
+    ];
+
     public function __construct(private InstanceFinalize $finalize) {}
 
     public function steps(Operation $operation): array

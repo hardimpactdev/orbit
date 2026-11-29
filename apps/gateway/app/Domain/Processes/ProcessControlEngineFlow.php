@@ -49,6 +49,20 @@ use LogicException;
  */
 final readonly class ProcessControlEngineFlow implements EngineDefinition, EngineEvidence
 {
+    /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
+    public const bool ReceiptBound = true;
+
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        'systemd.unit.ensure' => 'applied',
+        'docker.container.ensure' => 'applied',
+        // A Process restart's unit and container reads answer the run they pin, and its restarts how they restarted, as output.
+        self::UnitReadAction => 'output',
+        self::ContainerReadAction => 'output',
+        self::UnitRestartAction => 'output',
+        self::ContainerRestartAction => 'output',
+    ];
+
     /** @var list<string> */
     public const array Kinds = ['process.start', 'process.stop', 'process.restart'];
 

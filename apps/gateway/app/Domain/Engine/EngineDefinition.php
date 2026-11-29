@@ -14,6 +14,29 @@ use App\Models\Operation;
 interface EngineDefinition
 {
     /**
+     * Whether the kind's target stays fenced until each sent step's terminal receipt: no budget fails a sent step, no expiry
+     * ends the Operation, and a lost receipt is sent again under the same step ID, so the executor's journal repeats the stored
+     * result (`Engine::receiptBound`).
+     */
+    public const bool ReceiptBound = false;
+
+    /**
+     * Actions the kind no longer sends, with the code a step bound to one ends with, or `[field => [value => code]]` by the
+     * Operation's intent (`Engine::retire`).
+     *
+     * @var array<string, string|array<string, array<string, string>>>
+     */
+    public const array RetiredActions = [];
+
+    /**
+     * The one successful receipt status of each fenced action the flow sends, unless its step names another
+     * (`StepSpec::success`). The engine gathers every flow's; flows that send one action agree on it.
+     *
+     * @var array<string, string>
+     */
+    public const array FencedSuccess = [];
+
+    /**
      * The Operation's steps, from its admitted intent.
      *
      * @return list<StepSpec>

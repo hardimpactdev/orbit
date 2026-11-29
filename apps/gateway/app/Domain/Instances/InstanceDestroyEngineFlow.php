@@ -35,6 +35,20 @@ use Throwable;
  */
 final readonly class InstanceDestroyEngineFlow implements EngineDefinition, EngineSkip
 {
+    /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
+    public const bool ReceiptBound = true;
+
+    /** The actions this kind no longer sends, with the code a step bound to one ends with (`Engine::retire`). */
+    public const array RetiredActions = [self::LegacyDns => 'route.withdrawal_failed', self::LegacyWithdraw => 'route.withdrawal_failed'];
+
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        'instance.destroy' => 'done',
+        // The Incus reads (ADR 0271 N3) answer the instance or `absent`, and a pool's volumes, as output.
+        'incus.instance.read' => 'output',
+        'incus.volume.list' => 'output',
+    ];
+
     public const string Kind = 'instance.destroy';
 
     private const string Remove = 'remove';

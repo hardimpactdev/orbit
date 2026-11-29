@@ -40,6 +40,11 @@ use LogicException;
  */
 final readonly class InstanceCreateEngineFlow implements EngineDefinition
 {
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        'instance.fetch_branch' => 'output',
+    ];
+
     /** Each step's chart label, so a failure records the step the Swamp flow would name. */
     private const array Labels = ['clone' => 'clone-container', 'fetch' => 'clone-container', 'copy_volume' => 'clone-container', 'prepare' => 'clone-container',
         'start' => 'clone-container', 'club_key' => 'clone-club-key', 'checkout' => 'clone-t3', 't3' => 'clone-t3'];

@@ -35,6 +35,19 @@ use RuntimeException;
  */
 final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineSkip, EngineWait
 {
+    /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
+    public const bool ReceiptBound = true;
+
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        // The withdrawal steps (RouteWithdrawalSteps).
+        'file.ensure' => 'applied',
+        'config.apply' => 'applied',
+        'http.probe' => 'applied',
+        'file.read' => 'output',
+        'account.read' => 'output',
+    ];
+
     public const string Kind = 'route.destroy';
 
     /** The executor's code for a pool that failed its test or reload, which the Swamp chart's pool step reports. */

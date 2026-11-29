@@ -30,6 +30,14 @@ use LogicException;
  */
 final readonly class ScheduleEnableEngineFlow implements EngineDefinition, EngineEvidence
 {
+    /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
+    public const bool ReceiptBound = true;
+
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        'systemd.unit.ensure' => 'applied',
+    ];
+
     public const string Kind = 'schedule.enable';
 
     public const string Action = 'systemd.unit.ensure';
