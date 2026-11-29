@@ -9,6 +9,8 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use super::*;
 
+mod reachable;
+
 struct Scratch {
     dir: tempfile::TempDir,
     system: NodeSystem,

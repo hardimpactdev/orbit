@@ -1214,7 +1214,8 @@ it('withdraws an owned private Route with engine route.destroy\'s primitives bef
 
 it('refuses a Caddyfile changed outside the clone\'s Routes before any write, as engine route.destroy does', function (): void {
     $clone = destroyClone(destroyDefault());
-    destroyBus();
+    // A Node that reads no content keeps the whole-render guard.
+    destroyBus()->shouldReceive('nodeFeatures')->andReturn([]);
     $operation = routeOwningDestroy($clone);
     $node = $clone->node_id;
     $run = new EngineRun($operation->id, ["caddyread-{$node}" => (new OperationEngineStep)->forceFill(['status' => 'done',
