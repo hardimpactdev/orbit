@@ -313,6 +313,33 @@ describe('production container deployments', function (): void {
         expect($instance->refresh()->production_release_started_at)->toBeNull()->and($instance->production_release)->toBeNull();
     });
 
+    it('hands a fresh clone releases/initial to the first move as the checkout it adopts', function (): void {
+        $sha = str_repeat('c', 40);
+        $instance = appProdReleasePlacement($this->prod, 'fresh-clone', $sha);
+        $home = '/home/orbit-app-'.$instance->project_id;
+        $operation = app(StartInstanceDeployAction::class)->execute($instance, 'operator', null);
+        $frames = new ArrayObject;
+        $socket = Mockery::mock(WebSocketClient::class);
+        $socket->shouldReceive('connect', 'close')->andReturnNull();
+        $socket->shouldReceive('isConnected')->andReturnTrue();
+        $socket->shouldReceive('send')->andReturnUsing(fn (array $frame) => $frames->append($frame));
+        $socket->shouldReceive('receive')->andReturnUsing(function () use ($frames): array {
+            $message = $frames[count($frames) - 1];
+
+            return [['id' => $message['id'], 'type' => 'vault.put', 'payload' => ['data' => ['vaultName' => $message['payload']['vaultName'],
+                'secretKey' => $message['payload']['key'], 'vaultType' => 'local_encryption']]]];
+        });
+        app()->instance(WebSocketClient::class, $socket);
+        config(['swamp.address' => '192.0.2.209', 'swamp.ca_path' => __FILE__, 'swamp.run_token' => 'fixture',
+            'swamp.ssh_public_key' => 'ssh-ed25519 '.base64_encode(pack('N', 11).'ssh-ed25519'.pack('N', 32).str_repeat('k', 32)).' test']);
+        $direct = app(DirectOperation::class);
+        $inputs = $direct->workflowInputs($operation);
+        $key = 'production-release-operation-'.$operation->id;
+        app(DirectOperation::class)->workflowInputs($operation);
+        $private = json_decode($frames[0]['payload']['value'], true, flags: JSON_THROW_ON_ERROR);
+        expect($private['legacy'])->toMatchArray(['home' => $home, 'checkout' => $home.'/releases/initial', 'commit' => $sha]);
+    });
+
     it('adopts an existing checkout at the proven serving commit', function (): void {
         $serving = str_repeat('c', 40);
         $instance = appProdReleasePlacement($this->prod, 'legacy', $serving);

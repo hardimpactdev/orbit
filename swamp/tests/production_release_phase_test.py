@@ -78,7 +78,7 @@ class ProductionReleaseTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(phase.Refusal, "admitted identity"):
                 self.r.parse_plan({**self.plan, key: changed})
         with self.assertRaisesRegex(phase.Refusal, "first move"):
-            self.r.parse_plan({**self.plan, "legacy": {"project_id": 2, "home": "/home/orbit-app-2", "units": [], "commit": CURRENT}})
+            self.r.parse_plan({**self.plan, "legacy": {"project_id": 2, "home": "/home/orbit-app-2", "checkout": "/home/orbit-app-2/releases/initial", "units": [], "commit": CURRENT}})
 
     def test_only_the_owned_host_resource_can_take_a_checked_shared_or_exclusive_lock(self):
         if not shutil.which("flock"):
@@ -639,13 +639,13 @@ class ProductionReleaseTest(unittest.TestCase):
             "available_bytes": {"ram": 3 * 1024**3, "swap": 0, "pool": 2000}, "required_bytes": {"ram": 2 * 1024**3, "swap": 0, "pool": 1500}})
         self.r.inventory = {"live": None, "old": None}
         home = "/home/orbit-app-2"
-        sizes = {home + "/current/": 700, home + "/storage": 300, home + "/database.sqlite": 40, home + "/database.sqlite-wal": 10}
+        sizes = {home + "/releases/initial/": 700, home + "/storage": 300, home + "/database.sqlite": 40, home + "/database.sqlite-wal": 10}
         du = lambda argv, **kwargs: CompletedProcess(argv, 0, stdout=f"{sum(sizes[path] for path in argv[argv.index('--', 4) + 1:])}\ttotal\n"
                                                      if "du" in argv else "")
         self.stack.enter_context(patch.object(phase, "run", side_effect=du))
         self.stack.enter_context(patch("os.path.isdir", return_value=True))
         self.stack.enter_context(patch("os.path.isfile", return_value=True))
-        return {**self.plan, "legacy": {"project_id": 2, "home": home, "units": [], "commit": NEXT}}
+        return {**self.plan, "legacy": {"project_id": 2, "home": home, "checkout": home + "/releases/initial", "units": [], "commit": NEXT}}
 
     def test_the_first_move_reserves_the_checkout_and_the_storage_and_sqlite_copy(self):
         plan = self.first_move()
@@ -859,7 +859,7 @@ class ProductionReleaseTest(unittest.TestCase):
         phase.save(self.r.record(NEXT), {"artifact": "sha256:" + "a" * 64, "units": units, "build_bytes": 9})
         step = {"name": "warm", "phase": "after_activation", "command": "true", "timeout_seconds": 60}
         return {**self.plan, "expected_live": None, "steps": [step],
-                "legacy": {"project_id": 7, "home": "/home/orbit-app-7", "commit": NEXT, "units": []}}
+                "legacy": {"project_id": 7, "home": "/home/orbit-app-7", "checkout": "/home/orbit-app-7/releases/initial", "commit": NEXT, "units": []}}
 
     def test_a_deploy_after_forward_recovery_adopts_the_recovered_release_and_reports_it(self):
         plan = self.recovered_first_move()

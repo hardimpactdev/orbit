@@ -172,7 +172,6 @@
   "instance-clone-source": {
    "source-checkout": "idempotent",
    "source-commit": "unreviewed",
-   "source-current": "idempotent",
    "source-environment-link": "idempotent",
    "source-git-directory": "unreviewed",
    "source-init": "idempotent",

@@ -226,6 +226,8 @@ class Release:
             project = positive(legacy["project_id"])
             if legacy["home"] != f"/home/orbit-app-{project}" or legacy.get("commit") not in (None, self.sha):
                 raise Refusal("deployment.selection_invalid: first move must select the existing checkout commit")
+            if not re.fullmatch(re.escape(legacy["home"]) + r"/releases/[A-Za-z0-9][A-Za-z0-9._-]{0,127}", legacy["checkout"]):
+                raise Refusal("deployment.selection_invalid: the adopted checkout is not a release of the production home")
             fpm = f"orbit-orbit-app-{project}-php{plan['php_version']}-fpm.service"
             if any(not UNIT.fullmatch(unit) and unit != fpm for unit in legacy["units"]):
                 raise Refusal("deployment.selection_invalid: invalid legacy unit")
@@ -265,7 +267,7 @@ class Release:
                 sizes.append(int(root.get("usage", 0)))
             legacy = plan.get("legacy")
             if (legacy or {}).get("commit"):
-                sizes.append(self.legacy_usage(legacy, [legacy["home"] + "/current/"]))
+                sizes.append(self.legacy_usage(legacy, [legacy["checkout"] + "/"]))
             copy = 0
             if legacy and not self.state.get("shared_copied"):
                 # The first move copies the shared directories and a backup of the SQLite
@@ -829,7 +831,7 @@ class Release:
     def legacy_commit(self, legacy=None):
         legacy = self.state["legacy"] if legacy is None else legacy
         return run(["runuser", "-u", "orbit-app-" + str(legacy["project_id"]), "--", "git",
-                    "--no-replace-objects", "-C", legacy["home"] + "/current", "rev-parse", "HEAD"]).stdout.strip()
+                    "--no-replace-objects", "-C", legacy["checkout"], "rev-parse", "HEAD"]).stdout.strip()
 
     def legacy_witness(self):
         legacy = self.state["legacy"]
@@ -848,7 +850,7 @@ class Release:
                 enabled = self.units("host", "is-enabled", "--quiet", "--", unit["name"], check=False).returncode == 0
                 if unit["active"] != active or unit["enabled"] != enabled:
                     return {}
-            self.probe()
+            self.legacy_restored()
             return {"legacy_restored": True, "legacy_commit": revision}
 
     def verify_restored(self):
@@ -867,18 +869,28 @@ class Release:
             revision = self.legacy_commit()
             if revision != legacy["commit"]:
                 raise Refusal("deployment.selection_invalid: different legacy commit after switch-back")
-            self.probe(verify_token=self.state["verify_token"])
+            self.legacy_restored(verify_token=self.state["verify_token"])
         else:
             # A new Instance has no former release. Check the public response from its existing
             # preview Route against the baseline captured before applying the switch.
             if self.public_statuses() != self.state["initial_statuses"]:
                 raise Refusal("deployment.switch_failed: the original preview response was not restored")
 
-    def public_statuses(self):
+    def legacy_restored(self, *, verify_token=None):
+        # A host checkout that served answers 200 again. A fresh clone's checkout served nothing
+        # before its first move: its preview answers what it answered before the switch.
+        initial = self.state.get("initial_statuses") or []
+        if all(status == "200" for status in initial):
+            self.probe(verify_token=verify_token)
+        elif self.public_statuses(verify_token=verify_token) != initial:
+            raise Refusal("deployment.switch_failed: the original preview response was not restored")
+
+    def public_statuses(self, *, verify_token=None):
         statuses = []
         for route in self.state["routes"]:
             result = run(["curl", "-sS", "--noproxy", "*", "--max-time", "5", "-o", "/dev/null", "-w", "%{http_code}",
-                          "--", "https://" + route["domain"] + self.state["health_path"]])
+                          *(["--header", "@-"] if verify_token else []), "--", "https://" + route["domain"] + self.state["health_path"]],
+                         data="X-Orbit-Release-Verify: " + verify_token + "\n" if verify_token else None)
             if not re.fullmatch(r"[1-5][0-9][0-9]", result.stdout):
                 raise Refusal("deployment.not_ready: cannot observe the initial preview Route")
             statuses.append(result.stdout)
@@ -899,7 +911,7 @@ class Release:
                 with self.migration_lock():
                     if self.legacy_commit() != legacy["commit"]:
                         raise Refusal("deployment.selection_invalid: physical legacy checkout changed before switching")
-            initial = self.public_statuses() if not self.state["previous"] and not self.state["legacy"] else []
+            initial = self.public_statuses() if not self.state["previous"] else []
             self.persist(initial_statuses=initial, verify_token=secrets.token_hex(32) if self.state["legacy"] else None,
                          saved_upstream=(self.root / "upstream.caddy").read_text(), previous_work=self.capture_work(),
                          switch_started=True)
@@ -948,7 +960,7 @@ class Release:
                 self.route_switch(reverse=True)
                 self.verify_restored()
                 self.fence(False)
-                self.probe()
+                self.legacy_restored()
                 marker.unlink(missing_ok=True)
                 sync_directory(marker.parent)
         else:

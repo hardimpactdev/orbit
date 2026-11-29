@@ -89,13 +89,13 @@ Any shell expansion, glob, mismatched Node version, or other path under `/opt/or
 
 ### After a clone
 
-[`instance:clone`](/reference/instance-cloning) leaves a host production checkout: `<home>/releases/initial` at the clone's commit, `<home>/current` linked to it, and `<home>/.env` (optionally seeding `<home>/database.sqlite` via `--sqlite-source-path`). Its first container deploy runs the checkout migration below: it adopts the commit that `current` serves, copies the shared files and SQLite into `/srv/shared`, and switches the preview Route to the new `live` container. Placements without an existing checkout start directly with a fresh preparation container and empty `/srv/shared` volume.
+[`instance:clone`](/reference/instance-cloning) leaves a host production checkout: `<home>/releases/initial` at the clone's commit and `<home>/.env` (optionally `<home>/database.sqlite` via `--sqlite-source-path`), with no `current`. Its preview Route answers HTTP `404` until then. Its first container deploy runs the checkout migration below: it adopts the commit of the recorded checkout, `releases/initial`, copies the shared files and SQLite into `/srv/shared`, and switches the preview Route to the new `live` container. If that cutover fails before the migration commit, switch-back restores the preview's earlier response (its `404`) rather than HTTP `200`, removes the fence and the migration marker, and the next `instance:deploy` starts again. Placements without an existing checkout start directly with a fresh preparation container and empty `/srv/shared` volume.
 
 ### A checkout production Instance
 
-The first container deploy of a host checkout builds the serving commit, copies shared files and SQLite into `/srv/shared` while the checkout serves, and verifies `hot` privately. At cutover, Orbit fences routes with HTTP `503`, acquires the legacy Schedule lock, stops legacy PHP-FPM/Processes/timers, confirms SQLite did not change since backup, checks `hot` through Caddy, records the migration commit in the Node journal, and opens traffic.
+The first container deploy of a host checkout builds the commit of the recorded checkout (`checkout_path`), copies shared files and SQLite into `/srv/shared` while the checkout serves, and verifies `hot` privately. At cutover, Orbit fences routes with HTTP `503`, acquires the legacy Schedule lock, stops legacy PHP-FPM/Processes/timers, confirms SQLite did not change since backup, checks `hot` through Caddy, records the migration commit in the Node journal, and opens traffic.
 
-An interruption before the migration commit returns traffic to the host; an interruption after the migration commit recovers forward on the Node with:
+An interruption before the migration commit returns traffic to the host, which must answer HTTP `200` again when it answered `200` before the switch; an interruption after the migration commit recovers forward on the Node with:
 
 ```bash
 sudo /usr/local/libexec/orbit-instance-release-phase recover <instance-id> <full-commit> <operation-id>

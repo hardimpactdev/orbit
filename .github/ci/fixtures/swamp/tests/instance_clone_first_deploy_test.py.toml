@@ -2,12 +2,14 @@ file = "swamp/tests/instance_clone_first_deploy_test.py"
 cost = 1
 inputs = [
   "swamp/workflows/workflow-instance-clone-source.yaml",
-  "swamp/workflows/workflow-instance-clone-check.yaml",
   "swamp/ansible/files/instance-release-phase.py",
+  "swamp/scripts/release-container.py",
+  "swamp/ansible/module_utils/orbit_route_withdraw.py",
   "swamp/tests/writes-reviewed.json",
 ]
 cases = [
-  "test_the_first_deploy_reads_the_clones_commit_and_preview_root_from_current",
-  "test_a_retry_keeps_the_link_and_a_foreign_current_fails_the_step",
-  "test_the_clone_check_reads_the_commit_that_current_serves",
+  "test_the_first_deploy_adopts_releases_initial_and_selects_the_clones_commit",
+  "test_a_failed_first_cutover_restores_the_preview_and_leaves_the_next_deploy_possible",
+  "test_a_host_checkout_that_served_must_answer_200_again_after_switch_back",
+  "test_the_clone_leaves_no_preview_root_so_an_undeployed_preview_serves_no_file",
 ]
