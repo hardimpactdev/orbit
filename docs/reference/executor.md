@@ -973,7 +973,7 @@ As the Docker client of `docker container inspect`, any 2xx or 3xx answer carrie
 
 #### Restart parity
 
-`"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.45.0` does not, and refuses the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
+`"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.46.0` and earlier do not, and refuse the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
 
 An order with a `parity` field, whatever its value, is a parity restart, and needs `parity: true`. It takes `name`, `image`, `expect` (`{"id", "started_at"}`, both non-empty without whitespace), `timeout_seconds` and `restart_seconds` (each 1 to 600), and optionally `socket`. It has no `stop_seconds` field: one present fails `docker.input_invalid`, whatever its value. An explicit `null` for any field fails `docker.input_invalid` too. An order without `parity` keeps the fields and answers above, so `image`, `expect` and `restart_seconds` are unknown fields there.
 

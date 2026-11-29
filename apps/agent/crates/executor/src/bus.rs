@@ -650,5 +650,17 @@ mod tests {
         for feature in ["git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
             assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
         }
+        // The docker and git families report both sets, each beside the other.
+        assert_eq!(
+            capability_report(&settings("git\ndocker"))["features"],
+            serde_json::json!([
+                "git.worktree.renames",
+                "docker.container.parity",
+                "docker.container.restart_parity",
+                "git.history.ref",
+                "git.history.common_paths",
+                "git.fetch.objects_only"
+            ])
+        );
     }
 }
