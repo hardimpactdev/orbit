@@ -133,6 +133,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `discard` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.read` | The run, status and image of one Docker container, read only | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
@@ -156,7 +157,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped | Built | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
-| `systemd.unit.restart` | One run of one unit, restarted at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
+| `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route | Built for port rules; route rules planned | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
@@ -245,7 +247,8 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner` and `walk` `{special_files}` (`mask`, `owner` and `walk` need feature `posix.acl.tree_options`) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state` | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
-| `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`) |
+| `systemd.unit.read` | Plain `unit`, and `budget_ms` from 1 s to 300 s for each call | Reads the unit and changes nothing; answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`output`) |
+| `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; with `"parity": true` also `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks` | Reads the URL with `curl` until an answer meets the expectation, within the budget. Reads only, outside the journal. |
@@ -589,6 +592,43 @@ Both fail `unit.not_loaded` when the `LoadState` is not `loaded`, before they ac
 
 They meet the [five conditions](#what-a-primitive-may-be). Each acts on one run of one unit and holds no Orbit name. The Gateway sends every name, signal and budget. A restart or signal has no desired state, so it is bound to its order. The input is typed, and `systemctl` and its verbs are fixed in Rust. An executor reports both in its actions from agent 0.42.0. They replace `process.read_instance` and `process.restart` for units and the reload of `instance.names` when those rewrites land; no flow sends them yet.
 
+#### systemd.unit.read and restart parity
+
+`systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. `unit` is a plain unit name, as above, for the read; the restart keeps its own rule for `template`.
+
+`systemd.unit.read` reads the unit with `systemctl show --property=LoadState --property=ActiveState --property=SubState --property=UnitFileState --property=NextElapseUSecRealtime`, then its run with `systemctl show --property=InvocationID --value`, each within `budget_ms`. It answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}`; the invocation is `""` while the unit runs none. A failed `show`, or one that leaves out `LoadState`, `ActiveState`, `SubState` or `UnitFileState`, fails `unit.read_failed`; a unit whose `LoadState` is not `loaded` fails `unit.missing`. It is read-only: it runs outside the journal and the target lock, and a repeat is a fresh read. The Node admits it through its actions list, so it needs no feature.
+
+A parity restart takes, besides `unit` and `budget_ms` (the limit of each read and of the boot policy's call):
+
+| Field | Meaning |
+| --- | --- |
+| `enabled` | The boot policy: `true` for `enabled`, `false` for `disabled` |
+| `expect_invocation` | The run `systemd.unit.read` pinned: its `invocation_id`, any string, compared verbatim; `""` allowed |
+| `call_ms` | The limit of the blocking `systemctl restart`, 1 s to 300 s |
+| `polls`, `poll_ms` | At most `polls` reads in the settle, `poll_ms` apart; `polls` ≥ 1, `poll_ms` ≥ 1, and (`polls` − 1) × `poll_ms` at most 300 s |
+
+Each is required with `parity` and refused without it: a parity field, `parity: false` and an explicit `null` fail `host.input_invalid`, as an unknown field did, and the positional form keeps its three fields. Without `parity` every input answers as above.
+
+Its phases, each with its own code:
+
+| # | Call | Failure |
+| --- | --- | --- |
+| 1 | The `show` of the read | `unit.apply_failed`; not `loaded`: `unit.missing` |
+| 2 | `systemctl enable` or `disable`, only when `UnitFileState` is not exactly `enabled` or `disabled` as asked | `unit.boot_failed` |
+| 3 | The `show` and the `InvocationID` read of the run | `unit.apply_failed` |
+| 4 | With an earlier execution's note: `recovered`, nothing sent. Else, a run other than `expect_invocation`: `already`, nothing sent | |
+| 5 | The note `{"unit", "invocation_id"}`, journaled and synced | `unit.apply_failed` |
+| 6 | Blocking `systemctl restart` within `call_ms`; a failed job exits non-zero | `unit.apply_failed` |
+| 7 | The settle: the `show` and the `InvocationID` read, at most `polls` times, `poll_ms` apart, while no new run shows or the new run is `activating`, `reloading` or `deactivating` | `unit.read_failed` |
+| 8 | No new run: `unit.restart_unverified`, or `unit.restart_unresolved` after a note | |
+| 9 | A new run not ready | `unit.state_mismatch` |
+
+A new run has a non-empty `InvocationID` other than `expect_invocation`; an empty one is no run yet, and the settle waits for one. It is ready when it is `loaded`, `active` and at the exact `UnitFileState` asked. It answers `{"invocation_id", "restarted"}`, `restarted` being `now`, `already` or `recovered`.
+
+A parity order is once per order (`Action::replay`), as `docker.container.restart` is, instead of at most once. Its open record and its note are synced before it acts, and a result whose `done` record failed stays in memory. Start-up recovery runs an open parity order again: with its note it never restarts and waits for the new run, `recovered` or `unit.restart_unresolved`; without one, it never reached the restart and runs as a fresh order. An executor that runs this reports the `systemd.unit.restart_parity` feature, so the Gateway sends `parity` only to a Node that names it.
+
+The read and the parity mode meet the [five conditions](#what-a-primitive-may-be). Each acts on one unit and holds no Orbit name: the Gateway sends the unit, its boot policy, the pinned run and every limit. The input is typed, the new run is read back, and the `systemctl` verbs are fixed in Rust.
+
 `config.apply` takes the lock the input names, for example `/etc/caddy/.orbit-publish.lock` or `/run/lock/orbit-dnsmasq.lock`, so it shares the lock with Swamp's writers of the same files. Under it, each live file must hold its `from_sha256` or already the desired bytes, or be absent when the input names no digest. Otherwise it refuses `owned_revision_conflict` before any write. It writes the changed files, runs each validator, and reloads or restarts each unit on every run. A validator comes from a fixed list, and Rust builds its command:
 
 | Validator | Command |
@@ -622,7 +662,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.fetch` | `repository`, `ref`, optional `into` (left out: feature `git.fetch.objects_only`), `source`, `create` | `{"commit", "changes"}` |
 | `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
-| `git.worktree.read` | `worktree`, optional `against`, `budget_ms` | `{"state": "absent"}`, or the state of the work tree |
+| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`) | `{"state": "absent"}`, or the state of the work tree |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref` and `common_paths` queries need features `git.history.ref` and `git.history.common_paths` | `{"answers"}` |
 
@@ -666,6 +706,18 @@ Otherwise `git.ref.ensure` runs `update-ref --no-deref <ref> <new> <old>` or `up
 No primitive acts through a symbolic ref. Each ref it reads is checked with `symbolic-ref --quiet` first: `into`, a branch, `HEAD`'s branch, `against`, every local branch, the ref of `git.ref.ensure` and every ref of `git.history.read`. A symbolic one refuses `git.ref_symbolic`, and its referent is never touched or certified.
 
 `git.worktree.read` answers `{"state": "present", "head", "branch", "staged", "unstaged", "unmerged", "modified", "untracked", "stashes", "heads"}`. `ahead` and `behind`, against the full ref `against`, are added when asked. `modified` and `untracked` each hold the full `count`, the `paths` exactly as Git names them in Git's order, and `truncated`. The paths stop where the answer, as the receipt embeds it in a JSON string, would pass 48 KiB, which leaves 16 KiB of the relay's 64 KiB. `stashes` lists each stash entry newest first, with its `commit` and its reflog `label`. `heads` maps every ref under `refs/heads/` by its full name to its commit, so no two branches share a key. The Gateway compares these with its recorded baseline and decides whether the work is dirty or published.
+
+`"renames": true` detects renames and copies as `git status --porcelain=v1` does. The status call then passes no rename flag instead of `--no-renames`, so Git applies the repository's own `status.renames`, then `diff.renames`, then its default: renames, and no copies. Neither key is refused, and the [configuration scan](#git-inside-an-instance) still runs first.
+
+So a staged rename is one path of `modified`, its new path, and `modified.count`, `staged` and `unstaged` count it once, as porcelain v1 lists it in one `R` entry. Where the repository sets `false`, a rename stays a deleted and an added path. Where it sets `copies`, a copy is one entry with its source. Either way the count is porcelain v1's. Unmerged and untracked paths read the same with and without the option.
+
+With `renames`, the answer adds `renamed_from`. It maps each renamed or copied path that `modified.paths` lists to the path it came from. A path is listed only together with its entry there, and both take their bytes from the same 48 KiB bound. Without `renames`, or with `false`, the answer is exactly as before, with no `renamed_from`.
+
+A rename or copy only in the work tree reads as one path with its source in `renamed_from`. `git add -N` of a moved or copied file makes one, a copy only where the repository detects copies; the index side is unchanged. Porcelain v1 lists it as one ` R` or ` C` entry followed by its source.
+
+Main's `tasks.sync` counter skips the source only after a leading `R` or `C`, so there the source reads as an entry of its own, and its count depends on the source's name. That is a parse defect in that counter, and this read does not copy it. This is a known difference that affects only work-tree-only renames and copies (`git add -N`).
+
+An executor with the git family reports the `git.worktree.renames` feature. Agent 0.45.0 does not, and refuses the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature. With `at`, every rule of [Git inside an instance](#git-inside-an-instance) holds: the configuration is read for refused keys first, and the call takes the fixed settings and reaches no transport.
 
 The read parses Git's NUL-separated output as bytes. A path or a branch name that is not UTF-8 fails `git.read_failed` instead of being changed. Every call runs with `--no-optional-locks` and `core.untrackedCache=false`. A work tree whose index is split refuses. The read finds it in the index file itself, read in Rust: a `link` extension whose shared index id is not null. It runs no Git command for it, so the read writes no file under `.git`. A leftover `sharedindex.*` file or `core.splitIndex=false` alone does not refuse.
 
@@ -886,12 +938,13 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incu
 
 ### The docker family
 
-The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. No flow sends it yet. Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container, and its receipt is fenced like the host primitives that change a resource.
+The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. No flow sends it yet. Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure` and `docker.container.restart` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
 
 | Action | Input | What it does |
 | --- | --- | --- |
 | `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). See below for `parity`. |
-| `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`). |
+| `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` | Answers the container's `{"id", "started_at", "status", "image"}` as JSON (`output`). Reads only, outside the journal. See below. |
+| `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
 
 The input refuses an unknown field, so it carries no command or argument list. Its only image is the `parity` read-back's, which is compared and never sent to Docker. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
 
@@ -945,9 +998,56 @@ Either way it reads the container every 250 ms until the same `Id` is `running` 
 
 The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it; past it the order fails `docker.timeout`. A Docker error, an unreachable socket or an answer that is not JSON fails `docker.api_failed`.
 
-They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name, and a parity order its image and the budget of each request. `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows. The input is typed and carries no command; the Rust code fixes every request.
+#### docker.container.read
 
-An executor reports them in its actions from agent 0.42.0, so the Gateway admits a flow that uses them only on Nodes that report them.
+`docker.container.read` reads one container by its exact name and changes nothing. It takes `name`, `timeout_seconds` (1 to 600) and optionally `socket`, with the checks above; an unknown field or an explicit `null` fails `docker.input_invalid` before any request. It sends one `GET /containers/<name>/json` within `timeout_seconds`, parsed as a parity read, so an inspect of any size up to 256 MiB is read.
+
+It answers `{"id", "started_at", "status", "image"}`: the container's `Id`, `State.StartedAt`, `State.Status` and `Config.Image`. Any failure is `docker.container_missing`: a 404, a failed or late request, an answer for another `Name`, or a [run it cannot use](#a-usable-run). That is the container read of `process.read_instance`, which failed `process.container_missing` for any failure of its `docker container inspect`.
+
+##### A usable run
+
+`docker.container.read` and every read of a parity restart read a run as the old action's `docker container inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}} {{.State.Status}} {{.Config.Image}}'` did, which needed exactly five whitespace-separated fields. A run is unusable without `State` or `Config`, or when `Id`, `State.StartedAt`, `State.Status` or `Config.Image` is missing, `null`, empty or holds whitespace; a field of another type fails the decode, as in the Docker client. `docker.container.ensure` reads no `StartedAt`, whatever its type.
+
+As the Docker client of `docker container inspect`, any 2xx or 3xx answer carries the inspect, a redirect included, since the client uses a GET's last answer. A 204 or a 304 has no body, so it fails; so do a 4xx, a 5xx and a body that is not JSON. The rules were checked against the CLI of Docker 29.1.3 on a fake socket and its client's `CheckRedirect` and `checkResponseErr`. It is a read-only action: no journal record, no target lock, and the signed-read path as well as an Operation step.
+
+#### Restart parity
+
+`"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.46.0` and earlier do not, and refuse the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
+
+An order with a `parity` field, whatever its value, is a parity restart, and needs `parity: true`. It takes `name`, `image`, `expect` (`{"id", "started_at"}`, both non-empty without whitespace), `timeout_seconds` and `restart_seconds` (each 1 to 600), and optionally `socket`. It has no `stop_seconds` field: one present fails `docker.input_invalid`, whatever its value. An explicit `null` for any field fails `docker.input_invalid` too. An order without `parity` keeps the fields and answers above, so `image`, `expect` and `restart_seconds` are unknown fields there.
+
+`expect` is the run the order may replace, as `docker.container.read` answered it. A run is `<Id>@<StartedAt>`. `image` is only compared, never sent to Docker. Each read has its own limit of `timeout_seconds` and the restart request its own of `restart_seconds`, as the old action ran each `docker container inspect` under `timeout 20` and `docker container restart` under `timeout 60`. No deadline spans the order. Each read is a parity read and keeps only `Id`, `Name`, `State.Status`, `State.StartedAt` and `Config.Image`.
+
+| Step | Request | Failure |
+| --- | --- | --- |
+| First read | `GET /containers/<name>/json` | `docker.container_missing` for a 404, a failed or late request, another `Name`, or an [unusable run](#a-usable-run), before any note or restart |
+| Decide | none: a note (recovered order) answers `recovered`; otherwise a run other than `expect` answers `already` and records and sends nothing | |
+| Record | the journal's `note`, synced, with the run's `Id` and `StartedAt` | `docker.record_failed` |
+| Restart | `POST /containers/<name>/restart` by name, with no `t`; a 2xx or 3xx answer succeeds, [as for the Docker client](#a-restart-answer) | `docker.api_failed` for any other answer or a failed request, a timeout included |
+| Settle | up to 30 reads, 1 s apart | `docker.readback_failed` for any failure of a read, an unusable run included, as the first read's |
+| Verify | none | `docker.restart_unverified` when the last read still finds `expect`, `docker.restart_unresolved` for that after a note; then `docker.readback_mismatch` unless `State.Status` is `running`, then `docker.image_mismatch` unless `Config.Image` is `image` |
+
+##### A restart answer
+
+The restart sends no `t`, so Docker waits the container's own stop timeout, as `docker container restart` does. As the Docker client of that command, any 2xx or 3xx answer succeeds, whatever its body: a 200 with text or a 202 goes on to the settle. A 301, 302, 303, 307 or 308 with a `Location` is a redirect the client refuses for a POST, so it fails `docker.api_failed`. The same status without a `Location`, a 300 and a 304 succeed.
+
+The settle reads again while the run is still `expect`, or a new run is `restarting` or `created`, and stops at the first new run that is ready or settled anywhere else. A new run is any other `<Id>@<StartedAt>`, another container of that name included; it is ready `running` with `image`. A new run that settles `exited` fails `docker.readback_mismatch` at once, never at the deadline. `already` settles the same way, so the found run must be ready too, and its answer names that run.
+
+The auto-remove refusal does not apply: a parity restart restarts such a container, as the old action did. A stopped or `created` container starts, as `docker container restart` starts it. The answer is `{"restarted", "id", "started_at"}` of the new run, `restarted` being `now`, `already` or `recovered`.
+
+| On the Node | What it does | `restarted` |
+| --- | --- | --- |
+| No note, and the run is `expect` | Records the run, restarts it, settles | `now` |
+| No note, and another run | Neither records nor restarts; settles | `already` |
+| A note | Never restarts again, whatever the run; settles | `recovered`, or `docker.restart_unresolved` |
+
+Unlike a restart without `parity`, an order the journal handed back for recovery without a note restarts: it died before its note, so before any restart, as the old action restarted when it found no attempt file. A resend whose `done` record exists gets the journal's stored result, as for every fenced action.
+
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name, a parity order its image and the budget of each request, and a parity restart the run it may replace.
+
+`docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows; the read changes nothing. The input is typed and carries no command; the Rust code fixes every request.
+
+An executor reports `docker.container.ensure` and `docker.container.restart` in its actions from agent 0.42.0, and `docker.container.read` from the next agent release, so the Gateway admits a flow that uses them only on Nodes that report them.
 
 ### The instance family
 
@@ -1000,7 +1100,7 @@ A unit in an Instance container is not covered: Swamp first moves the container'
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read`, `git.history.read` and `incus.instance.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, so a change always takes the durable order stream.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read`, `git.history.read`, `incus.instance.read`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
 

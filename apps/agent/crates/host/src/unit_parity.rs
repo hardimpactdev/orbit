@@ -1,0 +1,304 @@
+//! `systemd.unit.read` and the `parity` mode of `systemd.unit.restart`: the unit branch of the process family's
+//! `process.read_instance` and `process.restart`, call for call. Each call is its own `systemctl ... -- <unit>` in the
+//! executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans
+//! the order. The Gateway names the unit, its boot policy, the pinned run and every limit.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{invalid, parse, strings, Failure, System};
+
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+
+/// The longest limit one call may get.
+const MAX_CALL_MS: u64 = 300_000;
+/// The shortest.
+const MIN_CALL_MS: u64 = 1_000;
+/// The longest settle an order may ask for, its polls times its interval.
+const MAX_SETTLE_MS: u64 = 300_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadInput {
+    unit: String,
+    /// How long each `systemctl show` may take.
+    budget_ms: u64,
+}
+
+/// The parity fields of `systemd.unit.restart`, each required with `parity`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct Parity {
+    /// The boot policy, applied before the restart only when the unit's `UnitFileState` differs.
+    pub(crate) enabled: bool,
+    /// The run `systemd.unit.read` pinned: an `InvocationID`, empty while the unit ran none.
+    pub(crate) expect_invocation: String,
+    /// How long the blocking `systemctl restart` may take.
+    pub(crate) call_ms: u64,
+    /// How many reads the settle takes at most.
+    pub(crate) polls: u32,
+    /// How long the settle waits between two reads.
+    pub(crate) poll_ms: u64,
+}
+
+/// Which execution of its order a parity restart is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Attempt<'note> {
+    /// The order's first execution.
+    Fresh,
+    /// A repeat the journal handed back for crash recovery, with the note an earlier execution journaled, if any.
+    Recovered(Option<&'note Value>),
+}
+
+/// A unit's properties from the process family's `systemctl show`. A property systemd did not answer fails the read.
+struct Shown {
+    load: String,
+    active: String,
+    sub: String,
+    file: String,
+}
+
+/// One `systemctl <args> -- <unit>` with its own limit. A call that fails, or that `timeout` ended, is `code`.
+fn systemctl(
+    system: &impl System,
+    unit: &str,
+    limit_ms: u64,
+    args: &[&str],
+    code: &'static str,
+) -> Result<String, Failure> {
+    let exit = system
+        .run_for(
+            Duration::from_millis(limit_ms),
+            &[strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat(),
+        )
+        .map_err(|error| Failure::new(code, error))?;
+    match exit.code {
+        Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
+        // `timeout` exits 124 when the limit ended the call, and 137 when it had to kill it.
+        Some(124 | 137) => Err(Failure::new(
+            code,
+            format!("{unit}: systemctl {} outlasted {limit_ms} ms", args[0]),
+        )),
+        _ => Err(Failure::new(
+            code,
+            String::from_utf8_lossy(&exit.stderr).trim().to_owned(),
+        )),
+    }
+}
+
+/// The process family's `show`: `LoadState`, `ActiveState`, `SubState` and `UnitFileState` must all be answered.
+fn show(
+    system: &impl System,
+    unit: &str,
+    limit_ms: u64,
+    code: &'static str,
+) -> Result<Shown, Failure> {
+    let shown = systemctl(
+        system,
+        unit,
+        limit_ms,
+        &[
+            "show",
+            "--property=LoadState",
+            "--property=ActiveState",
+            "--property=SubState",
+            "--property=UnitFileState",
+            "--property=NextElapseUSecRealtime",
+        ],
+        code,
+    )?;
+    let value = |name: &str| {
+        shown
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix('='))
+            })
+            .map(|value| value.trim().to_owned())
+    };
+    match (
+        value("LoadState"),
+        value("ActiveState"),
+        value("SubState"),
+        value("UnitFileState"),
+    ) {
+        (Some(load), Some(active), Some(sub), Some(file)) => Ok(Shown {
+            load,
+            active,
+            sub,
+            file,
+        }),
+        _ => Err(Failure::new(
+            code,
+            format!("{unit}: systemd left a property out"),
+        )),
+    }
+}
+
+/// The unit's properties, then its `InvocationID` by its own call, both `code` when they fail.
+fn invocation(
+    system: &impl System,
+    unit: &str,
+    limit_ms: u64,
+    code: &'static str,
+) -> Result<(Shown, String), Failure> {
+    let shown = show(system, unit, limit_ms, code)?;
+    let id = systemctl(
+        system,
+        unit,
+        limit_ms,
+        &["show", "--property=InvocationID", "--value"],
+        code,
+    )?;
+    Ok((shown, id.trim().to_owned()))
+}
+
+fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
+    format!("{unit}: InvocationID={invocation} LoadState={} ActiveState={} SubState={} UnitFileState={}", shown.load, shown.active, shown.sub, shown.file)
+}
+
+/// Reads one plain unit and changes nothing: the read `process.read_instance` pins. Answers `{"load_state",
+/// "active_state", "unit_file_state", "invocation_id"}`, the invocation empty while the unit runs none.
+///
+/// # Errors
+///
+/// `host.input_invalid` for a unit name or budget outside the admitted shape, `unit.read_failed` for a failed `show` or one
+/// that leaves a property out, and `unit.missing` for a unit systemd has not loaded.
+pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure> {
+    let input: ReadInput = parse(input)?;
+    if !crate::unit_once::plain(&input.unit)
+        || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
+    {
+        return Err(invalid("unit"));
+    }
+    let (shown, id) = invocation(system, &input.unit, input.budget_ms, "unit.read_failed")?;
+    if shown.load != "loaded" {
+        return Err(Failure::new(
+            "unit.missing",
+            describe(&input.unit, &shown, &id),
+        ));
+    }
+    Ok(serde_json::json!({"load_state": shown.load, "active_state": shown.active, "unit_file_state": shown.file, "invocation_id": id}).to_string())
+}
+
+/// Whether the parity fields are in their admitted shape.
+pub(crate) fn admitted(parity: &Parity) -> bool {
+    (MIN_CALL_MS..=MAX_CALL_MS).contains(&parity.call_ms)
+        && parity.polls >= 1
+        && parity.poll_ms >= 1
+        && u64::from(parity.polls - 1).saturating_mul(parity.poll_ms) <= MAX_SETTLE_MS
+}
+
+/// The unit branch of `process.restart`: the first read, the boot policy where it differs, a read of the run, then a
+/// restart only while the unit still runs the pinned run and no earlier execution of this order journaled its note; the
+/// note is synced before the blocking restart. A settle of at most `polls` reads, `poll_ms` apart, waits while no new run
+/// shows or the new run is `activating`, `reloading` or `deactivating`. A new run has a non-empty `InvocationID` other than
+/// the pinned one; it is ready when it is loaded, `active` and at the boot policy. Answers `{"invocation_id",
+/// "restarted"}`, `restarted` being `now`, `already` (the pinned run had ended, nothing sent) or `recovered` (an earlier
+/// execution's note, nothing sent).
+///
+/// # Errors
+///
+/// `unit.apply_failed` for the first read, the read of the run, the note or the restart; `unit.missing` for a unit not
+/// loaded; `unit.boot_failed` for the `enable` or `disable`; `unit.read_failed` for a read of the settle;
+/// `unit.restart_unverified` when no new run shows, `unit.restart_unresolved` when none shows after an earlier attempt; and
+/// `unit.state_mismatch` for a new run that settled anywhere but ready.
+pub(crate) fn restart(
+    system: &impl System,
+    unit: &str,
+    budget_ms: u64,
+    parity: &Parity,
+    attempt: Attempt<'_>,
+    note: &dyn Fn(&Value) -> Result<(), String>,
+) -> Result<String, Failure> {
+    let before = show(system, unit, budget_ms, "unit.apply_failed")?;
+    if before.load != "loaded" {
+        return Err(Failure::new("unit.missing", describe(unit, &before, "")));
+    }
+    let file = if parity.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    if before.file != file {
+        systemctl(
+            system,
+            unit,
+            budget_ms,
+            &[if parity.enabled { "enable" } else { "disable" }],
+            "unit.boot_failed",
+        )?;
+    }
+    // The run is read after the boot policy, so a run that changed meanwhile is left alone.
+    let (_, current) = invocation(system, unit, budget_ms, "unit.apply_failed")?;
+    let pinned = parity.expect_invocation.as_str();
+    let restarted = if matches!(attempt, Attempt::Recovered(Some(_))) {
+        "recovered"
+    } else if current != pinned {
+        "already"
+    } else {
+        note(&serde_json::json!({"unit": unit, "invocation_id": pinned})).map_err(|detail| {
+            Failure::new("unit.apply_failed", format!("{unit}: note: {detail}"))
+        })?;
+        // Blocking: systemctl answers once the restart job has finished, and fails when it failed.
+        systemctl(
+            system,
+            unit,
+            parity.call_ms,
+            &["restart"],
+            "unit.apply_failed",
+        )?;
+        "now"
+    };
+    // An empty invocation is no run yet: the wait goes on for it.
+    let new = |id: &str| !id.is_empty() && id != pinned;
+    let read = || -> Result<(Shown, String, bool, bool), Failure> {
+        let (shown, id) = invocation(system, unit, budget_ms, "unit.read_failed")?;
+        let ready = !id.is_empty()
+            && shown.load == "loaded"
+            && shown.active == "active"
+            && shown.file == file;
+        let settling = matches!(
+            shown.active.as_str(),
+            "activating" | "reloading" | "deactivating"
+        );
+        Ok((shown, id, ready, settling))
+    };
+    let mut run = read()?;
+    for _ in 1..parity.polls {
+        if new(&run.1) && (run.2 || !run.3) {
+            break;
+        }
+        system.sleep(Duration::from_millis(parity.poll_ms));
+        run = read()?;
+    }
+    let (shown, id, ready, _) = run;
+    if !new(&id) {
+        return Err(if restarted == "recovered" {
+            Failure::new(
+                "unit.restart_unresolved",
+                format!(
+                    "after an earlier attempt no new run showed: {}",
+                    describe(unit, &shown, &id)
+                ),
+            )
+        } else {
+            Failure::new(
+                "unit.restart_unverified",
+                format!(
+                    "the pinned run {pinned} is still in place: {}",
+                    describe(unit, &shown, &id)
+                ),
+            )
+        });
+    }
+    if !ready {
+        return Err(Failure::new(
+            "unit.state_mismatch",
+            describe(unit, &shown, &id),
+        ));
+    }
+    Ok(serde_json::json!({"invocation_id": id, "restarted": restarted}).to_string())
+}
