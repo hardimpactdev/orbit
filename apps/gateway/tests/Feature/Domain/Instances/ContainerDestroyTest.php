@@ -1509,10 +1509,80 @@ it('refuses as main did: a foreign container, a profile volume, an unaddressable
     'another pool' => ['check', ['read' => destroyRead(['disks' => [['key' => 'root', 'pool' => 'other', 'source' => null, 'path' => '/', 'origin' => 'instance']]])]],
     'a profile\'s custom volume' => ['check', ['read' => destroyRead(['disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance'],
         ['key' => 'data', 'pool' => 'orbit-instances', 'source' => 'shared', 'path' => '/data', 'origin' => 'profile']]])]],
-    'an unaddressable rule' => ['plan', ['rules' => '{"rules":[{"unaddressable":true,"comment":"orbit:instance-1-old"}]}', 'volumes' => '{"volumes":[]}']],
-    'more rules than slots' => ['plan', ['rules' => json_encode(['rules' => array_fill(0, 17, ['action' => 'allow'])]), 'volumes' => '{"volumes":[]}']],
+    'an unaddressable rule' => ['ruleplan', ['rules' => '{"rules":[{"unaddressable":true,"comment":"orbit:instance-1-old"}]}']],
+    'more rules than slots' => ['ruleplan', ['rules' => json_encode(['rules' => array_fill(0, 17, ['action' => 'allow'])])]],
     'the container volume still listed' => ['verify', ['relist' => '{"volumes":[{"type":"container","name":"NAME"}]}']],
+    // A protected container refuses after its stop, as main's delete refused it: its disks stay attached.
+    'a protected container' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => 'true']])]],
+    // An inventory is never read as empty: a missing or mistyped answer refuses before any step is skipped or success projected.
+    'a rule list without its rules' => ['ruleplan', ['rules' => '{}']],
+    'a rule list of another shape' => ['ruleplan', ['rules' => '{"rules":"none"}']],
+    'a volume list without its volumes' => ['verify', ['relist' => '{"other":[]}']],
+    'a volume without its type' => ['verify', ['relist' => '{"volumes":[{"name":"NAME"}]}']],
+    'a read without its state' => ['check', ['read' => '{"status":"Running"}']],
+    'a read without its disks' => ['check', ['read' => '{"state":"present","status":"Running","type":"container","ephemeral":false,"config":{}}']],
+    'a read that is not JSON' => ['check', ['read' => 'absent']],
 ]);
+
+it('projects the failed operation\'s own step: the stop, the forced delete that stops an ephemeral clone, or main\'s remove that failed its stop', function (string $name, string $code, ?string $read, string $label): void {
+    $clone = destroyClone(destroyDefault());
+    destroyBus();
+    $operation = signedDestroy($clone);
+    $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id)]])->save();
+    $steps = ['failed' => (new OperationEngineStep)->forceFill(['name' => $name, 'node_id' => $clone->node_id, 'status' => 'failed', 'error_code' => $code])];
+    if ($read !== null) {
+        $steps = ['read' => (new OperationEngineStep)->forceFill(['name' => 'read', 'node_id' => $clone->node_id, 'status' => 'done', 'output' => $read]), $name => $steps['failed']];
+    } else {
+        $steps = [$name => $steps['failed']];
+    }
+
+    app(DevelopmentInstanceDestroyProjection::class)->applyEngine($operation, new EngineRun($operation->id, $steps, 1_800_000_000_000, 1_800_000_001_000));
+
+    expect($operation->refresh()->result)->toMatchArray(['removed' => false, 'failed_step' => $label, 'error_code' => 'instance.removal_incomplete']);
+})->with([
+    'the stop' => ['stop', 'incus.operation_failed', null, 'Stop the container'],
+    'the forced delete of a running ephemeral clone' => ['delete', 'incus.operation_failed', destroyRead(['ephemeral' => true]), 'Stop the container'],
+    'the delete of a stopped clone' => ['delete', 'incus.operation_failed', destroyRead(['status' => 'Stopped']), 'Delete the container'],
+    'the delete of a clone the stop left running' => ['delete', 'incus.operation_failed', destroyRead(), 'Delete the container'],
+    'main\'s remove that failed its stop' => ['remove', 'instance.removal_stop_failed', null, 'Stop the container'],
+    'main\'s remove that failed its delete' => ['remove', 'instance.removal_incomplete', null, 'Delete the container'],
+]);
+
+it('leaves in place what main left when a step fails: a held inner volume keeps the ACL, the rules, the freeze state and the files', function (): void {
+    $default = destroyDefault();
+    $clone = destroyClone($default);
+    $clone->runtime()->update(['inner_volume' => 'inner-'.$clone->id]);
+    $clone->refresh();
+    $bus = destroyBus();
+    $bus->shouldReceive('nodeActions')->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    $bus->shouldReceive('publishStart', 'nudge', 'scheduleDeadline');
+    $sent = [];
+    $bus->shouldReceive('publishOrder')->andReturnUsing(function (int $node, SignedExecutorOrder $order, Closure $claim) use (&$sent): void {
+        $claim();
+        $sent[] = explode(':', json_decode((string) base64_decode(explode('.', $order->wire)[0], true), true)['operation'])[1];
+    });
+    $operation = signedDestroy($clone);
+    app(StartSwampRun::class)->start($operation);
+    $engine = app(Engine::class);
+    $inner = ['key' => 'inner-pool', 'pool' => 'orbit-instances', 'source' => 'inner-'.$clone->id, 'path' => '/srv/inner-pool', 'origin' => 'instance'];
+    $answered = destroyAnswer($engine, $operation, [
+        'read' => ['status' => 'output', 'stdout' => destroyRead(['disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance'], $inner]])],
+        'volumes' => ['status' => 'output', 'stdout' => json_encode(['volumes' => [['type' => 'custom', 'name' => "spare-inner-{$clone->id}-seed-ab12"]]])],
+        'inner' => ['status' => 'failed', 'code' => 'incus.volume_in_use'],
+    ]);
+    $status = static fn (string $name): ?string => OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->value('status');
+
+    // The container went, its disk detached first; the inner volume refused; nothing after it ran, as main stopped at its first failure.
+    expect($answered)->toBe(['read', 'stop', 'detach-0', 'delete', 'volumes', 'inner'])->and($sent)->toBe($answered)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('instance.removal_incomplete')
+        ->and($operation->failed_step)->toBe('Delete the container')
+        ->and(array_map($status, ['build', 'spare-0', 'acl', 'rules', 'rule-0', 'discard', 'file-mail', 'file-power']))->toBe(array_fill(0, 8, 'pending'))
+        ->and($clone->fresh()?->status)->toBe(InstanceState::Removing)
+        // Only this Instance's spares are listed, by their prefix, so no other volume of the pool reaches the reply.
+        ->and(app(InstanceDestroyEngineFlow::class)->input($operation, 'volumes', new EngineRun($operation->id, [], 0, null))['name_prefix'])->toBe("spare-inner-{$clone->id}-")
+        ->and(app(InstanceDestroyEngineFlow::class)->input($operation, 'build', new EngineRun($operation->id, [], 0, null))['name'])->toBe("build-inner-{$clone->id}");
+});
 
 it('fails a never-published removal step bound on the deleted instance.destroy action, so a retry runs the composed steps', function (string $status): void {
     $clone = destroyClone(destroyDefault());

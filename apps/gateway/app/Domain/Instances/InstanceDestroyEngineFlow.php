@@ -21,8 +21,8 @@ use App\Domain\Routes\RouteWithdrawalSteps;
 use App\Models\Operation;
 use App\Models\Route;
 use App\Support\ValidatedData;
-use Illuminate\Support\Arr;
 use Closure;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use LogicException;
 use Throwable;
@@ -295,18 +295,17 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
     {
         $refuse = static fn (string $why): never => throw new EngineStepRefusal(self::Incomplete, $why);
         $container = self::container($operation);
-        $read = self::read($run);
+        $read = in_array($step, [self::Check, self::Guard], true) ? self::read($run) : null;
 
         return match ($step) {
             self::Check => match (true) {
-                $read['state'] === 'absent' => 'absent',
-                $read['type'] !== 'container' || (array_values(array_filter($read['disks'], static fn (array $disk): bool => $disk['key'] === 'root'))[0]['pool'] ?? null) !== $container['pool']
-                    => $refuse('the admitted name is not a container on the admitted pool'),
+                $read === null || $read['state'] === 'absent' => 'absent',
+                $read['type'] !== 'container' || (array_values(array_filter($read['disks'], static fn (array $disk): bool => $disk['key'] === 'root'))[0]['pool'] ?? null) !== $container['pool'] => $refuse('the admitted name is not a container on the admitted pool'),
                 array_any($read['disks'], static fn (array $disk): bool => $disk['origin'] === 'profile' && $disk['pool'] !== null && $disk['source'] !== null)
                     || count(self::disks($run)) > self::DiskSlots => $refuse('a custom volume the removal cannot detach is attached'),
                 default => 'checked',
             },
-            self::Guard => $read['state'] === 'present' && ($read['config']['security.protection.delete'] ?? null) === 'true'
+            self::Guard => $read !== null && $read['state'] === 'present' && ($read['config']['security.protection.delete'] ?? null) === 'true'
                 ? $refuse('the container is protected from deletion') : 'unprotected',
             self::Plan => count(self::spares($operation, $run)) > self::SpareSlots ? $refuse('more owned spare volumes than the removal deletes') : 'planned',
             self::Verify => array_any(self::inventory($run, self::Relist, 'volumes'), static fn (array $volume): bool => $volume['type'] === 'container'
