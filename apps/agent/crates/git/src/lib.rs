@@ -1137,14 +1137,19 @@ fn refuse_configuration(system: &NodeSystem, code: &'static str, at: &Path) -> R
 
 /// Whether a lowercased key makes the repository a partial clone, which fetches missing objects from its promisor remote
 /// during a checkout or a read: exactly `extensions.partialclone`, or `remote.<name>.promisor` or
-/// `remote.<name>.partialclonefilter` with a named remote. A key that only looks alike, such as
+/// `remote.<name>.partialclonefilter` with a non-empty remote name, which may hold dots. A key that only looks alike, such as
 /// `extensions.partialclonebackup` or `remote.promisor`, is no partial clone.
 fn partial_clone(key: &str) -> bool {
     if key == "extensions.partialclone" {
         return true;
     }
-    let parts: Vec<&str> = key.split('.').collect();
-    matches!(parts.as_slice(), ["remote", name, "promisor" | "partialclonefilter"] if !name.is_empty())
+    // A remote's name may itself hold dots: `remote.a.b.promisor` names the remote `a.b`.
+    key.strip_prefix("remote.").is_some_and(|rest| {
+        [".promisor", ".partialclonefilter"].iter().any(|suffix| {
+            rest.strip_suffix(suffix)
+                .is_some_and(|name| !name.is_empty())
+        })
+    })
 }
 
 /// Paths a NUL-separated Git listing names, as raw bytes; a trailing `/` (a folder Git collapsed) is kept.

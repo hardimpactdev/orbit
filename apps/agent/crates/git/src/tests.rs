@@ -3102,6 +3102,8 @@ fn keys_that_only_look_like_a_partial_clone_read_as_on_main() {
         "extensions.partialClone",
         "remote.origin.promisor",
         "Remote.Origin.PartialCloneFilter",
+        "remote.a.b.promisor",
+        "remote.a.b.partialCloneFilter",
     ] {
         let s = scratch();
         let (tree, _, _) = work(&s);
