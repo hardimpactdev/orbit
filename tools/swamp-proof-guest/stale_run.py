@@ -1,33 +1,42 @@
-"""A task copy's stale run and the Node converge's T3 restart (ORB-6553): a copy whose group has no copy turn open does not hold the
-restart on a run that a cancelled, cut or parked turn left open; a run requested after the converge read the copy still defers it."""
+"""A task copy's stale run and the Node converge's T3 restart (ORB-6553): the converge ignores only a run whose identity, its thread and
+its message, is one that an ended copy turn left (InstanceHostIntent::t3Files `abandoned`); a new live run on the same reused thread
+still defers the restart."""
+import hashlib
 import json
-import time
-from datetime import datetime, timedelta, timezone
 
 from clone_lifecycle import CancelLane, require, wait_for
 
 RESTART_LIST = '/var/lib/orbit/instance-t3-restart.json'
-RUN_ID = 'orbit-proof-stale-run'
-# Writes one open run into the Conn Server's own store, as agent in the copy: `node - THREAD REQUESTED_AT`. The nested fleet has no AI
-# router, so no provider run can start there; the row stands in for the run a cancelled turn leaves open. Its fields are the ones a
-# live Conn Server keeps on a run.
-STALE_RUN = r"""
+THREAD = 'orbit-proof-stale-thread'
+PROMPT = 'Orbit proof: the prompt of a copy turn that task:cancel ended mid-run.'
+# Writes one open run and the message that started it into the Conn Server's own store, as agent in the copy:
+# `node - THREAD RUN MESSAGE TEXT`. The nested fleet has no AI router, so no provider
+# run can start there; the rows stand in for the run a cancelled turn leaves open. Their fields are the ones a live Conn Server keeps.
+OPEN_RUN = r"""
 const { DatabaseSync } = require("node:sqlite");
-const [thread, requestedAt] = process.argv.slice(-2);
+const [thread, run, message, text] = process.argv.slice(-4);
 const db = new DatabaseSync(process.env.HOME + "/.t3/userdata/engine.sqlite");
-const seq = (db.prepare("SELECT coalesce(max(seq), 0) + 1 AS next FROM entities").get().next);
-const body = { id: "orbit-proof-stale-run", threadId: thread, status: "running", requestedAt, startedAt: requestedAt, completedAt: null,
-    ordinal: 1, queuePosition: null, activeAttemptId: null, checkpointId: null, contextHandoffId: null, modelSelection: null,
-    providerInstanceId: null, providerThreadId: null, rootNodeId: null, userMessageId: null };
-db.prepare("INSERT OR REPLACE INTO entities (thread_id, kind, id, first_seq, seq, ordinal, body) VALUES (?, 'runs', ?, ?, ?, 1, ?)")
-    .run(thread, body.id, seq, seq, JSON.stringify(body));
+const at = new Date().toISOString();
+const write = (kind, id, body) => {
+    const seq = db.prepare("SELECT coalesce(max(seq), 0) + 1 AS next FROM entities").get().next;
+    db.prepare("INSERT OR REPLACE INTO entities (thread_id, kind, id, first_seq, seq, ordinal, body) VALUES (?, ?, ?, ?, ?, 1, ?)")
+        .run(thread, kind, id, seq, seq, JSON.stringify(body));
+};
+write("messages", message, { id: message, threadId: thread, role: "user", text, runId: run, attachments: [], createdAt: at, updatedAt: at,
+    createdBy: null, creationSource: null, nodeId: null, streaming: false });
+write("runs", run, { id: run, threadId: thread, status: "running", requestedAt: at, startedAt: at, completedAt: null, ordinal: 1,
+    queuePosition: null, activeAttemptId: null, checkpointId: null, contextHandoffId: null, modelSelection: null, providerInstanceId: null,
+    providerThreadId: null, rootNodeId: null, userMessageId: message });
 db.close();
-process.stdout.write(JSON.stringify({ written: body.id, requestedAt }));
+process.stdout.write(JSON.stringify({ thread, run, message }));
 """
+# The columns of a copy turn Operation that the stand-in record sets; every other column is copied from the group's own start.
+TURN_COLUMNS = {'kind', 'status', 'target_type', 'target_id', 'input', 'state', 'result', 'error_code', 'finished_at'}
 
 
 class StaleRunLane(CancelLane):
-    """One task copy, its group with no copy turn open, and `node:converge --full` of its Node with its T3 restart due."""
+    """One task copy, its group with one copy turn that task:cancel ended mid-run, and `node:converge --full` of its Node with the copy's
+    T3 restart due."""
 
     def copy(self, name):
         runtime = self.runtime(self.clones[name]['instance'])
@@ -42,17 +51,33 @@ class StaleRunLane(CancelLane):
         """The copy's Conn Server unit's run identity: it changes only when the unit restarts."""
         return self.in_copy(name, 'systemctl', 'show', 't3.service', '--property=InvocationID,ActiveEnterTimestampMonotonic,ActiveState')
 
-    def stale_run(self, name, requested):
-        """An open run in the copy's Conn Server, requested `requested` seconds from now (negative: before the converge)."""
-        group = self.groups[name]
-        open_turns = self.db(f"""SELECT count(*) AS open FROM operations WHERE kind='tasks.copy_turn' AND target_type='task_group'
-            AND target_id={group} AND status NOT IN ('succeeded','failed','cancelled','interrupted')""")[0]['open']
-        require(open_turns == 0, f'group {group} has a copy turn open')
-        at = (datetime.now(timezone.utc) + timedelta(seconds=int(requested))).strftime('%Y-%m-%dT%H:%M:%S.') + '000Z'
+    def cancelled_turn(self, name):
+        """Stand-in record: a `tasks.copy_turn` of the group that task:cancel ended mid-run, with its Swamp run ended and no result, as
+        the Gateway records a cut turn. It names the thread and prompt that the copy's open run carries."""
+        group, start = self.groups[name], self.clones[name]['create']
+        columns = [row['name'] for row in self.db("SELECT name FROM pragma_table_info('operations')") if row['name'] != 'id']
+        turn = {'subtask': 1, 'thread_id': 1, 'candidate': None, 'turn': {'title': f'Orbit task {group} thread 1', 'prompt': PROMPT,
+                                                                           't3_thread_id': THREAD, 'admission': 'confirmed', 'message_id': 'orbit-proof-message'}}
+        values = {'kind': "'tasks.copy_turn'", 'status': "'cancelled'", 'target_type': "'task_group'", 'target_id': str(group),
+                  'input': "'" + json.dumps(turn).replace("'", "''") + "'", 'state': "'" + json.dumps({'swamp_run_id': 'orbit-proof-swamp-run'}) + "'",
+                  'result': 'NULL', 'error_code': 'NULL', 'finished_at': "strftime('%Y-%m-%d %H:%M:%S','now')"}
+        keyed = {column for column in columns if 'key' in column or 'fingerprint' in column or column.startswith('parent_')}
+        select = [values[column] if column in TURN_COLUMNS else ('NULL' if column in keyed else column) for column in columns]
+        self.db(f"INSERT INTO operations ({', '.join(columns)}) SELECT {', '.join(select)} FROM operations WHERE id={int(start)}")
+        row = self.db(f"SELECT id, status FROM operations WHERE kind='tasks.copy_turn' AND target_id={group} ORDER BY id DESC LIMIT 1")[0]
+        require(row['status'] == 'cancelled', f'the cancelled turn of group {group} was not recorded')
+        self.record(f'{name}-cancelled-turn', {'group': group, 'operation': row['id'], 'thread': THREAD,
+                                               'digest': hashlib.sha256(PROMPT.encode()).hexdigest()})
+
+    def stale_run(self, name, run):
+        """An open run in the copy's Conn Server on the cancelled turn's thread: `abandoned` with the turn's prompt, `live` with a new
+        message, as a new run on the reused thread."""
+        require(run in ('abandoned', 'live'), 'invalid run')
+        text = PROMPT if run == 'abandoned' else 'Orbit proof: a new message on the reused thread.'
         written = json.loads(self.in_copy(name, 'runuser', '-u', 'agent', '--', '/usr/bin/env', '-i', 'HOME=/home/agent',
-                                          'PATH=/opt/orbit-runtime/current/bin:/usr/bin:/bin', 'node', '-', 'orbit-proof-thread', at,
-                                          stdin=STALE_RUN))
-        self.record(f'{name}-run-{"before" if int(requested) < 0 else "after"}', {'group': group, 'open_turns': open_turns, **written})
+                                          'PATH=/opt/orbit-runtime/current/bin:/usr/bin:/bin', 'node', '-', THREAD,
+                                          f'orbit-proof-run-{run}', f'orbit-proof-message-{run}', text, stdin=OPEN_RUN))
+        self.record(f'{name}-run-{run}', written)
 
     def stale_converge(self, name, expect):
         """Put the copy on the Node's T3 restart list, converge the Node in full, and read whether its restart ran or was deferred."""
@@ -71,13 +96,12 @@ class StaleRunLane(CancelLane):
         deferred = json.loads(operation['deferred'] or '[]')
         after = wait_for(lambda: (run := self.server_run(name)) and 'ActiveState=active' in run and run, f'copy {name} T3 is not active', 120, 2)
         pending = json.loads(self.guest(self.node, 'sh', '-c', f'cat {RESTART_LIST} 2>/dev/null || echo "[]"') or '[]')
-        evidence = {'operation': operation['id'], 'status': operation['status'], 't3_restart_deferred': deferred, 'restart_list': pending,
-                    'server_before': before, 'server_after': after, 'expect': expect, 'at': time.time()}
-        self.record(f'{name}-converge-{expect}', evidence)
+        self.record(f'{name}-converge-{expect}', {'operation': operation['id'], 'status': operation['status'], 't3_restart_deferred': deferred,
+                                                  'restart_list': pending, 'server_before': before, 'server_after': after, 'expect': expect})
         held = f'{project}/{container}' in deferred
         if expect == 'restarted':
             require(not held and entry not in pending and before != after,
-                    f'node.converge {operation["id"]} deferred the idle copy {container} on its stale run: {deferred}')
+                    f'node.converge {operation["id"]} deferred copy {container} on the run its cancelled turn left: {deferred}')
         else:
             require(held and entry in pending and before == after,
-                    f'node.converge {operation["id"]} restarted copy {container} past a run requested after its read: {deferred}')
+                    f'node.converge {operation["id"]} restarted copy {container} under a live run on its reused thread: {deferred}')

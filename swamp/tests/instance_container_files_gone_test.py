@@ -173,36 +173,54 @@ class InstanceContainerFilesGoneTest(unittest.TestCase):
         self.assertEqual((summary["stopped"], summary["deferred"], summary["failed"]), (targets, [], []))
         self.assertEqual(json.loads(state.read_text()), targets)
 
-    def test_an_idle_task_copy_restarts_past_a_run_its_ended_turn_left_open_and_a_run_requested_since_or_a_turn_still_defers(self):
-        # docs/reference/node-provisioning.md: the Gateway names `idle_since` for a copy whose group has no copy turn open (cancelled,
-        # timed out or parked); a run requested before it holds nothing, one requested after it is a new turn's.
-        since = "2026-11-29T20:10:00.250Z"
-        run = lambda name, requested: [{"threadId": f"thread-{name}", "status": "running", "requestedAt": requested}]
-        runs = {"cancelled": run("cancelled", "2026-11-29T20:02:13.000Z"), "started": run("started", "2026-11-29T20:10:01.000Z"),
-                "turning": run("turning", "2026-11-29T20:02:13.000Z"), "unread": [{"threadId": "thread-unread", "status": "running"}]}
-        idle = {"cancelled": since, "started": since, "turning": None, "unread": since}
+    def restart(self, runs, abandoned):
+        """One `t3_restart` pass over containers whose Conn Server lists `runs`, each copy's entry naming its `abandoned` runs."""
         state = self.root / "t3-restart.json"
         targets = [{"project": PROJECT, "name": name} for name in runs]
-        programs = [{"project": PROJECT, "container": name, "program": "/opt/orbit-agent/current/agent/bin/conn-server", "idle_since": idle[name]}
-                    for name in runs]
+        programs = [{"project": PROJECT, "container": name, "program": "/opt/orbit-agent/current/agent/bin/conn-server",
+                     "abandoned": abandoned.get(name, [])} for name in runs]
         code, summary = self.run_pass(Incus(list(runs), runs=runs), lambda: FILES.t3_restart(targets, programs, str(state)))
         self.assertEqual(code, 0, summary)
-        self.assertEqual(summary["restarted"], [{"project": PROJECT, "name": "cancelled"}])
-        self.assertEqual(summary["stale"], [{"project": PROJECT, "name": "cancelled", "threads": ["thread-cancelled"]}])
-        # A run with no request time counts as requested now.
-        self.assertEqual({entry["name"]: entry["reason"] for entry in summary["deferred"]},
-                         {name: f"open turn in thread-{name}" for name in ("started", "turning", "unread")})
-        self.assertEqual(json.loads(state.read_text()), [{"project": PROJECT, "name": name} for name in ("started", "turning", "unread")])
+        return summary, json.loads(state.read_text()) if state.exists() else []
 
-    def test_the_conn_server_store_read_names_each_open_run_with_its_request_time(self):
-        query = re.search(r'"(SELECT thread_id AS threadId, json_extract\(body[^"]+)"', FILES.T3_OPEN_RUNS).group(1)
+    def test_a_run_an_ended_copy_turn_left_is_ignored_by_its_recorded_run_or_message_and_the_restart_happens(self):
+        # docs/reference/development-containers.md#idle-task-copies: a cancelled, failed or timed-out turn, by the identity a settle names.
+        runs = {"cut": [{"threadId": "t-cut", "runId": "r-cut", "status": "running", "messageDigest": "d-cut"}],
+                "recorded": [{"threadId": "t-rec", "runId": "r-rec", "status": "waiting", "messageDigest": "d-other"}]}
+        summary, pending = self.restart(runs, {"cut": [{"thread": "t-cut", "run": None, "digest": "d-cut"}],
+                                               "recorded": [{"thread": "t-rec", "run": "r-rec", "digest": "d-rec"}]})
+        self.assertEqual((summary["restarted"], summary["deferred"], pending), ([{"project": PROJECT, "name": name} for name in runs], [], []))
+        self.assertEqual(summary["stale"], [{"project": PROJECT, "name": "cut", "threads": ["t-cut"]}, {"project": PROJECT, "name": "recorded", "threads": ["t-rec"]}])
+
+    def test_every_run_not_named_abandoned_still_defers_as_on_base(self):
+        # An interactive Conn turn, a side chat or child, a new run on the abandoned turn's reused thread, a recorded run that is another
+        # run of its thread, and a run whose message the store does not hold: each keeps today's deferral and the copy stays on the list.
+        abandoned = [{"thread": "t-old", "run": None, "digest": "d-old"}]
+        runs = {"interactive": [{"threadId": "t-user", "runId": "r-user", "status": "running", "messageDigest": "d-old"}],
+                "reused": [{"threadId": "t-old", "runId": "r-new", "status": "running", "messageDigest": "d-new"}],
+                "other-run": [{"threadId": "t-old", "runId": "r-2", "status": "running", "messageDigest": "d-old"}],
+                "unread": [{"threadId": "t-old", "runId": "r-3", "status": "running", "messageDigest": None}],
+                "base": [{"threadId": "t-old", "runId": "r-4", "status": "running", "messageDigest": "d-old"}]}
+        summary, pending = self.restart(runs, {"interactive": abandoned, "reused": abandoned, "unread": abandoned,
+                                               "other-run": [{"thread": "t-old", "run": "r-1", "digest": "d-old"}]})
+        self.assertEqual(summary, {"restarted": [], "stopped": [], "gone": [], "failed": [],
+                                   "deferred": [{"project": PROJECT, "name": name, "reason": f"open turn in {runs[name][0]['threadId']}"} for name in runs]})
+        self.assertEqual(pending, [{"project": PROJECT, "name": name} for name in runs])
+
+    def test_a_restart_that_ignored_nothing_prints_the_base_summary(self):
+        summary, _ = self.restart({"idle": []}, {"idle": [{"thread": "t", "run": None, "digest": "d"}]})
+        self.assertEqual(summary, {"restarted": [{"project": PROJECT, "name": "idle"}], "deferred": [], "stopped": [], "gone": [], "failed": []})
+
+    def test_the_conn_server_store_read_names_each_open_run_by_its_id_and_its_message(self):
+        query = re.search(r'"(SELECT r\.thread_id AS threadId[^"]+)"', FILES.T3_OPEN_RUNS).group(1)
         db = sqlite3.connect(":memory:")
         db.execute("CREATE TABLE entities (thread_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL)")
         db.executemany("INSERT INTO entities VALUES (?, ?, ?, ?)", [
-            ("t1", "runs", "r1", json.dumps({"status": "running", "requestedAt": "2026-11-29T20:02:13.000Z"})),
-            ("t1", "runs", "r0", json.dumps({"status": "completed", "requestedAt": "2026-11-29T19:00:00.000Z"})),
-            ("t1", "messages", "m", json.dumps({"status": "running"}))])
-        self.assertEqual(db.execute(query, [json.dumps(FILES.T3_OPEN)]).fetchall(), [("t1", "running", "2026-11-29T20:02:13.000Z")])
+            ("t1", "runs", "r1", json.dumps({"status": "running", "userMessageId": "m1"})),
+            ("t1", "runs", "r0", json.dumps({"status": "completed", "userMessageId": "m0"})),
+            ("t1", "messages", "m1", json.dumps({"text": "the prompt"}))])
+        self.assertEqual(db.execute(query, [json.dumps(FILES.T3_OPEN)]).fetchall(), [("t1", "r1", "running", "the prompt")])
+        self.assertIn('createHash("sha256").update(text)', FILES.T3_OPEN_RUNS)
 
     def test_a_confirmed_state_is_the_status_incus_reports(self):
         with patch.object(FILES.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"status": "Stopped"}', "")):

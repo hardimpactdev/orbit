@@ -49,7 +49,6 @@ import os
 import re
 import subprocess
 import sys
-from datetime import datetime
 from pathlib import Path
 
 # The names the dynamic linker lists: a library's soname, with at most one version number after `.so`.
@@ -430,11 +429,12 @@ T3_OPEN = ("preparing", "queued", "starting", "running", "waiting")
 # the other server keeps running the old one until its restart (instance-3728: unit on conn-server, T3 0.1.7 still running, no
 # `engine.sqlite`), so a missing store falls back to the other server's. With neither store no thread ever ran here: idle. A store
 # that cannot be read fails the read, and the container counts as busy. Runs as agent in the container, on stdin of the runtime
-# folder's Node: `node - OPEN PROGRAM`; prints the open runs, each with the time it was requested where the store keeps one (the Conn
-# Server's `requestedAt`; T3's store names none).
+# folder's Node: `node - OPEN PROGRAM`; prints the open runs, each with its ID and, in the Conn Server's store, the SHA-256 digest of
+# the message that started it (never the message), so a run that an ended copy turn left is known by the identity a settle names.
 T3_OPEN_RUNS = r"""
 const { DatabaseSync } = require("node:sqlite");
 const { existsSync } = require("node:fs");
+const { createHash } = require("node:crypto");
 const [open, program] = process.argv.slice(-2);
 const store = (conn) => process.env.HOME + "/.t3/userdata/" + (conn ? "engine.sqlite" : "statev2.sqlite");
 const named = program.endsWith("/conn-server");
@@ -445,28 +445,29 @@ if (conn === null) {
 }
 const db = new DatabaseSync(store(conn), { readOnly: true });
 const runs = db.prepare(conn
-    ? "SELECT thread_id AS threadId, json_extract(body, '$.status') AS status, json_extract(body, '$.requestedAt') AS requestedAt FROM entities WHERE kind = 'runs' AND json_extract(body, '$.status') IN (SELECT value FROM json_each(?))"
-    : "SELECT thread_id AS threadId, status FROM orchestration_v2_projection_runs WHERE status IN (SELECT value FROM json_each(?))").all(open);
+    ? "SELECT r.thread_id AS threadId, r.id AS runId, json_extract(r.body, '$.status') AS status, (SELECT json_extract(m.body, '$.text') FROM entities m WHERE m.thread_id = r.thread_id AND m.kind = 'messages' AND m.id = json_extract(r.body, '$.userMessageId')) AS text FROM entities r WHERE r.kind = 'runs' AND json_extract(r.body, '$.status') IN (SELECT value FROM json_each(?))"
+    : "SELECT thread_id AS threadId, run_id AS runId, status, NULL AS text FROM orchestration_v2_projection_runs WHERE status IN (SELECT value FROM json_each(?))").all(open);
 db.close();
-process.stdout.write(JSON.stringify(runs));
+process.stdout.write(JSON.stringify(runs.map(({ text, ...run }) => ({ ...run,
+    messageDigest: typeof text === "string" ? createHash("sha256").update(text).digest("hex") : null }))));
 """
 
 
 T3_UNREAD = "T3 is active and its open runs could not be read"
 
 
-def requested_before(run, since):
-    """Whether the run was requested before `since`, both ISO 8601 times in UTC; a run with no readable request time was not."""
-    try:
-        return datetime.fromisoformat(run["requestedAt"].replace("Z", "+00:00")) < datetime.fromisoformat(since.replace("Z", "+00:00"))
-    except (KeyError, AttributeError, TypeError, ValueError):
-        return False
+def abandoned_run(run, abandoned):
+    """Whether the open run is one an ended copy turn left (InstanceHostIntent::t3Files `abandoned`): on that turn's thread, and the run
+    it recorded or, for a turn cut before it recorded one, the run of its message."""
+    return any(run.get("threadId") == known["thread"]
+               and (run.get("runId") == known["run"] if known.get("run") is not None else run.get("messageDigest") == known["digest"])
+               for known in abandoned)
 
 
-def t3_busy(project, name, program, idle_since=None):
+def t3_busy(project, name, program, abandoned=()):
     """Why T3 in the running container must not restart now, or None, and the threads of the open runs it ignored: an open run of any
-    thread, or a read that failed while its unit is active. A task copy that the Gateway found with no turn open names `idle_since`: its
-    runs requested before then belong to no turn of Orbit's (a cancelled, cut or parked one), so they hold nothing; a later one does."""
+    thread, or a read that failed while its unit is active. Only a run of exactly an identity in `abandoned`, which an ended copy turn
+    left and no Orbit turn owns, holds nothing; an interactive turn, a side chat, a child or a new run on a reused thread still defers."""
     try:
         if incus("exec", "--project", project, name, "--", "systemctl", "is-active", "t3.service", ok=(0, 3, 4),
                  timeout=30).stdout.strip() != "active":
@@ -478,31 +479,31 @@ def t3_busy(project, name, program, idle_since=None):
     except (IncusFailure, subprocess.TimeoutExpired, ValueError) as failure:
         return f"{T3_UNREAD}: {str(failure)[:200]}", []
     opened = [run for run in runs if run.get("status") in T3_OPEN]
-    stale = [run for run in opened if idle_since is not None and requested_before(run, idle_since)]
+    stale = [run for run in opened if abandoned_run(run, abandoned)]
     open_turns = sorted({run.get("threadId", "?") for run in opened if run not in stale})
     return f"open turn in {', '.join(open_turns)}" if open_turns else None, sorted({run.get("threadId", "?") for run in stale})
 
 
 def t3_restart(targets, t3_files, state):
     """The agent folder's T3 restarts (`t3_restart` mode): each running target whose T3 has no open turn restarts; a busy or failed one
-    stays on the Node's restart list, `state`, for a later converge. Prints {restarted, deferred, failed, stale}, `stale` naming the
-    threads whose open runs an idle task copy's restart ignored; a failed restart fails the run after every other target had its turn."""
+    stays on the Node's restart list, `state`, for a later converge. Prints {restarted, deferred, stopped, gone, failed}, and `stale`,
+    the threads whose abandoned runs a restart ignored, only when it ignored one; a failed restart fails the run after every other target had its turn."""
     state_file = Path(state)
     pending = json.loads(state_file.read_text()) if state_file.is_file() else []
     servers = {(entry["project"], entry["container"]): entry for entry in t3_files}
-    summary = {"restarted": [], "deferred": [], "stopped": [], "gone": [], "failed": [], "stale": []}
+    summary = {"restarted": [], "deferred": [], "stopped": [], "gone": [], "failed": []}
     for target in targets:
         project, name = target["project"], target["name"]
         entry = {"project": project, "name": name}
         # A container the Gateway names no T3 for has none: nothing to ask.
         server = servers.get((project, name))
-        reason, stale = t3_busy(project, name, server["program"], server.get("idle_since")) if server is not None else (None, [])
+        reason, stale = t3_busy(project, name, server["program"], server.get("abandoned", [])) if server is not None else (None, [])
         if reason is None:
             try:
                 incus("exec", "--project", project, name, "--", "systemctl", "try-restart", "t3.service")
                 summary["restarted"].append(entry)
                 if stale:
-                    summary["stale"].append({**entry, "threads": stale})
+                    summary.setdefault("stale", []).append({**entry, "threads": stale})
                 pending = [held for held in pending if held != entry]
                 continue
             except IncusFailure as failure:

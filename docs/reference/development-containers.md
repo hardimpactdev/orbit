@@ -335,7 +335,11 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 #### Idle task copies
 
-A task copy runs only Orbit's turns. When the Gateway builds a Node converge's input (`InstanceHostIntent`), it reads which copies' groups have a `tasks.copy_turn` open. Each copy without one gets `idle_since` in its `t3_files` entry: the time of that read, in UTC. A copy whose turn was cancelled or timed out, or whose group is parked, is idle. The converge's T3 restart then ignores that copy's runs that were requested before `idle_since` ([Skip a phase whose input did not change](/reference/node-provisioning#skip-a-phase-whose-input-did-not-change)).
+A task copy runs Orbit's turns, and its user may also run turns of their own in it. When the Gateway builds a Node converge's input (`InstanceHostIntent`), it names in each copy's `t3_files` entry the runs that no Orbit turn owns any more: `abandoned` (`TaskTurn::abandoned`). Each comes from a `tasks.copy_turn` that ended unsettled, for example by a cancel, a failure or a timeout, and whose Swamp run has a recorded end.
+
+Each is named the way the next turn's settle names it: its T3 thread, the run it recorded (or none, for a turn cut before it recorded one), and the SHA-256 digest of its message. The list holds no time and is sorted. It changes only when a turn ends that way or a later turn settles it.
+
+The converge's T3 restart ignores an open run only when its identity is on that list ([Skip a phase whose input did not change](/reference/node-provisioning#skip-a-phase-whose-input-did-not-change)). That means the recorded run, or the run whose message has that digest on that thread.
 
 ### Turn model and effort
 

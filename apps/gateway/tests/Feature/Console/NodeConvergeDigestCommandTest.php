@@ -3,16 +3,27 @@
 declare(strict_types=1);
 
 use App\Domain\Certificates\LeafCertificateSigner;
+use App\Domain\Fleet\ReleaseNodeInputs;
+use App\Domain\Instances\ContainerServer;
 use App\Domain\Instances\InstanceHostIntent;
+use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Nodes\NodeDesiredConvergeInput;
 use App\Domain\Nodes\NodeRoleCertificateInput;
 use App\Domain\Nodes\NodeRoleRuntimeInput;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\SwampRoleUnits;
+use App\Domain\Operations\OperationKinds;
+use App\Domain\Operations\OperationStatus;
+use App\Domain\Projects\ProjectType;
+use App\Domain\Tasks\TaskGroupStatus;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Infrastructure\AgentView\WebSocketClient;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\Project;
+use App\Models\Task;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -205,6 +216,34 @@ it('reads the default digest of an app-dev Node with no Instance bridge yet as i
         ->and(app(NodeDesiredConvergeInput::class)->defaultDigest($this->node))->toBe($first)
         // The bridge the read allocates rolls back with the rest of the capture.
         ->and(Node::query()->whereKey($this->node->id)->value('instance_bridge'))->toBeNull();
+});
+
+it('gives an app-dev Node whose task copy has a run an ended turn left the same default and release role digests at each read', function (): void {
+    // docs/reference/development-containers.md#idle-task-copies: the abandoned runs hold no time, so nothing moves while nothing changes.
+    config(['swamp.run_token' => 'test-token', 'swamp.address' => 'swamp.test', 'swamp.ca_path' => '/test/ca.pem']);
+    $this->node->roles()->create(['role' => RoleName::AppDev, 'status' => 'active']);
+    InstancePool::give($this->node);
+    $this->node->forceFill(['instance_bridge' => '10.253.0.0/24'])->saveQuietly();
+    $project = Project::query()->create(['name' => 'tool', 'slug' => 'tool', 'type' => ProjectType::NodePackage, 'repository_url' => 'https://github.com/nckrtl/tool.git',
+        'default_branch' => 'main', 'root' => '.', 'is_laravel' => false]);
+    $group = Task::query()->create(['project_id' => $project->id, 'title' => 'Copy', 'brief' => 'Brief', 'status' => TaskGroupStatus::WaitingForReview]);
+    $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $this->node->id, 'name' => 'copy', 'checkout_path' => '/srv/copy', 'status' => 'active',
+        'task_workspace_owner_id' => $group->id]);
+    InstanceRuntime::query()->create(['instance_id' => $instance->id, 'node_id' => $this->node->id, 'incus_project' => 'orbit-instances',
+        'container_name' => 'instance-'.$instance->id, 'bridge_address' => '10.253.0.9', 'runtime_version' => 'r', 'agent_version' => 'a',
+        't3_port' => 3801, 'container_server' => ContainerServer::Conn, 'power_state' => InstanceRuntimePowerState::Running]);
+    $group->update(['taskable_type' => $instance->getMorphClass(), 'taskable_id' => $instance->id]);
+    Operation::query()->create(['kind' => OperationKinds::TasksCopyTurn, 'target_type' => OperationKinds::TaskGroupTarget, 'target_id' => $group->id,
+        'node_id' => $this->node->id, 'status' => OperationStatus::Cancelled, 'sequence' => 1, 'attempts' => 1, 'state' => ['swamp_run_id' => 'swamp-1'],
+        'finished_at' => now(), 'input' => ['subtask' => 1, 'thread_id' => 1, 'candidate' => null, 'turn' => ['title' => 'Orbit task 1 thread 1',
+            'prompt' => 'Prompt', 't3_thread_id' => 'thread-1', 'admission' => 'confirmed', 'message_id' => 'message-1']]]);
+    $default = app(NodeDesiredConvergeInput::class)->defaultDigest($this->node);
+    $release = app(ReleaseNodeInputs::class)->roles($this->node->refresh());
+    $this->travel(47)->seconds();
+
+    expect(app(NodeDesiredConvergeInput::class)->defaultDigest($this->node))->toBe($default)
+        ->and(app(ReleaseNodeInputs::class)->roles($this->node->refresh()))->toBe($release)
+        ->and(app(InstanceHostIntent::class)->for($this->node->refresh())['t3_files'][0]['abandoned'] ?? null)->toHaveCount(1);
 });
 
 it('names the error of a Node whose intent cannot be built and still prints the digests of the others', function (): void {

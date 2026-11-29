@@ -8,10 +8,9 @@ use App\Actions\Nodes\AllocateInstanceBridgeAction;
 use App\Domain\Nodes\NodeBridges;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Nodes\Storage\NodeSettingsNormalizer;
-use App\Domain\Operations\OperationKinds;
-use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofCopyHosts;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskTurn;
 use App\Domain\WireGuard\Ipv4Subnet;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Infrastructure\MachineSoftware\InstanceFolders;
@@ -20,7 +19,6 @@ use App\Infrastructure\WireGuard\PeerDnsPolicy;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
-use App\Models\Operation;
 use App\Models\Task;
 use LogicException;
 
@@ -310,24 +308,21 @@ final readonly class InstanceHostIntent
     /**
      * Each container on the Node with a T3, a clone or a moved checkout, its server's program, which the converge asks for open
      * turns before it restarts T3 there, and its unit drop-ins as its create writes them (InstanceContainer::t3DropIns). A default
-     * runs no T3. A task copy runs only Orbit's turns: one whose group has no `tasks.copy_turn` open names `idle_since`, this read's time,
-     * and the converge ignores its runs requested before it, so a run that a cancelled, cut or parked turn left open cannot hold it; a
-     * run requested later is a new turn's and still defers (docs/reference/development-containers.md#idle-task-copies).
+     * runs no T3. A task copy's entry names `abandoned`, the runs its ended copy turns left there that no Orbit turn owns
+     * (TaskTurn::abandoned): the converge ignores an open run of exactly that identity, and every other run still defers the restart
+     * (docs/reference/development-containers.md#idle-task-copies).
      *
-     * @return list<array{project: string, container: string, program: string, idle_since: ?string, files: list<array{path: string, content: string, mode: string}>}>
+     * @return list<array{project: string, container: string, program: string, abandoned: list<array{thread: string, run: string|null, digest: string}>, files: list<array{path: string, content: string, mode: string}>}>
      */
     private static function t3Files(Node $node, InstanceFolders $folders): array
     {
-        $now = now()->utc()->format('Y-m-d\TH:i:s.v\Z');
         $runtimes = InstanceRuntime::query()->where('node_id', $node->id)->whereNotNull('t3_port')->orderBy('incus_project')->orderBy('container_name')->get();
         $groups = Task::topLevel()->where('taskable_type', (new Instance)->getMorphClass())->whereIn('taskable_id', $runtimes->pluck('instance_id'))
-            ->pluck('id', 'taskable_id');
-        $turning = Operation::query()->where('kind', OperationKinds::TasksCopyTurn)->where('target_type', OperationKinds::TaskGroupTarget)
-            ->whereIn('target_id', $groups->values())->whereNotIn('status', OperationStatus::terminalValues())->pluck('target_id')->all();
+            ->get()->keyBy('taskable_id');
 
         return array_values($runtimes->map(static fn (InstanceRuntime $runtime): array => ['project' => $runtime->incus_project,
             'container' => $runtime->container_name, 'program' => $runtime->server()->program(),
-            'idle_since' => $groups->has($runtime->instance_id) && ! in_array($groups[$runtime->instance_id], $turning, true) ? $now : null,
+            'abandoned' => $groups->has($runtime->instance_id) ? TaskTurn::abandoned($groups[$runtime->instance_id]) : [],
             'files' => InstanceContainer::t3DropIns($runtime, $folders)])->all());
     }
 
