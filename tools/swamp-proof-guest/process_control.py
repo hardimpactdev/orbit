@@ -44,6 +44,29 @@ class ProcessLane(CloneLane):
 
     # Reads -------------------------------------------------------------------------------------------------------------------
 
+    def journal(self, operation):
+        """The executor journal's records of the Operation, each `open` record with the order input the Node ran, so a case can
+        show the exact primitive order."""
+        code = '''import json, sys
+found = []
+for line in open('/var/lib/orbit/executor/journal'):
+    try:
+        row = json.loads(line)
+    except ValueError:
+        continue
+    if str(row.get('operation', '')).startswith(sys.argv[1] + ':'):
+        found.append({key: row.get(key) for key in ('record', 'operation', 'action', 'target', 'at_ms')}
+                     | {'outcome': {key: row.get('outcome', {}).get(key) for key in ('status', 'code')}}
+                     | ({'input': row.get('input')} if row.get('record') == 'open' else {}))
+print(json.dumps(found))'''
+        return json.loads(self.guest(self.node, 'python3', '-c', code, str(operation)))
+
+    def strict_order(self, summary, expected, name):
+        """The Node ran exactly one order, the strict systemd.unit.ensure with `expected` as its input, and no process action."""
+        opened = [item for item in summary['journal'] if item['record'] == 'open']
+        require(len(opened) == 1 and opened[0]['action'] == self.UNIT_ACTION and opened[0].get('input') == expected
+                and all(item['action'] == self.UNIT_ACTION for item in summary['journal']), f'{name}: Node order {summary["journal"]}')
+
     def cli(self, *args, timeout=150):
         return self.run.fleet.cli([str(arg) for arg in args], timeout=timeout)
 
@@ -221,6 +244,10 @@ class ProcessLane(CloneLane):
                 require(len(steps) == 1 and steps[0]['action'] == action and steps[0]['status'] == 'done'
                         and steps[0]['target'] == f'{self.node_id}:process-{fixture["id"]}', f'{name}: engine step {steps}')
                 require(sum(item['record'] == 'open' for item in summary['journal']) == 1, f'{name}: executor did not run once')
+                if fixture['runtime'] != 'docker':
+                    order = {'unit': fixture['unit'], 'enabled': verb == 'start' and not on_demand, 'budget_ms': 20000, 'strict': True,
+                             'state': 'running' if verb == 'start' else 'stopped', **({'final_stop': True} if verb == 'stop' else {})}
+                    self.strict_order(summary, order, f'{name} {verb}')
             results[verb] = operation
             if sibling:
                 seen = self.sibling(sibling)
@@ -381,6 +408,8 @@ class ProcessLane(CloneLane):
         if via == 'engine':
             require(len(summary['steps']) == 1 and summary['steps'][0]['action'] == self.UNIT_ACTION and summary['steps'][0]['status'] == 'done'
                     and sum(item['record'] == 'open' for item in summary['journal']) == 1, f'{name}: engine step {summary["steps"]}')
+            self.strict_order(summary, {'unit': fixture['unit'], 'enabled': True, 'state': 'running', 'budget_ms': 20000, 'strict': True, 'report': True},
+                              f'{name} enable')
         if peer:
             self.unchanged_peer(peer, unseen, f'enable-{name}-{via}' + (f'-{fault}' if fault else ''))
         self.record(f'enable-{name}-{via}' + (f'-{fault}' if fault else ''), {**result, 'before': before, 'after': after, 'row': row})
