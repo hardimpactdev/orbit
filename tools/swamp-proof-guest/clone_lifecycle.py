@@ -371,6 +371,11 @@ class CloneLane:
         require(row['status'] == expect, f'Operation {operation}: {row["status"]} ({row.get("error_code")}), expected {expect}')
         return row
 
+    def run_budget(self, operation):
+        found = self.db(f"SELECT json_extract(input, '$.run_budget_seconds') AS budget FROM operations WHERE id={int(operation)}")
+        require(found and isinstance(found[0]['budget'], int) and found[0]['budget'] > 0, f'Operation {operation} has no run budget')
+        return found[0]['budget']
+
     def runtime(self, instance):
         found = self.db(f'''SELECT i.status, r.container_name, r.t3_port, r.seed_commit, r.inner_volume,
             r.incus_project, r.clone_source_instance_id FROM instances i JOIN instance_runtimes r ON i.id=r.instance_id
@@ -439,7 +444,9 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             self.default = instance
         else:
             self.clones[name] = {'instance': instance, 'create': operation}
-        row = self.terminal(operation)
+        # A default's seed step runs the PHP symbol index of a Laravel source within 630 s of its own (PhpSymbolIndex), so a seed waits
+        # as long as the Gateway's run budget of that create, not the 140 s of a clone.
+        row = self.terminal(operation, seconds=self.run_budget(operation)) if seed else self.terminal(operation)
         create_ms = round((time.monotonic() - started) * 1000)
         completion = (row.get('result') or {}).get('completion_operation_id')
         completion_status = None
