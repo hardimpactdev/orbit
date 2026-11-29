@@ -20,7 +20,6 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
-use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\Gateway\GatewayHorizon;
 use App\Infrastructure\Swamp\StartSwampRun;
 use App\Jobs\Fleet\AdmitFleetRollout;
@@ -326,24 +325,6 @@ it('admits a container rollback only to the stopped old release and refuses olde
     expect($record->refresh()->outcome)->toBe('failed')
         ->and($record->retryable)->toBeTrue()
         ->and($record->error_code)->toBe('swamp.start_job_failed');
-});
-
-it('refuses a rollback to a stopped release whose container has no engine consumer while the bus runs', function (): void {
-    Queue::fake();
-    Node::findOrFail(209)->roles()->create(['role' => RoleName::Swamp, 'status' => LifecycleStatus::Active]);
-    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
-    $layout = GatewayReleaseLayout::fromConfig();
-    mkdir(dirname($layout->containerInventoryPath()), 0700, true);
-    $write = static fn (array $engine) => file_put_contents($layout->containerInventoryPath(), json_encode(['version' => 2, 'live' => ReleaseA,
-        'old' => ReleaseB, 'host_retired' => true, 'engine' => $engine]));
-    $admit = app(AdmitSwampGatewayReleaseAction::class);
-    // Old predates the engine in its container: rolling back would retire live's consumer and start none.
-    $write([ReleaseA]);
-    expect(fn () => $admit->rollback(substr(ReleaseB, 0, 12)))
-        ->toThrow(fn (GatewayReleaseException $e) => expect($e->errorCode)->toBe('gateway.release_rollback_without_engine'))
-        ->and(GatewayRelease::query()->count())->toBe(0);
-    $write([ReleaseA, ReleaseB]);
-    expect($admit->rollback(substr(ReleaseB, 0, 12))->trigger)->toBe('rollback');
 });
 
 it('observes the stopped old release that a container Gateway keeps for rollback', function (): void {

@@ -15,7 +15,6 @@ use App\Domain\GatewayReleases\GatewayReleaseException;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
 use App\Domain\Nodes\SwampNode;
 use App\Domain\Shared\ResourceOperationException;
-use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Gateway\GatewayCommandNode;
 use App\Infrastructure\Gateway\GatewayHorizon;
 use App\Infrastructure\GatewayReleases\GatewayReleaseLock;
@@ -90,11 +89,6 @@ final readonly class AdmitSwampGatewayReleaseAction
         $rollback = $container && $trigger === 'rollback';
         if ($rollback && ($previous === GatewayReleaseCommit::id($commit) || ! in_array($commit, $inventory->commits, true))) {
             throw new GatewayReleaseException('rollback', 'gateway.release_not_prepared', 'Only the stopped old release of this Gateway can be restored.', 422);
-        }
-        // A release from before the engine moved into its container would retire live's consumer and start none.
-        if ($rollback && GatewayBus::enabled() && ! in_array($commit, $inventory->engine, true)) {
-            throw new GatewayReleaseException('rollback', 'gateway.release_rollback_without_engine',
-                'The stopped old release has no engine consumer in its container. Deploy a corrective commit instead.', 422);
         }
         if ($container && ! $rollback && ($force ||
             ($trigger !== 'reconcile' && in_array($commit, $inventory->commits, true) && $previous !== GatewayReleaseCommit::id($commit)))) {

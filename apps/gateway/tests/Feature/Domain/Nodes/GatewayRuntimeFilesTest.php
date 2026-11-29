@@ -342,11 +342,16 @@ it('moves only the serving Gateway runtime and keeps FPM through its first host 
         ->and($files()['/etc/systemd/system/orbit-process-'.$process->id.'-schedule-work.service'])->toBe('absent')
         ->and(GatewayReleaseHost::retiredFpm($node))->toBeTrue()
         ->and($vpnPackages())->not->toContain('php8.5-fpm');
-    // The host engine and fleet converge units go; the bus server stays on the host for the containers.
-    expect(array_intersect_key($files(), array_flip(['/etc/systemd/system/orbit-gateway-engine.service', '/etc/systemd/system/orbit-fleet-converge.service',
-        '/etc/systemd/system/orbit-fleet-converge.timer'])))->toBe(array_fill_keys(['/etc/systemd/system/orbit-gateway-engine.service',
-            '/etc/systemd/system/orbit-fleet-converge.service', '/etc/systemd/system/orbit-fleet-converge.timer'], 'absent'))
+    // The fleet converge units go. The host engine consumer stays until a release handover moved it into live.
+    $retiredUnits = static fn (): array => array_intersect_key($files(), array_flip(['/etc/systemd/system/orbit-gateway-engine.service',
+        '/etc/systemd/system/orbit-fleet-converge.service', '/etc/systemd/system/orbit-fleet-converge.timer']));
+    expect($retiredUnits())->toBe(['/etc/systemd/system/orbit-fleet-converge.service' => 'absent', '/etc/systemd/system/orbit-fleet-converge.timer' => 'absent'])
         ->and(app(GatewayRuntimeFiles::class)->render($node)['units'])->toBe([]);
+    file_put_contents($base.'/.orbit/gateway-containers.json', json_encode(['version' => 1, 'live' => str_repeat('a', 40), 'old' => str_repeat('b', 40),
+        'host_retired' => true, 'engine' => 'container'], JSON_THROW_ON_ERROR));
+    expect($retiredUnits())->toBe(array_fill_keys(['/etc/systemd/system/orbit-gateway-engine.service', '/etc/systemd/system/orbit-fleet-converge.service',
+        '/etc/systemd/system/orbit-fleet-converge.timer'], 'absent'));
+    // The bus server stays on the host for the containers.
     config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
     expect(array_column(app(GatewayRuntimeFiles::class)->render($node)['units'], 'name'))->toBe(['nats-server.service']);
     config(['orbit.engine.nats.seed' => null]);

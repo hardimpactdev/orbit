@@ -87,6 +87,10 @@ def stub(name, args):
             print('{"generations":[]}' if "gateway:release:cleanup" in command else (state / "receipt").read_text())
         else:
             return subprocess.call(command)
+    elif name == "journalctl":
+        unit = args[args.index("-u") + 1]
+        if (state / f"{machine}-{unit}.ready").exists():
+            print("orbit:engine-consume: consuming receipts and engine events")
     elif name == "orbit-gateway-environment":
         assert action == "refresh"
     elif name == "orbit-gateway-site":
@@ -143,6 +147,8 @@ def stub(name, args):
             interrupt(f"before {machine} drain")
             print("KillMode=mixed\nSendSIGKILL=no")
         elif action == "show" and "ActiveState" in args:
+            if unit.startswith("orbit-gateway-engine") and (state / f"broken-query-{machine}").exists():
+                return 1
             interrupt(f"after {machine} drain")
             print("active" if active.exists() else "inactive")
         elif action == "is-active":
@@ -153,7 +159,11 @@ def stub(name, args):
             print("loaded" if active.exists() or (state / f"{machine}-{unit}.unit").exists() else "not-found")
         elif action == "show" and "MainPID" in args:
             pid = state / f"{machine}-{unit}.pid"
-            print(pid.read_text() if active.exists() and pid.exists() else "0")
+            if (state / f"crashloop-{machine}").exists():
+                # systemd restarts a crashing consumer: every look finds another process.
+                print(os.getpid() if active.exists() else "0")
+            else:
+                print(pid.read_text() if active.exists() and pid.exists() else "0")
         elif action in ("start", "enable") and (action == "start" or "--now" in args):
             if machine == candidate and unit == HORIZON and (state / "broken-horizon").exists():
                 return 1
@@ -228,6 +238,8 @@ def stub(name, args):
                 return int(result.read_text()) if result.exists() else 0
             if "gateway:release:cleanup" in command:
                 print('{"generations":[]}')
+            elif "-r" in command and any("GatewayBus" in arg for arg in command):
+                print("yes" if (state / "bus").exists() else "no")
             elif "-r" in command:
                 print("no" if (state / "unconfigured-queue").exists() else "yes")
         elif action == "config" and args[1] == "get":
@@ -345,7 +357,7 @@ class GatewayReleaseFixture(unittest.TestCase):
         self.env.pop("ORBIT_GATEWAY_RELEASE_LOCK_HELD", None)
         self.env.pop("ORBIT_RELEASE_BASE", None)
 
-        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install"):
+        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install", "journalctl"):
             self.make_stub(self.stubs / name)
         for name in ("orbit-gateway-site", "orbit-gateway-unit", "orbit-gateway-environment"):
             self.make_stub(self.libexec / name)
@@ -401,7 +413,7 @@ esac
             source = (ROOT / name).read_text()
         for original, fixture in {
             "/home/orbit": self.home, "/var/lib/orbit": self.root / "var", "/etc/caddy": self.root / "caddy",
-            "/usr/local/libexec": self.libexec, "/etc/nats": self.root / "nats",
+            "/usr/local/libexec": self.libexec,
         }.items():
             source = source.replace(original, str(fixture))
         return source.replace("$EUID", "0").replace("os.geteuid() != 0", "False").replace("info.st_uid != 0", "info.st_uid != os.getuid()")

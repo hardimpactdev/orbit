@@ -13,7 +13,6 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Projects\ProjectSourceAccess;
 use App\Domain\Shared\LifecycleStatus;
-use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
 use App\Infrastructure\Processes\SystemdProcessRenderer;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
@@ -159,8 +158,10 @@ final readonly class FleetReboot
 
         $target = GatewayReleaseHost::target($node);
 
-        // The engine consumer runs only in the live release container, where a bus exists; the check finds it there.
-        return [...($target === null ? [] : ['release' => $target['release'], ...(GatewayBus::enabled() ? ['engine' => 'orbit-gateway-engine.service'] : [])]), 'horizon' => $unit('horizon', GatewayQueueRedis::configured() ? 'orbit-gateway-horizon.service' : ''),
+        // Once a release handover moved the engine consumer into the live container, the check finds it there.
+        $engine = GatewayReleaseHost::inventory($node)?->engineInContainer === true;
+
+        return [...($target === null ? [] : ['release' => $target['release'], ...($engine ? ['engine' => 'orbit-gateway-engine.service'] : [])]), 'horizon' => $unit('horizon', GatewayQueueRedis::configured() ? 'orbit-gateway-horizon.service' : ''),
             'scheduler' => $unit('schedule-work', 'orbit-gateway-schedule.service')];
     }
 

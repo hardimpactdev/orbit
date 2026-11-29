@@ -45,8 +45,9 @@ final readonly class GatewayRuntimeFiles
     public const array ReleaseUnits = ['orbit-gateway-release.timer', 'orbit-gateway-release.service', 'orbit-gateway-release-run@.service'];
 
     /**
-     * Host units a container Gateway retires: the release handover moved the engine into the live container, and the fleet
-     * converge timer ran from the host checkout. The gateway role stops and disables them before their files go.
+     * Host units a container Gateway no longer runs: the fleet converge timer ran from the host checkout, and the engine
+     * consumer once a release handover moved it into the live container. The gateway role stops and disables them before
+     * their files go.
      */
     public const array RetiredHostUnits = ['orbit-gateway-engine.service', 'orbit-fleet-converge.service', 'orbit-fleet-converge.timer'];
 
@@ -85,6 +86,10 @@ final readonly class GatewayRuntimeFiles
                 $files[] = $file('/etc/systemd/system/'.app(SystemdProcessRenderer::class)->unitName($process), '', 'absent');
             }
             foreach (['orbit-runtime-hibernator.service', 'orbit-runtime-hibernator.timer', 'orbit-agent-view.service', 'orbit-gateway-schedule.service', 'orbit-gateway-horizon.service', ...self::RetiredHostUnits] as $unit) {
+                // Until a handover moved the engine, the host consumer is the Gateway's only one.
+                if ($unit === 'orbit-gateway-engine.service' && ! $inventory->engineInContainer) {
+                    continue;
+                }
                 $files[] = $file('/etc/systemd/system/'.$unit, '', 'absent');
             }
         }

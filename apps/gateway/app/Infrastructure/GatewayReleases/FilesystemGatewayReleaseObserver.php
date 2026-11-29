@@ -133,14 +133,13 @@ final readonly class FilesystemGatewayReleaseObserver implements GatewayReleaseO
             throw $this->failed();
         }
 
-        // A release from before the engine moved into its container has no entry.
-        $engine = $record['engine'] ?? [];
-        if (! is_array($engine) || ! array_is_list($engine)
-            || array_filter($engine, static fn (mixed $sha): bool => ! is_string($sha) || ! GatewayReleaseCommit::isSha($sha)) !== []) {
+        // Only a completed engine handover writes the field; until then the host owns the consumer.
+        $engine = $record['engine'] ?? null;
+        if ($engine !== null && $engine !== 'container') {
             throw $this->failed();
         }
 
-        return new GatewayReleaseInventory($ids[0], 'adopted', $superseded, $commits, [], $ids, $hostRetired, $parked, $verified, $engine);
+        return new GatewayReleaseInventory($ids[0], 'adopted', $superseded, $commits, [], $ids, $hostRetired, $parked, $verified, $engine === 'container');
     }
 
     /** The release the current path links to, or null for an in-place checkout or a link to anything else. */

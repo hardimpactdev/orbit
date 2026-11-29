@@ -18,9 +18,7 @@ project=orbit-releases
 checkout=/home/orbit/orbit
 app=$checkout/apps/gateway
 runtime=/opt/orbit-runtime/current
-# The state machine consumes the machine bus. Only a Gateway with the bus's server configuration runs it (ADR 0271).
 engine=orbit-gateway-engine.service
-bus=/etc/nats/nats.conf
 incus_cli=(incus --force-local --project "$project")
 fail() { echo "gateway.release_container_failed: $*" >&2; exit 1; }
 src() { git -c safe.directory="$mirror" -C "$mirror" show "$sha:$1"; }
@@ -99,27 +97,28 @@ clear_switch() {
 }
 # Inventory: live, the stopped rollback release (old), an earlier stopped release kept while live is unverified,
 # and the releases that passed public verification. An inventory from before verification trusts what it holds.
-# `engine` names the kept releases whose container has the engine unit; the Gateway refuses a rollback to any other.
-engine_release=''
+# `engine: "container"` records that a verified handover moved the engine consumer into the live container. Until
+# then the host owns it. Only a completed handover writes it, and every later inventory keeps it.
+engine_moved=false
 set_inventory() {
-  local live=$1 old=${2:-} verified=${3-__keep__} earlier=${4:-} tmp retired=false engines=''
+  local live=$1 old=${2:-} verified=${3-__keep__} earlier=${4:-} tmp retired=false
   if [[ -f $journal/host-retired ]] || { [[ -f $inventory ]] && jq -e '.host_retired == true' "$inventory" >/dev/null; }; then retired=true; fi
   if [[ $verified == __keep__ ]]; then verified=$(verified_list "$inventory"); fi
-  if [[ -f $inventory ]]; then engines=$(jq -r '.engine // [] | join(" ")' "$inventory"); fi
+  if engine_in_container; then engine_moved=true; fi
   tmp=$(mktemp "$home/.gateway-containers.XXXXXXXX")
   jq -n --arg live "$live" --arg old "$old" --arg earlier "$earlier" --arg verified "$verified" --argjson retired "$retired" \
-    --arg engines "$engines $engine_release" '
+    --argjson moved "$engine_moved" '
     ($verified | split(" ") | map(select(. != ""))) as $known |
-    ($engines | split(" ") | map(select(. != ""))) as $engine |
     {version:2,live:$live,old:(if $old == "" then null else $old end)} +
     (if $earlier == "" then {} else {earlier:$earlier} end) +
     {verified:([$live,$old,$earlier] | map(select(. != "" and ([.] | inside($known)))) | unique),host_retired:$retired} +
-    ([$live,$old,$earlier] | map(select(. != "" and ([.] | inside($engine)))) | unique | if . == [] then {} else {engine:.} end)' > "$tmp"
+    (if $moved then {engine:"container"} else {} end)' > "$tmp"
   chown orbit:orbit "$tmp"
   chmod 0600 "$tmp"
   mv -fT "$tmp" "$inventory"
   sync -f "$home"
 }
+engine_in_container() { [[ -f $inventory ]] && jq -e '.engine == "container"' "$inventory" >/dev/null; }
 verified_list() {
   [[ -f $1 ]] || return 0
   jq -r 'if has("verified") then .verified else [.live, .old] end | map(select(. != null)) | join(" ")' "$1"
@@ -290,7 +289,7 @@ remember_background() {
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
   run_on "$machine" bash -euc '
-    for unit in orbit-agent-view.service orbit-runtime-hibernator.timer orbit-gateway-engine.service; do
+    for unit in orbit-agent-view.service orbit-runtime-hibernator.timer; do
       if systemctl is-active --quiet "$unit"; then echo "$unit"; fi
     done
     for unit in $(systemctl list-units --state=active --type=service --plain --no-legend | awk "{print \$1}"); do
@@ -374,18 +373,64 @@ stop_background() {
   local machine=$1 unit
   while IFS= read -r unit; do
     [[ -n $unit ]] || continue
-    # A release from before the engine moved has no engine unit to stop.
-    run_on "$machine" systemctl cat -- "$unit" </dev/null >/dev/null 2>&1 || continue
     run_on "$machine" systemctl disable --now "$unit" </dev/null >&2
   done < "${2:-$journal/background}"
 }
-# Exactly one engine consumer runs, in live, at the released commit: its working directory's REVISION, and none on the host.
-engine_runs() {
-  [[ -f $bus ]] || return 0
-  ! systemctl is-active --quiet "$engine" </dev/null || return 1
+# The Gateway's configured machine bus decides whether it runs an engine consumer at all (ADR 0271): yes or no.
+bus_state() {
+  local answer
+  # The child interpreter expands this program.
+  # shellcheck disable=SC2016
+  answer=$(php "$1" -r 'require $argv[1]."/vendor/autoload.php"; $app=require $argv[1]."/bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::enabled() ? "yes" : "no";' "$app" </dev/null) || return 1
+  [[ $answer == yes || $answer == no ]] || return 1
+  printf '%s\n' "$answer"
+}
+# Stop the engine on a machine and confirm it: only a successful query that shows it inactive counts. A missing unit
+# is inactive; a failed query stops the phase, since both consumers may then run.
+stop_engine() {
+  local state record
+  if [[ $1 != host ]]; then
+    record=$(record_of "$1")
+    if [[ $(jq -r '.status // "Stopped"' <<< "$record") == Stopped ]]; then return 0; fi
+  fi
+  run_on "$1" systemctl disable --now -- "$engine" </dev/null >&2 2>/dev/null || :
+  state=$(run_on "$1" systemctl show -p ActiveState --value -- "$engine" </dev/null) ||
+    fail "cannot confirm that the engine consumer stopped on $1; it keeps the handover open"
+  [[ $state == inactive || $state == failed ]] || fail "the engine consumer on $1 is still $state"
+}
+# The candidate's consumer is ready once it logs that it consumes, keeps that process for two seconds, and that process
+# runs from a checkout whose REVISION is the released commit.
+start_engine() {
+  local revision
+  enter "$candidate" systemctl enable --now -- "$engine" </dev/null >&2 || return 1
   # The child shell expands this program.
   # shellcheck disable=SC2016
-  [[ $(enter "$candidate" /bin/sh -ec 'pid=$(systemctl show -p MainPID --value "$1"); test "$pid" -gt 0; cat "/proc/$pid/cwd/../../REVISION"' engine "$engine" </dev/null) == "$sha" ]]
+  revision=$(enter "$candidate" /bin/sh -ec '
+    i=0
+    while :; do
+      pid=$(systemctl show -p MainPID --value "$1")
+      if [ "$pid" -gt 0 ] && journalctl -u "$1" "_PID=$pid" -o cat --no-pager | grep -qxF "$2"; then break; fi
+      i=$((i + 1)); [ "$i" -lt 30 ] || exit 1
+      sleep 1
+    done
+    sleep 2
+    [ "$(systemctl show -p MainPID --value "$1")" = "$pid" ] && systemctl is-active --quiet "$1"
+    cat "/proc/$pid/cwd/../../REVISION"' engine "$engine" 'orbit:engine-consume: consuming receipts and engine events' </dev/null) || return 1
+  [[ $revision == "$sha" ]]
+}
+# Stop-then-start: the recorded owner stops, confirmed, before the candidate starts. A candidate that does not come up
+# is stopped again and the owner restarts, so exactly one consumer runs, and the release fails with its handover open.
+hand_engine() {
+  local owner
+  [[ -f $journal/engine ]] || return 0
+  owner=$(cat "$journal/engine")
+  [[ $owner == host || $owner == "$prev" ]] || fail 'engine owner changed'
+  stop_engine "$owner"
+  if start_engine; then return 0; fi
+  stop_engine "$candidate"
+  run_on "$owner" systemctl enable --now -- "$engine" </dev/null >&2 && run_on "$owner" systemctl is-active --quiet -- "$engine" </dev/null ||
+    fail "the engine consumer did not start in $candidate, nor again on $owner: no consumer runs"
+  fail "the engine consumer did not start at $sha in $candidate; $owner consumes again. Fix the cause and run --recover, or deploy a corrective commit"
 }
 # The handover marker sits in the state directory that every release container mounts. It names this operation and
 # candidate from before the candidate fences until the inventory names the candidate as live. While it exists the
@@ -471,7 +516,7 @@ response_gate() {
 #   3. scheduler and background move    7. old = the most recent verified former live; delete the rest
 #   4. drain HTTP and Horizon (quiesce) 8. rebuild preparation from the new live
 finish_forward() {
-  local mode=${1:-retire} prev previous_sha='' exists='{}' unit service_failed=false engine_failed=false running=false http_pid drain_failed=0 enabled
+  local mode=${1:-retire} prev previous_sha='' exists='{}' unit service_failed=false running=false http_pid drain_failed=0 enabled
   local verified=false known current each old='' kept='' journal_old='' journal_earlier='' record
   local -a parked_releases=()
   [[ $(field '.live') == "$sha" ]] || fail 'candidate no longer serves'
@@ -509,19 +554,15 @@ finish_forward() {
     done
   fi
   # old is the most recent verified former live, else empty. Newest first: the former live, then earlier ones.
-  for each in "${parked_releases[@]}"; do
-    if [[ " $known " == *" $each "* ]]; then old=$each; break; fi
-  done
+  # A release from before the engine moved has no engine unit: the takeover keeps none of them as old.
+  if ! [[ -f $journal/engine && $(cat "$journal/engine") == host && $prev != host ]]; then
+    for each in "${parked_releases[@]}"; do
+      if [[ " $known " == *" $each "* ]]; then old=$each; break; fi
+    done
+  fi
   if [[ $prev == host ]] || [[ $running == true ]]; then
     /usr/local/libexec/orbit-gateway-release-phase scheduler-window "$sha" "$operation"
     stop_background "$prev"
-  fi
-  # The first release with the engine in live stops the host consumer an earlier release left: only once the candidate
-  # has its own unit, so a failed check keeps the host consumer and fails here.
-  if [[ -f $journal/host-engine ]]; then
-    [[ $(enter "$candidate" systemctl show -p LoadState --value "$engine" </dev/null) == loaded ]] ||
-      fail 'the candidate has no engine unit; the host engine keeps consuming'
-    stop_background host "$journal/host-engine"
   fi
   # Preserve desired services across an unhealthy release so a corrective deploy can start them.
   if start_background "$candidate"; then
@@ -529,14 +570,6 @@ finish_forward() {
   else
     cp "$journal/background" "$journal/retry-background"
     service_failed=true
-  fi
-  if ! engine_runs; then
-    engine_failed=true
-    if [[ -f $journal/host-engine ]] && ! enter "$candidate" systemctl is-active --quiet "$engine" </dev/null; then
-      # The candidate's consumer did not start: the host consumer resumes, so the Gateway keeps exactly one.
-      enter "$candidate" systemctl disable --now "$engine" </dev/null >&2 || :
-      systemctl enable --now "$engine" </dev/null >&2 || :
-    fi
   fi
   if [[ $prev == host ]]; then
     drain_active_horizons host
@@ -563,6 +596,7 @@ finish_forward() {
       [[ -z $unit ]] || enter "$prev" systemctl disable -- "$unit" </dev/null >&2
     done
   fi
+  hand_engine
   # The quiesce phase ends here; the workflow's bounded wait follows before retire.
   if [[ $mode == quiesce ]]; then
     if [[ $running == true ]]; then printf '%s\n' "$prev"; fi
@@ -594,7 +628,7 @@ finish_forward() {
   done
   touch "$journal/host-retired"
   if [[ $verified == true ]]; then known="$known $sha"; fi
-  if enter "$candidate" systemctl cat -- "$engine" </dev/null >/dev/null 2>&1; then engine_release=$sha; fi
+  if [[ -f $journal/engine ]]; then engine_moved=true; fi
   set_inventory "$sha" "$old" "$known" "$kept"
   # Preparation is rebuilt from the verified live after every switch: seed replaces one cloned from another release.
   if [[ $verified == true ]]; then
@@ -605,7 +639,6 @@ finish_forward() {
   sync -f "$journal"
   clear_switch
   [[ $service_failed == false ]] || fail 'Gateway selected; a background service needs a corrective deployment'
-  [[ $engine_failed == false ]] || fail "Gateway selected; the engine consumer does not run $sha in live. Deploy a corrective commit"
   [[ $verified == true ]] || fail 'Gateway selected but its public check failed. Roll back to old, or fix the cause and run --recover; it keeps the earlier releases until then'
 }
 
@@ -686,7 +719,7 @@ case "$action" in
     enter "$prep" install -d -m 0755 /etc/orbit/gateway-web
     enter "$prep" install -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/Caddyfile" /etc/orbit/gateway-web/Caddyfile
     enter "$prep" install -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/orbit-gateway-web.service" /etc/systemd/system/orbit-gateway-web.service
-    # Installed, never enabled here: the switch starts the engine in the candidate only after stopping the previous one.
+    # Installed, never enabled here: retire starts the engine in the candidate only after its owner stopped.
     enter "$prep" install -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/orbit-gateway-engine.service" /etc/systemd/system/orbit-gateway-engine.service
     # Prefix drop-ins reach the web, Horizon, schedule and Gateway Process units, also the Process units added later.
     for dropin in orbit-gateway-.service.d orbit-process-.service.d; do
@@ -801,13 +834,18 @@ case "$action" in
         rm -f -- "$journal/inventory"
       fi
       printf '%s\n' "$prev" > "$journal/machine"
-      # A Gateway moved before the engine did still runs its consumer on the host: this switch takes it over.
-      rm -f -- "$journal/host-engine"
-      if [[ $prev != host ]] && systemctl cat -- "$engine" </dev/null >/dev/null 2>&1; then echo "$engine" > "$journal/host-engine"; fi
+      # The engine's owner: the former live once a handover moved it there, else the host. A candidate without the unit
+      # is refused here, while it is still private and the serving release is untouched.
+      rm -f -- "$journal/engine"
+      bus=$(bus_state "$candidate") || fail 'cannot read whether the Gateway runs the machine bus'
+      if [[ $bus == yes ]]; then
+        [[ $(enter "$candidate" systemctl show -p LoadState --value -- "$engine" </dev/null) == loaded ]] ||
+          fail 'the candidate has no engine unit; the serving release keeps its consumer'
+        if [[ $prev != host ]] && engine_in_container; then echo "$prev"; else echo host; fi > "$journal/engine"
+      fi
       {
         remember_background "$prev"
         if [[ -f $journal/retry-background ]]; then cat "$journal/retry-background"; fi
-        if [[ -f $bus ]]; then echo "$engine"; fi
         for record in /var/lib/orbit/gateway-processes/orbit-process-*-schedule-work.service.json; do
           [[ -f $record ]] || continue
           unit=${record##*/}

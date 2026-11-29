@@ -1,5 +1,5 @@
 file = "swamp/tests/gateway_release_engine_test.py"
-cost = 56
+cost = 120
 inputs = [
   "bin/gateway-container-move",
   "bin/gateway-horizon-ready",
@@ -19,18 +19,28 @@ inputs = [
 ]
 cases = [
   "test_a_forward_release_stops_the_former_live_consumer_before_starting_the_candidate",
-  "test_the_first_release_with_the_fix_takes_the_orphaned_host_consumer_over",
-  "test_a_candidate_without_an_engine_unit_keeps_the_host_consumer",
-  "test_a_consumer_that_cannot_start_in_the_candidate_hands_back_to_the_host",
-  "test_the_move_from_the_host_stops_the_host_consumer_before_starting_the_candidate",
-  "test_verify_fails_on_a_stale_consumer",
-  "test_verify_fails_while_a_host_consumer_still_runs",
+  "test_a_rollback_to_a_release_with_the_fix_stops_live_then_starts_the_target",
+  "test_the_first_release_with_the_fix_takes_the_host_consumer_over_and_keeps_no_engineless_old",
+  "test_a_failed_stop_lookup_keeps_the_candidate_consumer_stopped",
+  "test_a_candidate_without_an_engine_unit_is_refused_before_the_switch",
+  "test_a_failed_start_on_the_first_takeover_gives_the_engine_back_to_the_host_and_never_verifies",
+  "test_a_failed_start_on_a_forward_release_gives_the_engine_back_to_the_former_live",
+  "test_a_failed_start_on_the_move_gives_the_engine_back_to_the_host",
+  "test_the_move_stops_the_host_consumer_before_starting_the_candidate",
+  "test_a_crash_looping_consumer_is_not_ready",
+  "test_a_consumer_at_another_commit_is_not_ready",
+  "test_without_the_bus_no_engine_moves",
 ]
 [case_costs]
-"test_a_forward_release_stops_the_former_live_consumer_before_starting_the_candidate" = 8
-"test_the_first_release_with_the_fix_takes_the_orphaned_host_consumer_over" = 8
-"test_a_candidate_without_an_engine_unit_keeps_the_host_consumer" = 8
-"test_a_consumer_that_cannot_start_in_the_candidate_hands_back_to_the_host" = 8
-"test_the_move_from_the_host_stops_the_host_consumer_before_starting_the_candidate" = 8
-"test_verify_fails_on_a_stale_consumer" = 8
-"test_verify_fails_while_a_host_consumer_still_runs" = 8
+"test_a_forward_release_stops_the_former_live_consumer_before_starting_the_candidate" = 10
+"test_a_rollback_to_a_release_with_the_fix_stops_live_then_starts_the_target" = 10
+"test_the_first_release_with_the_fix_takes_the_host_consumer_over_and_keeps_no_engineless_old" = 10
+"test_a_failed_stop_lookup_keeps_the_candidate_consumer_stopped" = 10
+"test_a_candidate_without_an_engine_unit_is_refused_before_the_switch" = 10
+"test_a_failed_start_on_the_first_takeover_gives_the_engine_back_to_the_host_and_never_verifies" = 10
+"test_a_failed_start_on_a_forward_release_gives_the_engine_back_to_the_former_live" = 10
+"test_a_failed_start_on_the_move_gives_the_engine_back_to_the_host" = 10
+"test_the_move_stops_the_host_consumer_before_starting_the_candidate" = 10
+"test_a_crash_looping_consumer_is_not_ready" = 10
+"test_a_consumer_at_another_commit_is_not_ready" = 10
+"test_without_the_bus_no_engine_moves" = 10
