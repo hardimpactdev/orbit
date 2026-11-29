@@ -60,7 +60,7 @@ final class BindLockBus implements MachineBus
 
     public function nodeActions(int $node): array
     {
-        return ['tls.ensure_csr', 'route.publish_site', 'route.withdraw_site', 'dns.publish_records'];
+        return ['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure', 'ca.trust.ensure', 'http.probe'];
     }
 
     public function nodeFeatures(int $node): array
@@ -224,3 +224,83 @@ it('keeps the Node hold exclusive from the bind on: a Route write admitted while
     expect(fn () => RouteWriteNodes::refuseBesideEngine($writer))
         ->toThrow(fn (ResourceOperationException $exception) => expect($exception->errorCode)->toBe('route.publication_held'));
 });
+
+it('binds through the real engine start beside live-sized Operation history, reading no other Operation\'s input in its write transaction', function (): void {
+    // About live's history (ORB-6343): 111 open or timed-out Operations holding 16 MB of input, on other Nodes than this update's.
+    $other = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'other-node', 'status' => 'active', 'platform' => 'linux',
+        'wireguard_ip' => '10.44.0.77', 'public_ssh_host' => '10.44.0.77', 'user' => 'orbit']));
+    $row = static fn (string $kind, OperationStatus $status, array $more = []): array => [...['kind' => $kind, 'target_type' => 'route', 'target_id' => 900, 'node_id' => $other->id,
+        'input' => json_encode(['plan' => ['site_nodes' => [$other->id]], 'log' => str_repeat('x', 150_000)]), 'write_nodes' => json_encode([$other->id]),
+        'status' => $status->value, 'state' => '{}', 'sequence' => 1, 'attempts' => 0, 'created_at' => now(), 'updated_at' => now(), 'error_code' => null,
+        'finished_at' => null, 'lock_key' => null], ...$more];
+    $kinds = ['route.create', 'route.target_set', 'route.destroy', 'tasks.start', 'instance.wake', 'node.update'];
+    foreach (range(1, 95) as $index) {
+        DB::table('operations')->insert($row($kinds[$index % 6], OperationStatus::Running));
+    }
+    foreach (range(1, 16) as $index) {
+        DB::table('operations')->insert($row($kinds[$index % 6], OperationStatus::Failed, ['error_code' => 'operation.timed_out', 'finished_at' => now(),
+            'lock_key' => "task:{$index}", 'state' => json_encode(['native_timeout' => ['budget_seconds' => 60]])]));
+    }
+    $operation = ($this->admit)();
+    expect(DB::table('operations')->sum(DB::raw('length(input)')))->toBeGreaterThan(16_000_000);
+    $inputs = [];
+    $outside = DB::transactionLevel();
+    Event::listen(QueryExecuted::class, function (QueryExecuted $query) use (&$inputs, $outside, $operation): void {
+        $sql = str_replace('json_extract("input", \'$."route_update"."result_route_id"\')', '', $query->sql);
+        if (DB::transactionLevel() > $outside && str_contains($sql, 'from "operations"') && (str_contains($sql, '"input"') || preg_match('/select \*|"operations"\.\*/', $sql) === 1)
+            && ! in_array($operation->id, $query->bindings, true)) {
+            $inputs[] = $query->sql;
+        }
+    });
+
+    $this->holds = [];
+    app(StartSwampRun::class)->start($operation);
+
+    $hold = max(array_column($this->holds, 'ms'));
+    fwrite(STDERR, sprintf("\nbind lock beside 16 MB of open history: longest hold %.1f ms\n", $hold));
+    expect(Engine::owns($operation->refresh()))->toBeTrue()
+        ->and($operation->lock_key)->not->toBeNull()
+        ->and($inputs)->toBe([])
+        ->and($hold)->toBeLessThan(250);
+});
+
+it('settles each host read on its JSON output and the admin read-back on its applied receipt, as a receipt-bound step', function (string $action, array $line): void {
+    $operation = ($this->admit)();
+    app(StartSwampRun::class)->start($operation);
+    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('action', $action)->orderBy('id')->firstOrFail();
+    $step->update(['status' => 'sent', 'sends' => 1, 'first_order_expires_ms' => Engine::nowMs() + 60_000]);
+
+    app(Engine::class)->onReceipt(['node' => $step->node_id, 'line' => ['action' => $action, 'target' => $step->target, 'operation' => "{$operation->id}:{$step->name}", ...$line]]);
+
+    expect($step->refresh()->status)->toBe('done')->and($step->error_code)->toBeNull();
+})->with([
+    'file.read' => ['file.read', ['status' => 'output', 'stdout' => '{"state":"absent"}']],
+    'account.read' => ['account.read', ['status' => 'output', 'stdout' => '{"state":"present","uid":1000,"gid":1000,"group":"orbit","home":"/home/orbit"}']],
+    'http.probe' => ['http.probe', ['status' => 'applied', 'changes' => 0]],
+]);
+
+it('fails an update bound before the host primitives on a retired action, as its chart step, and never publishes one', function (string $action, string $code): void {
+    $operation = ($this->admit)();
+    app(StartSwampRun::class)->start($operation);
+    // The step main bound before this release, on the predating action, after the check every step waits for.
+    $rows = OperationEngineStep::query()->where('operation_id', $operation->id);
+    $template = (clone $rows)->where('name', 'current')->firstOrFail();
+    $name = ['route.publish_site' => "site-{$this->node->id}", 'dns.publish_records' => 'dns-0', 'route.withdraw_site' => "withdraw-{$this->node->id}"][$action];
+    (clone $rows)->whereNotIn('name', ['current'])->delete();
+    OperationEngineStep::query()->insert([...collect($template->getAttributes())->except(['id', 'created_at', 'updated_at'])->all(),
+        'name' => $name, 'action' => $action, 'node_id' => $this->node->id, 'target' => (string) $this->node->id, 'after' => json_encode(['current']), 'status' => 'pending', 'sends' => 0]);
+    $before = count($this->bus->orders);
+
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $this->travel(31)->seconds();
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+
+    $step = (clone $rows)->where('name', $name)->sole();
+    expect($step->status)->toBe('failed')->and($step->error_code)->toBe($code)
+        ->and(count($this->bus->orders))->toBe($before)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Failed);
+})->with([
+    'the old site publication' => ['route.publish_site', 'route.publish_failed'],
+    'the old DNS move' => ['dns.publish_records', 'private_dns.publication_failed'],
+    'the old withdrawal' => ['route.withdraw_site', 'route.withdraw_failed'],
+]);

@@ -19,6 +19,12 @@ struct ReadInput {
     /// A full ref to count `ahead` and `behind` against.
     #[serde(default)]
     against: Option<String>,
+    /// The instance and user Git runs as, instead of the Node.
+    #[serde(default, deserialize_with = "crate::given")]
+    at: Option<crate::At>,
+    /// The read's budget, 1 ms to 10 s: every call is killed at it.
+    #[serde(default, deserialize_with = "crate::given")]
+    budget_ms: Option<u64>,
 }
 
 /// The paths of one list, in Git's order, each exactly as Git names it.
@@ -88,10 +94,9 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     let input: ReadInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
     let against = input.against.as_deref().map(full_ref).transpose()?;
-    match std::fs::symlink_metadata(&tree) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Worktree::Absent),
-        Err(error) => return Err(Failure::new(CODE, error.to_string())),
-        Ok(_) => {}
+    let system = &system.targeted(input.at.as_ref(), input.budget_ms)?;
+    if system.probe(CODE, &tree)?.0 == crate::Entry::Missing {
+        return Ok(Worktree::Absent);
     }
     require_repository(system, CODE, &tree, crate::Kind::WorkTree)?;
     if split_index(system, &tree)? {
@@ -188,7 +193,7 @@ pub(crate) fn embedded(value: &impl Serialize) -> usize {
 }
 
 /// Adds paths in Git's order while they fit; the first that does not fit ends the list, which stays `truncated`.
-fn fill(list: &mut Listed, paths: Vec<String>, left: &mut usize) {
+pub(crate) fn fill(list: &mut Listed, paths: Vec<String>, left: &mut usize) {
     let total = paths.len();
     for path in paths {
         // The path's own encoded bytes with the receipt's escaping, and its separator.
@@ -226,8 +231,15 @@ fn named(paths: &[&[u8]]) -> Result<Vec<String>, Failure> {
 
 /// Whether the work tree's index is split: its `link` extension names a shared index by a non-null id. It reads the index
 /// file's header and extensions in Rust, so the check runs no Git command that could touch the repository. A missing index
-/// is not split, and a leftover `sharedindex.*` file beside an ordinary index does not count.
+/// is not split, and on the Node a leftover `sharedindex.*` file beside an ordinary index does not count.
 fn split_index(system: &NodeSystem, tree: &Path) -> Result<bool, Failure> {
+    if system.in_guest() {
+        // The guest's index is not on the Node's disk, and any Git command that reads a split index freshens the shared
+        // one. So inside an instance a `sharedindex.*` file in the Git folder refuses, found by `find` alone.
+        let folder =
+            crate::line_path(&system.bytes(CODE, tree, &["rev-parse", "--absolute-git-dir"])?);
+        return system.shared_index(CODE, &folder);
+    }
     let folder = system.text(CODE, tree, &["rev-parse", "--absolute-git-dir"])?;
     let hash = match system
         .text(CODE, tree, &["rev-parse", "--show-object-format"])?

@@ -580,7 +580,7 @@ mod tests {
         fields["target"] = match action {
             "instance.fetch_branch" => "7:fetch-12",
             // A Route or DNS action targets its Node.
-            "tls.ensure_csr" | "route.publish_site" | "dns.publish_records" | "conn.session.issue" | "conn.pairing.issue" => "7",
+            "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.session.issue" | "conn.pairing.issue" => "7",
             _ => "12",
         }
         .into();
@@ -618,7 +618,7 @@ mod tests {
 
     #[test]
     fn a_withdrawal_step_that_expired_before_its_lock_runs_on_a_fresh_nonce_after_restart() {
-        for (action, step) in [("dns.publish_records", "dns-0"), ("route.withdraw_site", "withdraw-7")] {
+        for (action, step) in [("config.apply", "dns-0"), ("config.apply", "withdraw-7")] {
             let order = |nonce: &str| {
                 let mut fields = payload();
                 fields["action"] = action.into();
@@ -628,7 +628,7 @@ mod tests {
                 fields["expires_ms"] = (NOW + 5000).into();
                 fields["input"] = serde_json::json!({});
                 let keys = pinned(1);
-                let enabled = Enabled::parse("dns\nroute").expect("valid");
+                let enabled = Enabled::parse("host").expect("valid");
                 let node = "7".parse().expect("id");
                 crate::order::check(&sign(1, &fields), &Checks { keys: &keys, enabled: &enabled, node: &node }, NOW).expect("valid withdrawal order")
             };
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn a_route_step_that_expired_before_its_lock_runs_once_on_a_fresh_nonce_after_restart() {
-        for (action, step) in [("tls.ensure_csr", "csr-0"), ("route.publish_site", "site-3"), ("dns.publish_records", "dns-0")] {
+        for (action, step) in [("tls.ensure_csr", "csr-0"), ("config.apply", "site-3-caddy"), ("file.ensure", "dnsunlink-0-records")] {
             let directory = tempfile::tempdir().expect("scratch");
             let path = directory.path().join("journal");
             let runs = Arc::new(AtomicUsize::new(0));
@@ -822,12 +822,12 @@ mod tests {
         assert!(fenced(Action::AccountEnsure), "AccountEnsure is fenced");
         assert!(fenced(Action::CaTrustEnsure), "CaTrustEnsure is fenced");
         assert!(fenced(Action::ConfigApply), "ConfigApply is fenced");
-        assert!(fenced(Action::DnsPublishRecords), "DnsPublishRecords is fenced");
         assert!(fenced(Action::DockerContainerEnsure), "DockerContainerEnsure is fenced");
         assert!(fenced(Action::DockerContainerRestart), "DockerContainerRestart is fenced");
         assert!(fenced(Action::DotenvEnsure), "DotenvEnsure is fenced");
         assert!(fenced(Action::FileEnsure), "FileEnsure is fenced");
         assert!(fenced(Action::FileLineEnsure), "FileLineEnsure is fenced");
+        assert!(fenced(Action::GitBundleEnsure), "GitBundleEnsure is fenced");
         assert!(fenced(Action::GitCheckout), "GitCheckout is fenced");
         assert!(fenced(Action::GitFetch), "GitFetch is fenced");
         assert!(fenced(Action::GitRefEnsure), "GitRefEnsure is fenced");
@@ -842,8 +842,6 @@ mod tests {
         assert!(fenced(Action::ProcessEnsureState), "ProcessEnsureState is fenced");
         assert!(fenced(Action::ProcessReadInstance), "ProcessReadInstance is fenced");
         assert!(fenced(Action::ProcessRestart), "ProcessRestart is fenced");
-        assert!(fenced(Action::RoutePublishSite), "RoutePublishSite is fenced");
-        assert!(fenced(Action::RouteWithdrawSite), "RouteWithdrawSite is fenced");
         assert!(fenced(Action::ScheduleEnsureTimer), "ScheduleEnsureTimer is fenced");
         assert!(fenced(Action::SystemdUnitEnsure), "SystemdUnitEnsure is fenced");
         assert!(fenced(Action::SystemdUnitRestart), "SystemdUnitRestart is fenced");
@@ -852,6 +850,7 @@ mod tests {
         assert!(!Action::Sleep.receipt_fenced() && !Action::InstanceCheckout.receipt_fenced());
         assert!(reads(Action::AccountRead), "AccountRead reads only");
         assert!(reads(Action::FileRead), "FileRead reads only");
+        assert!(reads(Action::GitHistoryRead), "GitHistoryRead reads only");
         assert!(reads(Action::GitWorktreeRead), "GitWorktreeRead reads only");
         assert!(reads(Action::HttpProbe), "HttpProbe reads only");
         assert!(reads(Action::IncusInstanceRead), "IncusInstanceRead reads only");

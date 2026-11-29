@@ -140,9 +140,6 @@ actions! {
     ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
     /// Drop a stopped or replaced Instance's prepared state.
     Discard = "discard", Power, Instance;
-    /// Place a VPN Node's private DNS records and catalog, then restart dnsmasq and the listener (ADR 0271). Its target
-    /// is the Node, so the Node's DNS publications run one at a time.
-    DnsPublishRecords = "dns.publish_records", Dns, Node, fenced;
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
@@ -157,10 +154,16 @@ actions! {
     /// Read the digest, type, owner and mode of one path without following a final link (ADR 0271 N3). Read-only. Its
     /// target is the Node.
     FileRead = "file.read", Host, Node, read_only;
+    /// Write one bundle file of one ref from one repository, renamed into place only when its bytes differ (ADR 0271 N3).
+    /// Its target is the Node.
+    GitBundleEnsure = "git.bundle.ensure", Git, Node, fenced;
     /// Put one work tree on its branch: checked out, renamed, reset or cleaned (ADR 0271 N3). Its target is the Node.
     GitCheckout = "git.checkout", Git, Node, fenced;
     /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
     GitFetch = "git.fetch", Git, Node, fenced;
+    /// Answer a closed list of questions about one repository's commit graph (ADR 0271 N3). Read-only. Its target is the
+    /// Node.
+    GitHistoryRead = "git.history.read", Git, Node, read_only;
     /// Set one ref only from its expected old value, or delete it (ADR 0271 N3). Its target is the Node.
     GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
@@ -238,12 +241,6 @@ actions! {
     ProcessRestart = "process.restart", Process, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
-    /// Place one Node's part of a Route: access, environment, PHP-FPM pools, certificates and the Caddyfile (ADR 0271).
-    /// Its target is the Node, so the Node's Route publications run one at a time.
-    RoutePublishSite = "route.publish_site", Route, Node, fenced;
-    /// Withdraw one Node's part of a Route: pools and Caddyfile without it, its leaf folders removed, read back from Caddy
-    /// (ADR 0271). Its target is the Node, so it runs one at a time with the Node's Route publications.
-    RouteWithdrawSite = "route.withdraw_site", Route, Node, fenced;
     /// Enable and start a Schedule's own Node timer and read it back (ADR 0271). Its target is the Node's part for that
     /// Schedule (`<node>:schedule-<uuid>`).
     ScheduleEnsureTimer = "schedule.ensure_timer", Process, Node, fenced;
@@ -321,7 +318,8 @@ pub enum Family {
     Process,
     /// Host-resource primitives: files, lines of a file, dotenv and JSON keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
-    /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read (ADR 0271 N3).
+    /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read, one bundle
+    /// written, one commit graph read (ADR 0271 N3).
     Git,
     /// Incus primitives through the Incus API over its unix socket: instances, network ACLs, instance devices and storage volumes
     /// (ADR 0271 N3).
@@ -397,9 +395,7 @@ mod tests {
         assert_eq!("sleep".parse::<Action>(), Ok(Action::Sleep));
         assert_eq!("wake".parse::<Action>(), Ok(Action::Wake));
         assert_eq!(Action::Wake.family(), Family::Power);
-        assert_eq!("dns.publish_records".parse(), Ok(Action::DnsPublishRecords));
-        assert_eq!(Action::DnsPublishRecords.family(), Family::Dns);
-        assert!(Enabled::parse("dns\n").expect("valid file").allows(Action::DnsPublishRecords));
+        assert!("dns.publish_records".parse::<Action>().is_err(), "a deleted action no longer parses");
         assert_eq!("instance.clone".parse(), Ok(Action::InstanceClone));
         assert!(Enabled::parse("instance\n").expect("valid file").allows(Action::InstanceClone));
         assert_eq!("process.ensure_state".parse(), Ok(Action::ProcessEnsureState));

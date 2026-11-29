@@ -84,7 +84,7 @@ final class RouteCreateReceiptDefinition implements EngineDefinition, EngineSkip
     public function steps(Operation $operation): array
     {
         return [new StepSpec('csr-0', $this->node, 'tls.ensure_csr', (string) $this->node, resendMs: 15_000),
-            new StepSpec('site-'.$this->node, $this->node, 'route.publish_site', (string) $this->node, ['csr-0'], resendMs: 30_000)];
+            new StepSpec('site-'.$this->node, $this->node, 'config.apply', (string) $this->node, ['csr-0'], resendMs: 30_000)];
     }
 
     public function input(Operation $operation, string $step, EngineRun $run): array

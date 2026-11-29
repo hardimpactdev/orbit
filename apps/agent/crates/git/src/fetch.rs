@@ -26,6 +26,9 @@ struct FetchInput {
     /// Makes a missing repository bare, in the source's object format, once the source is known to hold the ref.
     #[serde(default)]
     create: bool,
+    /// The instance and user Git runs as, instead of the Node; a bundle path is then read inside the instance.
+    #[serde(default, deserialize_with = "crate::given")]
+    at: Option<crate::At>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,6 +88,22 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
     let repository = path(&input.repository, "repository")?;
     let reference = full_ref(&input.reference)?;
     let into = full_ref(&input.into)?;
+    if input.at.is_some() && input.create {
+        return Err(invalid("create makes a repository on the Node only"));
+    }
+    if let (
+        Some(_),
+        Source::Url {
+            credential: Some(_),
+            ..
+        },
+    ) = (&input.at, &input.source)
+    {
+        return Err(invalid("a credential never goes into an instance"));
+    }
+    if let Some(at) = &input.at {
+        at.checked()?;
+    }
     // Every operand and the credential are checked before anything runs.
     let source = match &input.source {
         Source::Url { url, credential } => {
@@ -97,12 +116,6 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
         }
         Source::Bundle { path: bundle } => {
             let bundle = path(bundle, "bundle")?;
-            let plain = std::fs::symlink_metadata(&bundle)
-                .map_err(|error| Failure::new(CODE, format!("bundle: {error}")))?
-                .is_file();
-            if !plain {
-                return Err(invalid("bundle is not a plain file"));
-            }
             Checked::Bundle(bundle.display().to_string())
         }
     };
@@ -110,6 +123,27 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
         Checked::Url(_, Some(credential)) => credential.masks.iter().map(String::as_str).collect(),
         _ => Vec::new(),
     };
+    let system = &system.targeted(input.at.as_ref(), None)?;
+    if let (Checked::Bundle(bundle), false) = (&source, system.in_guest()) {
+        let plain = std::fs::symlink_metadata(bundle)
+            .map_err(|error| Failure::new(CODE, format!("bundle: {error}")))?
+            .is_file();
+        if !plain {
+            return Err(invalid("bundle is not a plain file"));
+        }
+    }
+    if let (Checked::Bundle(bundle), true) = (&source, system.in_guest()) {
+        // Inside the instance too the bundle must be a plain file itself: a final link is never followed.
+        match system.probe(CODE, Path::new(bundle))?.0 {
+            crate::Entry::Missing => {
+                return Err(Failure::new(CODE, "bundle: No such file or directory"))
+            }
+            crate::Entry::File => {}
+            crate::Entry::Folder | crate::Entry::Other => {
+                return Err(invalid("bundle is not a plain file"))
+            }
+        }
+    }
     let missing = if input.create {
         Missing::Create
     } else {
@@ -127,7 +161,8 @@ fn converge(
     into: &str,
     missing: Missing,
 ) -> Result<Fetched, Failure> {
-    let exists = repository.exists();
+    // As `Path::exists`: a link is followed, so a dangling one, a loop or a path below a file is a missing repository.
+    let exists = system.exists(CODE, repository)?;
     if !exists && missing == Missing::Refuse {
         return Err(Failure::new(
             "git.repository_missing",
@@ -235,14 +270,24 @@ use std::os::unix::fs::DirBuilderExt as _;
 fn transport<'a>(source: &'a Checked<'_>) -> (Vec<String>, &'a [(String, String)]) {
     match source {
         Checked::Url(_, credential) => (
-            vec!["protocol.https.allow=always".to_owned()],
+            fetching("protocol.https.allow=always"),
             credential
                 .as_ref()
                 .map_or(&[][..], |credential| &credential.env),
         ),
         // A bundle is read through Git's file transport, and the file was checked to be a plain file.
-        Checked::Bundle(_) => (vec!["protocol.file.allow=always".to_owned()], &[]),
+        Checked::Bundle(_) => (fetching("protocol.file.allow=always"), &[]),
     }
+}
+
+/// The settings of a source's calls: no bundle URI, then the source's one transport. Git 2.53 downloads a configured
+/// `fetch.bundleURI` before it asks the remote, whatever `protocol.allow` and `transfer.bundleURI` say, so the empty value
+/// is what turns it off; `transfer.bundleURI=false` keeps a server from advertising one.
+fn fetching(transport: &str) -> Vec<String> {
+    ["transfer.bundleURI=false", "fetch.bundleURI=", transport]
+        .iter()
+        .map(|setting| (*setting).to_owned())
+        .collect()
 }
 
 /// A failure of one transport call: Git's own message only when no credential took part.

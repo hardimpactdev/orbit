@@ -209,6 +209,25 @@ final readonly class RouteWithdrawalSteps
         return ! in_array($kind, ['dnsunlink', 'caddyunlink'], true) || ! in_array(self::read($run, self::readOf($step))['kind'], ['absent', 'file'], true);
     }
 
+    /**
+     * A Gateway check a flow may run after both `dnsread-<i>-…` steps and before either `dnsunlink-<i>-…`, so neither file changes
+     * unless both pass: each file is a link (removed next, never followed) or a plain file the `dns-<i>` write admits ([self::input]:
+     * the admitted state as rendered, in Swamp's or the canonical form, or the desired bytes). Anything else, at either path,
+     * refuses `owned_revision_conflict`. route.update runs it as `dnsguard-<i>`.
+     */
+    public static function dnsGuard(RouteWithdrawal $withdrawal, int $index, EngineRun $run): string
+    {
+        $files = array_column(RouteExecutionProof::objects(self::dnsInput($withdrawal, $index, $run)['files']), 'from_sha256', 'path');
+        foreach ([self::Records => 'records', self::Catalog => 'catalog'] as $path => $file) {
+            $read = self::read($run, "dnsread-{$index}-{$file}");
+            if ($read['kind'] !== 'link' && ($read['kind'] !== 'file' || $files[$path] !== $read['sha256'])) {
+                throw new EngineStepRefusal('owned_revision_conflict', "The {$file} file on VPN Node {$withdrawal->dnsRow($index)['node']} changed outside this Route.");
+            }
+        }
+
+        return 'both DNS files hold what the write was admitted against';
+    }
+
     /** A Gateway step of the composition; each flow probes its own `sibling-<node>` (RouteDestroyEngineFlow::probeSibling). */
     public static function local(RouteWithdrawal $withdrawal, string $step, EngineRun $run): string
     {
@@ -508,7 +527,7 @@ final readonly class RouteWithdrawalSteps
      *
      * @return array{kind: string, sha256: ?string}
      */
-    private static function read(EngineRun $run, string $step): array
+    public static function read(EngineRun $run, string $step): array
     {
         $read = json_decode((string) $run->output($step), true);
         if (! is_array($read) || ! in_array($read['state'] ?? null, ['absent', 'present'], true)) {

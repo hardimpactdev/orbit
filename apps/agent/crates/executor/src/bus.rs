@@ -241,9 +241,6 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::InstanceT3) {
         features.extend(["instance.t3_pairing", "instance.fetch_seed"]);
     }
-    if settings.enabled.allows(orbit_executor_core::action::Action::DnsPublishRecords) {
-        features.push("dns.guarded_records");
-    }
     // `tls.ensure_csr` takes its folder's owner and modes and the request's subject from the Gateway (ADR 0271 N3).
     if settings.enabled.allows(orbit_executor_core::action::Action::TlsEnsureCsr) {
         features.push("tls.csr_input");
@@ -260,6 +257,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
         features.extend(["systemd.unit.strict", "systemd.unit.strict_parity"]);
+    }
+    // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
+    if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
+        features.push("docker.container.parity");
     }
     serde_json::json!({
         "actions": actions,
@@ -591,8 +592,8 @@ mod tests {
             node: "7".parse().expect("node"),
         };
         let report = capability_report(&settings);
-        assert_eq!(report["features"], serde_json::json!(["dns.guarded_records", "tls.csr_input"]));
-        assert!(report["actions"].as_array().expect("actions").contains(&serde_json::json!("route.withdraw_site")));
+        assert_eq!(report["features"], serde_json::json!(["tls.csr_input"]));
+        assert!(report["actions"].as_array().expect("actions").contains(&serde_json::json!("tls.ensure_csr")));
     }
 
     #[test]
@@ -609,5 +610,6 @@ mod tests {
         };
         assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
+        assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity"]));
     }
 }

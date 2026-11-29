@@ -84,7 +84,7 @@ Create an explicit app Route with `route:create <instance> <domain> [--publicati
 
 Creation reserves a `pending` Route and starts an Operation. It generates a Node key and CSR, signs it with the Gateway CA (keys never leave the Node), configures LAN rules if clustered, installs certificates and Caddy config, probes TLS, opens public Ingress if `public`, and publishes private DNS. A failed step leaves the Route `pending` with `failed_step` and `error_code` (there is no rollback); repeat the identical request to retry. An identical retry on an active Route returns it with no Node changes. Retrying a `failed` or `retiring` Route returns `route.activation_unsupported` (409).
 
-When `route.create` is enabled in `ORBIT_ENGINE_KINDS` and the Route needs only site publication and private DNS (no Ingress edge or LAN rules), the [Gateway engine](/reference/gateway-engine#routecreate) composes it from host catalogue primitives. A Route with Caddy access rows runs on Swamp until `posix.acl.ensure` takes a tree scope. A private Route's `--domain` change runs there too, as [route.update](/reference/gateway-engine#routeupdate): the Gateway commits the cutover as its own step, and a retry after it runs only the post-cutover steps and never starts on Swamp.
+When `route.create` is enabled in `ORBIT_ENGINE_KINDS` and the Route needs only site publication and private DNS (no Ingress edge or LAN rules), the [Gateway engine](/reference/gateway-engine#routecreate) composes it from host catalogue primitives. A Route with Caddy access rows runs on Swamp until `posix.acl.ensure` takes a tree scope. A private Route's `--domain` change runs there too, from the same primitives and checks, as [route.update](/reference/gateway-engine#routeupdate): the Gateway commits the cutover as its own step, and a retry after it runs only the post-cutover steps and never starts on Swamp.
 
 | Creation refusal | Meaning |
 | --- | --- |
@@ -361,7 +361,7 @@ The record moves to `retiring` just before it is deleted. So an additional web-r
 | `route.removal_check_failed` | Verify no site, cert, or rule remains |
 | `route.withdrawal_failed` | Any other removal failure |
 
-When `route.destroy` is enabled in `ORBIT_ENGINE_KINDS`, the [Gateway engine](/reference/gateway-engine#routedestroy) runs an ordinary private Route's removal with typed executor actions. Every Node must report the actions, and each VPN Node the `dns.guarded_records` feature. On the engine, the sibling check fails as `route.removal_check_failed`. `--offline`, replacements, LAN rules, the Ingress edge and `APP_URL` writes stay on Swamp.
+When `route.destroy` is enabled in `ORBIT_ENGINE_KINDS`, the [Gateway engine](/reference/gateway-engine#routedestroy) runs an ordinary private Route's removal with host catalogue primitives. Every Node must report each primitive a step sends. On the engine, the sibling check fails as `route.removal_check_failed`. `--offline`, replacements, LAN rules, the Ingress edge and `APP_URL` writes stay on Swamp.
 
 ### Remove a replacement that never activated
 
