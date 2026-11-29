@@ -6,6 +6,7 @@ inputs = [
   "swamp/scripts/release-container.py",
   "swamp/ansible/module_utils/orbit_route_withdraw.py",
   "swamp/tests/writes-reviewed.json",
+  "apps/gateway/app/Infrastructure/AppDev/DevelopmentCaddyConfigRenderer.php",
 ]
 cases = [
   "test_the_first_deploy_adopts_releases_initial_and_selects_the_clones_commit",

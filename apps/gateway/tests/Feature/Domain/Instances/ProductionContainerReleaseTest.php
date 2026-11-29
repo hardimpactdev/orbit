@@ -351,7 +351,8 @@ describe('production container deployments', function (): void {
         $undeployed = $render();
         $site = substr($undeployed, (int) strpos($undeployed, 'route {'));
         expect($site)->toContain("import /var/lib/orbit/production/{$instance->id}/selected/*.caddy")
-            ->and(strpos($site, 'respond "Orbit Route unavailable\n" 503'))->toBeLessThan(strpos($site, 'file_server'))
+            ->and($site)->toContain(DevelopmentCaddyConfigRenderer::UndeployedResponse)
+            ->and(strpos($site, 'respond "Orbit Route unavailable" 503'))->toBeLessThan(strpos($site, 'file_server'))
             ->and(strpos($site, 'import /var/lib/orbit/production/'))->toBeLessThan(strpos($site, 'respond "Orbit Route unavailable'));
         $instance->forceFill(['production_release' => ['live' => str_repeat('c', 40), 'old' => null]])->save();
         expect($render())->not->toContain('Orbit Route unavailable')

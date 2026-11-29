@@ -2,9 +2,12 @@
 import importlib.util
 import io
 import json
+import os
 import re
+import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -22,6 +25,27 @@ spec = importlib.util.spec_from_file_location("clone_first_deploy_phase", SWAMP 
 phase = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(phase)
 real_run = subprocess.run
+RENDERER = SWAMP.parent / "apps/gateway/app/Infrastructure/AppDev/DevelopmentCaddyConfigRenderer.php"
+FRANKENPHP = shutil.which("frankenphp") or "/opt/orbit-runtime/current/php/8.5/bin/frankenphp"
+
+
+def adapted_undeployed_response():
+    """The undeployed clone's response as Caddy adapts the renderer's own directive: (status, body), or None without the adapter."""
+    if not os.access(FRANKENPHP, os.X_OK):
+        return None
+    source = RENDERER.read_text()
+    directive = re.search(r"UndeployedResponse = <<<'CADDY'\n(.*?)\n\s*CADDY;", source, re.DOTALL)
+    if directive is None:
+        raise AssertionError("DevelopmentCaddyConfigRenderer has no UndeployedResponse nowdoc")
+    with tempfile.TemporaryDirectory() as directory:
+        config = Path(directory) / "Caddyfile"
+        config.write_text("http://webtest.prod.orbit {\n" + textwrap.dedent(directive[1]) + "\n}\n")
+        adapted = json.loads(real_run([FRANKENPHP, "adapt", "--config", str(config), "--adapter", "caddyfile"],
+                                      check=True, capture_output=True, text=True).stdout)
+    handlers = [handler for server in adapted["apps"]["http"]["servers"].values() for route in server["routes"]
+                for subroute in route["handle"] for inner in subroute.get("routes", [subroute]) for handler in inner.get("handle", [inner])]
+    response = next(handler for handler in handlers if handler["handler"] == "static_response")
+    return str(response["status_code"]), response["body"]
 
 
 def git(*args, cwd):
@@ -57,7 +81,7 @@ class CloneFirstDeployTest(unittest.TestCase):
         self.stack.enter_context(patch.object(phase, "LIB", root))
         self.stack.enter_context(patch.object(phase, "CONFIG", config))
         self.candidate = {"status": "200"}
-        self.preview = [("503", "Orbit Route unavailable\n")]
+        self.preview = None
         self.account = []
         self.stack.enter_context(patch.object(phase, "run", side_effect=self.host))
         # The Gateway's legacy entry for a fresh clone (ProductionContainerRelease::material).
@@ -115,11 +139,20 @@ class CloneFirstDeployTest(unittest.TestCase):
             status = "503"
         elif (selected / "upstream.caddy").is_symlink():
             status = "200"
-        elif self.preview:
+        else:
+            if self.preview is None:
+                raise AssertionError("this case needs the adapted undeployed response: call self.undeployed_preview()")
             # A site renders the response it was published with: an undeployed clone's is fixed
             # (DevelopmentCaddyConfigRenderer), a serving host's comes from its PHP.
             status, body = self.preview.pop(0) if len(self.preview) > 1 else self.preview[0]
         return written.replace("%{http_code}", status).replace("%{num_retries}", "0") if not written.startswith("\n") else body + "\n" + status
+
+    def undeployed_preview(self):
+        adapted = adapted_undeployed_response()
+        if adapted is None:
+            self.skipTest(f"SKIPPED LOUDLY: needs FrankenPHP's Caddy adapter at {FRANKENPHP} to adapt the undeployed preview response")
+        self.preview = [adapted]
+        return adapted
 
     def release(self, operation=363):
         release = phase.Release(4, self.commit, operation)
@@ -148,6 +181,7 @@ class CloneFirstDeployTest(unittest.TestCase):
         release.persist(ready=True, address="10.0.0.8")
 
     def test_the_first_deploy_adopts_releases_initial_and_selects_the_clones_commit(self):
+        self.undeployed_preview()
         release = self.release()
         self.build_and_ready(release)
         self.assertTrue(release.state["legacy"]["undeployed"])
@@ -158,6 +192,7 @@ class CloneFirstDeployTest(unittest.TestCase):
         self.assertEqual(self.answer(["curl", "https://" + DOMAIN + "/up"], None), "200")
 
     def test_a_failed_first_cutover_restores_the_unavailable_preview_and_leaves_the_next_deploy_possible(self):
+        self.undeployed_preview()
         self.candidate["status"] = "502"
         release = self.release()
         self.build_and_ready(release)
@@ -253,6 +288,7 @@ class CloneFirstDeployTest(unittest.TestCase):
             self.release(364).build({**self.plan, "operation_id": 364})
 
     def test_a_preparation_failure_still_proves_the_clone_is_undeployed(self):
+        self.undeployed_preview()
         release = self.release()
         with patch.object(release, "converge_checkout", side_effect=phase.Refusal("deployment.step_failed: prepare")), \
                 self.assertRaisesRegex(phase.Refusal, "prepare"):
@@ -260,6 +296,8 @@ class CloneFirstDeployTest(unittest.TestCase):
         release.execute("release-unused")
         receipt = release.execute("readback")
         self.assertEqual((receipt["legacy_restored"], receipt["legacy_commit"]), (True, self.commit))
+        self.assertFalse((phase.BASE / "4/selected/00-release-fence.caddy").exists())
+        self.assertFalse((phase.BASE / "legacy-schedules/2/adopted").exists())
 
     def resolve(self, value):
         def lookup(match):

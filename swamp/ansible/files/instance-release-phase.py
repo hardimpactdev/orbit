@@ -20,8 +20,9 @@ BASE = Path("/var/lib/orbit/production")
 CONFIG = Path("/etc/orbit/production-release.json")
 LIB = Path("/usr/local/libexec")
 WORK = "/srv/workspace/current"
-# The body and status of an undeployed clone's preview, ending in curl's appended status.
-UNDEPLOYED = "Orbit Route unavailable\n\n503"
+# An undeployed clone's preview body, as Caddy adapts DevelopmentCaddyConfigRenderer::UndeployedResponse,
+# then curl's appended newline and status.
+UNDEPLOYED = "Orbit Route unavailable" + "\n503"
 PROJECT = "orbit-releases"
 RESPONSE_WAITS = Path("/var/lib/orbit/release-response-wait")
 RESPONSE_WAIT_SECONDS = 600
