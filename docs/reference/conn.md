@@ -37,7 +37,7 @@ A Node reaches the servers it registered and the server of each Instance it host
 
 ## Profiles
 
-Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings JSON up to 4 MB across top-level sections (`workspaces`, `appearance`, `devices.<type>`, `attachedThreads`, `sidebarHiddenThreads`) at `GET/PUT/PATCH /api/v1/conn/profiles/{profile}/settings`. `PATCH` updates individual sections with per-section optimistic versioning (`409 conn.settings_version_conflict` on stale versions). `PUT` checks the profile `version` and replaces only the included `workspaces`, `appearance`, and `devices` sections while preserving omitted sections; sending `attachedThreads` or `sidebarHiddenThreads` to `PUT` returns HTTP `422` (`validation.failed`). Profiles have no `DELETE` endpoint.
+Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings JSON up to 4 MB across top-level sections (`workspaces`, `appearance`, `devices.<type>`, `attachedThreads`, `sidebarHiddenThreads`, `panels`) at `GET/PUT/PATCH /api/v1/conn/profiles/{profile}/settings`. `PATCH` updates individual sections with per-section optimistic versioning (`409 conn.settings_version_conflict` on stale versions). `PUT` checks the profile `version` and replaces only the included `workspaces`, `appearance`, and `devices` sections while preserving omitted sections; sending `attachedThreads`, `sidebarHiddenThreads`, or `panels` to `PUT` returns HTTP `422` (`validation.failed`). Profiles have no `DELETE` endpoint.
 
 ### Attached threads
 
@@ -46,6 +46,10 @@ Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings
 ### Sidebar hidden threads
 
 `sidebarHiddenThreads` stores thread IDs hidden from the Conn sidebar across devices in the same profile.
+
+### Panels
+
+`panels` stores Orbit-hosted web panel descriptors (`{"schema": 1, "items": [{"id", "name", "url", "icon"?, "needsProject"?, "platforms"?, "tools"?}]}`) up to 32 panels / 128 KB. Any agent or client on any active Node can patch `panels` via `PATCH /api/v1/conn/profiles/{profile}/settings` (or the `conn-profile-settings-patch` MCP tool), broadcasting `conn.profile.updated` to every desktop and mobile device bound to that profile.
 
 ### Profile events
 

@@ -41,6 +41,12 @@ final class ConnProfileSettingsRules
 
     private const string ThreadId = '/\A\S{1,255}\z/';
 
+    private const string PanelId = '/\A[a-z0-9][a-z0-9-]{0,47}\z/';
+
+    private const string PanelToolName = '/\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}\z/';
+
+    private const int MaxPanelUrlChars = 1024;
+
     /**
      * The rules for one section value. A null value passes only where `$nullable` says the section can
      * be cleared, and never for `workspaces`.
@@ -58,6 +64,7 @@ final class ConnProfileSettingsRules
             $section === ConnProfileSections::Appearance => self::appearance($path),
             $section === ConnProfileSections::AttachedThreads => self::attachedThreads($path),
             $section === ConnProfileSections::SidebarHiddenThreads => self::sidebarHiddenThreads($path),
+            $section === ConnProfileSections::Panels => self::panels($path),
             default => self::deviceSection($path),
         };
     }
@@ -136,6 +143,34 @@ final class ConnProfileSettingsRules
         return self::attachedThreads($path);
     }
 
+    /**
+     * Synced Orbit-hosted web panels shared across desktop and mobile clients bound to this profile:
+     * `{"schema": 1, "items": [{"id": "orbit", "name": "Orbit", "url": "https://orbit-panel.orbit", ...}]}`.
+     *
+     * @return array<string, list<mixed>>
+     */
+    public static function panels(string $path): array
+    {
+        return [
+            $path => ['array:schema,items'],
+            "{$path}.schema" => ['required', 'integer:strict', 'min:1', 'max:1000'],
+            "{$path}.items" => ['present', 'list', 'max:'.ConnProfileSections::MaxPanels],
+            "{$path}.items.*" => ['array:id,name,url,icon,needsProject,platforms,tools'],
+            "{$path}.items.*.id" => ['required', 'string', 'regex:'.self::PanelId, 'distinct'],
+            "{$path}.items.*.name" => ['required', 'string', 'min:1', 'max:100'],
+            "{$path}.items.*.url" => ['required', 'string', 'max:'.self::MaxPanelUrlChars, self::panelUrl(...)],
+            "{$path}.items.*.icon" => ['sometimes', 'nullable', 'string', 'max:64'],
+            "{$path}.items.*.needsProject" => ['sometimes', 'boolean'],
+            "{$path}.items.*.platforms" => ['sometimes', 'list', 'max:4', self::distinctStrings(...)],
+            "{$path}.items.*.platforms.*" => ['required', 'string', 'in:desktop,mobile'],
+            "{$path}.items.*.tools" => ['sometimes', 'list', 'max:'.ConnProfileSections::MaxPanelTools, self::distinctToolNames(...)],
+            "{$path}.items.*.tools.*" => ['array:name,description,inputSchema'],
+            "{$path}.items.*.tools.*.name" => ['required', 'string', 'regex:'.self::PanelToolName],
+            "{$path}.items.*.tools.*.description" => ['sometimes', 'string', 'max:500'],
+            "{$path}.items.*.tools.*.inputSchema" => ['sometimes', 'nullable', 'array'],
+        ];
+    }
+
     /** @return array<string, list<mixed>> */
     public static function deviceSection(string $path): array
     {
@@ -167,6 +202,7 @@ final class ConnProfileSettingsRules
         $limit = match (true) {
             $section === ConnProfileSections::Appearance => ConnProfileSections::MaxAppearanceBytes,
             $section === ConnProfileSections::AttachedThreads, $section === ConnProfileSections::SidebarHiddenThreads => ConnProfileSections::MaxAttachedThreadsBytes,
+            $section === ConnProfileSections::Panels => ConnProfileSections::MaxPanelsBytes,
             ConnProfileSections::deviceType($section) !== null => ConnProfileSections::MaxDeviceBytes,
             default => null,
         };
@@ -245,6 +281,99 @@ final class ConnProfileSettingsRules
             }
 
             $seen[$key] = true;
+        }
+    }
+
+    /** A panel URL must be HTTPS or loopback HTTP (`127.0.0.1`, `localhost`, `[::1]`) without embedded credentials. */
+    private static function panelUrl(string $attribute, mixed $value, Closure $fail): void
+    {
+        if (! is_string($value)) {
+            return;
+        }
+
+        $trimmed = trim($value);
+
+        if ($trimmed === '' || $trimmed !== $value || preg_match('/\s/', $trimmed) === 1) {
+            $fail("The {$attribute} field must be an https:// or loopback http:// URL without whitespace.");
+
+            return;
+        }
+
+        $parts = parse_url($trimmed);
+
+        if (! is_array($parts) || isset($parts['user']) || isset($parts['pass'])) {
+            $fail("The {$attribute} field must be an https:// or loopback http:// URL without embedded credentials.");
+
+            return;
+        }
+
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        $host = strtolower((string) ($parts['host'] ?? ''));
+
+        if ($host === '' || str_starts_with($host, '.') || str_ends_with($host, '.')) {
+            $fail("The {$attribute} field must include a valid host.");
+
+            return;
+        }
+
+        if ($scheme === 'https') {
+            return;
+        }
+
+        if ($scheme === 'http' && in_array($host, ['localhost', '127.0.0.1', '[::1]', '::1'], true)) {
+            return;
+        }
+
+        $fail("The {$attribute} field must use https:// (or http:// for localhost/127.0.0.1/[::1]).");
+    }
+
+    /** Ensures each platform entry in one panel's `platforms` list is unique. */
+    private static function distinctStrings(string $attribute, mixed $value, Closure $fail): void
+    {
+        if (! is_array($value)) {
+            return;
+        }
+
+        $seen = [];
+
+        foreach ($value as $entry) {
+            if (! is_string($entry)) {
+                continue;
+            }
+
+            if (isset($seen[$entry])) {
+                $fail("The {$attribute} field lists {$entry} more than once.");
+
+                return;
+            }
+
+            $seen[$entry] = true;
+        }
+    }
+
+    /** Ensures each tool name inside one panel's `tools` list is unique. */
+    private static function distinctToolNames(string $attribute, mixed $value, Closure $fail): void
+    {
+        if (! is_array($value)) {
+            return;
+        }
+
+        $seen = [];
+
+        foreach ($value as $tool) {
+            if (! is_array($tool) || ! is_string($tool['name'] ?? null)) {
+                continue;
+            }
+
+            $name = $tool['name'];
+
+            if (isset($seen[$name])) {
+                $fail("The {$attribute} field declares tool {$name} more than once.");
+
+                return;
+            }
+
+            $seen[$name] = true;
         }
     }
 
