@@ -48,6 +48,7 @@ STEPS = {
     'executor_lost_result': (('act', 'expect'), {'on', 'operation'}, set()),
     'clone_fixture': (('setup',), {'repository', 'branch'}, set()),
     'clone_create': (('act',), {'name', 'via'}, set()),
+    'clone_create_failed': (('act',), {'name'}, set()),
     'clone_destroy': (('act',), {'name', 'via', 'sibling'}, {'fault'}),
     'clone_compare': (('expect',), {'engine', 'swamp'}, set()),
     'clone_work': (('act',), {'name', 'quiet'}, set()),

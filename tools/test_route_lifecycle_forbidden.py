@@ -1,4 +1,5 @@
 """The clone-destroy proof rejects each predating Route action, and the deleted `instance.destroy`, in a declared step, a failure-only step, or either Node's journal."""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -23,6 +24,22 @@ class ForbiddenActionsTest(unittest.TestCase):
                 self.assertEqual(route_lifecycle.forbidden_actions(declared, CLEAN_JOURNAL), [f'step dns-1: {action}'])
                 self.assertEqual(route_lifecycle.forbidden_actions(failure_only, CLEAN_JOURNAL), [f'step caddyback-4: {action}'])
                 self.assertEqual(route_lifecycle.forbidden_actions(CLEAN_STEPS, journaled), [f'journal 7:withdraw-3: {action}'])
+
+
+class RemovalSkipsTest(unittest.TestCase):
+    def test_the_plan_explains_each_skipped_slot_and_nothing_else(self):
+        read = {'state': 'present', 'status': 'Running', 'ephemeral': False,
+                'disks': [{'key': 'root', 'pool': 'p', 'source': None, 'origin': 'instance'}, {'key': 'inner-pool', 'pool': 'p', 'source': 'inner-7', 'origin': 'instance'}]}
+        steps = [{'name': 'read', 'output': json.dumps(read)}, {'name': 'stop', 'output': None}, {'name': 'detach-0', 'output': None},
+                 {'name': 'detach-1', 'output': None}, {'name': 'delete', 'output': None}, {'name': 'rules', 'output': json.dumps({'rules': [{}]})},
+                 {'name': 'rule-0', 'output': None}, {'name': 'rule-1', 'output': None}]
+        self.assertEqual(route_lifecycle.removal_skips(steps), {'detach-1', 'rule-1'})
+        steps[0]['output'] = json.dumps({'state': 'absent'})
+        self.assertEqual(route_lifecycle.removal_skips(steps), {'stop', 'detach-0', 'detach-1', 'delete', 'rule-1'})
+
+    def test_a_predating_action_is_listed_from_the_repository(self):
+        self.assertIn('instance.start', route_lifecycle.PREDATING)
+        self.assertNotIn('incus.instance.ensure', route_lifecycle.PREDATING)
 
 
 if __name__ == '__main__':

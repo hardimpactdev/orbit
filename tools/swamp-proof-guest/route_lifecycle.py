@@ -5,6 +5,7 @@ behind the guard that admits the Gateway's own `orbit` user to the bus."""
 import functools
 import hashlib
 import json
+from pathlib import Path
 import shlex
 import subprocess
 import threading
@@ -26,7 +27,10 @@ from clone_lifecycle import (
 
 VPN_NODE = 1
 # Node actions that change nothing and keep no journal entry.
-READS = ('file.read', 'http.probe', 'account.read')
+READS = ('file.read', 'http.probe', 'account.read', 'incus.instance.read', 'incus.volume.list', 'ufw.rule.list')
+# Every action that predates the catalogue rule, as the repository lists it, and the ones deleted since: none may run in a removal.
+PREDATING = frozenset(line.strip() for line in (Path(__file__).resolve().parents[2] / 'docs/reference/executor-actions-predating.txt').read_text().splitlines()
+                      if line.strip() and not line.startswith('#'))
 GRACE_MS = 31_000
 RECORDS = '/etc/dnsmasq.d/orbit-records.conf'
 CADDYFILE = '/etc/caddy/Caddyfile'
@@ -63,6 +67,24 @@ def traced(method):
 
 # Predating Node actions no engine Route flow may send (bin/check-executor-actions).
 FORBIDDEN_ACTIONS = ('dns.publish_records', 'instance.destroy', 'route.publish_site', 'route.withdraw_site')
+
+
+def removal_skips(steps):
+    """The container-removal steps its own reads make unneeded: the stop of a stopped, ephemeral or absent container, the delete of an
+    absent one, and each disk, spare and rule slot past what the read and the lists hold."""
+    rows = {step['name']: step for step in steps}
+    answer = lambda name: json.loads(rows[name]['output']) if rows.get(name, {}).get('output') not in (None, 'not needed') else {}  # noqa: E731
+    read, rules, volumes = answer('read'), answer('rules').get('rules', []), answer('volumes').get('volumes', [])
+    present = read.get('state') == 'present'
+    disks = [disk for disk in read.get('disks', []) if disk.get('origin') == 'instance' and disk.get('pool') and disk.get('source')]
+    spares = [volume for volume in volumes if volume.get('type') == 'custom']
+    skips = {name for name in rows if (name.startswith('detach-') and int(name[7:]) >= len(disks))
+             or (name.startswith('rule-') and int(name[5:]) >= len(rules)) or (name.startswith('spare-') and int(name[6:]) >= len(spares))}
+    if not present or read.get('status') == 'Stopped' or read.get('ephemeral'):
+        skips.add('stop')
+    if not present:
+        skips |= {name for name in rows if name.startswith('detach-')} | {'delete'}
+    return skips
 
 
 def forbidden_actions(steps, journal):
@@ -259,8 +281,12 @@ class RouteLane(CloneLane):
             mine = [entry for entry in journal if entry['operation'] == f'{operation}:{step["name"]}']
             require(sum(entry['record'] == 'open' for entry in mine) == 1 and [entry['outcome']['status'] for entry in mine if entry['record'] == 'done'] in (['applied'], ['done']),
                     f'step {step["name"]} of {operation} did not execute once in the Node journal: {mine}')
+        predating = sorted({entry['action'] for entry in journal} & (PREDATING | set(FORBIDDEN_ACTIONS)))
+        require(not predating, f'{operation} journaled a predating action: {predating}')
         skipped = [step['name'] for step in summary['steps'] if step['target'] != 'gateway' and step['first_sent_ms'] is None and not step['on_failure']]
-        require(all(name.startswith(('dnsunlink-', 'caddyunlink-', 'pools-')) for name in skipped), f'{operation} skipped Node steps other than a link removal or an unneeded pool write: {skipped}')
+        planned = removal_skips(summary['steps'])
+        require(all(name.startswith(('dnsunlink-', 'caddyunlink-', 'pools-')) or name in planned for name in skipped),
+                f'{operation} skipped Node steps that neither a link removal, an unneeded pool write nor the removal plan explains: {skipped}')
         return journal
 
     @traced
