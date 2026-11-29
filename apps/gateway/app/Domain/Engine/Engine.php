@@ -172,13 +172,27 @@ final readonly class Engine
     /**
      * Retirement stops only a new use of a retired action (RetiredActions): a step bound to one that is still pending or sent fails
      * with the kind's code, before a receipt, deadline or retry settles or resends it, so no later step unlocks. In a removal
-     * (RetireUnpublishedOnly) only a step that was never published fails: a published one may still act on its Node, so it keeps
-     * its fence until its own terminal receipt, as before the release, and a resend the signer refuses sends nothing. A step that
+     * (RetireUnpublishedOnly) a step that was never published fails at once. A published one may still act on its Node: it keeps
+     * its fence and is never resent, until its own terminal receipt or its drain time (drainMs), when it fails with the same
+     * retryable code, so no claimed-but-undelivered or expired order strands the Operation. A step that
      * already ended stays as it ended, and every later step then decides its own outcome. A code may follow one field of the
      * Operation's intent (`[field => [value => code]]`), when the retired action failed differently by it. Answers whether it
      * failed the step.
      */
     private static function retire(Operation $operation, OperationEngineStep $step, int $now): bool
+    {
+        $retired = self::retiredCode($operation, $step);
+        $drain = self::drainMs($operation, $step);
+        if ($retired === null || ! in_array($step->status, ['pending', 'sent'], true) || ($drain !== null && $now < $drain)) {
+            return false;
+        }
+        $step->update(['status' => 'failed', 'done_ms' => $now, 'resend_at_ms' => null, 'error_code' => $retired]);
+
+        return true;
+    }
+
+    /** The code a step bound to a retired action of its kind ends with, or null for a current action. */
+    private static function retiredCode(Operation $operation, OperationEngineStep $step): ?string
     {
         $retired = self::RetiredActions[$operation->kind][$step->action] ?? null;
         if (is_array($retired)) {
@@ -186,13 +200,19 @@ final readonly class Engine
             $value = $operation->input[$field] ?? null;
             $retired = is_string($value) ? $retired[$field][$value] ?? null : null;
         }
-        if ($retired === null || ! in_array($step->status, ['pending', 'sent'], true)
-            || ($step->first_order_expires_ms !== null && in_array($operation->kind, self::RetireUnpublishedOnly, true))) {
-            return false;
-        }
-        $step->update(['status' => 'failed', 'done_ms' => $now, 'resend_at_ms' => null, 'error_code' => $retired]);
 
-        return true;
+        return is_string($retired) ? $retired : null;
+    }
+
+    /**
+     * When a removal's retired step that was published stops waiting for its receipt (RetireUnpublishedOnly): its first order's
+     * expiry plus its budget. No resend is signed, so an order the old path claimed but never delivered, or that expired
+     * undelivered, ends there; an order the Node ran answers before it. Null for every other step.
+     */
+    private static function drainMs(Operation $operation, OperationEngineStep $step): ?int
+    {
+        return $step->first_order_expires_ms !== null && in_array($operation->kind, self::RetireUnpublishedOnly, true) && self::retiredCode($operation, $step) !== null
+            ? $step->first_order_expires_ms + $step->budget_ms : null;
     }
 
     /**
@@ -416,6 +436,14 @@ final readonly class Engine
                 if ($ready && $step->node_id > 0 && $definition instanceof EngineSkip
                     && ! $definition->needed($operation, $step->name, new EngineRun($operationId, $steps, 0, null))) {
                     $step->update(['status' => 'done', 'done_ms' => $now, 'output' => 'not needed']);
+
+                    continue;
+                }
+                // A removal's retired step the old path published is never resent: its deadline waits for its receipt until its drain.
+                $drain = self::drainMs($operation, $step);
+                if ($drain !== null) {
+                    $step->update(['resend_at_ms' => $drain]);
+                    $waits[$step->name] = [$step->sends, $drain];
 
                     continue;
                 }

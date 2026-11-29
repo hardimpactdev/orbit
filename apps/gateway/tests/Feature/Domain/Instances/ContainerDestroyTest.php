@@ -1364,6 +1364,9 @@ it('fails an Operation bound before the composed withdrawal as main fails a with
             ->and($state === 'pending' ? $operation->error_code : $status("withdraw-{$node}"))->toBe($state === 'pending' ? 'route.withdrawal_failed' : 'done')
             ->and($status('remove'))->toBe('failed')
             ->and(Route::query()->find($route->id))->not->toBeNull()->and(Instance::query()->find($clone->id))->not->toBeNull(),
+        // Published so long ago that its drain passed: no receipt can still come, so it fails retryable and frees the Instance.
+        'outside the replay window' => expect($operation->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('route.withdrawal_failed')
+            ->and($operation->lock_key)->toBeNull()->and($status("dns-{$node}"))->toBe('failed'),
         // Published before the release: it may still act on its Node, so it keeps the fence until its own receipt; no resend is signed.
         default => expect($operation->status)->toBe(OperationStatus::Running)->and($status("dns-{$node}"))->toBe('sent')
             ->and($operation->lock_key)->toBe(OperationStore::lockKey('instance', $clone->id))
@@ -1410,15 +1413,23 @@ it('keeps an Operation bound before this release fenced at its published remove 
     $now = Engine::nowMs();
     (clone $rows)->whereIn('name', ["dns-{$node}", "withdraw-{$node}", "sibling-{$node}", 'release'])->update(['status' => 'done', 'sends' => 1, 'first_sent_ms' => $now - 60_000, 'done_ms' => $now - 50_000]);
     (clone $rows)->where('name', 'release')->update(['output' => json_encode(['route_hold_released' => true, 'http_status' => '200'])]);
+    // The old release claimed the order: published (its expiry recorded), or claimed and then lost before the bus took it, or
+    // expired on the bus undelivered. The Gateway cannot tell these apart.
+    $expires = $first === 'an order that expired undelivered' ? $now - 30_000 : $now + 5_000;
     (clone $rows)->where('name', 'remove')->update(['status' => 'sent', 'sends' => 1, 'first_sent_ms' => $now - 40_000,
-        'first_order_expires_ms' => $now + 600_000, 'resend_at_ms' => $now - 1_000]);
+        'first_order_expires_ms' => $expires, 'resend_at_ms' => $now - 1_000]);
     $engine = app(Engine::class);
     $receipt = fn (string $status, array $more = []) => $engine->onReceipt(['node' => $node, 'line' => ['action' => 'instance.destroy', 'target' => (string) $clone->id,
         'operation' => $operation->id.':remove', 'status' => $status, ...$more]]);
+    $deadline = fn () => $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
     match ($first) {
         'a success receipt' => $receipt('done'),
-        'a deadline' => $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]),
+        'a deadline' => $deadline(),
         'a failure receipt' => $receipt('failed', ['code' => 'instance.removal_stop_failed']),
+        // Neither ever answers: the fence holds until the order's expiry plus the step's budget, then the Operation fails retryable.
+        default => [$deadline(), expect($operation->refresh()->status)->toBe(OperationStatus::Running)
+            ->and((clone $rows)->where('name', 'remove')->value('resend_at_ms'))->toBe($expires + 600_000),
+            $this->travelTo(Carbon::createFromTimestampMs($expires + 600_001)), $deadline()],
     };
 
     $operation->refresh();
@@ -1436,8 +1447,13 @@ it('keeps an Operation bound before this release fenced at its published remove 
         'a failure receipt' => expect($operation->status)->toBe(OperationStatus::Failed)
             ->and($operation->result)->toMatchArray(['removed' => false, 'failed_step' => 'Stop the container', 'error_code' => 'instance.removal_incomplete'])
             ->and($operation->result)->not->toHaveKey('withdrawal_error_code'),
+        // Never stranded: it fails with main's retryable code, the lock goes, and the reaper or a fresh destroy runs the composed steps.
+        default => expect($operation->status)->toBe(OperationStatus::Failed)->and($operation->lock_key)->toBeNull()
+            ->and($operation->result)->toMatchArray(['removed' => false, 'failed_step' => 'Delete the container', 'error_code' => 'instance.removal_incomplete'])
+            ->and(InstanceRemovalReaper::stuck(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])))->toBeFalse()
+            ->and($clone->refresh()->status)->toBe(InstanceState::Removing),
     };
-})->with(['a success receipt', 'a deadline', 'a failure receipt']);
+})->with(['a success receipt', 'a deadline', 'a failure receipt', 'a claimed order never delivered', 'an order that expired undelivered']);
 
 it('composes the clone removal without a Route from catalogue primitives, each gated on its action and features', function (): void {
     $clone = destroyClone(destroyDefault());
