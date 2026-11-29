@@ -673,7 +673,9 @@ So a staged rename is one path of `modified`, its new path, and `modified.count`
 
 With `renames`, the answer adds `renamed_from`. It maps each renamed or copied path that `modified.paths` lists to the path it came from. A path is listed only together with its entry there, and both take their bytes from the same 48 KiB bound. Without `renames`, or with `false`, the answer is exactly as before, with no `renamed_from`.
 
-A rename only in the work tree, which `git add -N` of a moved file makes, reads as one path with its source in `renamed_from`. Porcelain v1 lists it as one ` R` entry followed by its source. Main's `tasks.sync` counter skips the source only after a leading `R` or `C`, so there the source reads as an entry of its own, and its count depends on the source's name. That is a parse defect in that counter, and this read does not copy it. This is a known difference that affects only `git add -N` renames.
+A rename or copy only in the work tree reads as one path with its source in `renamed_from`. `git add -N` of a moved or copied file makes one, a copy only where the repository detects copies; the index side is unchanged. Porcelain v1 lists it as one ` R` or ` C` entry followed by its source.
+
+Main's `tasks.sync` counter skips the source only after a leading `R` or `C`, so there the source reads as an entry of its own, and its count depends on the source's name. That is a parse defect in that counter, and this read does not copy it. This is a known difference that affects only work-tree-only renames and copies (`git add -N`).
 
 An executor with the git family reports the `git.worktree.renames` feature. Agent 0.45.0 does not, and refuses the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature. With `at`, every rule of [Git inside an instance](#git-inside-an-instance) holds: the configuration is read for refused keys first, and the call takes the fixed settings and reaches no transport.
 

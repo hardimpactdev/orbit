@@ -4846,6 +4846,37 @@ fn a_rename_is_listed_only_with_its_source_within_the_bound() {
     );
 }
 
+#[test]
+fn a_copy_only_in_the_work_tree_reads_as_one_copied_path() {
+    // With copies detection on, `git add -N` of a copy: porcelain v1 lists ` C c.txt\0a.txt\0`, which main's `tasks.sync`
+    // counter misparses as the ` R` case above; this read lists the copy once, with its source.
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    git(&tree, &["config", "status.renames", "copies"]);
+    std::fs::copy(tree.join("a.txt"), tree.join("c.txt")).expect("copy");
+    std::fs::write(tree.join("a.txt"), "two\nmore\n").expect("change");
+    git(&tree, &["add", "-N", "c.txt"]);
+    assert_eq!(
+        git_raw(&tree, &["status", "--porcelain=v1", "-z"]),
+        b" M a.txt\0 C c.txt\0a.txt\0"
+    );
+    let read = read_json(&s, &tree, Some(true));
+    assert_eq!(
+        (
+            read["staged"].clone(),
+            read["unstaged"].clone(),
+            read["modified"].clone(),
+            read["renamed_from"].clone()
+        ),
+        (
+            json!(0),
+            json!(2),
+            json!({"count": 2, "paths": ["a.txt", "c.txt"], "truncated": false}),
+            json!({"c.txt": "a.txt"})
+        )
+    );
+}
+
 /// A guest read of a recorded work tree: a staged rename changed again in the work tree, an added and an unmerged path,
 /// and an untracked file, as `status` lists them with and without rename detection.
 fn guest_rename(renames: Option<bool>) -> (serde_json::Value, Vec<Vec<String>>) {
