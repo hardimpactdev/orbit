@@ -253,6 +253,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
         features.push("posix.acl.tree_options");
     }
+    // `posix.acl.ensure` takes `hard_links: change`: the tree walk changes a plain file of more than one name, as `setfacl -R`.
+    if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
+        features.push("posix.acl.tree_hard_links");
+    }
     // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
     // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
@@ -619,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_report_lists_the_acl_tree_scope_its_options_and_strict_units_with_the_host_family() {
+    fn capability_report_lists_the_acl_tree_scope_its_options_its_hard_links_and_strict_units_with_the_host_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -630,13 +634,13 @@ mod tests {
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
         };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity"]));
+        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
         assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity", "docker.container.restart_parity"]));
         // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
         assert_eq!(
             capability_report(&settings("host\ngit"))["features"],
-            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
     }
 
@@ -681,6 +685,7 @@ mod tests {
                 "tls.csr_input",
                 "posix.acl.tree",
                 "posix.acl.tree_options",
+                "posix.acl.tree_hard_links",
                 "systemd.unit.strict",
                 "systemd.unit.strict_parity",
                 "systemd.unit.restart_parity",
