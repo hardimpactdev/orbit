@@ -594,7 +594,7 @@ it('answers stopped and asleep without reading Git, and not_a_repository for a f
     $executor = composedExecutor();
     $executor->markers = [RuntimeHibernation::asleepPath(RuntimeHibernation::key($this->clone->id))];
     expect(app(ContainerWorkspaceRead::class)->read($this->clone)['reason'])->toBe('asleep')
-        ->and(array_column($executor->orders, 'action'))->toBe(['incus.instance.read', 'file.read']);
+        ->and(array_column($executor->orders, 'action'))->toBe(['git.worktree.read', 'file.read']);
 
     $this->containers[$runtime->container_name] = ['status' => 'Running', 'repo' => $this->folder];
     [$main, $composed] = composedBoth($this->clone);
@@ -618,7 +618,7 @@ it('composes only on a Node that reports every catalogue read and feature, else 
     // The next read on the same copy, once the Node reports the composition, sends catalogue reads only.
     $executor = composedExecutor($all);
     expect(app(ContainerWorkspaceRead::class)->read($this->clone)['state'])->toBe('clean')
-        ->and(array_column($executor->orders, 'action'))->not->toContain(ContainerWorkspaceRead::ReadAction)->toContain('git.history.read');
+        ->and(array_column($executor->orders, 'action'))->not->toContain(ContainerWorkspaceRead::ReadAction)->toBe(['git.worktree.read']);
 });
 
 /** Branches `<prefix><n>` at the last `$count` commits of the checked-out branch, made in one ref transaction. */
@@ -651,15 +651,21 @@ it('keeps Git\'s short name for a branch that shares its name with refs/stash, a
         ->and($main['unpushed'])->toBe(1)->and($composed)->toBe($main);
 });
 
-it('reads no tip one by one when nothing is lost, also with 480 recorded branches', function (): void {
+it('reads a clean copy in one work tree read, also with 480 recorded branches, and no tip one by one when one is lost', function (): void {
     $clone = $this->folder.'/clone';
     composedCommits($clone, 480);
     composedBranches($clone, 480);
     composedRecord($this->clone);
     [$main, $composed, $executor] = composedBoth($this->clone);
+    // Every tip is a recorded head, so nothing is lost and the copy takes one read: its work tree.
+    expect($main['state'])->toBe('clean')->and($composed)->toBe($main)->and(array_column($executor->orders, 'action'))->toBe(['git.worktree.read']);
+
+    composedGit($clone, 'checkout', '-q', 'b7');
+    composedCommit($clone, 'own.txt', "own\n");
+    [$main, $composed, $executor] = composedBoth($this->clone);
     $history = collect($executor->orders)->where('action', 'git.history.read')->values();
-    expect($main['state'])->toBe('clean')->and($composed)->toBe($main)->and($history)->toHaveCount(1)
-        ->and($history[0]['input']['queries'])->toHaveCount(1);
+    expect($main['unpushed'])->toBe(1)->and($composed)->toBe($main)->and($history)->not->toBeEmpty()
+        ->and($history->sum(fn (array $order): int => count($order['input']['queries'])))->toBeLessThanOrEqual(8);
 });
 
 it('keeps main\'s exclusions inside the list limits: 5,001 published ids, an id of the other format and 10,001 baseline stashes', function (): void {
@@ -692,8 +698,7 @@ it('gives unreachable, as main\'s signed read, for a read the executor could not
         return app(ContainerWorkspaceRead::class)->read($this->clone);
     };
     expect($read(['git.worktree.read' => 'blob.fetch_failed'])['reason'])->toBe('unreachable')
-        ->and($read(['git.worktree.read' => 'git.read_failed'])['reason'])->toBe('not_a_repository')
-        ->and($read(['git.history.read' => 'executor.blob_missing'])['reason'])->toBe('unreachable');
+        ->and($read(['git.worktree.read' => 'git.read_failed'])['reason'])->toBe('not_a_repository');
 
     // No recorded baseline: the default's read failing in Git leaves `none`; failing to deliver ends the read.
     expect($runtime->workspace_baseline)->toBeNull()
@@ -703,7 +708,8 @@ it('gives unreachable, as main\'s signed read, for a read the executor could not
     composedCommit($this->folder.'/clone', 'own.txt', "own\n");
     composedGit($this->folder.'/default', 'checkout', '-q', 'feature-a');
     composedCommit($this->folder.'/default', 'a.txt', "a3\n");
-    expect($read(["git.history.read {$default}" => 'blob.fetch_failed'])['reason'])->toBe('unreachable')
+    expect($read(['git.history.read' => 'executor.blob_missing'])['reason'])->toBe('unreachable')
+        ->and($read(["git.history.read {$default}" => 'blob.fetch_failed'])['reason'])->toBe('unreachable')
         ->and($read(["git.history.read {$default}" => 'git.read_failed'])['unpushed'])->toBe(3);
 });
 
@@ -733,12 +739,13 @@ it('keeps main\'s result above 5,000 exclusions the copy holds, dropping those a
     composedRecord($this->clone);
     $clone = $this->folder.'/clone';
     composedCommits($clone, 5001);
-    // Every commit was published, one by one: main counts none of them.
+    // Every commit was published, one by one, and one more is local: main counts that one alone.
     $published = array_values(array_filter(explode("\n", composedGit($clone, 'rev-list', '--max-count=5001', 'HEAD'))));
+    composedCommit($clone, 'local.txt', "local\n");
     [$main, $composed, $executor] = composedBoth($this->clone, $published);
     $reached = collect($executor->orders)->where('action', 'git.history.read')->flatMap(fn (array $order): array => $order['input']['queries'])
         ->filter(fn (array $query): bool => isset($query['reached']));
-    expect($main['state'])->toBe('clean')->and($main['unpushed'])->toBe(0)->and($composed)->toBe($main)->and($reached->count())->toBeGreaterThanOrEqual(4);
+    expect($main['state'])->toBe('dirty')->and($main['unpushed'])->toBe(1)->and($composed)->toBe($main)->and($reached->count())->toBeGreaterThanOrEqual(4);
 });
 
 it('reads not_a_repository above 5,000 held exclusions none of which another reaches, the named difference from main', function (): void {

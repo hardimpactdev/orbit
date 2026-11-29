@@ -23,15 +23,15 @@ sequenceDiagram
   alt the Node reports every composed read and feature
     %%> incus.instance.read, file.read, git.worktree.read and git.history.read with lossy_names, untracked_except, counts_only, heads_bound, count_set, reached, reachable not_remotes, sets and skip; decided afresh on every read, so no step is bound and none is retired
     %%> The 4 s budget counts from the read's start: the capability lookup (at most 1 s), every content publication and every read end by it, each on a connection of its own (DeadlineRequest); a lost reply is sent again with a fresh nonce while the budget allows
-    GW->>EN: Copy state<br/>incus.instance.read
-    EN->>N: Read the instance<br/>never starts it
+    GW->>EN: Work tree<br/>git.worktree.read
+    EN->>N: Instance state<br/>never starts it
     N-->>GW: Running or not
+    %%> The git family reads the instance's state before any Git call: git.instance_unavailable for a copy that does not run; git.instance_unreachable reads incus.instance.read to tell unreachable from not_a_repository. Each read takes what is left of the 4 s
     alt not running
       GW->>EN: Asleep marker<br/>file.read
       N-->>GW: unknown<br/>asleep or stopped
       %%> As today: the marker only tells asleep from stopped for a copy that is not running; it is not woken to read it
     else running
-      GW->>EN: Work tree<br/>git.worktree.read
       EN->>N: Read /srv/workspace<br/>as agent · lossy names
       N->>C: Git status, heads, stashes<br/>fixed argv · no write
       %%> untracked_except carries the baseline's untracked set and the root .env files; the baseline's stashes are left out in PHP; a counts_only read gives HEAD's short name as symbolic-ref --short, and a read with heads_bound first 0 the first five names when the heads took their room; a list past the 4 KiB order goes as content named by its hash (KV_CONTENT). Absent or failed is not_a_repository
@@ -42,6 +42,7 @@ sequenceDiagram
         N-->>GW: Default heads and stashes
         %%> main's default_now; a default that does not run or cannot be read leaves baseline none
       end
+      %%> A copy whose every branch commit is a recorded head or a published commit has nothing lost: it ends here, one read in all
       GW->>EN: Commit counts<br/>git.history.read count_set
       EN->>N: Beyond baseline, published<br/>and remote-tracking refs
       N-->>GW: Total and per branch

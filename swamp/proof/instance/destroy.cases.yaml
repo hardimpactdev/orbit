@@ -78,7 +78,7 @@ cases:
       predating instance.work_read, switched by the Node's report: clean, behind main, with local work (commit, stash, tracked
       edit, untracked file), with names that are not UTF-8, and without a baseline over 4,990 lost commits that the held step pages
       on the real Node in two or more reachable pages, the reader's own duration within 4,000 ms. Both answer alike and never unknown, the bus shows only catalogue reads for the composed
-      read, and a sibling clone reads clean or dirty, the same, before and after every state.
+      read, and a sibling clone reads clean, the same, before and after every state, within 2,000 ms of the reader's own time.
     exclusive: true
     fails_on_base: true
     timeout: 900

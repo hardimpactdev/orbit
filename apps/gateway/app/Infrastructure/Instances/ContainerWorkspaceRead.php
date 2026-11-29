@@ -231,11 +231,12 @@ final readonly class ContainerWorkspaceRead
      * budget allows it; a reply still missing at its end is `timeout`, and no reply is taken after it. A read changes nothing, so a
      * second send is harmless. An order that expired, on arrival (`refused` `expired`) or before it ran (`executor.order_expired`),
      * is `timeout`; no send that reached the bus, another refusal or a line that is not this read's answer is `unreachable`.
+     * `$slice` bounds each send's Node budget (the predating read's 2 s); null gives each send what is left of the request.
      *
      * @param  callable(int): array<string, mixed>  $input
      * @return array{output: array<string, mixed>}|array{failed: string}|array{reason: string}
      */
-    private function ask(Instance $instance, string $action, string $target, callable $input, float $deadline): array
+    private function ask(Instance $instance, string $action, string $target, callable $input, float $deadline, ?float $slice = self::BudgetSeconds): array
     {
         $node = $instance->node_id;
         $now = static fn (): float => hrtime(true) / 1e9;
@@ -250,7 +251,7 @@ final readonly class ContainerWorkspaceRead
         $failed = 0;
         while ($sends < self::Sends && ($left = $deadline - $now()) > self::ReplySeconds) {
             $sends++;
-            $budget = min(self::BudgetSeconds, $left - self::ReplySeconds);
+            $budget = min($slice ?? PHP_FLOAT_MAX, $left - self::ReplySeconds);
             try {
                 $order = $signer->signRead($node, $action, $target, $input(max(1, (int) floor($budget * 1000))), (int) ceil($left * 1000));
                 $line = $this->reads->read($node, $order, min($deadline, $now() + $budget + self::ReplySeconds));
@@ -312,17 +313,29 @@ final readonly class ContainerWorkspaceRead
     private function composed(Instance $instance, InstanceRuntime $runtime, ?InstanceRuntime $default, ?array $baseline, array $published, float $deadline): array
     {
         $copy = ['project' => $runtime->incus_project, 'name' => $runtime->container_name];
+        $asleep = fn (): array => ['state' => 'unknown', 'reason' => ($this->call($instance, 'file.read',
+            static fn (): array => ['path' => RuntimeHibernation::asleepPath(RuntimeHibernation::key($instance->id))], $deadline, 'stopped')['state'] ?? null) === 'present' ? 'asleep' : 'stopped'];
         try {
-            if (! $this->running($instance, $copy, $deadline, 'unreachable')) {
-                $marker = $this->call($instance, 'file.read', static fn (): array => ['path' => RuntimeHibernation::asleepPath(RuntimeHibernation::key($instance->id))],
-                    $deadline, 'stopped');
-
-                return ['state' => 'unknown', 'reason' => ($marker['state'] ?? null) === 'present' ? 'asleep' : 'stopped'];
-            }
             $kind = $baseline !== null ? 'recorded' : 'none';
             $known = is_array($baseline['untracked'] ?? null) ? array_values(array_filter($baseline['untracked'], is_string(...))) : [];
             $except = ['untracked_except' => $this->carry($instance, array_values(array_unique([...$known, ...self::OrbitFiles])), $deadline)];
-            $tree = $this->worktree($instance, $copy, $deadline, 'not_a_repository', $except);
+            // The work tree first: the git family reads the instance's state itself, so a running copy takes no Incus read.
+            try {
+                $tree = $this->worktree($instance, $copy, $deadline, 'not_a_repository', $except);
+            } catch (WorkspaceReadUnknown $unknown) {
+                if ($unknown->failure === 'git.instance_unavailable') {
+                    return $asleep();
+                }
+                if ($unknown->failure !== 'git.instance_unreachable') {
+                    throw $unknown;
+                }
+                // Main's state query failing is `unreachable`; a running copy whose `incus exec` failed is `not_a_repository`.
+                if (! $this->running($instance, $copy, $deadline, 'unreachable')) {
+                    return $asleep();
+                }
+
+                throw new WorkspaceReadUnknown('not_a_repository');
+            }
             $defaultHeads = [];
             if ($baseline === null && $default !== null) {
                 $found = $this->defaultBaseline($instance, $default, $deadline);
@@ -358,7 +371,9 @@ final readonly class ContainerWorkspaceRead
                     break;
                 }
             }
-            [$count, $members, $own] = $tips === [] ? [0, [], []]
+            // Every tip an exclusion itself, as on a copy whose branches stayed where the baseline found them: nothing is lost,
+            // exactly, and no history is read.
+            [$count, $members, $own] = $tips === [] || array_diff($tips, $negative) === [] ? [0, [], []]
                 : $this->unpushed($instance, $copy, $default, $heads, $tips, $negative, $kind === 'default_now' ? $defaultHeads : null, $current, $deadline);
             $branches = self::ordered(array_values(array_filter($heads, static fn (array $head): bool => isset($members[$head[1]]))));
             $counted = array_map(static fn (array $head): array => ['name' => $head[0], 'count' => $own[$head[1]] ?? 0], array_slice($branches, 0, self::Names));
@@ -417,23 +432,31 @@ final readonly class ContainerWorkspaceRead
     }
 
     /**
-     * `HEAD`'s branch as main reads it, `symbolic-ref --short`: `heads/<name>` where another ref holds the short name. The
-     * `counts_only` read answers that call; a branch name that is not UTF-8 fails it, and the full read's decoded name stands.
+     * `HEAD`'s branch as main reads it, `symbolic-ref --short`: `heads/<name>` where another ref holds the short name. The full
+     * read's branch is that name unless such a ref exists, so the `counts_only` read, which answers that call, runs only when one
+     * could: `refs/stash` for a branch named `stash`, a name Git may also find in the Git folder (`HEAD`, `FETCH_HEAD` and the like),
+     * or one already under `heads/`. A tag or a remote-tracking ref of the name is the known limit. A branch name that is not
+     * UTF-8 fails `counts_only`, and the decoded name stands.
      *
      * @param  array{project: string, name: string}  $copy
      * @param  array<string, mixed>  $tree
      */
     private function head(Instance $instance, array $copy, array $tree, float $deadline): ?string
     {
-        try {
-            $counted = $this->call($instance, 'git.worktree.read', static fn (int $budgetMs): array => ['worktree' => self::Workspace,
-                'at' => ['instance' => $copy, 'user' => 'agent'], 'budget_ms' => min(10_000, $budgetMs), 'counts_only' => true], $deadline, self::Unreadable);
-            $branch = ($counted['state'] ?? null) === 'present' ? ($counted['branch'] ?? null) : ($tree['branch'] ?? null);
-        } catch (WorkspaceReadUnknown $unknown) {
-            if ($unknown->reason !== self::Unreadable) {
-                throw $unknown;
+        $full = $tree['branch'] ?? null;
+        $stash = is_array($tree['stashes'] ?? null) && $tree['stashes'] !== [];
+        $shared = is_string($full) && (($full === 'stash' && $stash) || preg_match('/\A[A-Z_]+\z/', $full) === 1 || str_starts_with($full, 'heads/'));
+        $branch = $full;
+        if ($shared) {
+            try {
+                $counted = $this->call($instance, 'git.worktree.read', static fn (int $budgetMs): array => ['worktree' => self::Workspace,
+                    'at' => ['instance' => $copy, 'user' => 'agent'], 'budget_ms' => min(10_000, $budgetMs), 'counts_only' => true], $deadline, self::Unreadable);
+                $branch = ($counted['state'] ?? null) === 'present' ? ($counted['branch'] ?? null) : $full;
+            } catch (WorkspaceReadUnknown $unknown) {
+                if ($unknown->reason !== self::Unreadable) {
+                    throw $unknown;
+                }
             }
-            $branch = $tree['branch'] ?? null;
         }
 
         return is_string($branch) && trim($branch, " \t\n\r\v\f") !== '' ? self::text($branch) : null;
@@ -783,7 +806,8 @@ final readonly class ContainerWorkspaceRead
      */
     private function call(Instance $instance, string $action, callable $input, float $deadline, string $failure): array
     {
-        $reply = $this->ask($instance, $action, (string) $instance->node_id, $input, $deadline);
+        // A composed read is a chain: each read takes what is left of the request, so a slow Git call is not cut at a fixed slice.
+        $reply = $this->ask($instance, $action, (string) $instance->node_id, $input, $deadline, null);
         if (isset($reply['output'])) {
             return $reply['output'];
         }
@@ -794,7 +818,7 @@ final readonly class ContainerWorkspaceRead
             }
             $family = strstr($action, '.', true).'.';
 
-            throw new WorkspaceReadUnknown(str_starts_with($code, $family) && ! str_ends_with($code, '.input_invalid') ? $failure : 'unreachable');
+            throw new WorkspaceReadUnknown(str_starts_with($code, $family) && ! str_ends_with($code, '.input_invalid') ? $failure : 'unreachable', $code);
         }
 
         throw new WorkspaceReadUnknown($reply['reason']);

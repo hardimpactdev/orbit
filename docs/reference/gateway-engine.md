@@ -418,10 +418,10 @@ The features are `git.worktree.lossy_names`, `git.worktree.untracked_except`, `g
 
 | Step | Read | Failure |
 | --- | --- | --- |
-| The copy runs | `incus.instance.read`; it never starts the copy | Absent or failed is `unreachable` |
-| The copy does not run | `file.read` of its asleep marker: present is `asleep`, else `stopped` | Failed is `stopped` |
-| The work tree | `git.worktree.read` of `/srv/workspace` as `agent`, with `lossy_names` and `untracked_except`; never `renames` | Absent or failed is `not_a_repository` |
-| `HEAD`'s short name | `git.worktree.read` with `counts_only`, as main's `symbolic-ref --short` | A name that is not UTF-8 keeps the full read's decoded name |
+| The work tree | `git.worktree.read` of `/srv/workspace` as `agent`, with `lossy_names` and `untracked_except`; never `renames`. It reads the instance's state first and never starts it | Absent or failed is `not_a_repository` |
+| The copy does not run | `git.instance_unavailable`, then `file.read` of its asleep marker: present is `asleep`, else `stopped` | Failed is `stopped` |
+| The state cannot be read | `git.instance_unreachable`, then `incus.instance.read`: a running copy is `not_a_repository` | Absent or failed is `unreachable` |
+| `HEAD`'s short name | The full read's branch; `counts_only`, main's `symbolic-ref --short`, only when `refs/stash`, a Git folder name or `heads/` could share it | A name that is not UTF-8 keeps the decoded name |
 | Names the bound cut | The work tree again with `heads_bound` `first: 0`, when a class holds fewer than its first five names | As the work tree |
 | No recorded baseline | The default's container read the same way, as main's `default_now` | A default that cannot be read leaves `baseline: none` |
 | The commit counts | `git.history.read` `count_set`: `tips: []`, `tips_refs` `heads`, `not_remotes`, `ignore_missing` | Failed is `not_a_repository` |
@@ -433,7 +433,7 @@ With no lost commit, nothing more is read. Up to 5,000, `reachable` lists main's
 
 A failure of the read's own family (`git.*`, `incus.*`, `file.*`) means the executor read and found the resource unreadable. Any other failure, such as a blob it could not fetch, is `unreachable`, as on main's signed read. The default and held steps fall back only on the first kind.
 
-Every page and query batch is its own signed read inside the request's budget. A list too long for the 4 KiB order goes as content named by its hash. `git.read_timeout`, `incus.operation_timeout`, an expired order or a missing reply is `timeout`.
+A clean copy takes one read: when every branch's commit is itself a recorded head or a published commit, nothing is lost, exactly, and no history is read. Every page and query batch is its own signed read, and each takes what is left of the request's 4 s, not a fixed slice. A list too long for the 4 KiB order goes as content named by its hash. `git.read_timeout`, `incus.operation_timeout`, an expired order or a missing reply is `timeout`.
 
 The git family's rules give accepted differences from `instance.work_read`, named in the change's gap map:
 
@@ -444,7 +444,7 @@ The git family's rules give accepted differences from `instance.work_read`, name
 - Independent exclusions: more than 5,000 held exclusions that none of the others reaches read `not_a_repository`, where main reads the work.
 - Such a copy cannot be cancelled without discard. Exclusions on one line, as publishes leave them, reduce to fewer and read as main.
 
-Two known limits stay. `head` can differ for a branch name that is not UTF-8, which the `counts_only` read cannot answer, and a shown name is cut at 200 characters. A copy whose branches and stash labels pass the full read's 48 KiB bound reads `not_a_repository`.
+Two known limits stay. `head` can differ for a branch name that is not UTF-8, or that a tag or a remote-tracking ref shares, which the full read does not list. A shown name is cut at 200 characters. A copy whose branches and stash labels pass the full read's 48 KiB bound reads `not_a_repository`.
 
 ### Capability reporting
 

@@ -41,6 +41,8 @@ WORK_REPLY_GRACE = 0.3
 WORK_REQUEST_MS = 4000 + 600
 # The workspace read's own budget inside the request, as the Gateway measures it (`duration_ms`).
 WORK_READ_MS = 4000
+# The reader's own time a clean sibling's composed read may take on the real Node: the margin inside WORK_READ_MS.
+WORK_SIBLING_MS = 2000
 # Lost commits the composed read's held step lists page by page: main hands the default at most 5,000.
 WORK_PAGED = 4990
 
@@ -917,7 +919,11 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
     COMPOSED_FAMILIES = 'git\nhost\nincus\n'
 
     def set_composed(self, enabled):
-        """The Node reports the composition (its families on) or only the predating `instance.work_read`; waits for the report."""
+        """The Node reports the composition (its families on) or only the predating `instance.work_read`; waits for the report.
+        The executor restarts only when the switch changes, and the next read is marked as the first after that start (`cold`)."""
+        if getattr(self, 'composed_state', None) is enabled:
+            return None
+        self.composed_state, self.cold = enabled, True
         self.put(self.node, '/etc/orbit/executor/enabled', self.FAMILY + '\n' + (self.COMPOSED_FAMILIES if enabled else '') + self.FAMILIES)
         self.guest(self.node, 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
         self.systemctl(self.node, 'restart', EXECUTOR_UNIT)
@@ -943,6 +949,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             require(code == 200 and row['enabled'], f'could not enable the Conn extension: HTTP {code} {error}')
         self.watch_reads()
         targets = {str(instance), str(other), str(self.node_id)}
+        self.timings, self.cold = [], getattr(self, 'cold', False)
 
         def read(target):
             started = int(time.time() * 1000)
@@ -953,14 +960,19 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             with self.bus_lock:
                 orders = [event for event in self.bus if event['event'] == 'order' and event['target'] in targets and started <= event['at_ms'] <= ended]
             skips = [skip for order in orders for skip in order.get('reachable_skips') or []]
+            self.timings.append({'instance': target, 'composed': self.composed_state, 'cold': self.cold, 'duration_ms': answer['duration_ms'],
+                                 'wall_ms': wall, 'orders': [order['action'] for order in orders]})
+            self.cold = False
             return ({key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')}, sorted({order['action'] for order in orders}),
                     len(orders), wall, answer['duration_ms'], skips)
 
         def healthy(label):
-            # A sibling that reads unknown proves nothing: it must read clean or dirty, and the same, before and after each state.
+            # The sibling is an untouched clone: its composed read must answer clean, the same before and after each state, within
+            # WORK_SIBLING_MS of the reader's own time, the margin inside the request's 4 s.
             self.set_composed(True)
-            answer, _actions, _count, _wall, _duration, _skips = read(other)
-            require(answer['state'] in ('clean', 'dirty') and answer['reason'] is None, f'{label}: the sibling read {answer["state"]}/{answer["reason"]}')
+            answer, _actions, _count, _wall, duration, _skips = read(other)
+            require(answer['state'] == 'clean' and answer['reason'] is None, f'{label}: the sibling read {answer["state"]}/{answer["reason"]}')
+            require(duration <= WORK_SIBLING_MS, f'{label}: the sibling read took {duration} ms in the Gateway')
             return answer
 
         neighbour = healthy('before')
@@ -1017,7 +1029,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and len(skips) >= 2 and skips[0] == 0 and skips[1] > 0,
                 f'the paged held step read {paged["baseline"]} with {paged["unpushed"]} commits over reachable pages at skips {skips}')
         self.stop_watch()
-        self.record('work-read-composed', {'instance': instance, 'sibling': other, 'sibling_answer': neighbour, 'states': rows})
+        self.record('work-read-composed', {'instance': instance, 'sibling': other, 'sibling_answer': neighbour, 'states': rows, 'timings': self.timings})
 
     def cleanup(self):
         if not self.installed or self.closed:

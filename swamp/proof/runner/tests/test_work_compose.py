@@ -24,12 +24,12 @@ def answer(instance, state='clean', reason=None, **fields):
 class Lane(CloneLane):
     """The lane with every host call replaced: Conn answers by the copy's phase and the bus records the orders the path sends."""
 
-    def __init__(self, sibling_state='clean', pages=(0, 1090), duration=5):
+    def __init__(self, sibling_state='clean', pages=(0, 1090), duration=5, sibling_duration=40):
         self.clones = {'composed': {'instance': COPY}, 'sibling': {'instance': SIBLING}}
         self.node_id, self.composed, self.phase, self.sibling_state = NODE, None, 'clean', sibling_state
         self.bus, self.bus_lock, self.records = [], threading.Lock(), {}
         self.conn_before = None
-        self.pages, self.duration = pages, duration
+        self.pages, self.duration, self.sibling_duration = pages, duration, sibling_duration
 
     def api(self, method, path, body=None, key=None):
         return 200, {'conn': True}, {}
@@ -41,7 +41,8 @@ class Lane(CloneLane):
         pass
 
     def set_composed(self, enabled):
-        self.composed = enabled
+        self.composed = self.composed_state = enabled
+        self.cold = False
 
     def db(self, sql):
         self.phase = 'paged'
@@ -61,7 +62,7 @@ class Lane(CloneLane):
         time.sleep(0.003)
         now = int(time.time() * 1000)
         if target == SIBLING:
-            return 200, answer(SIBLING, self.sibling_state, None if self.sibling_state != 'unknown' else 'timeout'), {}, 40
+            return 200, {**answer(SIBLING, self.sibling_state, None if self.sibling_state != 'unknown' else 'timeout'), 'duration_ms': self.sibling_duration}, {}, 40
         actions = list(CloneLane.COMPOSED) + ['git.history.read'] * 4 if self.composed else ['instance.work_read']
         # The paged held step asks one `reachable` page per history order, at the skips the stand-in names.
         skips = [[skip] for skip in self.pages] if self.composed and self.phase == 'paged' else []
@@ -99,6 +100,28 @@ class WorkComposeTest(unittest.TestCase):
     def test_the_readers_own_duration_holds_the_budget_apart_from_http(self):
         with self.assertRaisesRegex(ProofFailure, 'clean: the composed read took 4250 ms in the Gateway'):
             Lane(duration=4250).work_compose('composed', 'sibling')
+
+    def test_the_sibling_must_read_clean_within_its_margin(self):
+        with self.assertRaisesRegex(ProofFailure, 'before: the sibling read dirty/None'):
+            Lane('dirty').work_compose('composed', 'sibling')
+        with self.assertRaisesRegex(ProofFailure, 'before: the sibling read took 2001 ms in the Gateway'):
+            Lane(sibling_duration=2001).work_compose('composed', 'sibling')
+
+    def test_the_executor_restarts_only_when_the_switch_changes_and_marks_the_next_read_cold(self):
+        lane = object.__new__(CloneLane)
+        lane.node, lane.node_id, lane.restarts = 'app-dev', NODE, 0
+        lane.put = lambda node, path, content: None
+        lane.guest = lambda *args, **kwargs: None
+
+        def systemctl(node, *args):
+            lane.restarts += 1
+
+        lane.systemctl = systemctl
+        lane.helper = lambda *args: {'actions': ['instance.work_read', *CloneLane.COMPOSED] if lane.composed_state else ['instance.work_read']}
+        for enabled in (True, True, False, False, True):
+            lane.set_composed(enabled)
+        self.assertEqual(lane.restarts, 3)
+        self.assertTrue(lane.cold)
 
     def test_an_unknown_sibling_fails_before_any_comparison(self):
         with self.assertRaisesRegex(ProofFailure, 'before: the sibling read unknown/timeout'):
