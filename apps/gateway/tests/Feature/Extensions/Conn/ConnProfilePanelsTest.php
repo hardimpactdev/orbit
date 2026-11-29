@@ -108,6 +108,7 @@ describe('ConnProfile panels section', function (): void {
                 'icon' => 'orbit',
                 'needsProject' => false,
                 'platforms' => ['desktop', 'mobile'],
+                'capabilities' => ['orbit.gateway'],
                 'tools' => [
                     [
                         'name' => 'orbit_navigate',
@@ -255,6 +256,14 @@ describe('ConnProfile panels section', function (): void {
         // Duplicate platform inside one panel
         panels_patch($this->desktop, 0, panels_value([
             ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'https://a.orbit', 'platforms' => ['desktop', 'desktop']],
+        ]))->assertStatus(422);
+
+        // Unsupported or duplicate capabilities inside one panel
+        panels_patch($this->desktop, 0, panels_value([
+            ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'https://a.orbit', 'capabilities' => ['api.send']],
+        ]))->assertStatus(422);
+        panels_patch($this->desktop, 0, panels_value([
+            ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'https://a.orbit', 'capabilities' => ['orbit.gateway', 'orbit.gateway']],
         ]))->assertStatus(422);
 
         // Duplicate tool name inside one panel

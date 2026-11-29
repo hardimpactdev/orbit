@@ -1895,6 +1895,7 @@ def conn_settings_body(name):
             'icon': {'type': ['string', 'null'], 'maxLength': 64},
             'needsProject': {'type': 'boolean'},
             'platforms': {'type': 'array', 'maxItems': 4, 'items': {'type': 'string', 'enum': ['desktop', 'mobile']}, 'description': 'Optional target platforms. Omit or leave empty for all platforms.'},
+            'capabilities': {'type': 'array', 'maxItems': 8, 'items': {'type': 'string', 'enum': ['orbit.gateway']}, 'description': 'Optional client bridge capabilities. Only `orbit.gateway` (scoped strictly to https://gateway.orbit/api/v1/*) is permitted on profile panels.'},
             'tools': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {
                 'name': {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$(?![\\s\\S])'},
                 'description': {'type': 'string', 'maxLength': 500},
