@@ -242,6 +242,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::InstanceT3) {
         features.extend(["instance.t3_pairing", "instance.fetch_seed"]);
     }
+    // `discard` is fenced, and takes `legacy: true`: the legacy power helper's discard runs first.
+    if settings.enabled.allows(orbit_executor_core::action::Action::Discard) {
+        features.extend(["discard.fenced", "discard.legacy"]);
+    }
     // `tls.ensure_csr` takes its folder's owner and modes and the request's subject from the Gateway (ADR 0271 N3).
     if settings.enabled.allows(orbit_executor_core::action::Action::TlsEnsureCsr) {
         features.push("tls.csr_input");
@@ -278,9 +282,18 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
         features.push("systemd.unit.read_replay");
     }
     // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it. And
-    // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named.
+    // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named. And
+    // `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`: names as U+FFFD, untracked paths left out,
+    // bounded branch and stash lists, and stash entries left out.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitWorktreeRead) {
-        features.extend(["git.worktree.renames", "git.worktree.counts_only"]);
+        features.extend([
+            "git.worktree.renames",
+            "git.worktree.counts_only",
+            "git.worktree.lossy_names",
+            "git.worktree.untracked_except",
+            "git.worktree.heads_bound",
+            "git.worktree.stashes_except",
+        ]);
     }
     // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
     if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
@@ -687,17 +700,17 @@ mod tests {
             node: "7".parse().expect("node"),
         };
         assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay"]));
-        assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
+        assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!(["discard.fenced", "discard.legacy"]));
         assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity", "docker.container.restart_parity", "docker.container.read_replay"]));
         // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
         assert_eq!(
             capability_report(&settings("host\ngit"))["features"],
-            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "git.worktree.renames", "git.worktree.counts_only", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
     }
 
     #[test]
-    fn capability_report_lists_worktree_renames_and_counts_only_the_history_queries_and_objects_only_fetch_with_the_git_family() {
+    fn capability_report_lists_the_worktree_options_the_history_queries_and_objects_only_fetch_with_the_git_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -710,10 +723,10 @@ mod tests {
         };
         assert_eq!(
             capability_report(&settings("git"))["features"],
-            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
         let without = capability_report(&settings("host\ndocker"));
-        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
+        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
             assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
         }
         // The docker and git families report both sets, each beside the other.
@@ -722,6 +735,10 @@ mod tests {
             serde_json::json!([
                 "git.worktree.renames",
                 "git.worktree.counts_only",
+                "git.worktree.lossy_names",
+                "git.worktree.untracked_except",
+                "git.worktree.heads_bound",
+                "git.worktree.stashes_except",
                 "docker.container.parity",
                 "docker.container.restart_parity",
                 "docker.container.read_replay",
@@ -736,6 +753,8 @@ mod tests {
             serde_json::json!([
                 "instance.t3_pairing",
                 "instance.fetch_seed",
+                "discard.fenced",
+                "discard.legacy",
                 "tls.csr_input",
                 "ufw.ensure_rule_tuple",
                 "ufw.ensure_rule_fenced",
@@ -748,6 +767,10 @@ mod tests {
                 "systemd.unit.read_replay",
                 "git.worktree.renames",
                 "git.worktree.counts_only",
+                "git.worktree.lossy_names",
+                "git.worktree.untracked_except",
+                "git.worktree.heads_bound",
+                "git.worktree.stashes_except",
                 "docker.container.parity",
                 "docker.container.restart_parity",
                 "docker.container.read_replay",
