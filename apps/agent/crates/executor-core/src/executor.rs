@@ -631,8 +631,8 @@ mod tests {
 
     #[test]
     fn a_copy_sync_step_that_expired_before_its_lock_runs_on_a_fresh_nonce_after_restart() {
-        for (action, step) in [("instance.fetch_branch", "fetch"), ("instance.sync_base", "sync"), ("instance.clear_base", "clear"),
-            ("instance.clear_base", "clear_after_failure")] {
+        {
+            let (action, step) = ("instance.fetch_branch", "fetch");
             let directory = tempfile::tempdir().expect("scratch");
             let path = directory.path().join("journal");
             let runs = Arc::new(AtomicUsize::new(0));
@@ -867,10 +867,8 @@ mod tests {
         assert!(fenced(Action::GitRefEnsure), "GitRefEnsure is fenced");
         assert!(fenced(Action::HostnameEnsure), "HostnameEnsure is fenced");
         assert!(fenced(Action::IncusInstanceEnsure), "IncusInstanceEnsure is fenced");
-        assert!(fenced(Action::InstanceClearBase), "InstanceClearBase is fenced");
         assert!(fenced(Action::InstanceDestroy), "InstanceDestroy is fenced");
         assert!(fenced(Action::InstanceFetchBranch), "InstanceFetchBranch is fenced");
-        assert!(fenced(Action::InstanceSyncBase), "InstanceSyncBase is fenced");
         assert!(fenced(Action::JsonEnsure), "JsonEnsure is fenced");
         assert!(fenced(Action::PosixAclEnsure), "PosixAclEnsure is fenced");
         assert!(fenced(Action::ProcessEnsureState), "ProcessEnsureState is fenced");

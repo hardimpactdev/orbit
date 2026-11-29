@@ -62,14 +62,14 @@ final readonly class Engine
      */
     private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
         InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed'],
-        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions];
+        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions];
 
     /**
      * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
      * other success status is not its result.
      */
-    private const array FencedSuccess = ['instance.destroy' => 'done', 'instance.fetch_branch' => 'output', 'instance.sync_base' => 'output',
-        'instance.clear_base' => 'output', 'tls.ensure_csr' => 'output', ProcessControlEngineFlow::Action => 'applied', ProcessControlEngineFlow::ReadAction => 'output',
+    private const array FencedSuccess = ['instance.destroy' => 'done', 'instance.fetch_branch' => 'output',
+        'tls.ensure_csr' => 'output', ProcessControlEngineFlow::Action => 'applied', ProcessControlEngineFlow::ReadAction => 'output',
         // A restart step bound with the process family's actions before the release settles on their output until it ends.
         ProcessControlEngineFlow::RestartAction => 'output',
         // A Schedule step bound with the process family's timer action before the release settles on its read-back.
@@ -82,7 +82,9 @@ final readonly class Engine
         'incus.instance.read' => 'output',
         // A Process restart's unit and container reads answer the run they pin, and its restarts how they restarted, as output.
         ProcessControlEngineFlow::UnitReadAction => 'output', ProcessControlEngineFlow::ContainerReadAction => 'output',
-        ProcessControlEngineFlow::UnitRestartAction => 'output', ProcessControlEngineFlow::ContainerRestartAction => 'output'];
+        ProcessControlEngineFlow::UnitRestartAction => 'output', ProcessControlEngineFlow::ContainerRestartAction => 'output',
+        // The git family (ADR 0271 N3) answers its JSON as output.
+        'git.bundle.ensure' => 'output', 'git.fetch' => 'output', 'git.history.read' => 'output', 'git.ref.ensure' => 'output', 'git.worktree.read' => 'output'];
 
     public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations) {}
 
@@ -351,6 +353,11 @@ final readonly class Engine
             $until = static fn (OperationEngineStep $step): ?int => $step->node_id === 0 && $definition instanceof EngineWait
                 ? $definition->waitUntilMs($operation, $step->name, new EngineRun($operationId, $steps, 0, null)) : null;
             $done = static fn (string $dep): bool => ($steps[$dep] ?? null)?->status === 'done';
+            // A step may wait for an optional step: it runs once that step ended either way, as the Operation does not fail by it.
+            $row = static fn (string $dep): ?OperationEngineStep => array_key_exists($dep, $steps) ? $steps[$dep] : null;
+            $met = static fn (string $dep): bool => $done($dep) || ($row($dep)?->optional === true && $row($dep)->status === 'failed');
+            // A failure step waits for the failure steps it names while they run, and is skipped once any step it names cannot be done.
+            $blocked = static fn (string $dep): bool => ! $done($dep) && ! ($row($dep)?->on_failure === true && in_array($row($dep)->status, ['pending', 'sent'], true));
             $receiptBound = self::requiresReceipt($operation);
             $cancel = $operation->cancel_requested_at !== null;
             // A receipt-bound cancel or failure sends no new step: it waits for each published order's terminal receipt, then runs
@@ -376,12 +383,12 @@ final readonly class Engine
                     // A failed receipt-bound run still resends each published order until its terminal receipt.
                     continue; // A failed run sends no more of its own steps; a run without a failure none of its failure steps.
                 }
-                if ($step->on_failure && $step->status === 'pending' && ! array_all($step->after, $done)) {
+                if ($step->on_failure && $step->status === 'pending' && array_any($step->after, $blocked)) {
                     $step->update(['status' => 'skipped', 'done_ms' => $now]);
 
                     continue;
                 }
-                $ready = $step->status === 'pending' && array_all($step->after, $done);
+                $ready = $step->status === 'pending' && array_all($step->after, $met);
                 // A receipt-bound run's Gateway step whose worker was lost after it was marked sent runs again: each is idempotent.
                 $overdue = $deadline && $step->status === 'sent' && $now >= ($step->resend_at_ms ?? PHP_INT_MAX)
                     && ($step->node_id > 0 || $receiptBound || $until($step) !== null);
@@ -697,7 +704,7 @@ final readonly class Engine
         try {
             $line = ['status' => 'output', 'stdout' => $definition->local($operation, $name, $this->run($operation->id))];
         } catch (EngineStepRefusal $refusal) {
-            $line = ['status' => 'failed', 'code' => $refusal->errorCode];
+            $line = ['status' => 'failed', 'code' => $refusal->errorCode, ...($refusal->publicDetail ? ['detail' => mb_strcut($refusal->getMessage(), 0, 4096)] : [])];
         } catch (Throwable $exception) {
             report($exception);
             $line = ['status' => 'failed', 'code' => 'engine.'.$name.'_failed'];
@@ -705,6 +712,9 @@ final readonly class Engine
         DB::transaction(static function () use ($operation, $name, $line): void {
             $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->lockForUpdate()->firstOrFail();
             self::record($step, $line);
+            if (is_string($line['detail'] ?? null)) {
+                $step->update(['error_detail' => $line['detail']]);
+            }
         });
         $this->advance($operation->id);
     }

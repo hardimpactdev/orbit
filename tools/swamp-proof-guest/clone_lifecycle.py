@@ -255,7 +255,10 @@ class CloneLane:
         running = self.systemctl(self.node, 'show', '-p', 'MainPID', '--value', EXECUTOR_UNIT)
         executor_hashes = [line.split()[0] for line in self.guest(self.node, 'sha256sum', EXECUTOR, f'/proc/{int(running)}/exe').splitlines()]
         require(executor_hashes == [artifact['executor_sha256']] * 2, 'the staged, on-disk and running executor differ')
+        require(artifact.get('agent_tree') == git('rev-parse', 'HEAD:apps/agent'), 'the executor was not built from the agent tree under review')
         self.record('identity', {**artifact, 'head': head, 'gateway_head': gateway_head, 'gateway_working_directory': gateway_cwd,
+                                # The commit under review's own agent tree, which the reused or new build's `agent_tree` must equal.
+                                'head_agent_tree': git('rev-parse', 'HEAD:apps/agent'),
                                 'gateway_tree': git('rev-parse', 'HEAD:apps/gateway'), 'base': git('merge-base', 'HEAD', 'origin/main'),
                                 'node': self.node_id, 'installed_executor_sha256': executor_hashes[0], 'running_executor_sha256': executor_hashes[1],
                                 'nats': self.nats_identity, 'routes': self.routes, 'advertisement': live})
@@ -956,7 +959,12 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         self.systemctl('gateway', 'restart', *APP_SERVICES)
 
 
-SYNC_STEPS = ('fetch', 'sync', 'clear')
+# The fenced Node steps every engine sync of these cases runs, once each in the journal; the reads run outside it and the Gateway
+# steps (`head`, `plan`, `imported`, `base`, `sync`) on the Gateway.
+SYNC_STEPS = ('fetch', 'move', 'clear-scratch', 'clear-staging', 'clear-guest')
+# The actions an engine sync may send: `instance.fetch_branch` and catalogue primitives, never the deleted import or cleanup actions.
+SYNC_ACTIONS = {'instance.fetch_branch', 'git.history.read', 'git.worktree.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch', 'file.ensure',
+                'account.read'}
 SYNC_FIELDS = {'default_branch', 'default_commit', 'branch', 'branch_commit', 'behind_by', 'start', 'work'}
 CREDENTIAL = ('x-access-token', 'ghs_', 'github_pat_')
 # The scan builds its patterns from pieces, so neither its own argv nor its script text holds one and matches itself. It prints only
@@ -976,9 +984,18 @@ if [ "${n:-0}" -gt 0 ]; then echo "git-config $n"; fi
 SENTINEL = 'x-access-' + 'token:proof-sentinel@example.invalid'
 
 
+def step_timings(steps):
+    """How long each engine step took from its first send to its end. A step the engine settled without sending, such as one the
+    sync did not need, has no first send and no timing."""
+    return {step['name']: step['done_ms'] - step['first_sent_ms'] for step in steps if step['done_ms'] is not None and step['first_sent_ms'] is not None}
+
+
 class SyncLane(CloneLane):
     """Task-copy syncs of one ready clone through the signed executor and through Swamp, read back inside the copy."""
     KINDS = ('instance.create', 'instance.destroy', 'tasks.sync')
+    # The sync composes the git family and the host family's file and account primitives beside the instance family's fetch.
+    FAMILY = 'instance\ngit\nhost'
+    ALSO = ('instance.work_read', 'git.history.read', 'git.ref.ensure', 'file.ensure', 'account.read')
 
     def counts(self):
         containers = [row['name'] for row in parsed('incus list', self.incus('list', '--project', POOL, '--format=json'))]
@@ -991,15 +1008,31 @@ class SyncLane(CloneLane):
         self.groups = {}
         self.syncs = {}
         self.extensions = None
+        self.new_images = []
         self.start_counts = self.counts()
         self.record('start-counts', self.start_counts)
-        super().setup(repository, branch)
+        try:
+            super().setup(repository, branch)
+        finally:
+            # The seed's launch may unpack its image into the pool: that cache is this run's, and goes after the seed (uninstall).
+            images = self.image_volumes()
+            self.new_images = [name for name in self.counts()['volumes'] if name not in self.start_counts['volumes'] and f'image:{name}' in images]
+            self.record('new-images', self.new_images)
         # task:start and task:sync need the tasks extension. Fixture only: the nested fleet has no AI router, so the helper sets the stored
         # state directly and cleanup restores exactly what it read; Conn is read and left alone.
         self.extensions = {name: self.helper('extension', name, 'read')['enabled'] for name in ('tasks', 'conn')}
         if not self.extensions['tasks']:
             require(self.helper('extension', 'tasks', 'on')['enabled'], 'the tasks extension did not turn on')
         self.record('extensions-before', self.extensions)
+
+    def image_volumes(self):
+        return {f'{row["type"]}:{row["name"]}' for row in parsed('incus volumes', self.incus('storage', 'volume', 'list', POOL, '--project', POOL, '--format=json'))
+                if row['type'] == 'image'}
+
+    def uninstall(self):
+        super().uninstall()
+        for name in getattr(self, 'new_images', []):
+            self.incus('storage', 'volume', 'delete', POOL, 'image/' + name, '--project', POOL)
 
     def cleanup(self):
         # Groups first: a discarding cancel ends each group and removes its copy, so the Project can go. The extension state goes back
@@ -1242,21 +1275,108 @@ class SyncLane(CloneLane):
         statuses = {step['name']: step['status'] for step in summary['steps']}
         hits += self.credential_hits(instance, failed)
         left = self.scratch(instance)
-        require(statuses.get('fetch') == 'done' and statuses.get('sync') == 'failed' and statuses.get('clear_after_failure') == 'done'
+        rescue = [status for step, status in statuses.items() if step.startswith('clear_after_failure-')]
+        require(statuses.get('fetch') == 'done' and statuses.get('move') == 'failed' and rescue and set(rescue) <= {'done'}
                 and {field: value for field, value in after.items() if field != 'holds_tip'} == {field: value for field, value in before.items() if field != 'holds_tip'}
                 and not left and not hits, f'Sync {failed} did not fail at the import and leave the copy unchanged '
                 f'({len(left)} scratch paths, {len(hits)} credential places)')
         self.record(name + '-failed-import', {'operation': summary, 'state': after, 'scratch': left, 'credential_hits': hits})
+
+    def arrange(self, instance, work):
+        """Adds one work state to the copy, once, as agent and outside any sync: a staged rename of a tracked file that has no other
+        change (`rename`), or an unmerged entry written into the index at stages 1 to 3 (`unmerged`). HEAD and every branch stay."""
+        status = self.work(instance, 'status', '--porcelain=v1')
+        if work == 'rename' and not any(line.startswith('R') for line in status.splitlines()):
+            # A file HEAD holds that neither the index nor the work tree changed, so the rename is the only change to it.
+            changed = set(self.work(instance, 'diff', '--name-only', 'HEAD').splitlines())
+            tracked = next(path for path in self.work(instance, 'ls-files').splitlines() if path not in changed and '/' not in path and ' ' not in path)
+            self.work(instance, 'mv', '--', tracked, tracked + '.proof-renamed')
+        if work == 'unmerged' and not self.work(instance, 'ls-files', '-u'):
+            blobs = [self.container(instance, 'sh', '-c', 'printf "%s\\n" "$1" | git hash-object -w --stdin', 'sh', side) for side in ('base', 'ours', 'theirs')]
+            self.container(instance, 'git', 'update-index', '--index-info',
+                           stdin=''.join(f'100644 {blob} {stage}\tproof-conflict.txt\n' for stage, blob in enumerate(blobs, 1)))
+        self.record(f'arranged-{work}', {'instance': instance, 'status': self.work(instance, 'status', '--porcelain=v1').splitlines(),
+                                         'unmerged': self.work(instance, 'ls-files', '-u').splitlines()})
+
+    def mismatch(self, name, instance, group, other, key):
+        """Another writer moves origin/<default> after the sync read it and before its move: the executor is stopped once `read-ref`
+        is done, the ref is set to another commit, and the executor goes on. The sync fails as tasks.base_ref_mismatch, keeps the
+        other writer's value and clears its scratch; the copy's work and the sibling stay as they were."""
+        ref = f'refs/remotes/origin/{self.branch}'
+        self.set_capability(True)
+        self.strip(instance)
+        before, other_before = self.state(instance), (self.state(other), self.resources(other))
+        moved = self.work(instance, 'rev-parse', 'HEAD~1')
+        operation = int(self.admitted('POST', f'tasks/{group}/sync', {}, key)['id'])
+        try:
+            wait_for(lambda: any(step['name'] == 'read-ref' and step['status'] == 'done' for step in self.steps(operation)),
+                     f'Sync {operation} did not read the remote ref', 60, 0.05)
+            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=STOP', EXECUTOR_UNIT)
+            statuses = {step['name']: step['status'] for step in self.steps(operation)}
+            require(statuses.get('move') != 'done', f'Sync {operation} moved the ref before the other writer could')
+            self.work(instance, 'update-ref', ref, moved)
+        finally:
+            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
+        row = self.terminal(operation, expect='failed', seconds=400)
+        summary, after = self.operation(operation, 'engine'), self.state(instance)
+        steps = {step['name']: step for step in summary['steps']}
+        rescue = [step['status'] for step_name, step in steps.items() if step_name.startswith('clear_after_failure-')]
+        sent = {item['action'] for item in summary['journal']}
+        require(row.get('error_code') == 'tasks.base_ref_mismatch' and (row.get('result') or {}).get('failed_step') == 'Bring in the base'
+                and steps['move']['status'] == 'failed' and steps['move']['error_code'] == 'git.ref_conflict'
+                and after['origin'] == moved and rescue and set(rescue) <= {'done'} and not self.scratch(instance) and sent <= SYNC_ACTIONS
+                and {field: value for field, value in after.items() if field not in ('origin', 'holds_tip')}
+                == {field: value for field, value in before.items() if field not in ('origin', 'holds_tip')},
+                f'Sync {operation} did not fail as the base ref mismatch and leave the other writer\'s ref')
+        require(self.reachable(other) and (self.state(other), self.resources(other)) == other_before, f'Sync {operation} changed the sibling')
+        self.record(key + '-mismatch', {'operation': summary, 'result': row.get('result'), 'error_code': row.get('error_code'), 'moved_to': moved,
+                                        'before': before, 'after': after})
+
+    def mismatch_swamp(self, name, instance, group, other, key):
+        """The same other writer beside a Swamp sync of the same restored copy. Swamp's phase reads the ref, then the Node pushes the
+        bundle into a fresh `/tmp/orbit-task-base-<id>`. A watcher in the copy moves origin/<default> to another commit once that
+        folder exists, before the bundle's fetch. Swamp's fetch then forces the ref (`+refs/heads/<default>:<ref>`): it overwrites the
+        other writer's value and succeeds, as main's Swamp path does (docs/cli/task/sync.mdx: only the engine refuses). The scratch is
+        cleared, and the copy's work and the sibling stay as they were."""
+        ref = f'refs/remotes/origin/{self.branch}'
+        guest, marker = f'/tmp/orbit-task-base-{instance}', f'/tmp/orbit-proof-moved-{instance}'
+        self.set_capability(False)
+        self.strip(instance)
+        require(not self.scratch(instance), f'copy {instance} holds a sync scratch before the Swamp mismatch')
+        self.container(instance, 'rm', '-f', marker)
+        before, other_before = self.state(instance), (self.state(other), self.resources(other))
+        moved = self.work(instance, 'rev-parse', 'HEAD~1')
+        watcher = ('while [ ! -d "$1" ]; do sleep 0.02; done; git update-ref "$2" "$3" && git rev-parse "$2" > "$4"')
+        self.container(instance, 'sh', '-c', 'setsid -f timeout 300 sh -c "$1" sh "$2" "$3" "$4" "$5" >/dev/null 2>&1 </dev/null',
+                       'sh', watcher, guest, ref, moved, marker)
+        operation = int(self.admitted('POST', f'tasks/{group}/sync', {}, key)['id'])
+        row = self.terminal(operation, seconds=400)
+        summary, after = self.operation(operation, 'swamp'), self.state(instance)
+        wrote = self.container(instance, 'sh', '-c', 'cat "$1" 2>/dev/null || :', 'sh', marker)
+        self.container(instance, 'rm', '-f', marker)
+        require(wrote == moved, f'Sync {operation}: the other writer did not move the ref before Swamp\'s import')
+        require(after['origin'] == self.tip == (row.get('result') or {}).get('default_commit') and not self.scratch(instance)
+                and {field: value for field, value in after.items() if field not in ('origin', 'holds_tip')}
+                == {field: value for field, value in before.items() if field not in ('origin', 'holds_tip')},
+                f'Sync {operation} did not overwrite the other writer\'s ref with the head and clear its scratch, as main\'s Swamp path does')
+        require(self.reachable(other) and (self.state(other), self.resources(other)) == other_before, f'Sync {operation} changed the sibling')
+        self.record(key + '-mismatch', {'operation': summary, 'status': row.get('status'), 'result': row.get('result'), 'error_code': row.get('error_code'),
+                                        'moved_to': moved, 'other_writer_wrote': wrote, 'before': before, 'after': after})
 
     def held_sync(self, group, key):
         failed = int(self.admitted('POST', f'tasks/{group}/sync', {}, key + '-held')['id'])
         self.terminal(failed, expect='failed', seconds=400)
         return failed
 
-    def sync(self, name, via, sibling, fault=None, key=None):
-        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-ref'))), 'invalid sync case')
+    def sync(self, name, via, sibling, fault=None, key=None, work=None):
+        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-ref', 'mismatch')) or (via, fault) == ('swamp', 'mismatch'))
+                and work in (None, 'rename', 'unmerged'), 'invalid sync case')
         key = key or name
         instance, group, other = self.clones[name]['instance'], self.groups[name], self.clones[sibling]['instance']
+        if fault == 'mismatch':
+            return (self.mismatch if via == 'engine' else self.mismatch_swamp)(name, instance, group, other, key)
+        if work is not None:
+            self.arrange(instance, work)
         advertised = self.set_capability(via == 'engine')
         self.strip(instance)
         if not self.syncs and fault is None:
@@ -1303,8 +1423,12 @@ class SyncLane(CloneLane):
         if via == 'engine':
             done = {step['name']: step for step in summary['steps'] if step['status'] == 'done'}
             journal = summary['journal']
-            require(set(SYNC_STEPS) <= set(done) and all(sum(item['record'] == 'open' and item['operation'] == f'{operation}:{step}' for item in journal) == 1
+            require(set(SYNC_STEPS) | {'sync'} <= set(done) and all(sum(item['record'] == 'open' and item['operation'] == f'{operation}:{step}' for item in journal) == 1
                                                          for step in SYNC_STEPS), f'Sync {operation} did not execute each step once on the Node')
+            cleared = {step: summary_step['status'] for summary_step in summary['steps'] for step in [summary_step['name']] if step.startswith('clear-')}
+            require(set(cleared.values()) == {'done'}, f'Sync {operation} did not clear its scratch: {cleared}')
+            sent = {item['action'] for item in journal}
+            require(sent <= SYNC_ACTIONS, f'Sync {operation} journaled actions outside the catalogue: {sorted(sent - SYNC_ACTIONS)}')
             if fault == 'receipt':
                 require(done['fetch']['sends'] == 2 and sum(item['record'] == 'seen' and item['operation'] == f'{operation}:fetch' for item in journal) >= 2,
                         f'Sync {operation} did not resend its fetch')
@@ -1319,7 +1443,7 @@ class SyncLane(CloneLane):
         signed, legacy = self.syncs[engine], self.syncs[swamp]
         comparison = {'engine_ms': signed['request_through_terminal_ms'], 'swamp_ms': legacy['request_through_terminal_ms'],
                       'swamp_production_median_ms': 24500, 'same_copy': signed['instance'] == legacy['instance'],
-                      'engine_steps_ms': {step['name']: step['done_ms'] - step['first_sent_ms'] for step in signed['operation']['steps'] if step['done_ms']},
+                      'engine_steps_ms': step_timings(signed['operation']['steps']),
                       'swamp_gateway_start_ms': legacy['operation'].get('dispatch_timing'),
                       'same_result': signed['result'] == legacy['result'],
                       'bundled_engine': signed['bundled'], 'both_imported': not signed['before']['holds_tip'] and not legacy['before']['holds_tip']}
@@ -1387,25 +1511,6 @@ class CancelLane(SyncLane):
 
     def at(self):
         return round((time.monotonic() - self.started_at) * 1000)
-
-    def setup(self, repository, branch):
-        self.new_images = []
-        try:
-            super().setup(repository, branch)
-        finally:
-            # The seed's launch may unpack its image into the pool: that cache is this run's, and goes after the seed (uninstall).
-            if self.start_counts is not None:
-                images = self.image_volumes()
-                self.new_images = [name for name in self.counts()['volumes'] if name not in self.start_counts['volumes'] and f'image:{name}' in images]
-
-    def image_volumes(self):
-        return {f'{row["type"]}:{row["name"]}' for row in parsed('incus volumes', self.incus('storage', 'volume', 'list', POOL, '--project', POOL, '--format=json'))
-                if row['type'] == 'image'}
-
-    def uninstall(self):
-        super().uninstall()
-        for name in getattr(self, 'new_images', []):
-            self.incus('storage', 'volume', 'delete', POOL, 'image/' + name, '--project', POOL)
 
     def cli(self, *args, form='json'):
         result = self.run.fleet.cli(list(args), timeout=600, form=form)

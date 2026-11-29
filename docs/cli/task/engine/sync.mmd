@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% tasks.sync of a task copy on the Gateway engine: the steps of task/sync.mmd (workflow operation-task-sync-copy, child task-copy-base) as executor primitives on the copy's Node. ADR 0267 and ADR 0271, implemented by TaskSyncEngineFlow: steps `fetch` (`instance.fetch_branch`), `sync` (`instance.sync_base`), `clear` and the failure step `clear_after_failure` (`instance.clear_base`). Runtime proof on a nested fleet is outstanding.
+  %% tasks.sync of a task copy on the Gateway engine: the steps of task/sync.mmd (workflow operation-task-sync-copy, child task-copy-base) as executor primitives on the copy's Node. ADR 0267 and ADR 0271, implemented by TaskSyncEngineFlow: `fetch` (`instance.fetch_branch`), then catalogue primitives composed in Gateway PHP (docs/reference/executor.md#primitives): `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`, on the Node or in the copy (`at`), with Gateway checks between them.
   %% Same contract as the Swamp run (docs/reference/tasks.md#bring-main-into-a-copy): fetch the default branch into the copy's Node mirror, import only the missing objects, move only refs/remotes/origin/<default>. Nothing is merged or rebased; the credential never enters the copy.
   %% status: draft
   %% command: task:sync
@@ -24,10 +24,11 @@ sequenceDiagram
   alt the engine admits the whole Operation
     %%> Admission, one decision per Operation (EngineKinds::routes):
     %%> - `tasks.sync` is in `ORBIT_ENGINE_KINDS`
-    %%> - the copy's Node reports `instance.fetch_branch`, `instance.sync_base` and `instance.clear_base` in `$KV.NODES`, and the feature `instance.fetch_seed`
+    %%> - the copy's Node reports `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read` in `$KV.NODES`, and the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only` (ORB-6468), `git.worktree.renames` and `git.worktree.counts_only`; an executor without them, such as the 0.44.0 pin, runs the whole sync on Swamp
     %%> - the copy, its runtime, its branch, its mirrors and its published and approved commits match the flow's shape and the group's own copy on that Node; a Project that reads with the Gateway's GitHub CLI login runs on Swamp
     %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
     %%> - eligible plan: a task copy (`copy` in the intent); a group without one keeps `tasks.no_workspace`
+    %%> - an intent the primitives cannot carry runs on Swamp: `remotes/origin/<default>` past 255 bytes, or more than 4,999 published commits
     Note over GW: Bind steps, take the lock<br/>commit, publish the start
     %%> - the copy's Instance lock commits with the step rows; a Swamp sync takes none; while the kind is enabled, a confirmed removal of the group's copy (`removing`, or a removal not ended) refuses the sync (`operation.target_busy`) before routing, so neither the engine nor the Swamp fallback starts it; an intent naming no copy of the group falls back as before; the step rows commit before the start event, from the pinned intent alone; an Operation never moves between engines after this
     %%> - the group stays fenced by its running Operation and the copy by the Instance lock: no removal or other writer of the copy starts until the sync ends
@@ -40,21 +41,41 @@ sequenceDiagram
     GH-->>N: Default head objects
     N-->>EN: Mirror head<br/>output: commit
     %%> `instance.fetch_branch` answers `commit: null` as success when origin lacks the branch (a create starts from the seed then); for a sync that is a failure: a null commit fails the Operation as `tasks.default_branch_missing`, and no old mirror head is ever imported
-    EN->>C: Import missing objects<br/>bundle · remote ref only
-    %%> Input: the non-null mirror head that the fetch receipt returned, pinned in the step input, so a resend imports the same commit even when origin moved
-    %%> On the Node: takes the copy's `origin/<default>` and `task-42` commits, keeps as prerequisites only those the mirror also holds (`cat-file -e`, as task-instance-workspace-phase.yml `Read which of the copy's commits the mirror holds`), pins `<head>` as `refs/orbit/task-base-<instance>` in the mirror, and bundles that ref excluding them; an unpublished `task-42` commit the mirror lacks is never a prerequisite
-    %%> In the copy: root makes the bundle folder fresh and owns it; as `agent`, `git fetch` of the bundle into the object store. The publish history reaches the step as a blob
-    alt the copy already holds the head
+    Note over EN: Check the head<br/>Gateway step head
+    %%> A null mirror head fails the Operation as `tasks.default_branch_missing`; no old mirror head is ever imported. The head the fetch receipt returned is pinned: a resend imports the same commit even when origin moved
+    EN->>C: Read the ref and HEAD<br/>history and work tree reads
+    %%> `read-ref`: `{"ref": "refs/remotes/origin/<default>"}` (null when absent; a symbolic ref refuses) and `{"holds": [head]}` in `/srv/workspace` as `agent`. `kept`: the counted read (`counts_only: true`, `renames: true`): HEAD's commit, its short branch name, whether the branch exists, the top folder, and the modified, untracked and stash counts, listing no path or branch. The Gateway trims the branch and top folder as main did
+    C-->>EN: Ref value and branches<br/>held · HEAD · refs/heads
+    Note over EN: Plan the import<br/>Gateway step plan
+    %%> HEAD must be on `task-42`, else the import's failure. `bundled` = the ref differs from the head and the copy lacks it; `changed` = the ref differs from the head. Every import step below runs only when bundled (EngineSkip), and the ref move only when changed
+    alt the copy lacks the head
+      EN->>N: Fresh scratch, pin head<br/>file.ensure · git.ref.ensure
+      %%> `/var/tmp/orbit-task-base-<instance>` removed and made `root:root 0700`. The pin `refs/orbit/task-base-<instance>` is read in the mirror, then set to the head from that value (`git.ref.ensure`, `expect`)
+      EN->>N: Bundle the pin<br/>git.bundle.ensure
+      %%> Excludes the copy's origin value and `task-42` commit; the primitive drops the ones the mirror lacks, so an unpublished commit is never a prerequisite. `base.bundle`, mode 0600, answers its digest
+      EN->>C: Fresh folder, push bundle<br/>account.read · file.ensure
+      %%> `account.read` of `agent` in the copy gives its gid. `/tmp/orbit-task-base-<instance>` removed and made `0:0 0755`; the bundle pushed from the Node file as `0:<agent gid> 0640`, checked by the bundle's digest
+      EN->>C: Import the objects<br/>git.fetch · bundle · no into
+      %%> As `agent`, objects only: no ref and no `FETCH_HEAD` is written, with the bundle's prerequisites verified first. A bundle without the pin, or another commit, fails the import (Gateway step `imported`)
+      C-->>EN: commit · changes
+      EN->>N: Drop the import's scratch<br/>file.ensure · git.ref.ensure
+      %%> `drop-*`, before the ref moves, as main cleared right after the bundle: the Node scratch, then `file.read` of `<mirror>/HEAD` (a mirror without it holds no pin, as main's `present` check had it), the pin read and then unpinned from the value it holds, `<mirror>.seeding` and the copy's bundle folder. A pin read that fails while the mirror is there stops the chain. A failure here names `Bring in the base`
+    else the copy already holds the head
       Note over C: No bundle to fetch<br/>the ref may still be stale
       %%> A copy can hold the pinned commit (an earlier interrupted sync, a merge into task-42) while `refs/remotes/origin/<default>` still names an older commit
     end
-    C->>C: Set only the remote ref<br/>update-ref, old value checked
-    %%> As `agent`: `git update-ref --no-deref refs/remotes/origin/<default> <head> <old>` with the value read before, refused first when the ref is symbolic, with or without a bundle; no other ref, HEAD, the index, the working tree or stashes is written
-    %%> A retry finds the ref already at the head and changes nothing; a ref that moved since the read refuses as `tasks.base_ref_mismatch` rather than overwriting it; any other update failure keeps the ordinary code and its diagnostic
-    C-->>EN: Refs and work state<br/>commits · behind_by · work
-    %%> The Gateway takes this receipt only when its evidence names the pinned head, the admitted branch and start, and a whole `work` read on that head. Read-back in the same primitive: `refs/remotes/origin/<default>` equals the pinned head, else `tasks.base_ref_mismatch`; HEAD and every local branch equal their values before the step; the branch commit, `git rev-list --count task-42..origin/<default>`, the copy's start and the `work` read (docs/reference/tasks.md#published-work-of-a-copy)
-    EN->>N: Clear the base scratch<br/>scratch · pin · bundle folder
-    %%> Two steps of one action: `clear` after the import, and `clear_after_failure` after a failed or cancelled fetch or import, as the engine runs no ordinary step after a failure. Each removes `/var/tmp/orbit-task-base-<instance>`, the mirror pin and the copy's bundle folder, and answers only when all three are gone; the import also clears right after its bundle. A later sync or the copy's destroy removes what an interruption left
+    EN->>C: Set only the remote ref<br/>git.ref.ensure · expect
+    %%> `move`, as `agent`: `refs/remotes/origin/<default>` to the head from the value `read-ref` answered, null requiring it absent (`update-ref --no-deref`). No other ref, HEAD, the index, the working tree or stashes is written
+    %%> Gateway step `moved` settles it from the move's own receipt: `git.ref_conflict` fails the sync as `tasks.base_ref_mismatch`; so does 0 changes on the first send, since the ref already held the head although it held another value at the read: another writer moved it. A resend that finds the ref at the head found its own write. Any other failure is the import's
+    EN->>C: Read base and work<br/>history and work tree reads
+    %%> `facts`: the ref (must hold the head, else `tasks.base_ref_mismatch`), the start held, `count` from the branch commit to the head (`behind_by`), the merge base, and the approved commit held. `kept-after`: HEAD's branch, its commit and the branch's existence as before, else the import's failure; the other local branches are not read, an accepted limit: no output depends on them
+    %%> `paths`: `common_paths` from the merge base to the branch commit against the head and every published commit (a blob; a commit the copy lacks is skipped), five names; `approved`: `is_ancestor` of the approved commit only when held, an optional read of its own, so its failure gives false and keeps every other fact. A ref that names nothing at `facts` fails the import
+    C-->>EN: answers · tree state
+    Note over EN: The base evidence<br/>Gateway step sync
+    %%> The same evidence `instance.sync_base` answered: `default_commit`, `branch_commit`, `behind_by`, `start`, `bundled`, `changed` and `work` {state, head, default_commit, empty, paths {count, names}, uncommitted, untracked, stashes, approved_held}; uncommitted and untracked are the tree read's `modified.count` and `untracked.count`
+    EN->>N: Clear the base scratch<br/>file.ensure · git.ref.ensure
+    %%> `clear-*` after the sync: the Node scratch, the pin (read first; a pin or mirror that is not there is not unpinned), the seed staging `<mirror>.seeding` and the copy's bundle folder, each removed and read back by its primitive
+    %%> `clear_after_failure-*` after a failed or cancelled step: the same four in the same order, the pin read before any unpin, after an early fetch failure or a cancel too
     N-->>EN: Scratch absent
     opt the receipt is lost
       EN->>C: Resend the same step<br/>fresh nonce · same step ID
@@ -65,7 +86,8 @@ sequenceDiagram
       %%> - the journal holds `done` for this Operation step, action and target: the executor answers the stored result with `repeat: true` and does not act again
       %%> - an order still `open` replays under the target lock first; an order that expired before the lock did nothing (`executor.order_expired`), is not journaled as a result, and the step is sent again
       %%> - a result goes back only once its `done` record is durable; content the executor could not read never settles a step
-      %%> - the Gateway takes only each step's own evidence: the mirror head, the base evidence or the cleanup; anything else fails the step as `engine.receipt_invalid`
+      %%> - the Gateway takes only each step's own evidence, the shape its primitive answers; anything else fails the step as `engine.receipt_invalid`. A read is fresh on every send
+      %%> - a step bound to `instance.sync_base` or `instance.clear_base` before the release is retired (Engine::retire): it fails as `instance.sync_base_failed` while pending or sent, and the sync ends as `tasks.sync_failed`
       C-->>EN: Stored result<br/>repeat: true
     end
     alt every step verified
@@ -74,6 +96,7 @@ sequenceDiagram
     else a step fails
       EN--xGW: Failed step<br/>error_code · redacted detail
       %%> - a deterministic refusal is a terminal receipt too; the journal keeps it and a resend repeats it
+      %%> - every failure but `tasks.default_branch_missing` and `tasks.base_ref_mismatch` projects as `tasks.sync_failed`, with failed step `Bring in the base` or, for a `clear*` step, `Discard the base scratch`. A copy whose repository configuration sets a key the git family refuses fails `git.repository_refused`, and so `tasks.sync_failed`, where main's `instance.sync_base` read it
       Note over GW: Mark the sync failed<br/>workspace unchanged
       %%> - a cancel sends no new step: it waits for the published order's receipt, clears the scratch and ends cancelled with no field and no error
       %%> - retry: the same command; a new Operation mints a new token, and an earlier fetch makes the next bundle smaller

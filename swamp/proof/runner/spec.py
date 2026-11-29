@@ -69,7 +69,7 @@ STEPS = {
     'update_compare': (('expect',), {'engine', 'swamp'}, set()),
     'sync_fixture': (('setup',), {'repository', 'branch'}, set()),
     'sync_copy': (('act',), {'name', 'sibling'}, set()),
-    'task_sync': (('act',), {'name', 'via', 'sibling'}, {'fault', 'key'}),
+    'task_sync': (('act',), {'name', 'via', 'sibling'}, {'fault', 'key', 'work'}),
     'sync_compare': (('expect',), {'engine', 'swamp'}, set()),
     'cancel_fixture': (('setup',), {'repository', 'branch'}, set()),
     'cancel_copy': (('act',), {'name'}, set()),

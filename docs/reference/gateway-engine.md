@@ -44,7 +44,7 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `instance.fleet` (engine-only; follows `instance.create`) | `fleet_ready` | `instance.fleet_ready` |
 | `instance.complete` (follows `instance.create`) | zero steps (when nothing remains on the Node) | none |
 | `instance.finalize` (engine-only; follows `instance.create`) | `fetch` (on branch switch), `names` | `instance.fetch_branch`, `instance.names` |
-| `tasks.sync` (task copies) | `fetch`, `sync`, `clear`, `clear_after_failure` | `instance.fetch_branch`, `instance.sync_base`, `instance.clear_base` |
+| `tasks.sync` (task copies) | `fetch`, the import and work reads, `move`, `clear-*`, `clear_after_failure-*` | `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure`, `account.read` |
 
 ### route.create
 
@@ -322,14 +322,59 @@ While the run holds its lock, any admission for that Schedule, a create's reserv
 
 ### tasks.sync
 
-The engine runs `task:sync` of a [task copy](/reference/tasks#bring-main-into-a-copy) (an intent with `copy`) as the chart `docs/cli/task/engine/sync.mmd` draws it. The copy's Node must report `instance.fetch_branch`, `instance.sync_base` and `instance.clear_base`, and the feature `instance.fetch_seed`. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
+The engine runs `task:sync` of a [task copy](/reference/tasks#bring-main-into-a-copy) (an intent with `copy`) as the chart `docs/cli/task/engine/sync.mmd` draws it. After `instance.fetch_branch` it composes [catalogue primitives](/reference/executor#primitives) alone, on the Node or in the copy (`at`, user `agent`).
+
+The copy's Node must report these actions: `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`. It must also report the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only`, `git.worktree.renames` and `git.worktree.counts_only`. An executor without one of the git features, such as the 0.44.0 pin, runs the whole sync on Swamp. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
 
 | Step | After | What it does |
 | --- | --- | --- |
 | `fetch` | | `instance.fetch_branch` with the default branch into the copy's mirror, with the read token minted at routing. |
-| `sync` | `fetch` | `instance.sync_base` with the head the fetch receipt returned, pinned in the step input. |
-| `clear` | `sync` | `instance.clear_base` removes the Node scratch and the copy's bundle folder. |
-| `clear_after_failure` | | The same cleanup as a failure step, after a failed `fetch` or `sync`, as the Swamp cleanup job runs after either. |
+| `head` | `fetch` | Gateway: the head the fetch receipt returned, or `tasks.default_branch_missing`. |
+| `read-ref`, `kept` | `head` | `git.history.read` of `refs/remotes/origin/<default>` and whether the copy holds the head. The counted `git.worktree.read` of the copy (below). |
+| `plan` | both | Gateway: the copy's top folder, branch and commit as main checked them (below), the origin value, `bundled` and `changed`. |
+| `scratch-absent`, `scratch`, `pin-read`, `pin`, `bundle` | `plan` | On the Node, only when `bundled`: a fresh 0700 scratch folder, the pin `refs/orbit/task-base-<instance>` set from its read value, and the bundle of the pin without the copy's origin and branch commits. |
+| `gid`, `guest-absent`, `guest`, `push`, `import` | `plan`, `bundle` | In the copy, only when `bundled`: the agent gid, a fresh `0:0 0755` bundle folder, the bundle pushed as `0:<gid> 0640`, and its objects fetched as `agent` without a ref. |
+| `imported` | `import` | Gateway: the bundle brought the head. |
+| `drop-*` | `imported` | Only when `bundled`: the Node scratch, the pin (read first), `<mirror>.seeding` and the copy's bundle folder removed before the ref moves, as main cleared them right after the bundle. A failure names `Bring in the base`. |
+| `move` | `drop-guest` | `git.ref.ensure` of the remote ref to the head from the value read, only when `changed`. |
+| `moved` | `move` | Gateway: the move's own receipt settles another writer (below). |
+| `facts`, `kept-after` | `moved` | The ref, the start, `behind_by`, the merge base and the approved commit held. HEAD's branch, its commit and the branch's existence again. |
+| `base` | `facts` | Gateway: the ref holds the head; a ref that names nothing fails the import, as main's `rev-parse --verify` did. |
+| `approved`, `paths` | `base` | `is_ancestor` of the approved commit, only when held, as an optional read: its failure answers `approved_held: false` and keeps every other fact. `common_paths` against the head and the published commits. |
+| `sync` | `paths`, `kept-after`, `approved` | Gateway: the base evidence, exactly as `instance.sync_base` answered it. |
+| `clear-*` | `sync` | The same four as `drop-*`, again, after the sync. |
+| `clear_after_failure-*` | | The same four as failure steps, in the same order, after a failed or cancelled step, as the Swamp cleanup job runs. The pin is always read before an unpin. |
+
+The same errors keep main's codes:
+
+- `git.ref_conflict` on `move` fails as `tasks.base_ref_mismatch`.
+- A `move` whose first send answers 0 changes fails the same way. The ref held another value at the read, so another writer put the head there.
+- A resend of `move` that finds the ref at the head succeeds. It found this move's own write, whose `done` was lost.
+- A first receipt delayed past a resend is read the same way, an accepted limit of a rare interleaving. The ref still holds the head the sync wanted.
+- A ref that does not hold the head after the move fails as `tasks.base_ref_mismatch` too.
+- Every other failure, a primitive's code or a Gateway check (`instance.sync_base_failed`), projects as `tasks.sync_failed`. The failed step is `Bring in the base`, or `Discard the base scratch` for a `clear*` step.
+
+`kept` and `kept-after` send `renames` and `counts_only`. The answer holds HEAD's commit, its short branch name, whether that branch exists, the top folder and the counts. It lists no path or other branch, so no name main took refuses it.
+
+`plan` trims the top folder and the branch of Unicode white space, as main's `str::trim` did. They must be `/srv/workspace` and the task branch. A tag of the branch's name makes Git answer `heads/<branch>`, which fails as on main. HEAD must name a commit.
+
+Main also compared every local branch before and after the import, only for its failure `HEAD or a local branch moved during the import`. The counted read lists no `refs/heads/`, and the full read refuses names main took. So the sync compares HEAD, its branch, the branch's existence and the head commit before and after, and no other branch. This is an accepted limit: a concurrent writer that moves another local branch during the sync is not detected, and no sync output depends on another branch.
+
+A Gateway check that refuses records main's public detail and `stderr_recorded`, such as `the origin has no default branch`. A Git, file or account primitive's failure carries its code and no diagnostic, so its detail is the generic sentence. The code and the failed step match main's.
+
+Every cleanup chain reads `<mirror>/HEAD` with `file.read` first, as main's `present(<mirror>/HEAD)` did. A mirror without `HEAD`, as a failed fetch can leave, holds no pin: the pin is not read, and the seed's staging and the copy's folder still go. A pin read that fails while the mirror is there stops the chain, as main's read failure did.
+
+The counted read refuses some copies that main read: an active split index or a stale `sharedindex.*` file, `HEAD` on a chain of symbolic refs, and a symbolic `refs/stash`. Copies never enable a split index, and the other states are rare. Such a sync fails as `tasks.sync_failed` at main's step. This is an accepted limit, of the same class as the counted read's refusal of a symbolic `HEAD` branch.
+
+A work-tree-only rename or copy (`git add -N`) counts as the full read counts it, so `uncommitted` can differ from main's by one: 1 against 2, or 2 against 3. Neither turns a zero count into a nonzero one or back, so `work.state` and `empty` are unchanged. This is the accepted difference of `renames` (#4312).
+
+On the base-ref mismatch the two paths differ by design: the engine's compare-and-swap refuses as `tasks.base_ref_mismatch` and keeps the other writer's ref, as `instance.sync_base` did, while Swamp's phase force-fetches the ref and overwrites it (`docs/cli/task/sync.mdx`). The sync proof runs both on the same restored copy.
+
+Admission sends a sync to Swamp whole when the intent holds what the primitives cannot carry: `remotes/origin/<default>` longer than the git family's 255-byte ref, or more than 4,999 published commits beside the head for `common_paths`. A task copy's workspace is the full clone at `/srv/workspace`, never a linked work tree, so the git family's own-folder check fits it.
+
+A copy whose repository configuration sets a key that the git family refuses now fails with `git.repository_refused`, which projects as `tasks.sync_failed`. `instance.sync_base` honoured such a key. This is a known behaviour difference. Today's live copies set only `core.*`, `receive.denynonfastforwards` and `extensions.worktreeconfig`, so it affects none of them.
+
+The cutover follows `Engine::retire` (`TaskSyncEngineFlow::RetiredActions`). A step bound to `instance.sync_base` or `instance.clear_base` before the release fails as `instance.sync_base_failed` while it is pending or sent. The sync then ends as `tasks.sync_failed`, and the operator syncs again.
 
 Routing decides admission once: the Node's features, the copy's saved runtime, the repository, the default's mirror and the credential mode. Then it mints the token and keeps it encrypted in the Gateway cache for the journal's replay window or until the Operation ends. The bound steps and every order, resend and cleanup come from the pinned intent alone, so a resend sends the same blob to the copy's Node only; no copy step names it.
 
@@ -337,15 +382,15 @@ A missing copy mirror is made from the default's mirror, and refused without one
 
 The seed checks the default's mirror before it changes anything, replaces only an empty folder in the mirror's place, and leaves a folder that holds anything else untouched.
 
-If the Gateway cache loses the credential before the first `fetch` order is published, the run mints it again with the admitted access mode and uploads it with that order; after publication, a resend names the kept digest. The publish history reaches `sync` as a blob. Because the head is pinned, a resend imports the same commit even when origin moved. A null head fails as `tasks.default_branch_missing`. When the remote ref moved since its read, the import fails as `tasks.base_ref_mismatch` and leaves the ref as it is.
+If the Gateway cache loses the credential before the first `fetch` order is published, the run mints it again with the admitted access mode and uploads it with that order; after publication, a resend names the kept digest. The publish history reaches `paths` as a blob. Because the head is pinned, a resend imports the same commit even when origin moved. A null head fails as `tasks.default_branch_missing`. When the remote ref moved since its read, the sync fails as `tasks.base_ref_mismatch` and leaves the ref as it is.
 
 Like `instance.destroy`, the kind is receipt-bound. The sync takes the copy's Instance lock when it binds its steps, so no removal of the copy is admitted beside it; the running Operation fences the group. A sync on Swamp takes no Instance lock, as before.
 
 While the kind is enabled, a sync whose copy's removal was admitted first is refused with `operation.target_busy` before routing, so neither the engine nor the Swamp fallback starts it, so one copy never has two writers. No budget fails a sent step, and no expiry ends the Operation. A lost receipt is resent under the same step ID within the journal's replay window, so the group stays fenced until each step's terminal receipt.
 
-Each step settles only by its own evidence (the mirror head, the base evidence or the cleanup); other output fails it as `engine.receipt_invalid`. An order the signer refuses fails its step as `engine.order_invalid` instead of waiting.
+Each step settles only by its own evidence, the shape its primitive answers; other output fails it as `engine.receipt_invalid`. An order the signer refuses fails its step as `engine.order_invalid` instead of waiting.
 
-A cancel sends no new step. It waits for each published order's receipt, then runs `clear_after_failure` and ends cancelled with no field and no error, as a cancelled Swamp run does. `TaskSyncProjection` records the `sync` receipt's evidence as the same result a Swamp run records; a failed step names `Bring in the base` or `Discard the base scratch` with `tasks.sync_failed`, or the import's own refusal code.
+A cancel sends no new step. It waits for each published order's receipt, then runs `clear_after_failure-*` and ends cancelled with no field and no error, as a cancelled Swamp run does. `TaskSyncProjection` records the `sync` step's evidence as the same result a Swamp run records; a failed step names `Bring in the base` or `Discard the base scratch` with `tasks.sync_failed`, or the import's own refusal code.
 
 ### instance.fleet
 
@@ -381,6 +426,8 @@ If the Gateway cannot read the bucket (for example during a `nats-server` restar
 - A sent step past its budget fails with `engine.step_budget_exceeded`.
 - The Operation fails as soon as any step fails, and succeeds once all steps finish.
 - A cancel request ends the Operation at the next transition, except after all steps finish.
+
+A dependency on an optional step is met once that step ends, done or failed. A failure step waits while a failure step it names still runs, and is skipped once any step it names cannot be done.
 
 Orders publish after the transaction commits. For each dispatched step, the engine schedules its deadline first and then publishes the order. An unbuildable order or one exceeding 4 KB fails with `engine.order_invalid`. A publish error resets the step to pending and negatively acknowledges the event for retry after one second.
 
