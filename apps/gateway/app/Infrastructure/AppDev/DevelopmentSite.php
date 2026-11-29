@@ -64,6 +64,8 @@ final readonly class DevelopmentSite
          */
         public ?string $asleepMarker = null,
         public ?int $productionInstanceId = null,
+        /** An undeployed production clone answers the fixed unavailable response and serves no checkout file. */
+        public bool $undeployed = false,
     ) {}
 
     public function withWebSocket(string $key, string $websocketAppId): self
