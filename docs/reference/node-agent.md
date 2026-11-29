@@ -23,7 +23,7 @@ The agent binary also serves signed executor orders in a separate service mode. 
 - **Command mode (`orbit-agent command <name>`):** Runs one typed Node action over pinned SSH (or locally on the Gateway Node) and exits.
 - **Service entry points (`orbit-agent service <name>`):** Fixed systemd helpers such as `schedules-run <uuid>` and `schedules-complete <uuid>` ([Schedules](/reference/schedules#node-timers)).
 
-Recent agent versions changed the executor as follows.
+Recent agent versions changed the executor as follows. This tree builds agent `0.53.0` before the pin moves.
 
 - **Process restart:** Agent `0.33.0` adds `process.read_instance` and `process.restart`, the signed Process restart. ADR 0271 row 5 deletes them with `process.ensure_state` and `schedule.ensure_timer` ([the process family](/reference/executor#the-process-family)).
 - **Route update:** Agent `0.34.0` keeps the Gateway's Route update fenced until `tls.ensure_csr` and `route.publish_site` return, and `route.publish_site` reads its installed Caddyfile back ([route.update](/reference/gateway-engine#routeupdate)).
@@ -67,6 +67,8 @@ Agent 0.51.0 adds incus, git and discard inputs and removes the old Process and 
 - **Removed in 0.51.0:** Agent `0.51.0` deletes `process.ensure_state`, `process.read_instance`, `process.restart` and `schedule.ensure_timer`. The `process` family stays known, so family gates are unchanged.
 
 Agent `0.52.0` adds `content` to `file.read`: a byte range of the file (1 to 32768 bytes) with the whole file's `sha256` and `size`. The agent reports `file.read_content` with the host family, so family gates are unchanged.
+
+Agent `0.53.0` gives `ufw.ensure_rule` a full tuple owned by its exact comment (feature `ufw.ensure_rule_tuple`) and a receipt fence (feature `ufw.ensure_rule_fenced`), and adds the read-only `ufw.rule.list`. Both are in the known firewall family, so family gates are unchanged.
 
 Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.ensure` to the [incus family](/reference/executor#the-incus-family) on app-dev. They speak the Incus API over its socket.
 
