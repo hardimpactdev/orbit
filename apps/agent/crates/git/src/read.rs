@@ -253,9 +253,11 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         // Porcelain v1's order, which main reads: every tracked path sorted by its raw bytes, a conflict among the rest.
         modified.sort_by(|left, right| left.0.cmp(right.0));
     }
+    // Branches first, then stashes, as before the options: a failure of either answers as it did.
+    let heads = heads(system, &tree, decoding)?;
     let mut stashes = stashes(system, &tree)?;
     stashes.retain(|stash| !stashes_except.contains(&stash.commit));
-    let (heads, stashes) = shaped(heads(system, &tree, decoding)?, stashes, &input)?;
+    let (heads, stashes) = shaped(heads, stashes, &input)?;
     let (ahead, behind) = match (against, &head) {
         (Some(against), Some(_)) => counts(system, &tree, against)?,
         _ => (None, None),

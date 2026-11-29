@@ -6285,3 +6285,39 @@ fn lossy_names_refuses_a_non_utf8_symbolic_head_branch_existing_or_dangling() {
     assert_eq!(read["branch"], "unborn-\u{fffd}");
     assert_eq!(read["head"], json!(null));
 }
+
+#[test]
+fn without_the_options_branches_are_read_before_stashes_as_before() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    raw_git(
+        &tree,
+        &[
+            os(b"update-ref"),
+            os(b"refs/heads/raw-\xff"),
+            os(first.as_bytes()),
+        ],
+    );
+    raw_git(
+        &tree,
+        &[
+            os(b"symbolic-ref"),
+            os(b"refs/stash"),
+            os(b"refs/heads/raw-\xff"),
+        ],
+    );
+    // The branch name fails first, as the read without options always answered; the symbolic stash is never reached.
+    let failure = worktree_read(&s.system, &json!({"worktree": tree})).expect_err("refused");
+    assert_eq!(
+        (failure.code, failure.detail.as_str()),
+        ("git.read_failed", "a branch name is not UTF-8")
+    );
+    // With `lossy_names` the branch reads, and the symbolic stash refuses.
+    assert_eq!(
+        code(worktree_read(
+            &s.system,
+            &json!({"worktree": tree, "lossy_names": true})
+        )),
+        "git.ref_symbolic"
+    );
+}
