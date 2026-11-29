@@ -9,17 +9,17 @@ import clone_lifecycle  # noqa: E402
 from process_control import ProcessLane, ProductionLane  # noqa: E402
 from process_restart import RestartLane  # noqa: E402
 
-# Recorded on the nested app-dev and app-prod (ORB-6463 proof): the advertisement with `host` and `process` on, then with `docker` too.
+# Recorded on the nested app-dev and app-prod (ORB-6463 proof): the advertisement with `host` and `process` on, then with `docker` too,
+# less the process family's actions ADR 0271 row 5 deleted, and with the host family's unit read.
 HOST_PROCESS = {'version': '0.1.0', 'actions': [
     'account.ensure', 'account.read', 'ca.trust.ensure', 'config.apply', 'conn.pairing.issue', 'conn.project.ensure', 'conn.session.issue',
     'discard', 'dotenv.ensure', 'file.ensure', 'file.line.ensure', 'file.read', 'hostname.ensure', 'http.probe', 'json.ensure',
-    'posix.acl.ensure', 'process.ensure_state', 'process.read_instance', 'process.restart', 'proof.noop', 'schedule.ensure_timer', 'sleep',
-    'systemd.unit.ensure', 'systemd.unit.restart', 'systemd.unit.signal', 'wake'],
+    'posix.acl.ensure', 'proof.noop', 'sleep', 'systemd.unit.ensure', 'systemd.unit.read', 'systemd.unit.restart', 'systemd.unit.signal', 'wake'],
     'features': ['posix.acl.tree', 'posix.acl.tree_options', 'systemd.unit.strict', 'systemd.unit.strict_parity']}
 WITH_DOCKER = {**HOST_PROCESS, 'actions': sorted([*HOST_PROCESS['actions'], 'docker.container.ensure', 'docker.container.restart']),
                'features': [*HOST_PROCESS['features'], 'docker.container.parity']}
 # With `host`, `process` and `docker` on: the restart reads, their replay (ORB-6483) and the restart parity inputs (ORB-6474, ORB-6476).
-RESTART = {**WITH_DOCKER, 'actions': sorted([*WITH_DOCKER['actions'], 'docker.container.read', 'systemd.unit.read']),
+RESTART = {**WITH_DOCKER, 'actions': sorted([*WITH_DOCKER['actions'], 'docker.container.read']),
            'features': [*WITH_DOCKER['features'], 'docker.container.read_replay', 'docker.container.restart_parity', 'systemd.unit.read_replay',
                         'systemd.unit.restart_parity']}
 
@@ -65,6 +65,12 @@ class ProcessLaneFeaturesTest(unittest.TestCase):
         without = {**WITH_DOCKER, 'features': HOST_PROCESS['features']}
         with self.assertRaisesRegex(clone_lifecycle.ProofFailure, 'docker.container.parity'):
             lane(ProcessLane, without).set_capability(True)
+
+    def test_an_executor_that_still_reports_a_deleted_process_action_fails_the_lane(self):
+        for kind, advertisement in ((ProcessLane, WITH_DOCKER), (RestartLane, RESTART)):
+            for deleted in ProcessLane.DELETED:
+                with self.subTest(lane=kind.__name__, deleted=deleted), self.assertRaisesRegex(clone_lifecycle.ProofFailure, deleted):
+                    lane(kind, {**advertisement, 'actions': sorted([*advertisement['actions'], deleted])}).set_capability(True)
 
     def test_turning_the_families_off_needs_no_feature(self):
         off = {**HOST_PROCESS, 'actions': ['proof.noop', 'sleep', 'wake'], 'features': []}

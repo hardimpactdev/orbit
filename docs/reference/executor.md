@@ -2,7 +2,7 @@
 title: "Executor"
 description: "How orbit-executor verifies callers and signed orders, maintains its journal, connects to the machine bus, handles signed container sleep and wake, and rolls out across Nodes."
 covers:
-  - apps/agent/{crates/executor-core/**,crates/executor/**,crates/instance/**,crates/process/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-destroy,executor-instance-work-read,executor-process-ensure-state,executor-process-read-instance,executor-process-restart,executor-process-restart-output,executor-schedule-ensure-timer}.json}
+  - apps/agent/{crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-destroy,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
   - bin/check-executor-actions
@@ -229,10 +229,6 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `sleep`, `wake`, `discard` | `power` | Signed container freeze, memory restore/unfreeze, and plan cleanup |
 | `ufw.ensure_rule` | `firewall` | Idempotent UFW rule add/remove with post-change table verification |
 | `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
-| `process.ensure_state` | `process` | Converges one Process to running or stopped and its boot policy, then reads it back (see [the process family](#the-process-family)) |
-| `process.read_instance` | `process` | Reads the run a restart replaces: a unit's `InvocationID` or a container's ID and `State.StartedAt`; changes nothing |
-| `process.restart` | `process` | Restarts one Process at most once per order, only while it still runs the pinned run, then reads a new run back (see [the process family](#the-process-family)) |
-| `schedule.ensure_timer` | `process` | Enables and starts a Schedule's own Node timer, then reads back `UnitFileState`, `ActiveState` and the next elapse |
 
 The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action: a Route's files and a VPN Node's private DNS records and catalog are placed by the host family's primitives, which the Gateway composes. `route.publish_site`, `route.withdraw_site` and `dns.publish_records` were deleted; an Operation bound before that release fails a step that still names one with its chart step's code (`Engine::retire`).
 
@@ -1146,31 +1142,9 @@ When `instance.t3` receives `pairing` (`{label, scopes}`) on an executor adverti
 
 ### The process family
 
-The `process` family (`crates/process`) predates the catalogue. A unit's start and stop and the Node timer of [`schedule.enable`](/reference/gateway-engine#scheduleenable) compose the strict `systemd.unit.ensure` instead, and a container's start and stop the parity `docker.container.ensure`. A [restart](/reference/gateway-engine#processrestart) composes `systemd.unit.read` and the parity `systemd.unit.restart` for a unit, and `docker.container.read` and the parity `docker.container.restart` for a container. A new admission sends no action of this family; only a step bound with one before the release still sends it, until it ends.
+The `process` family holds no action. Its four actions, `process.ensure_state`, `process.read_instance`, `process.restart` and `schedule.ensure_timer`, predated the catalogue and are deleted (ADR 0271 row 5). A unit's start and stop and the Node timer of [`schedule.enable`](/reference/gateway-engine#scheduleenable) compose the strict `systemd.unit.ensure`, and a container's start and stop the parity `docker.container.ensure`. A [restart](/reference/gateway-engine#processrestart) composes `systemd.unit.read` and the parity `systemd.unit.restart` for a unit, and `docker.container.read` and the parity `docker.container.restart` for a container. A step an Operation bound to a deleted action fails at `Engine::retire` with a code that action gave, so its public failure reads as before.
 
-App-dev enables it from agent 0.31.0 (`NodeExecutorInput::FamilySince`); its restart actions come with agent 0.33.0, and the Gateway routes a restart only to a Node that reports them. App-prod does not enable the family yet. Its actions target a part of the Node (`<node>:process-<id>`, `<node>:schedule-<uuid>`), so two orders for one Process or Schedule run one at a time. Every name is checked against the Process or Schedule it belongs to, and every command is a fixed argv. Each change runs only when the read state differs, so a repeat reports `applied` with 0 changes.
-
-| Shape | Change | Read-back |
-| --- | --- | --- |
-| Host systemd unit | `systemctl enable` or `disable`, then `start` or `stop` | `LoadState=loaded`, `ActiveState` `active` or `inactive` exactly, and the admitted `UnitFileState` (`disabled` for a stop and for an on-demand start) |
-| Host Docker container | `docker container start` or `stop`, by the exact saved name | `State.Status` `running` or `exited` exactly (`created` fails) and the admitted image; an inspect answer for another name fails |
-| Schedule Node timer | `systemctl enable`, then `start`, of `orbit-schedule-<uuid>.timer` only | `LoadState=loaded`, `UnitFileState=enabled`, `ActiveState=active`; the receipt's `output` carries them with `NextElapseUSecRealtime` |
-
-A restart is not a desired state, so the family binds it to its order. `process.read_instance` answers the run in place as `{"instance": …}`: a unit's `InvocationID`, a random ID systemd gives each run and that is empty while the unit is stopped, or a container's `<ID>@<State.StartedAt>`. The Gateway pins that answer into the `process.restart` order, so every send of the step carries the same run. The restart first applies the unit's boot policy, as Swamp's `Set boot policy` does on every run. Then it reads the run again, so a run that changed meanwhile is left alone:
-
-| On the Node | What `process.restart` does | `restarted` |
-| --- | --- | --- |
-| The pinned run, and no attempt for this order | Syncs an attempt file for the order (`/var/lib/orbit/executor/process-restart/<operation>-<step>`), then runs `systemctl restart` or `docker container restart` | `now` |
-| Another run, and no attempt | Nothing: the run it would replace already ended | `already` |
-| An attempt for this order | Never restarts again: it waits up to 30 s for a new run, else fails `process.restart_unresolved` | `recovered` |
-
-The read-back keeps identity and readiness apart. It reads up to 30 times, 1 s apart, while the pinned run is still in place, no run has started yet (an empty InvocationID), or the new run is still changing state, and never restarts while it waits. A verified run is a run other than the pinned one, and a unit loaded, `active` and at its admitted boot policy, or a container `running` with its admitted image. Otherwise the step fails `process.state_mismatch`, `process.restart_unverified`, or `process.restart_unresolved` after an earlier attempt.
-
-The attempt file stays after the result, so the order stays spent across a crash or a reboot before its `done` record is durable. Files older than two days are pruned only after the executor's startup recovery has finished every open order, so an attempt stays while its order is recoverable, however long the outage. A resend whose `done` record exists gets the journal's stored result, as for every fenced action.
-
-Each phase has its own code: `process.boot_failed` for the boot policy, `process.apply_failed` for the read before the restart and the restart, `process.read_failed` for a read after it. The output is a JSON object with `instance` and `restarted`, in key order (`contract/fixtures/executor-process-restart-output.json`).
-
-A unit in an Instance container is not covered: Swamp first moves the container's app account with a script, which no fixed argv reproduces, so the Gateway keeps that shape on Swamp. A property `systemctl show` leaves out never counts as its value. Each failure code names its phase: the change (`process.apply_failed`, `process.unit_missing`, `process.container_missing`), a stop's plain `systemctl stop` after it (`process.unit_stop_failed`), the read-back read (`process.read_failed`, `schedule.read_failed`) or a read of another state (`process.state_mismatch`, `schedule.state_mismatch`); the Gateway keeps these step codes beside the public `operation.native_failed` a Swamp run records.
+App-dev still enables the family (`NodeExecutorInput::RoleFamilies`), as vpn enables `dns`, so every executor keeps the name: one that did not would refuse to start on an enabled file that names it. The Gateway release that stops sending the four actions goes first; the agent pin that deletes them follows it.
 
 ### Signed reads
 
@@ -1188,7 +1162,7 @@ The calls, their environment and their overrides are exactly the SSH reader's, s
 
 `systemd.unit.read` and `docker.container.read` take an optional `"replay": "first"`. Only that string opts in: `null`, `{"first": null}`, a list or any other value fails `host.input_invalid` or `docker.input_invalid` before any call, and `Action::replay` reads the order by the same rule. An executor with the host family reports the `systemd.unit.read_replay` feature, and one with the docker family `docker.container.read_replay`. Agent `0.47.0` refuses the field, so the Gateway sends it only to a Node that reports the feature. The read runs the same calls and answers the same.
 
-With it, the order is journaled as `process.read_instance` is (`Action::replay` answers `Replay::First`): a `seen` record, an `open` record, and a `done` record that holds the first answer under the order's Operation, action and target, whether that answer is a run or a failure.
+With it, the order is journaled as the deleted `process.read_instance` was (`Action::replay` answers `Replay::First`): a `seen` record, an `open` record, and a `done` record that holds the first answer under the order's Operation, action and target, whether that answer is a run or a failure.
 
 The answer goes back only once its `done` record is written and synced to disk, so a power loss never drops an answer that went out. When that record cannot be written, the order is refused `journal_write_failed` and no answer is kept. Only a read that ran is a first answer. An order can expire before it runs, while it waits for the target lock or because a crash left only its `seen` record. That expiry settles nothing, and a fresh order for the step reads.
 
