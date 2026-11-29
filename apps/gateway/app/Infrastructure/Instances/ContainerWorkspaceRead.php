@@ -494,7 +494,7 @@ final readonly class ContainerWorkspaceRead
         $inherited = [];
         if ($total <= self::HeldCommits) {
             $lost = $this->lost($instance, $copy, $not, $deadline);
-            if ($defaultHeads !== null && $defaultHeads !== [] && $default !== null) {
+            if ($defaultHeads !== null && $defaultHeads !== [] && $default !== null && count($lost) <= self::HeldCommits) {
                 $inherited = $this->held($instance, $default, $lost, $defaultHeads, $deadline);
             }
             $kept = array_flip(array_diff($lost, $inherited));
@@ -652,7 +652,8 @@ final readonly class ContainerWorkspaceRead
             array_push($lost, ...$commits);
             $more = is_array($page) && ($page['truncated'] ?? false) === true && is_int($page['next_skip'] ?? null) && $page['next_skip'] > $skip;
             $skip = $more ? $page['next_skip'] : $skip;
-        } while ($more);
+            // Main runs no reach test above 5,000 lost commits, so no more of them are read (G9: the list moved between pages).
+        } while ($more && count($lost) <= self::HeldCommits);
 
         return array_values(array_unique($lost));
     }

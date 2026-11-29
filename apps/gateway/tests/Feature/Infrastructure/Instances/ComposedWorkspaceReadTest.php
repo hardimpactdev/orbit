@@ -155,7 +155,7 @@ function composedSsh(): void
  * @param  list<string>  $actions
  * @param  list<string>  $features
  */
-function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActions, array $features = ContainerWorkspaceRead::ComposedFeatures, int $page = 1000): object
+function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActions, array $features = ContainerWorkspaceRead::ComposedFeatures, int $page = 5000): object
 {
     $pair = sodium_crypto_sign_keypair();
     config(['orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey($pair))]);
@@ -238,6 +238,25 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
         {
             $process = new LocalProcess(['git', '-c', 'core.hooksPath=/dev/null', '--no-optional-locks', '-C', $repository, ...$arguments],
                 env: ['PATH' => '/usr/bin:/bin', 'HOME' => '/nonexistent', 'LC_ALL' => 'C', 'GIT_CONFIG_NOSYSTEM' => '1', 'GIT_CONFIG_GLOBAL' => '/dev/null']);
+            $process->setTimeout(120);
+            $process->run();
+
+            return [(int) $process->getExitCode(), $process->getOutput()];
+        }
+
+        /**
+         * `git rev-list` with its revisions on standard input, one a line, as long lists read there in a fraction of the time
+         * their argument list takes: the stand-in's speed only, the same list.
+         *
+         * @param  list<string>  $options
+         * @param  list<string>  $revisions
+         * @return array{int, string}
+         */
+        private function revList(string $repository, array $options, array $revisions): array
+        {
+            $process = new LocalProcess(['git', '-c', 'core.hooksPath=/dev/null', '--no-optional-locks', '-C', $repository, 'rev-list', ...$options, '--stdin'],
+                env: ['PATH' => '/usr/bin:/bin', 'HOME' => '/nonexistent', 'LC_ALL' => 'C', 'GIT_CONFIG_NOSYSTEM' => '1', 'GIT_CONFIG_GLOBAL' => '/dev/null']);
+            $process->setInput(implode("\n", $revisions)."\n");
             $process->setTimeout(120);
             $process->run();
 
@@ -388,11 +407,10 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             expect($set['not_remotes'])->toBeTrue()->and($set['ignore_missing'])->toBeTrue();
             $this->sets($set);
             $width = $this->width($repository);
-            $arguments = ['rev-list', '--ignore-missing', ...(in_array('heads', $set['tips_refs'] ?? [], true) ? ['--branches'] : []),
-                '--not', '--remotes', '--not', '--end-of-options', ...$this->list($set['tips'], width: $width),
-                ...array_map(static fn (string $not): string => '^'.$not, $this->list($set['not'] ?? [], width: $width)), '--'];
+            $options = ['--ignore-missing', ...(in_array('heads', $set['tips_refs'] ?? [], true) ? ['--branches'] : []), '--not', '--remotes', '--not'];
+            $revisions = [...$this->list($set['tips'], width: $width), ...array_map(static fn (string $not): string => '^'.$not, $this->list($set['not'] ?? [], width: $width))];
             $minus = $this->list($set['minus'] ?? [], width: $width);
-            [$code, $listed] = $this->git($repository, ...$arguments);
+            [$code, $listed] = $this->revList($repository, $options, $revisions);
             if ($code !== 0) {
                 throw new RuntimeException('git.read_failed');
             }
@@ -400,19 +418,50 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             return count(array_diff(array_filter(explode("\n", $listed)), $minus));
         }
 
-        /** @return array{commits: list<string>, truncated: bool, next_skip: int} */
+        /**
+         * `reachable` as #4349 answers it (docs/reference/executor.md#paging-reachable): `tips` and `not` required, at most 5,000
+         * together; full-width ids only in the set form (a blob or a tip kind); empty `tips` needs a kind; `skip` 0 to
+         * 2,147,483,647. A page holds at most 5,000 commits that fit the 48 KiB lists' share, 45 bytes each for SHA-1, or `$page`
+         * when a test asks for smaller pages. `next_skip` only with `skip`.
+         *
+         * @return array{commits: list<string>, truncated: bool, next_skip?: int}
+         */
         private function reachable(string $repository, array $reachable): array
         {
-            expect($reachable['not_remotes'])->toBeTrue();
-            $this->sets($reachable);
-            $width = $this->width($repository);
-            $arguments = ['rev-list', '--ignore-missing', ...(in_array('heads', $reachable['tips_refs'] ?? [], true) ? ['--branches'] : []),
-                ...$this->list($reachable['tips'], width: $width), '--not', '--remotes', ...$this->list($reachable['not'] ?? [], width: $width)];
-            [, $listed] = $this->git($repository, ...$arguments);
+            expect($reachable['not_remotes'] ?? false)->toBeTrue();
+            $skip = $reachable['skip'] ?? null;
+            $kinds = $reachable['tips_refs'] ?? [];
+            if (! array_key_exists('tips', $reachable) || ! array_key_exists('not', $reachable) || ($skip !== null && (! is_int($skip) || $skip < 0 || $skip > 2_147_483_647))) {
+                throw new RuntimeException('git.input_invalid');
+            }
+            $set = $kinds !== [] || isset($reachable['tips']['blob']) || isset($reachable['not']['blob']);
+            $width = $set ? $this->width($repository) : null;
+            [$tips, $not] = [$this->list($reachable['tips'], width: $width), $this->list($reachable['not'], width: $width)];
+            if (($tips === [] && $kinds === []) || count($tips) + count($not) > 5000) {
+                throw new RuntimeException('git.input_invalid');
+            }
+            $options = ['--ignore-missing', '--max-count=5001', ...($skip !== null ? ["--skip={$skip}"] : []), '--not', '--remotes', '--not'];
+            $revisions = [...$tips, ...(in_array('heads', $kinds, true) ? self::sortedHeads($this->git($repository, 'for-each-ref', '--format=%(objectname)', 'refs/heads/')[1]) : []),
+                ...array_map(static fn (string $commit): string => '^'.$commit, $not)];
+            [$code, $listed] = $this->revList($repository, $options, $revisions);
+            if ($code !== 0) {
+                throw new RuntimeException('git.read_failed');
+            }
             $all = array_values(array_filter(explode("\n", $listed)));
-            $commits = array_slice($all, $reachable['skip'], $this->page);
+            $fits = intdiv(48 * 1024 - 64, strlen((string) ($all[0] ?? str_repeat('0', 40))) + 5);
+            $commits = array_slice($all, 0, min(5000, $fits, $this->page));
+            $answer = ['commits' => $commits, 'truncated' => count($all) > count($commits)];
 
-            return ['commits' => $commits, 'truncated' => count($all) > $reachable['skip'] + count($commits), 'next_skip' => $reachable['skip'] + count($commits)];
+            return $skip === null ? $answer : [...$answer, 'next_skip' => $skip + count($commits)];
+        }
+
+        /** @return list<string> every branch's object once, sorted by id, as main's tips are */
+        private static function sortedHeads(string $listed): array
+        {
+            $heads = array_values(array_unique(array_filter(explode("\n", $listed))));
+            sort($heads, SORT_STRING);
+
+            return $heads;
         }
 
         /** @return array{count: int, mask: string} */
@@ -421,9 +470,9 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             $width = $this->width($repository);
             $commits = $this->list($reached['commits'], width: $width);
             $from = $this->list($reached['from'], width: $width);
-            [, $held] = $this->git($repository, ...['rev-list', '--no-walk=unsorted', '--ignore-missing', ...$commits]);
+            [, $held] = $this->revList($repository, ['--no-walk=unsorted', '--ignore-missing'], $commits);
             $held = array_filter(explode("\n", $held));
-            [, $beyond] = $held === [] ? [0, ''] : $this->git($repository, ...['rev-list', '--ignore-missing', ...$held, '--not', ...$from]);
+            [, $beyond] = $held === [] ? [0, ''] : $this->revList($repository, ['--ignore-missing'], [...$held, ...array_map(static fn (string $commit): string => '^'.$commit, $from)]);
             $in = array_flip(array_diff($held, array_filter(explode("\n", $beyond))));
             $bits = array_map(static fn (string $commit): int => isset($in[$commit]) ? 1 : 0, $commits);
             $mask = '';
@@ -440,7 +489,7 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
 }
 
 /** Main's answer, over the SSH path, and the composed answer, on the same repositories. */
-function composedBoth(Instance $instance, array $published = [], int $page = 1000, ?Closure $setup = null): array
+function composedBoth(Instance $instance, array $published = [], int $page = 5000, ?Closure $setup = null): array
 {
     app()->instance(NodeReadBus::class, composedExecutor([], []));
     $main = app(ContainerWorkspaceRead::class)->read($instance, $published);
@@ -690,4 +739,25 @@ it('keeps main\'s result above 5,000 exclusions the copy holds, dropping those a
     $reached = collect($executor->orders)->where('action', 'git.history.read')->flatMap(fn (array $order): array => $order['input']['queries'])
         ->filter(fn (array $query): bool => isset($query['reached']));
     expect($main['state'])->toBe('clean')->and($main['unpushed'])->toBe(0)->and($composed)->toBe($main)->and($reached->count())->toBeGreaterThanOrEqual(4);
+});
+
+it('reads not_a_repository above 5,000 held exclusions none of which another reaches, the named difference from main', function (): void {
+    // A recorded baseline with no heads, so no default is read: only the exclusions cost time.
+    $this->clone->runtime()->update(['workspace_baseline' => ['heads' => [], 'stashes' => [], 'untracked' => []], 'workspace_baseline_at' => now()]);
+    $clone = $this->folder.'/clone';
+    $base = trim(composedGit($clone, 'rev-parse', 'HEAD'));
+    // 5,001 published siblings of one commit, the fewest that cross the lists' 5,000: none reaches another, and no branch holds them.
+    $stream = '';
+    foreach (range(1, 5001) as $index) {
+        $stream .= "commit refs/side/{$index}\ncommitter Fixture <fixture@example.test> ".(1_700_000_000 + $index)." +0000\ndata 0\nfrom {$base}\n\n";
+    }
+    $import = new LocalProcess(['git', 'fast-import', '--quiet'], $clone);
+    $import->setInput($stream);
+    $import->mustRun();
+    $published = array_values(array_filter(explode("\n", composedGit($clone, 'for-each-ref', '--format=%(objectname)', 'refs/side/'))));
+    new LocalProcess(['sh', '-c', 'git for-each-ref --format="delete %(refname)" refs/side/ | git update-ref --stdin'], $clone)->mustRun();
+    // Main reads this copy clean; the composition has no list to carry the exclusions, and no other Git read runs for it.
+    $executor = composedExecutor();
+    $composed = app(ContainerWorkspaceRead::class)->read($this->clone->refresh(), $published);
+    expect(count($published))->toBe(5001)->and($composed['state'])->toBe('unknown')->and($composed['reason'])->toBe('not_a_repository');
 });
