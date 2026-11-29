@@ -235,3 +235,22 @@ it('keeps the enabled families at agent 0.50.0, which deletes instance.sync_base
     expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.50.0')['enabled'] ?? '')
         ->toContain("instance\n");
 });
+
+it('keeps the enabled families at agent 0.51.0, which deletes the process actions and adds incus, git and discard inputs', function () use ($artifacts): void {
+    // Agent 0.51.0 deletes process.ensure_state, process.read_instance, process.restart and schedule.ensure_timer (#4336); the
+    // process family stays known and empty (Family::parse), so app-dev's `process` line still parses. incus.volume.list is a new
+    // action in the known incus family, and every new input is an advertised feature, never a family.
+    foreach (['process.ensure_state', 'process.read_instance', 'process.restart', 'schedule.ensure_timer', 'incus.volume.list',
+        'incus.volume.absent_snapshots', 'incus.instance.read_expanded', 'git.history.count_set', 'git.worktree.heads_bound',
+        'discard.fenced', 'discard.legacy'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.51.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.50.0')['enabled'] ?? null);
+    }
+
+    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.51.0')['enabled'] ?? '')
+        ->toContain("process\n")->toContain("incus\n");
+});
