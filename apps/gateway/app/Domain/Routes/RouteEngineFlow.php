@@ -293,8 +293,8 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         $mine = self::mine($plan, $node);
         $parts = [];
         // Main runs each access kind as one command over all its paths and stops after the first that fails. So each kind's orders
-        // all run, then its tree orders' checks refuse on what main's command fails on; a mount, which main crosses and goes on
-        // past, refuses only after every access order ran (RouteHostSteps::refusal). Either way the access left behind is
+        // all run, then its tree orders' checks refuse on what main's command fails on; what main changes and goes on past (a mount,
+        // a special file of two names) refuses only after every access order ran (RouteHostSteps::refusal). Either way the access left behind is
         // main's for the same Route.
         $index = 0;
         $tree = false;

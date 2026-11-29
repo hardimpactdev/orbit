@@ -88,7 +88,7 @@ Main runs each access kind as one command over all its paths and stops after the
 
 `site-<node>-aclcheck-<k>` runs after the last order of tree order `k`'s kind, before the next kind. It refuses on `foreign_owner`, `inaccessible` and `unreachable`. `setfacl` or `find` run as the account fails on such a path, so main stops after that command. Every earlier command has run there, and no later one.
 
-`site-<node>-aclcheck-all` runs after every access order, before the Node's next step. It refuses on `mount` in any tree order. `setfacl -R -P` crosses into another mount, and main runs every later command. A file with more than one name is changed, so it is no skip.
+`site-<node>-aclcheck-all` runs after every access order, before the Node's next step. It refuses on `mount` and `hard_link` in any tree order, and main runs every later command. `setfacl -R -P` crosses into another mount. It also changes a FIFO, socket or device node with more than one name, which `hard_links: change` still leaves. A plain file with more than one name is changed, so it is no skip.
 
 A check decides from its orders' recorded answers alone. A worker lost after it marked a check sent runs it again once its resend time has passed, so the decision after a restart is the same. A failed order puts back each path it changed, and nothing after it runs; a cancel stops between two orders. Either way the access left is within main's for a command that failed at the same kind. A crash between two orders resumes the run at the next unsent order.
 

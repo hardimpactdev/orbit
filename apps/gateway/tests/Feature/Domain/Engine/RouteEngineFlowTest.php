@@ -365,6 +365,8 @@ it('refuses the Route with main\'s code when a tree order left out a path main\'
 })->with([
     // setfacl -R and find cross into another mount.
     'another mount' => ['skipped_mounts', 'mount', 'site-3-aclcheck-all'],
+    // setfacl -R -P changes a FIFO, socket or device node of two names, which hard_links: change still leaves.
+    'a special file of two names' => ['skipped_hard_links', 'hard_link', 'site-3-aclcheck-all'],
     // setfacl as the account fails on a path of another owner.
     'a foreign owner' => ['skipped_foreign_owner', 'foreign_owner', 'site-3-aclcheck-1'],
     // find and setfacl as the account fail on a folder they cannot read and search.
@@ -388,8 +390,6 @@ it('accepts a tree order that left out only what main\'s command never changes',
     'nothing' => [[]],
     // Neither setfacl -P nor find -P follows or changes a link.
     'links' => [['skipped_links' => 4]],
-    // A file with more than one name is changed (hard_links: change), as setfacl -R -P changes it, so no check refuses on it.
-    'a hard link' => [['skipped_hard_links' => 2]],
     // An optional root that is missing answers no change.
     'a missing optional root' => [['changes' => 0]],
 ]);

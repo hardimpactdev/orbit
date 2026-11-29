@@ -198,13 +198,13 @@ final readonly class RouteHostSteps
     public const array MainFails = ['skipped_foreign_owner' => 'foreign_owner', 'skipped_inaccessible' => 'inaccessible', 'skipped_unreachable' => 'unreachable'];
 
     /**
-     * Skips of a tree order that main's `setfacl -R -P` changes and goes past: paths on another mount. Main runs every later
-     * command, so the Route refuses only after every access order. A file with more than one name is changed, as main changes it
-     * (`hard_links: change`), so it is no skip. Links are never followed or changed by either, so they are accepted. Special
+     * Skips of a tree order that main's `setfacl -R -P` changes and goes past: paths on another mount, and a FIFO, socket or
+     * device node with more than one name. A plain file with more than one name is changed, as main changes it (`hard_links:
+     * change`), so it is no skip. Main runs every later command, so the Route refuses only after every access order. Links are never followed or changed by either, so they are accepted. Special
      * files take the access entry here as with `setfacl -R -P` (`walk.special_files`); a default order, like `find -type d`,
      * never applies to them.
      */
-    public const array MainChanges = ['skipped_mounts' => 'mount'];
+    public const array MainChanges = ['skipped_hard_links' => 'hard_link', 'skipped_mounts' => 'mount'];
 
     /**
      * Caddy's access to one Route's files, in RouteWebRootCommands::access's order: one `posix.acl.ensure` order per row and
