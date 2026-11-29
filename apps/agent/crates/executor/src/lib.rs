@@ -691,6 +691,65 @@ mod tests {
         assert_eq!(ready_bound(&input("30".into())), None);
     }
 
+    /// A signed `file.read` order for `input`, as the Gateway's `signRead` makes it.
+    fn read_order(key: &ed25519_dalek::SigningKey, nonce: u32, input: &serde_json::Value) -> Vec<u8> {
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        let payload = serde_json::json!({"action": "file.read", "node": "7", "target": "7", "operation": "read:7",
+            "nonce": format!("{nonce:032x}"), "expires_ms": server::now_ms() + 4_000, "input": input});
+        let bytes = serde_json::to_vec(&payload).expect("json");
+        let engine = base64::engine::general_purpose::STANDARD;
+        format!("{}.{}", engine.encode(&bytes), engine.encode(key.sign(&bytes).to_bytes())).into_bytes()
+    }
+
+    #[test]
+    fn a_signed_file_read_answers_its_content_ranges_through_the_read_dispatch_within_the_reply_bound() {
+        use base64::Engine as _;
+        use orbit_executor_core::server::Settings;
+        // The steps of the NATS read handler (`bus::Job::read`) with the executor's own families: the order is checked as
+        // every order is, must stay outside the journal, and its result line is the reply. A range names no blob to fetch.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Caddyfile");
+        let file: Vec<u8> = (0..164_319_u32).map(|at| u8::try_from(at % 251).expect("a byte")).collect();
+        std::fs::write(&path, &file).expect("write");
+        let path = path.to_str().expect("utf-8").to_owned();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let settings = Settings {
+            policy: orbit_executor_core::caller::Policy::production(None, std::path::PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: orbit_executor_core::order::PinnedKeys::parse(&base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes()))
+                .expect("key"),
+            enabled: orbit_executor_core::action::Enabled::parse("host").expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        let families = Families(orbit_executor_power::Power::new(orbit_executor_power::MIN_THREADS).expect("power"));
+        let (executor, _) = Executor::start(&dir.path().join("journal"), families, server::now_ms, |_| {}).expect("start");
+        let read = |nonce: u32, input: serde_json::Value| {
+            let wire = read_order(&key, nonce, &input);
+            let verified = server::verify(&wire, &settings, &executor, server::now_ms(), |_| {}, "test").expect("verified");
+            assert!(verified.action().outside_journal(verified.input()), "the read path answers it");
+            let line = server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test").to_string();
+            assert!(line.len() < 48 * 1024, "the reply is {} bytes", line.len());
+            let line: serde_json::Value = serde_json::from_str(&line).expect("line");
+            assert_eq!(line["status"], "output", "{line}");
+            serde_json::from_str::<serde_json::Value>(line["stdout"].as_str().expect("stdout")).expect("answer")
+        };
+        let mut joined = Vec::new();
+        for at in 0..6_u32 {
+            let answer = read(at + 1, serde_json::json!({"path": path, "content": {"offset": at * 32_768, "length": 32_768}}));
+            assert_eq!(answer["sha256"], super::bus::hex_digest(&file));
+            assert_eq!(answer["size"], 164_319);
+            joined.extend(base64::engine::general_purpose::STANDARD.decode(answer["content"]["base64"].as_str().expect("base64")).expect("bytes"));
+        }
+        assert_eq!(joined, file);
+        // Without content the answer holds no range, and a bad range is refused with the host family's code.
+        let plain = read(7, serde_json::json!({"path": path}));
+        assert!(plain.get("content").is_none() && plain.get("size").is_none(), "{plain}");
+        let wire = read_order(&key, 8, &serde_json::json!({"path": path, "content": {"offset": 0, "length": 32_769}}));
+        let verified = server::verify(&wire, &settings, &executor, server::now_ms(), |_| {}, "test").expect("verified");
+        let line = server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test");
+        assert_eq!((line["status"].as_str(), line["code"].as_str()), (Some("failed"), Some("host.input_invalid")));
+    }
+
     #[test]
     fn the_relay_user_is_read_from_passwd() {
         let passwd = "root:x:0:0::/root:/bin/bash\norbit-executor-relay:x:990:985::/nonexistent:/usr/sbin/nologin\n";
