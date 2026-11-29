@@ -1262,7 +1262,8 @@ class SyncLane(CloneLane):
         change (`rename`), or an unmerged entry written into the index at stages 1 to 3 (`unmerged`). HEAD and every branch stay."""
         status = self.work(instance, 'status', '--porcelain=v1')
         if work == 'rename' and not any(line.startswith('R') for line in status.splitlines()):
-            changed = {line[3:] for line in status.splitlines()}
+            # A file HEAD holds that neither the index nor the work tree changed, so the rename is the only change to it.
+            changed = set(self.work(instance, 'diff', '--name-only', 'HEAD').splitlines())
             tracked = next(path for path in self.work(instance, 'ls-files').splitlines() if path not in changed and '/' not in path and ' ' not in path)
             self.work(instance, 'mv', '--', tracked, tracked + '.proof-renamed')
         if work == 'unmerged' and not self.work(instance, 'ls-files', '-u'):
