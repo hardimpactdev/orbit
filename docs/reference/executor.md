@@ -628,7 +628,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 
 `git.fetch`, `git.checkout`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
-An executor with the git family reports the `git.history.ref`, `git.history.common_paths` and `git.fetch.objects_only` features. Earlier agents do not report them. Agents `0.42.0` to `0.44.0` refuse a `git.fetch` without `into` with `git.input_invalid`, and `0.44.0` refuses the `ref` and `common_paths` queries the same way. Agents `0.42.0` and `0.43.0` have no `git.history.read`, and agents before `0.42.0` no git family, so they refuse that action with `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
+An executor with the git family reports the `git.history.ref`, `git.history.common_paths` and `git.fetch.objects_only` features. Earlier agents do not report them. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
 
 `git.fetch` fetches `+<ref>:<into>`, both full refs, from a `source` that is either `{"url": {"url", "credential"}}`, with the credential optional, or `{"bundle": {"path"}}`. It reads the source's ref first, with `ls-remote` or `bundle list-heads`. A source that lacks `ref` answers `commit: null`, changes nothing and makes no repository.
 
