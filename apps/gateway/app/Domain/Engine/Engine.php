@@ -60,6 +60,9 @@ final readonly class Engine
      * them still names them. [retire] fails such a step while it is pending or sent, whatever its receipt, deadline or retry, so it
      * never unlocks a later step, signs or publishes; a step that already ended keeps its outcome.
      */
+    /** Kinds whose retired step, once published, may still act on its Node: it keeps its fence until its own receipt (retire). */
+    private const array RetireUnpublishedOnly = [InstanceDestroyEngineFlow::Kind];
+
     private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
         InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed', InstanceDestroyEngineFlow::LegacyRemove => InstanceDestroyEngineFlow::Incomplete],
         RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions,
@@ -72,6 +75,8 @@ final readonly class Engine
      * other success status is not its result.
      */
     private const array FencedSuccess = ['instance.fetch_branch' => 'output',
+        // A removal's retired step that was published before its release keeps its fence and settles on its own receipt (retire).
+        'instance.destroy' => 'done', 'dns.publish_records' => 'applied', 'route.withdraw_site' => 'applied',
         'tls.ensure_csr' => 'output',
         // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
         // changes and the paths its tree walk left out as output.
@@ -166,8 +171,10 @@ final readonly class Engine
 
     /**
      * Retirement stops only a new use of a retired action (RetiredActions): a step bound to one that is still pending or sent fails
-     * with the kind's code, before a receipt, deadline or retry settles or resends it, so no later step unlocks. A step that already
-     * ended stays as it ended, and every later step then decides its own outcome as before. A code may follow one field of the
+     * with the kind's code, before a receipt, deadline or retry settles or resends it, so no later step unlocks. In a removal
+     * (RetireUnpublishedOnly) only a step that was never published fails: a published one may still act on its Node, so it keeps
+     * its fence until its own terminal receipt, as before the release, and a resend the signer refuses sends nothing. A step that
+     * already ended stays as it ended, and every later step then decides its own outcome. A code may follow one field of the
      * Operation's intent (`[field => [value => code]]`), when the retired action failed differently by it. Answers whether it
      * failed the step.
      */
@@ -179,7 +186,8 @@ final readonly class Engine
             $value = $operation->input[$field] ?? null;
             $retired = is_string($value) ? $retired[$field][$value] ?? null : null;
         }
-        if ($retired === null || ! in_array($step->status, ['pending', 'sent'], true)) {
+        if ($retired === null || ! in_array($step->status, ['pending', 'sent'], true)
+            || ($step->first_order_expires_ms !== null && in_array($operation->kind, self::RetireUnpublishedOnly, true))) {
             return false;
         }
         $step->update(['status' => 'failed', 'done_ms' => $now, 'resend_at_ms' => null, 'error_code' => $retired]);
