@@ -28,7 +28,7 @@ class ProcessLane(CloneLane):
     ALSO = ('process.ensure_state', 'docker.container.ensure')
     UNIT_ACTION, CONTAINER_ACTION = 'systemd.unit.ensure', 'docker.container.ensure'
     # The parity input a container's start or stop needs: without it the whole Operation would go to Swamp.
-    CONTAINER_FEATURE = 'docker.container.parity'
+    FEATURES = ('docker.container.parity',)
 
     def __init__(self, run, fleet_contract):
         super().__init__(run, fleet_contract)
@@ -80,7 +80,7 @@ print(json.dumps(found))'''
     def set_capability(self, enabled):
         live = super().set_capability(enabled)
         if enabled:
-            require(self.CONTAINER_FEATURE in live.get('features', []), f'executor did not report {self.CONTAINER_FEATURE}: {live.get("features")}')
+            require(all(feature in live.get('features', []) for feature in self.FEATURES), f'executor did not report {self.FEATURES}: {live.get("features")}')
         return live
 
     def cli(self, *args, timeout=150):
@@ -596,6 +596,8 @@ class ProductionLane(ProcessLane):
     KINDS = ('process.start', 'process.stop', 'process.restart')
     FAMILY, PRESENT, ABSENT = 'host\nprocess', 'process.ensure_state', 'schedule.ensure_timer'
     ALSO = ('process.read_instance', 'process.restart', 'systemd.unit.ensure')
+    # Its cases control no container.
+    FEATURES = ()
     PROD = 'app-prod'
     PROD_IP = '10.45.0.3'
     PROD_PATHS = ('/etc/orbit/executor', '/var/lib/orbit/executor', EXECUTOR, '/etc/systemd/system/' + EXECUTOR_UNIT)
