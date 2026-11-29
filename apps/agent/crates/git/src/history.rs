@@ -54,13 +54,16 @@ enum Query {
     CommonPaths {
         to: String,
         base: String,
-        against: Set,
+        against: Against,
         names: u8,
     },
     /// How many commits `tips` reach that neither `not` nor, with `not_remotes`, any ref under `refs/remotes/` reaches, less
     /// the commits of `minus`: exact, with no list.
     CountSet {
         tips: Set,
+        /// Tips named by kind, never listed: every branch (`--branches`) and the stash ref.
+        #[serde(default)]
+        tips_refs: Vec<TipsRef>,
         #[serde(default)]
         not: Set,
         not_remotes: bool,
@@ -77,12 +80,72 @@ enum Query {
     },
 }
 
-/// A list of an order: inline, or a blob that holds a JSON list of full object ids. Either holds at most 5,000 entries.
+/// The revisions of `common_paths`: a list in the order, or a blob that holds a JSON list of full object ids.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
+enum Against {
+    Listed(Vec<String>),
+    Blob(BlobRef),
+}
+
+/// The refs `tips_refs` of `count_set` names by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TipsRef {
+    /// Every ref under `refs/heads/`, as `--branches` reads them.
+    Heads,
+    /// `refs/stash`, when it exists.
+    Stash,
+}
+
+/// A list of the set queries: an inline JSON list of strings, or exactly `{"blob": {"sha256": "<64 lowercase hex>"}}`
+/// whose blob holds one. Either form takes the same entries, at most 5,000. Any other shape refuses as the input is parsed,
+/// before any blob is looked up.
+#[derive(Debug)]
 enum Set {
     Listed(Vec<String>),
     Blob(BlobRef),
+}
+
+impl<'de> Deserialize<'de> for Set {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        match Value::deserialize(deserializer)? {
+            Value::Array(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    Value::String(entry) => Ok(entry),
+                    _ => Err(D::Error::custom("a list holds strings only")),
+                })
+                .collect::<Result<_, _>>()
+                .map(Self::Listed),
+            Value::Object(outer) => {
+                let digest = Some(&outer)
+                    .filter(|outer| outer.len() == 1)
+                    .and_then(|outer| outer.get("blob"))
+                    .and_then(Value::as_object)
+                    .filter(|inner| inner.len() == 1)
+                    .and_then(|inner| inner.get("sha256"))
+                    .and_then(Value::as_str)
+                    .filter(|digest| {
+                        digest.len() == 64
+                            && digest
+                                .bytes()
+                                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                    });
+                digest
+                    .map(|sha256| {
+                        Self::Blob(BlobRef {
+                            blob: crate::BlobDigest {
+                                sha256: sha256.to_owned(),
+                            },
+                        })
+                    })
+                    .ok_or_else(|| D::Error::custom("a blob list is {\"blob\": {\"sha256\"}}"))
+            }
+            _ => Err(D::Error::custom("a list is an array or a blob")),
+        }
+    }
 }
 
 impl Default for Set {
@@ -107,8 +170,10 @@ impl Set {
 pub enum Answer {
     /// `holds` and `reachable` without truncation flags are lists of commits; `reachable` adds its flag.
     Commits(Vec<String>),
-    /// `count` and `count_set`.
+    /// `count`.
     Count(u32),
+    /// `count_set`, never cut to 32 bits.
+    Total(u64),
     /// `merge_base` and `ref`.
     Commit(Option<String>),
     /// `is_ancestor`.
@@ -474,14 +539,12 @@ fn answer(
             base,
             against,
             names,
-        } => common_paths(
-            system,
-            repository,
-            [to, base],
-            against.listed()?,
-            *names,
-            width,
-        )?,
+        } => {
+            let Against::Listed(against) = against else {
+                return Err(Failure::new(CODE, "against's blob was not read"));
+            };
+            common_paths(system, repository, [to, base], against, *names, width)?
+        }
         Query::CountSet { .. } | Query::Reached { .. } => sets(system, repository, query, width)?,
     })
 }
@@ -496,6 +559,7 @@ fn sets(
     match query {
         Query::CountSet {
             tips,
+            tips_refs,
             not,
             not_remotes,
             ignore_missing,
@@ -513,8 +577,8 @@ fn sets(
             } else {
                 Remotes::Ignored
             };
-            Ok(Answer::Count(count_set(
-                system, repository, lists, remotes, missing,
+            Ok(Answer::Total(count_set(
+                system, repository, lists, tips_refs, remotes, missing,
             )?))
         }
         Query::Reached { commits, from, not } => {
@@ -599,30 +663,44 @@ fn walked(
     Ok(walked)
 }
 
-/// `count_set`: `rev-list [--ignore-missing] --not --remotes --not <tips> ^<not>…`, with `--count` when `minus` is empty,
-/// else listed and counted without the commits of `minus`, checking the budget every [`BATCH`] commits. `--remotes` reads
-/// every ref under `refs/remotes/`, a symbolic one through its target, and names none of them.
+/// `count_set`: `rev-list [--ignore-missing] [--count] [--branches] [--not --remotes --not] <tips> ^<not>…`, with
+/// `--count` when `minus` is empty, else listed and counted without the commits of `minus`, checking the budget every
+/// [`BATCH`] commits. Every revision of `tips` and `not` is resolved first, whatever is left to count. `--remotes` reads
+/// every ref under `refs/remotes/`, a symbolic one through its target, and names none of them; `--branches` reads every
+/// ref under `refs/heads/` once none of them is symbolic.
 fn count_set(
     system: &NodeSystem,
     repository: &Path,
     [tips, not, minus]: [&[String]; 3],
+    tips_refs: &[TipsRef],
     remotes: Remotes,
     missing: Missing,
-) -> Result<u32, Failure> {
-    let tips = objects(system, repository, tips, missing)?;
-    if tips.is_empty() {
-        return Ok(0);
-    }
+) -> Result<u64, Failure> {
+    let mut tips = objects(system, repository, tips, missing)?;
     let excluded: Vec<String> = objects(system, repository, not, missing)?
         .into_iter()
         .map(|object| format!("^{object}"))
         .collect();
+    let branches = tips_refs.contains(&TipsRef::Heads);
+    if branches {
+        plain_branches(system, repository)?;
+    }
+    // A missing stash is no tip, whatever `ignore_missing` says: the kind names the ref only when it exists.
+    if tips_refs.contains(&TipsRef::Stash) {
+        tips.extend(resolve(system, CODE, repository, "refs/stash")?);
+    }
+    if tips.is_empty() && excluded.is_empty() && !branches && remotes == Remotes::Ignored {
+        return Ok(0);
+    }
     let mut args = vec!["rev-list"];
     if missing == Missing::Skip {
         args.push("--ignore-missing");
     }
     if minus.is_empty() {
         args.push("--count");
+    }
+    if branches {
+        args.push("--branches");
     }
     if remotes == Remotes::Excluded {
         args.extend(["--not", "--remotes", "--not"]);
@@ -634,21 +712,41 @@ fn count_set(
     let count = if minus.is_empty() {
         listed
             .trim()
-            .parse::<usize>()
+            .parse::<u64>()
             .map_err(|_| Failure::new(CODE, "rev-list answered no count"))?
     } else {
         let minus: std::collections::HashSet<&str> = minus.iter().map(String::as_str).collect();
-        let mut count = 0;
+        let mut count: u64 = 0;
         for (index, commit) in listed.lines().enumerate() {
             if index % BATCH == 0 {
                 system.within_budget()?;
             }
-            count += usize::from(!minus.contains(commit));
+            count += u64::from(!minus.contains(commit));
         }
         system.within_budget()?;
         count
     };
-    u32::try_from(count).map_err(|_| Failure::new(CODE, "the count passes 2^32"))
+    Ok(count)
+}
+
+/// Refuses (`git.ref_symbolic`) a repository with a symbolic ref under `refs/heads/`, so `--branches` never reads through
+/// one. The refs are read once, in memory, and none is named in the answer.
+fn plain_branches(system: &NodeSystem, repository: &Path) -> Result<(), Failure> {
+    let listed = system.bytes(
+        CODE,
+        repository,
+        &["for-each-ref", "--format=%(symref)", "refs/heads/"],
+    )?;
+    if listed
+        .split(|byte| *byte == b'\n')
+        .any(|line| !line.is_empty())
+    {
+        return Err(Failure::new(
+            "git.ref_symbolic",
+            "a ref under refs/heads/ is symbolic",
+        ));
+    }
+    Ok(())
 }
 
 /// `reached`: the commits of `commits` the repository holds (`rev-list --no-walk --ignore-missing`), less those not
@@ -829,7 +927,17 @@ fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
             against,
             names,
         } => {
-            let against = load(system, against)?;
+            if let Against::Blob(blob) = against {
+                let listed: Vec<String> = serde_json::from_slice(&blob.bytes(system, CODE)?)
+                    .map_err(|_| invalid("against's blob holds no JSON list of commits"))?;
+                listed
+                    .iter()
+                    .try_for_each(|value| commit(value).map(|_| ()))?;
+                *against = Against::Listed(listed);
+            }
+            let Against::Listed(against) = against else {
+                return Err(invalid("against's blob was not read"));
+            };
             if against.len() > COMMITS || *names > NAMES {
                 return Err(invalid(
                     "against names more than 5000 revisions, or names is not 0 to 5",
@@ -873,14 +981,12 @@ fn bounded(list: &[String]) -> Result<&[String], Failure> {
     Ok(list)
 }
 
-/// The list a [`Set`] holds: a blob is read here, from the executor's cache, into the list of full object ids it holds.
+/// The list a [`Set`] holds: a blob is read here, from the executor's cache, into the JSON list of strings it holds. Its
+/// entries then take the same rules as an inline list's.
 fn load<'a>(system: &NodeSystem, set: &'a mut Set) -> Result<&'a mut Vec<String>, Failure> {
     if let Set::Blob(blob) = set {
         let listed: Vec<String> = serde_json::from_slice(&blob.bytes(system, CODE)?)
-            .map_err(|_| invalid("a blob holds no JSON list of commits"))?;
-        listed
-            .iter()
-            .try_for_each(|value| commit(value).map(|_| ()))?;
+            .map_err(|_| invalid("a blob holds no JSON list of strings"))?;
         *set = Set::Listed(listed);
     }
     match set {
