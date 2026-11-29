@@ -20,6 +20,7 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\Gateway\GatewayHorizon;
 use App\Infrastructure\Swamp\StartSwampRun;
 use App\Jobs\Fleet\AdmitFleetRollout;
@@ -330,7 +331,7 @@ it('admits a container rollback only to the stopped old release and refuses olde
 it('refuses a rollback to a stopped release whose container has no engine consumer while the bus runs', function (): void {
     Queue::fake();
     Node::findOrFail(209)->roles()->create(['role' => RoleName::Swamp, 'status' => LifecycleStatus::Active]);
-    config(['orbit.engine.nats.seed' => \App\Infrastructure\Engine\NatsCredentials::newSeed()]);
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
     $layout = GatewayReleaseLayout::fromConfig();
     mkdir(dirname($layout->containerInventoryPath()), 0700, true);
     $write = static fn (array $engine) => file_put_contents($layout->containerInventoryPath(), json_encode(['version' => 2, 'live' => ReleaseA,

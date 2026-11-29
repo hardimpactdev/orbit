@@ -104,6 +104,8 @@ The switch journal records the new serving commit before Caddy switches upstream
 3. Stop the former live container with `boot.autostart=false` and promote the most recent verified former live to `old`.
 4. Once the new live passes its public check, delete extra stopped releases and clone a fresh `preparation` container via ZFS clone and `zfs promote`. Otherwise keep the extra release as `earlier` until rollback or `--recover`.
 
+The engine consumer (`orbit-gateway-engine.service`) moves stop-then-start with the background units: it stops in the former live, or on the host when an earlier release left it there and the new live has its own unit, before it starts in the new live. Retire then fails unless exactly one consumer runs, in the new live, from a checkout whose `REVISION` is the released commit. If the new live's consumer cannot start after the host's stopped, the host consumer starts again and the release fails; deploy a corrective commit.
+
 If Horizon fails to start on the selected container, Orbit keeps the outgoing workers and handover journal active so you can inspect the journal, repair the issue, and rerun `--recover`.
 
 ### Host environment and nested-fleet refresh
@@ -222,7 +224,7 @@ Roll back to a previous release by its 12-character commit ID:
 orbit gateway:release:rollback <id>
 ```
 
-On a container Gateway, `<id>` must be the stopped `old` container. Admission starts a forced `gateway.release` with trigger `rollback` that needs no GitHub token, agent delivery, or web build. It starts `old`, recaches config from `.env`, restarts FrankenPHP, reloads `old`'s Swamp workflows, switches traffic through the journal, and retires the rolled-away live as the new `old`.
+On a container Gateway, `<id>` must be the stopped `old` container. While the machine bus runs, admission refuses `gateway.release_rollback_without_engine` when the inventory's `engine` list does not name `old`, a release from before the engine moved into its container: deploy a corrective commit instead. The console rollback helper does not check this. Admission starts a forced `gateway.release` with trigger `rollback` that needs no GitHub token, agent delivery, or web build. It starts `old`, recaches config from `.env`, restarts FrankenPHP, reloads `old`'s Swamp workflows, switches traffic through the journal, and retires the rolled-away live as the new `old`.
 
 On a host PHP-FPM Gateway, rollback resolves the full commit, reuses the sealed release, reloads Swamp, snapshots SQLite, runs migrations, switches links, and verifies health. Rollbacks never restore database data and always pause automatic releases with reason `rollback`.
 

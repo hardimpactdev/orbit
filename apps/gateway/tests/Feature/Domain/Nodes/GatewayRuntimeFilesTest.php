@@ -19,6 +19,7 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Processes\ProcessOperationAdmission;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\Nodes\NodePrivateDnsListenerFootprint;
 use App\Infrastructure\Nodes\NodeRoleServiceCatalog;
 use App\Models\Node;
@@ -346,7 +347,7 @@ it('moves only the serving Gateway runtime and keeps FPM through its first host 
         '/etc/systemd/system/orbit-fleet-converge.timer'])))->toBe(array_fill_keys(['/etc/systemd/system/orbit-gateway-engine.service',
             '/etc/systemd/system/orbit-fleet-converge.service', '/etc/systemd/system/orbit-fleet-converge.timer'], 'absent'))
         ->and(app(GatewayRuntimeFiles::class)->render($node)['units'])->toBe([]);
-    config(['orbit.engine.nats.seed' => \App\Infrastructure\Engine\NatsCredentials::newSeed()]);
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
     expect(array_column(app(GatewayRuntimeFiles::class)->render($node)['units'], 'name'))->toBe(['nats-server.service']);
     config(['orbit.engine.nats.seed' => null]);
     $node->roles()->create(['role' => RoleName::AppProd, 'status' => LifecycleStatus::Active]);

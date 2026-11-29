@@ -206,6 +206,8 @@ To avoid extra SSH round trips, phases batch read-only checks into a single call
 
 Every converge (including `--base`) writes systemd unit files owned by the Node's roles (`orbit-swamp-worker@.service` for `swamp`, `orbit-websocket.service` for `websocket`) during the `agent` phase and reloads systemd if changed, without restarting running services.
 
+On a host-retired container Gateway, the `gateway` role keeps `nats-server.service` on the host and stops, disables and removes the host's `orbit-gateway-engine.service`, `orbit-fleet-converge.service` and `orbit-fleet-converge.timer`: the engine consumer runs only in the live release container.
+
 ### Kernel policy
 
 Both `node:add` (`baseline`) and `node:converge` (`agent`) write two kernel files (`0644`) on every managed Linux Node:
