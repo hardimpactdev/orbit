@@ -309,7 +309,7 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
         features.push("docker.container.read_replay");
     }
     // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`, and `reachable` takes
-    // `not_remotes` and `skip`.
+    // `not_remotes`, `skip`, and `tips_refs` with blob lists.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitHistoryRead) {
         features.extend([
             "git.history.ref",
@@ -318,6 +318,7 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
             "git.history.reached",
             "git.history.reachable_not_remotes",
             "git.history.reachable_skip",
+            "git.history.reachable_sets",
         ]);
     }
     // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
@@ -800,7 +801,7 @@ mod tests {
         // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
         assert_eq!(
             capability_report(&settings("host\ngit"))["features"],
-            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "file.read_content", "git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.fetch.objects_only"])
+            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "file.read_content", "git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets", "git.fetch.objects_only"])
         );
     }
 
@@ -818,10 +819,10 @@ mod tests {
         };
         assert_eq!(
             capability_report(&settings("git"))["features"],
-            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.fetch.objects_only"])
+            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets", "git.fetch.objects_only"])
         );
         let without = capability_report(&settings("host\ndocker"));
-        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.fetch.objects_only"] {
+        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets", "git.fetch.objects_only"] {
             assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
         }
         // The docker and git families report both sets, each beside the other.
@@ -843,6 +844,7 @@ mod tests {
                 "git.history.reached",
                 "git.history.reachable_not_remotes",
                 "git.history.reachable_skip",
+                "git.history.reachable_sets",
                 "git.fetch.objects_only"
             ])
         );
@@ -878,6 +880,7 @@ mod tests {
                 "git.history.reached",
                 "git.history.reachable_not_remotes",
                 "git.history.reachable_skip",
+                "git.history.reachable_sets",
                 "git.fetch.objects_only",
                 "incus.acl.ensure_fenced",
                 "incus.device.ensure_fenced",

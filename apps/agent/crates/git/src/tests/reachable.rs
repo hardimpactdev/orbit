@@ -493,6 +493,303 @@ fn reachable_without_the_new_inputs_answers_byte_for_byte_as_on_main() {
     }
 }
 
+/// Main's tips of a work read (`work.rs`): the object of every branch, once each, sorted by id.
+fn main_heads(repository: &Path) -> Vec<String> {
+    git(
+        repository,
+        &["for-each-ref", "--format=%(objectname)", "refs/heads"],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect::<std::collections::BTreeSet<_>>()
+    .into_iter()
+    .collect()
+}
+
+/// A bare repository of `main`, 40 commits, and `side-0` to `side-<n>`, two commits each forking at `1 + side % 40`, every
+/// commit at one committer time. Answers the repository, `main` oldest first, and each side's two commits.
+fn tied_branches(s: &Scratch, sides: usize) -> (PathBuf, Vec<String>, Vec<[String; 2]>) {
+    use std::fmt::Write as _;
+    let repository = s.at("branches");
+    std::fs::create_dir(&repository).expect("repository");
+    git(&repository, &["init", "--quiet", "--bare"]);
+    let mut stream = String::new();
+    let mut commit = |branch: &str, mark: usize, from: Option<usize>| {
+        let message = mark.to_string();
+        let _ = write!(
+            stream,
+            "commit refs/heads/{branch}\nmark :{mark}\ncommitter T <t@t> 1000000000 +0000\ndata {}\n{message}\n",
+            message.len()
+        );
+        if let Some(from) = from {
+            let _ = writeln!(stream, "from :{from}");
+        }
+        stream.push('\n');
+    };
+    for mark in 1..=40 {
+        commit("main", mark, (mark > 1).then(|| mark - 1));
+    }
+    for side in 0..sides {
+        let mark = 100 + side * 2;
+        commit(&format!("side-{side}"), mark, Some(1 + side % 40));
+        commit(&format!("side-{side}"), mark + 1, Some(mark));
+    }
+    let mut child = Command::new(GIT)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(&repository)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("fast-import");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stream.as_bytes())
+        .expect("stream");
+    assert!(child.wait().expect("fast-import").success());
+    let main: Vec<String> = git(&repository, &["rev-list", "--reverse", "refs/heads/main"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let side_ids = (0..sides)
+        .map(|side| {
+            let tip = git(
+                &repository,
+                &["rev-parse", &format!("refs/heads/side-{side}")],
+            );
+            [git(&repository, &["rev-parse", &format!("{tip}~1")]), tip]
+        })
+        .collect();
+    (repository, main, side_ids)
+}
+
+#[test]
+fn reachable_tips_refs_with_a_blob_not_answers_main_order_over_120_branches_with_tied_times() {
+    let s = scratch();
+    let (repository, main, sides) = tied_branches(&s, 120);
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/origin/main", &main[9]],
+    );
+    git(
+        &repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/upstream/x", &sides[5][0]],
+    );
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+    let heads = main_heads(&repository);
+    assert_eq!(heads.len(), 121);
+    // Main's negatives: some sides' first commits and a missing id, here as a blob.
+    let negatives: Vec<String> = sides[..8]
+        .iter()
+        .map(|side| side[0].clone())
+        .chain([missing])
+        .collect();
+    let not = blob_of(&s, &json!(negatives));
+    let lost = main_lost(&repository, &heads, &negatives);
+    assert!(lost.len() > 200, "{}", lost.len());
+    // The times tie, so the order of the tips matters: branches in name order, as `--branches` reads them, list otherwise.
+    let by_name: Vec<String> = git(
+        &repository,
+        &["for-each-ref", "--format=%(objectname)", "refs/heads"],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    assert_ne!(main_lost(&repository, &by_name, &negatives), lost);
+    let paged = |tips: serde_json::Value, not: &serde_json::Value, skip: usize| {
+        let answered = history(
+            &s,
+            &repository,
+            &json!([{"reachable": {"tips": tips, "tips_refs": ["heads"], "not": not, "not_remotes": true, "skip": skip}}]),
+        )
+        .expect("history");
+        answered["answers"][0].clone()
+    };
+    for skip in [0, 1, 13, 100, lost.len() - 1, lost.len(), lost.len() + 1] {
+        let rest = lost.get(skip..).unwrap_or_default();
+        let expected = json!({"commits": rest, "truncated": false, "next_skip": skip + rest.len()});
+        assert_eq!(paged(json!([]), &not, skip), expected, "{skip}");
+        // The same list inline answers the same.
+        assert_eq!(
+            paged(json!([]), &json!(negatives), skip),
+            expected,
+            "{skip}"
+        );
+    }
+    // Listed tips come first, then the branches.
+    let tips: Vec<String> = [main[39].clone(), sides[50][1].clone()]
+        .into_iter()
+        .chain(heads.iter().cloned())
+        .collect();
+    let listed = main_lost(&repository, &tips, &negatives);
+    assert_eq!(
+        paged(
+            blob_of(&s, &json!([main[39], "refs/heads/side-50"])),
+            &not,
+            0
+        ),
+        json!({"commits": listed, "truncated": false, "next_skip": listed.len()})
+    );
+    // `stash` adds the stash's object after the branches, and a missing stash adds nothing.
+    let stashed = git(
+        &repository,
+        &[
+            "commit-tree",
+            &format!("{}^{{tree}}", main[0]),
+            "-p",
+            &main[0],
+            "-m",
+            "stash",
+        ],
+    );
+    git(&repository, &["update-ref", "refs/stash", &stashed]);
+    let with_stash: Vec<String> = heads.iter().cloned().chain([stashed]).collect();
+    let answered = history(
+        &s,
+        &repository,
+        &json!([{"reachable": {"tips": [], "tips_refs": ["heads", "stash"], "not": not, "not_remotes": true}}]),
+    )
+    .expect("history");
+    assert_eq!(
+        answered["answers"][0],
+        json!({"commits": main_lost(&repository, &with_stash, &negatives), "truncated": false})
+    );
+}
+
+#[test]
+fn reachable_tips_refs_and_a_blob_not_page_past_5000_commits_from_1201_branches_as_main_does() {
+    let s = scratch();
+    let (repository, chain, sides) = graph(&s, "heads", 6000, 1200);
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/origin/main", &chain[499]],
+    );
+    git(
+        &repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+    let heads = main_heads(&repository);
+    assert_eq!(heads.len(), 1201);
+    let negatives: Vec<String> = sides[..200].iter().cloned().chain([missing]).collect();
+    let not = blob_of(&s, &json!(negatives));
+    let lost = main_lost(&repository, &heads, &negatives);
+    assert!(lost.len() > HELD, "{}", lost.len());
+    let (ids, pages) = paged(HELD, |skip| {
+        let answered = history(
+            &s,
+            &repository,
+            &json!([{"reachable": {"tips": [], "tips_refs": ["heads"], "not": not, "not_remotes": true, "skip": skip}}]),
+        )
+        .expect("history");
+        assert!(read::embedded(&answered) <= read::ANSWER_BYTES);
+        answered["answers"][0].clone()
+    });
+    assert_eq!(ids, lost[..HELD], "main's first 5,000, in order");
+    assert!(pages >= 5, "{pages}");
+}
+
+#[test]
+fn reachable_sets_refuse_as_count_set_lists_do() {
+    let s = scratch();
+    let (repository, chain, _) = graph(&s, "refused", 12, 2);
+    let over: Vec<String> = (0..5001).map(|_| chain[0].clone()).collect();
+    let cold = "0".repeat(64);
+    for (query, expected) in [
+        (json!({"tips": [], "not": []}), "git.input_invalid"),
+        (
+            json!({"tips": [], "tips_refs": [], "not": []}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": [], "tips_refs": ["remotes"], "not": []}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": [], "tips_refs": [{"heads": null}], "not": []}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": [], "tips_refs": null, "not": []}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": blob_of(&s, &json!(over)), "not": []}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": [chain[0]], "not": blob_of(&s, &json!(over))}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": [chain[0]], "not": blob_of(&s, &json!(over[..2500]))}),
+            "git.ok",
+        ),
+        (
+            json!({"tips": blob_of(&s, &json!(over[..2500])), "not": blob_of(&s, &json!(over[..2501]))}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": blob_of(&s, &json!({"a": 1})), "not": []}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": blob_of(&s, &json!([chain[0][..12]])), "not": []}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": [chain[0]], "not": {"blob": {"sha256": cold}}}),
+            "git.read_failed",
+        ),
+        (
+            json!({"tips": [chain[0]], "not": {"blob": {"sha256": cold}, "extra": 1}}),
+            "git.input_invalid",
+        ),
+        (
+            json!({"tips": [chain[0]], "not": null}),
+            "git.input_invalid",
+        ),
+    ] {
+        let read = history(&s, &repository, &json!([{"reachable": query}]));
+        if expected == "git.ok" {
+            assert!(read.is_ok(), "{query}");
+        } else {
+            assert_eq!(code(read), expected, "{query}");
+        }
+    }
+    // A malformed reachable query fetches no blob, as a malformed set query; a well-formed one fetches its blobs.
+    let blob = json!({"blob": {"sha256": cold}});
+    assert!(history_shape_refused(
+        &json!({"queries": [{"reachable": {"tips": [], "tips_refs": ["remotes"], "not": blob}}]})
+    ));
+    assert!(!history_shape_refused(
+        &json!({"queries": [{"reachable": {"tips": [], "tips_refs": ["heads"], "not": blob}}]})
+    ));
+    // A symbolic branch refuses `heads`, as for `count_set`.
+    git(
+        &repository,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    assert_eq!(
+        code(history(
+            &s,
+            &repository,
+            &json!([{"reachable": {"tips": [], "tips_refs": ["heads"], "not": []}}])
+        )),
+        "git.ref_symbolic"
+    );
+}
+
 /// The guest of the real `at` comparison, from `ORBIT_GIT_AT_PROOF=<project>/<instance>/<user>`, and its repository.
 struct Guest {
     project: String,
@@ -645,6 +942,23 @@ fn reachable_pages_with_at_as_main_rev_list_inside_an_incus_instance() {
         .collect();
     let negatives = vec![side_ids[1].clone(), missing.clone()];
     let lost = main_lost(&tips, &negatives);
+    // Main's tips of a work read, every branch's object sorted, here 201, and 101 negatives, sent as `tips_refs` and a blob.
+    let heads: Vec<String> = guest
+        .git(
+            &["for-each-ref", "--format=%(objectname)", "refs/heads"],
+            None,
+        )
+        .lines()
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let many: Vec<String> = side_ids[..100]
+        .iter()
+        .cloned()
+        .chain([missing.clone()])
+        .collect();
+    let branch_lost = main_lost(&heads, &many);
     let empty = main_lost(
         &[chain[100].clone(), side_ids[150].clone(), missing.clone()],
         &[],
@@ -664,15 +978,28 @@ fn reachable_pages_with_at_as_main_rev_list_inside_an_incus_instance() {
     let (ids, pages) = paged(HELD, |skip| {
         ask(json!([{"reachable": {"tips": tips, "not": negatives, "not_remotes": true, "skip": skip}}]))["answers"][0].clone()
     });
+    let not = blob_of(&s, &json!(many));
+    let (branch_ids, branch_pages) = paged(HELD, |skip| {
+        ask(json!([{"reachable": {"tips": [], "tips_refs": ["heads"], "not": not, "not_remotes": true, "skip": skip}}]))["answers"][0].clone()
+    });
     let emptied = ask(
         json!([{"reachable": {"tips": [chain[100], side_ids[150], missing], "not": [], "not_remotes": true, "skip": 0}}]),
     );
     assert!(guest.exec(&["rm", "-rf", &guest.repository]));
     println!(
-        "at {project}/{name} as {user}: main lost {}, paged {} in {pages} pages, empty {}",
+        "at {project}/{name} as {user}: main lost {}, paged {} in {pages} pages; from {} branches main lost {}, paged {} in {branch_pages} pages; empty {}",
         lost.len(),
         ids.len(),
+        heads.len(),
+        branch_lost.len(),
+        branch_ids.len(),
         empty.len()
+    );
+    assert!(branch_lost.len() > HELD, "{}", branch_lost.len());
+    assert_eq!(
+        branch_ids,
+        branch_lost[..HELD],
+        "tips_refs pages are main's first 5,000, in order"
     );
     assert!(lost.len() > HELD, "{}", lost.len());
     assert_eq!(

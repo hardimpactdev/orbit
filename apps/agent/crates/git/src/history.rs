@@ -45,10 +45,14 @@ enum Query {
     IsAncestor([String; 2]),
     /// The paths that differ between two revisions.
     ChangedPaths { from: String, to: String },
-    /// The commits `tips` reach and `not` do not, newest first; a missing commit is skipped.
+    /// The commits `tips` and `tips_refs` reach and `not` do not, newest first; a missing commit is skipped.
     Reachable {
-        tips: Vec<String>,
-        not: Vec<String>,
+        tips: Set,
+        not: Set,
+        /// Tips named by kind, never listed, as `count_set`'s: every branch, sorted by object id as main's tips are, and
+        /// the stash ref.
+        #[serde(default)]
+        tips_refs: Vec<TipsRef>,
         /// Whether every ref under `refs/remotes/` excludes what it reaches too, as `count_set`'s does.
         #[serde(default)]
         not_remotes: bool,
@@ -235,8 +239,8 @@ pub struct History {
     pub answers: Vec<Answer>,
 }
 
-/// Whether a `count_set` or `reached` query of a `git.history.read` input has a shape the read refuses, its lists and
-/// `tips_refs` included. The executor then fetches no blob for the order, so the read itself refuses it
+/// Whether a `count_set`, `reached` or `reachable` query of a `git.history.read` input has a shape the read refuses, its
+/// lists and `tips_refs` included. The executor then fetches no blob for the order, so the read itself refuses it
 /// (`git.input_invalid`) before any blob is looked up, whatever the cache or the store holds. Every other query is left to
 /// the read.
 #[must_use]
@@ -246,10 +250,10 @@ pub fn history_shape_refused(input: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|queries| {
             queries.iter().any(|query| {
-                query
-                    .as_object()
-                    .is_some_and(|map| map.keys().any(|key| key == "count_set" || key == "reached"))
-                    && serde_json::from_value::<Query>(query.clone()).is_err()
+                query.as_object().is_some_and(|map| {
+                    map.keys()
+                        .any(|key| matches!(key.as_str(), "count_set" | "reached" | "reachable"))
+                }) && serde_json::from_value::<Query>(query.clone()).is_err()
             })
         })
 }
@@ -815,6 +819,23 @@ fn plain_branches(system: &NodeSystem, repository: &Path) -> Result<(), Failure>
     Ok(())
 }
 
+/// The object of every ref under `refs/heads/`, once each and sorted, after [`plain_branches`] refuses a symbolic one. Git
+/// leaves a dangling symbolic branch out of both listings.
+fn branch_objects(system: &NodeSystem, repository: &Path) -> Result<Vec<String>, Failure> {
+    plain_branches(system, repository)?;
+    let listed = system.text(
+        CODE,
+        repository,
+        &["for-each-ref", "--format=%(objectname)", "refs/heads/"],
+    )?;
+    Ok(listed
+        .lines()
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
 /// `reached`: the commits of `commits` the repository holds (`rev-list --no-walk --ignore-missing`), less those not
 /// reached from `from` (`rev-list --ignore-missing <held> ^<from>…`), less those reached from `not`. A ref of `from` or
 /// `not` that names nothing, and a missing object id, is skipped.
@@ -877,6 +898,7 @@ fn page(
     let Query::Reachable {
         tips,
         not,
+        tips_refs,
         not_remotes,
         skip,
     } = query
@@ -886,8 +908,8 @@ fn page(
     let (commits, truncated) = reachable(
         system,
         repository,
-        tips,
-        not,
+        [tips.listed()?, not.listed()?],
+        tips_refs,
         Remotes::from(*not_remotes),
         *skip,
     )?;
@@ -1015,17 +1037,28 @@ fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
             .iter()
             .try_for_each(|value| commit(value).map(|_| ())),
         Query::Reachable {
-            tips, not, skip, ..
-        } if !tips.is_empty() && tips.len() + not.len() <= COMMITS => {
+            tips,
+            not,
+            tips_refs,
+            skip,
+            ..
+        } => {
             // `rev-list --skip` takes a C `int`: a larger skip would fail in Git, so it refuses here.
             if skip.is_some_and(|skip| i32::try_from(skip).is_err()) {
                 return Err(invalid("skip is at most 2147483647"));
             }
-            tips.iter().chain(not.iter()).try_for_each(revision)
+            let mut listed = 0;
+            for list in [&mut *tips, &mut *not] {
+                let list = bounded(load(system, list)?)?;
+                list.iter().try_for_each(revision)?;
+                listed += list.len();
+            }
+            if (tips.listed()?.is_empty() && tips_refs.is_empty()) || listed > COMMITS {
+                return Err(invalid("a list names no commit or more than 5000"));
+            }
+            Ok(())
         }
-        Query::Holds(_) | Query::Reachable { .. } => {
-            Err(invalid("a list names no commit or more than 5000"))
-        }
+        Query::Holds(_) => Err(invalid("a list names no commit or more than 5000")),
         Query::Count { from, to } | Query::ChangedPaths { from, to } => {
             revision(from).and_then(|()| revision(to))
         }
@@ -1169,38 +1202,32 @@ fn holds(
         .collect())
 }
 
-/// The commits `tips` reach and `not` do not, at most 5,000, newest first, and whether more were reachable. A missing ref
-/// or commit is skipped. With `remotes` excluded, no commit a ref under `refs/remotes/` reaches is listed either, as main's
+/// The commits `tips` and `tips_refs` reach and `not` do not, at most 5,000, newest first, and whether more were
+/// reachable. A missing ref or commit is skipped. The tips are the listed ones in order, then with `heads` the object of
+/// every branch once each, sorted by id as main's tips of a work read are, then with `stash` the stash's. With `remotes`
+/// excluded, no commit a ref under `refs/remotes/` reaches is listed either, as main's
 /// `rev-list <tips> --not --remotes <negatives>` lists them; with `skip`, the first `skip` of the list are passed over
 /// (`--skip`), so pages of one list read in its order.
 fn reachable(
     system: &NodeSystem,
     repository: &Path,
-    tips: &[String],
-    not: &[String],
+    [tips, not]: [&[String]; 2],
+    tips_refs: &[TipsRef],
     remotes: Remotes,
     skip: Option<u32>,
 ) -> Result<(Vec<String>, bool), Failure> {
-    let mut revisions = Vec::new();
-    for (value, excluded) in tips
-        .iter()
-        .map(|tip| (tip, false))
-        .chain(not.iter().map(|not| (not, true)))
-    {
-        let object = if value.starts_with("refs/") {
-            match resolve(system, CODE, repository, value)? {
-                Some(object) => object,
-                None => continue,
-            }
-        } else {
-            value.clone()
-        };
-        revisions.push(if excluded {
-            format!("^{object}")
-        } else {
-            object
-        });
+    let mut revisions = objects(system, repository, tips, Missing::Skip)?;
+    if tips_refs.contains(&TipsRef::Heads) {
+        revisions.extend(branch_objects(system, repository)?);
     }
+    if tips_refs.contains(&TipsRef::Stash) {
+        revisions.extend(resolve(system, CODE, repository, "refs/stash")?);
+    }
+    revisions.extend(
+        objects(system, repository, not, Missing::Skip)?
+            .into_iter()
+            .map(|object| format!("^{object}")),
+    );
     if !revisions.iter().any(|revision| !revision.starts_with('^')) {
         return Ok((Vec::new(), false));
     }

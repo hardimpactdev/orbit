@@ -681,11 +681,11 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
-| `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached`, and `reachable`'s `not_remotes` and `skip` need `git.history.reachable_not_remotes` and `git.history.reachable_skip` | `{"answers"}` |
+| `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached`, and `reachable`'s `not_remotes`, `skip`, and `tips_refs` with blob lists need `git.history.reachable_not_remotes`, `git.history.reachable_skip` and `git.history.reachable_sets` | `{"answers"}` |
 
 `git.fetch`, `git.checkout`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
-An executor with the git family reports the `git.history.ref`, `git.history.common_paths`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_skip` and `git.fetch.objects_only` features. Earlier agents do not report them, and refuse `not_remotes` and `skip` with `git.input_invalid`. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
+An executor with the git family reports the `git.history.ref`, `git.history.common_paths`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_skip`, `git.history.reachable_sets` and `git.fetch.objects_only` features. Earlier agents do not report them, and refuse `reachable`'s `not_remotes`, `skip`, `tips_refs` and blob lists with `git.input_invalid`. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
 
 `git.fetch` fetches `+<ref>:<into>`, both full refs, from a `source` that is either `{"url": {"url", "credential"}}`, with the credential optional, or `{"bundle": {"path"}}`. It reads the source's ref first, with `ls-remote` or `bundle list-heads`. A source that lacks `ref` answers `commit: null`, changes nothing and makes no repository.
 
@@ -826,7 +826,7 @@ When `path` already holds the same bytes, the new file is removed, `path` takes 
 | `{"merge_base": [X, Y]}` | Their best common ancestor, or `null` |
 | `{"is_ancestor": [X, Y]}` | Whether X is an ancestor of Y |
 | `{"changed_paths": {"from", "to"}}` | `{"count", "paths", "truncated"}`: the paths whose content differs, as `git.worktree.read` lists them |
-| `{"reachable": {"tips", "not", "not_remotes", "skip"}}` | `{"commits", "truncated"}`, and `next_skip` with `skip`: the commits `tips` reach and `not` does not, newest first, as [paged](#paging-reachable) |
+| `{"reachable": {"tips", "tips_refs", "not", "not_remotes", "skip"}}` | `{"commits", "truncated"}`, and `next_skip` with `skip`: the commits `tips` and `tips_refs` reach and `not` does not, newest first, as [paged](#paging-reachable) |
 | `{"ref": R}` | The object id the full ref R names, as `show-ref --verify --hash` gives it, whatever the object's type, or `null` when R does not exist |
 | `{"common_paths": {"to", "base", "against", "names"}}` | `{"base_count", "count", "names"}`: how many paths `to` changed since `base`, how many of those also differ from `to` in every held revision of `against`, and the first `names` of them |
 | `{"count_set": {"tips", "tips_refs", "not", "not_remotes", "ignore_missing", "minus"}}` | How many commits `tips` and `tips_refs` reach that `not` and, with `not_remotes`, the remote-tracking refs do not, less those of `minus`: exact, as a 64-bit count, with no list |
@@ -875,7 +875,7 @@ The order itself holds 4 KiB, so the Gateway sends a list as a blob when the ord
 
 Any other shape of a list fails `git.input_invalid` as the input is parsed, before any blob is looked up. That covers `[["<digest>"]]`, `[{"sha256": …}]`, `{"blob": ["<digest>"]}`, an extra key, and a digest in capitals. So a cached and an uncached blob answer the same.
 
-The executor checks this before it fetches the order's blobs. A `git.history.read` with a `count_set` or `reached` query that would refuse, a blob inside an invalid inline list included, fetches no blob. The read itself then fails `git.input_invalid`, whatever the cache or the store holds. Every other order, and a read of the older queries alone, fetches its blobs as before.
+The executor checks this before it fetches the order's blobs. A `git.history.read` with a `count_set`, `reached` or `reachable` query that would refuse, a blob inside an invalid inline list included, fetches no blob. The read itself then fails `git.input_invalid`, whatever the cache or the store holds. Every other order, and a read of the older queries alone, fetches its blobs as before.
 
 `count_set` runs `rev-list --count [--ignore-missing] [--branches] [--not --remotes --not] --end-of-options <tips> ^<not>… --`. With `minus` it lists instead and counts the commits that `minus` does not hold. The count is exact and unbounded, as main's `rev-list --ignore-missing <tips> --not --remotes <negatives>` is. `not_remotes: true` adds `--remotes`, so every ref under `refs/remotes/` excludes what it reaches. A symbolic `refs/remotes/origin/HEAD` counts through its target, and no remote ref is listed or named. With `ignore_missing: true`, a missing object id is skipped (`--ignore-missing`) and so is a ref of `tips` or `not` that names nothing. With `false`, either fails `git.read_failed`.
 
@@ -898,16 +898,20 @@ Both answers are constant in size, a mask of at most 1,250 digits aside. They ta
 
 #### Paging reachable
 
-`reachable` takes two optional, typed inputs, so the Gateway can read main's list of lost commits (`instance/src/work.rs`) a page at a time. Main lists them with `rev-list --ignore-missing <tips> --not --remotes <negatives>`, and its held step takes at most 5,000.
+`reachable` takes optional, typed inputs, so the Gateway can read main's list of lost commits (`instance/src/work.rs`) a page at a time. Main lists them with `rev-list --ignore-missing <tips> --not --remotes <negatives>`, its tips being every branch's object, and its held step takes at most 5,000.
 
 | Input | Rule |
 | --- | --- |
 | `not_remotes` | A boolean, `false` when left out. `true` excludes what every ref under `refs/remotes/` reaches too, as `count_set`'s does. Feature `git.history.reachable_not_remotes`. |
 | `skip` | A whole number from 0 to 2,147,483,647, the most `rev-list --skip` takes. The answer then starts after the first `skip` commits of the list. Feature `git.history.reachable_skip`. |
+| `tips_refs` | Kinds of tips, `heads` and `stash`, as `count_set`'s. Left out means none. Feature `git.history.reachable_sets`. |
+| `tips`, `not` | An inline list, or a blob list as [the set lists](#set-counts-and-membership) take it. Feature `git.history.reachable_sets` for a blob. |
 
-`null`, another type, a negative, fractional or larger `skip`, and an unknown key fail `git.input_invalid`.
+`heads` adds the object of every ref under `refs/heads/`, and `stash` the object `refs/stash` names; a symbolic branch refuses `git.ref_symbolic`. A blob list takes the set lists' shape rules, blob fetch and errors, and its entries take the inline entries' rules. `tips` and `not` hold at most 5,000 entries together.
 
-The query runs `rev-list --ignore-missing --max-count=5001 [--skip=<skip>] [--not --remotes --not] --end-of-options <tips> ^<not>… --`. Each operand of `tips` and `not` takes the rules above. `--not --remotes --not` is the same code as `count_set`'s. It names no remote ref, and a symbolic `refs/remotes/origin/HEAD` excludes through its target.
+`null`, another type, a negative, fractional or larger `skip`, and an unknown key fail `git.input_invalid`. So do empty `tips` without a `tips_refs` kind.
+
+The query runs `rev-list --ignore-missing --max-count=5001 [--skip=<skip>] [--not --remotes --not] --end-of-options <tips> ^<not>… --`. The tips are the listed ones in order, then with `heads` every branch's object once each, sorted by id as main's tips are, then with `stash` the stash's. Main's held step sends `tips_refs: ["heads"]` and its negatives as a blob, so no order passes 4 KiB. Each operand of `tips` and `not` takes the rules above. `--not --remotes --not` is the same code as `count_set`'s. It names no remote ref, and a symbolic `refs/remotes/origin/HEAD` excludes through its target.
 
 The list is main's, in main's order. Every commit a remote-tracking ref reaches stays out of the list, wherever Git reads it, and the tips keep their given order. So `rev-list` orders the commits it lists as main's call does, also when commit times tie.
 
@@ -917,7 +921,7 @@ The Gateway pages from `skip: 0` with the same `tips`, `not` and `not_remotes`. 
 
 Each page is its own read. A repository that changes between two pages, such as a commit, a fetch or a moved remote-tracking ref, can shift the list under `skip`: a commit can be read twice or not at all. This is the accepted snapshot race of the work read (G9). Main's single call has the same race against the reads after it.
 
-Without `not_remotes` and `skip`, or with `not_remotes: false`, the query, its Git call and its answer are byte for byte as before, with no `next_skip`. `not_remotes` alone keeps the answer `{"commits", "truncated"}`.
+Without `not_remotes`, `skip`, `tips_refs` and blob lists, or with `not_remotes: false`, the query, its Git call and its answer are byte for byte as before, with no `next_skip`. `not_remotes` alone keeps the answer `{"commits", "truncated"}`.
 
 #### Git inside an instance
 
