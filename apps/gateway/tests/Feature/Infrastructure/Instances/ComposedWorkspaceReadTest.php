@@ -421,8 +421,8 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             [, $held] = $this->git($repository, ...['rev-list', '--no-walk=unsorted', '--ignore-missing', ...$commits]);
             $held = array_filter(explode("\n", $held));
             [, $beyond] = $held === [] ? [0, ''] : $this->git($repository, ...['rev-list', '--ignore-missing', ...$held, '--not', ...$from]);
-            $in = array_diff($held, array_filter(explode("\n", $beyond)));
-            $bits = array_map(static fn (string $commit): int => in_array($commit, $in, true) ? 1 : 0, $commits);
+            $in = array_flip(array_diff($held, array_filter(explode("\n", $beyond))));
+            $bits = array_map(static fn (string $commit): int => isset($in[$commit]) ? 1 : 0, $commits);
             $mask = '';
             foreach (array_chunk($bits, 4) as $nibble) {
                 $mask .= dechex(($nibble[0] << 3) | (($nibble[1] ?? 0) << 2) | (($nibble[2] ?? 0) << 1) | ($nibble[3] ?? 0));
@@ -675,4 +675,16 @@ it('leaves baseline none for a default whose index Git cannot read, the named di
     [$main, $composed] = composedBoth($this->clone);
     expect($main['baseline'])->toBe('default_now')->and($composed['baseline'])->toBe('none')
         ->and(Arr::except($composed, ['baseline', 'unpushed', 'commits', 'state', 'stashes']))->toBe(Arr::except($main, ['baseline', 'unpushed', 'commits', 'state', 'stashes']));
+});
+
+it('keeps main\'s result above 5,000 exclusions the copy holds, dropping those another exclusion reaches', function (): void {
+    composedRecord($this->clone);
+    $clone = $this->folder.'/clone';
+    composedCommits($clone, 5001);
+    // Every commit was published, one by one: main counts none of them.
+    $published = array_values(array_filter(explode("\n", composedGit($clone, 'rev-list', '--max-count=5001', 'HEAD'))));
+    [$main, $composed, $executor] = composedBoth($this->clone, $published);
+    $reached = collect($executor->orders)->where('action', 'git.history.read')->flatMap(fn (array $order): array => $order['input']['queries'])
+        ->filter(fn (array $query): bool => isset($query['reached']));
+    expect($main['state'])->toBe('clean')->and($main['unpushed'])->toBe(0)->and($composed)->toBe($main)->and($reached->count())->toBeGreaterThanOrEqual(4);
 });

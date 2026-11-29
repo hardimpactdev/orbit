@@ -543,8 +543,10 @@ final readonly class ContainerWorkspaceRead
     }
 
     /**
-     * The exclusions as one list within the primitives' 5,000 entries. Main's rev-list skips an id the copy lacks
-     * (`--ignore-missing`), so above 5,000 only the ids the copy holds stay: `reached` of the ids from themselves, 5,000 at a time.
+     * The exclusions as one list within the primitives' 5,000 entries, excluding exactly what main's `--not` list excludes. Main's
+     * rev-list skips an id the copy lacks (`--ignore-missing`), so above 5,000 only the ids the copy holds stay: `reached` of the
+     * ids from themselves. An id that another id reaches excludes nothing more, so while the list passes 5,000 those are dropped
+     * too (`redundant`).
      *
      * @param  array{project: string, name: string}  $copy
      * @param  list<string>  $negative
@@ -556,26 +558,79 @@ final readonly class ContainerWorkspaceRead
             return $negative;
         }
         $chunks = array_chunk($negative, self::ListEntries);
-        $queries = [];
-        foreach ($chunks as $chunk) {
-            $list = $this->carry($instance, $chunk, $deadline);
-            $queries[] = ['reached' => ['commits' => $list, 'from' => $list]];
-        }
-        $answers = [];
-        foreach (self::batches($queries) as $batch) {
-            array_push($answers, ...$this->history($instance, $copy, $batch, $deadline));
-        }
+        $lists = array_map(fn (array $chunk): array => $this->carry($instance, $chunk, $deadline), $chunks);
+        $answers = $this->reached($instance, $copy, array_map(static fn (array $list): array => [$list, $list], $lists), $deadline);
         $held = [];
         foreach ($chunks as $index => $chunk) {
             array_push($held, ...self::masked($chunk, $answers[$index] ?? null));
         }
-        $held = self::sorted($held);
+        $held = $this->redundant($instance, $copy, self::sorted($held), $deadline);
         if (count($held) > self::ListEntries) {
-            // More than 5,000 exclusions the copy holds: no list of the primitives carries them.
+            // More than 5,000 exclusions the copy holds, none of which another reaches: no list of the primitives carries them.
             throw new WorkspaceReadUnknown('not_a_repository');
         }
 
         return $held;
+    }
+
+    /**
+     * `$held` less every id that another of them reaches: each part of at most 5,000 ids is checked against every other part by
+     * `reached`. Every dropped id is reached from a kept one (reachability has no cycle), so the kept ids exclude the same commits.
+     * A pair in one part is never compared, so the next pass parts the ids another way, up to three passes while the list still passes 5,000.
+     *
+     * @param  array{project: string, name: string}  $copy
+     * @param  list<string>  $held
+     * @return list<string>
+     */
+    private function redundant(Instance $instance, array $copy, array $held, float $deadline): array
+    {
+        for ($pass = 0; count($held) > self::ListEntries && $pass < 3; $pass++) {
+            $count = (int) ceil(count($held) / self::ListEntries);
+            $parts = array_fill(0, $count, []);
+            foreach ($held as $index => $commit) {
+                // The first pass parts the ids in order, the second interleaves them, the third shifts the first by half a part.
+                $parts[match ($pass) {
+                    0 => intdiv($index, self::ListEntries),
+                    1 => $index % $count,
+                    default => intdiv(($index + intdiv(self::ListEntries, 2)) % count($held), self::ListEntries) % $count,
+                }][] = $commit;
+            }
+            $lists = array_map(fn (array $part): array => $this->carry($instance, $part, $deadline), $parts);
+            [$pairs, $owners] = [[], []];
+            foreach ($lists as $one => $list) {
+                foreach ($lists as $other => $from) {
+                    if ($one !== $other) {
+                        [$pairs[], $owners[]] = [[$list, $from], $one];
+                    }
+                }
+            }
+            $dropped = [];
+            foreach ($this->reached($instance, $copy, $pairs, $deadline) as $query => $answer) {
+                foreach (self::masked($parts[$owners[$query]], $answer) as $commit) {
+                    $dropped[$commit] = true;
+                }
+            }
+            $held = array_values(array_filter($held, static fn (string $commit): bool => ! isset($dropped[$commit])));
+        }
+
+        return $held;
+    }
+
+    /**
+     * `reached` of each pair's commits from its revisions, in batches; the answers in the pairs' order.
+     *
+     * @param  array{project: string, name: string}  $copy
+     * @param  list<array{mixed, mixed}>  $pairs
+     * @return list<mixed>
+     */
+    private function reached(Instance $instance, array $copy, array $pairs, float $deadline): array
+    {
+        $answers = [];
+        foreach (self::batches(array_map(static fn (array $pair): array => ['reached' => ['commits' => $pair[0], 'from' => $pair[1]]], $pairs)) as $batch) {
+            array_push($answers, ...$this->history($instance, $copy, $batch, $deadline));
+        }
+
+        return $answers;
     }
 
     /**
