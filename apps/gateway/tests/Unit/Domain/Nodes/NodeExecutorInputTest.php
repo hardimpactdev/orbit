@@ -163,3 +163,16 @@ it('keeps the enabled families at agent 0.45.0, which adds docker parity and git
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.44.0')['enabled'] ?? null);
     }
 });
+
+it('keeps the enabled families at agent 0.46.0, which only advertises git input features', function () use ($artifacts): void {
+    // Agent 0.46.0 reports the git.history.ref, git.history.common_paths and git.fetch.objects_only host features (#4310).
+    // Features are advertised by the executor and read by admission, never families, so FamilySince does not change.
+    foreach (['git.history.ref', 'git.history.common_paths', 'git.fetch.objects_only'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.46.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.45.0')['enabled'] ?? null);
+    }
+});
