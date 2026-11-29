@@ -285,7 +285,8 @@ final readonly class TaskTurn
         foreach (self::unsettled($group) as $turn) {
             $earlier = self::earlier($turn);
             if ($native->settled($turn) && $earlier['sent'] && is_string($earlier['t3_thread_id'])) {
-                $runs[] = ['thread' => $earlier['t3_thread_id'], 'run' => $earlier['run_id'], 'digest' => $earlier['digest']];
+                $runs[] = ['thread' => $earlier['t3_thread_id'], 'run' => is_string($earlier['run_id']) ? $earlier['run_id'] : null,
+                    'digest' => ValidatedData::string($earlier['digest'])];
             }
         }
         usort($runs, static fn (array $one, array $two): int => [$one['thread'], $one['run'] ?? '', $one['digest']] <=> [$two['thread'], $two['run'] ?? '', $two['digest']]);

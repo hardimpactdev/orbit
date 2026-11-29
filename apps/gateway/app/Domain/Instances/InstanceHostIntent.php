@@ -322,7 +322,7 @@ final readonly class InstanceHostIntent
 
         return array_values($runtimes->map(static fn (InstanceRuntime $runtime): array => ['project' => $runtime->incus_project,
             'container' => $runtime->container_name, 'program' => $runtime->server()->program(),
-            'abandoned' => $groups->has($runtime->instance_id) ? TaskTurn::abandoned($groups[$runtime->instance_id]) : [],
+            'abandoned' => ($group = $groups->get($runtime->instance_id)) instanceof Task ? TaskTurn::abandoned($group) : [],
             'files' => InstanceContainer::t3DropIns($runtime, $folders)])->all());
     }
 
