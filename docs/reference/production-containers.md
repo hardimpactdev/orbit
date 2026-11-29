@@ -100,6 +100,10 @@ The first deploy decides once, from the home, which of two cases it migrates:
 
 A switch-back, and the restoration receipt after a failure before cutover, apply the same rule; any other answer, such as the same `502` as before, is not restored.
 
+### Rollout
+
+The first deploy of an undeployed clone runs in the release controller on the Node. An existing app-prod Node adopts a clone only after the Gateway is updated and the Node is converged with `orbit node:converge <node> --roles=app-prod`, which installs the new controller. Until then its first deploy fails at `Build the Instance release` with `deployment.step_failed`.
+
 ### A checkout production Instance
 
 The first container deploy of a host checkout builds the commit that the checkout serves (see the cases above), copies shared files and SQLite into `/srv/shared` while the checkout serves, and verifies `hot` privately. At cutover, Orbit fences routes with HTTP `503`, acquires the legacy Schedule lock, stops legacy PHP-FPM/Processes/timers, confirms SQLite did not change since backup, checks `hot` through Caddy, records the migration commit in the Node journal, and opens traffic.
@@ -125,8 +129,8 @@ Production container deploys and rollbacks report these error codes:
 | `deployment.host_path_unsupported` | Command or environment references an unmapped host path |
 | `deployment.node_capacity` | Insufficient RAM, swap, or storage pool headroom on the Node |
 | `deployment.not_ready` | Candidate failed private readiness checks |
-| `deployment.selection_invalid` | Live link, inventory, or `after_activation` step order drifted |
+| `deployment.selection_invalid` | Live link, inventory, or `after_activation` step order drifted, or the commit is already retained as `live` or `old`: a new deploy needs a distinct commit, and `instance:rollback` selects `old` |
 | `deployment.selection_unconfirmed` | Gateway has no confirmed release receipt after recovery; re-run `instance:deploy` |
 | `deployment.step_failed` | A deploy step failed |
-| `deployment.switch_failed` | Caddy validation or reload failed during cutover |
+| `deployment.switch_failed` | Caddy validation or reload failed during cutover, or at the first cutover of a migrating checkout a process still runs as the Instance account `orbit-app-<project_id>` (any process whose real, effective, saved or filesystem UID is that account's), checked after the fence and the stop of legacy work and again before the migration commit; Orbit restores the checkout as above |
 | `rollback.release_not_retained` | No stopped `old` release exists |
