@@ -29,7 +29,7 @@ cases:
       - schedule_create: {name: cron, calendar: "0 3 * * *"}
       - schedule_create: {name: peertimer, calendar: "*-*-* 02:00:00", retained: true, instance: peer}
       - process_control: {name: unit, via: engine, sibling: sibling, peer: peer}
-      - process_control: {name: box, via: engine, sibling: sibling}
+      - process_control: {name: box, via: engine, sibling: sibling, peer: peer}
       - process_control: {name: hosted, via: engine, sibling: sibling, on_demand: true, peer: peer}
       - schedule_enable: {name: timer, via: engine, peer: peer}
       - schedule_enable: {name: dropped, via: engine, fault: receipt, peer: peer}
