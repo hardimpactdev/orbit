@@ -14,6 +14,7 @@ import time
 import traceback
 
 from clone_lifecycle import (
+    removal_skips,
     EXECUTOR,
     EXECUTOR_UNIT,
     GATEWAY_DB,
@@ -133,24 +134,6 @@ def traced(method):
 
 # Predating Node actions no engine Route flow may send (bin/check-executor-actions).
 FORBIDDEN_ACTIONS = ('dns.publish_records', 'instance.destroy', 'route.publish_site', 'route.withdraw_site')
-
-
-def removal_skips(steps):
-    """The container-removal steps its own reads make unneeded: the stop of a stopped, ephemeral or absent container, the delete of an
-    absent one, and each disk, spare and rule slot past what the read and the lists hold."""
-    rows = {step['name']: step for step in steps}
-    answer = lambda name: json.loads(rows[name]['output']) if rows.get(name, {}).get('output') not in (None, 'not needed') else {}  # noqa: E731
-    read, rules, volumes = answer('read'), answer('rules').get('rules', []), answer('volumes').get('volumes', [])
-    present = read.get('state') == 'present'
-    disks = [disk for disk in read.get('disks', []) if disk.get('origin') == 'instance' and disk.get('pool') and disk.get('source')]
-    spares = [volume for volume in volumes if volume.get('type') == 'custom']
-    skips = {name for name in rows if (name.startswith('detach-') and int(name[7:]) >= len(disks))
-             or (name.startswith('rule-') and int(name[5:]) >= len(rules)) or (name.startswith('spare-') and int(name[6:]) >= len(spares))}
-    if not present or read.get('status') == 'Stopped' or read.get('ephemeral'):
-        skips.add('stop')
-    if not present:
-        skips |= {name for name in rows if name.startswith('detach-')} | {'delete'}
-    return skips
 
 
 def site_hosts(content):

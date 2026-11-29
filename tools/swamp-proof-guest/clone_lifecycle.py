@@ -149,6 +149,24 @@ def wait_for(read, message, seconds, interval=0.25):
     raise ProofFailure(message)
 
 
+def removal_skips(steps):
+    """The container-removal steps its own reads make unneeded: the stop of a stopped, ephemeral or absent container, the delete of an
+    absent one, and each disk, spare and rule slot past what the read and the lists hold."""
+    rows = {step['name']: step for step in steps}
+    answer = lambda name: json.loads(rows[name]['output']) if rows.get(name, {}).get('output') not in (None, 'not needed') else {}  # noqa: E731
+    read, rules, volumes = answer('read'), answer('rules').get('rules', []), answer('volumes').get('volumes', [])
+    present = read.get('state') == 'present'
+    disks = [disk for disk in read.get('disks', []) if disk.get('origin') == 'instance' and disk.get('pool') and disk.get('source')]
+    spares = [volume for volume in volumes if volume.get('type') == 'custom']
+    skips = {name for name in rows if (name.startswith('detach-') and int(name[7:]) >= len(disks))
+             or (name.startswith('rule-') and int(name[5:]) >= len(rules)) or (name.startswith('spare-') and int(name[6:]) >= len(spares))}
+    if not present or read.get('status') == 'Stopped' or read.get('ephemeral'):
+        skips.add('stop')
+    if not present:
+        skips |= {name for name in rows if name.startswith('detach-')} | {'delete'}
+    return skips
+
+
 class CloneLane:
     KINDS = ('instance.create', 'instance.destroy')
     FAMILIES = 'power\nproof\n'
@@ -671,9 +689,17 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         require(fresh[0] == 404, 'a fresh admission of the deleted Instance did not refuse')
         if via == 'engine':
             steps = {row['name']: row for row in summary['steps']}
-            require(all(row['status'] == 'done' for row in steps.values()) and {'read', 'delete', 'acl', 'inner', 'discard', 'file-power'} <= set(steps)
+            # The bound steps follow the removal's plan: an inner volume's steps only with one, and exactly the steps its own reads made
+            # unneeded done without an order (a stopped or absent container's stop, an absent one's delete, the unused slots).
+            expected = {'read', 'check', 'guard', 'delete', 'acl', 'relist', 'verify', 'rules', 'ruleplan', 'discard', 'file-power'} | (
+                {'volumes', 'plan', 'inner', 'build'} if removal['inner_volume'] else set())
+            unsent = {name for name, row in steps.items() if row['target'] != 'gateway' and row['first_sent_ms'] is None and not row['on_failure']}
+            skips = removal_skips(summary['steps'])
+            require(all(row['status'] == 'done' for row in steps.values()) and expected <= set(steps)
+                    and bool(removal['inner_volume']) == ('inner' in steps) and unsent == skips & set(steps)
                     and 'remove' not in steps and {row['action'] for row in steps.values()} <= self.REMOVAL_ACTIONS | {'instance.destroy_check'},
-                    f'Destroy {operation} did not record each composed step done')
+                    f'Destroy {operation} did not record each composed step done as its plan bound and skipped them: unsent {sorted(unsent)}, '
+                    f'planned skips {sorted(skips & set(steps))}, steps {sorted(f"{name}:{row["status"]}" for name, row in steps.items())}')
             journal = summary['journal']
             opened = [item['operation'] for item in journal if item['record'] == 'open']
             require({item['action'] for item in journal} <= self.REMOVAL_ACTIONS and len(opened) == len(set(opened))
