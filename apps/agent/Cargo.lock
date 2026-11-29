@@ -1748,6 +1748,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "orbit-executor-core",
+ "orbit-executor-instance",
  "serde",
  "serde_json",
  "sha2",

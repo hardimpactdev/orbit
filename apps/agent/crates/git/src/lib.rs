@@ -1241,6 +1241,27 @@ pub(crate) fn head_branch(
     code: &'static str,
     tree: &Path,
 ) -> Result<Option<String>, Failure> {
+    head_branch_decoded(system, code, tree, Decoding::Exact)
+}
+
+/// How a name Git answers as bytes becomes text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decoding {
+    /// Exactly: a name that is not UTF-8 fails.
+    Exact,
+    /// As UTF-8 with U+FFFD for each invalid sequence.
+    Lossy,
+}
+
+/// [`head_branch`]; with [`Decoding::Lossy`], a ref name that is not UTF-8 reads with U+FFFD instead of failing. Such a
+/// name is not resolved by its decoded text, which would name another ref: the caller's own listing of `refs/heads/`
+/// refuses it when it is symbolic.
+pub(crate) fn head_branch_decoded(
+    system: &NodeSystem,
+    code: &'static str,
+    tree: &Path,
+    decoding: Decoding,
+) -> Result<Option<String>, Failure> {
     let ran = system.git(
         LOCAL_SECONDS,
         tree,
@@ -1248,8 +1269,18 @@ pub(crate) fn head_branch(
     )?;
     match ran.code {
         Some(0) => {
-            let named = String::from_utf8(ran.stdout)
-                .map_err(|_| Failure::new(code, "HEAD names a ref that is not UTF-8"))?;
+            let named = match String::from_utf8(ran.stdout) {
+                Ok(named) => named,
+                Err(raw) if decoding == Decoding::Lossy => {
+                    let raw = raw.into_bytes();
+                    let raw = raw.strip_suffix(b"\n").unwrap_or(&raw);
+                    let branch = raw
+                        .strip_prefix(b"refs/heads/")
+                        .ok_or_else(|| Failure::new(code, "HEAD names a ref outside refs/heads"))?;
+                    return Ok(Some(String::from_utf8_lossy(branch).into_owned()));
+                }
+                Err(_) => return Err(Failure::new(code, "HEAD names a ref that is not UTF-8")),
+            };
             let named = named.trim_end_matches('\n');
             let branch = named
                 .strip_prefix("refs/heads/")

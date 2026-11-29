@@ -1,16 +1,23 @@
 //! `git.worktree.read`: the state of one work tree, read only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    entries, full_ref, head_branch, parse, path, require_repository, resolve, Failure, NodeSystem,
+    entries, full_ref, head_branch, head_branch_decoded, parse, path, require_repository, resolve,
+    BlobRef, Decoding, Failure, NodeSystem,
 };
 
 const CODE: &str = "git.read_failed";
+/// How many paths `untracked_except` may name.
+const EXCEPT: usize = 10_000;
+/// How many entries `heads_bound` may ask for first, and how many branches and stash commits it may name.
+const FIRST: usize = 100;
+const NAMED_HEADS: usize = 16;
+const NAMED_STASHES: usize = 256;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +39,38 @@ struct ReadInput {
     /// branch.
     #[serde(default)]
     counts_only: bool,
+    /// Decode paths, branch names and stash labels as UTF-8 with U+FFFD instead of failing, and answer `heads` as a list
+    /// of pairs, so two names that decode alike stay two entries.
+    #[serde(default)]
+    lossy_names: bool,
+    /// Paths that `untracked` leaves out, compared after the read's own decoding: a list, or a blob of a JSON list.
+    #[serde(default, deserialize_with = "crate::given")]
+    untracked_except: Option<Except>,
+    /// Answer `heads` and `stashes` as counts with their first entries and the entries named here.
+    #[serde(default, deserialize_with = "crate::given")]
+    heads_bound: Option<HeadsBound>,
+}
+
+/// The paths of `untracked_except`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Except {
+    Listed(Vec<String>),
+    Blob(BlobRef),
+}
+
+/// What `heads_bound` answers besides the counts.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeadsBound {
+    /// How many branches and stash entries to list first, each in Git's order.
+    first: usize,
+    /// Full refs under `refs/heads/` whose entries are answered wherever they are.
+    #[serde(default)]
+    heads: Vec<String>,
+    /// Stash commits whose entries are answered wherever they are.
+    #[serde(default)]
+    stashes: Vec<String>,
 }
 
 /// The paths of one list, in Git's order, each exactly as Git names it.
@@ -52,6 +91,49 @@ pub struct Stash {
     pub commit: String,
     /// The reflog selector and subject; a byte that is not UTF-8 reads as U+FFFD, as it is only shown.
     pub label: String,
+}
+
+/// One ref under `refs/heads/` and the commit it names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Head {
+    /// The full name.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The commit.
+    pub commit: String,
+}
+
+/// The branches of a full read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Heads {
+    /// Every branch by its full name exactly as Git holds it.
+    Mapped(BTreeMap<String, String>),
+    /// With `lossy_names`: every branch in Git's order, by its decoded name.
+    Listed(Vec<Head>),
+    /// With `heads_bound`.
+    Bounded(Bounded<Head>),
+}
+
+/// The stash entries of a full read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Stashes {
+    /// Every entry, newest first.
+    Listed(Vec<Stash>),
+    /// With `heads_bound`.
+    Bounded(Bounded<Stash>),
+}
+
+/// A bounded list: how many entries there are, the first ones and the ones the order names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Bounded<T> {
+    /// How many entries the work tree holds.
+    pub count: u32,
+    /// The first `first` of them, in Git's order.
+    pub first: Vec<T>,
+    /// Every entry the order names, in Git's order, wherever it stands.
+    pub named: Vec<T>,
 }
 
 /// What one work tree holds.
@@ -80,9 +162,9 @@ pub enum Worktree {
         /// Untracked files that are not ignored.
         untracked: Listed,
         /// The stash's reflog, newest first.
-        stashes: Vec<Stash>,
+        stashes: Stashes,
         /// Every ref under `refs/heads/`, by its full name exactly as Git holds it, and the commit it names.
-        heads: BTreeMap<String, String>,
+        heads: Heads,
         /// Commits on `HEAD` that `against` lacks, only when asked.
         #[serde(skip_serializing_if = "Option::is_none")]
         ahead: Option<u32>,
@@ -114,8 +196,9 @@ pub enum Worktree {
 
 /// Reads one work tree. Every call takes no lock (`--no-optional-locks`) and refreshes no index, and an active split index
 /// refuses, so the read writes no file. A symbolic branch, `HEAD` naming one, or a symbolic `against` refuses. A path or a
-/// branch name that is not UTF-8 fails the read instead of being changed. With `counts_only` only `HEAD`'s own branch is
-/// read and no path is decoded, so neither another branch nor a path can refuse it.
+/// branch name that is not UTF-8 fails the read instead of being changed, unless `lossy_names` asks for U+FFFD. With
+/// `counts_only` only `HEAD`'s own branch is read and no path is decoded, so neither another branch nor a path can refuse
+/// it.
 ///
 /// # Errors
 ///
@@ -128,6 +211,7 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     if input.counts_only && against.is_some() {
         return Err(crate::invalid("against does not go with counts_only"));
     }
+    let except = options(system, &input)?;
     let system = &system.targeted(input.at.as_ref(), input.budget_ms)?;
     if system.probe(CODE, &tree)?.0 == crate::Entry::Missing {
         return Ok(Worktree::Absent);
@@ -142,7 +226,12 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     if input.counts_only {
         return counted(system, &tree, &input);
     }
-    let branch = head_branch(system, CODE, &tree)?;
+    let decoding = if input.lossy_names {
+        Decoding::Lossy
+    } else {
+        Decoding::Exact
+    };
+    let branch = head_branch_decoded(system, CODE, &tree, decoding)?;
     // With `renames`, the status read takes no rename flag, so Git applies the repository's own `status.renames`, then
     // `diff.renames`, then its default (renames, no copies), exactly as `git status --porcelain=v1` does.
     let status = system.bytes(CODE, &tree, &status_args(&input))?;
@@ -154,17 +243,26 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         modified,
         untracked,
     } = listed(&status)?;
-    let heads = heads(system, &tree)?;
-    let stashes = stashes(system, &tree)?;
+    let (heads, stashes) = shaped(
+        heads(system, &tree, decoding)?,
+        stashes(system, &tree)?,
+        &input,
+    )?;
     let (ahead, behind) = match (against, &head) {
         (Some(against), Some(_)) => counts(system, &tree, against)?,
         _ => (None, None),
     };
     let modified = modified
         .into_iter()
-        .map(|(path, from)| Ok((name(path)?, from.map(name).transpose()?)))
+        .map(|(path, from)| {
+            Ok((
+                decoded(path, decoding)?,
+                from.map(|from| decoded(from, decoding)).transpose()?,
+            ))
+        })
         .collect::<Result<Vec<_>, Failure>>()?;
-    let untracked = named(&untracked)?;
+    let mut untracked = named(&untracked, decoding)?;
+    untracked.retain(|path| !except.contains(path));
     let mut read = Worktree::Present {
         head,
         branch,
@@ -204,6 +302,50 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         fill(held_untracked, untracked, &mut left);
     }
     Ok(read)
+}
+
+/// Checks `lossy_names`, `untracked_except` and `heads_bound` before anything runs, and answers the paths
+/// `untracked_except` names.
+fn options(system: &NodeSystem, input: &ReadInput) -> Result<BTreeSet<String>, Failure> {
+    if input.counts_only
+        && (input.lossy_names || input.untracked_except.is_some() || input.heads_bound.is_some())
+    {
+        return Err(crate::invalid(
+            "lossy_names, untracked_except and heads_bound do not go with counts_only",
+        ));
+    }
+    if let Some(bound) = &input.heads_bound {
+        if bound.first > FIRST
+            || bound.heads.len() > NAMED_HEADS
+            || bound.stashes.len() > NAMED_STASHES
+        {
+            return Err(crate::invalid(
+                "heads_bound asks more than 100 first entries, 16 branches or 256 stash commits",
+            ));
+        }
+        for reference in &bound.heads {
+            if !full_ref(reference)?.starts_with("refs/heads/") {
+                return Err(crate::invalid("heads_bound names a ref outside refs/heads"));
+            }
+        }
+        for commit in &bound.stashes {
+            crate::commit(commit)?;
+        }
+    }
+    let except = match &input.untracked_except {
+        Some(Except::Listed(paths)) if paths.len() <= EXCEPT => Some(paths.clone()),
+        Some(Except::Blob(blob)) => {
+            let paths: Vec<String> =
+                serde_json::from_slice(&blob.bytes(system, CODE)?).map_err(|_| {
+                    crate::invalid("untracked_except's blob holds no JSON list of paths")
+                })?;
+            (paths.len() <= EXCEPT).then_some(paths)
+        }
+        Some(Except::Listed(_)) => None,
+        None => Some(Vec::new()),
+    }
+    .ok_or_else(|| crate::invalid("untracked_except names more than 10000 paths"))?;
+    Ok(except.into_iter().collect())
 }
 
 /// The status call; with `renames` it takes no rename flag.
@@ -393,13 +535,18 @@ fn field(record: &[u8], skip: usize) -> &[u8] {
         .unwrap_or_default()
 }
 
-/// Every path as text; one that is not UTF-8 fails the read instead of being changed.
-fn named(paths: &[&[u8]]) -> Result<Vec<String>, Failure> {
-    paths.iter().map(|path| name(path)).collect()
+/// Every path as text; one that is not UTF-8 fails the read instead of being changed, unless the decoding is lossy.
+fn named(paths: &[&[u8]], decoding: Decoding) -> Result<Vec<String>, Failure> {
+    paths.iter().map(|path| decoded(path, decoding)).collect()
 }
 
-fn name(path: &[u8]) -> Result<String, Failure> {
-    String::from_utf8(path.to_vec()).map_err(|_| Failure::new(CODE, "a path is not UTF-8"))
+fn decoded(path: &[u8], decoding: Decoding) -> Result<String, Failure> {
+    match decoding {
+        Decoding::Lossy => Ok(String::from_utf8_lossy(path).into_owned()),
+        Decoding::Exact => {
+            String::from_utf8(path.to_vec()).map_err(|_| Failure::new(CODE, "a path is not UTF-8"))
+        }
+    }
 }
 
 /// Whether the work tree's index is split: its `link` extension names a shared index by a non-null id. It reads the index
@@ -485,8 +632,52 @@ pub(crate) fn linked(index: &[u8], hash: usize) -> Option<bool> {
     Some(false)
 }
 
-/// Every ref under `refs/heads/` by its full name; a symbolic one refuses, and a name that is not UTF-8 fails.
-fn heads(system: &NodeSystem, tree: &Path) -> Result<BTreeMap<String, String>, Failure> {
+/// The branches and stash entries as the order asks for them: a map and a list, a list of pairs with `lossy_names`, or
+/// counts with their first and named entries with `heads_bound`.
+fn shaped(
+    heads: Vec<Head>,
+    stashes: Vec<Stash>,
+    input: &ReadInput,
+) -> Result<(Heads, Stashes), Failure> {
+    if let Some(bound) = &input.heads_bound {
+        let named: BTreeSet<&str> = bound.heads.iter().map(String::as_str).collect();
+        let commits: BTreeSet<&str> = bound.stashes.iter().map(String::as_str).collect();
+        return Ok((
+            Heads::Bounded(Bounded {
+                count: count(heads.len()),
+                first: heads.iter().take(bound.first).cloned().collect(),
+                named: heads
+                    .iter()
+                    .filter(|head| named.contains(head.reference.as_str()))
+                    .cloned()
+                    .collect(),
+            }),
+            Stashes::Bounded(Bounded {
+                count: count(stashes.len()),
+                first: stashes.iter().take(bound.first).cloned().collect(),
+                named: stashes
+                    .iter()
+                    .filter(|stash| commits.contains(stash.commit.as_str()))
+                    .cloned()
+                    .collect(),
+            }),
+        ));
+    }
+    if input.lossy_names {
+        return Ok((Heads::Listed(heads), Stashes::Listed(stashes)));
+    }
+    let mut mapped = BTreeMap::new();
+    for head in heads {
+        if mapped.insert(head.reference, head.commit).is_some() {
+            return Err(Failure::new(CODE, "two branches read as one name"));
+        }
+    }
+    Ok((Heads::Mapped(mapped), Stashes::Listed(stashes)))
+}
+
+/// Every ref under `refs/heads/` by its full name, in Git's order; a symbolic one refuses, and a name that is not UTF-8
+/// fails unless the decoding is lossy.
+fn heads(system: &NodeSystem, tree: &Path, decoding: Decoding) -> Result<Vec<Head>, Failure> {
     let listed = system.bytes(
         CODE,
         tree,
@@ -496,7 +687,7 @@ fn heads(system: &NodeSystem, tree: &Path) -> Result<BTreeMap<String, String>, F
             "refs/heads/",
         ],
     )?;
-    let mut heads = BTreeMap::new();
+    let mut heads = Vec::new();
     let mut fields = listed.split(|byte| *byte == 0);
     while let (Some(first), Some(name)) = (fields.next(), fields.next()) {
         let first = first.strip_prefix(b"\n").unwrap_or(first);
@@ -505,20 +696,21 @@ fn heads(system: &NodeSystem, tree: &Path) -> Result<BTreeMap<String, String>, F
         let (object, symref) = first
             .split_once(' ')
             .ok_or_else(|| Failure::new(CODE, "for-each-ref answered no object"))?;
-        let name = String::from_utf8(name.to_vec())
-            .map_err(|_| Failure::new(CODE, "a branch name is not UTF-8"))?;
+        let name = match decoding {
+            Decoding::Lossy => String::from_utf8_lossy(name).into_owned(),
+            Decoding::Exact => String::from_utf8(name.to_vec())
+                .map_err(|_| Failure::new(CODE, "a branch name is not UTF-8"))?,
+        };
         if !symref.is_empty() {
             return Err(Failure::new(
                 "git.ref_symbolic",
                 format!("{name} is a symbolic ref"),
             ));
         }
-        if heads
-            .insert(name, crate::commit(object)?.to_owned())
-            .is_some()
-        {
-            return Err(Failure::new(CODE, "two branches read as one name"));
-        }
+        heads.push(Head {
+            reference: name,
+            commit: crate::commit(object)?.to_owned(),
+        });
     }
     Ok(heads)
 }

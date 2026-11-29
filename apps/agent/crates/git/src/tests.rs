@@ -576,6 +576,9 @@ fn worktree_read_counts_changes_heads_stashes_and_ahead_behind_and_writes_nothin
         (&["a.txt".to_owned(), "b.txt".to_owned()][..], false)
     );
     let stash = git(&tree, &["rev-parse", "refs/stash"]);
+    let (read::Stashes::Listed(stashes), read::Heads::Mapped(heads)) = (stashes, heads) else {
+        panic!("a plain read lists every stash and maps every branch")
+    };
     assert_eq!(stashes.len(), 1);
     assert_eq!(stashes[0].commit, stash);
     assert!(stashes[0].label.starts_with("stash@{0}: "), "{stashes:?}");
@@ -1142,8 +1145,10 @@ fn a_read_returns_every_branch_by_its_full_name_and_refuses_only_an_active_split
     let s = scratch();
     let (tree, first, second) = work(&s);
     git(&tree, &["update-ref", "refs/heads/refs/heads/main", &first]);
-    let read::Worktree::Present { heads, .. } =
-        worktree_read(&s.system, &json!({"worktree": tree})).expect("read")
+    let read::Worktree::Present {
+        heads: read::Heads::Mapped(heads),
+        ..
+    } = worktree_read(&s.system, &json!({"worktree": tree})).expect("read")
     else {
         panic!("present")
     };
@@ -5431,4 +5436,522 @@ fn counts_only_gives_the_branch_raw_where_main_trims_unicode_white_space() {
     // Main's `Copy::text` trims Unicode white space, so its comparison sees the task branch itself.
     assert_eq!(main_sync(&tree)["branch"], json!("task-6485"));
     assert_eq!(read["branch"].as_str().map(str::trim), Some("task-6485"));
+}
+
+/// Main's `instance.work_read` (`instance/src/work.rs`) run on a scratch work tree: its own Git calls, with the container's
+/// `incus exec … runuser … env -i` prefix dropped and `/srv/workspace` naming the tree, its output decoded as the Node
+/// decodes it, and its state blob given.
+struct MainCopy {
+    tree: PathBuf,
+    state: Vec<u8>,
+}
+
+impl orbit_executor_instance::System for MainCopy {
+    fn run(&self, _seconds: u32, argv: &[String], _stdin: Option<&[u8]>) -> Result<String, String> {
+        if argv.get(1).map(String::as_str) == Some("query") {
+            return Ok(r#"{"status":"Running"}"#.to_owned());
+        }
+        let start = argv
+            .iter()
+            .position(|part| part == "/usr/bin/git")
+            .expect("a Git call");
+        let tree = self.tree.to_str().expect("UTF-8 path");
+        let output = Command::new(GIT)
+            .args(
+                argv[start + 1..]
+                    .iter()
+                    .map(|part| part.replace("/srv/workspace", tree)),
+            )
+            .env("HOME", &self.tree)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
+
+    fn blob(&self, _sha256: &str) -> Result<Vec<u8>, String> {
+        Ok(self.state.clone())
+    }
+
+    fn read(&self, _path: &str) -> Result<Vec<u8>, String> {
+        Err("the read reads no file".to_owned())
+    }
+
+    fn path(&self, value: &str) -> std::path::PathBuf {
+        self.tree
+            .join(".markers")
+            .join(value.trim_start_matches('/'))
+    }
+}
+
+/// Main's work read of `tree` beside the recorded `baseline`, as the Gateway sends it.
+fn main_work(tree: &Path, baseline: &serde_json::Value) -> serde_json::Value {
+    let copy = MainCopy {
+        tree: tree.to_owned(),
+        state: serde_json::to_vec(&json!({"baseline": baseline, "published": []})).expect("state"),
+    };
+    let input = json!({"project": "orbit-instances", "name": "instance-12", "budget_ms": 10_000,
+        "state": {"blob": {"sha256": "0".repeat(64)}}});
+    let answer =
+        orbit_executor_instance::work_read(&copy, "12", &input, u64::MAX).expect("main reads");
+    serde_json::from_str(&answer).expect("main's JSON")
+}
+
+/// The facts of main's work read that a `git.worktree.read` answer gives, picked from main's answer.
+fn main_facts(main: &serde_json::Value) -> serde_json::Value {
+    json!({"head": main["head"], "head_commit": main["head_commit"], "modified": main["modified"],
+        "untracked": main["untracked"], "stashes": main["stashes"]})
+}
+
+/// The same facts from a `git.worktree.read` answer: `HEAD`'s branch and commit, the first five names of each list, and the
+/// stash entries whose commit `baseline_stashes` does not hold, from a plain or a bounded `stashes`.
+fn read_facts(read: &serde_json::Value, baseline_stashes: &[String]) -> serde_json::Value {
+    let five = |list: &serde_json::Value| json!({"count": list["count"], "names": list["paths"].as_array().expect("paths").iter().take(5).collect::<Vec<_>>()});
+    let (count, entries) = match &read["stashes"] {
+        serde_json::Value::Array(entries) => {
+            let left: Vec<&serde_json::Value> = entries
+                .iter()
+                .filter(|entry| {
+                    !baseline_stashes
+                        .iter()
+                        .any(|seen| entry["commit"] == json!(seen))
+                })
+                .collect();
+            (left.len(), left)
+        }
+        bounded => {
+            let named = bounded["named"].as_array().expect("named");
+            let left: Vec<&serde_json::Value> = bounded["first"]
+                .as_array()
+                .expect("first")
+                .iter()
+                .filter(|entry| !named.contains(entry))
+                .collect();
+            let total = usize::try_from(bounded["count"].as_u64().expect("count")).expect("count");
+            (total - named.len(), left)
+        }
+    };
+    json!({
+        "head": read["branch"],
+        "head_commit": if read["branch"].is_null() { json!(null) } else { read["head"].clone() },
+        "modified": five(&read["modified"]),
+        "untracked": five(&read["untracked"]),
+        "stashes": {"count": count, "names": entries.iter().take(5).map(|entry| entry["label"].clone()).collect::<Vec<_>>()},
+    })
+}
+
+/// Main's list of local branches, (name, commit) in Git's order, from its own `for-each-ref` call and its own decoding.
+fn main_heads(tree: &Path) -> Vec<(String, String)> {
+    let listed = git_raw(
+        tree,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/heads",
+            "refs/stash",
+        ],
+    );
+    String::from_utf8_lossy(&listed)
+        .split('\n')
+        .filter_map(|line| {
+            let (object, reference) = line.split_once(' ')?;
+            Some((
+                reference.strip_prefix("refs/heads/")?.to_owned(),
+                object.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// The pairs of a `heads` list, by short name, as main lists them.
+fn short_heads(heads: &serde_json::Value) -> Vec<(String, String)> {
+    heads
+        .as_array()
+        .expect("a list of pairs")
+        .iter()
+        .map(|head| {
+            (
+                head["ref"]
+                    .as_str()
+                    .expect("ref")
+                    .strip_prefix("refs/heads/")
+                    .expect("a branch")
+                    .to_owned(),
+                head["commit"].as_str().expect("commit").to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// A name from raw bytes, which need not be UTF-8.
+fn os(bytes: &[u8]) -> &std::ffi::OsStr {
+    std::ffi::OsStr::from_bytes(bytes)
+}
+
+fn raw_git(tree: &Path, args: &[&std::ffi::OsStr]) {
+    let out = Command::new(GIT)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=T", "-c", "user.email=t@t", "-C"])
+        .arg(tree)
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn worktree_json(s: &Scratch, input: &serde_json::Value) -> serde_json::Value {
+    serde_json::to_value(worktree_read(&s.system, input).expect("read")).expect("json")
+}
+
+#[test]
+fn lossy_names_reads_non_utf8_paths_and_branches_as_main_work_read() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    // A modified name, an untracked one and the checked-out branch, none of them UTF-8, and a stash entry.
+    std::fs::write(tree.join(os(b"mod-\xfe")), "x").expect("name");
+    raw_git(&tree, &[os(b"add"), os(b"--"), os(b"mod-\xfe")]);
+    raw_git(
+        &tree,
+        &[os(b"commit"), os(b"--quiet"), os(b"-m"), os(b"raw")],
+    );
+    std::fs::write(tree.join("a.txt"), "stashed\n").expect("change");
+    git(&tree, &["stash", "--quiet"]);
+    std::fs::write(tree.join(os(b"mod-\xfe")), "changed").expect("change");
+    std::fs::write(tree.join(os(b"raw-\xff\xc3")), "x").expect("name");
+    std::fs::write(tree.join("plain.txt"), "x").expect("name");
+    raw_git(
+        &tree,
+        &[os(b"checkout"), os(b"--quiet"), os(b"-b"), os(b"task-\xff")],
+    );
+    raw_git(
+        &tree,
+        &[os(b"branch"), os(b"side-\xe2\x82"), os(first.as_bytes())],
+    );
+    for input in [
+        json!({"worktree": tree}),
+        json!({"worktree": tree, "lossy_names": false}),
+    ] {
+        assert_eq!(
+            code(worktree_read(&s.system, &input)),
+            "git.read_failed",
+            "{input}"
+        );
+    }
+    let read = worktree_json(&s, &json!({"worktree": tree, "lossy_names": true}));
+    assert_eq!(read["branch"], "task-\u{fffd}", "{read}");
+    assert_eq!(
+        read["untracked"]["paths"],
+        json!(["plain.txt", "raw-\u{fffd}\u{fffd}"])
+    );
+    assert_eq!(read["modified"]["paths"], json!(["mod-\u{fffd}"]));
+    assert_eq!(
+        read_facts(&read, &[]),
+        main_facts(&main_work(&tree, &json!({})))
+    );
+    assert_eq!(short_heads(&read["heads"]), main_heads(&tree));
+    // The same with `renames`, which decodes a rename's source as its path.
+    raw_git(&tree, &[os(b"mv"), os(b"mod-\xfe"), os(b"moved-\xfd")]);
+    let renamed = worktree_json(
+        &s,
+        &json!({"worktree": tree, "lossy_names": true, "renames": true}),
+    );
+    assert_eq!(
+        renamed["renamed_from"],
+        json!({"moved-\u{fffd}": "mod-\u{fffd}"}),
+        "{renamed}"
+    );
+}
+
+#[test]
+fn lossy_names_keeps_two_branches_that_decode_alike_as_two_pairs_as_main_does() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    raw_git(
+        &tree,
+        &[
+            os(b"update-ref"),
+            os(b"refs/heads/x-\xff"),
+            os(first.as_bytes()),
+        ],
+    );
+    raw_git(
+        &tree,
+        &[
+            os(b"update-ref"),
+            os(b"refs/heads/x-\xfe"),
+            os(second.as_bytes()),
+        ],
+    );
+    let read = worktree_json(&s, &json!({"worktree": tree, "lossy_names": true}));
+    // Both raw names read as `x-` U+FFFD, and both stay, each with its own commit, in Git's order of the raw names.
+    assert_eq!(
+        read["heads"],
+        json!([
+            {"ref": "refs/heads/main", "commit": second},
+            {"ref": "refs/heads/x-\u{fffd}", "commit": second},
+            {"ref": "refs/heads/x-\u{fffd}", "commit": first},
+        ])
+    );
+    assert_eq!(short_heads(&read["heads"]), main_heads(&tree));
+    // Main counts both as branches with lost commits and names each, as the pairs let a caller do.
+    let main = main_work(&tree, &json!({}));
+    assert_eq!(main["commits"]["branch_count"], 3, "{main}");
+    let mut names: Vec<String> = short_heads(&read["heads"])
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    assert_eq!(
+        main["commits"]["branches"]
+            .as_array()
+            .expect("branches")
+            .iter()
+            .map(|branch| branch["name"].clone())
+            .collect::<Vec<_>>(),
+        names
+    );
+    assert_eq!(read_facts(&read, &[]), main_facts(&main));
+    // Without the option the two names would collapse, so the read refuses instead.
+    assert_eq!(
+        code(worktree_read(&s.system, &json!({"worktree": tree}))),
+        "git.read_failed"
+    );
+}
+
+fn blob_of(s: &Scratch, value: &serde_json::Value) -> serde_json::Value {
+    use sha2::Digest as _;
+    let bytes = serde_json::to_vec(value).expect("blob");
+    let sha256 = sha2::Sha256::digest(&bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+            hex
+        });
+    std::fs::write(s.at("blobs").join(&sha256), bytes).expect("blob");
+    json!({"blob": {"sha256": sha256}})
+}
+
+#[test]
+fn untracked_except_counts_three_thousand_untracked_minus_the_baseline_as_main_work_read() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    std::fs::create_dir(tree.join("many")).expect("folder");
+    let names: Vec<String> = (0..3000)
+        .map(|index| format!("many/file-{index:04}-{}.txt", "u".repeat(20)))
+        .collect();
+    for name in &names {
+        std::fs::write(tree.join(name), "x").expect("untracked");
+    }
+    // Orbit's own files at the root, which main leaves out by name and the caller adds to the set.
+    std::fs::write(tree.join(".env"), "x").expect("env");
+    std::fs::write(tree.join(".env.testing"), "x").expect("env");
+    std::fs::write(tree.join(os(b"raw-\xff")), "x").expect("name");
+    let left = [names[17].clone(), names[2400].clone()];
+    let baseline: Vec<String> = names
+        .iter()
+        .filter(|name| !left.contains(name))
+        .cloned()
+        .collect();
+    let plain = worktree_json(&s, &json!({"worktree": tree, "lossy_names": true}));
+    assert_eq!(plain["untracked"]["count"], 3003);
+    assert_eq!(
+        plain["untracked"]["truncated"], true,
+        "48 KiB holds no 3,000 names"
+    );
+    let mut except = baseline.clone();
+    except.extend([".env".to_owned(), ".env.testing".to_owned()]);
+    // A baseline name decoded as main decodes it, so the raw name's U+FFFD form leaves it out too.
+    except.push("raw-\u{fffd}".to_owned());
+    let read = worktree_json(
+        &s,
+        &json!({"worktree": tree, "lossy_names": true, "untracked_except": blob_of(&s, &json!(except))}),
+    );
+    assert_eq!(
+        read["untracked"],
+        json!({"count": 2, "paths": left, "truncated": false})
+    );
+    let mut main_baseline = baseline;
+    main_baseline.push("raw-\u{fffd}".to_owned());
+    let main = main_work(&tree, &json!({"untracked": main_baseline}));
+    assert_eq!(
+        main["untracked"],
+        json!({"count": 2, "names": left}),
+        "{main}"
+    );
+    assert_eq!(read_facts(&read, &[]), main_facts(&main));
+    // An inline set works the same, and one too large refuses.
+    let inline = worktree_json(
+        &s,
+        &json!({"worktree": tree, "lossy_names": true,
+        "untracked_except": [".env", ".env.testing", "raw-\u{fffd}"]}),
+    );
+    assert_eq!(inline["untracked"]["count"], 3000);
+    let too_many: Vec<String> = (0..10_001).map(|index| index.to_string()).collect();
+    assert_eq!(
+        code(worktree_read(
+            &s.system,
+            &json!({"worktree": tree, "untracked_except": too_many})
+        )),
+        "git.input_invalid"
+    );
+}
+
+#[test]
+fn heads_bound_answers_seven_hundred_branches_and_many_stashes_as_main_work_read() {
+    use std::fmt::Write as _;
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    let refs = (0..700).fold(String::new(), |mut refs, index| {
+        let _ = writeln!(
+            refs,
+            "create refs/heads/branch-{index:04}-{} {first}",
+            "b".repeat(40)
+        );
+        refs
+    });
+    let mut child = Command::new(GIT)
+        .arg("-C")
+        .arg(&tree)
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("update-ref");
+    std::io::Write::write_all(child.stdin.as_mut().expect("stdin"), refs.as_bytes()).expect("refs");
+    assert!(child.wait().expect("wait").success(), "700 branches");
+    for index in 0..40 {
+        std::fs::write(tree.join("a.txt"), format!("stash {index}\n")).expect("change");
+        git(&tree, &["stash", "--quiet"]);
+    }
+    let stash_commits: Vec<String> = git(
+        &tree,
+        &["log", "--walk-reflogs", "--format=%H", "refs/stash"],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(stash_commits.len(), 40);
+    assert_eq!(
+        code(worktree_read(&s.system, &json!({"worktree": tree}))),
+        "git.read_failed",
+        "the plain read passes its bound"
+    );
+    // The baseline holds the three newest stash entries and ten older ones; the caller names them to subtract them.
+    let baseline: Vec<String> = stash_commits
+        .iter()
+        .take(3)
+        .chain(stash_commits.iter().skip(20).take(10))
+        .cloned()
+        .collect();
+    let read = worktree_json(
+        &s,
+        &json!({"worktree": tree, "heads_bound": {"first": 8, "heads": ["refs/heads/main", "refs/heads/absent"], "stashes": baseline}}),
+    );
+    assert!(read::embedded(&read) < read::ANSWER_BYTES, "bounded");
+    assert_eq!(read["heads"]["count"], 701);
+    assert_eq!(
+        read["heads"]["named"],
+        json!([{"ref": "refs/heads/main", "commit": second}])
+    );
+    assert_eq!(read["heads"]["first"].as_array().expect("first").len(), 8);
+    assert_eq!(
+        read["heads"]["first"][0]["ref"],
+        format!("refs/heads/branch-0000-{}", "b".repeat(40))
+    );
+    assert_eq!(read["stashes"]["count"], 40);
+    assert_eq!(
+        read["stashes"]["named"]
+            .as_array()
+            .expect("named")
+            .iter()
+            .map(|entry| entry["commit"].as_str().expect("commit").to_owned())
+            .collect::<Vec<_>>(),
+        baseline
+    );
+    assert_eq!(
+        read["stashes"]["first"][0]["commit"],
+        json!(stash_commits[0])
+    );
+    let main = main_work(
+        &tree,
+        &json!({"heads": [first, second], "stashes": baseline}),
+    );
+    assert_eq!(main["stashes"]["count"], 27, "{main}");
+    assert_eq!(main["head_commit"], json!(second));
+    assert_eq!(read_facts(&read, &baseline), main_facts(&main));
+    assert_eq!(main_heads(&tree).len(), 701);
+    // Past its caps the bound refuses.
+    for bound in [
+        json!({"first": 101}),
+        json!({"first": 1, "heads": ["refs/tags/v1"]}),
+        json!({"first": 1, "heads": vec!["refs/heads/main"; 17]}),
+        json!({"first": 1, "stashes": ["not-a-commit"]}),
+        json!({"first": 1, "other": true}),
+        json!(null),
+    ] {
+        assert_eq!(
+            code(worktree_read(
+                &s.system,
+                &json!({"worktree": tree, "heads_bound": bound})
+            )),
+            "git.input_invalid",
+            "{bound}"
+        );
+    }
+}
+
+#[test]
+fn the_new_options_refuse_counts_only_and_null_and_change_nothing_when_off() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    std::fs::write(tree.join("a.txt"), "three\n").expect("change");
+    std::fs::write(tree.join("u.txt"), "x").expect("untracked");
+    git(&tree, &["stash", "--quiet", "--include-untracked"]);
+    std::fs::write(tree.join("v.txt"), "x").expect("untracked");
+    let plain =
+        serde_json::to_string(&worktree_read(&s.system, &json!({"worktree": tree})).expect("read"))
+            .expect("json");
+    for off in [
+        json!({"worktree": tree, "lossy_names": false}),
+        json!({"worktree": tree, "untracked_except": []}),
+        json!({"worktree": tree, "untracked_except": ["absent.txt"]}),
+    ] {
+        let read = worktree_read(&s.system, &off).expect("read");
+        assert_eq!(serde_json::to_string(&read).expect("json"), plain, "{off}");
+    }
+    // The texts come from one struct serialization, whose order `preserve_order` does not change; the shape is a value.
+    let value: serde_json::Value = serde_json::from_str(&plain).expect("json");
+    assert!(value["heads"]["refs/heads/main"].is_string(), "{plain}");
+    assert!(value["stashes"].is_array(), "{plain}");
+    for input in [
+        json!({"worktree": tree, "counts_only": true, "lossy_names": true}),
+        json!({"worktree": tree, "counts_only": true, "untracked_except": []}),
+        json!({"worktree": tree, "counts_only": true, "heads_bound": {"first": 1}}),
+        json!({"worktree": tree, "lossy_names": null}),
+        json!({"worktree": tree, "untracked_except": null}),
+        json!({"worktree": tree, "untracked_except": [1]}),
+    ] {
+        assert_eq!(
+            code(worktree_read(&s.system, &input)),
+            "git.input_invalid",
+            "{input}"
+        );
+    }
+    assert_eq!(
+        code(worktree_read(
+            &s.system,
+            &json!({"worktree": tree, "untracked_except": {"blob": {"sha256": "a".repeat(64)}}})
+        )),
+        "git.read_failed",
+        "a blob the executor does not hold"
+    );
 }

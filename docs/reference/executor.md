@@ -676,7 +676,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.fetch` | `repository`, `ref`, optional `into` (left out: feature `git.fetch.objects_only`), `source`, `create` | `{"commit", "changes"}` |
 | `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
-| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
+| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except` and `heads_bound` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref` and `common_paths` queries need features `git.history.ref` and `git.history.common_paths` | `{"answers"}` |
 
@@ -760,7 +760,19 @@ The last fact is the whole of `refs/heads/`, and no count stands for it: two rea
 
 An executor with the git family reports the `git.worktree.counts_only` feature. Earlier agents refuse the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature.
 
-The read parses Git's NUL-separated output as bytes. A path or a branch name that is not UTF-8 fails `git.read_failed` instead of being changed. Every call runs with `--no-optional-locks` and `core.untrackedCache=false`. A work tree whose index is split refuses. The read finds it in the index file itself, read in Rust: a `link` extension whose shared index id is not null. It runs no Git command for it, so the read writes no file under `.git`. A leftover `sharedindex.*` file or `core.splitIndex=false` alone does not refuse.
+`"lossy_names": true` decodes every path, branch name and stash label as UTF-8 with U+FFFD for each invalid sequence, as main's `instance.work_read` decodes them. `HEAD`'s branch reads the same way. Such a branch is not resolved by its decoded name, which would name another ref; the listing of `refs/heads/` refuses it when it is symbolic.
+
+Two raw branch names can decode to one, such as `x-` with byte `ff` and `x-` with byte `fe`. So with `lossy_names`, `heads` is a list of `{"ref", "commit"}` pairs in Git's order of the raw names, and both stay, as main keeps both (name, commit) pairs. A map would keep one of them, and without the option such names fail the read instead.
+
+`"untracked_except"` names paths that `untracked` leaves out: a list of at most 10,000, or a blob reference to a JSON list of them. Each untracked path is compared after the read's own decoding, so with `lossy_names` a baseline name that main recorded with U+FFFD matches. `untracked.count` is then the exact count of the rest, and `paths` lists the first of them within the bound, in Git's order. Main also leaves out the root `.env` and `.env.testing`. The primitive knows no such name, so the caller adds them to the set.
+
+`"heads_bound": {"first", "heads", "stashes"}` answers `heads` and `stashes` each as `{"count", "first", "named"}`, so a work tree with 700 branches answers within the bound. `count` is every entry, `first` the first `first` of them in Git's order (0 to 100), and `named` every entry the order names, wherever it stands. `heads` names up to 16 full refs under `refs/heads/`, such as `HEAD`'s branch and its target, and `stashes` up to 256 stash commits, such as the baseline's. Branch entries are `{"ref", "commit"}` pairs, so a decoded name that two branches share names both.
+
+A work read subtracts the baseline's stashes from these: the entries left are `count` less `named`, and the first of them are `first` less `named`. It finds the commit of `HEAD`'s branch in `heads.named`, or in `head`. An answer that still passes 48 KiB, from very long names or labels, fails `git.read_failed` as before.
+
+None of the three goes with `counts_only`, which fails `git.input_invalid`. The configuration scan, the split index check, `budget_ms` and every rule of [Git inside an instance](#git-inside-an-instance) apply unchanged. An executor with the git family reports the three features; earlier agents refuse the fields with `git.input_invalid`. Without them, or with `"lossy_names": false` or an empty `untracked_except`, the answer is exactly as before.
+
+The read parses Git's NUL-separated output as bytes. A path or a branch name that is not UTF-8 fails `git.read_failed` instead of being changed, unless `lossy_names` asks for U+FFFD. Every call runs with `--no-optional-locks` and `core.untrackedCache=false`. A work tree whose index is split refuses. The read finds it in the index file itself, read in Rust: a `link` extension whose shared index id is not null. It runs no Git command for it, so the read writes no file under `.git`. A leftover `sharedindex.*` file or `core.splitIndex=false` alone does not refuse.
 
 Git always runs as `/usr/bin/git` with an argument list fixed in Rust, through `timeout`, never through a shell. The environment is cleared and then set to a fixed `PATH`, `HOME=/nonexistent`, `LC_ALL=C`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0` and `GIT_ASKPASS=/bin/false`. `GIT_CEILING_DIRECTORIES` is the named folder's parent, and the folder must be the repository's or work tree's own top, so a path inside another repository never resolves to it.
 
