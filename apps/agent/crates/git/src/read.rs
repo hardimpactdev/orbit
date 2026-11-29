@@ -12,8 +12,10 @@ use crate::{
 };
 
 const CODE: &str = "git.read_failed";
-/// How many paths `untracked_except` may name.
+/// How many paths `untracked_except` and how many commits `stashes_except` may name.
 const EXCEPT: usize = 10_000;
+/// How many untracked paths the options keep room for before modified paths take the bound: as many as main names.
+const RESERVED: usize = 5;
 /// How many entries `heads_bound` may ask for first, and how many branches and stash commits it may name.
 const FIRST: usize = 100;
 const NAMED_HEADS: usize = 16;
@@ -49,9 +51,12 @@ struct ReadInput {
     /// Answer `heads` and `stashes` as counts with their first entries and the entries named here.
     #[serde(default, deserialize_with = "crate::given")]
     heads_bound: Option<HeadsBound>,
+    /// Stash commits whose entries `stashes` leaves out, before any bound: a list, or a blob of a JSON list.
+    #[serde(default, deserialize_with = "crate::given")]
+    stashes_except: Option<Except>,
 }
 
-/// The paths of `untracked_except`.
+/// The paths of `untracked_except`, or the commits of `stashes_except`.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum Except {
@@ -211,7 +216,7 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     if input.counts_only && against.is_some() {
         return Err(crate::invalid("against does not go with counts_only"));
     }
-    let except = options(system, &input)?;
+    let (except, stashes_except) = options(system, &input)?;
     let system = &system.targeted(input.at.as_ref(), input.budget_ms)?;
     if system.probe(CODE, &tree)?.0 == crate::Entry::Missing {
         return Ok(Worktree::Absent);
@@ -240,14 +245,17 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         staged,
         unstaged,
         unmerged,
-        modified,
+        mut modified,
         untracked,
     } = listed(&status)?;
-    let (heads, stashes) = shaped(
-        heads(system, &tree, decoding)?,
-        stashes(system, &tree)?,
-        &input,
-    )?;
+    let optioned = input.optioned();
+    if optioned {
+        // Porcelain v1's order, which main reads: every tracked path sorted by its raw bytes, a conflict among the rest.
+        modified.sort_by(|left, right| left.0.cmp(right.0));
+    }
+    let mut stashes = stashes(system, &tree)?;
+    stashes.retain(|stash| !stashes_except.contains(&stash.commit));
+    let (heads, stashes) = shaped(heads(system, &tree, decoding)?, stashes, &input)?;
     let (ahead, behind) = match (against, &head) {
         (Some(against), Some(_)) => counts(system, &tree, against)?,
         _ => (None, None),
@@ -285,7 +293,20 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         ahead,
         behind,
     };
-    let mut left = ANSWER_BYTES.checked_sub(embedded(&read)).ok_or_else(|| {
+    let reserve = if optioned { RESERVED } else { 0 };
+    fill_lists(&mut read, modified, untracked, reserve)?;
+    Ok(read)
+}
+
+/// Lists `modified` and `untracked` paths in the bound the branches and stashes leave. The first `reserve` untracked paths,
+/// [`RESERVED`] with the options, keep their room before modified paths take the rest.
+fn fill_lists(
+    read: &mut Worktree,
+    modified: Vec<(String, Option<String>)>,
+    untracked: Vec<String>,
+    reserve: usize,
+) -> Result<(), Failure> {
+    let mut left = ANSWER_BYTES.checked_sub(embedded(&*read)).ok_or_else(|| {
         Failure::new(
             CODE,
             "the work tree's branches and stashes exceed the answer's bound",
@@ -296,22 +317,41 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         renamed_from,
         untracked: held_untracked,
         ..
-    } = &mut read
+    } = read
     {
+        let reserved = untracked
+            .iter()
+            .take(reserve)
+            .map(|path| embedded(path).saturating_sub(2) + 1)
+            .sum::<usize>()
+            .min(left);
+        left -= reserved;
         fill_renamed(held_modified, renamed_from, modified, &mut left);
+        left += reserved;
         fill(held_untracked, untracked, &mut left);
     }
-    Ok(read)
+    Ok(())
 }
 
-/// Checks `lossy_names`, `untracked_except` and `heads_bound` before anything runs, and answers the paths
-/// `untracked_except` names.
-fn options(system: &NodeSystem, input: &ReadInput) -> Result<BTreeSet<String>, Failure> {
-    if input.counts_only
-        && (input.lossy_names || input.untracked_except.is_some() || input.heads_bound.is_some())
-    {
+impl ReadInput {
+    /// Whether the order asks for any of `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`.
+    fn optioned(&self) -> bool {
+        self.lossy_names
+            || self.untracked_except.is_some()
+            || self.heads_bound.is_some()
+            || self.stashes_except.is_some()
+    }
+}
+
+/// Checks `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` before anything runs, and answers the
+/// paths `untracked_except` names and the commits `stashes_except` names.
+fn options(
+    system: &NodeSystem,
+    input: &ReadInput,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), Failure> {
+    if input.counts_only && input.optioned() {
         return Err(crate::invalid(
-            "lossy_names, untracked_except and heads_bound do not go with counts_only",
+            "lossy_names, untracked_except, heads_bound and stashes_except do not go with counts_only",
         ));
     }
     if let Some(bound) = &input.heads_bound {
@@ -323,29 +363,45 @@ fn options(system: &NodeSystem, input: &ReadInput) -> Result<BTreeSet<String>, F
                 "heads_bound asks more than 100 first entries, 16 branches or 256 stash commits",
             ));
         }
-        for reference in &bound.heads {
-            if !full_ref(reference)?.starts_with("refs/heads/") {
-                return Err(crate::invalid("heads_bound names a ref outside refs/heads"));
-            }
+        // A selector is only compared with the listing, never passed to Git, so it takes the listing's rule: any name
+        // under `refs/heads/`, so every full name the read lists round-trips.
+        if bound.heads.iter().any(|reference| {
+            reference
+                .strip_prefix("refs/heads/")
+                .is_none_or(str::is_empty)
+        }) {
+            return Err(crate::invalid("heads_bound names a ref outside refs/heads"));
         }
         for commit in &bound.stashes {
             crate::commit(commit)?;
         }
     }
-    let except = match &input.untracked_except {
-        Some(Except::Listed(paths)) if paths.len() <= EXCEPT => Some(paths.clone()),
-        Some(Except::Blob(blob)) => {
-            let paths: Vec<String> =
-                serde_json::from_slice(&blob.bytes(system, CODE)?).map_err(|_| {
-                    crate::invalid("untracked_except's blob holds no JSON list of paths")
-                })?;
-            (paths.len() <= EXCEPT).then_some(paths)
-        }
-        Some(Except::Listed(_)) => None,
-        None => Some(Vec::new()),
+    let except = excepted(system, input.untracked_except.as_ref(), "untracked_except")?;
+    let stashes = excepted(system, input.stashes_except.as_ref(), "stashes_except")?;
+    for commit in &stashes {
+        crate::commit(commit)?;
     }
-    .ok_or_else(|| crate::invalid("untracked_except names more than 10000 paths"))?;
-    Ok(except.into_iter().collect())
+    Ok((except, stashes))
+}
+
+/// The names of `untracked_except` or `stashes_except`: at most 10,000, inline or from a blob of a JSON list.
+fn excepted(
+    system: &NodeSystem,
+    except: Option<&Except>,
+    field: &str,
+) -> Result<BTreeSet<String>, Failure> {
+    let names = match except {
+        None => Vec::new(),
+        Some(Except::Listed(names)) => names.clone(),
+        Some(Except::Blob(blob)) => serde_json::from_slice(&blob.bytes(system, CODE)?)
+            .map_err(|_| crate::invalid(format!("{field}'s blob holds no JSON list of strings")))?,
+    };
+    if names.len() > EXCEPT {
+        return Err(crate::invalid(format!(
+            "{field} names more than 10000 entries"
+        )));
+    }
+    Ok(names.into_iter().collect())
 }
 
 /// The status call; with `renames` it takes no rename flag.

@@ -274,7 +274,8 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     }
     // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it. And
     // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named. And
-    // `lossy_names`, `untracked_except` and `heads_bound`: names as U+FFFD, untracked paths left out, bounded branch lists.
+    // `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`: names as U+FFFD, untracked paths left out,
+    // bounded branch and stash lists, and stash entries left out.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitWorktreeRead) {
         features.extend([
             "git.worktree.renames",
@@ -282,6 +283,7 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
             "git.worktree.lossy_names",
             "git.worktree.untracked_except",
             "git.worktree.heads_bound",
+            "git.worktree.stashes_except",
         ]);
     }
     // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
@@ -657,7 +659,7 @@ mod tests {
         // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
         assert_eq!(
             capability_report(&settings("host\ngit"))["features"],
-            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
     }
 
@@ -675,10 +677,10 @@ mod tests {
         };
         assert_eq!(
             capability_report(&settings("git"))["features"],
-            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
         let without = capability_report(&settings("host\ndocker"));
-        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
+        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
             assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
         }
         // The docker and git families report both sets, each beside the other.
@@ -690,6 +692,7 @@ mod tests {
                 "git.worktree.lossy_names",
                 "git.worktree.untracked_except",
                 "git.worktree.heads_bound",
+                "git.worktree.stashes_except",
                 "docker.container.parity",
                 "docker.container.restart_parity",
                 "docker.container.read_replay",
@@ -717,6 +720,7 @@ mod tests {
                 "git.worktree.lossy_names",
                 "git.worktree.untracked_except",
                 "git.worktree.heads_bound",
+                "git.worktree.stashes_except",
                 "docker.container.parity",
                 "docker.container.restart_parity",
                 "docker.container.read_replay",

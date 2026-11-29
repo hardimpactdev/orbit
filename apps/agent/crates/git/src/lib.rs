@@ -1272,6 +1272,17 @@ pub(crate) fn head_branch_decoded(
             let named = match String::from_utf8(ran.stdout) {
                 Ok(named) => named,
                 Err(raw) if decoding == Decoding::Lossy => {
+                    // The raw name cannot be passed to `symbolic-ref --quiet -- <ref>` as text, so the ref is checked by
+                    // Git itself: `HEAD` resolved through every level names the same ref only when the one it names is
+                    // not symbolic, existing or dangling.
+                    let resolved =
+                        system.git(LOCAL_SECONDS, tree, &["symbolic-ref", "--quiet", "HEAD"])?;
+                    if resolved.code != Some(0) || resolved.stdout != raw.as_bytes() {
+                        return Err(Failure::new(
+                            "git.ref_symbolic",
+                            "HEAD names a symbolic ref",
+                        ));
+                    }
                     let raw = raw.into_bytes();
                     let raw = raw.strip_suffix(b"\n").unwrap_or(&raw);
                     let branch = raw
