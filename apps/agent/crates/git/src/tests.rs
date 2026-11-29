@@ -5820,3 +5820,200 @@ fn set_queries_refuse_short_ids_unknown_fields_and_nulls() {
         "git.repository_missing"
     );
 }
+
+/// The real `at` comparison: `ORBIT_GIT_AT_PROOF=<project>/<instance>/<user>` names a running Incus instance whose user
+/// has `/usr/bin/git`. The test makes a bare repository under `/tmp` there, compares `count_set` and `reached` read with
+/// `at` against main's own `rev-list` calls run in the same instance, and removes the repository.
+#[test]
+#[ignore = "needs a running Incus instance: ORBIT_GIT_AT_PROOF=<project>/<instance>/<user>"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one guest repository, main's calls in it, and the read with at"
+)]
+fn set_queries_with_at_answer_as_main_rev_list_calls_inside_an_incus_instance() {
+    use std::fmt::Write as _;
+    let proof = std::env::var("ORBIT_GIT_AT_PROOF").expect("ORBIT_GIT_AT_PROOF");
+    let [project, name, user]: [&str; 3] = proof
+        .split('/')
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("<project>/<instance>/<user>");
+    let repository = format!("/tmp/orbit-git-at-proof-{}", std::process::id());
+    let guest = |args: &[&str], stdin: Option<&str>| -> String {
+        let mut command = Command::new(INCUS);
+        command
+            .args([
+                "--project",
+                project,
+                "exec",
+                name,
+                "--",
+                RUNUSER,
+                "-u",
+                user,
+                "--",
+                ENV,
+                "-i",
+            ])
+            .args(["GIT_CONFIG_GLOBAL=/dev/null", GIT, "-C", &repository])
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stdin(if stdin.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::null()
+            });
+        let mut child = command.spawn().expect("incus");
+        if let Some(stdin) = stdin {
+            std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stdin.as_bytes())
+                .expect("stdin");
+        }
+        let out = child.wait_with_output().expect("incus");
+        assert!(out.status.success(), "guest git {:?}", args.first());
+        String::from_utf8(out.stdout)
+            .expect("utf-8")
+            .trim()
+            .to_owned()
+    };
+    let status = Command::new(INCUS)
+        .args([
+            "--project",
+            project,
+            "exec",
+            name,
+            "--",
+            RUNUSER,
+            "-u",
+            user,
+            "--",
+        ])
+        .args([GIT, "init", "--quiet", "--bare", &repository])
+        .status()
+        .expect("incus");
+    assert!(status.success());
+    // 6,000 commits on main and 1,200 one-commit side branches, as `graph` makes them on the Node.
+    let (length, sides) = (6000, 1200);
+    let mut stream = String::new();
+    for mark in 1..=length {
+        let _ = write!(
+            stream,
+            "commit refs/heads/main\nmark :{mark}\ncommitter T <t@t> {mark} +0000\ndata 0\n"
+        );
+        if mark > 1 {
+            let _ = writeln!(stream, "from :{}", mark - 1);
+        }
+        stream.push('\n');
+    }
+    for side in 0..sides {
+        let mark = length + 1 + side;
+        let _ = write!(
+            stream,
+            "commit refs/heads/side-{side}\nmark :{mark}\ncommitter T <t@t> {mark} +0000\ndata 0\nfrom :{}\n\n",
+            1 + side % length
+        );
+    }
+    guest(&["fast-import", "--quiet"], Some(&stream));
+    let id = |revision: &str| guest(&["rev-parse", revision], None);
+    let chain: Vec<String> = guest(&["rev-list", "--reverse", "refs/heads/main"], None)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let side_ids: Vec<String> = (0..sides)
+        .map(|side| id(&format!("refs/heads/side-{side}")))
+        .collect();
+    guest(
+        &["update-ref", "refs/remotes/origin/main", &chain[499]],
+        None,
+    );
+    guest(
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+        None,
+    );
+    guest(
+        &["update-ref", "refs/remotes/upstream/x", &side_ids[700]],
+        None,
+    );
+    let main_unreachable =
+        |tips: &[String], negatives: &[String]| -> std::collections::BTreeSet<String> {
+            let mut args = vec!["rev-list", "--ignore-missing"];
+            args.extend(tips.iter().map(String::as_str));
+            args.extend(["--not", "--remotes"]);
+            args.extend(negatives.iter().map(String::as_str));
+            guest(&args, None).lines().map(str::to_owned).collect()
+        };
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+    let mut tips = side_ids.clone();
+    tips.extend([chain[5999].clone(), missing.clone()]);
+    let negatives: Vec<String> = side_ids[..10]
+        .iter()
+        .cloned()
+        .chain([missing.clone()])
+        .collect();
+    let lost = main_unreachable(&tips, &negatives);
+    assert!(lost.len() > 5000 + 1000, "{}", lost.len());
+    let minus: Vec<String> = lost.iter().take(5000).cloned().collect();
+    let per_head = main_unreachable(std::slice::from_ref(&chain[5999]), &negatives)
+        .into_iter()
+        .filter(|commit| !minus.contains(commit))
+        .count();
+    // Main's held step against the default's heads, chain 3000 and sides 0 to 9, over 5,000 commits.
+    let heads: Vec<String> = std::iter::once(chain[2999].clone())
+        .chain(side_ids[..10].iter().cloned())
+        .collect();
+    let mut commits: Vec<String> = chain.iter().rev().skip(100).take(4990).cloned().collect();
+    commits.extend(side_ids[..9].iter().cloned());
+    commits.push(missing);
+    let found: std::collections::BTreeSet<String> = {
+        let mut args = vec!["rev-list", "--no-walk", "--ignore-missing"];
+        args.extend(commits.iter().map(String::as_str));
+        guest(&args, None).lines().map(str::to_owned).collect()
+    };
+    let beyond: std::collections::BTreeSet<String> = {
+        let mut args = vec!["rev-list", "--ignore-missing"];
+        args.extend(found.iter().map(String::as_str));
+        args.push("--not");
+        args.extend(heads.iter().map(String::as_str));
+        guest(&args, None).lines().map(str::to_owned).collect()
+    };
+    let held: std::collections::BTreeSet<String> = found.difference(&beyond).cloned().collect();
+    let s = scratch();
+    let at = json!({"instance": {"project": project, "name": name}, "user": user});
+    let answered = history_read(
+        &s.system,
+        &json!({"repository": repository, "budget_ms": 10_000, "at": at, "queries": [
+            {"count_set": {"tips": blob_of(&s, &json!(tips)), "not": blob_of(&s, &json!(negatives)), "not_remotes": true, "ignore_missing": true}},
+            {"count_set": {"tips": [chain[5999]], "not": blob_of(&s, &json!(negatives)), "not_remotes": true, "ignore_missing": true, "minus": blob_of(&s, &json!(minus))}},
+            {"reached": {"commits": blob_of(&s, &json!(commits)), "from": heads}},
+        ]}),
+    )
+    .map(|answer| serde_json::to_value(answer).expect("json"));
+    let removed = Command::new(INCUS)
+        .args([
+            "--project",
+            project,
+            "exec",
+            name,
+            "--",
+            "rm",
+            "-rf",
+            &repository,
+        ])
+        .status()
+        .expect("incus");
+    assert!(removed.success());
+    println!(
+        "at {project}/{name} as {user}: lost {}, per head {per_head}, held {} of {}",
+        lost.len(),
+        held.len(),
+        commits.len()
+    );
+    assert_eq!(
+        answered.expect("history"),
+        json!({"answers": [lost.len(), per_head, expected_mask(&commits, &held)]})
+    );
+    assert!(held.len() > 2000, "{}", held.len());
+}
