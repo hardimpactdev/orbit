@@ -79,6 +79,9 @@ final readonly class Engine
         'systemd.unit.ensure' => 'applied', 'docker.container.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output',
         // The Incus reads (ADR 0271 N3) answer the instance or `absent`, and a pool's volumes, as output.
         'incus.instance.read' => 'output', 'incus.volume.list' => 'output',
+        // The Incus writes, the ufw rule and the host's file removal of instance.destroy answer their changes; the rule list its rules.
+        'incus.instance.ensure' => 'applied', 'incus.device.ensure' => 'applied', 'incus.volume.ensure' => 'applied', 'incus.acl.ensure' => 'applied',
+        'ufw.ensure_rule' => 'applied', 'ufw.rule.list' => 'output',
         // A Process restart's unit and container reads answer the run they pin, and its restarts how they restarted, as output.
         ProcessControlEngineFlow::UnitReadAction => 'output', ProcessControlEngineFlow::ContainerReadAction => 'output',
         ProcessControlEngineFlow::UnitRestartAction => 'output', ProcessControlEngineFlow::ContainerRestartAction => 'output',

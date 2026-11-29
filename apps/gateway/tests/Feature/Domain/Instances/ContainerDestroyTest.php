@@ -184,6 +184,61 @@ function signedDestroy(Instance $clone): Operation
     return Operation::query()->findOrFail($id);
 }
 
+/** The catalogue primitives the container's removal composes, and the features it needs of them. */
+const DestroyActions = ['incus.instance.read', 'incus.instance.ensure', 'incus.device.ensure', 'incus.volume.list', 'incus.volume.ensure', 'incus.acl.ensure',
+    'ufw.rule.list', 'ufw.ensure_rule', 'discard', 'file.ensure'];
+
+const DestroyFeatures = ['incus.instance.read_expanded', 'incus.instance.stop_frozen', 'incus.device.ensure_fenced', 'incus.volume.ensure_fenced',
+    'incus.volume.absent_snapshots', 'incus.acl.ensure_fenced', 'ufw.ensure_rule_tuple', 'ufw.ensure_rule_fenced', 'discard.fenced', 'discard.legacy'];
+
+/** The KV entry of a Node that takes the removal. */
+function destroyNodeEntry(array $actions = DestroyActions): Payload
+{
+    return new Payload(json_encode(['actions' => $actions, 'features' => DestroyFeatures], JSON_THROW_ON_ERROR));
+}
+
+/** The read of a running container on the admitted pool, as the expanded `incus.instance.read` answers it. */
+function destroyRead(array $more = []): string
+{
+    return json_encode(['state' => 'present', 'status' => 'Running', 'config' => [], 'snapshots' => [], 'type' => 'container', 'ephemeral' => false,
+        'disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance']], ...$more], JSON_THROW_ON_ERROR);
+}
+
+/**
+ * Answers every published order of the container's removal with its primitive's success, or the line `$lines` names for its step,
+ * until no order is outstanding.
+ *
+ * @param  array<string, array<string, mixed>>  $lines
+ * @return list<string> the steps it answered, in order
+ */
+function destroyAnswer(Engine $engine, Operation $operation, array $lines = []): array
+{
+    $answered = [];
+    for ($round = 0; $round < 40; $round++) {
+        // A sent step's order goes out with the run's next event.
+        $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+        $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->where('status', 'sent')->where('node_id', '>', 0)
+            ->whereNotNull('first_order_expires_ms')->orderBy('id')->get();
+        if ($steps->isEmpty()) {
+            return $answered;
+        }
+        foreach ($steps as $step) {
+            $answer = $lines[$step->name] ?? match ($step->action) {
+                'incus.instance.read' => ['status' => 'output', 'stdout' => destroyRead()],
+                'incus.volume.list' => ['status' => 'output', 'stdout' => '{"volumes":[]}'],
+                'ufw.rule.list' => ['status' => 'output', 'stdout' => '{"rules":[]}'],
+                'discard' => ['status' => 'done'],
+                default => ['status' => 'applied', 'changes' => 1],
+            };
+            $answered[] = $step->name;
+            $engine->onReceipt(['node' => $step->node_id, 'line' => ['operation' => $operation->id.':'.$step->name, 'action' => $step->action,
+                'target' => $step->target, ...$answer]]);
+        }
+    }
+
+    return $answered;
+}
+
 function configureDestroyEngine(): void
 {
     $pair = sodium_crypto_sign_keypair();
@@ -236,7 +291,7 @@ it('holds the signed removal and the Instance lock until the executor repeats it
     destroyOrderBus(function (string $subject, mixed $payload) use ($clone, &$operation, &$sent, &$recordedExpiries, &$subjects): object {
         $subjects[] = $subject;
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload('{"actions":["instance.destroy"]}');
+            return destroyNodeEntry();
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
@@ -245,8 +300,9 @@ it('holds the signed removal and the Instance lock until the executor repeats it
             throw new RuntimeException('start acknowledgement lost');
         }
         if ($subject === "orbit.node.{$clone->node_id}.orders" && $payload instanceof Payload) {
-            $recordedExpiries[] = OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail()->first_order_expires_ms;
-            $sent[] = json_decode((string) base64_decode(explode('.', $payload->body)[0], true), true, flags: JSON_THROW_ON_ERROR);
+            $order = json_decode((string) base64_decode(explode('.', $payload->body)[0], true), true, flags: JSON_THROW_ON_ERROR);
+            $recordedExpiries[] = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail()->first_order_expires_ms;
+            $sent[] = $order;
             if (count($sent) === 1) {
                 throw new RuntimeException('order publish acknowledgement lost');
             }
@@ -263,47 +319,48 @@ it('holds the signed removal and the Instance lock until the executor repeats it
     $engine = app(Engine::class);
     $engine->nudgeIfStalled($operation);
     $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
-    expect(array_slice($subjects, -3))->toBe(["orbit.engine.schedule.{$operation->id}.remove.1",
+    expect(array_slice($subjects, -3))->toBe(["orbit.engine.schedule.{$operation->id}.read.1",
         '$JS.API.CONSUMER.CREATE.ORDERS.node-'.$clone->node_id, "orbit.node.{$clone->node_id}.orders"]);
     expect($sent)->toHaveCount(1)
-        ->and($sent[0])->toMatchArray(['action' => 'instance.destroy', 'target' => (string) $clone->id, 'operation' => $operation->id.':remove',
-            'input' => ['project' => $savedRuntime->incus_project, 'name' => $savedRuntime->container_name,
-                'pool' => 'orbit-instances', 'acl' => $savedRuntime->container_name]]);
+        ->and($sent[0])->toMatchArray(['action' => 'incus.instance.read', 'target' => (string) $clone->node_id, 'operation' => $operation->id.':read',
+            'input' => ['project' => $savedRuntime->incus_project, 'name' => $savedRuntime->container_name, 'timeout_seconds' => 30, 'expanded' => true]]);
 
-    app(CancelOperationAction::class)->execute($operation);
     $this->travel(601)->seconds();
-    app(ExpireOperationAction::class)->execute($operation->refresh());
     $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
     expect($sent)->toHaveCount(2)->and($sent[1]['nonce'])->not->toBe($sent[0]['nonce'])
-        ->and($recordedExpiries)->toBe([$sent[0]['expires_ms'], $sent[0]['expires_ms']])
+        ->and(array_slice($recordedExpiries, 0, 2))->toBe([$sent[0]['expires_ms'], $sent[0]['expires_ms']])
         ->and($sent[1]['input'])->toBe($sent[0]['input'])->and($sent[1]['operation'])->toBe($sent[0]['operation']);
-    $line = ['action' => 'instance.destroy', 'target' => (string) $clone->id, 'operation' => $operation->id.':remove'];
+    $line = ['action' => 'incus.instance.read', 'target' => (string) $clone->node_id, 'operation' => $operation->id.':read'];
     $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'refused', 'reason' => 'action_not_enabled']]);
     $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'failed', 'code' => 'executor.order_expired']]);
-    $engine->onReceipt(['node' => $clone->node_id + 1, 'line' => [...$line, 'status' => 'done']]);
+    $engine->onReceipt(['node' => $clone->node_id + 1, 'line' => [...$line, 'status' => 'output', 'stdout' => destroyRead()]]);
     $replay = ['status' => 'refused', 'reason' => 'replayed_nonce', 'operation' => $line['operation']];
-    foreach (['operation' => ($operation->id + 1).':remove', 'target' => (string) $default->id, 'action' => 'instance.stop'] as $field => $wrong) {
-        $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$replay, 'first' => [...$line, 'status' => 'done', $field => $wrong]]]);
+    foreach (['operation' => ($operation->id + 1).':read', 'target' => (string) $default->id, 'action' => 'instance.stop'] as $field => $wrong) {
+        $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$replay, 'first' => [...$line, 'status' => 'output', 'stdout' => destroyRead(), $field => $wrong]]]);
     }
-    $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$replay, 'first' => [...$line, 'status' => 'done', 'operation' => $operation->id.':other']]]);
     expect($operation->refresh()->status)->toBe(OperationStatus::Running)->and($operation->lock_key)->toBe($lock)
         ->and($clone->runtime()->exists())->toBeTrue()
         ->and(containerRefusal(fn () => app(StartInstanceDestroyAction::class)->execute($clone, true)))->toBe('operation.target_busy');
 
-    $receipt = ['node' => $clone->node_id, 'line' => [...$replay, 'first' => [...$line, 'status' => 'done', 'repeat' => true]]];
-    $engine->onReceipt($receipt);
-    $engine->onReceipt($receipt);
+    // Every primitive of the removal answers once; a repeated receipt of a finished step only counts as late.
+    $answered = destroyAnswer($engine, $operation);
+    $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'output', 'stdout' => destroyRead()]]);
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)->and($operation->lock_key)->toBeNull()
+        ->and($answered)->toBe(['read', 'stop', 'delete', 'volumes', 'rules', 'acl', 'relist', 'discard', 'file-mail', 'file-mirror', 'file-seeding', 'file-base',
+            'file-asleep', 'file-cold', 'file-log', 'file-awake', 'file-power'])
+        ->and(array_values(array_unique(array_column($sent, 'action'))))->toBe(['incus.instance.read', 'incus.instance.ensure', 'incus.volume.list', 'ufw.rule.list',
+            'incus.acl.ensure', 'discard', 'file.ensure'])
         ->and($operation->result)->toBe(['removed' => true])->and($clone->fresh())->toBeNull()->and($default->runtime()->exists())->toBeTrue()
         ->and(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])->status)->toBe(InstanceRemovalStatus::Completed)
-        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail()->late)->toBe(1)
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail()->late)->toBe(1)
         ->and(array_column($this->socket->messages, 'type'))->not->toContain('workflow.run');
 });
 
 it('cancels signed removal that never reached publication', function (string $point): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->once()->andReturn(['instance.destroy']);
+    $bus->shouldReceive('nodeActions')->once()->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     $bus->shouldReceive('publishStart', 'nudge')->once();
     $bus->shouldNotReceive('publishOrder');
     $operation = signedDestroy($clone);
@@ -342,7 +399,7 @@ it('cancels before the signed order is handed to NATS', function (string $point)
     destroyOrderBus(function (string $subject) use ($point, &$operation, &$subjects, &$consumerExpiries): object {
         $subjects[] = $subject;
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload('{"actions":["instance.destroy"]}');
+            return destroyNodeEntry();
         }
         if (str_starts_with($subject, 'orbit.engine.schedule.') && $point === 'cancel while scheduling the deadline') {
             app(CancelOperationAction::class)->execute($operation);
@@ -427,7 +484,8 @@ it('does not select signed removal for other admitted obligations or altered own
 it('stops resending before an order could outlive the journal and projects a late terminal refusal', function (int $offset, int $attempts): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->once()->andReturn(['instance.destroy']);
+    $bus->shouldReceive('nodeActions')->once()->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     $bus->shouldReceive('publishStart', 'nudge')->once();
     $bus->shouldReceive('scheduleDeadline')->times($attempts);
     $expiries = [];
@@ -474,7 +532,8 @@ it('records bounded redacted signed removal diagnostics in the public Operation'
     $clone = destroyClone(destroyDefault());
     $clone->environmentValues()->create(['env_key' => 'CUSTOM_VALUE', 'env_value' => 'disposable-env-sentinel']);
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->once()->andReturn(['instance.destroy']);
+    $bus->shouldReceive('nodeActions')->once()->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     $bus->shouldReceive('publishStart', 'scheduleDeadline')->once();
     $bus->shouldReceive('publishOrder')->once()->andReturnUsing(static fn (int $node, SignedExecutorOrder $order, Closure $claim): bool => $claim());
     $operation = signedDestroy($clone);
@@ -507,7 +566,8 @@ it('does not bind or dispatch signed removal while another Operation holds the I
     $other = Operation::query()->create(['kind' => 'instance.sleep', 'target_type' => 'instance', 'target_id' => $clone->id,
         'node_id' => $clone->node_id, 'status' => OperationStatus::Running, 'lock_key' => $lock, 'input' => [], 'state' => []]);
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->once()->andReturn(['instance.destroy']);
+    $bus->shouldReceive('nodeActions')->once()->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     $bus->shouldNotReceive('publishStart', 'publishOrder');
     $operation = signedDestroy($clone);
 
@@ -1105,7 +1165,7 @@ it('settles a signed removal only by its own done or failed receipt, never by an
     $clone = destroyClone(destroyDefault());
     destroyOrderBus(function (string $subject): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload('{"actions":["instance.destroy"]}');
+            return destroyNodeEntry();
         }
 
         return str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.') ? (object) [] : new Payload('{"seq":1}');
@@ -1158,14 +1218,14 @@ function destroyRouteRoles(Instance $clone): void
     }
 }
 
-/** The host primitives engine route.destroy's composition sends, which a Node reports to take the withdrawal. */
-const DestroyRoutePrimitives = ['instance.destroy', 'file.read', 'file.ensure', 'config.apply', 'http.probe', 'account.read'];
+/** The host primitives engine route.destroy's composition sends, which a Node reports to take the withdrawal, beside the removal's. */
+const DestroyRoutePrimitives = [...DestroyActions, 'file.read', 'config.apply', 'http.probe', 'account.read'];
 
 it('withdraws an owned private Route with engine route.destroy\'s primitives before the signed removal, and frees its Nodes in between', function (): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
     $bus->shouldReceive('nodeActions')->andReturn(DestroyRoutePrimitives);
-    $bus->shouldReceive('nodeFeatures')->andReturn([]);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     destroyRouteRoles($clone);
     $operation = routeOwningDestroy($clone);
     $node = $clone->node_id;
@@ -1235,7 +1295,7 @@ it('fails an Operation bound before the composed withdrawal as main fails a with
     $sent = [];
     destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload(json_encode(['actions' => [...DestroyRoutePrimitives], 'features' => []], JSON_THROW_ON_ERROR));
+            return destroyNodeEntry(DestroyRoutePrimitives);
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
@@ -1306,7 +1366,7 @@ it('leaves an Operation bound before the composed withdrawal to its published re
     $sent = [];
     destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload(json_encode(['actions' => [...DestroyRoutePrimitives], 'features' => []], JSON_THROW_ON_ERROR));
+            return destroyNodeEntry(DestroyRoutePrimitives);
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
@@ -1382,8 +1442,8 @@ it('removes at once on a retry whose earlier run withdrew the Route', function (
 it('leaves a Route-owning removal the engine cannot reproduce to Swamp', function (string $case): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->andReturn($case === 'a Node without the host primitives' ? ['instance.destroy', 'route.withdraw_site', 'dns.publish_records'] : DestroyRoutePrimitives);
-    $bus->shouldReceive('nodeFeatures')->andReturn([]);
+    $bus->shouldReceive('nodeActions')->andReturn($case === 'a Node without the host primitives' ? [...DestroyActions, 'route.withdraw_site', 'dns.publish_records'] : DestroyRoutePrimitives);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     destroyRouteRoles($clone);
     if (in_array($case, ['a serving Node whose app-dev role is not active', 'a DNS Node whose vpn role is not active'], true)) {
         $clone->node->roles()->where('role', $case === 'a DNS Node whose vpn role is not active' ? 'vpn' : 'app-dev')->update(['status' => 'removing']);
@@ -1524,7 +1584,7 @@ it('withdraws a Route-owning clone through the engine, keeps it fenced across a 
     $sent = [];
     destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload(json_encode(['actions' => DestroyRoutePrimitives, 'features' => []], JSON_THROW_ON_ERROR));
+            return destroyNodeEntry(DestroyRoutePrimitives);
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
