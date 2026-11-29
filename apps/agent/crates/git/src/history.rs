@@ -17,6 +17,8 @@ const QUERIES: usize = 64;
 const COMMITS: usize = 5000;
 /// How many paths `common_paths` names at most.
 const NAMES: u8 = 5;
+/// How many paths an in-memory loop of a read with `ref` or `common_paths` handles between two budget checks.
+const BATCH: usize = 4096;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,10 +132,18 @@ pub(crate) fn read_since(
     for query in &mut input.queries {
         check(system, query)?;
     }
+    // Only a read that asks `ref` or `common_paths` takes the newer budget rules: counted from the read's start, checked
+    // in its in-memory work, and never answered late. Every other read is bounded as on main.
+    let typed = input.queries.iter().any(Query::constant);
+    let since = if typed {
+        since
+    } else {
+        std::time::Instant::now()
+    };
     let system = &system.targeted_since(input.at.as_ref(), Some(input.budget_ms), since)?;
     // A read that asks `ref` or `common_paths` tells a missing repository apart, so a caller can read a missing mirror as
     // holding no ref; every other read fails as before.
-    if input.queries.iter().any(Query::constant) && !present(system, &repository)? {
+    if typed && !present(system, &repository)? {
         return Err(Failure::new(
             "git.repository_missing",
             repository.display().to_string(),
@@ -145,14 +155,7 @@ pub(crate) fn read_since(
         .iter()
         .any(|query| matches!(query, Query::CommonPaths { .. }))
     {
-        match system
-            .text(CODE, &repository, &["rev-parse", "--show-object-format"])?
-            .trim()
-        {
-            "sha1" => 40,
-            "sha256" => 64,
-            other => return Err(Failure::new(CODE, format!("object format {other}"))),
-        }
+        width(system, &repository)?
     } else {
         0
     };
@@ -177,6 +180,9 @@ pub(crate) fn read_since(
             list.truncated = !paths.is_empty();
         }
     }
+    if typed {
+        system.within_budget()?;
+    }
     let mut history = History { answers };
     // `ref` and `common_paths` answers are constant in size apart from at most 5 names: they take nothing from the lists'
     // share, and the whole answer is held to the receipt's own bound below.
@@ -192,13 +198,35 @@ pub(crate) fn read_since(
     let shared_left = ANSWER_BYTES
         .checked_sub(embedded(&shared))
         .ok_or_else(|| Failure::new(CODE, "the answers exceed the answer's bound"))?;
+    if typed {
+        system.within_budget()?;
+    }
     // Only when the names are so long that the lists' share would pass the receipt's bound do the lists give way.
     let receipt_left = orbit_executor_core::relay::MAX_OUTPUT_BYTES
         .checked_sub(embedded(&history))
         .ok_or_else(|| Failure::new(CODE, "the answers exceed the receipt's bound"))?;
-    let mut left = shared_left.min(receipt_left);
-    // Every list shares the bound in query order, whatever its kind: an earlier answer is never cut for a later one.
-    let mut pending: Vec<(usize, Vec<String>)> = changed.into_iter().chain(reached).collect();
+    fill_lists(
+        &mut history,
+        changed.into_iter().chain(reached).collect(),
+        shared_left.min(receipt_left),
+    );
+    if typed {
+        system.within_budget()?;
+    }
+    let fits = serde_json::to_string(&history)
+        .is_ok_and(|output| orbit_executor_core::relay::output_fits(&output));
+    if !fits {
+        return Err(Failure::new(CODE, "the answers exceed the receipt's bound"));
+    }
+    if typed {
+        system.within_budget()?;
+    }
+    Ok(history)
+}
+
+/// Fills the lists' items in, within `left` bytes. Every list shares the bound in query order, whatever its kind: an
+/// earlier answer is never cut for a later one.
+fn fill_lists(history: &mut History, mut pending: Vec<(usize, Vec<String>)>, mut left: usize) {
     pending.sort_by_key(|(at, _)| *at);
     for (at, items) in pending {
         match &mut history.answers[at] {
@@ -220,13 +248,18 @@ pub(crate) fn read_since(
             _ => {}
         }
     }
-    let fits = serde_json::to_string(&history)
-        .is_ok_and(|output| orbit_executor_core::relay::output_fits(&output));
-    if !fits {
-        return Err(Failure::new(CODE, "the answers exceed the receipt's bound"));
+}
+
+/// How many hex digits a full object id has in the repository's object format.
+fn width(system: &NodeSystem, repository: &Path) -> Result<usize, Failure> {
+    match system
+        .text(CODE, repository, &["rev-parse", "--show-object-format"])?
+        .trim()
+    {
+        "sha1" => Ok(40),
+        "sha256" => Ok(64),
+        other => Err(Failure::new(CODE, format!("object format {other}"))),
     }
-    system.within_budget()?;
-    Ok(history)
 }
 
 impl Query {
@@ -236,11 +269,58 @@ impl Query {
     }
 }
 
-/// Whether a repository is there to read: the path resolves and holds `HEAD` (a bare repository) or `.git`.
+/// Whether a repository is there to read. Only genuine absence answers no: the path itself is missing, or neither its
+/// `HEAD` nor its `.git` entry is, each looked up without following a final link, so a `HEAD` that links to an unborn
+/// branch is a repository. Any other lookup failure fails `git.read_failed`.
 fn present(system: &NodeSystem, repository: &Path) -> Result<bool, Failure> {
-    Ok(system.exists(CODE, repository)?
-        && (system.exists(CODE, &repository.join("HEAD"))?
-            || system.exists(CODE, &repository.join(".git"))?))
+    let missing = |path: &Path| -> Result<bool, Failure> {
+        Ok(system.probe(CODE, path)?.0 == crate::Entry::Missing)
+    };
+    Ok(!missing(repository)?
+        && (!missing(&repository.join("HEAD"))? || !missing(&repository.join(".git"))?))
+}
+
+/// Keeps the paths of `common` that `other` holds, checking the budget every [`BATCH`] paths.
+pub(crate) fn narrow(
+    system: &NodeSystem,
+    common: &mut std::collections::HashSet<Vec<u8>>,
+    other: &std::collections::HashSet<Vec<u8>>,
+) -> Result<(), Failure> {
+    let mut kept = std::collections::HashSet::new();
+    for (index, path) in common.drain().enumerate() {
+        if index % BATCH == 0 {
+            system.within_budget()?;
+        }
+        if other.contains(&path) {
+            kept.insert(path);
+        }
+    }
+    *common = kept;
+    system.within_budget()
+}
+
+/// The first `names` paths of `common`, decoded as lossy UTF-8 and sorted, checking the budget every [`BATCH`] paths and
+/// around the sort. With no names asked, nothing is decoded or sorted.
+pub(crate) fn named(
+    system: &NodeSystem,
+    common: &std::collections::HashSet<Vec<u8>>,
+    names: u8,
+) -> Result<Vec<String>, Failure> {
+    if names == 0 {
+        return Ok(Vec::new());
+    }
+    let mut shown = Vec::with_capacity(common.len());
+    for (index, path) in common.iter().enumerate() {
+        if index % BATCH == 0 {
+            system.within_budget()?;
+        }
+        shown.push(String::from_utf8_lossy(path).into_owned());
+    }
+    system.within_budget()?;
+    shown.sort();
+    system.within_budget()?;
+    shown.truncate(usize::from(names));
+    Ok(shown)
 }
 
 /// One query's answer. `changed_paths` and `reachable` answer empty lists here and leave their items in `changed` and
@@ -384,7 +464,9 @@ fn common_paths(
                 "--",
             ],
         )?;
-        Ok(entries(&listed).map(<[u8]>::to_vec).collect())
+        let paths = entries(&listed).map(<[u8]>::to_vec).collect();
+        system.within_budget()?;
+        Ok(paths)
     };
     let mut common = delta(&base)?;
     let base_count = u32::try_from(common.len()).unwrap_or(u32::MAX);
@@ -398,17 +480,9 @@ fn common_paths(
             break;
         }
         let other = delta(&from)?;
-        common.retain(|path| other.contains(path));
+        narrow(system, &mut common, &other)?;
     }
-    let mut shown: Vec<String> = Vec::new();
-    if names > 0 {
-        shown = common
-            .iter()
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect();
-        shown.sort();
-        shown.truncate(usize::from(names));
-    }
+    let shown = named(system, &common, names)?;
     Ok(Answer::Common {
         base_count,
         count: u32::try_from(common.len()).unwrap_or(u32::MAX),

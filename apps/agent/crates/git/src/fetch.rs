@@ -215,13 +215,12 @@ fn imported(
             ),
         ));
     }
-    // The ref must name a commit itself: a tag, tree or blob is refused, before the fetch when the repository already holds
-    // it and after the fetch otherwise, so the answer never names an object it did not verify as a commit.
-    let had = match peeled(system, repository, &object)? {
-        Some(commit) if commit == object => true,
-        None => false,
-        Some(_) => return Err(Failure::new(CODE, "the bundle's ref names no commit")),
-    };
+    // The ref's object must peel to a commit (a commit, or a tag of one): a tree or blob is refused, before the fetch when
+    // the repository already holds it and after the fetch otherwise, so the answer never names an object it did not verify.
+    let had = peeled(system, repository, &object, "object")?.is_some();
+    if had && peeled(system, repository, &object, "commit")?.is_none() {
+        return Err(Failure::new(CODE, "the bundle's ref names no commit"));
+    }
     settings.extend(["gc.auto=0".to_owned(), "maintenance.auto=false".to_owned()]);
     let args = [
         "fetch",
@@ -237,7 +236,7 @@ fn imported(
     if ran.code != Some(0) {
         return Err(transport_failure(source, "fetch", &ran));
     }
-    if peeled(system, repository, &object)?.as_deref() != Some(object.as_str()) {
+    if peeled(system, repository, &object, "commit")?.is_none() {
         return Err(Failure::new(CODE, "the bundle's ref names no commit"));
     }
     Ok(Fetched {
@@ -246,10 +245,16 @@ fn imported(
     })
 }
 
-/// The commit `<object>^{commit}` names, or `None` when the repository lacks it: `rev-parse --verify --quiet` exits 0 with
-/// the commit, and 1, silent, when nothing is there. Any other answer, such as an object that peels to no commit, fails.
-fn peeled(system: &NodeSystem, repository: &Path, object: &str) -> Result<Option<String>, Failure> {
-    let peeled = format!("{object}^{{commit}}");
+/// The object `<object>^{<kind>}` names (`kind` is `object` or `commit`), or `None` when the repository lacks it:
+/// `rev-parse --verify --quiet` exits 0 with the id, and 1, silent, when nothing is there. Any other answer, such as an
+/// object that peels to no commit, fails.
+fn peeled(
+    system: &NodeSystem,
+    repository: &Path,
+    object: &str,
+    kind: &str,
+) -> Result<Option<String>, Failure> {
+    let peeled = format!("{object}^{{{kind}}}");
     let ran = system.git(
         crate::LOCAL_SECONDS,
         repository,

@@ -3820,19 +3820,28 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
         "refs/orbit/task-base-7".to_owned()
     ]));
     assert_eq!(fetch_call[..2], ["/usr/bin/incus", "--project"]);
-    let probe = gits
+    let probes: Vec<&String> = gits
         .iter()
-        .find(|argv| {
+        .filter(|argv| {
             argv.iter().any(|part| part == "--quiet") && argv.iter().any(|part| part == "rev-parse")
         })
-        .expect("probe");
-    assert!(probe.ends_with(&[
-        "rev-parse".to_owned(),
-        "--verify".to_owned(),
-        "--quiet".to_owned(),
-        "--end-of-options".to_owned(),
-        "2222222222222222222222222222222222222222^{commit}".to_owned()
-    ]));
+        .map(|argv| {
+            assert_eq!(
+                argv[argv.len() - 5..argv.len() - 1],
+                ["rev-parse", "--verify", "--quiet", "--end-of-options"]
+            );
+            &argv[argv.len() - 1]
+        })
+        .collect();
+    assert_eq!(
+        probes,
+        [
+            "2222222222222222222222222222222222222222^{object}",
+            "2222222222222222222222222222222222222222^{commit}",
+            "2222222222222222222222222222222222222222^{commit}"
+        ],
+        "held before, a commit before, and a commit after the import"
+    );
     for argv in gits.iter().filter(|argv| {
         !argv.windows(2).any(|pair| {
             pair == ["fetch", "--quiet"]
@@ -4069,8 +4078,48 @@ fn a_fetch_without_into_verifies_prerequisites_before_every_answer() {
 #[test]
 fn a_fetch_without_into_refuses_a_ref_that_names_no_commit() {
     let s = scratch();
-    let (tree, first, second) = work(&s);
+    let (tree, _, second) = work(&s);
+    git(
+        &tree,
+        &["update-ref", "refs/tree", &format!("{second}^{{tree}}")],
+    );
+    let trees = s.at("tree.bundle");
+    git(
+        &tree,
+        &[
+            "bundle",
+            "create",
+            "--quiet",
+            trees.to_str().expect("path"),
+            "refs/tree",
+        ],
+    );
+    let copy = s.at("copy");
+    std::fs::create_dir(&copy).expect("copy");
+    git(&copy, &["init", "--quiet"]);
+    let before = refs_of(&copy);
+    let import =
+        json!({"repository": copy, "source": {"bundle": {"path": trees}}, "ref": "refs/tree"});
+    for attempt in ["first", "repeat"] {
+        assert_eq!(
+            code(fetch(&s.system, &import)),
+            "git.fetch_failed",
+            "{attempt}: a tree is no commit"
+        );
+        assert_eq!(
+            refs_of(&copy),
+            before,
+            "{attempt}: no ref and no FETCH_HEAD"
+        );
+    }
+}
+
+#[test]
+fn a_fetch_without_into_imports_a_tag_of_a_commit_then_repeats_with_no_change() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
     git(&tree, &["tag", "-a", "-m", "t", "annotated", &second]);
+    let tag = git(&tree, &["rev-parse", "refs/tags/annotated"]);
     let tagged = s.at("tag.bundle");
     git(
         &tree,
@@ -4080,36 +4129,138 @@ fn a_fetch_without_into_refuses_a_ref_that_names_no_commit() {
             "--quiet",
             tagged.to_str().expect("path"),
             "refs/tags/annotated",
-            &format!("^{first}"),
         ],
     );
-    let copy = s.at("copy");
-    std::fs::create_dir(&copy).expect("copy");
-    git(&copy, &["init", "--quiet"]);
+    let empty = s.at("empty");
+    std::fs::create_dir(&empty).expect("empty");
+    git(&empty, &["init", "--quiet"]);
+    let before = refs_of(&empty);
+    let import = json!({"repository": empty, "source": {"bundle": {"path": tagged}}, "ref": "refs/tags/annotated"});
+    assert_eq!(
+        fetch(&s.system, &import),
+        Ok(fetch::Fetched {
+            commit: Some(tag.clone()),
+            changes: 1
+        }),
+        "the advertised tag, which peels to a commit"
+    );
+    assert_eq!(
+        git(&empty, &["rev-parse", &format!("{tag}^{{commit}}")]),
+        second
+    );
+    assert_eq!(
+        fetch(&s.system, &import),
+        Ok(fetch::Fetched {
+            commit: Some(tag),
+            changes: 0
+        }),
+        "a repeat changes nothing"
+    );
+    assert_eq!(refs_of(&empty), before, "no ref and no FETCH_HEAD");
+}
+
+#[test]
+fn only_genuine_absence_is_a_missing_repository() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    // A mirror whose HEAD is a link to an unborn branch is a repository: its pin is listed.
+    let mirror = s.at("mirror.git");
     git(
-        &copy,
+        s.dir.path(),
         &[
-            "fetch",
+            "clone",
             "--quiet",
-            "--no-write-fetch-head",
+            "--bare",
             tree.to_str().expect("path"),
-            &format!("{first}:refs/heads/base"),
+            mirror.to_str().expect("path"),
         ],
     );
-    let before = refs_of(&copy);
-    let import = json!({"repository": copy, "source": {"bundle": {"path": tagged}}, "ref": "refs/tags/annotated"});
-    for attempt in ["first", "repeat"] {
-        assert_eq!(
-            code(fetch(&s.system, &import)),
-            "git.fetch_failed",
-            "{attempt}: a tag is no commit"
-        );
-        assert_eq!(
-            refs_of(&copy),
-            before,
-            "{attempt}: no ref and no FETCH_HEAD"
-        );
+    git(&mirror, &["update-ref", "refs/orbit/task-base-7", &first]);
+    std::fs::remove_file(mirror.join("HEAD")).expect("head");
+    std::os::unix::fs::symlink("refs/heads/unborn", mirror.join("HEAD")).expect("link");
+    assert!(!mirror.join("HEAD").exists(), "the link dangles");
+    assert_eq!(
+        history(&s, &mirror, &json!([{"ref": "refs/orbit/task-base-7"}])),
+        Ok(json!({"answers": [first]}))
+    );
+    // A mirror whose entries cannot be looked up is no missing one.
+    let locked = s.at("locked.git");
+    git(
+        s.dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            tree.to_str().expect("path"),
+            locked.to_str().expect("path"),
+        ],
+    );
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("lock");
+    let answered = history(&s, &locked, &json!([{"ref": "refs/orbit/task-base-7"}]));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+    assert_eq!(
+        code(answered),
+        "git.read_failed",
+        "a lookup that fails is no absence"
+    );
+}
+
+#[test]
+fn the_in_memory_work_of_a_new_query_stops_at_the_budget() {
+    let s = scratch();
+    let past = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(50))
+        .expect("a past instant");
+    let spent = s
+        .system
+        .targeted_since(None, Some(10), past)
+        .expect("budget");
+    let mut common: std::collections::HashSet<Vec<u8>> =
+        (0..10).map(|index: u8| vec![index]).collect();
+    let other = common.clone();
+    assert_eq!(
+        code(history::narrow(&spent, &mut common, &other)),
+        "git.read_timeout"
+    );
+    let common: std::collections::HashSet<Vec<u8>> =
+        (0..10).map(|index: u8| vec![b'a' + index]).collect();
+    assert_eq!(code(history::named(&spent, &common, 5)), "git.read_timeout");
+    assert_eq!(
+        history::named(&spent, &common, 0),
+        Ok(Vec::new()),
+        "no names: nothing is decoded or sorted"
+    );
+    let live = s.system.targeted(None, Some(10_000)).expect("budget");
+    assert_eq!(
+        history::named(&live, &common, 2),
+        Ok(vec!["a".to_owned(), "b".to_owned()])
+    );
+}
+
+#[test]
+fn a_read_of_the_older_queries_alone_keeps_main_budget() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    for index in 0..1000 {
+        std::fs::write(tree.join(format!("{index:04}-{}", "p".repeat(80))), "x").expect("file");
     }
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "--quiet", "-m", "many"]);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    let input = json!({"repository": tree.display().to_string(), "budget_ms": 10_000,
+        "queries": [{"changed_paths": {"from": first, "to": head}}]});
+    // A read begun long ago by the newer rules' clock still answers: only `ref` and `common_paths` count from the start.
+    let long_ago = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(9_999))
+        .expect("a past instant");
+    let answered = history::read_since(&s.system, &input, long_ago)
+        .map(|answer| serde_json::to_value(answer).expect("json"));
+    assert_eq!(
+        answered,
+        history_read(&s.system, &input).map(|answer| serde_json::to_value(answer).expect("json"))
+    );
+    assert_eq!(answered.expect("read")["answers"][0]["count"], 1001);
 }
 
 #[test]

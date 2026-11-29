@@ -634,7 +634,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 
 Before any answer, `bundle verify --quiet` checks the bundle's prerequisites against the repository. A repository that lacks one fails `git.fetch_failed` with no change, also when the bundle lacks `ref` or the repository already holds its commit. A bundle that lacks `ref` then answers `commit: null` with no change, and a missing repository fails `git.repository_missing`.
 
-`ref` must name a commit itself, as the pin of `tasks.sync` does. A tag, tree or blob fails `git.fetch_failed` and no ref is written: before the fetch when the repository already holds the object, and after it otherwise. The answer's `commit` is the bundle's object for `ref`, verified afterwards as `<commit>^{commit}` naming itself (`rev-parse --verify --quiet`). `changes` is 1 when the repository lacked that commit before, else 0, so a repeat answers 0.
+The object `ref` names must peel to a commit (`<id>^{commit}` resolves): a commit, or an annotated tag of one. A tree or blob fails `git.fetch_failed` and no ref is written: before the fetch when the repository already holds the object, and after it otherwise. The answer's `commit` is the advertised object for `ref`. `changes` is 1 when the repository lacked that object before (`rev-parse --verify --quiet <id>^{object}`), else 0, so a repeat answers 0.
 
 An existing repository is checked before that first call. A repository path exists as `Path::exists` answers it: a dangling link, a link loop and a path below a regular file are missing. A missing one is read for and made from a private empty folder under the system temporary folder, so no other repository's configuration applies. `create` makes it bare, in the source's object format (SHA-1 or SHA-256, by the length of the id the source answers), and a repository this order made is removed again when its fetch fails. Without `create`, a missing repository fails `git.repository_missing`.
 
@@ -720,7 +720,7 @@ A commit is a full object id. X, Y, `from`, `to`, `tips` and `not` each take a f
 
 `ref` takes a full ref only, never an object id. A symbolic R fails the whole read with `git.ref_symbolic`, and a missing one answers `null`.
 
-A read that asks `ref` or `common_paths` fails `git.repository_missing` when the repository path does not resolve, or holds neither `HEAD` nor `.git`. So a caller can read a missing mirror as holding no ref. Every other failure stays `git.read_failed`, and a read without these queries fails as before.
+A read that asks `ref` or `common_paths` fails `git.repository_missing` only on genuine absence: the repository path is missing, or neither its `HEAD` nor its `.git` entry is. Each is looked up without following a final link, so a `HEAD` that links to an unborn branch is a repository. Any other lookup failure, such as a folder that cannot be read, fails `git.read_failed`. So a caller can read a missing mirror as holding no ref. Every other failure stays `git.read_failed`, and a read without these queries fails as before.
 
 `common_paths` reads Δ(X, `to`), the paths `diff-tree -r --no-renames --name-only -z` names between X and `to`, compared as raw bytes. `base_count` is |Δ(`base`, `to`)|. `count` is |Δ(`base`, `to`) ∩ Δ(a₁, `to`) ∩ …| over the commits aᵢ that the revisions of `against` name, in order, full and never truncated; the read stops diffing once the intersection is empty. A tag in `against`, as a ref or an id, stands for the commit it names (`rev-list --no-walk`).
 
@@ -737,7 +737,7 @@ Each name is decoded as lossy UTF-8, so a path that is not UTF-8 is counted and 
 
 The path sets stay in the executor's memory. A `ref` or `common_paths` answer is constant in size apart from its names, so it takes nothing from the lists' 48 KiB share. The whole answer must fit the receipt's own bound (`MAX_OUTPUT_BYTES`), so lists give way only when the names are that long. Names that alone pass it fail `git.read_failed`.
 
-`budget_ms` counts from the start of the read: a blob of `against`, every Git call, and the decoding and sorting after the last one. A read that ends past it fails `git.read_timeout` and never answers late. With `names: 0` nothing is decoded or sorted.
+In a read that asks `ref` or `common_paths`, `budget_ms` counts from the start of the read: a blob of `against`, every Git call, and the in-memory work after the last one. The intersection, the decoding and the sort check it every 4,096 paths and around the sort, and again before the receipt bound. Once it has passed, the read fails `git.read_timeout`, never `git.read_failed` or a late answer. With `names: 0` nothing is decoded or sorted. A read of the older queries alone is bounded as before.
 
 #### Git inside an instance
 
