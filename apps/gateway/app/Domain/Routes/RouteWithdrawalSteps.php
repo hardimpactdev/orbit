@@ -21,9 +21,12 @@ use LogicException;
  * - `dns-<i>`: `config.apply` of both files under the DNS lock, guarded by the digests the Gateway rendered from at admission;
  *   dnsmasq tests them and both DNS services restart;
  * - `caddyread-<node>`, `poolread-<node>-<i>`: `file.read` of the Caddyfile and each pool on each Node that served the Route;
- * - `guard-<node>`: the Gateway refuses a Caddyfile that holds neither the render it captured at admission nor the desired one;
+ * - `guard-<node>`: the Gateway reads the Caddyfile's bytes when the Node reports `file.read_content` (CaddyfileContentRead) and
+ *   refuses a change to the Route's own groups ([CaddyfileGroups]); on any other Node it refuses a Caddyfile that holds neither the
+ *   render it captured at admission nor the desired one;
  * - `caddyunlink-<node>`: `file.ensure` absent of a link in the Caddyfile's place, only then;
- * - `withdraw-<node>`: `config.apply` of the Caddyfile under the Node's publication lock, validated and reloaded;
+ * - `withdraw-<node>`: `config.apply` of the Caddyfile under the Node's publication lock, validated and reloaded: the bytes the
+ *   guard read without the Route's own groups, guarded by their digest, or the Gateway's render on a Node that reads no content;
  * - `poll-<node>`: `http.probe` of Caddy's admin API until no withdrawn name is in its live configuration;
  * - `pools-<node>`, `caddyback-<node>`: the pools, and the captured Caddyfile back only after they failed;
  * - `leaf-<node>-<i>`, `leafhome-<node>-<i>`: `file.ensure` absent of each leaf folder;
@@ -53,6 +56,9 @@ final readonly class RouteWithdrawalSteps
     public const string Admin = 'http://127.0.0.1:2019/config/';
 
     public const int AdminBudgetMs = 5_000;
+
+    /** The part of the guard's 30 s budget its content read may take. */
+    public const float ContentReadSeconds = 20.0;
 
     /** The most scopes a shared pool may hold on the engine: each scope's group has two forms, so the guard renders 2^n files. */
     public const int PoolFormScopes = 8;
@@ -149,7 +155,7 @@ final readonly class RouteWithdrawalSteps
             'account' => ['user' => $withdrawal->account($index)],
             'poolread' => ['path' => $withdrawal->pools($index)[(int) $parts[2]]['path']],
             'pools' => self::poolsInput($withdrawal, $index, $run),
-            'caddyback' => self::caddyBack($withdrawal, $index),
+            'caddyback' => self::caddyBack($withdrawal, $index, $run),
             'leaf', 'leafhome' => self::leafInput($withdrawal, $index, (int) $parts[2], $parts[0] === 'leafhome', $run),
             'withdraw' => self::withdrawInput($withdrawal, $index, $run),
             'poll' => self::pollInput($withdrawal),
@@ -266,9 +272,12 @@ final readonly class RouteWithdrawalSteps
     }
 
     /**
-     * Refuses, before any write, a Caddyfile that holds neither the render the Gateway captured at admission nor the desired one:
-     * a change outside this Route (`owned_revision_conflict`). A link in its place passes: `caddyunlink` removes it. A missing
-     * Caddyfile or any other kind refuses, as main's withdrawal failed to read it.
+     * Refuses, before any write, a change outside this Route (`owned_revision_conflict`). A Node that reports `file.read_content`
+     * answers the Caddyfile's bytes, which the guard records as its output: the withdrawal removes only the Route's own groups from
+     * them, and refuses when one of them holds neither render, so another Route's groups that Swamp's merge or any other writer put
+     * there meanwhile stay byte for byte. On any other Node the Caddyfile must hold the render the Gateway captured at admission or
+     * the desired one. A link in its place passes: `caddyunlink` removes it. A missing Caddyfile or any other kind refuses, as
+     * main's withdrawal failed to read it.
      */
     private static function caddyGuard(RouteWithdrawal $withdrawal, int $node, EngineRun $run): string
     {
@@ -279,6 +288,17 @@ final readonly class RouteWithdrawalSteps
         $read = self::read($run, "caddyread-{$node}");
         if ($read['kind'] === 'link') {
             return 'a link in the Caddyfile\'s place, removed before the write';
+        }
+        $content = app(CaddyfileContentRead::class);
+        if ($read['kind'] === 'file' && $content->available($node)) {
+            // The bytes may be newer than the digest read: a writer that replaced the file since is read whole, as it is now.
+            $live = $content->read($node, hrtime(true) / 1e9 + self::ContentReadSeconds);
+            if ($live['kind'] !== 'file') {
+                throw new EngineStepRefusal('owned_revision_conflict', "The Caddyfile on Node {$node} changed outside this Route.");
+            }
+            self::withdrawn($withdrawal, $node, (string) $live['content']);
+
+            return json_encode(['sha256' => $live['sha256'], 'content' => $live['content']], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
         }
         if ($read['kind'] !== 'file' || ! in_array($read['sha256'], [RouteDestroyEngineFlow::digest($withdrawal->guard($node), 'caddy'), hash('sha256', $withdrawal->caddy($node))], true)) {
             throw new EngineStepRefusal('owned_revision_conflict', "The Caddyfile on Node {$node} changed outside this Route.");
@@ -334,12 +354,38 @@ final readonly class RouteWithdrawalSteps
     private static function withdrawInput(RouteWithdrawal $withdrawal, int $node, ?EngineRun $run): array
     {
         $read = $run === null ? null : self::read($run, "caddyread-{$node}");
+        $live = $run === null ? null : self::live($run, $node);
 
         return ['lock' => self::CaddyLock, 'recovery_dir' => self::Recovery."/operation-{$withdrawal->operationId}/withdraw-{$node}",
-            'files' => [['path' => self::Caddyfile, 'content' => ['blob' => ['content' => $withdrawal->caddy($node)]],
-                'from_sha256' => $read['sha256'] ?? null, 'owner' => ['user' => 'root', 'group' => 'caddy', 'mode' => '0640']]],
+            'files' => [['path' => self::Caddyfile, 'content' => ['blob' => ['content' => $live === null ? $withdrawal->caddy($node)
+                : self::withdrawn($withdrawal, $node, $live['content'])]],
+                'from_sha256' => $live['sha256'] ?? $read['sha256'] ?? null, 'owner' => ['user' => 'root', 'group' => 'caddy', 'mode' => '0640']]],
             'validators' => [['kind' => 'caddy', 'config' => self::Caddyfile, 'user' => 'caddy']],
             'units' => [['unit' => 'caddy.service', 'load' => 'reload']]];
+    }
+
+    /**
+     * The bytes and digest of the Caddyfile the guard read, or null when the Node reads no content (the guard's output is a note).
+     *
+     * @return array{sha256: string, content: string}|null
+     */
+    private static function live(EngineRun $run, int $node): ?array
+    {
+        $live = json_decode((string) $run->output("guard-{$node}"), true);
+
+        return is_array($live) && is_string($live['sha256'] ?? null) && is_string($live['content'] ?? null)
+            ? ['sha256' => $live['sha256'], 'content' => $live['content']] : null;
+    }
+
+    /** The Caddyfile the Node holds without the Route's own groups, from the render captured at admission and the desired one. */
+    private static function withdrawn(RouteWithdrawal $withdrawal, int $node, string $live): string
+    {
+        $captured = $withdrawal->guard($node)['caddy_content'] ?? null;
+        if (! is_string($captured)) {
+            throw new LogicException("Node {$node} has no captured Caddyfile.");
+        }
+
+        return CaddyfileGroups::withdraw($captured, $withdrawal->caddy($node), $live, $node);
     }
 
     /**
@@ -486,12 +532,22 @@ final readonly class RouteWithdrawalSteps
     }
 
     /**
-     * The Caddyfile the Gateway captured at admission, put back after a pool failed, guarded by the withdrawal just written.
+     * The Caddyfile the guard read, or on a Node that reads no content the one the Gateway captured at admission, put back after a
+     * pool failed, guarded by the withdrawal just written.
      *
      * @return array<string, mixed>
      */
-    private static function caddyBack(RouteWithdrawal $withdrawal, int $node): array
+    private static function caddyBack(RouteWithdrawal $withdrawal, int $node, EngineRun $run): array
     {
+        $live = self::live($run, $node);
+        if ($live !== null) {
+            // The bytes the guard read go back, guarded by what the withdrawal wrote from them.
+            return ['lock' => self::CaddyLock, 'recovery_dir' => self::Recovery."/operation-{$withdrawal->operationId}/caddyback-{$node}",
+                'files' => [['path' => self::Caddyfile, 'content' => ['blob' => ['content' => $live['content']]],
+                    'from_sha256' => hash('sha256', self::withdrawn($withdrawal, $node, $live['content'])), 'owner' => ['user' => 'root', 'group' => 'caddy', 'mode' => '0640']]],
+                'validators' => [['kind' => 'caddy', 'config' => self::Caddyfile, 'user' => 'caddy']],
+                'units' => [['unit' => 'caddy.service', 'load' => 'reload']]];
+        }
         $captured = $withdrawal->guard($node)['caddy_content'] ?? null;
         if (! is_string($captured) || hash('sha256', $captured) !== RouteDestroyEngineFlow::digest($withdrawal->guard($node), 'caddy')) {
             throw new LogicException("Node {$node} has no captured Caddyfile.");
