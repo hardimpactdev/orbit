@@ -70,6 +70,7 @@ final readonly class Engine
      */
     private const array FencedSuccess = ['instance.destroy' => 'done', 'instance.fetch_branch' => 'output',
         'tls.ensure_csr' => 'output', ProcessControlEngineFlow::Action => 'applied', ProcessControlEngineFlow::ReadAction => 'output',
+        // A restart step bound with the process family's actions before the release settles on their output until it ends.
         ProcessControlEngineFlow::RestartAction => 'output',
         // A Schedule step bound with the process family's timer action before the release settles on its read-back.
         ScheduleEnableEngineFlow::LegacyAction => 'output',
@@ -79,6 +80,9 @@ final readonly class Engine
         'systemd.unit.ensure' => 'applied', 'docker.container.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output',
         // The Incus instance read (ADR 0271 N3) answers the instance or `absent` as output.
         'incus.instance.read' => 'output',
+        // A Process restart's unit and container reads answer the run they pin, and its restarts how they restarted, as output.
+        ProcessControlEngineFlow::UnitReadAction => 'output', ProcessControlEngineFlow::ContainerReadAction => 'output',
+        ProcessControlEngineFlow::UnitRestartAction => 'output', ProcessControlEngineFlow::ContainerRestartAction => 'output',
         // The git family (ADR 0271 N3) answers its JSON as output.
         'git.bundle.ensure' => 'output', 'git.fetch' => 'output', 'git.history.read' => 'output', 'git.ref.ensure' => 'output', 'git.worktree.read' => 'output'];
 
