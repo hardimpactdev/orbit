@@ -568,3 +568,103 @@ it('composes only on a Node that reports every catalogue read and feature, else 
     expect(app(ContainerWorkspaceRead::class)->read($this->clone)['state'])->toBe('clean')
         ->and(array_column($executor->orders, 'action'))->not->toContain(ContainerWorkspaceRead::ReadAction)->toContain('git.history.read');
 });
+
+/** Branches `<prefix><n>` at the last `$count` commits of the checked-out branch, made in one ref transaction. */
+function composedBranches(string $repository, int $count, string $prefix = 'b'): void
+{
+    $commits = array_values(array_filter(explode("\n", composedGit($repository, 'rev-list', '--max-count='.$count, 'HEAD'))));
+    $process = new LocalProcess(['git', 'update-ref', '--stdin'], $repository);
+    $process->setInput(implode('', array_map(static fn (string $commit, int $index): string => "create refs/heads/{$prefix}{$index} {$commit}\n", $commits, array_keys($commits))));
+    $process->mustRun();
+}
+
+it('names the first five branches in main\'s byte order, never as numbers', function (): void {
+    composedRecord($this->clone);
+    $clone = $this->folder.'/clone';
+    foreach (['9', '10', '100', '20', '3', '7'] as $name) {
+        composedGit($clone, 'checkout', '-q', '-b', $name, 'main');
+        composedCommit($clone, "n{$name}.txt", "{$name}\n");
+    }
+    [$main, $composed] = composedBoth($this->clone);
+    expect(array_column($main['commits']['branches'], 'name'))->toBe(['10', '100', '20', '3', '7'])->and($composed)->toBe($main);
+});
+
+it('keeps Git\'s short name for a branch that shares its name with refs/stash, and its head commit and count with it', function (): void {
+    composedRecord($this->clone);
+    $clone = $this->folder.'/clone';
+    composedGit($clone, 'checkout', '-q', '-b', 'stash');
+    composedCommit($clone, 'own.txt', "own\n");
+    [$main, $composed] = composedBoth($this->clone);
+    expect($main['head'])->toBe('heads/stash')->and($main['head_commit'])->toBeNull()->and($main['commits']['head'])->toBe(0)
+        ->and($main['unpushed'])->toBe(1)->and($composed)->toBe($main);
+});
+
+it('reads no tip one by one when nothing is lost, also with 480 recorded branches', function (): void {
+    $clone = $this->folder.'/clone';
+    composedCommits($clone, 480);
+    composedBranches($clone, 480);
+    composedRecord($this->clone);
+    [$main, $composed, $executor] = composedBoth($this->clone);
+    $history = collect($executor->orders)->where('action', 'git.history.read')->values();
+    expect($main['state'])->toBe('clean')->and($composed)->toBe($main)->and($history)->toHaveCount(1)
+        ->and($history[0]['input']['queries'])->toHaveCount(1);
+});
+
+it('keeps main\'s exclusions inside the list limits: 5,001 published ids, an id of the other format and 10,001 baseline stashes', function (): void {
+    composedRecord($this->clone);
+    $clone = $this->folder.'/clone';
+    composedCommit($clone, 'pushed.txt', "pushed\n");
+    $pushed = trim(composedGit($clone, 'rev-parse', 'HEAD'));
+    $published = [...array_map(static fn (int $index): string => hash('sha1', "published {$index}"), range(1, 5000)), $pushed];
+    [$main, $composed] = composedBoth($this->clone, $published);
+    expect($main['state'])->toBe('clean')->and($composed)->toBe($main);
+
+    [$main, $composed] = composedBoth($this->clone, [$pushed, hash('sha256', 'another format')]);
+    expect($main['state'])->toBe('clean')->and($composed)->toBe($main);
+
+    $runtime = $this->clone->runtime()->firstOrFail();
+    $baseline = $runtime->workspace_baseline;
+    $baseline['stashes'] = [...$baseline['stashes'], ...array_map(static fn (int $index): string => hash('sha1', "stash {$index}"), range(1, 10_001))];
+    $runtime->update(['workspace_baseline' => $baseline]);
+    [$main, $composed] = composedBoth($this->clone->refresh(), [$pushed]);
+    expect($main['state'])->toBe('clean')->and($composed)->toBe($main);
+});
+
+it('gives unreachable, as main\'s signed read, for a read the executor could not deliver, also in the default and held steps', function (): void {
+    $runtime = $this->clone->runtime()->firstOrFail();
+    $default = $this->default->runtime()->firstOrFail()->container_name;
+    $read = function (array $failures): array {
+        $executor = composedExecutor();
+        $executor->failures = $failures;
+
+        return app(ContainerWorkspaceRead::class)->read($this->clone);
+    };
+    expect($read(['git.worktree.read' => 'blob.fetch_failed'])['reason'])->toBe('unreachable')
+        ->and($read(['git.worktree.read' => 'git.read_failed'])['reason'])->toBe('not_a_repository')
+        ->and($read(['git.history.read' => 'executor.blob_missing'])['reason'])->toBe('unreachable');
+
+    // No recorded baseline: the default's read failing in Git leaves `none`; failing to deliver ends the read.
+    expect($runtime->workspace_baseline)->toBeNull()
+        ->and($read(["git.worktree.read {$default}" => 'git.read_failed'])['baseline'])->toBe('none')
+        ->and($read(["git.worktree.read {$default}" => 'blob.fetch_failed'])['reason'])->toBe('unreachable')
+        ->and($read(["incus.instance.read {$default}" => 'incus.api_failed'])['baseline'])->toBe('none');
+    composedCommit($this->folder.'/clone', 'own.txt', "own\n");
+    composedGit($this->folder.'/default', 'checkout', '-q', 'feature-a');
+    composedCommit($this->folder.'/default', 'a.txt', "a3\n");
+    expect($read(["git.history.read {$default}" => 'blob.fetch_failed'])['reason'])->toBe('unreachable')
+        ->and($read(["git.history.read {$default}" => 'git.read_failed'])['unpushed'])->toBe(3);
+});
+
+it('reads the first five names again without the heads when the answer\'s bound cut them', function (): void {
+    composedRecord($this->clone);
+    $clone = $this->folder.'/clone';
+    foreach (range(1, 6) as $index) {
+        file_put_contents($clone."/u{$index}.txt", "new\n");
+        composedCommit($clone, "m{$index}.txt", "base\n");
+        file_put_contents($clone."/m{$index}.txt", "changed\n");
+    }
+    [$main, $composed, $executor] = composedBoth($this->clone, setup: fn (object $executor) => $executor->room = 30);
+    $trees = collect($executor->orders)->where('action', 'git.worktree.read')->pluck('input');
+    expect($main['modified']['names'])->toHaveCount(5)->and($main['untracked']['names'])->toHaveCount(5)->and($composed)->toBe($main)
+        ->and($trees->filter(fn (array $input): bool => isset($input['heads_bound']))->first()['heads_bound'])->toBe(['first' => 0, 'heads' => [], 'stashes' => []]);
+});
