@@ -74,12 +74,13 @@ def release(target, revision):
 
 
 def resident(group):
-    """The memory a cgroup holds that the kernel cannot drop on demand: anonymous memory, shared memory (counted
-    in file, but only swap can take it out of RAM) and all kernel memory, whose reclaimable slab the kernel frees
-    only in part. File cache (active_file and inactive_file) is left out: MemAvailable already counts it as free."""
+    """The memory a cgroup holds that the kernel cannot drop on demand: its whole charge, less the file cache on the
+    file LRUs (active_file and inactive_file), which MemAvailable already counts as free. Anonymous, shared, locked,
+    socket and kernel memory stay counted."""
+    path = Path("/sys/fs/cgroup") / group.lstrip("/")
     try:
-        stat = dict(line.split() for line in (Path("/sys/fs/cgroup") / group.lstrip("/") / "memory.stat").read_text().splitlines())
-        return sum(int(stat[key]) for key in ("anon", "shmem", "kernel"))
+        stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
+        return int((path / "memory.current").read_text()) - int(stat["active_file"]) - int(stat["inactive_file"])
     except (OSError, KeyError, ValueError) as error:
         raise ValueError("cannot measure " + group) from error
 
@@ -88,9 +89,12 @@ def memory_use(record):
     memory = (record.get("state") or {}).get("memory") or {}
     held, swap = 0, 0
     if record["status"] != "Stopped":
-        # Incus's usage counts file cache, so the container's cgroup is read instead. Swap holds no cache.
-        held, swap = resident("lxc.payload." + PROJECT + "_" + record["name"]), memory.get("swap_usage", 0)
-        if held <= 0 or swap < 0:
+        # Incus's usage counts file cache, so the container's cgroup is read instead. Incus reports a usage of 0 when
+        # it cannot read the cgroup, so a zero there leaves the swap reading unknown. Swap holds no cache.
+        if memory.get("usage", 0) <= 0 or memory.get("swap_usage", -1) < 0:
+            raise ValueError("cannot measure " + record["name"])
+        held, swap = resident("lxc.payload." + PROJECT + "_" + record["name"]), memory["swap_usage"]
+        if held <= 0:
             raise ValueError("cannot measure " + record["name"])
     # Incus resolves byte and percentage limits against the Node in the state API.
     limit = memory.get("total", 0) if record["expanded_config"].get("limits.memory") else 0
