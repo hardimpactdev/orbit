@@ -244,7 +244,16 @@ The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action:
 | No tuple field; `comment` `orbit` or `orbit <text>` | The port rule `allow\|deny in proto <protocol> from <source> to any port <port>`, matched by its tuple in `ufw status numbered` and placed by Orbit's rule order. It refuses an inactive ufw. |
 | A tuple field | The exact form: the full tuple, owned by its exact `comment` (feature `ufw.ensure_rule_tuple`) |
 
-The exact form's `comment` and the list's `comment_prefix` come wholly from the order. The Rust code holds no owner prefix. Both take 1 to 255 bytes of printable ASCII without quotes, `#` or a newline. ufw sets no comment limit of its own, so 255 is the limit of iptables' comment match. The Gateway sends `orbit:instance-<id>-` as the prefix and `orbit:instance-<id>-<suffix>` as the comment.
+The exact form's `comment` and the list's `comment_prefix` come wholly from the order. The Rust code holds no owner prefix. Both follow one grammar, so that ufw reads them as plain data:
+
+| Rule | Why |
+| --- | --- |
+| 1 to 255 bytes | ufw sets no comment limit of its own; 255 is the limit of iptables' comment match |
+| Only letters, digits, `.`, `_`, `:`, `/` and `-` | One token, with no space, quote, `#` or newline |
+| No leading `-` | ufw reads `--rootdir=`, `--datadir=` and its other flags before the rule |
+| Not one of ufw 0.36.2's command words or rule keywords, in any case | ufw reads `log`, `in`, `out`, `delete` and the like as syntax even in a comment's argv element; `UFW_WORDS` in `crates/firewall/src/owned.rs` lists them from ufw's `frontend.py` and `parser.py` |
+
+Main's and the Gateway's comments, `orbit:instance-<id>-<suffix>`, follow it. The Gateway sends `orbit:instance-<id>-` as the prefix and `orbit:instance-<id>-<suffix>` as the comment.
 
 The exact form writes and deletes one shape, the one Orbit's rules take. Each new field may be left out, but never sent as `null`. So the positional inputs of six and seven values read as before.
 

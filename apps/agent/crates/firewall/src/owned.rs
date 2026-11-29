@@ -97,11 +97,25 @@ struct Record {
 /// The longest comment or prefix: ufw sets no limit of its own, so the limit of iptables' comment match.
 pub const MAX_COMMENT_BYTES: usize = 255;
 
-/// Whether `text` is a comment or a comment prefix this primitive takes: 1 to [`MAX_COMMENT_BYTES`] bytes of printable
-/// ASCII without quotes or `#`. A newline is never in it, so a comment ufw keeps over two lines never matches one.
+/// Every word ufw 0.36.2 reads as syntax in a command line, compared case-insensitively. From `ufw/frontend.py`'s
+/// `parse_command`: the basic, app, logging, default, status, show and rule commands it registers; and from `ufw/parser.py`'s
+/// `UFWCommandRule.parse` and `UFWCommandRouteRule.parse`: the rule keys, `route`, `rule`, `log`, `log-all` and `any`.
+pub const UFW_WORDS: &[&str] = &[
+    "added", "after-rules", "allow", "any", "app", "basic", "before-rules", "builtins", "comment", "default", "delete",
+    "deny", "disable", "enable", "from", "full", "help", "high", "in", "info", "insert", "limit", "list", "listening", "log",
+    "log-all", "logging", "logging-rules", "low", "medium", "numbered", "off", "on", "out", "port", "prepend", "proto", "raw",
+    "reject", "reload", "reset", "route", "rule", "show", "status", "to", "update", "user-rules", "verbose", "version",
+];
+
+/// Whether `text` is a comment or a comment prefix this primitive takes, so that ufw reads it as plain data: 1 to
+/// [`MAX_COMMENT_BYTES`] bytes of letters, digits, `.`, `_`, `:`, `/` and `-`, one token with no leading `-` (no flag, such
+/// as `--rootdir=`), and none of [`UFW_WORDS`]. A newline is never in it, so a comment ufw keeps over two lines never
+/// matches one.
 pub fn exact_comment(text: &str) -> bool {
     (1..=MAX_COMMENT_BYTES).contains(&text.len())
-        && text.bytes().all(|b| (0x20..=0x7e).contains(&b) && !matches!(b, b'\'' | b'"' | b'#'))
+        && !text.starts_with('-')
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+        && !UFW_WORDS.iter().any(|word| word.eq_ignore_ascii_case(text))
 }
 
 /// Whether the input takes the comment-owned form: it names any tuple field, `route`, `interface_in`, `interface_out` or

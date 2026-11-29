@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 
 use serde_json::{json, Value};
 
-use super::owned::MAX_RULES;
+use super::owned::{exact_comment, MAX_COMMENT_BYTES, MAX_RULES, UFW_WORDS};
 use super::{ensure_rule, rule_list, Failure, IpFamily, Ufw};
 
 /// ufw's two record files; each write switches them to the next scripted state.
@@ -272,6 +272,18 @@ fn out_of_scope_and_null_inputs_refuse_before_any_read_or_write() {
         json!({"comment": "acme:x-12-t3\nmore"}),
         json!({"comment": "acme:x-12-\u{e9}"}),
         json!({"comment": "a".repeat(256)}),
+        json!({"comment": "log"}),
+        json!({"comment": "log-all"}),
+        json!({"comment": "in"}),
+        json!({"comment": "OUT"}),
+        json!({"comment": "delete"}),
+        json!({"comment": "acme:x-12-traffic out on WAN"}),
+        json!({"comment": "acme:x-12-traffic in production"}),
+        json!({"comment": "acme:x-12 t3"}),
+        json!({"comment": "acme:x-12-t3\t"}),
+        json!({"comment": "--rootdir=/tmp"}),
+        json!({"comment": "--datadir=/tmp"}),
+        json!({"comment": "-x"}),
         json!({"action": "deny"}),
         json!({"action": "reject"}),
         json!({"action": "limit"}),
@@ -379,4 +391,24 @@ fn without_usable_ipv6_ufw_manages_ipv4_alone_and_its_ipv6_records_are_not_read(
     assert_eq!(*both.applied.borrow(), ["--force delete allow in on br0 from 0.0.0.0/0 to 0.0.0.0/0 port 22 proto tcp"]);
     assert_eq!(ensure_rule(&both, &ssh("absent")), Ok(0));
     assert_eq!(rule_list(&both, &json!({"comment_prefix": "acme:"})).map(|listed| listed.rules.len()), Ok(0));
+}
+
+#[test]
+fn a_comment_or_prefix_is_one_plain_token_and_never_a_word_ufw_reads_as_syntax() {
+    assert_eq!(UFW_WORDS.len(), 50);
+    let ufw = Records::new(&[], &[]);
+    for word in UFW_WORDS {
+        for text in [(*word).to_owned(), word.to_uppercase()] {
+            assert!(!exact_comment(&text), "{text}");
+            let mut input = t3("present");
+            input["comment"] = json!(text);
+            assert_eq!(ensure_rule(&ufw, &input), Err(Failure::from("firewall.input_invalid")), "{text}");
+            assert_eq!(rule_list(&ufw, &json!({"comment_prefix": text})).map(|listed| listed.rules), Err(Failure::from("firewall.input_invalid")), "{text}");
+        }
+    }
+    assert_eq!(*ufw.applied.borrow(), Vec::<String>::new());
+    // A word inside a token is plain data: ufw reads the whole argv element as the comment.
+    for text in ["acme:x-12-t3", "orbit:instance-12-node-service-10.44.0.11-8094", "acme:x-12-log", "in:x", "a/b_c.d", &"a".repeat(MAX_COMMENT_BYTES)] {
+        assert!(exact_comment(text), "{text}");
+    }
 }
