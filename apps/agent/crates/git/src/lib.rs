@@ -118,6 +118,9 @@ pub struct NodeSystem {
     deadline: Option<Instant>,
     #[cfg(test)]
     pub(crate) script: Option<tests::Script>,
+    /// A test's clock: once the read reaches the named phase, every later reading of the clock is an hour ahead.
+    #[cfg(test)]
+    pub(crate) expire_at: Option<(&'static str, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 /// `at` in an order: one Incus instance on this host and a non-root user in it.
@@ -318,6 +321,8 @@ impl NodeSystem {
             deadline: None,
             #[cfg(test)]
             script: None,
+            #[cfg(test)]
+            expire_at: None,
         }
     }
 
@@ -378,16 +383,47 @@ impl NodeSystem {
 
     /// `git.read_timeout` once the order's budget is spent, so work done after the last call never answers late.
     pub(crate) fn within_budget(&self) -> Result<(), Failure> {
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if self.deadline.is_some_and(|deadline| self.now() >= deadline) {
             return Err(Failure::new(
                 "git.read_timeout",
                 "the order's budget is spent",
             ));
         }
         Ok(())
+    }
+
+    /// The clock the budget rules of `git.history.read` read.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "only a test's clock reads the system")
+    )]
+    pub(crate) fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some((_, expired)) = &self.expire_at {
+            if expired.load(std::sync::atomic::Ordering::SeqCst) {
+                return Instant::now() + Duration::from_secs(3600);
+            }
+        }
+        Instant::now()
+    }
+
+    /// Marks that a read reached a phase; only a test's clock acts on it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            reason = "a phase mark acts only on a test's clock"
+        )
+    )]
+    pub(crate) fn mark(&self, phase: &'static str) {
+        #[cfg(test)]
+        if let Some((at, expired)) = &self.expire_at {
+            if *at == phase {
+                expired.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = phase;
     }
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {

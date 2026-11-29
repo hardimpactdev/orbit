@@ -737,7 +737,7 @@ Each name is decoded as lossy UTF-8, so a path that is not UTF-8 is counted and 
 
 The path sets stay in the executor's memory. A `ref` or `common_paths` answer is constant in size apart from its names, so it takes nothing from the lists' 48 KiB share. The whole answer must fit the receipt's own bound (`MAX_OUTPUT_BYTES`), so lists give way only when the names are that long. Names that alone pass it fail `git.read_failed`.
 
-In a read that asks `ref` or `common_paths`, `budget_ms` counts from the start of the read: a blob of `against`, every Git call, and the in-memory work after the last one. The intersection, the decoding and the sort check it every 4,096 paths and around the sort, and again before the receipt bound. Once it has passed, the read fails `git.read_timeout`, never `git.read_failed` or a late answer. With `names: 0` nothing is decoded or sorted. A read of the older queries alone is bounded as before.
+In a read that asks `ref` or `common_paths`, `budget_ms` counts from the start of the read: a blob of `against`, every Git call, and the in-memory work after the last one. The intersection, the decoding and the sort check it every 4,096 paths and around the sort. Whatever such a read answers, an error or a success, once its deadline has passed the answer is `git.read_timeout`. With time left, its own failure stays, such as `git.repository_missing` or the receipt bound's `git.read_failed`. With `names: 0` nothing is decoded or sorted. A read of the older queries alone is bounded as before.
 
 #### Git inside an instance
 

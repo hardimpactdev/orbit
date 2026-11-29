@@ -117,14 +117,36 @@ pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failu
     read_since(system, input, std::time::Instant::now())
 }
 
-/// [`history_read`] with its budget counted from `since`, so the budget covers the whole read, a blob of `against`
-/// included, and the decoding after the last call: a read that ends past it fails `git.read_timeout`.
+/// [`history_read`] with its budget counted from `since`. A read that asks `ref` or `common_paths` takes one budget rule
+/// here: whatever it answers, an error or a success, once its deadline has passed the answer is `git.read_timeout`. Every
+/// other read is bounded as on main.
 pub(crate) fn read_since(
     system: &NodeSystem,
     input: &Value,
     since: std::time::Instant,
 ) -> Result<History, Failure> {
-    let mut input: HistoryInput = parse(input)?;
+    let input: HistoryInput = parse(input)?;
+    if !input.queries.iter().any(Query::constant) {
+        return read(system, input, since);
+    }
+    let deadline = crate::budget(input.budget_ms)
+        .ok()
+        .map(|ms| since + std::time::Duration::from_millis(ms));
+    let answered = read(system, input, since);
+    if deadline.is_some_and(|deadline| system.now() >= deadline) {
+        return Err(Failure::new(
+            "git.read_timeout",
+            "the order's budget is spent",
+        ));
+    }
+    answered
+}
+
+fn read(
+    system: &NodeSystem,
+    mut input: HistoryInput,
+    since: std::time::Instant,
+) -> Result<History, Failure> {
     let repository = path(&input.repository, "repository")?;
     if input.queries.is_empty() || input.queries.len() > QUERIES {
         return Err(invalid("queries holds 1 to 64 questions"));
@@ -132,8 +154,8 @@ pub(crate) fn read_since(
     for query in &mut input.queries {
         check(system, query)?;
     }
-    // Only a read that asks `ref` or `common_paths` takes the newer budget rules: counted from the read's start, checked
-    // in its in-memory work, and never answered late. Every other read is bounded as on main.
+    // Only a read that asks `ref` or `common_paths` counts its budget from the read's start and checks it in its in-memory
+    // work; every other read is bounded from here, as on main.
     let typed = input.queries.iter().any(Query::constant);
     let since = if typed {
         since
@@ -180,10 +202,8 @@ pub(crate) fn read_since(
             list.truncated = !paths.is_empty();
         }
     }
-    if typed {
-        system.within_budget()?;
-    }
     let mut history = History { answers };
+    system.mark("sizing");
     // `ref` and `common_paths` answers are constant in size apart from at most 5 names: they take nothing from the lists'
     // share, and the whole answer is held to the receipt's own bound below.
     let shared = History {
@@ -198,9 +218,6 @@ pub(crate) fn read_since(
     let shared_left = ANSWER_BYTES
         .checked_sub(embedded(&shared))
         .ok_or_else(|| Failure::new(CODE, "the answers exceed the answer's bound"))?;
-    if typed {
-        system.within_budget()?;
-    }
     // Only when the names are so long that the lists' share would pass the receipt's bound do the lists give way.
     let receipt_left = orbit_executor_core::relay::MAX_OUTPUT_BYTES
         .checked_sub(embedded(&history))
@@ -210,16 +227,10 @@ pub(crate) fn read_since(
         changed.into_iter().chain(reached).collect(),
         shared_left.min(receipt_left),
     );
-    if typed {
-        system.within_budget()?;
-    }
     let fits = serde_json::to_string(&history)
         .is_ok_and(|output| orbit_executor_core::relay::output_fits(&output));
     if !fits {
         return Err(Failure::new(CODE, "the answers exceed the receipt's bound"));
-    }
-    if typed {
-        system.within_budget()?;
     }
     Ok(history)
 }

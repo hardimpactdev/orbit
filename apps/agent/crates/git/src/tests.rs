@@ -4448,3 +4448,69 @@ fn the_budget_counts_from_the_start_of_the_read_and_nothing_answers_late() {
         .within_budget()
         .is_ok());
 }
+
+#[test]
+fn a_clock_that_expires_during_receipt_sizing_gives_a_timeout() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    git(&tree, &["switch", "--quiet", "-c", "deep", &first]);
+    let deep: PathBuf = (0..14).map(|_| "d".repeat(200)).collect();
+    std::fs::create_dir_all(tree.join(&deep)).expect("deep");
+    for index in 0..5 {
+        std::fs::write(tree.join(&deep).join(format!("{index}")), "y").expect("file");
+    }
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "--quiet", "-m", "deep"]);
+    let head = git(&tree, &["rev-parse", "HEAD"]);
+    let many: Vec<serde_json::Value> = (0..64)
+        .map(|_| json!({"common_paths": {"to": head, "base": first, "against": [], "names": 5}}))
+        .collect();
+    let input = |queries: &serde_json::Value| json!({"repository": tree.display().to_string(), "budget_ms": 10_000, "queries": queries});
+    assert_eq!(
+        code(history_read(&s.system, &input(&json!(many)))),
+        "git.read_failed",
+        "with time left, the size failure stays"
+    );
+    for queries in [json!(many), json!([{"ref": "refs/heads/main"}])] {
+        let mut late = s.system.clone();
+        late.expire_at = Some(("sizing", std::sync::Arc::default()));
+        assert_eq!(
+            code(history_read(&late, &input(&queries))),
+            "git.read_timeout",
+            "a size failure, or a success, past the deadline"
+        );
+    }
+}
+
+#[test]
+fn a_spent_budget_answers_a_timeout_for_a_blob_then_a_missing_mirror() {
+    use sha2::Digest as _;
+    let s = scratch();
+    let (_, first, second) = work(&s);
+    let bytes = serde_json::to_vec(&json!([first])).expect("json");
+    let digest = sha2::Sha256::digest(&bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+            hex
+        });
+    std::fs::write(s.at("blobs").join(&digest), bytes).expect("blob");
+    let input = json!({"repository": s.at("mirror.git").display().to_string(), "budget_ms": 10,
+        "queries": [{"common_paths": {"to": second, "base": first, "against": {"blob": {"sha256": digest}}, "names": 5}}]});
+    assert_eq!(
+        code(history::read_since(
+            &s.system,
+            &input,
+            std::time::Instant::now()
+        )),
+        "git.repository_missing",
+        "with time left, the missing mirror stays"
+    );
+    let past = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(50))
+        .expect("a past instant");
+    assert_eq!(
+        code(history::read_since(&s.system, &input, past)),
+        "git.read_timeout"
+    );
+}
