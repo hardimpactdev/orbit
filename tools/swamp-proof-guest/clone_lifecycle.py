@@ -999,15 +999,31 @@ class SyncLane(CloneLane):
         self.groups = {}
         self.syncs = {}
         self.extensions = None
+        self.new_images = []
         self.start_counts = self.counts()
         self.record('start-counts', self.start_counts)
-        super().setup(repository, branch)
+        try:
+            super().setup(repository, branch)
+        finally:
+            # The seed's launch may unpack its image into the pool: that cache is this run's, and goes after the seed (uninstall).
+            images = self.image_volumes()
+            self.new_images = [name for name in self.counts()['volumes'] if name not in self.start_counts['volumes'] and f'image:{name}' in images]
+            self.record('new-images', self.new_images)
         # task:start and task:sync need the tasks extension. Fixture only: the nested fleet has no AI router, so the helper sets the stored
         # state directly and cleanup restores exactly what it read; Conn is read and left alone.
         self.extensions = {name: self.helper('extension', name, 'read')['enabled'] for name in ('tasks', 'conn')}
         if not self.extensions['tasks']:
             require(self.helper('extension', 'tasks', 'on')['enabled'], 'the tasks extension did not turn on')
         self.record('extensions-before', self.extensions)
+
+    def image_volumes(self):
+        return {f'{row["type"]}:{row["name"]}' for row in parsed('incus volumes', self.incus('storage', 'volume', 'list', POOL, '--project', POOL, '--format=json'))
+                if row['type'] == 'image'}
+
+    def uninstall(self):
+        super().uninstall()
+        for name in getattr(self, 'new_images', []):
+            self.incus('storage', 'volume', 'delete', POOL, 'image/' + name, '--project', POOL)
 
     def cleanup(self):
         # Groups first: a discarding cancel ends each group and removes its copy, so the Project can go. The extension state goes back
@@ -1455,25 +1471,6 @@ class CancelLane(SyncLane):
 
     def at(self):
         return round((time.monotonic() - self.started_at) * 1000)
-
-    def setup(self, repository, branch):
-        self.new_images = []
-        try:
-            super().setup(repository, branch)
-        finally:
-            # The seed's launch may unpack its image into the pool: that cache is this run's, and goes after the seed (uninstall).
-            if self.start_counts is not None:
-                images = self.image_volumes()
-                self.new_images = [name for name in self.counts()['volumes'] if name not in self.start_counts['volumes'] and f'image:{name}' in images]
-
-    def image_volumes(self):
-        return {f'{row["type"]}:{row["name"]}' for row in parsed('incus volumes', self.incus('storage', 'volume', 'list', POOL, '--project', POOL, '--format=json'))
-                if row['type'] == 'image'}
-
-    def uninstall(self):
-        super().uninstall()
-        for name in getattr(self, 'new_images', []):
-            self.incus('storage', 'volume', 'delete', POOL, 'image/' + name, '--project', POOL)
 
     def cli(self, *args, form='json'):
         result = self.run.fleet.cli(list(args), timeout=600, form=form)
