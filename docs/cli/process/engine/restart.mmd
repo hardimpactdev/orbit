@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% process.restart on the Gateway engine: the `process` family's `process.read_instance` and `process.restart`, a restart that runs at most once per Operation even when a receipt is lost (ADR 0267, ADR 0271; ProcessControlEngineFlow). Proved on a nested fleet by swamp/proof/process/restart.cases.yaml.
-  %% A restart is not a desired state. The step carries evidence of the run it replaces (systemd's InvocationID, a random ID per run, or Docker's container ID and StartedAt) and records an attempt for its order before it calls the runtime. A changed value proves a restart happened; an unchanged value after an interrupted call proves nothing, so the step never restarts on that replay and reports the outcome unresolved.
+  %% process.restart on the Gateway engine: a read and a restart on catalogue primitives, `systemd.unit.read` and `systemd.unit.restart` in its parity form for a unit, `docker.container.read` and `docker.container.restart` in its parity form for a container, a restart that runs at most once per Operation even when a receipt is lost (ADR 0267, ADR 0271 row 5; ProcessControlEngineFlow). Proved on a nested fleet by swamp/proof/process/restart.cases.yaml.
+  %% A restart is not a desired state. The read pins the run it replaces (systemd's InvocationID, a random ID per run, or Docker's container ID and StartedAt); the restart order carries that run and the primitive journals a note before it calls the runtime. A changed run proves a restart happened; a note without a verified new run proves nothing, so the step never restarts on that replay and reports the outcome unresolved.
   %% status: built
   %% command: process:restart
   %% kind: process.restart
@@ -26,27 +26,33 @@ sequenceDiagram
   alt the engine admits the whole Operation
     %%> Admission, one decision per Operation (EngineKinds::routes):
     %%> - `process.restart` is in `ORBIT_ENGINE_KINDS`
-    %%> - every Node a step touches reports its action in `$KV.NODES`: `process.read_instance` and `process.restart` (agent 0.33.0); a Node that reports only `process.ensure_state` takes the Swamp branch
+    %%> - a unit: the Node reports `systemd.unit.read` and `systemd.unit.restart` in `$KV.NODES`, and the feature `systemd.unit.restart_parity`
+    %%> - a container: the Node reports `docker.container.read` and `docker.container.restart`, and the feature `docker.container.restart_parity`
+    %%> - a Node that lacks any of them takes the Swamp branch; no restart is admitted on the process family's own actions
     %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
     Note over GW: Bind steps, take the lock<br/>commit, publish the start
     %%> - the step rows and the Operation lock commit in one transaction before the start event; an Operation never moves between engines after this
+    %%> - a step bound with `process.read_instance` or `process.restart` before the release keeps that action, its input and its evidence until it ends
     GW-->>CLI: 202 Accepted<br/>task ID
-    EN->>N: Read the running instance<br/>InvocationID · StartedAt
-    %%> Step `read` (`process.read_instance`): read-only; the unit must be loaded; its `InvocationID`, empty while stopped (Docker: `<ID>@<State.StartedAt>` of the exact name). No boot ID: an InvocationID is random per run, so it never repeats across boots
-    %%> Its receipt output `{"instance": …}` is the step's evidence; the restart step's input is built from that recorded output on every send, so a resend carries the same pinned value
-    N-->>EN: Evidence<br/>output: instance
-    EN->>N: Restart if unchanged<br/>compare, journal, restart
-    %%> Step `restart` (`process.restart`), under the Process's target lock: first applies the admitted boot policy when it differs, as Swamp's `Set boot policy` does on every run (disabled for an on-demand unit); then, after the boot policy, reads the evidence again, so a run that changed meanwhile is left alone; only when it equals the pinned evidence, and no attempt of this order is recorded, does it write and sync the order's attempt file (`/var/lib/orbit/executor/process-restart/<operation>-<step>`, beside the journal; the process family owns it, so the shared executor journal gains no record type), and then run `systemctl restart` (Docker: `docker container restart`)
-    %%> Evidence changed before any attempt (the unit restarted by itself since the read, or the Node rebooted): no restart; the receipt says `restarted: already` with the new evidence
-    N-->>EN: New evidence<br/>active · new InvocationID
-    %%> Verification read-back: loaded, active and the boot policy as admitted (a container: running with its admitted image), else `process.state_mismatch`; and an InvocationID (or ID and StartedAt) different from the pinned one, else `process.restart_unverified`
-    %%> Identity and readiness are separate: after the decision the step reads the Process up to 30 times, 1 s apart, while the pinned run is still in place or the new run is still changing state (`activating`, `reloading`, `deactivating`; Docker `restarting`, `created`); an empty InvocationID is no run yet, not a new run; it never restarts again while it waits
-    %%> The attempt file stays after the result, so the order stays spent across a crash or a reboot before `done` is durable, whatever the result was; files older than two days are pruned only after the executor's startup recovery has finished every open order, so an attempt stays while its order is recoverable, whatever the outage
-    %%> The receipt's output is a JSON object with the members `instance` (the new run) and `restarted` (`now`, `already` or `recovered`); the executor writes them in key order and the Gateway accepts any member order
+    EN->>N: Read the run in place<br/>unit or container read
+    %%> Step `read`, read-only: a unit's `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`budget_ms` 20000 per `systemctl show`; the unit must be loaded; the InvocationID is empty while stopped); a container's `{"id", "started_at", "status", "image"}` by its exact name (`timeout_seconds` 20)
+    %%> Its receipt output is the step's evidence; the restart step's input is built from that recorded output on every send, so a resend carries the same pinned run
+    N-->>EN: Evidence<br/>output: the run
+    EN->>N: Restart if unchanged<br/>parity restart, once
+    %%> Step `restart`, `parity: true`, under the Process's target lock
+    %%> - a unit: `enabled` (the admitted boot policy, disabled on demand), `expect_invocation`, `budget_ms` 20000, `call_ms` 60000, `polls` 30, `poll_ms` 1000; it first applies the boot policy when it differs, as Swamp's `Set boot policy` does on every run, then reads the run again
+    %%> - a container: `image`, `expect` (`id`, `started_at`), `timeout_seconds` 20, `restart_seconds` 60; no `t`, so Docker waits the container's own stop timeout
+    %%> - only when the run equals the pinned one, and the order has no note, does it journal and sync a note, then run a blocking `systemctl restart` (Docker: `POST /containers/<name>/restart`)
+    %%> Run changed before any note (the unit restarted by itself since the read, or the Node rebooted): no restart; the receipt says `restarted: already` with the new run
+    N-->>EN: New run<br/>active · new InvocationID
+    %%> Settle: up to 30 reads, 1 s apart, while the pinned run is still in place, no run has started yet, or the new run is still changing state (`activating`, `reloading`, `deactivating`; Docker `restarting`, `created`); it never restarts again while it waits
+    %%> Verified: a new run, and a unit loaded, `active` and at its boot policy, or a container `running` with its admitted image; else `unit.state_mismatch` / `docker.readback_mismatch` / `docker.image_mismatch`, or `*.restart_unverified` while the pinned run is still in place
+    %%> The answer: a unit's `{"invocation_id", "restarted"}`, a container's `{"restarted", "id", "started_at"}`, `restarted` being `now`, `already` or `recovered`; the Gateway accepts any member order
     opt the receipt is lost
       EN->>N: Resend the same step<br/>fresh nonce · same step ID
       %%> `done` in the journal: the stored result with `repeat: true`; nothing runs again
-      %%> An attempt file without `done` (the executor died, or the Node rebooted, after the attempt), on a resend or on the executor's startup replay of the `open` order: it never restarts again; it waits up to 30 s for a verified new run, then reports `recovered`, else fails `process.restart_unresolved` (a stopped on-demand unit after a reboot keeps its empty InvocationID, so it fails unresolved and is not restarted again)
+      %%> An open order with its note (the executor died, or the Node rebooted, after the note), on a resend or on the executor's startup replay: it never restarts again; it settles for a verified new run, then reports `recovered`, else fails `unit.restart_unresolved` / `docker.restart_unresolved`
+      %%> An open order without a note never reached the restart: it runs as a fresh order
       %%> No record of the step: the first send never ran (an expired order left `executor.order_expired`), so the compare and restart run as above
       %%> Resends stop at the journal's replay window (`Engine::withinReplayWindow`): past it the Gateway sends nothing more, and Process 417 stays fenced by the Operation lock, awaiting a matching terminal receipt
       N-->>EN: Stored or recovered<br/>never a second restart
@@ -59,11 +65,12 @@ sequenceDiagram
       %%> - a deterministic refusal is a terminal receipt too; the journal keeps it and a resend repeats it
       Note over GW: Mark the Process failed<br/>desired state unchanged
       %%> - a failed `read` changed nothing; a failed `restart` left the unit as systemd reports it, and the retry is a new Operation with a fresh read
-      %%> - the Operation records `operation.native_failed` with the Swamp step the phase stands for, from the step's own code: a failed `read`, and a restart's `process.boot_failed`, are `Set boot policy` (a container's read: `Restart the container`); a restart's `process.apply_failed` (its read before the restart or the restart itself), `process.unit_missing`, `process.container_missing` and `process.restart_unresolved` are `Restart the Process` / `Restart the container`; `process.read_failed` (a read after the restart) is `Check the unit` / `Check the container`; `process.state_mismatch` and `process.restart_unverified` are `Verify the state`
+      %%> - the Operation records `operation.native_failed` and the detail the process family's run recorded, `process.read_instance <code>` or `process.restart <code>`, with the family's code for the primitive's; the primitive's own code stays on the engine step
+      %%> - the failed step is the Swamp step the phase stands for: a failed `read`, and a restart's `unit.boot_failed`, are `Set boot policy` (a container's read: `Restart the container`); a restart's read before the restart, its note, the restart itself, a missing unit or container, and an unresolved earlier attempt are `Restart the Process` / `Restart the container`; a read after the restart is `Check the unit` / `Check the container`; a new run not ready, or no new run, is `Verify the state`
     end
   else the engine does not admit it
     Note over GW: Start the Swamp run<br/>operation-process-control
-    %%> - the kind is not enabled, a Node lacks the action, `$KV.NODES` is unreadable, or the flow throws `EngineUnsupported`: the whole Operation runs operation-process-control (process/restart.mmd)
+    %%> - the kind is not enabled, a Node lacks an action or a feature, `$KV.NODES` is unreadable, or the flow throws `EngineUnsupported`: the whole Operation runs operation-process-control (process/restart.mmd)
     %%> - no step of it runs on the engine; an Operation never splits across engines
   end
   loop every 2 s until terminal

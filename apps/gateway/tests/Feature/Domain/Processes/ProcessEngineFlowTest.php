@@ -59,10 +59,12 @@ final class ProcessEngineBus implements MachineBus
     public array $starts = [];
 
     /** @var list<string> */
-    public array $actions = ['systemd.unit.ensure', 'docker.container.ensure', 'process.ensure_state', 'process.read_instance', 'process.restart'];
+    public array $actions = ['systemd.unit.ensure', 'systemd.unit.read', 'systemd.unit.restart', 'docker.container.ensure', 'docker.container.read',
+        'docker.container.restart', 'process.ensure_state', 'process.read_instance', 'process.restart'];
 
     /** @var list<string> */
-    public array $features = ['systemd.unit.strict', 'systemd.unit.strict_parity', 'docker.container.parity'];
+    public array $features = ['systemd.unit.strict', 'systemd.unit.strict_parity', 'systemd.unit.restart_parity', 'docker.container.parity',
+        'docker.container.restart_parity'];
 
     /** @var array<string, string> */
     public array $contents = [];
@@ -844,25 +846,28 @@ it('refuses AI-router collector reconvergence before any collector write while i
         ->and($collector->refresh()->systemd_activation_pending)->toBeFalse();
 });
 
-it('restarts a host unit with a read and a restart bound to the read run, and projects what a Swamp restart projects', function (): void {
+it('restarts a host unit with systemd.unit.read and a parity systemd.unit.restart bound to the read run, and projects what a Swamp restart projects', function (): void {
     $process = ($this->process)();
     $operation = ($this->operation)($process, 'process.restart');
     app(StartSwampRun::class)->start($operation);
     expect(OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->pluck('action', 'name')->all())
-        ->toBe(['read' => 'process.read_instance', 'restart' => 'process.restart'])
+        ->toBe(['read' => 'systemd.unit.read', 'restart' => 'systemd.unit.restart'])
         ->and($operation->refresh()->lock_key)->toBe('process:'.$process->id);
 
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
     $name = "orbit-process-{$process->id}-web.service";
     expect($this->bus->orders)->toHaveCount(1)
-        ->and($this->bus->payload(0))->toMatchArray(['action' => 'process.read_instance', 'target' => "{$this->node->id}:process-{$process->id}",
-            'operation' => "{$operation->id}:read", 'input' => ['process_id' => $process->id, 'runtime' => 'systemd', 'name' => $name]]);
-    ($this->receipt)($operation, 'read', ['status' => 'output', 'stdout' => '{"instance":"aaa"}']);
+        ->and($this->bus->payload(0))->toMatchArray(['action' => 'systemd.unit.read', 'target' => "{$this->node->id}:process-{$process->id}",
+            'operation' => "{$operation->id}:read", 'input' => ['unit' => $name, 'budget_ms' => 20_000]]);
+    ($this->receipt)($operation, 'read', ['status' => 'output',
+        'stdout' => '{"load_state":"loaded","active_state":"active","unit_file_state":"disabled","invocation_id":"aaa"}']);
 
+    // The base restart's limits: 20 s for each read and the boot policy, 60 s for the restart, 30 settle reads 1 s apart.
     $restart = $this->bus->payload(1);
-    expect($restart['action'])->toBe('process.restart')
+    expect($restart['action'])->toBe('systemd.unit.restart')
         ->and($restart['operation'])->toBe("{$operation->id}:restart")
-        ->and($restart['input'])->toBe(['process_id' => $process->id, 'runtime' => 'systemd', 'name' => $name, 'instance' => 'aaa', 'boot' => 'enabled']);
+        ->and($restart['input'])->toBe(['unit' => $name, 'budget_ms' => 20_000, 'parity' => true, 'enabled' => true, 'expect_invocation' => 'aaa',
+            'call_ms' => 60_000, 'polls' => 30, 'poll_ms' => 1_000]);
 
     // A lost receipt: the same step goes again with the same pinned run under a fresh nonce; the journal answers the first result.
     $this->travel(121)->seconds();
@@ -873,7 +878,7 @@ it('restarts a host unit with a read and a restart bound to the read run, and pr
         ->and($this->bus->payload(2)['nonce'])->not->toBe($restart['nonce'])
         ->and($operation->refresh()->status)->toBe(OperationStatus::Running)
         ->and($operation->lock_key)->toBe('process:'.$process->id);
-    ($this->receipt)($operation, 'restart', ['status' => 'output', 'stdout' => '{"restarted":"now","instance":"bbb"}', 'repeat' => true]);
+    ($this->receipt)($operation, 'restart', ['status' => 'output', 'stdout' => '{"invocation_id":"bbb","restarted":"now"}', 'repeat' => true]);
 
     $swamp = ($this->operation)($other = ($this->process)(), 'process.restart');
     $swamp->forceFill(['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => 'run-4']])->save();
@@ -888,30 +893,62 @@ it('restarts a host unit with a read and a restart bound to the read run, and pr
         ->and($this->bus->orders)->toHaveCount(3);
 });
 
-it('pins the container run and keeps an on-demand unit disabled at boot on a restart', function (): void {
-    $run = fn (Operation $operation): EngineRun => new EngineRun($operation->id, ['read' => new OperationEngineStep(['name' => 'read', 'action' => 'process.read_instance', 'output' => '{"instance":"c1@T1"}']),
-        'restart' => new OperationEngineStep(['name' => 'restart', 'action' => 'process.restart'])], 0, null);
-    $container = ($this->operation)($docker = ($this->process)(runtime: 'docker'), 'process.restart');
-    $unit = ($this->operation)(($this->process)(), 'process.restart', ['on_demand' => true]);
+it('restarts a container with docker.container.read and a parity docker.container.restart that expects the read run', function (): void {
+    $process = ($this->process)(runtime: 'docker');
+    $operation = ($this->operation)($process, 'process.restart');
+    app(StartSwampRun::class)->start($operation);
+    expect(OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->pluck('action', 'name')->all())
+        ->toBe(['read' => 'docker.container.read', 'restart' => 'docker.container.restart']);
 
-    expect(app(ProcessControlEngineFlow::class)->input($container, 'restart', $run($container)))
-        ->toBe(['process_id' => $docker->id, 'runtime' => 'docker', 'name' => "orbit-process-{$docker->id}-web", 'instance' => 'c1@T1', 'image' => 'redis:7'])
-        ->and(app(ProcessControlEngineFlow::class)->input($unit, 'restart', $run($unit)))->toMatchArray(['instance' => 'c1@T1', 'boot' => 'disabled'])
-        ->and(fn () => app(ProcessControlEngineFlow::class)->input($unit, 'converge', $run($unit)))->toThrow(LogicException::class);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $name = "orbit-process-{$process->id}-web";
+    expect($this->bus->payload(0))->toMatchArray(['action' => 'docker.container.read', 'target' => "{$this->node->id}:process-{$process->id}",
+        'input' => ['name' => $name, 'timeout_seconds' => 20]]);
+    ($this->receipt)($operation, 'read', ['status' => 'output', 'stdout' => '{"id":"c1","started_at":"T1","status":"running","image":"redis:7"}']);
+    expect($this->bus->payload(1))->toMatchArray(['action' => 'docker.container.restart', 'input' => ['parity' => true, 'name' => $name,
+        'image' => 'redis:7', 'expect' => ['id' => 'c1', 'started_at' => 'T1'], 'timeout_seconds' => 20, 'restart_seconds' => 60]]);
+    ($this->receipt)($operation, 'restart', ['status' => 'output', 'stdout' => '{"restarted":"now","id":"c1","started_at":"T2"}']);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result)->toBe(['ready' => true, 'state' => 'running']);
 });
 
-it('settles a restart step only on its evidence', function (string $step, string $stdout, bool $valid): void {
-    expect(app(ProcessControlEngineFlow::class)->evidence(new Operation, $step, $stdout))->toBe($valid);
+it('keeps an on-demand unit disabled at boot on a restart, and pins a stopped unit\'s empty run', function (): void {
+    $unit = ($this->operation)(($this->process)(), 'process.restart', ['on_demand' => true]);
+    $run = new EngineRun($unit->id, ['read' => new OperationEngineStep(['name' => 'read', 'action' => 'systemd.unit.read',
+        'output' => '{"load_state":"loaded","active_state":"inactive","unit_file_state":"enabled","invocation_id":""}']),
+        'restart' => new OperationEngineStep(['name' => 'restart', 'action' => 'systemd.unit.restart'])], 0, null);
+
+    expect(app(ProcessControlEngineFlow::class)->input($unit, 'restart', $run))->toMatchArray(['enabled' => false, 'expect_invocation' => ''])
+        ->and(fn () => app(ProcessControlEngineFlow::class)->input($unit, 'converge', $run))->toThrow(LogicException::class);
+});
+
+it('settles a restart step only on the evidence of the action it was bound with', function (string $runtime, string $step, string $action, string $stdout, bool $valid): void {
+    $operation = ($this->operation)(($this->process)(runtime: $runtime), 'process.restart');
+    app(StartSwampRun::class)->start($operation);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $step)->update(['action' => $action]);
+
+    expect(app(ProcessControlEngineFlow::class)->evidence($operation, $step, $stdout))->toBe($valid);
 })->with([
-    'read' => ['read', '{"instance":"aaa"}', true],
-    'read of a stopped unit' => ['read', '{"instance":""}', true],
-    'read without a run' => ['read', '{}', false],
-    'restart now' => ['restart', '{"restarted":"now","instance":"bbb"}', true],
-    'restart recovered after a lost result' => ['restart', '{"restarted":"recovered","instance":"bbb"}', true],
-    'restart already' => ['restart', '{"restarted":"already","instance":"bbb"}', true],
-    'restart to no run' => ['restart', '{"restarted":"now","instance":""}', false],
-    'restart that says nothing' => ['restart', '{"instance":"bbb"}', false],
-    'not JSON' => ['restart', 'ok', false],
+    'unit read' => ['systemd', 'read', 'systemd.unit.read', '{"invocation_id":"aaa","load_state":"loaded","active_state":"active","unit_file_state":"enabled"}', true],
+    'unit read of a stopped unit' => ['systemd', 'read', 'systemd.unit.read', '{"invocation_id":"","load_state":"loaded","active_state":"inactive","unit_file_state":"enabled"}', true],
+    'unit read without its states' => ['systemd', 'read', 'systemd.unit.read', '{"invocation_id":"aaa"}', false],
+    'unit read answering the base read' => ['systemd', 'read', 'systemd.unit.read', '{"instance":"aaa"}', false],
+    'unit restart now' => ['systemd', 'restart', 'systemd.unit.restart', '{"restarted":"now","invocation_id":"bbb"}', true],
+    'unit restart recovered' => ['systemd', 'restart', 'systemd.unit.restart', '{"restarted":"recovered","invocation_id":"bbb"}', true],
+    'unit restart already' => ['systemd', 'restart', 'systemd.unit.restart', '{"restarted":"already","invocation_id":"bbb"}', true],
+    'unit restart to no run' => ['systemd', 'restart', 'systemd.unit.restart', '{"restarted":"now","invocation_id":""}', false],
+    'unit restart of another shape' => ['systemd', 'restart', 'systemd.unit.restart', '{"state":"restarted","invocation_id":"bbb","active_enter_timestamp_monotonic":1}', false],
+    'container read' => ['docker', 'read', 'docker.container.read', '{"id":"c1","started_at":"T1","status":"exited","image":"redis:7"}', true],
+    'container read without a run' => ['docker', 'read', 'docker.container.read', '{"id":"","started_at":"T1","status":"exited","image":"redis:7"}', false],
+    'container restart now' => ['docker', 'restart', 'docker.container.restart', '{"restarted":"now","id":"c2","started_at":"T2"}', true],
+    'container restart without its run' => ['docker', 'restart', 'docker.container.restart', '{"restarted":"now","started_at":"T2"}', false],
+    'container restart of an unknown way' => ['docker', 'restart', 'docker.container.restart', '{"restarted":"twice","id":"c2","started_at":"T2"}', false],
+    'base read' => ['systemd', 'read', 'process.read_instance', '{"instance":""}', true],
+    'base restart' => ['docker', 'restart', 'process.restart', '{"restarted":"already","instance":"c1@T1"}', true],
+    'base restart to no run' => ['systemd', 'restart', 'process.restart', '{"restarted":"now","instance":""}', false],
+    'base restart that says nothing' => ['systemd', 'restart', 'process.restart', '{"instance":"bbb"}', false],
+    'not JSON' => ['systemd', 'restart', 'systemd.unit.restart', 'ok', false],
 ]);
 
 it('fails a restart whose receipt is not its evidence and keeps the Process failed as Swamp does', function (): void {
@@ -925,28 +962,46 @@ it('fails a restart whose receipt is not its evidence and keeps the Process fail
         ->and($this->bus->orders)->toHaveCount(1);
 });
 
-it('names the Swamp step each failed restart phase stands for', function (string $runtime, string $step, string $code, string $swampStep): void {
+it('records the public failure a base restart records for each failed phase', function (string $runtime, string $step, string $code, string $swampStep, string $detail): void {
     $operation = ($this->operation)(($this->process)(runtime: $runtime), 'process.restart');
     app(StartSwampRun::class)->start($operation);
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
     if ($step === 'restart') {
-        ($this->receipt)($operation, 'read', ['status' => 'output', 'stdout' => '{"instance":"aaa"}']);
+        ($this->receipt)($operation, 'read', ['status' => 'output', 'stdout' => $runtime === 'docker'
+            ? '{"id":"c1","started_at":"T1","status":"running","image":"redis:7"}'
+            : '{"load_state":"loaded","active_state":"active","unit_file_state":"enabled","invocation_id":"aaa"}']);
     }
     ($this->receipt)($operation, $step, ['status' => 'failed', 'code' => $code]);
 
+    // The primitive's own code stays on the engine step; the public failure names the base action and code.
     expect($operation->refresh()->failed_step)->toBe($swampStep)
         ->and($operation->error_code)->toBe('operation.native_failed')
+        ->and($operation->state['native_failure'])->toBe(['failed_step' => $swampStep, 'detail' => $detail, 'stderr_recorded' => false])
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $step)->sole()->error_code)->toBe($code)
         ->and($operation->lock_key)->toBeNull();
 })->with([
-    'unit missing at the read' => ['systemd', 'read', 'process.unit_missing', 'Set boot policy'],
-    'container missing at the read' => ['docker', 'read', 'process.container_missing', 'Restart the container'],
-    'unit boot policy' => ['systemd', 'restart', 'process.boot_failed', 'Set boot policy'],
-    'unit restart or its read before it' => ['systemd', 'restart', 'process.apply_failed', 'Restart the Process'],
-    'interrupted attempt never resolved' => ['systemd', 'restart', 'process.restart_unresolved', 'Restart the Process'],
-    'unit read-back' => ['systemd', 'restart', 'process.read_failed', 'Check the unit'],
-    'unit still on the pinned run' => ['systemd', 'restart', 'process.restart_unverified', 'Verify the state'],
-    'container restart' => ['docker', 'restart', 'process.apply_failed', 'Restart the container'],
-    'container assert' => ['docker', 'restart', 'process.state_mismatch', 'Verify the state'],
+    'unit read input' => ['systemd', 'read', 'host.input_invalid', 'Set boot policy', 'process.read_instance process.input_invalid'],
+    'unit read' => ['systemd', 'read', 'unit.read_failed', 'Set boot policy', 'process.read_instance process.read_failed'],
+    'unit missing at the read' => ['systemd', 'read', 'unit.missing', 'Set boot policy', 'process.read_instance process.unit_missing'],
+    'unit restart input' => ['systemd', 'restart', 'host.input_invalid', 'Restart the Process', 'process.restart process.input_invalid'],
+    'unit read before the restart' => ['systemd', 'restart', 'unit.apply_failed', 'Restart the Process', 'process.restart process.apply_failed'],
+    'unit missing at the restart' => ['systemd', 'restart', 'unit.missing', 'Restart the Process', 'process.restart process.unit_missing'],
+    'unit boot policy' => ['systemd', 'restart', 'unit.boot_failed', 'Set boot policy', 'process.restart process.boot_failed'],
+    'interrupted attempt never resolved' => ['systemd', 'restart', 'unit.restart_unresolved', 'Restart the Process', 'process.restart process.restart_unresolved'],
+    'unit read-back' => ['systemd', 'restart', 'unit.read_failed', 'Check the unit', 'process.restart process.read_failed'],
+    'unit still on the pinned run' => ['systemd', 'restart', 'unit.restart_unverified', 'Verify the state', 'process.restart process.restart_unverified'],
+    'unit new run not ready' => ['systemd', 'restart', 'unit.state_mismatch', 'Verify the state', 'process.restart process.state_mismatch'],
+    'unit expired order' => ['systemd', 'restart', 'engine.receipt_invalid', 'Restart the Process', 'process.restart engine.receipt_invalid'],
+    'container read input' => ['docker', 'read', 'docker.input_invalid', 'Restart the container', 'process.read_instance process.input_invalid'],
+    'container missing at the read' => ['docker', 'read', 'docker.container_missing', 'Restart the container', 'process.read_instance process.container_missing'],
+    'container missing at the restart' => ['docker', 'restart', 'docker.container_missing', 'Restart the container', 'process.restart process.container_missing'],
+    'container note' => ['docker', 'restart', 'docker.record_failed', 'Restart the container', 'process.restart process.apply_failed'],
+    'container restart' => ['docker', 'restart', 'docker.api_failed', 'Restart the container', 'process.restart process.apply_failed'],
+    'container read-back' => ['docker', 'restart', 'docker.readback_failed', 'Check the container', 'process.restart process.read_failed'],
+    'container still on the pinned run' => ['docker', 'restart', 'docker.restart_unverified', 'Verify the state', 'process.restart process.restart_unverified'],
+    'container attempt never resolved' => ['docker', 'restart', 'docker.restart_unresolved', 'Restart the container', 'process.restart process.restart_unresolved'],
+    'container status assert' => ['docker', 'restart', 'docker.readback_mismatch', 'Verify the state', 'process.restart process.state_mismatch'],
+    'container image assert' => ['docker', 'restart', 'docker.image_mismatch', 'Verify the state', 'process.restart process.state_mismatch'],
 ]);
 
 it('takes the whole Swamp path for a restart the engine does not cover or a Node without the restart actions', function (array $input, ?array $command = null): void {
@@ -961,19 +1016,26 @@ it('takes the whole Swamp path for a restart the engine does not cover or a Node
     'unit in an Instance container' => [['container' => ['instance_id' => 12, 'project' => 'orbit-instances', 'name' => 'instance-12']]],
 ]);
 
-it('routes a restart only when the kind is on and the Node reports both restart actions', function (): void {
-    $operation = ($this->operation)(($this->process)(), 'process.restart');
+it('routes a restart only when the kind is on and the Node reports the read, the restart and its parity input', function (string $runtime, array $actions, string $feature): void {
+    $operation = ($this->operation)(($this->process)(runtime: $runtime), 'process.restart');
+    $this->bus->actions = $actions;
     expect(app(EngineKinds::class)->routes($operation))->toBeTrue();
 
-    // An agent from before the restart reports the process family's start and stop action only.
-    $this->bus->actions = ['process.ensure_state', 'systemd.unit.ensure'];
+    // An executor without the parity input, or without either action, keeps the whole restart on Swamp: no base path remains.
+    $this->bus->features = array_values(array_diff($this->bus->features, [$feature]));
     expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
-    $this->bus->actions = ['process.ensure_state', 'process.read_instance'];
-    expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
-    $this->bus->actions = ['process.read_instance', 'process.restart'];
+    $this->bus->features[] = $feature;
+    foreach ($actions as $action) {
+        $this->bus->actions = [...array_values(array_diff($actions, [$action])), 'process.read_instance', 'process.restart'];
+        expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
+    }
+    $this->bus->actions = $actions;
     config(['orbit.engine.kinds' => ['process.start', 'process.stop']]);
     expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
-});
+})->with([
+    'unit' => ['systemd', ['systemd.unit.read', 'systemd.unit.restart'], 'systemd.unit.restart_parity'],
+    'container' => ['docker', ['docker.container.read', 'docker.container.restart'], 'docker.container.restart_parity'],
+]);
 
 it('fences a restarting Process against every other verb until its terminal receipt', function (): void {
     $process = ($this->process)();
@@ -984,20 +1046,27 @@ it('fences a restarting Process against every other verb until its terminal rece
     expect(Engine::receiptBound('process.restart'))->toBeTrue()
         ->and(fn () => app(ProcessOperationAdmission::class)->execute($process, 'stop'))
         ->toThrow(fn (ResourceOperationException $e) => expect($e->errorCode)->toBe('operation.target_busy'));
-    ($this->receipt)($operation, 'read', ['status' => 'output', 'stdout' => '{"instance":"aaa"}']);
-    ($this->receipt)($operation, 'restart', ['status' => 'output', 'stdout' => '{"restarted":"now","instance":"bbb"}']);
+    ($this->receipt)($operation, 'read', ['status' => 'output',
+        'stdout' => '{"load_state":"loaded","active_state":"active","unit_file_state":"enabled","invocation_id":"aaa"}']);
+    ($this->receipt)($operation, 'restart', ['status' => 'output', 'stdout' => '{"invocation_id":"bbb","restarted":"now"}']);
     expect($operation->refresh()->lock_key)->toBeNull();
     EngineTargetFence::free('process:'.$process->id);
 });
 
-it('settles restarts on the outputs the executor serializes, in any member order', function (string $runtime, string $answer): void {
+it('finishes a restart bound with the process family\'s actions before the release under that contract, on the outputs it serializes', function (string $runtime, string $answer): void {
     $outputs = json_decode((string) file_get_contents(base_path('../agent/contract/fixtures/executor-process-restart-output.json')), true, flags: JSON_THROW_ON_ERROR);
     $process = ($this->process)(runtime: $runtime);
     $operation = ($this->operation)($process, 'process.restart');
     app(StartSwampRun::class)->start($operation);
+    // Both steps were bound before the release: they keep the base actions, their inputs and their evidence until they end.
+    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->update(['action' => 'process.read_instance']);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'restart')->update(['action' => 'process.restart']);
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $name = $runtime === 'docker' ? "orbit-process-{$process->id}-web" : "orbit-process-{$process->id}-web.service";
+    expect($this->bus->payload(0))->toMatchArray(['action' => 'process.read_instance', 'input' => ['process_id' => $process->id, 'runtime' => $runtime, 'name' => $name]]);
     ($this->receipt)($operation, 'read', ['status' => 'output', 'stdout' => $outputs['read']]);
-    expect($this->bus->payload(1)['input']['instance'])->toBe('aaa');
+    expect($this->bus->payload(1))->toMatchArray(['action' => 'process.restart', 'input' => ['process_id' => $process->id, 'runtime' => $runtime, 'name' => $name,
+        'instance' => 'aaa', ...($runtime === 'docker' ? ['image' => 'redis:7'] : ['boot' => 'enabled'])]]);
     ($this->receipt)($operation, 'restart', ['status' => 'output', 'stdout' => $outputs[$answer]]);
 
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
@@ -1007,3 +1076,21 @@ it('settles restarts on the outputs the executor serializes, in any member order
     'unit now' => ['systemd', 'now'], 'unit already' => ['systemd', 'already'], 'unit recovered' => ['systemd', 'recovered'],
     'container now' => ['docker', 'now'], 'container already' => ['docker', 'already'], 'container recovered' => ['docker', 'recovered'],
 ]);
+
+it('fails a restart bound with the process family\'s actions with the base code, and binds a new restart only to the primitives', function (): void {
+    $process = ($this->process)();
+    $operation = ($this->operation)($process, 'process.restart');
+    app(StartSwampRun::class)->start($operation);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->update(['action' => 'process.read_instance']);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'restart')->update(['action' => 'process.restart']);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    ($this->receipt)($operation, 'read', ['status' => 'output', 'stdout' => '{"instance":"aaa"}']);
+    ($this->receipt)($operation, 'restart', ['status' => 'failed', 'code' => 'process.boot_failed']);
+
+    expect($operation->refresh()->failed_step)->toBe('Set boot policy')
+        ->and($operation->state['native_failure']['detail'])->toBe('process.restart process.boot_failed');
+
+    $next = ($this->operation)($process->refresh(), 'process.restart');
+    expect(array_map(fn (StepSpec $spec): string => $spec->action, app(ProcessControlEngineFlow::class)->steps($next)))
+        ->toBe(['systemd.unit.read', 'systemd.unit.restart']);
+});
