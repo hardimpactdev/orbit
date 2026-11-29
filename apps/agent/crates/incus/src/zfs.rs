@@ -113,12 +113,19 @@ pub(crate) fn refused(failure: &Failure) -> bool {
     failure.code != crate::api::TIMEOUT
 }
 
-/// The snapshot names in one list answer of URLs `<prefix><name>`, each followed by exactly `?project=<project>`, or by
-/// nothing in the default project. `None` for an entry outside that shape.
+/// The snapshot names in one list answer of URLs `<prefix><name>`, each followed by exactly `?project=<project>` or by
+/// nothing: Incus adds the project to an instance's snapshot URLs and not to a custom volume's. `None` for an entry outside
+/// that shape or a name that cannot be one path part; the repair's ZFS name check then refuses any other character.
 pub(crate) fn listed_names(list: &Value, prefix: &str, project: &str) -> Option<Vec<String>> {
+    let suffix = format!("?project={project}");
+    let name = |url: &str| {
+        let rest = url.strip_prefix(prefix)?;
+        let name = rest.strip_suffix(suffix.as_str()).unwrap_or(rest);
+        (!matches!(name, "" | "." | "..") && !name.contains(['/', '?'])).then(|| name.to_owned())
+    };
     match list {
         Value::Null => Some(Vec::new()),
-        Value::Array(urls) => urls.iter().map(|url| crate::read::snapshot_name(url.as_str()?, prefix, project)).collect(),
+        Value::Array(urls) => urls.iter().map(|url| name(url.as_str()?)).collect(),
         _ => None,
     }
 }

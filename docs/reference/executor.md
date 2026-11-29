@@ -982,7 +982,7 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incu
 
 Incus refuses to delete an instance or a custom volume whose ZFS dataset, or one of its snapshots' datasets, went outside its view. `repair_datasets: true` on `absent` gives back each missing one, empty, and deletes again. It never runs `zfs destroy`: the deletes are Incus's.
 
-It runs only after Incus refused the delete and the resource still reads present. A delete past the deadline is no refusal, because Incus may still finish it. It reads `GET /1.0/storage-pools/<pool>`. For a driver other than `zfs`, a resource it does not repair, or nothing missing, the refusal fails as without the option.
+It runs only after Incus refused the delete and the resource still reads present. A delete past the deadline is no refusal, because Incus may still finish it. On Incus 7.0.2, a delete with a missing dataset or snapshot dataset succeeds without a refusal. There the repair runs only after a refusal with another cause, such as delete protection or a held snapshot. It gives back what is missing, and that cause still refuses the next delete. It reads `GET /1.0/storage-pools/<pool>`. For a driver other than `zfs`, a resource it does not repair, or nothing missing, the refusal fails as without the option.
 
 | Order | Repaired | After the repair |
 | --- | --- | --- |
@@ -997,7 +997,7 @@ Every `zfs` call is fixed in Rust and runs under `timeout --signal=KILL` with th
 - `zfs list -H -o name -t all <name>` checks each missing name.
 - `zfs create -o mountpoint=legacy -o canmount=noauto <dataset>` or `zfs snapshot <dataset>@snapshot-<snapshot>` makes it.
 
-Names come from the pool's `zfs.pool_name`, the order's project and name, and the snapshot names Incus lists. Each part holds only letters, digits, `-`, `_`, `.` and `:` and never starts with `-`, else `incus.dataset_repair_failed` before any write.
+Names come from the pool's `zfs.pool_name`, the order's project and name, and the snapshot names Incus lists. Incus lists an instance's snapshot URLs with `?project=<project>` and a custom volume's without it, so the repair takes either form and refuses any other URL with `incus.dataset_repair_failed`. Each part holds only letters, digits, `-`, `_`, `.` and `:` and never starts with `-`, else `incus.dataset_repair_failed` before any write.
 
 A missing name that another dataset holds refuses `incus.dataset_taken` before any write. So does a create or snapshot that fails because another writer made the name meanwhile. Any other failed `zfs` call fails `incus.dataset_repair_failed`. The answer counts each dataset made, each snapshot deleted and the delete.
 

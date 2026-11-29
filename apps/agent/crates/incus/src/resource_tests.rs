@@ -1030,7 +1030,8 @@ fn volume_absent_repair_gives_back_the_datasets_deletes_each_snapshot_then_the_v
         custom_volume(),
         refused(),
         custom_volume(),
-        ok(json!([format!("{base}/seed-ab12?project=p1"), format!("{base}/seed-cd34?project=p1")])),
+        // As Incus lists a custom volume's snapshots: without the project.
+        ok(json!([format!("{base}/seed-ab12"), format!("{base}/seed-cd34")])),
         zfs_pool("zfs"),
         ok(json!({})),
         ok(json!({})),
@@ -1062,6 +1063,17 @@ fn volume_absent_repair_gives_back_the_datasets_deletes_each_snapshot_then_the_v
     assert_eq!(codes(crate::volume::volume_ensure_with(&input, &zfs)), Err("incus.dataset_taken"));
     assert_eq!(zfs.writes(), NONE);
     assert_eq!(writes(&fake), ["DELETE /1.0/storage-pools/pool1/volumes/custom/v2?project=p1"]);
+}
+
+#[test]
+fn the_repair_reads_snapshot_urls_with_or_without_the_project_and_refuses_any_other() {
+    let prefix = "/1.0/storage-pools/pool1/volumes/custom/v2/snapshots/";
+    let names = |urls: Value| crate::zfs::listed_names(&urls, prefix, "p1");
+    assert_eq!(names(json!([format!("{prefix}seed-ab12"), format!("{prefix}s1?project=p1")])), Some(vec!["seed-ab12".to_owned(), "s1".to_owned()]));
+    assert_eq!(names(Value::Null), Some(Vec::new()));
+    for url in [format!("{prefix}s1?project=p2"), format!("{prefix}a/b"), prefix.to_owned(), "/1.0/storage-pools/pool1/volumes/custom/v3/snapshots/s1".to_owned()] {
+        assert_eq!(names(json!([url])), None, "{url}");
+    }
 }
 
 #[test]
