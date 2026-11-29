@@ -299,8 +299,9 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
 
     /**
      * The scratch of one sync removed: the Node's bundle folder, the mirror's pin, a stopped mirror seed's staging and the copy's
-     * bundle folder, each read back by its primitive. The pin is always read first and unpinned from the value it holds, also after
-     * a failure, so a pin write that failed or never ran is never guessed. A failure step waits for the failure steps before it.
+     * bundle folder, each read back by its primitive. As main did, a mirror without `HEAD` holds no pin, so its staging and the
+     * copy's folder still go; otherwise the pin is read and unpinned from the value it holds, and a read that fails stops there. A
+     * failure step waits for the failure steps before it.
      *
      * @param  list<string>  $after
      * @return list<StepSpec>
@@ -311,7 +312,8 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
 
         return [
             $step($name('scratch'), 'file.ensure', $target, $after, onFailure: $onFailure),
-            $step($name('pin-read'), 'git.history.read', $target, [$name('scratch')], [self::RefFeature], onFailure: $onFailure),
+            $step($name('mirror'), 'file.read', $target, [$name('scratch')], onFailure: $onFailure),
+            $step($name('pin-read'), 'git.history.read', $target, [$name('mirror')], [self::RefFeature], onFailure: $onFailure),
             $step($name('unpin'), 'git.ref.ensure', $target, [$name('pin-read')], onFailure: $onFailure),
             $step($name('staging'), 'file.ensure', $target, [$name('unpin')], onFailure: $onFailure),
             $step($name('guest'), 'file.ensure', $target, [$name('staging')], onFailure: $onFailure),
@@ -336,8 +338,11 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         if ((in_array($step, self::ImportSteps, true) || $chain === self::Drop) && ! self::plan($run)['bundled']) {
             return false;
         }
+        if ($chain !== null && str_ends_with($step, '-pin-read')) {
+            return (self::output($run, "{$chain}-mirror")['state'] ?? null) === 'present';
+        }
         if ($chain !== null && str_ends_with($step, '-unpin')) {
-            return self::answers($run, "{$chain}-pin-read")[0] !== null;
+            return ($run->steps["{$chain}-pin-read"] ?? null)?->output !== 'not needed' && self::answers($run, "{$chain}-pin-read")[0] !== null;
         }
         if ($step === self::Move) {
             return self::plan($run)['changed'];
@@ -370,6 +375,8 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         if ($prefix !== null) {
             return match (substr($step, strlen($prefix) + 1)) {
                 'scratch' => ['state' => 'absent', 'path' => $scratch, 'recursive' => true],
+                // Main's `present(<mirror>/HEAD)`: only a mirror with `HEAD` can hold the pin.
+                'mirror' => ['path' => $mirror.'/HEAD'],
                 'pin-read' => ['repository' => $mirror, 'budget_ms' => self::ReadBudgetMs, 'queries' => [['ref' => $pin]]],
                 'unpin' => ['repository' => $mirror, 'ref' => $pin, 'state' => 'absent', 'expect' => self::answers($run, "{$prefix}-pin-read")[0]],
                 'staging' => ['state' => 'absent', 'path' => $mirror.'.seeding', 'recursive' => true],
@@ -474,6 +481,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             'git.fetch' => is_array($value) && array_key_exists('commit', $value) && is_int($value['changes'] ?? null),
             'git.bundle.ensure' => is_array($value) && is_string($value['sha256'] ?? null),
             'account.read' => is_array($value) && is_string($value['state'] ?? null),
+            'file.read' => is_array($value) && in_array($value['state'] ?? null, ['absent', 'present'], true),
             default => false,
         };
     }

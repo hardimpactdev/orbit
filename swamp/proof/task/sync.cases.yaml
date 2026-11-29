@@ -7,7 +7,7 @@ cases:
   - id: signed-and-swamp-copy-sync
     batch: fresh-fleet
     covers: ["path:engine", "path:receipt-lost", "path:step-failed", "path:swamp"]
-    summary: Sync one task copy with work in every state through the signed executor, after a dropped fetch receipt, after a failed ref move, and through Swamp with the capability absent; then with a staged rename and with an unmerged entry added, each on both paths with the same result; then with another writer moving origin/<default> after the read, which fails as tasks.base_ref_mismatch. Only origin/<default> moves, every sync clears its scratch, the credential never enters the copy, and a sibling clone stays as it was.
+    summary: Sync one task copy with work in every state through the signed executor, after a dropped fetch receipt, after a failed ref move, and through Swamp with the capability absent; then with a staged rename and with an unmerged entry added, each on both paths with the same result; then with another writer moving origin/<default> after the read, on the same restored copy through both paths; the engine fails as tasks.base_ref_mismatch and keeps that writer's ref, and Swamp's forced fetch overwrites it with the head and succeeds, as main's Swamp path does. Only origin/<default> moves, every sync clears its scratch, the credential never enters the copy, and a sibling clone stays as it was.
     exclusive: true
     fails_on_base: true
     timeout: 1800
@@ -24,6 +24,7 @@ cases:
       - task_sync: {name: copy, via: engine, sibling: sibling, work: unmerged, key: unmerged-engine}
       - task_sync: {name: copy, via: swamp, sibling: sibling, work: unmerged, key: unmerged-swamp}
       - task_sync: {name: copy, via: engine, sibling: sibling, fault: mismatch, key: mismatch}
+      - task_sync: {name: copy, via: swamp, sibling: sibling, fault: mismatch, key: mismatch-swamp}
     expect:
       - sync_compare: {engine: signed, swamp: fallback}
       - sync_compare: {engine: rename-engine, swamp: rename-swamp}

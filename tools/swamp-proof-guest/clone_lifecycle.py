@@ -1332,18 +1332,49 @@ class SyncLane(CloneLane):
         self.record(key + '-mismatch', {'operation': summary, 'result': row.get('result'), 'error_code': row.get('error_code'), 'moved_to': moved,
                                         'before': before, 'after': after})
 
+    def mismatch_swamp(self, name, instance, group, other, key):
+        """The same other writer beside a Swamp sync of the same restored copy. Swamp's phase reads the ref, then the Node pushes the
+        bundle into a fresh `/tmp/orbit-task-base-<id>`. A watcher in the copy moves origin/<default> to another commit once that
+        folder exists, before the bundle's fetch. Swamp's fetch then forces the ref (`+refs/heads/<default>:<ref>`): it overwrites the
+        other writer's value and succeeds, as main's Swamp path does (docs/cli/task/sync.mdx: only the engine refuses). The scratch is
+        cleared, and the copy's work and the sibling stay as they were."""
+        ref = f'refs/remotes/origin/{self.branch}'
+        guest, marker = f'/tmp/orbit-task-base-{instance}', f'/tmp/orbit-proof-moved-{instance}'
+        self.set_capability(False)
+        self.strip(instance)
+        require(not self.scratch(instance), f'copy {instance} holds a sync scratch before the Swamp mismatch')
+        self.container(instance, 'rm', '-f', marker)
+        before, other_before = self.state(instance), (self.state(other), self.resources(other))
+        moved = self.work(instance, 'rev-parse', 'HEAD~1')
+        watcher = ('while [ ! -d "$1" ]; do sleep 0.02; done; git update-ref "$2" "$3" && git rev-parse "$2" > "$4"')
+        self.container(instance, 'sh', '-c', 'setsid -f timeout 300 sh -c "$1" sh "$2" "$3" "$4" "$5" >/dev/null 2>&1 </dev/null',
+                       'sh', watcher, guest, ref, moved, marker)
+        operation = int(self.admitted('POST', f'tasks/{group}/sync', {}, key)['id'])
+        row = self.terminal(operation, seconds=400)
+        summary, after = self.operation(operation, 'swamp'), self.state(instance)
+        wrote = self.container(instance, 'sh', '-c', 'cat "$1" 2>/dev/null || :', 'sh', marker)
+        self.container(instance, 'rm', '-f', marker)
+        require(wrote == moved, f'Sync {operation}: the other writer did not move the ref before Swamp\'s import')
+        require(after['origin'] == self.tip == (row.get('result') or {}).get('default_commit') and not self.scratch(instance)
+                and {field: value for field, value in after.items() if field not in ('origin', 'holds_tip')}
+                == {field: value for field, value in before.items() if field not in ('origin', 'holds_tip')},
+                f'Sync {operation} did not overwrite the other writer\'s ref with the head and clear its scratch, as main\'s Swamp path does')
+        require(self.reachable(other) and (self.state(other), self.resources(other)) == other_before, f'Sync {operation} changed the sibling')
+        self.record(key + '-mismatch', {'operation': summary, 'status': row.get('status'), 'result': row.get('result'), 'error_code': row.get('error_code'),
+                                        'moved_to': moved, 'other_writer_wrote': wrote, 'before': before, 'after': after})
+
     def held_sync(self, group, key):
         failed = int(self.admitted('POST', f'tasks/{group}/sync', {}, key + '-held')['id'])
         self.terminal(failed, expect='failed', seconds=400)
         return failed
 
     def sync(self, name, via, sibling, fault=None, key=None, work=None):
-        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-ref', 'mismatch')))
+        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-ref', 'mismatch')) or (via, fault) == ('swamp', 'mismatch'))
                 and work in (None, 'rename', 'unmerged'), 'invalid sync case')
         key = key or name
         instance, group, other = self.clones[name]['instance'], self.groups[name], self.clones[sibling]['instance']
         if fault == 'mismatch':
-            return self.mismatch(name, instance, group, other, key)
+            return (self.mismatch if via == 'engine' else self.mismatch_swamp)(name, instance, group, other, key)
         if work is not None:
             self.arrange(instance, work)
         advertised = self.set_capability(via == 'engine')

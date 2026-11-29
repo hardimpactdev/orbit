@@ -59,7 +59,7 @@ sequenceDiagram
       %%> As `agent`, objects only: no ref and no `FETCH_HEAD` is written, with the bundle's prerequisites verified first. A bundle without the pin, or another commit, fails the import (Gateway step `imported`)
       C-->>EN: commit · changes
       EN->>N: Drop the import's scratch<br/>file.ensure · git.ref.ensure
-      %%> `drop-*`, before the ref moves, as main cleared right after the bundle: the Node scratch, the pin read and then unpinned from the value it holds, `<mirror>.seeding` and the copy's bundle folder. A failure here names `Bring in the base`
+      %%> `drop-*`, before the ref moves, as main cleared right after the bundle: the Node scratch, then `file.read` of `<mirror>/HEAD` (a mirror without it holds no pin, as main's `present` check had it), the pin read and then unpinned from the value it holds, `<mirror>.seeding` and the copy's bundle folder. A pin read that fails while the mirror is there stops the chain. A failure here names `Bring in the base`
     else the copy already holds the head
       Note over C: No bundle to fetch<br/>the ref may still be stale
       %%> A copy can hold the pinned commit (an earlier interrupted sync, a merge into task-42) while `refs/remotes/origin/<default>` still names an older commit

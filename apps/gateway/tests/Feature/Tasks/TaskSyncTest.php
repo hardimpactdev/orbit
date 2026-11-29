@@ -406,7 +406,8 @@ function syncEngineBus(array $actions, array $features = SyncEngineFeatures): Ma
     return $bus;
 }
 
-const SyncEngineActions = ['instance.fetch_branch', 'git.history.read', 'git.worktree.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch', 'file.ensure', 'account.read'];
+const SyncEngineActions = ['instance.fetch_branch', 'git.history.read', 'git.worktree.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch', 'file.ensure', 'account.read',
+    'file.read'];
 
 const SyncEngineFeatures = ['instance.fetch_seed', 'git.history.ref', 'git.history.common_paths', 'git.fetch.objects_only', 'git.worktree.renames',
     'git.worktree.counts_only'];
@@ -494,7 +495,9 @@ function syncBehind(Task $group, array $tree = [], array $paths = ['base_count' 
 /** @return array<string, array<string, mixed>> */
 function syncClearAnswers(string $prefix): array
 {
-    return ["{$prefix}-scratch" => ['status' => 'applied', 'changes' => 1], "{$prefix}-pin-read" => syncOutput(['answers' => [str_repeat('c', 40)]]),
+    return ["{$prefix}-scratch" => ['status' => 'applied', 'changes' => 1],
+        "{$prefix}-mirror" => syncOutput(['state' => 'present', 'type' => 'file', 'sha256' => str_repeat('a', 64), 'uid' => 0, 'gid' => 0, 'mode' => '0644']),
+        "{$prefix}-pin-read" => syncOutput(['answers' => [str_repeat('c', 40)]]),
         "{$prefix}-unpin" => syncOutput(['commit' => null, 'changes' => 1]), "{$prefix}-staging" => ['status' => 'applied', 'changes' => 0],
         "{$prefix}-guest" => ['status' => 'applied', 'changes' => 1]];
 }
@@ -514,11 +517,11 @@ it('runs a sync of a copy behind main on catalogue primitives alone: the head bu
 
     expect(Engine::owns($operation))->toBeTrue()->and($operation->lock_key)->toBe(OperationStore::lockKey('instance', $copy->id))
         ->and(syncAnswer($bus, $copy->node_id, syncBehind($group)))->toBe(['fetch', 'read-ref', 'kept', 'scratch-absent', 'pin-read', 'gid', 'guest-absent', 'scratch',
-            'pin', 'guest', 'bundle', 'push', 'import', 'drop-scratch', 'drop-pin-read', 'drop-unpin', 'drop-staging', 'drop-guest', 'move', 'facts', 'kept-after', 'paths', 'clear-scratch', 'clear-pin-read', 'clear-unpin', 'clear-staging', 'clear-guest']);
+            'pin', 'guest', 'bundle', 'push', 'import', 'drop-scratch', 'drop-mirror', 'drop-pin-read', 'drop-unpin', 'drop-staging', 'drop-guest', 'move', 'facts', 'kept-after', 'paths', 'clear-scratch', 'clear-mirror', 'clear-pin-read', 'clear-unpin', 'clear-staging', 'clear-guest']);
 
     // Every order names a catalogue primitive on the Node or in the copy; no predating import or cleanup action is sent.
     expect(array_values(array_unique(array_column($bus->orders, 'action'))))->toBe(['instance.fetch_branch', 'git.history.read', 'git.worktree.read', 'file.ensure',
-        'account.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch'])
+        'account.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch', 'file.read'])
         ->and(array_unique(array_column($bus->orders, 'target')))->toBe([0 => $copy->node_id.':fetch-'.$copy->id, 1 => (string) $copy->node_id])
         ->and(syncOrder($bus, $operation, 'read-ref')['input'])->toBe(['repository' => '/srv/workspace', 'at' => $agent, 'budget_ms' => 10_000,
             'queries' => [['ref' => 'refs/remotes/origin/main'], ['holds' => [$head]]]])
@@ -659,7 +662,7 @@ it('fails as a missing default branch when the origin lacks it, and still clears
     [$operation, $group, $copy, $bus] = syncOnEngine();
     expect(syncAnswer($bus, $copy->node_id, [...syncBehind($group), 'fetch' => syncOutput(['commit' => null])]))
         // After an early failure too, the pin is read before any unpin: never inferred from the run's own steps.
-        ->toBe(['fetch', 'clear_after_failure-scratch', 'clear_after_failure-pin-read', 'clear_after_failure-unpin', 'clear_after_failure-staging', 'clear_after_failure-guest']);
+        ->toBe(['fetch', 'clear_after_failure-scratch', 'clear_after_failure-mirror', 'clear_after_failure-pin-read', 'clear_after_failure-unpin', 'clear_after_failure-staging', 'clear_after_failure-guest']);
 
     $operation->refresh();
     expect($operation->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('tasks.default_branch_missing')
@@ -685,6 +688,30 @@ it('compares the copy\'s branch and top folder as main did: Unicode white space 
     'another top folder' => [['toplevel' => '/srv/other'], 'the workspace is not the copy\'s'],
     'an unborn branch' => [['head' => null, 'branch_exists' => false], 'git rev-parse: HEAD names no commit'],
 ]);
+
+it('clears a stopped seed\'s staging and the copy\'s folder after a failed fetch left no mirror, as main\'s missing HEAD meant no pin', function (): void {
+    [$operation, , $copy, $bus] = syncOnEngine();
+    syncReceipt($copy->node_id, $bus->orders[0], ['status' => 'failed', 'code' => 'instance.branch_fetch_failed']);
+    // The mirror the fetch would have made is not there: a pin read of it would answer git.repository_missing, and none is sent.
+    $steps = syncAnswer($bus, $copy->node_id, [...syncClearAnswers('clear_after_failure'), 'clear_after_failure-mirror' => syncOutput(['state' => 'absent']),
+        'clear_after_failure-pin-read' => ['status' => 'failed', 'code' => 'git.repository_missing']]);
+    $rows = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'like', 'clear_after_failure-%')->orderBy('id')->pluck('status', 'name')->all();
+
+    expect($steps)->toBe(['clear_after_failure-scratch', 'clear_after_failure-mirror', 'clear_after_failure-staging', 'clear_after_failure-guest'])
+        ->and($rows)->toBe(['clear_after_failure-scratch' => 'done', 'clear_after_failure-mirror' => 'done', 'clear_after_failure-pin-read' => 'done',
+            'clear_after_failure-unpin' => 'done', 'clear_after_failure-staging' => 'done', 'clear_after_failure-guest' => 'done'])
+        ->and(syncOrder($bus, $operation, 'clear_after_failure-staging')['input'])->toBe(['state' => 'absent', 'path' => '/var/lib/orbit/instance-repositories/'.$copy->id.'.git.seeding', 'recursive' => true])
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('tasks.sync_failed');
+});
+
+it('stops a cleanup at a pin read that fails while the mirror is there, as main\'s read failure did, and fails the sync after a success', function (): void {
+    [$operation, $group, $copy, $bus] = syncOnEngine();
+    syncAnswer($bus, $copy->node_id, [...syncBehind($group), 'clear-pin-read' => ['status' => 'failed', 'code' => 'git.read_failed']]);
+
+    expect(collect($bus->orders)->pluck('operation'))->not->toContain($operation->id.':clear-staging')
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'clear-pin-read')->value('error_code'))->toBe('git.read_failed')
+        ->and($operation->refresh()->result)->toBe(['error_code' => 'tasks.sync_failed', 'failed_step' => 'Discard the base scratch']);
+});
 
 it('fails a copy whose task branch shares its name with a tag, as main\'s short HEAD name did', function (): void {
     [$operation, $group, $copy, $bus] = syncOnEngine();

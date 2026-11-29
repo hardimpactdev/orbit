@@ -319,6 +319,7 @@ The same errors keep main's codes:
 - `git.ref_conflict` on `move` fails as `tasks.base_ref_mismatch`.
 - A `move` whose first send answers 0 changes fails the same way. The ref held another value at the read, so another writer put the head there.
 - A resend of `move` that finds the ref at the head succeeds. It found this move's own write, whose `done` was lost.
+- A first receipt delayed past a resend is read the same way, an accepted limit of a rare interleaving. The ref still holds the head the sync wanted.
 - A ref that does not hold the head after the move fails as `tasks.base_ref_mismatch` too.
 - Every other failure, a primitive's code or a Gateway check (`instance.sync_base_failed`), projects as `tasks.sync_failed`. The failed step is `Bring in the base`, or `Discard the base scratch` for a `clear*` step.
 
@@ -328,7 +329,15 @@ The same errors keep main's codes:
 
 Main also compared every local branch before and after the import, only for its failure `HEAD or a local branch moved during the import`. The counted read lists no `refs/heads/`, and the full read refuses names main took. So the sync compares HEAD, its branch, the branch's existence and the head commit before and after, and no other branch. This is an accepted limit: a concurrent writer that moves another local branch during the sync is not detected, and no sync output depends on another branch.
 
-A Gateway check that refuses records main's public detail and `stderr_recorded`, such as `the origin has no default branch`. A Git or host primitive's failure carries its code and no diagnostic, so its detail is the generic sentence.
+A Gateway check that refuses records main's public detail and `stderr_recorded`, such as `the origin has no default branch`. A Git, file or account primitive's failure carries its code and no diagnostic, so its detail is the generic sentence. The code and the failed step match main's.
+
+Every cleanup chain reads `<mirror>/HEAD` with `file.read` first, as main's `present(<mirror>/HEAD)` did. A mirror without `HEAD`, as a failed fetch can leave, holds no pin: the pin is not read, and the seed's staging and the copy's folder still go. A pin read that fails while the mirror is there stops the chain, as main's read failure did.
+
+The counted read refuses some copies that main read: an active split index or a stale `sharedindex.*` file, `HEAD` on a chain of symbolic refs, and a symbolic `refs/stash`. Copies never enable a split index, and the other states are rare. Such a sync fails as `tasks.sync_failed` at main's step. This is an accepted limit, of the same class as the counted read's refusal of a symbolic `HEAD` branch.
+
+A work-tree-only rename or copy (`git add -N`) counts as the full read counts it, so `uncommitted` can differ from main's by one: 1 against 2, or 2 against 3. Neither turns a zero count into a nonzero one or back, so `work.state` and `empty` are unchanged. This is the accepted difference of `renames` (#4312).
+
+On the base-ref mismatch the two paths differ by design: the engine's compare-and-swap refuses as `tasks.base_ref_mismatch` and keeps the other writer's ref, as `instance.sync_base` did, while Swamp's phase force-fetches the ref and overwrites it (`docs/cli/task/sync.mdx`). The sync proof runs both on the same restored copy.
 
 Admission sends a sync to Swamp whole when the intent holds what the primitives cannot carry: `remotes/origin/<default>` longer than the git family's 255-byte ref, or more than 4,999 published commits beside the head for `common_paths`. A task copy's workspace is the full clone at `/srv/workspace`, never a linked work tree, so the git family's own-folder check fits it.
 
