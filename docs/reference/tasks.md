@@ -130,7 +130,7 @@ Container task copies are driven either interactively via Conn or autonomously v
 
 `POST /api/v1/tasks/{task}/turn` (`tasks.copy_turn`) runs an implementer or reviewer turn inside the task copy via T3, returning the turn receipt, thread state, workspace evidence, and token metrics.
 
-A turn that ends unsettled, for example by a cancel, a failure or a timeout, can leave its run open in the copy until the next turn's settle stops it. Once its Swamp run has a recorded end, no Orbit turn owns that run. The Node converge then ignores exactly that run, by its thread, recorded run and message digest, when it restarts the copy's T3 ([Idle task copies](/reference/development-containers#idle-task-copies)).
+A turn that ends unsettled, for example by a cancel, a failure or a timeout, can leave its run open in the copy until the next turn's settle stops it. Once its Swamp run has a recorded end, no Orbit turn owns that run. The Node converge then ignores exactly the run the turn recorded, by its thread and run ID, when it restarts the copy's T3 ([Idle task copies](/reference/development-containers#idle-task-copies)).
 
 ### Fetch before a turn
 

@@ -337,9 +337,9 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 A task copy runs Orbit's turns, and its user may also run turns of their own in it. When the Gateway builds a Node converge's input (`InstanceHostIntent`), it names in each copy's `t3_files` entry the runs that no Orbit turn owns any more: `abandoned` (`TaskTurn::abandoned`). Each comes from a `tasks.copy_turn` that ended unsettled, for example by a cancel, a failure or a timeout, and whose Swamp run has a recorded end.
 
-Each is named the way the next turn's settle names it: its T3 thread, the run it recorded (or none, for a turn cut before it recorded one), and the SHA-256 digest of its message. The list holds no time and is sorted. It changes only when a turn ends that way or a later turn settles it.
+Each is named by identity only, the way the next turn's settle names the run it stops: its T3 thread and the run it recorded. A turn cut before it recorded its run names none, because no identity ties a run in the copy to it. The Conn Server keeps no message ID of Orbit's: `thread send` takes none and makes its own, so a message cannot name the turn either. The list holds no time and is sorted. It changes only when a turn ends that way or a later turn settles it.
 
-The converge's T3 restart ignores an open run only when its identity is on that list ([Skip a phase whose input did not change](/reference/node-provisioning#skip-a-phase-whose-input-did-not-change)). That means the recorded run, or the run whose message has that digest on that thread.
+The converge's T3 restart ignores an open run only when its thread and run ID are on that list ([Skip a phase whose input did not change](/reference/node-provisioning#skip-a-phase-whose-input-did-not-change)). A run with the same text, or with a new ID on the same thread, is not the turn's run, and it defers.
 
 ### Turn model and effort
 

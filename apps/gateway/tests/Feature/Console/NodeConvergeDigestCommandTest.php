@@ -235,6 +235,7 @@ it('gives an app-dev Node whose task copy has a run an ended turn left the same 
     $group->update(['taskable_type' => $instance->getMorphClass(), 'taskable_id' => $instance->id]);
     Operation::query()->create(['kind' => OperationKinds::TasksCopyTurn, 'target_type' => OperationKinds::TaskGroupTarget, 'target_id' => $group->id,
         'node_id' => $this->node->id, 'status' => OperationStatus::Cancelled, 'sequence' => 1, 'attempts' => 1, 'state' => ['swamp_run_id' => 'swamp-1'],
+        'result' => ['run_id' => 'run-1'],
         'finished_at' => now(), 'input' => ['subtask' => 1, 'thread_id' => 1, 'candidate' => null, 'turn' => ['title' => 'Orbit task 1 thread 1',
             'prompt' => 'Prompt', 't3_thread_id' => 'thread-1', 'admission' => 'confirmed', 'message_id' => 'message-1']]]);
     $default = app(NodeDesiredConvergeInput::class)->defaultDigest($this->node);

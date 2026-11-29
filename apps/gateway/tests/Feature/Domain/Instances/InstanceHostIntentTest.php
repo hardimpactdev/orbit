@@ -246,7 +246,7 @@ describe('the container branch of the app-dev converge', function (): void {
     });
 
     // docs/reference/development-containers.md#idle-task-copies: the converge ignores only the runs that ended copy turns left, by identity.
-    it('names the runs a cancelled, timed-out or parked copy\'s ended turns left, by thread, run and message, and none of a turn that runs, ended or still has its Swamp run', function (): void {
+    it('names the runs a cancelled, timed-out or parked copy\'s ended turns left, by thread and recorded run, and none of a turn that runs, ended, recorded no run or still has its Swamp run', function (): void {
         $node = instanceHostNode();
         app(InstanceHostIntent::class)->prepare($node);
         $project = Project::query()->create(['name' => 'tool', 'slug' => 'tool', 'type' => ProjectType::NodePackage, 'repository_url' => 'https://github.com/nckrtl/tool.git',
@@ -273,27 +273,28 @@ describe('the container branch of the app-dev converge', function (): void {
                     'prompt' => 'Prompt of '.$thread, 't3_thread_id' => $thread, 'admission' => 'confirmed', 'message_id' => 'message-'.$sequence]]]);
         };
         [$cancelled, $cancelledName] = $copy('cancelled');
-        $turn($cancelled, 'thread-b', OperationStatus::Cancelled);
+        $turn($cancelled, 'thread-b', OperationStatus::Cancelled, ['run_id' => 'run-b']);
         $turn($cancelled, 'thread-a', OperationStatus::Succeeded, ['state' => 'done', 'ended' => true, 'run_id' => 'run-ended']);
-        $turn($cancelled, 'thread-a', OperationStatus::Cancelled);
+        $turn($cancelled, 'thread-a', OperationStatus::Cancelled, ['run_id' => 'run-a']);
+        // A turn cut before it recorded its run: no identity ties a run in the copy to it, so it names none and its run defers.
+        $turn($cancelled, 'thread-c', OperationStatus::Cancelled);
         [$timedOut, $timedOutName] = $copy('timed-out');
         $turn($timedOut, 'thread-t', OperationStatus::Failed, ['run_id' => 'run-t'], 'operation.timed_out', ['native_timeout' => ['native_terminal_status' => 'cancelled']]);
         // A timed-out turn whose Swamp run has no recorded end may still drive its run: it is no one's yet.
-        $turn($timedOut, 'thread-u', OperationStatus::Failed, [], 'operation.timed_out');
+        $turn($timedOut, 'thread-u', OperationStatus::Failed, ['run_id' => 'run-u'], 'operation.timed_out');
         [$parked, $parkedName] = $copy('parked', TaskGroupStatus::WaitingForReview);
-        $turn($parked, 'thread-p', OperationStatus::Failed, [], 'tasks.copy_turn_failed');
+        $turn($parked, 'thread-p', OperationStatus::Failed, ['run_id' => 'run-p'], 'tasks.copy_turn_failed');
         [$running, $runningName] = $copy('running');
         $turn($running, 'thread-r', OperationStatus::Running);
         [, $cloneName] = $copy('clone', grouped: false);
-        $digest = static fn (string $thread): string => hash('sha256', 'Prompt of '.$thread);
 
         $abandoned = array_column(app(InstanceHostIntent::class)->for($node->refresh())['t3_files'], 'abandoned', 'container');
 
         expect($abandoned)->toBe([
             // Sorted by thread, not by when the turn ended.
-            $cancelledName => [['thread' => 'thread-a', 'run' => null, 'digest' => $digest('thread-a')], ['thread' => 'thread-b', 'run' => null, 'digest' => $digest('thread-b')]],
-            $timedOutName => [['thread' => 'thread-t', 'run' => 'run-t', 'digest' => $digest('thread-t')]],
-            $parkedName => [['thread' => 'thread-p', 'run' => null, 'digest' => $digest('thread-p')]],
+            $cancelledName => [['thread' => 'thread-a', 'run' => 'run-a'], ['thread' => 'thread-b', 'run' => 'run-b']],
+            $timedOutName => [['thread' => 'thread-t', 'run' => 'run-t']],
+            $parkedName => [['thread' => 'thread-p', 'run' => 'run-p']],
             $runningName => [], $cloneName => [],
         ])
             // It holds no time: the Instance host's digest, which the fleet refresh compares, is the same on every read.

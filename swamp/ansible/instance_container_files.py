@@ -429,12 +429,11 @@ T3_OPEN = ("preparing", "queued", "starting", "running", "waiting")
 # the other server keeps running the old one until its restart (instance-3728: unit on conn-server, T3 0.1.7 still running, no
 # `engine.sqlite`), so a missing store falls back to the other server's. With neither store no thread ever ran here: idle. A store
 # that cannot be read fails the read, and the container counts as busy. Runs as agent in the container, on stdin of the runtime
-# folder's Node: `node - OPEN PROGRAM`; prints the open runs, each with its ID and, in the Conn Server's store, the SHA-256 digest of
-# the message that started it (never the message), so a run that an ended copy turn left is known by the identity a settle names.
+# folder's Node: `node - OPEN PROGRAM`; prints the open runs, each with its thread and run ID, the identity by which a run an ended copy
+# turn recorded is known.
 T3_OPEN_RUNS = r"""
 const { DatabaseSync } = require("node:sqlite");
 const { existsSync } = require("node:fs");
-const { createHash } = require("node:crypto");
 const [open, program] = process.argv.slice(-2);
 const store = (conn) => process.env.HOME + "/.t3/userdata/" + (conn ? "engine.sqlite" : "statev2.sqlite");
 const named = program.endsWith("/conn-server");
@@ -445,11 +444,10 @@ if (conn === null) {
 }
 const db = new DatabaseSync(store(conn), { readOnly: true });
 const runs = db.prepare(conn
-    ? "SELECT r.thread_id AS threadId, r.id AS runId, json_extract(r.body, '$.status') AS status, (SELECT json_extract(m.body, '$.text') FROM entities m WHERE m.thread_id = r.thread_id AND m.kind = 'messages' AND m.id = json_extract(r.body, '$.userMessageId')) AS text FROM entities r WHERE r.kind = 'runs' AND json_extract(r.body, '$.status') IN (SELECT value FROM json_each(?))"
-    : "SELECT thread_id AS threadId, run_id AS runId, status, NULL AS text FROM orchestration_v2_projection_runs WHERE status IN (SELECT value FROM json_each(?))").all(open);
+    ? "SELECT thread_id AS threadId, id AS runId, json_extract(body, '$.status') AS status FROM entities WHERE kind = 'runs' AND json_extract(body, '$.status') IN (SELECT value FROM json_each(?))"
+    : "SELECT thread_id AS threadId, run_id AS runId, status FROM orchestration_v2_projection_runs WHERE status IN (SELECT value FROM json_each(?))").all(open);
 db.close();
-process.stdout.write(JSON.stringify(runs.map(({ text, ...run }) => ({ ...run,
-    messageDigest: typeof text === "string" ? createHash("sha256").update(text).digest("hex") : null }))));
+process.stdout.write(JSON.stringify(runs));
 """
 
 
@@ -457,11 +455,10 @@ T3_UNREAD = "T3 is active and its open runs could not be read"
 
 
 def abandoned_run(run, abandoned):
-    """Whether the open run is one an ended copy turn left (InstanceHostIntent::t3Files `abandoned`): on that turn's thread, and the run
-    it recorded or, for a turn cut before it recorded one, the run of its message."""
-    return any(run.get("threadId") == known["thread"]
-               and (run.get("runId") == known["run"] if known.get("run") is not None else run.get("messageDigest") == known["digest"])
-               for known in abandoned)
+    """Whether the open run is one an ended copy turn left (InstanceHostIntent::t3Files `abandoned`): the exact run that turn recorded,
+    on its thread. Identity only: a run of the same text, or of no recorded run, is not known to be that turn's, and defers."""
+    return isinstance(run.get("runId"), str) and any(run.get("threadId") == known.get("thread") and run["runId"] == known.get("run")
+                                                      for known in abandoned)
 
 
 def t3_busy(project, name, program, abandoned=()):

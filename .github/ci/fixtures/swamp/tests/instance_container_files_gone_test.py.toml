@@ -10,10 +10,11 @@ cases = [
   "test_the_shared_files_pass_still_fails_a_running_container_whose_exec_fails",
   "test_the_t3_pass_gives_a_container_stopped_after_the_listing_the_stopped_work",
   "test_the_t3_restart_keeps_a_stopped_container_on_the_list_without_failing_or_deferring",
-  "test_a_run_an_ended_copy_turn_left_is_ignored_by_its_recorded_run_or_message_and_the_restart_happens",
+  "test_an_abandoned_run_matched_by_its_recorded_run_id_is_ignored_and_the_restart_happens",
+  "test_an_interactive_resend_with_the_same_text_and_new_ids_defers_whether_the_original_run_completed_or_is_still_open",
   "test_every_run_not_named_abandoned_still_defers_as_on_base",
   "test_a_restart_that_ignored_nothing_prints_the_base_summary",
-  "test_the_conn_server_store_read_names_each_open_run_by_its_id_and_its_message",
+  "test_the_store_reads_name_each_open_run_by_its_thread_and_run_id_and_read_no_message",
   "test_a_confirmed_state_is_the_status_incus_reports",
   "test_only_incus_own_not_found_answer_counts_as_gone",
 ]

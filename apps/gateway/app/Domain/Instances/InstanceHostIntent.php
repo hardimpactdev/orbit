@@ -312,7 +312,7 @@ final readonly class InstanceHostIntent
      * (TaskTurn::abandoned): the converge ignores an open run of exactly that identity, and every other run still defers the restart
      * (docs/reference/development-containers.md#idle-task-copies).
      *
-     * @return list<array{project: string, container: string, program: string, abandoned: list<array{thread: string, run: string|null, digest: string}>, files: list<array{path: string, content: string, mode: string}>}>
+     * @return list<array{project: string, container: string, program: string, abandoned: list<array{thread: string, run: string}>, files: list<array{path: string, content: string, mode: string}>}>
      */
     private static function t3Files(Node $node, InstanceFolders $folders): array
     {

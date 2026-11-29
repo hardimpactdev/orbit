@@ -270,13 +270,14 @@ final readonly class TaskTurn
     }
 
     /**
-     * The runs that the group's ended copy turns left in the copy and no Orbit turn owns any more: each turn that started a run, is not
+     * The runs that the group's ended copy turns left in the copy and no Orbit turn owns any more: each turn that recorded its run, is not
      * settled, and whose Swamp run has a recorded end (NativeRunCancellation::settled), so a cancelled, failed or timed-out turn. Each
-     * is named as the next turn's settle names it: its T3 thread, the run it recorded, and the digest of its message. The Node converge
-     * ignores only an open run of exactly this identity (docs/reference/development-containers.md#idle-task-copies); sorted, so the list
-     * changes only when a turn ends so or is settled.
+     * is named by identity only, as the next turn's settle names the run it stops: its T3 thread and that recorded run. A turn that
+     * recorded no run names none: no identity ties a run in the copy to it, so its run still defers. The Node converge ignores only an
+     * open run of exactly this identity (docs/reference/development-containers.md#idle-task-copies); sorted, so the list changes only
+     * when a turn ends so or is settled.
      *
-     * @return list<array{thread: string, run: string|null, digest: string}>
+     * @return list<array{thread: string, run: string}>
      */
     public static function abandoned(Task $group): array
     {
@@ -284,12 +285,11 @@ final readonly class TaskTurn
         $runs = [];
         foreach (self::unsettled($group) as $turn) {
             $earlier = self::earlier($turn);
-            if ($native->settled($turn) && $earlier['sent'] && is_string($earlier['t3_thread_id'])) {
-                $runs[] = ['thread' => $earlier['t3_thread_id'], 'run' => is_string($earlier['run_id']) ? $earlier['run_id'] : null,
-                    'digest' => ValidatedData::string($earlier['digest'])];
+            if ($native->settled($turn) && $earlier['sent'] && is_string($earlier['t3_thread_id']) && is_string($earlier['run_id'])) {
+                $runs[] = ['thread' => $earlier['t3_thread_id'], 'run' => $earlier['run_id']];
             }
         }
-        usort($runs, static fn (array $one, array $two): int => [$one['thread'], $one['run'] ?? '', $one['digest']] <=> [$two['thread'], $two['run'] ?? '', $two['digest']]);
+        usort($runs, static fn (array $one, array $two): int => [$one['thread'], $one['run']] <=> [$two['thread'], $two['run']]);
 
         return $runs;
     }

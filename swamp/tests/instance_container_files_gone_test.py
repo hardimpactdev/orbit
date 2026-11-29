@@ -183,44 +183,57 @@ class InstanceContainerFilesGoneTest(unittest.TestCase):
         self.assertEqual(code, 0, summary)
         return summary, json.loads(state.read_text()) if state.exists() else []
 
-    def test_a_run_an_ended_copy_turn_left_is_ignored_by_its_recorded_run_or_message_and_the_restart_happens(self):
-        # docs/reference/development-containers.md#idle-task-copies: a cancelled, failed or timed-out turn, by the identity a settle names.
-        runs = {"cut": [{"threadId": "t-cut", "runId": "r-cut", "status": "running", "messageDigest": "d-cut"}],
-                "recorded": [{"threadId": "t-rec", "runId": "r-rec", "status": "waiting", "messageDigest": "d-other"}]}
-        summary, pending = self.restart(runs, {"cut": [{"thread": "t-cut", "run": None, "digest": "d-cut"}],
-                                               "recorded": [{"thread": "t-rec", "run": "r-rec", "digest": "d-rec"}]})
+    def test_an_abandoned_run_matched_by_its_recorded_run_id_is_ignored_and_the_restart_happens(self):
+        # docs/reference/development-containers.md#idle-task-copies: a cancelled, failed or timed-out turn's recorded run, by identity.
+        runs = {"cancelled": [{"threadId": "t-1", "runId": "r-1", "status": "running"}],
+                "asked": [{"threadId": "t-2", "runId": "r-2", "status": "waiting"}]}
+        summary, pending = self.restart(runs, {"cancelled": [{"thread": "t-1", "run": "r-1"}], "asked": [{"thread": "t-2", "run": "r-2"}]})
         self.assertEqual((summary["restarted"], summary["deferred"], pending), ([{"project": PROJECT, "name": name} for name in runs], [], []))
-        self.assertEqual(summary["stale"], [{"project": PROJECT, "name": "cut", "threads": ["t-cut"]}, {"project": PROJECT, "name": "recorded", "threads": ["t-rec"]}])
+        self.assertEqual(summary["stale"], [{"project": PROJECT, "name": "cancelled", "threads": ["t-1"]}, {"project": PROJECT, "name": "asked", "threads": ["t-2"]}])
+
+    def test_an_interactive_resend_with_the_same_text_and_new_ids_defers_whether_the_original_run_completed_or_is_still_open(self):
+        # The replay: the user sent the abandoned turn's text again on its thread. Its run and message have new IDs, so it is the user's
+        # live run, never the turn's; with the original still open, that one is ignored and the resend still holds the restart.
+        abandoned = [{"thread": "t-1", "run": "r-1"}]
+        resend = {"threadId": "t-1", "runId": "r-resend", "status": "running"}
+        runs = {"completed": [resend], "open": [{"threadId": "t-1", "runId": "r-1", "status": "running"}, resend]}
+        summary, pending = self.restart(runs, {"completed": abandoned, "open": abandoned})
+        self.assertEqual(summary, {"restarted": [], "stopped": [], "gone": [], "failed": [],
+                                   "deferred": [{"project": PROJECT, "name": name, "reason": "open turn in t-1"} for name in runs]})
+        self.assertEqual(pending, [{"project": PROJECT, "name": name} for name in runs])
 
     def test_every_run_not_named_abandoned_still_defers_as_on_base(self):
-        # An interactive Conn turn, a side chat or child, a new run on the abandoned turn's reused thread, a recorded run that is another
-        # run of its thread, and a run whose message the store does not hold: each keeps today's deferral and the copy stays on the list.
-        abandoned = [{"thread": "t-old", "run": None, "digest": "d-old"}]
-        runs = {"interactive": [{"threadId": "t-user", "runId": "r-user", "status": "running", "messageDigest": "d-old"}],
-                "reused": [{"threadId": "t-old", "runId": "r-new", "status": "running", "messageDigest": "d-new"}],
-                "other-run": [{"threadId": "t-old", "runId": "r-2", "status": "running", "messageDigest": "d-old"}],
-                "unread": [{"threadId": "t-old", "runId": "r-3", "status": "running", "messageDigest": None}],
-                "base": [{"threadId": "t-old", "runId": "r-4", "status": "running", "messageDigest": "d-old"}]}
-        summary, pending = self.restart(runs, {"interactive": abandoned, "reused": abandoned, "unread": abandoned,
-                                               "other-run": [{"thread": "t-old", "run": "r-1", "digest": "d-old"}]})
+        # An interactive Conn turn, a side chat or child, a new run on the abandoned turn's reused thread, the same run ID on another
+        # thread, a run whose ID the store does not give, and a turn that recorded no run (it names none): each keeps today's deferral.
+        abandoned = [{"thread": "t-old", "run": "r-old"}]
+        runs = {"interactive": [{"threadId": "t-user", "runId": "r-user", "status": "running"}],
+                "reused": [{"threadId": "t-old", "runId": "r-new", "status": "running"}],
+                "other-thread": [{"threadId": "t-other", "runId": "r-old", "status": "running"}],
+                "no-id": [{"threadId": "t-old", "status": "running"}],
+                "unrecorded": [{"threadId": "t-old", "runId": "r-old", "status": "running"}]}
+        summary, pending = self.restart(runs, {"interactive": abandoned, "reused": abandoned, "other-thread": abandoned, "no-id": abandoned})
         self.assertEqual(summary, {"restarted": [], "stopped": [], "gone": [], "failed": [],
                                    "deferred": [{"project": PROJECT, "name": name, "reason": f"open turn in {runs[name][0]['threadId']}"} for name in runs]})
         self.assertEqual(pending, [{"project": PROJECT, "name": name} for name in runs])
 
     def test_a_restart_that_ignored_nothing_prints_the_base_summary(self):
-        summary, _ = self.restart({"idle": []}, {"idle": [{"thread": "t", "run": None, "digest": "d"}]})
+        summary, _ = self.restart({"idle": []}, {"idle": [{"thread": "t", "run": "r"}]})
         self.assertEqual(summary, {"restarted": [{"project": PROJECT, "name": "idle"}], "deferred": [], "stopped": [], "gone": [], "failed": []})
 
-    def test_the_conn_server_store_read_names_each_open_run_by_its_id_and_its_message(self):
-        query = re.search(r'"(SELECT r\.thread_id AS threadId[^"]+)"', FILES.T3_OPEN_RUNS).group(1)
+    def test_the_store_reads_name_each_open_run_by_its_thread_and_run_id_and_read_no_message(self):
+        conn = re.search(r'"(SELECT thread_id AS threadId, id AS runId[^"]+)"', FILES.T3_OPEN_RUNS).group(1)
         db = sqlite3.connect(":memory:")
         db.execute("CREATE TABLE entities (thread_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL)")
         db.executemany("INSERT INTO entities VALUES (?, ?, ?, ?)", [
             ("t1", "runs", "r1", json.dumps({"status": "running", "userMessageId": "m1"})),
-            ("t1", "runs", "r0", json.dumps({"status": "completed", "userMessageId": "m0"})),
-            ("t1", "messages", "m1", json.dumps({"text": "the prompt"}))])
-        self.assertEqual(db.execute(query, [json.dumps(FILES.T3_OPEN)]).fetchall(), [("t1", "r1", "running", "the prompt")])
-        self.assertIn('createHash("sha256").update(text)', FILES.T3_OPEN_RUNS)
+            ("t1", "runs", "r0", json.dumps({"status": "completed"})),
+            ("t1", "messages", "m1", json.dumps({"status": "running", "text": "the prompt"}))])
+        self.assertEqual(db.execute(conn, [json.dumps(FILES.T3_OPEN)]).fetchall(), [("t1", "r1", "running")])
+        t3 = re.search(r'"(SELECT thread_id AS threadId, run_id AS runId[^"]+)"', FILES.T3_OPEN_RUNS).group(1)
+        db.execute("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL)")
+        db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r2', 't2', 'running'), ('r3', 't2', 'completed')")
+        self.assertEqual(db.execute(t3, [json.dumps(FILES.T3_OPEN)]).fetchall(), [("t2", "r2", "running")])
+        self.assertNotIn("messages", FILES.T3_OPEN_RUNS)
 
     def test_a_confirmed_state_is_the_status_incus_reports(self):
         with patch.object(FILES.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"status": "Stopped"}', "")):

@@ -194,9 +194,9 @@ A succeeded full `node:converge` or role Operation records its phase digests in 
 
 Phases run in full whenever the digest changes, no record exists (first run, after failure, or after another locked Node Operation), the Node has a failed agent pin, a T3 restart was deferred, or `--full` is passed. Because `check` always runs, detected drift fails the converge and clears the record so the next run repairs it. Pass `--full` to repair drift outside `check`.
 
-A T3 restart is deferred while the container's server has an open run of any thread. The one exception is a run that an ended copy turn left. A task copy's `t3_files` entry names such runs in `abandoned` ([Idle task copies](/reference/development-containers#idle-task-copies)), and the restart ignores an open run whose identity matches: the recorded run, or the run whose message has the turn's digest on its thread. A cancelled, timed-out or parked turn's run then holds no converge.
+A T3 restart is deferred while the container's server has an open run of any thread. The one exception is a run that an ended copy turn recorded. A task copy's `t3_files` entry names such runs in `abandoned` ([Idle task copies](/reference/development-containers#idle-task-copies)), and the restart ignores an open run whose thread and run ID match. A cancelled, timed-out or parked turn's recorded run then holds no converge.
 
-Every other open run still defers the restart as before. That covers an interactive turn, a side chat, a child, a new run on the reused thread, and a run whose message the store does not hold. T3's own store keeps no messages, so there only a recorded run matches. The summary has a `stale` list, naming the threads whose runs a restart ignored, only when it ignored one.
+Every other open run still defers the restart as before. That covers an interactive turn, a resend of the same text, a side chat, a child, a new run on the reused thread, and the run of a turn that recorded none. The summary has a `stale` list, naming the threads whose runs a restart ignored, only when it ignored one.
 
 ### Check many files in one read
 

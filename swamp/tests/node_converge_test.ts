@@ -800,7 +800,7 @@ Deno.test("a record of the other kind's phases never matches and never refuses t
 // that read the same list skip as before; the list moves a digest only when a turn ends abandoned or is settled.
 const abandonedT3 = (abandoned: unknown[]) => ({ project: "orbit-instances", container: "instance-2", program: "/opt/orbit-agent/current/bin/conn-server", abandoned,
     files: [{ path: "/etc/systemd/system/t3.service.d/server.conf", mode: "0644", content: "ExecStart=t3 serve" }] });
-const abandonedRuns = [{ thread: "thread-a", run: null, digest: "a".repeat(64) }, { thread: "thread-b", run: "run-b", digest: "b".repeat(64) }];
+const abandonedRuns = [{ thread: "thread-a", run: "run-a" }, { thread: "thread-b", run: "run-b" }];
 
 Deno.test("a node converge whose host lists a copy's abandoned runs skips every phase on a repeat that reads the same list", async () => {
     const host = (abandoned: unknown[]) => ({ roles: [{ assignment_id: 5, role: "app-dev", domain: "one.orbit", runtime: { instances: {
