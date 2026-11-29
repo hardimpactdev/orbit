@@ -129,11 +129,39 @@ class AccessLane(RouteLane):
         text = self.guest(self.node, 'sh', '-c', 'cd "$1" && getfacl -R -P . 2>/dev/null', 'sh', path, timeout=120)
         return '\n\n'.join(sorted(block.strip() for block in text.split('\n\n') if block.strip()))
 
+    def sampled(self, sibling, act):
+        """Runs `act` while the sibling's page is requested every 0.2 seconds: each sample as [start ms, end ms, HTTP code], on
+        the clock the nested containers share with the copy, so it orders against the Gateway's step times."""
+        samples, done = [], threading.Event()
+
+        def sample():
+            while not done.is_set():
+                start = time.time() * 1000
+                code = self.static_page(sibling)
+                samples.append([round(start), round(time.time() * 1000), code])
+                time.sleep(0.2)
+
+        watcher = threading.Thread(target=sample, daemon=True)
+        watcher.start()
+        try:
+            return act(), samples
+        finally:
+            done.set()
+            watcher.join(10)
+
+    @staticmethod
+    def window_split(samples, window):
+        """The samples whose request overlapped the access window [first order sent, last order done], and the others."""
+        inside = [sample for sample in samples if sample[0] <= window[1] and sample[1] >= window[0]]
+        return inside, [sample for sample in samples if sample not in inside]
+
     @traced
     def host_refused_site(self, name, host, web_root):
         """A second web root on a host fixture's checkout whose tree holds a bind mount: the engine create must refuse with
         `route.publish_failed` at the Node's site step, after every grant ran, and the fixture's own Route (the sibling web root,
-        `public`) must answer 200 before, during and after it, with `getfacl` of its tree unchanged."""
+        `public`) must answer 200 before the create, after the refusal and at every sample outside the access orders' window,
+        with `getfacl` of its tree unchanged. Inside the window the checkout's deny comes before its grants, as on main, which
+        `host_swamp_site` measures. """
         fixture = self.hosts[host]
         sibling = fixture['domain']
         served = fixture['path'] + '/public'
@@ -144,32 +172,29 @@ class AccessLane(RouteLane):
         self.guest(self.node, 'sh', '-eu', '-c', 'mkdir -p /run/orbit-proof-mount; mount --bind /run/orbit-proof-mount "$1"', 'sh', mount)
         self.set_dns(True)
         domain = self.domain(name)
-        samples, done = [], threading.Event()
 
-        def sample():
-            while not done.is_set():
-                samples.append(self.static_page(sibling))
-                time.sleep(0.2)
-
-        watcher = threading.Thread(target=sample, daemon=True)
-        watcher.start()
-        try:
+        def create():
             row = self.admitted('POST', 'routes', {'instance_id': fixture['instance'], 'domain': domain, 'web_root': web_root}, name + '-route-create')
-            operation = int(row['id'])
-            self.terminal(operation, expect='failed', seconds=420)
+            self.terminal(int(row['id']), expect='failed', seconds=420)
+            return int(row['id'])
+
+        try:
+            operation, samples = self.sampled(sibling, create)
         finally:
-            done.set()
-            watcher.join(10)
             self.guest(self.node, 'sh', '-c', 'umount "$1"; rmdir "$1" /run/orbit-proof-mount', 'sh', mount)
         summary = self.operation(operation, 'engine')
         failure = self.db(f"SELECT error_code, failed_step FROM operations WHERE id={operation}")[0]
         steps = {step['name']: step for step in summary['steps']}
         refused = [step for step in summary['steps'] if step['action'] == 'acl.check' and step['status'] == 'failed']
         orders = [step for step in summary['steps'] if step['action'] == 'posix.acl.ensure']
+        window = [min(step['first_sent_ms'] for step in orders), max(step['done_ms'] for step in orders)]
+        inside, outside = self.window_split(samples, window)
         after = {'page': self.static_page(sibling), 'acl': self.tree_acl(served)}
         result = {'operation': operation, 'error_code': failure['error_code'], 'failed_step': failure['failed_step'],
-                  'refused': [step['name'] for step in refused], 'orders_done': sum(step['status'] == 'done' for step in orders), 'orders': len(orders),
-                  'samples': {code: samples.count(code) for code in sorted(set(samples))}, 'before_page': before['page'], 'after_page': after['page'],
+                  'refused': [step['name'] for step in refused], 'refused_done_ms': refused[0]['done_ms'] if refused else None,
+                  'orders_done': sum(step['status'] == 'done' for step in orders), 'orders': len(orders), 'access_window_ms': window,
+                  'samples': samples, 'inside_window': inside, 'failed_outside_window': [sample for sample in outside if sample[2] != '200'],
+                  'before_page': before['page'], 'after_page': after['page'],
                   'sibling_acl_unchanged': after['acl'] == before['acl'], 'site_steps_after_checks': [name for name in steps
                   if name.startswith(f'site-{self.node_id}-') and steps[name]['first_sent_ms'] and not re.match(PRE_CHECK_PARTS, name.split('-', 2)[2])]}
         self.record(name + '-refused-site', result)
@@ -180,8 +205,33 @@ class AccessLane(RouteLane):
                 f'not the last access check refused: {result}')
         require(result['orders_done'] == result['orders'], f'a refusal stopped before every access order ran: {result}')
         require(not result['site_steps_after_checks'], f'site steps after the checks ran: {result}')
-        require(samples and set(samples) == {'200'} and after['page'] == '200', f'the sibling web root did not answer 200 throughout: {result}')
+        require(outside and not result['failed_outside_window'] and after['page'] == '200',
+                f'the sibling web root did not answer 200 outside the access window: {result}')
+        require(all(sample[2] == '200' for sample in outside if sample[0] > refused[0]['done_ms']), f'the sibling failed after the refusal: {result}')
         require(result['sibling_acl_unchanged'], 'getfacl of the sibling web root changed')
+
+    @traced
+    def host_swamp_site(self, name, host, web_root):
+        """The same second web root through main's Swamp path, with no mount, so it succeeds: the sibling is sampled as on the
+        engine, so its answers inside main's deny-then-grant stand beside the engine's. It must answer 200 before and after."""
+        fixture = self.hosts[host]
+        sibling = fixture['domain']
+        require(self.static_page(sibling) == '200', f'sibling web root {sibling} does not answer 200 before the Swamp create')
+        self.set_dns(True, host=False)
+        domain = self.domain(name)
+
+        def create():
+            row = self.admitted('POST', 'routes', {'instance_id': fixture['instance'], 'domain': domain, 'web_root': web_root}, name + '-route-create')
+            self.terminal(int(row['id']), seconds=420)
+            return int(row['id'])
+
+        operation, samples = self.sampled(sibling, create)
+        self.set_dns(True)
+        summary = self.operation(operation, 'swamp')
+        result = {'operation': operation, 'samples': samples, 'failed': [sample for sample in samples if sample[2] != '200'],
+                  'after_page': self.static_page(sibling), 'native_steps': summary.get('native_steps')}
+        self.record(name + '-swamp-site', result)
+        require(result['after_page'] == '200', f'the sibling web root does not answer 200 after the Swamp create: {result}')
 
     def access_receipts(self, summary, operation):
         """Each `posix.acl.ensure` step is a Gateway-signed order whose receipt settles only on `output`: the step's recorded output

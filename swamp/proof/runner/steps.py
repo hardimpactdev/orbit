@@ -1166,7 +1166,7 @@ FUNCTIONS.update({'fault': fault, 'busy_node': busy_node, 'ipv6_addresses': ipv6
                   'update_fixture': lambda run, args: clone_fixture(run, args, 'UpdateLane', 'route_update'),
                   'access_fixture': lambda run, args: clone_fixture(run, args, 'AccessLane', 'route_access'),
                   'host_route': clone_step('host_route'), 'access_compare': clone_step('access_compare'),
-                  'host_refused_site': clone_step('host_refused_site'),
+                  'host_refused_site': clone_step('host_refused_site'), 'host_swamp_site': clone_step('host_swamp_site'),
                   'route_create_tld': clone_step('route_create_tld'), 'route_update': clone_step('route_update'),
                   'update_compare': clone_step('update_compare'),
                   'sync_fixture': lambda run, args: clone_fixture(run, args, 'SyncLane'), 'sync_copy': clone_step('copy'),

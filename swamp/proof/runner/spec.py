@@ -62,6 +62,7 @@ STEPS = {
     'host_route': (('act',), {'name', 'via', 'sibling'}, set()),
     'access_compare': (('expect',), {'engine', 'swamp'}, set()),
     'host_refused_site': (('act',), {'name', 'host', 'web_root'}, set()),
+    'host_swamp_site': (('act',), {'name', 'host', 'web_root'}, set()),
     'update_fixture': (('setup',), {'repository', 'branch'}, set()),
     'route_create_tld': (('act',), {'name', 'clone'}, set()),
     'route_update': (('act',), {'name', 'to', 'via', 'sibling'}, {'fault', 'dns'}),
