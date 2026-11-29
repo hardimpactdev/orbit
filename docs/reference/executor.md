@@ -723,7 +723,9 @@ An executor with the git family reports the `git.worktree.renames` feature. Agen
 
 `branch` is the branch `HEAD` names as `symbolic-ref --quiet --short HEAD` abbreviates it, and `null` when `HEAD` is detached. Where another ref holds the short name, such as a tag named like the branch, Git answers `heads/<name>`. `branch_exists` says whether the exact ref `HEAD` names, `refs/heads/<name>`, exists, so it is `false` on an unborn or detached `HEAD`.
 
-The read decodes no path and reads no branch but `HEAD`'s own. So a path or another branch whose name is not UTF-8, a symbolic ref under `refs/heads/` that `HEAD` does not name, and any number of branches never refuse it. The answer holds no list, and one whose branch and top folder pass 48 KiB fails `git.read_failed`. The configuration scan, the split index check, `budget_ms` and every rule of [Git inside an instance](#git-inside-an-instance) apply as to the full read. `HEAD` on a symbolic branch still refuses `git.ref_symbolic`, and a `HEAD` branch name that is not UTF-8 fails `git.read_failed`. `against` with `counts_only` fails `git.input_invalid`. Without the option, or with `false`, the answer is exactly as before.
+The read decodes no path and reads no branch but `HEAD`'s own. So a path or another branch whose name is not UTF-8, a symbolic ref under `refs/heads/` that `HEAD` does not name, and any number of branches never refuse it. The answer holds no list, and one whose branch and top folder pass 48 KiB fails `git.read_failed`.
+
+The configuration scan, the split index check, `budget_ms` and every rule of [Git inside an instance](#git-inside-an-instance) apply as to the full read. `HEAD` on a symbolic branch still refuses `git.ref_symbolic`, and a `HEAD` branch name that is not UTF-8 fails `git.read_failed`. `against` with `counts_only` fails `git.input_invalid`. Without the option, or with `false`, the answer is exactly as before.
 
 These are the facts main's `tasks.sync` reads of a copy in `instance/src/sync.rs`, and `counts_only` covers each but one:
 
