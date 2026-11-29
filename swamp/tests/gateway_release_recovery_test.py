@@ -147,8 +147,17 @@ def stub(name, args):
             print("active" if active.exists() else "inactive")
         elif action == "is-active":
             return 0 if active.exists() else 3
+        elif action == "cat":
+            return 0 if active.exists() or (state / f"{machine}-{unit}.unit").exists() else 1
+        elif action == "show" and "LoadState" in args:
+            print("loaded" if active.exists() or (state / f"{machine}-{unit}.unit").exists() else "not-found")
+        elif action == "show" and "MainPID" in args:
+            pid = state / f"{machine}-{unit}.pid"
+            print(pid.read_text() if active.exists() and pid.exists() else "0")
         elif action in ("start", "enable") and (action == "start" or "--now" in args):
             if machine == candidate and unit == HORIZON and (state / "broken-horizon").exists():
+                return 1
+            if machine == candidate and (state / f"broken-start-{unit}").exists():
                 return 1
             active.touch()
             event(f"start {machine} {unit}")
@@ -392,7 +401,7 @@ esac
             source = (ROOT / name).read_text()
         for original, fixture in {
             "/home/orbit": self.home, "/var/lib/orbit": self.root / "var", "/etc/caddy": self.root / "caddy",
-            "/usr/local/libexec": self.libexec,
+            "/usr/local/libexec": self.libexec, "/etc/nats": self.root / "nats",
         }.items():
             source = source.replace(original, str(fixture))
         return source.replace("$EUID", "0").replace("os.geteuid() != 0", "False").replace("info.st_uid != 0", "info.st_uid != os.getuid()")

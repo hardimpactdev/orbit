@@ -18,6 +18,9 @@ project=orbit-releases
 checkout=/home/orbit/orbit
 app=$checkout/apps/gateway
 runtime=/opt/orbit-runtime/current
+# The state machine consumes the machine bus. Only a Gateway with the bus's server configuration runs it (ADR 0271).
+engine=orbit-gateway-engine.service
+bus=/etc/nats/nats.conf
 incus_cli=(incus --force-local --project "$project")
 fail() { echo "gateway.release_container_failed: $*" >&2; exit 1; }
 src() { git -c safe.directory="$mirror" -C "$mirror" show "$sha:$1"; }
@@ -96,16 +99,22 @@ clear_switch() {
 }
 # Inventory: live, the stopped rollback release (old), an earlier stopped release kept while live is unverified,
 # and the releases that passed public verification. An inventory from before verification trusts what it holds.
+# `engine` names the kept releases whose container has the engine unit; the Gateway refuses a rollback to any other.
+engine_release=''
 set_inventory() {
-  local live=$1 old=${2:-} verified=${3-__keep__} earlier=${4:-} tmp retired=false
+  local live=$1 old=${2:-} verified=${3-__keep__} earlier=${4:-} tmp retired=false engines=''
   if [[ -f $journal/host-retired ]] || { [[ -f $inventory ]] && jq -e '.host_retired == true' "$inventory" >/dev/null; }; then retired=true; fi
   if [[ $verified == __keep__ ]]; then verified=$(verified_list "$inventory"); fi
+  if [[ -f $inventory ]]; then engines=$(jq -r '.engine // [] | join(" ")' "$inventory"); fi
   tmp=$(mktemp "$home/.gateway-containers.XXXXXXXX")
-  jq -n --arg live "$live" --arg old "$old" --arg earlier "$earlier" --arg verified "$verified" --argjson retired "$retired" '
+  jq -n --arg live "$live" --arg old "$old" --arg earlier "$earlier" --arg verified "$verified" --argjson retired "$retired" \
+    --arg engines "$engines $engine_release" '
     ($verified | split(" ") | map(select(. != ""))) as $known |
+    ($engines | split(" ") | map(select(. != ""))) as $engine |
     {version:2,live:$live,old:(if $old == "" then null else $old end)} +
     (if $earlier == "" then {} else {earlier:$earlier} end) +
-    {verified:([$live,$old,$earlier] | map(select(. != "" and ([.] | inside($known)))) | unique),host_retired:$retired}' > "$tmp"
+    {verified:([$live,$old,$earlier] | map(select(. != "" and ([.] | inside($known)))) | unique),host_retired:$retired} +
+    ([$live,$old,$earlier] | map(select(. != "" and ([.] | inside($engine)))) | unique | if . == [] then {} else {engine:.} end)' > "$tmp"
   chown orbit:orbit "$tmp"
   chmod 0600 "$tmp"
   mv -fT "$tmp" "$inventory"
@@ -281,7 +290,7 @@ remember_background() {
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
   run_on "$machine" bash -euc '
-    for unit in orbit-agent-view.service orbit-runtime-hibernator.timer; do
+    for unit in orbit-agent-view.service orbit-runtime-hibernator.timer orbit-gateway-engine.service; do
       if systemctl is-active --quiet "$unit"; then echo "$unit"; fi
     done
     for unit in $(systemctl list-units --state=active --type=service --plain --no-legend | awk "{print \$1}"); do
@@ -365,8 +374,18 @@ stop_background() {
   local machine=$1 unit
   while IFS= read -r unit; do
     [[ -n $unit ]] || continue
+    # A release from before the engine moved has no engine unit to stop.
+    run_on "$machine" systemctl cat -- "$unit" </dev/null >/dev/null 2>&1 || continue
     run_on "$machine" systemctl disable --now "$unit" </dev/null >&2
   done < "${2:-$journal/background}"
+}
+# Exactly one engine consumer runs, in live, at the released commit: its working directory's REVISION, and none on the host.
+engine_runs() {
+  [[ -f $bus ]] || return 0
+  ! systemctl is-active --quiet "$engine" </dev/null || return 1
+  # The child shell expands this program.
+  # shellcheck disable=SC2016
+  [[ $(enter "$candidate" /bin/sh -ec 'pid=$(systemctl show -p MainPID --value "$1"); test "$pid" -gt 0; cat "/proc/$pid/cwd/../../REVISION"' engine "$engine" </dev/null) == "$sha" ]]
 }
 # The handover marker sits in the state directory that every release container mounts. It names this operation and
 # candidate from before the candidate fences until the inventory names the candidate as live. While it exists the
@@ -452,7 +471,7 @@ response_gate() {
 #   3. scheduler and background move    7. old = the most recent verified former live; delete the rest
 #   4. drain HTTP and Horizon (quiesce) 8. rebuild preparation from the new live
 finish_forward() {
-  local mode=${1:-retire} prev previous_sha='' exists='{}' unit service_failed=false running=false http_pid drain_failed=0 enabled
+  local mode=${1:-retire} prev previous_sha='' exists='{}' unit service_failed=false engine_failed=false running=false http_pid drain_failed=0 enabled
   local verified=false known current each old='' kept='' journal_old='' journal_earlier='' record
   local -a parked_releases=()
   [[ $(field '.live') == "$sha" ]] || fail 'candidate no longer serves'
@@ -497,12 +516,27 @@ finish_forward() {
     /usr/local/libexec/orbit-gateway-release-phase scheduler-window "$sha" "$operation"
     stop_background "$prev"
   fi
+  # The first release with the engine in live stops the host consumer an earlier release left: only once the candidate
+  # has its own unit, so a failed check keeps the host consumer and fails here.
+  if [[ -f $journal/host-engine ]]; then
+    [[ $(enter "$candidate" systemctl show -p LoadState --value "$engine" </dev/null) == loaded ]] ||
+      fail 'the candidate has no engine unit; the host engine keeps consuming'
+    stop_background host "$journal/host-engine"
+  fi
   # Preserve desired services across an unhealthy release so a corrective deploy can start them.
   if start_background "$candidate"; then
     rm -f "$journal/retry-background"
   else
     cp "$journal/background" "$journal/retry-background"
     service_failed=true
+  fi
+  if ! engine_runs; then
+    engine_failed=true
+    if [[ -f $journal/host-engine ]] && ! enter "$candidate" systemctl is-active --quiet "$engine" </dev/null; then
+      # The candidate's consumer did not start: the host consumer resumes, so the Gateway keeps exactly one.
+      enter "$candidate" systemctl disable --now "$engine" </dev/null >&2 || :
+      systemctl enable --now "$engine" </dev/null >&2 || :
+    fi
   fi
   if [[ $prev == host ]]; then
     drain_active_horizons host
@@ -560,6 +594,7 @@ finish_forward() {
   done
   touch "$journal/host-retired"
   if [[ $verified == true ]]; then known="$known $sha"; fi
+  if enter "$candidate" systemctl cat -- "$engine" </dev/null >/dev/null 2>&1; then engine_release=$sha; fi
   set_inventory "$sha" "$old" "$known" "$kept"
   # Preparation is rebuilt from the verified live after every switch: seed replaces one cloned from another release.
   if [[ $verified == true ]]; then
@@ -570,6 +605,7 @@ finish_forward() {
   sync -f "$journal"
   clear_switch
   [[ $service_failed == false ]] || fail 'Gateway selected; a background service needs a corrective deployment'
+  [[ $engine_failed == false ]] || fail "Gateway selected; the engine consumer does not run $sha in live. Deploy a corrective commit"
   [[ $verified == true ]] || fail 'Gateway selected but its public check failed. Roll back to old, or fix the cause and run --recover; it keeps the earlier releases until then'
 }
 
@@ -650,6 +686,8 @@ case "$action" in
     enter "$prep" install -d -m 0755 /etc/orbit/gateway-web
     enter "$prep" install -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/Caddyfile" /etc/orbit/gateway-web/Caddyfile
     enter "$prep" install -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/orbit-gateway-web.service" /etc/systemd/system/orbit-gateway-web.service
+    # Installed, never enabled here: the switch starts the engine in the candidate only after stopping the previous one.
+    enter "$prep" install -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/orbit-gateway-engine.service" /etc/systemd/system/orbit-gateway-engine.service
     # Prefix drop-ins reach the web, Horizon, schedule and Gateway Process units, also the Process units added later.
     for dropin in orbit-gateway-.service.d orbit-process-.service.d; do
       enter "$prep" install -D -o root -g root -m 0644 "$checkout/swamp/ansible/files/gateway-web/orbit-fleet-proxy.conf" "/etc/systemd/system/$dropin/50-orbit-fleet-proxy.conf"
@@ -763,9 +801,13 @@ case "$action" in
         rm -f -- "$journal/inventory"
       fi
       printf '%s\n' "$prev" > "$journal/machine"
+      # A Gateway moved before the engine did still runs its consumer on the host: this switch takes it over.
+      rm -f -- "$journal/host-engine"
+      if [[ $prev != host ]] && systemctl cat -- "$engine" </dev/null >/dev/null 2>&1; then echo "$engine" > "$journal/host-engine"; fi
       {
         remember_background "$prev"
         if [[ -f $journal/retry-background ]]; then cat "$journal/retry-background"; fi
+        if [[ -f $bus ]]; then echo "$engine"; fi
         for record in /var/lib/orbit/gateway-processes/orbit-process-*-schedule-work.service.json; do
           [[ -f $record ]] || continue
           unit=${record##*/}

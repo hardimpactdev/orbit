@@ -1,0 +1,36 @@
+file = "swamp/tests/gateway_release_engine_test.py"
+cost = 56
+inputs = [
+  "bin/gateway-container-move",
+  "bin/gateway-horizon-ready",
+  "bin/gateway-container-rollback",
+  "bin/gateway-container-site",
+  "bin/gateway-release-check",
+  "bin/gateway-release-phase",
+  "bin/gateway-rollback",
+  "swamp/scripts/gateway-release-container.sh",
+  "swamp/scripts/gateway-release-drain.sh",
+  "swamp/scripts/gateway-release-host-check.py",
+  "swamp/scripts/gateway-release-horizons.py",
+  "swamp/scripts/gateway-release-switch.sh",
+  "swamp/workflows/workflow-production-release-activate.yaml",
+  "swamp/tests/gateway_release_recovery_test.py",
+  "swamp/ansible/files/gateway-web/orbit-gateway-engine.service",
+]
+cases = [
+  "test_a_forward_release_stops_the_former_live_consumer_before_starting_the_candidate",
+  "test_the_first_release_with_the_fix_takes_the_orphaned_host_consumer_over",
+  "test_a_candidate_without_an_engine_unit_keeps_the_host_consumer",
+  "test_a_consumer_that_cannot_start_in_the_candidate_hands_back_to_the_host",
+  "test_the_move_from_the_host_stops_the_host_consumer_before_starting_the_candidate",
+  "test_verify_fails_on_a_stale_consumer",
+  "test_verify_fails_while_a_host_consumer_still_runs",
+]
+[case_costs]
+"test_a_forward_release_stops_the_former_live_consumer_before_starting_the_candidate" = 8
+"test_the_first_release_with_the_fix_takes_the_orphaned_host_consumer_over" = 8
+"test_a_candidate_without_an_engine_unit_keeps_the_host_consumer" = 8
+"test_a_consumer_that_cannot_start_in_the_candidate_hands_back_to_the_host" = 8
+"test_the_move_from_the_host_stops_the_host_consumer_before_starting_the_candidate" = 8
+"test_verify_fails_on_a_stale_consumer" = 8
+"test_verify_fails_while_a_host_consumer_still_runs" = 8

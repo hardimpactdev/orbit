@@ -424,5 +424,11 @@ it('checks the host agent and drains the scheduler inside the admitted serving G
     expect($plan['services'])->toBe(['orbit-agent.service'])
         ->and($plan['gateway']['release'])->toBe($sha)
         ->and($plan['gateway']['scheduler'])->toBe('orbit-gateway-schedule.service')
+        ->and($plan['gateway'])->not->toHaveKey('engine')
         ->and(app(FleetReboot::class)->node($this->operator)['gateway'])->toBeNull();
+    // With the machine bus, the boot check finds the engine consumer in live, never on the host.
+    config(['orbit.engine.nats.seed' => \App\Infrastructure\Engine\NatsCredentials::newSeed()]);
+    $plan = app(FleetReboot::class)->node($this->gateway);
+    expect($plan['gateway']['engine'])->toBe('orbit-gateway-engine.service')
+        ->and($plan['services'])->toBe(['orbit-agent.service']);
 });

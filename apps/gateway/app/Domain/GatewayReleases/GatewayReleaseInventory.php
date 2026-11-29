@@ -14,6 +14,7 @@ final readonly class GatewayReleaseInventory
      * @param  list<string>  $retained  the prepared release ids, newest first
      * @param  list<string>  $parked  the full commits of the stopped container releases that a rollback can start: old and earlier
      * @param  list<string>  $verified  the full commits of the container releases that passed public verification
+     * @param  list<string>  $engine  the full commits of the container releases that run the engine consumer in their container
      */
     public function __construct(
         public ?string $current,
@@ -25,5 +26,6 @@ final readonly class GatewayReleaseInventory
         public bool $hostRetired = false,
         public array $parked = [],
         public array $verified = [],
+        public array $engine = [],
     ) {}
 }
