@@ -60,6 +60,9 @@ final readonly class RouteWithdrawalSteps
     /** The part of the guard's 30 s budget its content read may take. */
     public const float ContentReadSeconds = 20.0;
 
+    /** The part of the guard's 30 s budget the wait for a readable executor report may take. */
+    public const float ReportReadSeconds = 8.0;
+
     /** The most scopes a shared pool may hold on the engine: each scope's group has two forms, so the guard renders 2^n files. */
     public const int PoolFormScopes = 8;
 
@@ -290,7 +293,7 @@ final readonly class RouteWithdrawalSteps
             return 'a link in the Caddyfile\'s place, removed before the write';
         }
         $content = app(CaddyfileContentRead::class);
-        if ($read['kind'] === 'file' && $content->available($node)) {
+        if ($read['kind'] === 'file' && $content->available($node, hrtime(true) / 1e9 + self::ReportReadSeconds)) {
             // The bytes may be newer than the digest read: a writer that replaced the file since is read whole, as it is now.
             $live = $content->read($node, hrtime(true) / 1e9 + self::ContentReadSeconds);
             if ($live['kind'] !== 'file') {

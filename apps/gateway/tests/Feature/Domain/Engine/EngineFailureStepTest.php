@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRun;
+use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\SignedExecutorOrder;
@@ -133,6 +134,27 @@ final class FailureStepDefinition implements EngineDefinition
             $operation->forceFill(['result' => ['runtime' => 'written']])->save();
         });
     }
+}
+
+/** One Gateway step that refuses, as route.destroy's guard refuses a Caddyfile changed outside the Route. */
+final class RefusingGuardDefinition implements EngineDefinition
+{
+    public function steps(Operation $operation): array
+    {
+        return [new StepSpec('guard-3', 0, 'route.guard', 'gateway', budgetMs: 30_000)];
+    }
+
+    public function input(Operation $operation, string $step, EngineRun $run): array
+    {
+        throw new LogicException('no Node step');
+    }
+
+    public function local(Operation $operation, string $step, EngineRun $run): string
+    {
+        throw new EngineStepRefusal('owned_revision_conflict', 'The Caddyfile on Node 3 changed outside this Route.');
+    }
+
+    public function finish(Operation $operation, EngineRun $run): void {}
 }
 
 beforeEach(function (): void {
@@ -304,4 +326,16 @@ it('runs a projection\'s network read outside any transaction, so it holds no wr
 
     expect($levels)->toBe([$outside])
         ->and($this->operation->refresh()->status)->toBe(OperationStatus::Succeeded);
+});
+
+it('records a Gateway step\'s refusal with its code and its message, so the failure says why', function (): void {
+    $this->app->instance(InstanceCreateEngineFlow::class, new RefusingGuardDefinition);
+    $operation = Operation::query()->forceCreate(['kind' => 'instance.create', 'status' => OperationStatus::Running, 'target_type' => 'instance',
+        'target_id' => 8, 'node_id' => $this->node->id, 'input' => []]);
+    $operation->forceFill(['state' => ['swamp_run_id' => 'engine-'.$operation->id]])->save();
+    app(Engine::class)->start($operation);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+
+    expect(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'guard-3')->firstOrFail()->only(['status', 'error_code', 'error_detail']))
+        ->toBe(['status' => 'failed', 'error_code' => 'owned_revision_conflict', 'error_detail' => 'The Caddyfile on Node 3 changed outside this Route.']);
 });

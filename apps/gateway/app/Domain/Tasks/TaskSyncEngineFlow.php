@@ -501,7 +501,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             throw new LogicException('The fetch answered no mirror head.');
         }
 
-        return $output['commit'] ?? throw new EngineStepRefusal('tasks.default_branch_missing', 'the origin has no default branch', publicDetail: true);
+        return $output['commit'] ?? throw new EngineStepRefusal('tasks.default_branch_missing', 'the origin has no default branch');
     }
 
     /** @return array<string, mixed> */
@@ -522,7 +522,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
 
     private static function failed(string $detail): EngineStepRefusal
     {
-        return new EngineStepRefusal(self::Failed, $detail, publicDetail: true);
+        return new EngineStepRefusal(self::Failed, $detail);
     }
 
     /**
@@ -591,7 +591,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             throw self::failed('git rev-parse: the remote ref is gone');
         }
         if ($answers[0] !== $head) {
-            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'the remote ref does not hold the head', publicDetail: true);
+            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'the remote ref does not hold the head');
         }
         if ($answers[1] === []) {
             throw self::failed('git cat-file: the copy lacks its start');
@@ -612,7 +612,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         $plan = self::plan($run);
         $move = $run->steps[self::Move] ?? null;
         if ($move !== null && $plan['changed'] && $move->output !== 'not needed' && (self::output($run, self::Move)['changes'] ?? null) === 0 && $move->sends <= 1) {
-            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'update-ref: another writer moved the remote ref', publicDetail: true);
+            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'update-ref: another writer moved the remote ref');
         }
 
         return 'moved';

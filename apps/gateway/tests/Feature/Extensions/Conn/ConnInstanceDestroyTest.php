@@ -391,6 +391,11 @@ function connSignedReads(array $actions, array $replies = []): object
             return $this->reported;
         }
 
+        public function features(int $node, float $deadline): ?array
+        {
+            return [];
+        }
+
         public bool $acknowledged = true;
 
         public bool $refused = false;

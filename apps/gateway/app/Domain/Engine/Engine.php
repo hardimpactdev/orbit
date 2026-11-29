@@ -710,7 +710,7 @@ final readonly class Engine
         try {
             $line = ['status' => 'output', 'stdout' => $definition->local($operation, $name, $this->run($operation->id))];
         } catch (EngineStepRefusal $refusal) {
-            $line = ['status' => 'failed', 'code' => $refusal->errorCode, ...($refusal->publicDetail ? ['detail' => mb_strcut($refusal->getMessage(), 0, 4096)] : [])];
+            $line = ['status' => 'failed', 'code' => $refusal->errorCode, 'detail' => mb_strcut($refusal->getMessage(), 0, 4096)];
         } catch (Throwable $exception) {
             report($exception);
             $line = ['status' => 'failed', 'code' => 'engine.'.$name.'_failed'];

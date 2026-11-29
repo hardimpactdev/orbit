@@ -8,6 +8,7 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Routes\CaddyfileContentRead;
 use App\Domain\Routes\CaddyfileGroups;
 use App\Domain\Routes\RouteDestroyEngineFlow;
 use App\Domain\Routes\RouteWithdrawalSteps;
@@ -66,8 +67,10 @@ function groupsOperation(?string $before = null, ?string $after = null): Operati
 }
 
 /**
- * The Node's executor: it reports `$features`, and answers each signed `file.read` range from the next file of `$files` that a
- * range asks of (`$swaps` maps a range's number to the file that replaced the Caddyfile before it was read).
+ * The Node's executor: it reports `$features` on a read of its own, after `$unreadable` reads its report did not answer, and
+ * answers each signed `file.read` range from the next file of `$files` that a range asks of (`$swaps` maps a range's number to the
+ * file that replaced the Caddyfile before it was read). The engine process's shared connection answers no features, as a closed
+ * one did in instance:destroy 2243's guard.
  *
  * @param  list<string>  $features
  * @param  array<int, string>  $swaps
@@ -86,6 +89,12 @@ function groupsNode(array $features, string $file, array $swaps = []): object
 
         /** What is at the path: a plain `file`, `absent`, or another kind (`symlink`), whose content the executor fails to read. */
         public string $kind = 'file';
+
+        /** How many reads of the executor's report answer nothing before one answers it. */
+        public int $unreadable = 0;
+
+        /** @var list<float> each read of the report, by the seconds it was given */
+        public array $reports = [];
 
         public function __construct(private array $features, public string $file, private array $swaps) {}
 
@@ -116,12 +125,19 @@ function groupsNode(array $features, string $file, array $swaps = []): object
 
         public function nodeFeatures(int $node): array
         {
-            return $this->features;
+            return [];
         }
 
         public function actions(int $node, float $deadline): array
         {
             return [];
+        }
+
+        public function features(int $node, float $deadline): ?array
+        {
+            $this->reports[] = $deadline - hrtime(true) / 1e9;
+
+            return count($this->reports) <= $this->unreadable ? null : $this->features;
         }
 
         public function content(int $node, string $content, float $deadline): ?array
@@ -201,6 +217,32 @@ it('withdraws the Route after Swamp\'s merge publish of another Route, keeping t
         ->and($node->ranges[0])->toBe(['path' => '/etc/caddy/Caddyfile', 'content' => ['offset' => 0, 'length' => 32_768]])
         // Each range order lives as long as its own request, within the executor's 10 s ceiling with room for a Node's clock.
         ->and(max($node->lifetimes))->toBeLessThanOrEqual(4_000);
+});
+
+it('waits for a report its read did not answer, then withdraws from the live bytes instead of refusing (instance:destroy 2243, Op 38284)', function (): void {
+    $live = groupsCaddyfile(GroupsShop, GroupsOther, groupsTaskRoute());
+    $node = groupsNode(['file.read_content'], $live);
+    $node->unreadable = 2;
+
+    [$written, $from] = groupsWithdraw($live);
+
+    expect($written)->toBe(groupsCaddyfile(GroupsOther, groupsTaskRoute()))
+        ->and($from)->toBe(hash('sha256', $live))
+        ->and($node->reports)->toHaveCount(3)
+        ->and(max($node->reports))->toBeLessThanOrEqual(4.0);
+});
+
+it('refuses a guard whose report stays unreadable as an unread Caddyfile, never as a conflict, and records why', function (): void {
+    $node = groupsNode(['file.read_content'], groupsCaddyfile(GroupsShop, GroupsOther));
+    $node->unreadable = PHP_INT_MAX;
+    $started = hrtime(true) / 1e9;
+
+    expect(fn () => app(CaddyfileContentRead::class)->available(3, $started + 1.2))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect([$refusal->errorCode, $refusal->getMessage()])
+            ->toBe(['route.withdraw_failed', 'The executor report of Node 3 could not be read.']))
+        ->and(hrtime(true) / 1e9 - $started)->toBeLessThan(1.5)
+        ->and(count($node->reports))->toBeGreaterThan(1)
+        ->and($node->ranges)->toBe([]);
 });
 
 it('refuses the same file on a Node that reads no content, as before: its guard compares whole renders', function (): void {
