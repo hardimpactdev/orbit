@@ -639,7 +639,7 @@ class ProductionReleaseTest(unittest.TestCase):
             "available_bytes": {"ram": 3 * 1024**3, "swap": 0, "pool": 2000}, "required_bytes": {"ram": 2 * 1024**3, "swap": 0, "pool": 1500}})
         self.r.inventory = {"live": None, "old": None}
         home = "/home/orbit-app-2"
-        sizes = {home + "/releases/initial/": 700, home + "/storage": 300, home + "/database.sqlite": 40, home + "/database.sqlite-wal": 10}
+        sizes = {home + "/current/": 700, home + "/storage": 300, home + "/database.sqlite": 40, home + "/database.sqlite-wal": 10}
         du = lambda argv, **kwargs: CompletedProcess(argv, 0, stdout=f"{sum(sizes[path] for path in argv[argv.index('--', 4) + 1:])}\ttotal\n"
                                                      if "du" in argv else "")
         self.stack.enter_context(patch.object(phase, "run", side_effect=du))
@@ -943,6 +943,7 @@ class ProductionReleaseTest(unittest.TestCase):
                 if "marker" in change:
                     (phase.BASE / "legacy-schedules/7/adopted").write_text(change["marker"])
                 with patch.object(self.r, "legacy_commit", return_value=NEXT), \
+                        patch.object(self.r, "classify_legacy", side_effect=lambda legacy: {**legacy, "undeployed": False}), \
                         self.assertRaisesRegex(phase.Refusal, "legacy checkout differs"):
                     self.r.build(plan)
                 self.assertFalse(self.r.operation_file.exists())

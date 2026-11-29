@@ -26,6 +26,8 @@ use App\Domain\Schedules\ScheduleTargetResolver;
 use App\Domain\Schedules\ScheduleTargetType;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\AppDev\DevelopmentCaddyConfigRenderer;
+use App\Infrastructure\AppDev\DevelopmentSiteRepository;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
 use App\Models\DatabaseServer;
@@ -338,6 +340,23 @@ describe('production container deployments', function (): void {
         app(DirectOperation::class)->workflowInputs($operation);
         $private = json_decode($frames[0]['payload']['value'], true, flags: JSON_THROW_ON_ERROR);
         expect($private['legacy'])->toMatchArray(['home' => $home, 'checkout' => $home.'/releases/initial', 'commit' => $sha]);
+    });
+
+    it('serves an undeployed clone preview the fixed unavailable response and no checkout file until a release serves it', function (): void {
+        $candidate = appProdReleasePlacement($this->prod, 'clone-candidate', str_repeat('b', 40));
+        $instance = appProdReleasePlacement($this->prod, 'undeployed-preview', str_repeat('c', 40));
+        $instance->forceFill(['clone_candidate_id' => $candidate->id])->save();
+        $route = $instance->routes()->firstOrFail();
+        $render = fn (): string => app(DevelopmentCaddyConfigRenderer::class)->render(collect([app(DevelopmentSiteRepository::class)->workloadSite($instance->refresh(), $route)]));
+        $undeployed = $render();
+        $site = substr($undeployed, (int) strpos($undeployed, 'route {'));
+        expect($site)->toContain("import /var/lib/orbit/production/{$instance->id}/selected/*.caddy")
+            ->and(strpos($site, 'respond "Orbit Route unavailable\n" 503'))->toBeLessThan(strpos($site, 'file_server'))
+            ->and(strpos($site, 'import /var/lib/orbit/production/'))->toBeLessThan(strpos($site, 'respond "Orbit Route unavailable'));
+        $instance->forceFill(['production_release' => ['live' => str_repeat('c', 40), 'old' => null]])->save();
+        expect($render())->not->toContain('Orbit Route unavailable')
+            ->and(app(DevelopmentCaddyConfigRenderer::class)->render(collect([app(DevelopmentSiteRepository::class)->workloadSite($candidate, $candidate->routes()->firstOrFail())])))
+            ->not->toContain('Orbit Route unavailable');
     });
 
     it('adopts an existing checkout at the proven serving commit', function (): void {

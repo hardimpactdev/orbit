@@ -277,6 +277,8 @@ final readonly class DevelopmentCaddyConfigRenderer
 
         $application = implode(PHP_EOL, array_filter([
             "root * {$site->checkoutPath}/{$site->documentRoot}",
+            // The release phase's switch-back expects this exact response (instance-release-phase.py UNDEPLOYED).
+            $site->undeployed ? "header Cache-Control \"no-store\"\nheader Content-Type \"text/plain; charset=utf-8\"\nrespond \"Orbit Route unavailable\\n\" 503" : null,
             'encode zstd gzip',
             $site->phpVersion === null ? null : $this->phpHandler($site),
             'file_server',

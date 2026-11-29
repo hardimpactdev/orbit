@@ -20,6 +20,8 @@ BASE = Path("/var/lib/orbit/production")
 CONFIG = Path("/etc/orbit/production-release.json")
 LIB = Path("/usr/local/libexec")
 WORK = "/srv/workspace/current"
+# The body and status of an undeployed clone's preview, ending in curl's appended status.
+UNDEPLOYED = "Orbit Route unavailable\n\n503"
 PROJECT = "orbit-releases"
 RESPONSE_WAITS = Path("/var/lib/orbit/release-response-wait")
 RESPONSE_WAIT_SECONDS = 600
@@ -227,7 +229,7 @@ class Release:
             if legacy["home"] != f"/home/orbit-app-{project}" or legacy.get("commit") not in (None, self.sha):
                 raise Refusal("deployment.selection_invalid: first move must select the existing checkout commit")
             if not re.fullmatch(re.escape(legacy["home"]) + r"/releases/[A-Za-z0-9][A-Za-z0-9._-]{0,127}", legacy["checkout"]):
-                raise Refusal("deployment.selection_invalid: the adopted checkout is not a release of the production home")
+                raise Refusal("deployment.selection_invalid: the recorded checkout is not a release of the production home")
             fpm = f"orbit-orbit-app-{project}-php{plan['php_version']}-fpm.service"
             if any(not UNIT.fullmatch(unit) and unit != fpm for unit in legacy["units"]):
                 raise Refusal("deployment.selection_invalid: invalid legacy unit")
@@ -265,9 +267,9 @@ class Release:
             if prep:
                 root = (((prep.get("state") or {}).get("disk") or {}).get("root") or {})
                 sizes.append(int(root.get("usage", 0)))
-            legacy = plan.get("legacy")
+            legacy = self.state.get("legacy") or plan.get("legacy")
             if (legacy or {}).get("commit"):
-                sizes.append(self.legacy_usage(legacy, [legacy["checkout"] + "/"]))
+                sizes.append(self.legacy_usage(legacy, [self.legacy_checkout(legacy) + "/"]))
             copy = 0
             if legacy and not self.state.get("shared_copied"):
                 # The first move copies the shared directories and a backup of the SQLite
@@ -411,7 +413,8 @@ class Release:
             return
         if plan.get("legacy") and not self.state and self.recovered_forward(plan, fingerprint):
             return
-        if legacy := plan.get("legacy"):
+        if plan.get("legacy"):
+            legacy = self.state["legacy"] if self.state else self.classify_legacy(plan["legacy"])
             with legacy_schedule_lock(legacy["project_id"], shared=True) as marker:
                 if marker.exists() or self.legacy_commit(legacy) != legacy["commit"]:
                     raise Refusal("deployment.selection_invalid: physical legacy checkout differs from the admitted commit")
@@ -426,7 +429,7 @@ class Release:
         else:
             safe = {key: plan[key] for key in ("action", "routes", "health_path", "php_version", "application_suffix")}
             self.persist(**safe, operation=self.operation, sha=self.sha, plan_digest=fingerprint, previous=self.inventory["live"],
-                         previous_old=self.inventory["old"], legacy=plan.get("legacy"), shared_paths=plan["shared_paths"], units=[], completed_steps=[], step_outcomes=[])
+                         previous_old=self.inventory["old"], legacy=legacy if plan.get("legacy") else None, shared_paths=plan["shared_paths"], units=[], completed_steps=[], step_outcomes=[])
         sql = plan.get("sql", [])
         if sql:
             save(self.sql_input(), sql)
@@ -828,10 +831,40 @@ class Release:
             self.fence(False)
             self.persist(switched=True)
 
+    def classify_legacy(self, legacy):
+        # A serving host checkout selects its commit through current. Only a clone that no release has
+        # served yet has no current: the move adopts its recorded checkout, a real release directory.
+        account = ["runuser", "-u", "orbit-app-" + str(legacy["project_id"]), "--"]
+        current = legacy["home"] + "/current"
+        if run([*account, "test", "-e", current, "-o", "-L", current], check=False).returncode == 0:
+            return {**legacy, "undeployed": False}
+        real = run([*account, "realpath", "-e", "--", legacy["checkout"]], check=False)
+        if (real.returncode or real.stdout.strip() != legacy["checkout"]
+                or run([*account, "test", "-d", legacy["checkout"]], check=False).returncode):
+            raise Refusal("deployment.selection_invalid: the recorded checkout is not a directory inside the home's releases")
+        return {**legacy, "undeployed": True}
+
+    @staticmethod
+    def legacy_checkout(legacy):
+        return legacy["checkout"] if legacy.get("undeployed") else legacy["home"] + "/current"
+
     def legacy_commit(self, legacy=None):
         legacy = self.state["legacy"] if legacy is None else legacy
         return run(["runuser", "-u", "orbit-app-" + str(legacy["project_id"]), "--", "git",
-                    "--no-replace-objects", "-C", legacy["checkout"], "rev-parse", "HEAD"]).stdout.strip()
+                    "--no-replace-objects", "-C", self.legacy_checkout(legacy), "rev-parse", "HEAD"]).stdout.strip()
+
+    def legacy_restored(self, *, verify_token=None):
+        # A serving host answers 200 again. An undeployed clone's preview answers its fixed unavailable
+        # response, which DevelopmentCaddyConfigRenderer renders until the first release serves it.
+        if not self.state["legacy"].get("undeployed"):
+            self.probe(verify_token=verify_token)
+            return
+        for route in self.state["routes"]:
+            result = run(["curl", "-sS", "--noproxy", "*", "--max-time", "5", "-w", "\n%{http_code}",
+                          *(["--header", "@-"] if verify_token else []), "--", "https://" + route["domain"] + self.state["health_path"]],
+                         data="X-Orbit-Release-Verify: " + verify_token + "\n" if verify_token else None, check=False)
+            if result.returncode or result.stdout != UNDEPLOYED:
+                raise Refusal("deployment.switch_failed: the undeployed preview did not answer its unavailable response")
 
     def legacy_witness(self):
         legacy = self.state["legacy"]
@@ -876,21 +909,11 @@ class Release:
             if self.public_statuses() != self.state["initial_statuses"]:
                 raise Refusal("deployment.switch_failed: the original preview response was not restored")
 
-    def legacy_restored(self, *, verify_token=None):
-        # A host checkout that served answers 200 again. A fresh clone's checkout served nothing
-        # before its first move: its preview answers what it answered before the switch.
-        initial = self.state.get("initial_statuses") or []
-        if all(status == "200" for status in initial):
-            self.probe(verify_token=verify_token)
-        elif self.public_statuses(verify_token=verify_token) != initial:
-            raise Refusal("deployment.switch_failed: the original preview response was not restored")
-
-    def public_statuses(self, *, verify_token=None):
+    def public_statuses(self):
         statuses = []
         for route in self.state["routes"]:
             result = run(["curl", "-sS", "--noproxy", "*", "--max-time", "5", "-o", "/dev/null", "-w", "%{http_code}",
-                          *(["--header", "@-"] if verify_token else []), "--", "https://" + route["domain"] + self.state["health_path"]],
-                         data="X-Orbit-Release-Verify: " + verify_token + "\n" if verify_token else None)
+                          "--", "https://" + route["domain"] + self.state["health_path"]])
             if not re.fullmatch(r"[1-5][0-9][0-9]", result.stdout):
                 raise Refusal("deployment.not_ready: cannot observe the initial preview Route")
             statuses.append(result.stdout)
@@ -911,7 +934,7 @@ class Release:
                 with self.migration_lock():
                     if self.legacy_commit() != legacy["commit"]:
                         raise Refusal("deployment.selection_invalid: physical legacy checkout changed before switching")
-            initial = self.public_statuses() if not self.state["previous"] else []
+            initial = self.public_statuses() if not self.state["previous"] and not self.state["legacy"] else []
             self.persist(initial_statuses=initial, verify_token=secrets.token_hex(32) if self.state["legacy"] else None,
                          saved_upstream=(self.root / "upstream.caddy").read_text(), previous_work=self.capture_work(),
                          switch_started=True)

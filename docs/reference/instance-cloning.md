@@ -74,7 +74,7 @@ Orbit copies the Project's production Process and Schedule definitions at admiss
 
 ### Preview Route
 
-Web-serving Projects receive a private preview Route using `<preview_name>.<node-tld>`. Orbit generates the Node key and CSR, signs it with the Gateway CA, publishes Caddy with its root under `<home>/current`, and verifies the TLS chain before activating the Route. Until the first deploy that root does not exist, so the preview answers HTTP `404` to every path and serves no checkout file. The clone's check therefore verifies TLS only. The first deploy switches the Route to its `live` container, whose readiness requires HTTP `200`.
+Web-serving Projects receive a private preview Route using `<preview_name>.<node-tld>`. Orbit generates the Node key and CSR, signs it with the Gateway CA, publishes Caddy, and verifies the TLS chain before activating the Route. Until a release serves the clone, its site answers every request with the fixed unavailable response, HTTP `503` with the body `Orbit Route unavailable` and `Cache-Control: no-store`, and serves no checkout file. The clone's check therefore verifies TLS only. The first deploy switches the Route to its `live` container, whose readiness requires HTTP `200`.
 
 ## Result and retries
 

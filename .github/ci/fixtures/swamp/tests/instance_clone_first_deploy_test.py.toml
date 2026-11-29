@@ -9,7 +9,12 @@ inputs = [
 ]
 cases = [
   "test_the_first_deploy_adopts_releases_initial_and_selects_the_clones_commit",
-  "test_a_failed_first_cutover_restores_the_preview_and_leaves_the_next_deploy_possible",
-  "test_a_host_checkout_that_served_must_answer_200_again_after_switch_back",
-  "test_the_clone_leaves_no_preview_root_so_an_undeployed_preview_serves_no_file",
+  "test_a_failed_first_cutover_restores_the_unavailable_preview_and_leaves_the_next_deploy_possible",
+  "test_an_undeployed_preview_that_answers_an_error_is_not_restored",
+  "test_a_serving_host_takes_its_commit_from_current_not_from_the_record",
+  "test_a_serving_host_502_before_and_after_never_counts_as_restored",
+  "test_a_serving_host_with_a_transient_502_recovers_once_it_answers_200",
+  "test_a_release_directory_that_links_outside_the_home_is_refused_before_git_or_du_read_it",
+  "test_a_preparation_failure_still_proves_the_clone_is_undeployed",
+  "test_the_clone_leaves_no_current_so_its_first_deploy_finds_an_undeployed_clone",
 ]

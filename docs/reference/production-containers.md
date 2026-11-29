@@ -89,13 +89,22 @@ Any shell expansion, glob, mismatched Node version, or other path under `/opt/or
 
 ### After a clone
 
-[`instance:clone`](/reference/instance-cloning) leaves a host production checkout: `<home>/releases/initial` at the clone's commit and `<home>/.env` (optionally `<home>/database.sqlite` via `--sqlite-source-path`), with no `current`. Its preview Route answers HTTP `404` until then. Its first container deploy runs the checkout migration below: it adopts the commit of the recorded checkout, `releases/initial`, copies the shared files and SQLite into `/srv/shared`, and switches the preview Route to the new `live` container. If that cutover fails before the migration commit, switch-back restores the preview's earlier response (its `404`) rather than HTTP `200`, removes the fence and the migration marker, and the next `instance:deploy` starts again. Placements without an existing checkout start directly with a fresh preparation container and empty `/srv/shared` volume.
+[`instance:clone`](/reference/instance-cloning) leaves an **undeployed clone**: `<home>/releases/initial` at the clone's commit and `<home>/.env` (optionally `<home>/database.sqlite` via `--sqlite-source-path`), with no `<home>/current`. Its preview Route answers the fixed unavailable response, HTTP `503` with the body `Orbit Route unavailable`, and serves no file. Its first container deploy runs the checkout migration below and adopts the recorded checkout, `releases/initial`, after checking that the path it reads resolves to a directory directly inside `<home>/releases`. Placements without an existing checkout start directly with a fresh preparation container and empty `/srv/shared` volume.
+
+The first deploy decides once, from the home, which of two cases it migrates:
+
+| Case | On the Node | Commit read from | Restored means |
+| --- | --- | --- | --- |
+| Undeployed clone | no `<home>/current` | the recorded checkout | the preview answers its fixed unavailable response, behind the fence and after it is removed |
+| Serving host checkout | `<home>/current` exists | what `current` selects | HTTP `200`, behind the fence and after it is removed |
+
+A switch-back, and the restoration receipt after a failure before cutover, apply the same rule; any other answer, such as the same `502` as before, is not restored.
 
 ### A checkout production Instance
 
-The first container deploy of a host checkout builds the commit of the recorded checkout (`checkout_path`), copies shared files and SQLite into `/srv/shared` while the checkout serves, and verifies `hot` privately. At cutover, Orbit fences routes with HTTP `503`, acquires the legacy Schedule lock, stops legacy PHP-FPM/Processes/timers, confirms SQLite did not change since backup, checks `hot` through Caddy, records the migration commit in the Node journal, and opens traffic.
+The first container deploy of a host checkout builds the commit that the checkout serves (see the cases above), copies shared files and SQLite into `/srv/shared` while the checkout serves, and verifies `hot` privately. At cutover, Orbit fences routes with HTTP `503`, acquires the legacy Schedule lock, stops legacy PHP-FPM/Processes/timers, confirms SQLite did not change since backup, checks `hot` through Caddy, records the migration commit in the Node journal, and opens traffic.
 
-An interruption before the migration commit returns traffic to the host, which must answer HTTP `200` again when it answered `200` before the switch; an interruption after the migration commit recovers forward on the Node with:
+An interruption before the migration commit returns traffic to the host, restored as the table above says; an interruption after the migration commit recovers forward on the Node with:
 
 ```bash
 sudo /usr/local/libexec/orbit-instance-release-phase recover <instance-id> <full-commit> <operation-id>

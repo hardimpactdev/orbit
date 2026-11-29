@@ -1,5 +1,6 @@
 """A production home fresh from instance:clone, `.env` and `releases/initial` only, takes its first container deploy."""
 import importlib.util
+import io
 import json
 import re
 import subprocess
@@ -56,6 +57,8 @@ class CloneFirstDeployTest(unittest.TestCase):
         self.stack.enter_context(patch.object(phase, "LIB", root))
         self.stack.enter_context(patch.object(phase, "CONFIG", config))
         self.candidate = {"status": "200"}
+        self.preview = [("503", "Orbit Route unavailable\n")]
+        self.account = []
         self.stack.enter_context(patch.object(phase, "run", side_effect=self.host))
         # The Gateway's legacy entry for a fresh clone (ProductionContainerRelease::material).
         self.legacy = {"project_id": 2, "home": HOME, "checkout": HOME + "/releases/initial", "commit": self.commit, "units": []}
@@ -72,7 +75,9 @@ class CloneFirstDeployTest(unittest.TestCase):
         args = [str(item) for item in args]
         name = Path(args[0]).name
         if name == "runuser":
+            self.account.append(args[4:])
             result = real_run([self.local(item) for item in args[4:]], capture_output=True, text=True)
+            result = CompletedProcess(result.args, result.returncode, result.stdout.replace(str(self.home), HOME), result.stderr)
         elif name == "flock":
             result = real_run(args, capture_output=True, text=True, pass_fds=kwargs.get("pass_fds", ()))
         elif name == "orbit-instance-release-routes":
@@ -98,19 +103,23 @@ class CloneFirstDeployTest(unittest.TestCase):
         return result
 
     def answer(self, args, data):
-        """Caddy on the Node: the candidate behind the selected upstream, else the preview site's root."""
+        """Caddy on the Node: the candidate behind the selected upstream, else the Instance's own site."""
         url = args[-1]
-        retries = " 0" if "%{num_retries}" in " ".join(args) else ""
-        if url.startswith("http://10.0.0.8:8080"):
-            return self.candidate["status"] + retries
+        written = args[args.index("-w") + 1] if "-w" in args else "%{http_code}"
+        body = ""
         selected = phase.BASE / "4/selected"
         fence = selected / "00-release-fence.caddy"
-        if fence.exists() and data != "X-Orbit-Release-Verify: " + fence.read_text() + "\n":
-            return "503" + retries
-        if (selected / "upstream.caddy").is_symlink():
-            return "200" + retries
-        # Instance::effectiveRoot() roots the preview at <home>/current/public. A missing root answers 404.
-        return ("200" if Path(self.local(HOME + "/current/public")).is_dir() else "404") + retries
+        if url.startswith("http://10.0.0.8:8080"):
+            status = self.candidate["status"]
+        elif fence.exists() and data != "X-Orbit-Release-Verify: " + fence.read_text() + "\n":
+            status = "503"
+        elif (selected / "upstream.caddy").is_symlink():
+            status = "200"
+        elif self.preview:
+            # A site renders the response it was published with: an undeployed clone's is fixed
+            # (DevelopmentCaddyConfigRenderer), a serving host's comes from its PHP.
+            status, body = self.preview.pop(0) if len(self.preview) > 1 else self.preview[0]
+        return written.replace("%{http_code}", status).replace("%{num_retries}", "0") if not written.startswith("\n") else body + "\n" + status
 
     def release(self, operation=363):
         release = phase.Release(4, self.commit, operation)
@@ -123,7 +132,7 @@ class CloneFirstDeployTest(unittest.TestCase):
                        "capacity_estimate": MagicMock(return_value={"available_bytes": {"ram": 8, "swap": 8, "pool": 8 * 1024**3},
                                                                     "required_bytes": {"ram": 1, "swap": 0, "pool": 1}})}
         # Container work: preparation, the guest build, readiness and unit handover are stand-ins.
-        for method in ("primitive", "sql", "converge_checkout", "prepare_vp", "write_service", "steps", "identity",
+        for method in ("primitive", "sql", "park", "converge_checkout", "prepare_vp", "write_service", "steps", "identity",
                        "stop_work", "restore_work", "check_legacy_quiet", "enable_candidate", "incus"):
             self.stack.enter_context(patch.object(release, method, return_value=None))
         self.stack.enter_context(patch.object(release, "install_units", return_value=[]))
@@ -141,37 +150,116 @@ class CloneFirstDeployTest(unittest.TestCase):
     def test_the_first_deploy_adopts_releases_initial_and_selects_the_clones_commit(self):
         release = self.release()
         self.build_and_ready(release)
+        self.assertTrue(release.state["legacy"]["undeployed"])
         release.switch()
         self.assertTrue(release.state["migration_committed"])
         self.assertEqual(phase.os.readlink(release.root / "live"), release.container(self.commit))
         release.check_selection(self.commit)
         self.assertEqual(self.answer(["curl", "https://" + DOMAIN + "/up"], None), "200")
 
-    def test_a_failed_first_cutover_restores_the_preview_and_leaves_the_next_deploy_possible(self):
+    def test_a_failed_first_cutover_restores_the_unavailable_preview_and_leaves_the_next_deploy_possible(self):
         self.candidate["status"] = "502"
         release = self.release()
         self.build_and_ready(release)
         with self.assertRaisesRegex(phase.Refusal, "restored the previous selection"):
             release.switch()
         self.assertTrue(release.state["reversed"])
-        self.assertEqual(release.state["initial_statuses"], ["404"])
         self.assertFalse((release.root / "live").exists())
         self.assertFalse((phase.BASE / "4/selected/00-release-fence.caddy").exists())
         self.assertFalse((phase.BASE / "legacy-schedules/2/adopted").exists())
-        self.assertEqual(self.answer(["curl", "https://" + DOMAIN + "/up"], None), "404")
-        # A retry builds again from the same untouched checkout.
+        release.execute("release-unused")
+        self.assertTrue(release.execute("readback")["legacy_restored"])
         self.candidate["status"] = "200"
         retry = self.release(367)
         self.plan["operation_id"] = 367
-        self.build_and_ready(retry)
+        # The next deploy's build goes through the dispatcher that refuses when another release owns the Instance.
+        with patch.object(phase.sys, "stdin", io.StringIO(json.dumps(self.plan))):
+            retry.execute("build")
+        retry.persist(ready=True, address="10.0.0.8")
         retry.switch()
         self.assertEqual(phase.os.readlink(retry.root / "live"), retry.container(self.commit))
 
-    def test_a_host_checkout_that_served_must_answer_200_again_after_switch_back(self):
+    def test_an_undeployed_preview_that_answers_an_error_is_not_restored(self):
+        for answer in [("502", ""), ("503", "")]:
+            with self.subTest(answer=answer):
+                release = self.release()
+                release.state = {"routes": self.plan["routes"], "health_path": "/up", "legacy": {**self.legacy, "undeployed": True}}
+                self.preview = [answer]
+                with self.assertRaisesRegex(phase.Refusal, "unavailable response"):
+                    release.legacy_restored()
+
+    def serve_from_current(self, commit_of_current=None):
+        """A host checkout that served: current selects a release, as the retired host deploy left it."""
+        target = "releases/initial"
+        if commit_of_current:
+            other = self.home / "releases/other"
+            real_run(["cp", "-a", str(self.home / "releases/initial"), str(other)], check=True)
+            (other / "public/index.php").write_text("<?php echo 'b';\n")
+            git("commit", "-q", "-am", "b", cwd=other)
+            target = "releases/other"
+        (self.home / "current").symlink_to(target)
+        return git("rev-parse", "HEAD", cwd=self.home / "current")
+
+    def test_a_serving_host_takes_its_commit_from_current_not_from_the_record(self):
+        served = self.serve_from_current(commit_of_current=True)
+        self.assertNotEqual(served, self.commit)
         release = self.release()
-        release.state = {"routes": self.plan["routes"], "health_path": "/up", "initial_statuses": ["200"]}
+        with self.assertRaisesRegex(phase.Refusal, "physical legacy checkout differs"):
+            release.build(self.plan)
+        self.assertFalse(release.state.get("built"))
+
+    def test_a_serving_host_502_before_and_after_never_counts_as_restored(self):
+        self.serve_from_current()
+        self.preview = [("502", "")]
+        release = self.release()
+        release.state = {"routes": self.plan["routes"], "health_path": "/up", "legacy": {**self.legacy, "undeployed": False}}
         with self.assertRaisesRegex(phase.Refusal, "health check failed"):
             release.legacy_restored()
+
+    def test_a_serving_host_with_a_transient_502_recovers_once_it_answers_200(self):
+        self.serve_from_current()
+        self.preview = [("502", "")]
+        self.candidate["status"] = "502"
+        release = self.release()
+        self.build_and_ready(release)
+        # The host answers 502 before the cutover and 200 from the fence on.
+        self.assertEqual(self.answer(["curl", "https://" + DOMAIN + "/up"], None), "502")
+        fence = release.fence
+        def recovering(enabled):
+            self.preview = [("200", "")]
+            fence(enabled)
+        self.stack.enter_context(patch.object(release, "fence", side_effect=recovering))
+        self.assertFalse(release.state["legacy"]["undeployed"])
+        with self.assertRaisesRegex(phase.Refusal, "restored the previous selection"):
+            release.switch()
+        self.assertFalse((phase.BASE / "legacy-schedules/2/adopted").exists())
+        release.execute("release-unused")
+        self.assertTrue(release.execute("readback")["legacy_restored"])
+
+    def test_a_release_directory_that_links_outside_the_home_is_refused_before_git_or_du_read_it(self):
+        outside = self.home.parent / "outside"
+        (self.home / "releases/initial").rename(outside)
+        (self.home / "releases/initial").symlink_to(outside)
+        release = self.release()
+        with self.assertRaisesRegex(phase.Refusal, "not a directory inside the home's releases"):
+            release.build(self.plan)
+        self.assertEqual([argv[0] for argv in self.account if argv[0] in ("git", "du")], [])
+        # A parent component that links outside is refused the same way.
+        (self.home / "releases/initial").unlink()
+        (self.home / "releases").rename(self.home.parent / "releases-outside")
+        (self.home / "releases").symlink_to(self.home.parent / "releases-outside")
+        (self.home.parent / "releases-outside/initial").symlink_to(outside)
+        with self.assertRaisesRegex(phase.Refusal, "not a directory inside the home's releases"):
+            self.release(364).build({**self.plan, "operation_id": 364})
+
+    def test_a_preparation_failure_still_proves_the_clone_is_undeployed(self):
+        release = self.release()
+        with patch.object(release, "converge_checkout", side_effect=phase.Refusal("deployment.step_failed: prepare")), \
+                self.assertRaisesRegex(phase.Refusal, "prepare"):
+            release.build(self.plan)
+        release.execute("release-unused")
+        receipt = release.execute("readback")
+        self.assertEqual((receipt["legacy_restored"], receipt["legacy_commit"]), (True, self.commit))
 
     def resolve(self, value):
         def lookup(match):
@@ -183,7 +271,7 @@ class CloneFirstDeployTest(unittest.TestCase):
         self.assertNotIn("${{", resolved, value)
         return resolved
 
-    def test_the_clone_leaves_no_preview_root_so_an_undeployed_preview_serves_no_file(self):
+    def test_the_clone_leaves_no_current_so_its_first_deploy_finds_an_undeployed_clone(self):
         """Run the clone source's idempotent home writes after its checkout, as its account in the home."""
         workflow = yaml.safe_load((SWAMP / "workflows/workflow-instance-clone-source.yaml").read_text())
         reviewed = json.loads((SWAMP / "tests/writes-reviewed.json").read_text())["steps"]["instance-clone-source"]
@@ -200,7 +288,6 @@ class CloneFirstDeployTest(unittest.TestCase):
             ran.append(step["name"])
         self.assertEqual(ran, ["source-environment-link"])
         self.assertEqual(sorted(path.name for path in self.home.iterdir()), [".env", "releases"])
-        self.assertEqual(self.answer(["curl", "https://" + DOMAIN + "/index.php"], None), "404")
 
 
 if __name__ == "__main__":
