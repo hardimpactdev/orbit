@@ -140,9 +140,6 @@ actions! {
     ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
     /// Drop a stopped or replaced Instance's prepared state.
     Discard = "discard", Power, Instance;
-    /// Place a VPN Node's private DNS records and catalog, then restart dnsmasq and the listener (ADR 0271). Its target
-    /// is the Node, so the Node's DNS publications run one at a time.
-    DnsPublishRecords = "dns.publish_records", Dns, Node, fenced;
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
@@ -238,12 +235,6 @@ actions! {
     ProcessRestart = "process.restart", Process, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
-    /// Place one Node's part of a Route: access, environment, PHP-FPM pools, certificates and the Caddyfile (ADR 0271).
-    /// Its target is the Node, so the Node's Route publications run one at a time.
-    RoutePublishSite = "route.publish_site", Route, Node, fenced;
-    /// Withdraw one Node's part of a Route: pools and Caddyfile without it, its leaf folders removed, read back from Caddy
-    /// (ADR 0271). Its target is the Node, so it runs one at a time with the Node's Route publications.
-    RouteWithdrawSite = "route.withdraw_site", Route, Node, fenced;
     /// Enable and start a Schedule's own Node timer and read it back (ADR 0271). Its target is the Node's part for that
     /// Schedule (`<node>:schedule-<uuid>`).
     ScheduleEnsureTimer = "schedule.ensure_timer", Process, Node, fenced;
@@ -397,9 +388,7 @@ mod tests {
         assert_eq!("sleep".parse::<Action>(), Ok(Action::Sleep));
         assert_eq!("wake".parse::<Action>(), Ok(Action::Wake));
         assert_eq!(Action::Wake.family(), Family::Power);
-        assert_eq!("dns.publish_records".parse(), Ok(Action::DnsPublishRecords));
-        assert_eq!(Action::DnsPublishRecords.family(), Family::Dns);
-        assert!(Enabled::parse("dns\n").expect("valid file").allows(Action::DnsPublishRecords));
+        assert!("dns.publish_records".parse::<Action>().is_err(), "a deleted action no longer parses");
         assert_eq!("instance.clone".parse(), Ok(Action::InstanceClone));
         assert!(Enabled::parse("instance\n").expect("valid file").allows(Action::InstanceClone));
         assert_eq!("process.ensure_state".parse(), Ok(Action::ProcessEnsureState));

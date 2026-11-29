@@ -82,7 +82,7 @@ final class FencedRouteDefinition implements EngineDefinition
 
     public function steps(Operation $operation): array
     {
-        return [new StepSpec('csr-0', $this->a, 'tls.ensure_csr', (string) $this->a), new StepSpec('site-b', $this->b, 'route.publish_site', (string) $this->b),
+        return [new StepSpec('csr-0', $this->a, 'tls.ensure_csr', (string) $this->a), new StepSpec('site-b', $this->b, 'config.apply', (string) $this->b),
             new StepSpec('cutover', 0, 'route.cutover', 'gateway', ['csr-0', 'site-b'], resendMs: 60_000)];
     }
 
@@ -143,7 +143,7 @@ it('takes a fenced step\'s output and applied receipts, also when the journal re
     ($this->start)();
     ($this->receipt)($this->a, 'csr-0', ['status' => 'refused', 'reason' => 'replayed_nonce',
         'first' => ['operation' => $this->operation->id.':csr-0', 'status' => 'output', 'stdout' => 'CSR', 'action' => 'tls.ensure_csr', 'target' => (string) $this->a->id]]);
-    ($this->receipt)($this->b, 'site-b', ['status' => 'applied', 'changes' => 2, 'action' => 'route.publish_site', 'target' => (string) $this->b->id]);
+    ($this->receipt)($this->b, 'site-b', ['status' => 'applied', 'changes' => 2, 'action' => 'config.apply', 'target' => (string) $this->b->id]);
 
     expect(($this->step)('csr-0')->status)->toBe('done')->and(($this->step)('csr-0')->output)->toBe('CSR')
         ->and(($this->step)('site-b')->output)->toBe('2')
@@ -164,7 +164,7 @@ it('keeps the fence after one Node fails while another Node\'s published order h
     expect(FencedRouteDefinition::$finished)->toBeNull()
         ->and($this->operation->refresh()->state['engine']['finished_ms'])->toBeNull();
 
-    ($this->receipt)($this->b, 'site-b', ['status' => 'applied', 'changes' => 1, 'action' => 'route.publish_site', 'target' => (string) $this->b->id]);
+    ($this->receipt)($this->b, 'site-b', ['status' => 'applied', 'changes' => 1, 'action' => 'config.apply', 'target' => (string) $this->b->id]);
     expect(FencedRouteDefinition::$finished)->toBe('csr-0');
 });
 

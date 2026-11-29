@@ -35,7 +35,7 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | `ensure-0` on the rule's Node | `ufw.ensure_rule` |
 | `route.create` | `csr-<i>`, `sign-<i>`, `site-<node>-<part>`, `dns-<i>-read-<file>`, `dns-<i>`, `probe-<i>` | `tls.ensure_csr` (with `tls.csr_input`), `file.read`, `dotenv.ensure`, `file.ensure`, `config.apply`, `systemd.unit.ensure`, `ca.trust.ensure` |
 | `route.destroy` | `dnsread-<i>-<file>`, `dnsunlink-<i>-<file>`, `dns-<i>`, `grace`, `caddyread-<node>`, `account-<node>`, `poolread-<node>-<k>`, `guard-<node>`, `caddyunlink-<node>`, `withdraw-<node>`, `poll-<node>`, `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`, `sibling-<node>` | `file.read`, `account.read`, `file.ensure`, `config.apply`, `http.probe` |
-| `route.update` | `current`, `csr-<i>`, `sign-<i>`, `site-<node>`, `probe-<i>`, `dns-<i>`, `cutover`, `grace`, `final-<node>`, `withdraw-<node>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `route.publish_site`, `dns.publish_records` (with `dns.guarded_records`), `route.withdraw_site` |
+| `route.update` | `current`, `site-<node>-<check>`, `lasting-<node>-<check>`, `csr-<i>`, `sign-<i>`, `site-<node>-<part>`, `probe-<i>`, `dnsread-<i>-<file>`, `dnsguard-<i>`, `dnsunlink-<i>-<file>`, `dns-<i>`, `cutover`, `grace`, `final-<node>-<part>`, `withdraw-<node>-<part>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `account.read`, `file.read`, `file.ensure`, `ca.trust.ensure`, `config.apply`, `systemd.unit.ensure`, `http.probe` |
 | `instance.create` | `clone`, `fetch`, `copy_volume`, `prepare`, `start`, `club_key`, `checkout`, `spare`, `t3`, `stop` | `instance.clone`, `instance.fetch_branch`, `instance.copy_volume`, `instance.prepare`, `instance.start`, `instance.club_key`, `instance.checkout`, `instance.spare_volume`, `instance.t3`, `instance.stop` |
 | `instance.destroy` | route.destroy's Route steps without `grace` (a clone with Routes), `release`, `remove` | `file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read`, `instance.destroy` |
 | `process.start`, `process.stop` | `converge` on the Process's Node | `systemd.unit.ensure` (strict, with `systemd.unit.strict` and `systemd.unit.strict_parity`) for a unit; `process.ensure_state` for a container |
@@ -133,24 +133,29 @@ These removals stay on Swamp: `--offline`, a replacement Route, a public Route, 
 
 ### route.update
 
-`RouteUpdateEngineFlow` runs a `--domain` change of a private Route from the admitted `route_update` plan (docs/cli/route/engine/update.mmd). Its steps run in this order:
+`RouteUpdateEngineFlow` runs a `--domain` change of a private Route from the admitted `route_update` plan (docs/cli/route/engine/update.mmd). It composes host catalogue primitives and reuses `route.create`'s checks, site parts and file rules ([route.create](#routecreate)). Its steps run in this order:
 
 | Step | Work |
 | --- | --- |
 | `current` | Under the Node hold, before any other step: the stored Caddyfiles still equal what the catalog renders now |
+| `site-<node>-<check>`, `lasting-<node>-<check>` | `route.create`'s account and trust checks for each phase, before the first request; a root rotation refuses `route.trust_rotation` |
 | `csr-<i>`, `sign-<i>` | The leaves, as for `route.create` |
-| `site-<node>` | `route.publish_site` with the early leaves and a Caddyfile that serves the old and the new name side by side |
+| `site-<node>-<part>` | `route.create`'s site parts with the early leaves, and a Caddyfile that serves the old and the new name side by side |
 | `probe-<i>` | The TLS handshake with each serving Node under the new name |
-| `dns-<i>` | The guarded `dns.publish_records` on each VPN Node |
+| `dnsread-<i>-<file>`, `dnsguard-<i>`, `dnsunlink-<i>-<file>`, `dns-<i>` | `route.destroy`'s composition on each VPN Node: both files read, both guarded by the Gateway before either changes, a link removed, one `config.apply` |
 | `cutover` | A Gateway transaction that marks the replacement `active` and the old Route `retiring`; its `done` row is the acknowledgement |
 | `grace` | A [wait](#waits) that ends 31 s after the latest stored DNS receipt; a resend or retry never shortens it |
-| `final-<node>` | `route.publish_site` with the lasting Caddyfile and the late leaves, validated and read back |
-| `withdraw-<node>` | `route.withdraw_site` for the old name and its staging leaves, over the lasting Caddyfile |
+| `final-<node>-<part>` | The same site parts with the lasting Caddyfile and the late leaves |
+| `withdraw-<node>-<part>` | The lasting Caddyfile through `config.apply` under its own digest, each old leaf's folders removed with `file.ensure`, and `http.probe` on Caddy's admin API until the old name is gone |
 | `sibling-<node>` | Another site the Node serves, of any Route kind, still answers over TLS; a Node that serves none passes, one without an address fails |
 
-The lasting Caddyfile is both the rendered-from and the desired file of `withdraw-<node>`, so a sibling change since then refuses `owned_revision_conflict`. The action reloads Caddy and reads back that the old name is gone.
+The lasting Caddyfile is both the rendered-from and the desired file of `withdraw-<node>-caddy`, so a sibling change since then refuses `owned_revision_conflict`; otherwise it writes nothing and reloads Caddy. The leaf folders go after that reload, in the home the `lasting` account check read, and `withdraw-<node>-check` reads the admin API for 5 s at most.
 
-A failure after the committed cutover is labelled `Withdraw the old site` or `Wait the DNS grace`, so `NativeRouteUpdateProjection` keeps the replacement authoritative and the old Route `retiring`; it never demotes it. A retry of the same Route and replacement is forward only: when the chain's earlier engine Operation committed the cutover, the retry runs only `current`, `grace`, `final-<node>`, `withdraw-<node>` and `sibling-<node>`, from that Operation's stored plan, signed leaves and DNS receipt times.
+The DNS steps come from the withdrawal composition route.destroy and instance.destroy share (`RouteWithdrawalSteps`, over a DNS-only `RouteWithdrawal`), with route.update's guard of both files before either changes (`RouteWithdrawalSteps::dnsGuard`). Each file's guard is what admission captured (`route_update.dns_guards`, RouteFileGuards): the records' bytes, and the catalog as rendered, in the canonical serialization, or as Swamp's withdrawal writes the render (`{}` for an empty map). A file that already holds the desired bytes passes too, and a catalog in the desired state's canonical bytes, which Swamp's catalog writers now produce, is kept as it is.
+
+The `dnsguard-<i>` step checks both reads before either file changes: a changed answer, or anything but a plain file or a link at either path, refuses `owned_revision_conflict` and leaves both files as they were. A link is removed without following it, and its file is written without a guard. Every failure records main's code for its chart step (`NativeRouteUpdateProjection`), a guard refusal included.
+
+A failure after the committed cutover is labelled `Withdraw the old site` or `Wait the DNS grace`, so `NativeRouteUpdateProjection` keeps the replacement authoritative and the old Route `retiring`; it never demotes it. A retry of the same Route and replacement is forward only: when the chain's earlier engine Operation committed the cutover, the retry runs only `current`, the `lasting` checks, `grace`, `final-<node>-<part>`, `withdraw-<node>-<part>` and `sibling-<node>`, from that Operation's stored plan, signed leaves and DNS receipt times.
 
 One chain never mixes engines: a retry of an update that was bound to Swamp, or whose Swamp start was uncertain or timed out unbound, stays on Swamp, and `StartSwampRun` refuses a Swamp start of an engine-started chain with `route.update_engine_chain`. A retry resumes from the attempt that committed the cutover, past any later attempt. Under the Node hold, it refuses with `route.publication_stale` when the Caddyfile the catalog renders for that Node differs from the stored lasting one, because a sibling Route changed there.
 
@@ -160,15 +165,21 @@ Both checks are the `current` step, which every other step waits for. It renders
 
 The Operation then fails with that code and frees its lock and Nodes, on a first attempt and on a retry after the cutover alike. No Route projection runs, so neither Route changes.
 
+An update bound before route.update composed host primitives may still hold `site-<node>`, `dns-<i>`, `final-<node>` or `withdraw-<node>` steps on `route.publish_site`, `dns.publish_records` or `route.withdraw_site`, actions this release deletes from the executor. While such a step is pending or sent, the engine fails it with its chart step's code (`route.publish_failed`, `private_dns.publication_failed`, `route.withdraw_failed`) before it is signed or sent, as instance.destroy fails its old-shape steps (`Engine::retire`); a step that already ended keeps its outcome.
+
 The update is receipt-bound, as `instance.destroy` is. In one transaction the Gateway binds the steps and takes the Route's Operation lock. Neither a failure nor a cancel ends the run while an order it may have published has no terminal receipt; it sends no new order meanwhile. A Gateway step whose worker was lost after it was marked sent runs again at its next deadline or nudge.
 
 An engine-run `route.update` and any other Route write never queue behind each other: whichever is second is refused with `route.publication_held` when both write one Node (a serving or edge Node, a Node the old site leaves, or a VPN Node; `RouteWriteNodes`). The engine start checks in its bind transaction; any other Route write checks right after its record exists, before it holds or dispatches. Swamp writes among themselves keep their publication holds and queue as before.
+
+The bind reads each write's Nodes from its `write_nodes` column, which every save fills from the input, and filters kind and state in SQL, so it reads no Operation input while it holds the write lock. An update that resumes a committed cutover writes, fences and holds the cutover owner's Nodes alone (`write_nodes` and `RoutePublicationHolds`), so a Node only on its own plan blocks no other write.
 
 A timed-out write whose run is not proven stopped counts as writing until it settles. The Route writers whose Nodes are known only at their step (`node.role_relocate`, `instance.register`, `cluster.router_set`, `cluster.router_unset`) and an engine-run update refuse each other fleet-wide.
 
 The Operation lock names the old Route, so `route:destroy` of the replacement refuses with `operation.target_busy` while the update is open.
 
-A public Route, a publication or web root change, the Ingress edge, a LAN rule and every URL write (`APP_URL` lines and whole `.env` files) stay on Swamp. An update that moves private DNS records the VPN Node's records and catalog digests at admission and needs `dns.guarded_records` there; a VPN Node without that feature, or a Node that does not report `route.withdraw_site`, keeps the whole update on Swamp.
+A public Route, a publication or web root change, the Ingress edge, a LAN rule and every URL write (`APP_URL` lines and whole `.env` files) stay on Swamp. An update that moves private DNS records the VPN Node's records and catalog digests at admission; a VPN Node without them keeps the whole update on Swamp.
+
+The engine admits an update only through `route.create`'s gate (`RouteEngineFlow::admitNodes`), over every Node it reads or writes; those Nodes also need `http.probe`. Caddy access rows, a Node that is not an app-dev Node, a DNS Node without the vpn role, a target outside development, a production placement or `production_control` keep it on Swamp. The publication hold covers the same Nodes.
 
 ### instance.create
 

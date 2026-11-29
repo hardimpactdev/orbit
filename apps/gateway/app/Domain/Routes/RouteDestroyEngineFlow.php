@@ -37,9 +37,6 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
 {
     public const string Kind = 'route.destroy';
 
-    /** The input a VPN Node must take for instance.destroy's Route steps: per-file digests of what the Gateway rendered from. */
-    public const string GuardedDns = 'dns.guarded_records';
-
     /** The executor's code for a pool that failed its test or reload, which the Swamp chart's pool step reports. */
     public const string PoolFailed = 'route.pool_failed';
 

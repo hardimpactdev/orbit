@@ -21,7 +21,6 @@ orbit-executor-core = { path = "../executor-core" }
 orbit-executor-power = { path = "../power" }
 orbit-executor-firewall = { path = "../firewall" }
 orbit-executor-route = { path = "../route" }
-orbit-executor-dns = { path = "../dns" }
 orbit-executor-instance = { path = "../instance" }
 orbit-executor-process = { path = "../process" }
 orbit-executor-host = { path = "../host" }

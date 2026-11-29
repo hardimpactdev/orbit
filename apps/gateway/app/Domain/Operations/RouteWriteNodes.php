@@ -28,6 +28,10 @@ final readonly class RouteWriteNodes
     /** Plan lists that name Nodes whose files a step writes (NativeRouteUpdatePlan, NativeRouteTargetPlan, route removal). */
     private const array NodeLists = ['site_nodes', 'edge_nodes', 'retire_nodes', 'dns_node_ids'];
 
+    /** What the bind reads of another Operation: never its input. */
+    private const array Columns = ['id', 'kind', 'target_type', 'target_id', 'status', 'error_code', 'finished_at', 'lock_key', 'state', 'write_nodes',
+        'input->route_update->result_route_id as result_route_id'];
+
     /**
      * Every Node the write's plans change: serving publications, each phase's site Nodes, the edge and retired Nodes, and the VPN
      * Nodes whose DNS records and catalog it writes.
@@ -59,7 +63,7 @@ final readonly class RouteWriteNodes
         if ($nodes === [] && ! $late) {
             return;
         }
-        $engine = Operation::query()->whereIn('kind', [RouteUpdateEngineFlow::Kind, RouteDestroyEngineFlow::Kind])->whereKeyNot($operation->id)
+        $engine = Operation::query()->select(self::Columns)->whereIn('kind', [RouteUpdateEngineFlow::Kind, RouteDestroyEngineFlow::Kind])->whereKeyNot($operation->id)
             ->whereNotIn('status', OperationStatus::terminalValues())->get()
             ->first(static fn (Operation $open): bool => Engine::owns($open) && ($late || array_intersect($nodes, self::written($open)) !== []));
         if ($engine === null) {
@@ -82,27 +86,45 @@ final readonly class RouteWriteNodes
     {
         $held = DB::table('route_publication_holds')->whereIn('node_id', $nodes)->where('operation_id', '!=', $operation->id)->exists()
             || DB::table('route_withdrawal_holds')->whereIn('node_id', $nodes)->where('operation_id', '!=', $operation->id)->exists();
-        // A timed-out write whose run is not proven stopped still writes its Nodes until it settles (RoutePublicationHolds::keepsNodes).
-        $other = $held ? null : Operation::query()->whereKeyNot($operation->id)
-            ->where(static fn ($query) => $query->whereNotIn('status', OperationStatus::terminalValues())
-                ->orWhere(static fn ($expired) => $expired->where('status', OperationStatus::Failed->value)->where('error_code', 'operation.timed_out')))
-            ->get()
-            ->first(static fn (Operation $open): bool => RoutePublicationHolds::tracks($open->kind)
-                && (! $open->status->terminal() || RoutePublicationHolds::keepsNodes($open))
-                && (in_array($open->kind, self::LateKinds, true) || array_intersect($nodes, self::written($open)) !== []));
+        $other = $held ? null : self::writerBeside($operation, $nodes);
         if ($held || $other !== null) {
             throw new ResourceOperationException('route.publication_held', 'Another Route write writes a Node of this update.', 409,
                 details: $other === null ? [] : ['operation_id' => $other->id]);
         }
     }
 
-    /** @return list<int> */
-    private static function written(Operation $operation): array
+    /**
+     * The first other Route write that writes one of `$nodes`: open, or timed out while its run is not proven stopped (it still
+     * writes its Nodes until it settles, RoutePublicationHolds::keepsNodes). Kind and state are filtered in SQL, and each write's
+     * Nodes come from `write_nodes`, so the bind transaction reads no Operation input.
+     *
+     * @param  list<int>  $nodes
+     */
+    private static function writerBeside(Operation $operation, array $nodes): ?Operation
     {
-        $nodes = self::of($operation->input ?? []);
-        $resumed = $operation->kind === RouteUpdateEngineFlow::Kind ? RouteUpdateEngineFlow::cutoverOwner($operation) : null;
+        return Operation::query()->select(self::Columns)->whereKeyNot($operation->id)->whereIn('kind', RoutePublicationHolds::trackedKinds())
+            ->where(static fn ($query) => $query->whereNotIn('status', OperationStatus::terminalValues())
+                ->orWhere(static fn ($expired) => RoutePublicationHolds::mayKeepNodes($expired)))
+            ->orderBy('id')->get()
+            ->first(static fn (Operation $open): bool => (! $open->status->terminal() || RoutePublicationHolds::keepsNodes($open))
+                && (in_array($open->kind, self::LateKinds, true) || array_intersect($nodes, self::written($open)) !== []));
+    }
 
-        return $resumed === null ? $nodes : self::of([$nodes, $resumed->input ?? []]);
+    /**
+     * The Nodes an Operation writes, from `write_nodes` alone. A Route update that resumes a committed cutover runs only the
+     * cutover owner's plan (RouteUpdateEngineFlow::cutoverOwner), so its Nodes are the owner's alone: a Node only on this attempt's
+     * plan is never written and fences no other Route write.
+     *
+     * @return list<int>
+     */
+    public static function written(Operation $operation): array
+    {
+        $owner = $operation->kind === RouteUpdateEngineFlow::Kind ? RouteUpdateEngineFlow::cutoverOwner($operation, self::Columns) : null;
+        $nodes = ($owner ?? $operation)->write_nodes ?? [];
+        $nodes = array_values(array_unique($nodes));
+        sort($nodes);
+
+        return $nodes;
     }
 
     /** @param array<int, int> $nodes */
