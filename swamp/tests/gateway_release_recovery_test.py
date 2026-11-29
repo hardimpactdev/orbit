@@ -87,10 +87,6 @@ def stub(name, args):
             print('{"generations":[]}' if "gateway:release:cleanup" in command else (state / "receipt").read_text())
         else:
             return subprocess.call(command)
-    elif name == "journalctl":
-        unit = args[args.index("-u") + 1]
-        if (state / f"{machine}-{unit}.ready").exists():
-            print("orbit:engine-consume: consuming receipts and engine events")
     elif name == "orbit-gateway-environment":
         assert action == "refresh"
     elif name == "orbit-gateway-site":
@@ -157,6 +153,8 @@ def stub(name, args):
             return 0 if active.exists() or (state / f"{machine}-{unit}.unit").exists() else 1
         elif action == "show" and "LoadState" in args:
             print("loaded" if active.exists() or (state / f"{machine}-{unit}.unit").exists() else "not-found")
+        elif action == "show" and "NRestarts" in args:
+            print("3" if (state / f"crashloop-{machine}").exists() else "0")
         elif action == "show" and "MainPID" in args:
             pid = state / f"{machine}-{unit}.pid"
             if (state / f"crashloop-{machine}").exists():
@@ -168,6 +166,9 @@ def stub(name, args):
             if machine == candidate and unit == HORIZON and (state / "broken-horizon").exists():
                 return 1
             if machine == candidate and (state / f"broken-start-{unit}").exists():
+                return 1
+            if unit == "orbit-gateway-engine.service" and machine == candidate and not (state / f"{machine}-{unit}.ready").exists():
+                # A notify unit's start fails when the consumer never reports ready.
                 return 1
             active.touch()
             event(f"start {machine} {unit}")
@@ -357,7 +358,7 @@ class GatewayReleaseFixture(unittest.TestCase):
         self.env.pop("ORBIT_GATEWAY_RELEASE_LOCK_HELD", None)
         self.env.pop("ORBIT_RELEASE_BASE", None)
 
-        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install", "journalctl"):
+        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install"):
             self.make_stub(self.stubs / name)
         for name in ("orbit-gateway-site", "orbit-gateway-unit", "orbit-gateway-environment"):
             self.make_stub(self.libexec / name)

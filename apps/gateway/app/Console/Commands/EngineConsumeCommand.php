@@ -8,6 +8,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\NodeBusAccess;
 use App\Infrastructure\Engine\EngineBus;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Process;
 
 /**
  * The state machine's one long-running process (ADR 0271): it applies receipts, start events and deadlines as JetStream
@@ -24,6 +25,10 @@ final class EngineConsumeCommand extends Command
     {
         $bus->setup();
         $this->line('orbit:engine-consume: consuming receipts and engine events');
+        // In a release container systemd waits for this before a start succeeds; the release handover relies on it.
+        if (is_string(getenv('NOTIFY_SOCKET'))) {
+            Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
+        }
         $bus->consume(
             static fn (array $receipt) => $engine->onReceipt($receipt),
             static fn (string $subject, array $event) => $engine->onEvent($subject, $event),

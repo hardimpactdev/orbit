@@ -4,7 +4,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# The consumer reports ready after its bus setup, so a start succeeds only once it consumes.
+Type=notify
+NotifyAccess=all
+TimeoutStartSec=60
 User=orbit
 WorkingDirectory=/home/orbit/orbit/apps/gateway
 Environment=ORBIT_HOME=/home/orbit/.orbit

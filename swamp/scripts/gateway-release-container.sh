@@ -398,24 +398,21 @@ stop_engine() {
     fail "cannot confirm that the engine consumer stopped on $1; it keeps the handover open"
   [[ $state == inactive || $state == failed ]] || fail "the engine consumer on $1 is still $state"
 }
-# The candidate's consumer is ready once it logs that it consumes, keeps that process for two seconds, and that process
-# runs from a checkout whose REVISION is the released commit.
+# The candidate's consumer is ready once its start succeeded, which waits for the consumer's own ready notice after its
+# bus setup, and the process that sent it still runs, unrestarted, from a checkout whose REVISION is the released commit.
 start_engine() {
   local revision
   enter "$candidate" systemctl enable --now -- "$engine" </dev/null >&2 || return 1
   # The child shell expands this program.
   # shellcheck disable=SC2016
   revision=$(enter "$candidate" /bin/sh -ec '
-    i=0
-    while :; do
-      pid=$(systemctl show -p MainPID --value "$1")
-      if [ "$pid" -gt 0 ] && journalctl -u "$1" "_PID=$pid" -o cat --no-pager | grep -qxF "$2"; then break; fi
-      i=$((i + 1)); [ "$i" -lt 30 ] || exit 1
-      sleep 1
-    done
-    sleep 2
-    [ "$(systemctl show -p MainPID --value "$1")" = "$pid" ] && systemctl is-active --quiet "$1"
-    cat "/proc/$pid/cwd/../../REVISION"' engine "$engine" 'orbit:engine-consume: consuming receipts and engine events' </dev/null) || return 1
+    pid=$(systemctl show -p MainPID --value "$1")
+    test "$pid" -gt 0
+    test "$(systemctl show -p NRestarts --value "$1")" = 0
+    revision=$(cat "/proc/$pid/cwd/../../REVISION")
+    test "$(systemctl show -p MainPID --value "$1")" = "$pid"
+    systemctl is-active --quiet "$1"
+    echo "$revision"' engine "$engine" </dev/null) || return 1
   [[ $revision == "$sha" ]]
 }
 # Stop-then-start: the recorded owner stops, confirmed, before the candidate starts. A candidate that does not come up
@@ -428,8 +425,9 @@ hand_engine() {
   stop_engine "$owner"
   if start_engine; then return 0; fi
   stop_engine "$candidate"
-  run_on "$owner" systemctl enable --now -- "$engine" </dev/null >&2 && run_on "$owner" systemctl is-active --quiet -- "$engine" </dev/null ||
+  if ! run_on "$owner" systemctl enable --now -- "$engine" </dev/null >&2 || ! run_on "$owner" systemctl is-active --quiet -- "$engine" </dev/null; then
     fail "the engine consumer did not start in $candidate, nor again on $owner: no consumer runs"
+  fi
   fail "the engine consumer did not start at $sha in $candidate; $owner consumes again. Fix the cause and run --recover, or deploy a corrective commit"
 }
 # The handover marker sits in the state directory that every release container mounts. It names this operation and
