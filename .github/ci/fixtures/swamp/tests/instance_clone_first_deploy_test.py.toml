@@ -1,0 +1,13 @@
+file = "swamp/tests/instance_clone_first_deploy_test.py"
+cost = 1
+inputs = [
+  "swamp/workflows/workflow-instance-clone-source.yaml",
+  "swamp/workflows/workflow-instance-clone-check.yaml",
+  "swamp/ansible/files/instance-release-phase.py",
+  "swamp/tests/writes-reviewed.json",
+]
+cases = [
+  "test_the_first_deploy_reads_the_clones_commit_and_preview_root_from_current",
+  "test_a_retry_keeps_the_link_and_a_foreign_current_fails_the_step",
+  "test_the_clone_check_reads_the_commit_that_current_serves",
+]
