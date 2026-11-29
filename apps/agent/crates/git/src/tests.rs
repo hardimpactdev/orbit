@@ -5139,7 +5139,9 @@ fn counts_only_reads_what_the_listing_refuses_as_main_sync_counts_it() {
             read::embedded(&read) < 1024,
             "{case}: bounded, nothing listed: {read}"
         );
-        let keys: Vec<&String> = read.as_object().expect("object").keys().collect();
+        // Sorted, so the check holds with and without serde_json's `preserve_order`.
+        let mut keys: Vec<&String> = read.as_object().expect("object").keys().collect();
+        keys.sort();
         assert_eq!(
             keys,
             [
@@ -5259,7 +5261,10 @@ fn without_counts_only_the_answer_is_unchanged() {
     let off =
         worktree_read(&s.system, &json!({"worktree": tree, "counts_only": false})).expect("read");
     assert_eq!(serde_json::to_string(&off).expect("json"), plain);
-    assert!(plain.contains(r#""heads":{"refs/heads/main""#), "{plain}");
+    // Both texts come from the same struct serialization, whose field order serde_json's `preserve_order` does not change; the
+    // listing is checked as a value.
+    let value: serde_json::Value = serde_json::from_str(&plain).expect("json");
+    assert!(value["heads"]["refs/heads/main"].is_string(), "{plain}");
 }
 
 #[test]
