@@ -1,0 +1,53 @@
+"""The route lane's Node scripts work on the Caddyfile's own bytes: `GROUPS` hashes each block of a scope with its trailing spaces and
+last newline, and `PARTIAL` edits only the departing site's block inside a clone's shared `app-instance-<id>` group."""
+import ast
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+GUEST = Path(__file__).resolve().parents[4] / 'tools' / 'swamp-proof-guest'
+
+HEADER = '# Managed by Orbit: Node Caddy build\n{\n}\n'
+MAIN = '# orbit: app-dev app-instance-7\nclone.orbit {\n}\n'
+WEB_ROOT = '# orbit: app-dev app-instance-7\ntests.clone.orbit {\n\troot * /srv/workspace/tests\n}\n'
+MERGED = '# orbit: app-dev app-instance-8\nmerged.orbit {\n}\n'
+
+
+def script(name):
+    tree = ast.parse((GUEST / 'route_lifecycle.py').read_text())
+    return next(node.value.value for node in tree.body if isinstance(node, ast.Assign) and node.targets[0].id == name)
+
+
+class RouteGuestScriptsTest(unittest.TestCase):
+    def run_on(self, name, content, *args):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'Caddyfile'
+            path.write_bytes(content.encode())
+            answer = subprocess.run([sys.executable, '-I', '-c', script(name), str(path), *args], capture_output=True, text=True, check=False)
+            return answer, path.read_bytes().decode()
+
+    def test_groups_sees_a_trailing_space_and_a_missing_last_newline(self):
+        file = HEADER + '\n' + MAIN + '\n' + MERGED
+        hashes = [json.loads(self.run_on('GROUPS', text, 'app-instance-8')[0].stdout)
+                  for text in (file, file + '\n\n', file[:-1], file.replace('{\n}\n', '{\n} \n'))]
+
+        self.assertEqual(len(hashes[0]), 1)
+        # Blank lines after the last block separate it from a next one; its own bytes are the same.
+        self.assertEqual(hashes[1], hashes[0])
+        self.assertNotEqual(hashes[2], hashes[0])
+        self.assertNotEqual(hashes[3], hashes[0])
+
+    def test_partial_edits_only_the_departing_sites_block_in_a_shared_group(self):
+        file = HEADER + '\n' + MAIN + '\n' + WEB_ROOT + '\n' + MERGED
+        answer, edited = self.run_on('PARTIAL', file, 'tests.clone.orbit')
+
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        self.assertEqual(edited, file.replace('tests.clone.orbit {\n', 'tests.clone.orbit {\n\t# proof: a change the Gateway did not render\n'))
+        self.assertNotEqual(self.run_on('PARTIAL', file, 'absent.orbit')[0].returncode, 0)
+
+
+if __name__ == '__main__':
+    unittest.main()
