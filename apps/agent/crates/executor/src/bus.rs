@@ -266,6 +266,14 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
         features.push("docker.container.parity");
     }
+    // `git.history.read` takes the queries `ref` and `common_paths`.
+    if settings.enabled.allows(orbit_executor_core::action::Action::GitHistoryRead) {
+        features.extend(["git.history.ref", "git.history.common_paths"]);
+    }
+    // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
+    if settings.enabled.allows(orbit_executor_core::action::Action::GitFetch) {
+        features.push("git.fetch.objects_only");
+    }
     serde_json::json!({
         "actions": actions,
         "node_targets": node_targets,
@@ -635,5 +643,27 @@ mod tests {
         assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
         assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity"]));
+    }
+
+    #[test]
+    fn capability_report_lists_the_history_queries_and_objects_only_fetch_with_the_git_family() {
+        use orbit_executor_core::action::Enabled;
+        use orbit_executor_core::caller::Policy;
+        use orbit_executor_core::order::PinnedKeys;
+
+        let settings = |families: &str| Settings {
+            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
+            enabled: Enabled::parse(families).expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        assert_eq!(
+            capability_report(&settings("git"))["features"],
+            serde_json::json!(["git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+        );
+        let without = capability_report(&settings("host\ndocker"));
+        for feature in ["git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
+            assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
+        }
     }
 }

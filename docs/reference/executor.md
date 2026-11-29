@@ -619,14 +619,16 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 
 | Action | Input | Answer |
 | --- | --- | --- |
-| `git.fetch` | `repository`, `ref`, optional `into`, `source`, `create` | `{"commit", "changes"}` |
+| `git.fetch` | `repository`, `ref`, optional `into` (left out: feature `git.fetch.objects_only`), `source`, `create` | `{"commit", "changes"}` |
 | `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`) | `{"state": "absent"}`, or the state of the work tree |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
-| `git.history.read` | `repository`, `budget_ms`, `queries` | `{"answers"}` |
+| `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref` and `common_paths` queries need features `git.history.ref` and `git.history.common_paths` | `{"answers"}` |
 
 `git.fetch`, `git.checkout`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
+
+An executor with the git family reports the `git.history.ref`, `git.history.common_paths` and `git.fetch.objects_only` features. Earlier agents do not report them. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
 
 `git.fetch` fetches `+<ref>:<into>`, both full refs, from a `source` that is either `{"url": {"url", "credential"}}`, with the credential optional, or `{"bundle": {"path"}}`. It reads the source's ref first, with `ls-remote` or `bundle list-heads`. A source that lacks `ref` answers `commit: null`, changes nothing and makes no repository.
 
