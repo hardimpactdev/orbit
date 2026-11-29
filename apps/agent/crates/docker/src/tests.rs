@@ -16,6 +16,7 @@ struct Container {
     status: String,
     started_at: String,
     auto_remove: bool,
+    image: String,
     volumes: Vec<String>,
 }
 
@@ -30,6 +31,10 @@ struct State {
     stuck: bool,
     /// A start or stop that Docker answers 304, as a container already in that state.
     already: bool,
+    /// How many reads Docker answers before it fails every one with a 500.
+    reads_left: Option<u32>,
+    /// A start or stop that Docker fails with a 500.
+    refuse_changes: bool,
 }
 
 struct Fake {
@@ -62,6 +67,7 @@ impl Fake {
                 status: status.to_owned(),
                 started_at: "2026-11-28T10:00:00.5Z".to_owned(),
                 auto_remove: false,
+                image: "redis:7".to_owned(),
                 volumes: Vec::new(),
             },
         );
@@ -85,6 +91,15 @@ impl Fake {
             order[key] = value.clone();
         }
         order
+    }
+
+    /// A parity order as the Gateway sends it: the name, the state, the image and the budget of each request.
+    fn parity(&self, state: &str) -> Value {
+        json!({"socket": self.socket, "name": "web-1", "state": state, "image": "redis:7", "timeout_seconds": 20, "parity": true})
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.state.lock().expect("state").requests.clone()
     }
 }
 
@@ -121,18 +136,35 @@ fn answer(state: &mut State, method: &str, target: &str) -> (u16, Option<Value>)
     };
     match (method, verb) {
         ("GET", "json") => {
+            if let Some(left) = state.reads_left.as_mut() {
+                if *left == 0 {
+                    return (500, Some(json!({"message": "read failed"})));
+                }
+                *left -= 1;
+            }
             let found = &state.containers[&name];
             (
                 200,
                 Some(json!({"Id": found.id, "Name": format!("/{name}"), "State": {"Status": found.status, "StartedAt": found.started_at},
-                    "HostConfig": {"AutoRemove": found.auto_remove}})),
+                    "HostConfig": {"AutoRemove": found.auto_remove}, "Config": {"Image": found.image}})),
             )
         }
+        ("POST", "start" | "stop") if state.refuse_changes => (500, Some(json!({"message": "refused"}))),
+        // As Docker: a paused container refuses a start; a running or restarting one answers a start 304, as does a stop of a
+        // container that does not run. A stop ends a paused or restarting container too.
+        ("POST", "start") if state.containers[&name].status == "paused" => (409, Some(json!({"message": "cannot start a paused container"}))),
+        ("POST", "start") if ["running", "restarting"].contains(&state.containers[&name].status.as_str()) => (304, None),
+        ("POST", "stop") if ["created", "exited"].contains(&state.containers[&name].status.as_str()) => (304, None),
         ("POST", "start" | "stop" | "restart") => {
             let (stuck, already) = (state.stuck, state.already);
             state.runs += 1;
             let runs = state.runs;
             let found = state.containers.get_mut(&name).expect("found");
+            // As Docker: a stopped container with `AutoRemove` is deleted.
+            if verb == "stop" && found.auto_remove {
+                state.containers.remove(&name);
+                return (204, None);
+            }
             let status = if verb == "stop" { "exited" } else { "running" };
             found.status = status.to_owned();
             if already {
@@ -339,4 +371,124 @@ fn restart_fails_without_a_new_run_within_the_budget() {
     assert_eq!(journal.restart(&order).map(|_| ()), Err("docker.restart_unresolved"));
     assert_eq!(fake.changing().len(), 1);
     assert_eq!(Journal::default().restart(&fake.order(&json!({"name": "web-2"}))).map(|_| ()), Err("docker.container_missing"));
+}
+
+fn parity_code(order: &Value) -> Result<u32, &'static str> {
+    container_ensure(order).map_err(|failure| failure.code)
+}
+
+#[test]
+fn parity_reads_changes_and_reads_back_as_the_process_family_and_a_repeat_only_reads() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    assert_eq!(parity_code(&fake.parity("stopped")), Ok(1));
+    assert_eq!(parity_code(&fake.parity("stopped")), Ok(0));
+    assert_eq!(parity_code(&fake.parity("running")), Ok(1));
+    assert_eq!(parity_code(&fake.parity("running")), Ok(0));
+    // The stop sends no `t`, as `docker container stop` without `-t`: Docker waits the container's own stop timeout.
+    let read = "GET /containers/web-1/json";
+    assert_eq!(
+        fake.requests(),
+        [read, "POST /containers/abc123/stop", read, read, read, read, "POST /containers/abc123/start", read, read, read]
+    );
+}
+
+#[test]
+fn parity_reads_back_the_image_after_the_change_and_fails_another_one_image_mismatch() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    fake.change("web-1", |container| container.image = "redis:8".to_owned());
+    // As the base: the image is checked by the read-back only, so the stop runs first.
+    assert_eq!(parity_code(&fake.parity("stopped")), Err("docker.image_mismatch"));
+    assert_eq!(fake.status("web-1").as_deref(), Some("exited"));
+    assert_eq!(parity_code(&fake.parity("running")), Err("docker.image_mismatch"));
+    assert_eq!(fake.changing(), ["POST /containers/abc123/stop", "POST /containers/abc123/start"]);
+    // Without an image the read-back checks the status alone.
+    let mut order = fake.parity("running");
+    order.as_object_mut().expect("an object").remove("image");
+    assert_eq!(parity_code(&order), Ok(0));
+}
+
+#[test]
+fn parity_changes_a_created_paused_or_restarting_container_as_the_base_did() {
+    let fake = Fake::new();
+    let from = |status: &str, state: &str| {
+        fake.with("web-1", "abc123", status);
+        let answer = parity_code(&fake.parity(state));
+        (answer, fake.status("web-1").unwrap_or_default())
+    };
+    assert_eq!(from("created", "running"), (Ok(1), "running".to_owned()));
+    // Docker answers a stop of a created container 304, which the base counted, and it stays created.
+    assert_eq!(from("created", "stopped"), (Err("docker.readback_mismatch"), "created".to_owned()));
+    // Docker refuses to start a paused container: the change fails.
+    assert_eq!(from("paused", "running"), (Err("docker.api_failed"), "paused".to_owned()));
+    assert_eq!(from("paused", "stopped"), (Ok(1), "exited".to_owned()));
+    // Docker answers a start of a restarting container 304, and the read-back finds it restarting.
+    assert_eq!(from("restarting", "running"), (Err("docker.readback_mismatch"), "restarting".to_owned()));
+    assert_eq!(from("restarting", "stopped"), (Ok(1), "exited".to_owned()));
+    assert_eq!(fake.changing().len(), 6);
+}
+
+#[test]
+fn parity_names_each_phase_by_its_own_code() {
+    let fake = Fake::new();
+    assert_eq!(parity_code(&fake.parity("running")), Err("docker.container_missing"));
+    fake.with("web-1", "abc123", "exited");
+    fake.state.lock().expect("state").reads_left = Some(0);
+    assert_eq!(parity_code(&fake.parity("running")), Err("docker.container_missing"));
+    // The first read answers, the read-back fails.
+    fake.state.lock().expect("state").reads_left = Some(1);
+    assert_eq!(parity_code(&fake.parity("running")), Err("docker.readback_failed"));
+    assert_eq!(fake.status("web-1").as_deref(), Some("running"));
+    fake.state.lock().expect("state").reads_left = None;
+    fake.state.lock().expect("state").refuse_changes = true;
+    assert_eq!(parity_code(&fake.parity("stopped")), Err("docker.api_failed"));
+    // The first read refuses an answer for another name, as the base's inspect did.
+    fake.state.lock().expect("state").refuse_changes = false;
+    let mut order = fake.parity("stopped");
+    order["name"] = json!("abc");
+    assert_eq!(parity_code(&order), Err("docker.container_missing"), "an answer for another name");
+}
+
+#[test]
+fn parity_counts_a_304_as_the_base_counted_a_docker_command_that_exited_0() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "exited");
+    fake.state.lock().expect("state").already = true;
+    assert_eq!(parity_code(&fake.parity("running")), Ok(1));
+}
+
+#[test]
+fn parity_input_is_typed_and_takes_no_removal_stop_wait_or_force() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    let with = |key: &str, value: Value| {
+        let mut order = fake.parity("stopped");
+        order[key] = value;
+        order
+    };
+    for order in [
+        fake.parity("absent"),
+        with("stop_seconds", json!(1)),
+        with("force", json!(true)),
+        with("image", json!("")),
+        with("image", json!("redis 7")),
+        with("timeout_seconds", json!(601)),
+        with("timeout_seconds", json!(10)),
+        with("argv", json!(["docker", "stop"])),
+        // `image` is a parity field.
+        fake.order(&json!({"state": "running", "image": "redis:7"})),
+    ] {
+        assert_eq!(parity_code(&order), Err("docker.input_invalid"), "{order}");
+    }
+    assert_eq!(fake.requests(), Vec::<String>::new());
+}
+
+#[test]
+fn parity_stops_an_auto_remove_container_as_the_base_did_and_its_read_back_fails() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    fake.change("web-1", |container| container.auto_remove = true);
+    assert_eq!(parity_code(&fake.parity("stopped")), Err("docker.readback_failed"));
+    assert_eq!(fake.status("web-1"), None);
 }

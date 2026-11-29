@@ -37,6 +37,12 @@ struct EnsureInput {
     #[serde(default)]
     force: bool,
     timeout_seconds: u64,
+    /// The image the read-back requires as `Config.Image`; only with `parity`.
+    #[serde(default)]
+    image: Option<String>,
+    /// Converges as the container branch of `process.ensure_state` did (feature `docker.container.parity`).
+    #[serde(default)]
+    parity: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +72,8 @@ struct Found {
     started_at: String,
     /// `HostConfig.AutoRemove`: Docker deletes the container when it stops.
     auto_remove: bool,
+    /// `Config.Image`, empty when Docker answers none.
+    image: String,
 }
 
 /// Which execution of its order a restart is.
@@ -99,9 +107,15 @@ pub struct Restart {
 /// Docker deletes when it stops; `docker.container_running` for a running container to remove without `force`;
 /// `docker.container_state_unsupported` for a container neither running nor exited; `docker.api_failed` for a request
 /// Docker refuses or answers unexpectedly; `docker.timeout` past the budget; `docker.readback_mismatch` when the container
-/// does not read back as ordered.
+/// does not read back as ordered. With `parity`, the codes of [`ensure_parity`].
 pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
     let input: EnsureInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    if input.parity {
+        return ensure_parity(&input);
+    }
+    if input.image.is_some() {
+        return Err(invalid("image needs parity"));
+    }
     check(input.socket.as_deref(), &input.name, input.timeout_seconds, input.stop_seconds)?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
     let stop = input.stop_seconds.unwrap_or(10);
@@ -149,6 +163,57 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
         Some(after) if after.id == container.id && after.status == want => Ok(changes),
         other => Err(Failure::new("docker.readback_mismatch", format!("{} reads {other:?}, not {want}", input.name))),
     }
+}
+
+/// `parity`: the container branch of `process.ensure_state`, for its start and stop. One read, the start or stop only when
+/// the status is not `running` or `exited` as ordered, whatever it is, and one read-back of the status and, with `image`,
+/// of `Config.Image`. Each request has `timeout_seconds` of its own, as each `docker` command of that branch had
+/// `timeout 20`, and the stop sends no `t`, so Docker waits the container's own stop timeout, as `docker container stop`.
+///
+/// # Errors
+///
+/// Each code names one phase: `docker.input_invalid` for the input, `docker.container_missing` for any failure of the
+/// first read, `docker.api_failed` for any failure of the start or stop, `docker.readback_failed` for any failure of the
+/// read-back, then `docker.readback_mismatch` for another status and `docker.image_mismatch` for another image. As the base,
+/// it stops a container that Docker deletes when it stops, and its read-back then fails `docker.readback_failed`.
+fn ensure_parity(input: &EnsureInput) -> Result<u32, Failure> {
+    let want = match input.state {
+        State::Running => "running",
+        State::Stopped => "exited",
+        State::Absent => return Err(invalid("parity converges to running or stopped")),
+    };
+    if input.stop_seconds.is_some() || input.force {
+        return Err(invalid("parity takes no stop_seconds or force"));
+    }
+    if input.image.as_deref().is_some_and(|image| image.is_empty() || image.len() > 512 || image.chars().any(|c| c.is_whitespace() || c.is_control())) {
+        return Err(invalid("image"));
+    }
+    check(input.socket.as_deref(), &input.name, input.timeout_seconds, None)?;
+    let docker = || system(input.socket.as_deref(), input.timeout_seconds);
+    let phase = |code: &'static str| move |failure: Failure| Failure::new(code, failure.detail);
+    let container = read(&docker(), &input.name)
+        .map_err(phase("docker.container_missing"))?
+        .ok_or_else(|| Failure::new("docker.container_missing", format!("{} is missing", input.name)))?;
+    let mut changes = 0;
+    if container.status != want {
+        let verb = if input.state == State::Running { "start" } else { "stop" };
+        let url = format!("/containers/{}/{verb}", container.id);
+        // `docker container start` and `stop` exit 0 on a 304 too, and the base counted every command that exited 0.
+        match docker().request("POST", &url).map_err(phase(API_FAILED))? {
+            Answer { status: 204 | 304, .. } => changes = 1,
+            other => return Err(Failure::new(API_FAILED, unexpected(&url, &other).detail)),
+        }
+    }
+    let after = read(&docker(), &input.name)
+        .map_err(phase("docker.readback_failed"))?
+        .ok_or_else(|| Failure::new("docker.readback_failed", format!("{} is missing", input.name)))?;
+    if after.status != want {
+        return Err(Failure::new("docker.readback_mismatch", format!("{}: State.Status={}, not {want}", input.name, after.status)));
+    }
+    if let Some(image) = input.image.as_deref().filter(|image| after.image != *image) {
+        return Err(Failure::new("docker.image_mismatch", format!("{}: Config.Image={}, not {image}", input.name, after.image)));
+    }
+    Ok(changes)
 }
 
 /// Restarts one container at most once per order and answers its new run.
@@ -267,7 +332,7 @@ fn read(docker: &NodeSystem, name: &str) -> Result<Option<Found>, Failure> {
     let auto_remove = answer.body.pointer("/HostConfig/AutoRemove").and_then(Value::as_bool);
     match (text("/Id"), text("/State/Status"), text("/State/StartedAt"), auto_remove) {
         (Some(id), Some(status), Some(started_at), Some(auto_remove)) if !id.is_empty() => {
-            Ok(Some(Found { id, status, started_at, auto_remove }))
+            Ok(Some(Found { id, status, started_at, auto_remove, image: text("/Config/Image").unwrap_or_default() }))
         }
         _ => Err(Failure::new(API_FAILED, format!("{url}: no Id, State or HostConfig.AutoRemove"))),
     }
