@@ -218,3 +218,20 @@ it('keeps the enabled families at agent 0.49.0, which adds worktree counts as a 
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.48.0')['enabled'] ?? null);
     }
 });
+
+it('keeps the enabled families at agent 0.50.0, which deletes instance.sync_base and instance.clear_base', function () use ($artifacts): void {
+    // Agent 0.50.0 deletes instance.sync_base and instance.clear_base (#4328); tasks.sync composes git, file.ensure and
+    // account.read instead. The instance family keeps its other actions and stays known to the executor (Family::parse), so a
+    // Node's `instance` line still parses; no family is new or gone, and an action is never a family.
+    foreach (['instance.sync_base', 'instance.clear_base', 'sync_base', 'clear_base'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.50.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.49.0')['enabled'] ?? null);
+    }
+
+    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.50.0')['enabled'] ?? '')
+        ->toContain("instance\n");
+});
