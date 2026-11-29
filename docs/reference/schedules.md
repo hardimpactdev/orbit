@@ -82,6 +82,7 @@ Enable publishes the trigger and records `enabled` (creating the workflow first 
 
 - **Node-timer enable:** Instance-targeted Node-timer Schedules enable and start their systemd timer. Node-timer Schedules targeting a Node refuse enable with `schedule.target_invalid` (409).
 - **Engine:** an eligible Node-timer enable without `container` or `production_control` can run on the Gateway engine as one signed strict `systemd.unit.ensure` order with `report`, on a Node that reports `systemd.unit.strict` and `systemd.unit.strict_parity` ([schedule.enable](/reference/gateway-engine#scheduleenable)).
+- **Deleted timer action:** a step bound to `schedule.ensure_timer` before its deletion fails without an order, with the base run's `timer` failure.
 - **Engine result:** the same `ready: true` result as Swamp; a cancelled engine run records no error code, as on Swamp.
 - **Disable:** Only cron-workflow Schedules support `disable`; Node-timer Schedules return `schedule.state_invalid` (409).
 

@@ -817,3 +817,160 @@ fn an_answer_in_fragments_cannot_stretch_the_deadline() {
     assert_eq!(codes(acl_ensure(&input)), Err("incus.operation_timeout"));
     assert!(started.elapsed() < Duration::from_millis(1500), "one wall-clock deadline: {:?}", started.elapsed());
 }
+
+fn custom_volume() -> Reply {
+    let mut volume = stored_volume("p1/pool1/v1/s1", json!([]));
+    volume["content_type"] = json!("filesystem");
+    ok(volume)
+}
+
+#[test]
+fn volume_absent_with_snapshots_deletes_the_volume_with_them() {
+    let fake = Fake::new(vec![project("true"), custom_volume(), queued(), finished(200), missing()]);
+    let mut input = volume(&fake, "absent");
+    input["with_snapshots"] = json!(true);
+    assert_eq!(codes(volume_ensure(&input)), Ok(1));
+    // No snapshot or backup list: Incus's DELETE takes them with the volume.
+    assert_eq!(writes(&fake), ["DELETE /1.0/storage-pools/pool1/volumes/custom/v2?project=p1"]);
+    assert_eq!(fake.seen().len(), 5);
+}
+
+#[test]
+fn volume_absent_with_snapshots_deletes_nothing_of_a_volume_in_use_or_being_copied() {
+    // The fresh read decides: a volume an instance or a profile uses, or one marked while a copy runs, refuses before any
+    // DELETE, so none of its snapshots goes.
+    let cases = [
+        (vec![project("true"), ok(stored_volume("p1/pool1/v1/s1", json!(["/1.0/instances/c1?project=p1"])))], "incus.volume_in_use"),
+        (vec![project("true"), ok(stored_volume("p1/pool1/v1/s1", json!(["/1.0/profiles/p?project=p1"])))], "incus.volume_in_use"),
+        (vec![project("true"), ok(marked()), copying()], "incus.copy_in_progress"),
+    ];
+    for (replies, code) in cases {
+        let fake = Fake::new(replies);
+        let mut input = volume(&fake, "absent");
+        input["with_snapshots"] = json!(true);
+        assert_eq!(codes(volume_ensure(&input)), Err(code));
+        assert!(fake.seen().iter().all(|seen| seen.method == "GET"), "{code}: nothing deleted");
+    }
+    // Incus refusing the DELETE itself, such as for a use that began after the read: the refusal, and no other request.
+    let fake = Fake::new(vec![project("true"), custom_volume(), Reply::Json(400, json!({"type": "error", "error_code": 400, "error": "Storage volume is in use"}))]);
+    let mut input = volume(&fake, "absent");
+    input["with_snapshots"] = json!(true);
+    assert_eq!(codes(volume_ensure(&input)), Err("incus.api_failed"));
+    assert_eq!(fake.seen().len(), 3);
+}
+
+#[test]
+fn volume_absent_without_with_snapshots_answers_unchanged_and_present_refuses_it() {
+    // A volume with snapshots still refuses, and nothing is deleted.
+    let fake = Fake::new(vec![project("true"), custom_volume(), ok(json!(["/1.0/storage-pools/pool1/volumes/custom/v2/snapshots/s1"]))]);
+    assert_eq!(codes(volume_ensure(&volume(&fake, "absent"))), Err("incus.volume_has_snapshots"));
+    assert!(fake.seen().iter().all(|seen| seen.method == "GET"));
+    // An unknown input refuses: the dataset repair is no input.
+    let fake = Fake::new(vec![]);
+    let mut input = volume(&fake, "absent");
+    input["repair_datasets"] = json!(true);
+    assert_eq!(codes(volume_ensure(&input)), Err("incus.input_invalid"));
+
+    let fake = Fake::new(vec![]);
+    let mut input = volume(&fake, "present");
+    input["with_snapshots"] = json!(true);
+    assert_eq!(codes(volume_ensure(&input)), Err("incus.input_invalid"));
+    assert!(fake.seen().is_empty());
+}
+
+fn listing(fake: &Fake, prefix: Option<&str>) -> Value {
+    let mut input = json!({"socket": fake.socket(), "project": "p1", "pool": "pool1", "timeout_ms": 2000});
+    if let Some(prefix) = prefix {
+        input["name_prefix"] = json!(prefix);
+    }
+    input
+}
+
+#[test]
+fn volume_list_answers_each_volume_type_and_name_and_filters_by_prefix() {
+    let urls = json!([
+        "/1.0/storage-pools/pool1/volumes/container/c1?project=p1",
+        "/1.0/storage-pools/pool1/volumes/custom/inner-12?project=p1",
+        "/1.0/storage-pools/pool1/volumes/custom/spare-inner-12-seed-ab12?project=p1",
+        "/1.0/storage-pools/pool1/volumes/image/0b12"
+    ]);
+    let fake = Fake::new(vec![ok(urls.clone())]);
+    let all = volume_list(&listing(&fake, None)).expect("a list");
+    assert_eq!(
+        json!(all),
+        json!({"volumes": [
+            {"type": "container", "name": "c1"},
+            {"type": "custom", "name": "inner-12"},
+            {"type": "custom", "name": "spare-inner-12-seed-ab12"},
+            {"type": "image", "name": "0b12"}
+        ]})
+    );
+    // One read, of the pool's volumes for the project: no project read, so nothing hides what Incus lists.
+    assert_eq!(fake.seen().len(), 1);
+    assert_eq!(fake.seen()[0].path, "/1.0/storage-pools/pool1/volumes?project=p1");
+
+    let fake = Fake::new(vec![ok(urls)]);
+    let some = volume_list(&listing(&fake, Some("spare-inner-12-"))).expect("a list");
+    assert_eq!(json!(some), json!({"volumes": [{"type": "custom", "name": "spare-inner-12-seed-ab12"}]}));
+
+    let fake = Fake::new(vec![ok(Value::Null)]);
+    assert_eq!(json!(volume_list(&listing(&fake, None)).expect("a list")), json!({"volumes": []}));
+}
+
+#[test]
+fn volume_list_decodes_each_name_and_matches_the_prefix_on_the_decoded_name() {
+    // As Incus lists `a#b%c;d` and `seed%41`: percent-encoded.
+    let urls = json!(["/1.0/storage-pools/pool1/volumes/custom/a%23b%25c%3Bd?project=p1", "/1.0/storage-pools/pool1/volumes/custom/seed%2541?project=p1", "/1.0/storage-pools/pool1/volumes/custom/caf%C3%A9?project=p1"]);
+    let fake = Fake::new(vec![ok(urls.clone())]);
+    assert_eq!(
+        json!(volume_list(&listing(&fake, None)).expect("a list")),
+        json!({"volumes": [{"type": "custom", "name": "a#b%c;d"}, {"type": "custom", "name": "seed%41"}, {"type": "custom", "name": "café"}]})
+    );
+    for (prefix, name) in [("a#b%", "a#b%c;d"), ("seed%4", "seed%41"), ("caf\u{e9}", "café")] {
+        let fake = Fake::new(vec![ok(urls.clone())]);
+        assert_eq!(json!(volume_list(&listing(&fake, Some(prefix))).expect("a list")), json!({"volumes": [{"type": "custom", "name": name}]}), "{prefix}");
+    }
+    // The prefix is not matched against the encoded form.
+    let fake = Fake::new(vec![ok(urls)]);
+    assert_eq!(json!(volume_list(&listing(&fake, Some("a%23"))).expect("a list")), json!({"volumes": []}));
+}
+
+#[test]
+fn volume_list_reports_a_projects_containers_without_its_own_custom_volumes() {
+    // A project without `features.storage.volumes`: Incus lists its container with the project and the default project's
+    // custom volumes without it. The list answers both, as Incus lists them, and reads no project first.
+    let fake = Fake::new(vec![ok(json!(["/1.0/storage-pools/pool1/volumes/container/c1?project=p1", "/1.0/storage-pools/pool1/volumes/custom/shared"]))]);
+    assert_eq!(
+        json!(volume_list(&listing(&fake, None)).expect("a list")),
+        json!({"volumes": [{"type": "container", "name": "c1"}, {"type": "custom", "name": "shared"}]})
+    );
+    assert!(fake.seen().iter().all(|seen| seen.path.starts_with("/1.0/storage-pools/")));
+}
+
+#[test]
+fn volume_list_refuses_its_input_and_a_foreign_or_broken_url() {
+    for bad in [json!({"name_prefix": "a/b"}), json!({"name_prefix": ""}), json!({"name_prefix": "a b"}), json!({"name_prefix": "a\u{7}"}), json!({"pool": "../x"}), json!({"recursion": 1})] {
+        let fake = Fake::new(vec![]);
+        let mut input = listing(&fake, None);
+        for (key, value) in bad.as_object().expect("an object") {
+            input[key] = value.clone();
+        }
+        assert_eq!(volume_list(&input).map_err(|failure| failure.code), Err("incus.input_invalid"), "{bad}");
+        assert!(fake.seen().is_empty());
+    }
+    for url in [
+        "/1.0/storage-pools/pool2/volumes/custom/v1?project=p1",
+        "/1.0/storage-pools/pool1/volumes/custom/v1?project=p2",
+        "/1.0/storage-pools/pool1/volumes/custom",
+        "/1.0/storage-pools/pool1/volumes/custom/a%2Fb",
+        "/1.0/storage-pools/pool1/volumes/custom/a%2",
+        "/1.0/storage-pools/pool1/volumes/custom/a%+1",
+        "/1.0/storage-pools/pool1/volumes/custom/a%FF",
+        "/1.0/storage-pools/pool1/volumes/custom/%2E%2E",
+    ] {
+        let fake = Fake::new(vec![ok(json!([url]))]);
+        assert_eq!(volume_list(&listing(&fake, None)).map_err(|failure| failure.code), Err("incus.api_failed"), "{url}");
+    }
+    let fake = Fake::new(vec![missing()]);
+    assert_eq!(volume_list(&listing(&fake, None)).map_err(|failure| failure.code), Err("incus.api_failed"));
+}

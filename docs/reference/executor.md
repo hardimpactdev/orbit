@@ -2,7 +2,7 @@
 title: "Executor"
 description: "How orbit-executor verifies callers and signed orders, maintains its journal, connects to the machine bus, handles signed container sleep and wake, and rolls out across Nodes."
 covers:
-  - apps/agent/{crates/executor-core/**,crates/executor/**,crates/instance/**,crates/process/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-destroy,executor-instance-work-read,executor-process-ensure-state,executor-process-read-instance,executor-process-restart,executor-process-restart-output,executor-schedule-ensure-timer}.json}
+  - apps/agent/{crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-destroy,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
   - bin/check-executor-actions
@@ -133,7 +133,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
-| `discard` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
+| `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
@@ -151,9 +151,10 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
-| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
-| `incus.volume.ensure` | One storage volume | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
@@ -171,7 +172,7 @@ Three notes apply to every row.
 | Note | Rule |
 | --- | --- |
 | Where it acts | The input names the machine and the user: the Node, or one Incus instance on it. An Incus primitive can also address the Incus server inside an instance. |
-| Starting and removing an instance | The id-map shift and the ZFS dataset repair belong to `incus.instance.ensure`, but it does not hold them yet. They join it in the `instance.clone` rewrite group, before any flow uses it. |
+| Starting and removing an instance | The id-map shift belongs to `incus.instance.ensure` and joins it in the `instance.clone` rewrite group, before any flow uses it. The ZFS dataset repair of a refused delete has [no primitive](#no-zfs-dataset-repair). |
 | Programs with their own interface | ufw, Incus, Docker, Git and the Conn Server are programs on the host, so each has typed primitives. A record that only the Gateway holds has none. |
 
 A rewrite may refine a planned primitive's input. It may not weaken the five conditions.
@@ -229,10 +230,6 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `sleep`, `wake`, `discard` | `power` | Signed container freeze, memory restore/unfreeze, and plan cleanup |
 | `ufw.ensure_rule` | `firewall` | Idempotent UFW rule add/remove with post-change table verification |
 | `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
-| `process.ensure_state` | `process` | Converges one Process to running or stopped and its boot policy, then reads it back (see [the process family](#the-process-family)) |
-| `process.read_instance` | `process` | Reads the run a restart replaces: a unit's `InvocationID` or a container's ID and `State.StartedAt`; changes nothing |
-| `process.restart` | `process` | Restarts one Process at most once per order, only while it still runs the pinned run, then reads a new run back (see [the process family](#the-process-family)) |
-| `schedule.ensure_timer` | `process` | Enables and starts a Schedule's own Node timer, then reads back `UnitFileState`, `ActiveState` and the next elapse |
 
 The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action: a Route's files and a VPN Node's private DNS records and catalog are placed by the host family's primitives, which the Gateway composes. `route.publish_site`, `route.withdraw_site` and `dns.publish_records` were deleted; an Operation bound before that release fails a step that still names one with its chart step's code (`Engine::retire`).
 
@@ -676,7 +673,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.fetch` | `repository`, `ref`, optional `into` (left out: feature `git.fetch.objects_only`), `source`, `create` | `{"commit", "changes"}` |
 | `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
-| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
+| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref` and `common_paths` queries need features `git.history.ref` and `git.history.common_paths` | `{"answers"}` |
 
@@ -760,7 +757,23 @@ The last fact is the whole of `refs/heads/`, and no count stands for it: two rea
 
 An executor with the git family reports the `git.worktree.counts_only` feature. Earlier agents refuse the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature.
 
-The read parses Git's NUL-separated output as bytes. A path or a branch name that is not UTF-8 fails `git.read_failed` instead of being changed. Every call runs with `--no-optional-locks` and `core.untrackedCache=false`. A work tree whose index is split refuses. The read finds it in the index file itself, read in Rust: a `link` extension whose shared index id is not null. It runs no Git command for it, so the read writes no file under `.git`. A leftover `sharedindex.*` file or `core.splitIndex=false` alone does not refuse.
+`"lossy_names": true` decodes every path, branch name and stash label as UTF-8 with U+FFFD for each invalid sequence, as main's `instance.work_read` decodes them. `HEAD`'s branch reads the same way. Such a branch is not resolved by its decoded name, which would name another ref. Git checks the raw ref instead: when `symbolic-ref HEAD` through every level names another ref than `--no-recurse` does, the ref `HEAD` names is symbolic, existing or dangling, and the read refuses `git.ref_symbolic`.
+
+Two raw branch names can decode to one, such as `x-` with byte `ff` and `x-` with byte `fe`. So with `lossy_names`, `heads` is a list of `{"ref", "commit"}` pairs in Git's order of the raw names, and both stay, as main keeps both (name, commit) pairs. A map would keep one of them, and without the option such names fail the read instead.
+
+`"untracked_except"` names paths that `untracked` leaves out: a list of at most 10,000, or a blob reference to a JSON list of them. Each untracked path is compared after the read's own decoding, so with `lossy_names` a baseline name that main recorded with U+FFFD matches. `untracked.count` is then the exact count of the rest, and `paths` lists the first of them within the bound, in Git's order. Main also leaves out the root `.env` and `.env.testing`. The primitive knows no such name, so the caller adds them to the set.
+
+`"heads_bound": {"first", "heads", "stashes"}` answers `heads` and `stashes` each as `{"count", "first", "named"}`, so a work tree with 700 branches answers within the bound. `count` is every entry, `first` the first `first` of them in Git's order (0 to 100), and `named` every entry the order names, wherever it stands.
+
+`heads` names up to 16 full refs under `refs/heads/`, such as `HEAD`'s branch and its target, and `stashes` up to 256 stash commits. A selector is only compared with the listing and never reaches Git, so it takes the listing's rule: any name under `refs/heads/`. Every full name the read lists round-trips, a name with U+FFFD, a 251-byte nested name or `project.LOCK` included. Branch entries are `{"ref", "commit"}` pairs, so a decoded name that two branches share names both.
+
+`"stashes_except"` names stash commits that `stashes` leaves out before any bound: a list of at most 10,000, or a blob reference to a JSON list of them, each a full object id. So `stashes.count` is the exact count of the rest, and `first` holds the first of them with their labels; no excluded entry or label is answered. A work read passes the baseline's stashes here. It finds the commit of `HEAD`'s branch in `heads.named`, or in `head`. An answer that still passes 48 KiB, from very long names or labels, fails `git.read_failed` as before.
+
+With any of these options, modified paths take porcelain v1's order, which main reads: sorted by their raw bytes before decoding, so a conflict stands among the other paths, where porcelain v2 lists it last. And the first 5 untracked paths, as many as main names, keep their room in the bound before modified paths take the rest, so 1,000 modified paths never hide the 2 untracked paths left after `untracked_except`.
+
+None of the four goes with `counts_only`, which fails `git.input_invalid`. The configuration scan, the split index check, `budget_ms` and every rule of [Git inside an instance](#git-inside-an-instance) apply unchanged. An executor with the git family reports the four features; earlier agents refuse the fields with `git.input_invalid`. Without them, or with `"lossy_names": false`, the answer is exactly as before. An empty `untracked_except` or `stashes_except` is not the same as leaving it out: any option given, even an empty set, takes porcelain v1's order and the untracked paths' room above. So a modified `z` and `a` that the plain read lists as `["z", "a"]` read as `["a", "z"]` with `"untracked_except": []`.
+
+The read parses Git's NUL-separated output as bytes. A path or a branch name that is not UTF-8 fails `git.read_failed` instead of being changed, unless `lossy_names` asks for U+FFFD. Every call runs with `--no-optional-locks` and `core.untrackedCache=false`. A work tree whose index is split refuses. The read finds it in the index file itself, read in Rust: a `link` extension whose shared index id is not null. It runs no Git command for it, so the read writes no file under `.git`. A leftover `sharedindex.*` file or `core.splitIndex=false` alone does not refuse.
 
 Git always runs as `/usr/bin/git` with an argument list fixed in Rust, through `timeout`, never through a shell. The environment is cleared and then set to a fixed `PATH`, `HOME=/nonexistent`, `LC_ALL=C`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0` and `GIT_ASKPASS=/bin/false`. `GIT_CEILING_DIRECTORIES` is the named folder's parent, and the folder must be the repository's or work tree's own top, so a path inside another repository never resolves to it.
 
@@ -872,12 +885,12 @@ An executor reports the git actions from agent 0.41.0; the Gateway enables the f
 
 ### The incus family
 
-The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. `incus.instance.ensure`'s receipt is fenced like the host primitives that change a resource; `incus.instance.read` only reads.
+The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.instance.read` and `incus.volume.list` only read.
 
 | Action | Input | What it does |
 | --- | --- | --- |
 | `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles`, `force` and `socket` | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
-| `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`). Reads only, outside the journal. |
+| `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `expanded` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` also its type, `ephemeral` and expanded disks. Reads only, outside the journal. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
 
@@ -889,24 +902,27 @@ It reads `GET /1.0/instances/<name>?project=<project>`; a 404 is a missing insta
 | Missing, without `source` | `running` or `stopped` | Refuses `incus.instance_missing` |
 | Present, with `source` | `running` or `stopped` | Refuses `incus.source_conflict` unless `user.source_snapshot` names that same snapshot, so a copy never replaces an instance from another source |
 | `Stopped` or `Running` | the other state | `PUT …/state`: `start`; `stop` with the time left as its clean-shutdown timeout, or a forced stop with `force` |
-| `Running` and ephemeral | `stopped` | Refuses `incus.instance_ephemeral` before any stop, because the stop would delete it |
+| `Frozen` | `stopped` with `force` | `PUT …/state`: a forced stop, as `incus stop --force` stops a frozen container (feature `incus.instance.stop_frozen`) |
+| `Running` and ephemeral, or `Frozen` and ephemeral with `force` | `stopped` | Refuses `incus.instance_ephemeral` before any stop, because the stop would delete it |
 | Present, attaching a custom volume | `absent` | Refuses `incus.instance_volumes_attached` before any stop or delete |
 | Present, not `Stopped`, such as `Running` or `Frozen` | `absent` | Refuses `incus.instance_running` without `force`; with it, a forced stop, then the delete unless the stop already removed an ephemeral instance |
 | `Stopped` | `absent` | `DELETE /1.0/instances/<name>?project=<project>`, exactly that instance with its snapshots; a 404 means it is already gone |
 | Missing | `absent` | Nothing: 0 changes |
-| Any status but `Running` or `Stopped`, such as `Frozen` | `running` or `stopped` | Refuses `incus.instance_state_unsupported` |
+| Any status but `Running` or `Stopped`, such as `Frozen` | `running`, or `stopped` without `force` | Refuses `incus.instance_state_unsupported` |
 
 A repeat changes nothing and answers 0. `absent` succeeds only when the final read finds no instance. A custom volume is any disk device in the instance's expanded devices with a `pool` and a `source`, `dependent` or not. The root disk and host folders are not custom volumes. The primitive never deletes a separate volume; a flow detaches it first with `incus.device.ensure`.
 
 The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it, so an answer that arrives in slow fragments still fails at the deadline. Each background operation is awaited with `GET /1.0/operations/<uuid>/wait?timeout=<seconds left>`. An operation still running at the deadline fails `incus.operation_timeout` and is left to Incus. A failed or cancelled operation fails `incus.operation_failed`. An Incus error, an unreachable socket or an answer that is not an Incus envelope fails `incus.api_failed`. A final read that is not the ordered state fails `incus.readback_mismatch`.
 
-It does not hold the id-map shift of the root filesystem or the ZFS dataset repair yet. They join it in the `instance.clone` rewrite group, before any flow uses it ([the catalogue's notes](#the-catalogue)).
+It does not hold the id-map shift of the root filesystem yet. That joins it in the `instance.clone` rewrite group, before any flow uses it ([the catalogue's notes](#the-catalogue)). It holds no ZFS dataset repair: see [No ZFS dataset repair](#no-zfs-dataset-repair).
 
 Two limits stay for the flow that first sends it. An instance that today's `instance.clone` made has no `user.source_snapshot`, so an order with a `source` refuses it with `incus.source_conflict` and changes nothing. Profiles are set only when the instance is copied; an existing instance keeps the profiles it has.
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one Incus instance. It holds no Orbit name or path, and its only fixed path is the Incus default socket. The order sends every project, instance, snapshot and profile name. It reads back the desired state and answers 0 changes on a repeat. Its input is typed and carries no command; the Rust code fixes every request.
 
 An executor reports it in its actions from agent 0.39.0, so the Gateway admits a flow that uses it only on Nodes that report it.
+
+An executor whose `incus.instance.ensure` stops a frozen instance reports the feature `incus.instance.stop_frozen`. An earlier one refuses that order with `incus.instance_state_unsupported` and changes nothing. So the Gateway sends a forced stop that may find the instance frozen, such as the stop of a sleeping Instance in `instance.destroy`, only to a Node that reports it. The feature has no version gate.
 
 #### incus.instance.read
 
@@ -931,6 +947,18 @@ A 404 on the first request answers `{"state": "absent"}`. Incus also answers 404
 - The read refuses only a listed name that cannot be one path part: empty, `.`, `..`, or holding a `/`.
 - An instance without snapshots answers `snapshots: []`.
 
+With `"expanded": true` (feature `incus.instance.read_expanded`) the answer adds three fields, all from the first request's answer, so the read makes no further request:
+
+- `type` is Incus's type of the instance, such as `container` or `virtual-machine`.
+- `ephemeral` is whether a stop deletes it.
+- `disks` lists every `disk` device of the instance's expanded devices, its profiles' included, sorted by key.
+- Each disk is `{"key", "pool", "source", "path", "origin"}`.
+- `pool`, `source` and `path` are the device's own values, or `null` where it has none. The root disk has no `source`; a host folder has no `pool`.
+- `origin` is `instance` for a key in the instance's own devices, also over a profile's device of that key.
+- `origin` is `profile` for a key that only a profile holds.
+
+Without `expanded`, or with `false`, the answer is byte-identical to that of an executor without the feature. The option takes only a boolean, else `incus.input_invalid` before any request. With `expanded`, an answer without a string `type`, a boolean `ephemeral`, an object `devices` and `expanded_devices`, or with a disk field that is not a string, fails `incus.api_failed`. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
+
 Every other Incus error fails `incus.api_failed`, a 404 on the list or on a snapshot removed during the read included. An unreachable socket, an answer for another name, or an answer without a status, a configuration of strings or a creation time fails the same way. So does a snapshot URL that is not `/1.0/instances/<name>/snapshots/<snapshot>` followed by exactly `?project=<project>`, or by nothing for `default`, and a snapshot answer for another name. The deadline fails `incus.operation_timeout`, as for `incus.instance.ensure`.
 
 The answer must fit one reply. The executor sends it only when its JSON string encoding, escapes included, is at most 60 KiB (`relay::MAX_OUTPUT_BYTES`: the 64 KiB reply bound of the relay and the observer less 4 KiB for the reply's other fields). A larger answer fails `incus.output_too_large` and sends nothing of it, never a cut answer.
@@ -947,7 +975,7 @@ Each speaks the Incus REST API over its unix socket and runs no command. The soc
 | --- | --- | --- |
 | `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket`; `present` also takes `description`, `config` (string map) and `ingress` and `egress` rules | Reads `/1.0/network-acls/<name>`. Creates it, or replaces description, configuration and rules with `PUT` under the `ETag` it read, only when one differs. `absent` deletes it only when `used_by` is empty, else `incus.acl_in_use`. |
 | `incus.device.ensure` | `project`, `instance`, `device` (the device key), `state`, `timeout_ms`, optional `socket`; `present` takes `config`, a string map with a `type` | Reads the instance's own devices and writes them back with `PUT` under the `ETag` it read, with only that key set or removed |
-| `incus.volume.ensure` | `project`, `pool`, `name` (a custom volume), `state`, `timeout_ms`, optional `socket`; `present` takes `source` (`pool`, `volume`, optional `snapshot` and `project`) and optional `config` | `present` copies the source without its snapshots and sets each given key that differs; `absent` deletes exactly that custom volume when nothing uses it and it holds no snapshot or backup |
+| `incus.volume.ensure` | `project`, `pool`, `name` (a custom volume), `state`, `timeout_ms`, optional `socket`; `present` takes `source` (`pool`, `volume`, optional `snapshot` and `project`) and optional `config`; `absent` takes optional `with_snapshots` | `present` copies the source without its snapshots and sets each given key that differs; `absent` deletes exactly that custom volume when nothing uses it and, without `with_snapshots`, it holds no snapshot or backup |
 
 `incus.device.ensure` never touches a profile's devices. Every other device and every other field of the instance stays as it was read. A missing instance answers `incus.instance_missing`. Incus removes a dependent disk's volume with the device, so a change cannot stay within the device key. So a `config` with a true `dependent` refuses `incus.input_invalid`, and an existing dependent disk refuses `incus.device_dependent` and is never changed or removed.
 
@@ -963,7 +991,9 @@ Every `present` reads the source after the destination's content type and proven
 
 An ISO volume, as the destination or the source, refuses `incus.volume_type_unsupported` before anything is created or deleted.
 
-`absent` deletes the volume only when its `used_by` is empty, else it refuses `incus.volume_in_use`. A DELETE also removes the volume's snapshots and backups, so a volume that has any refuses `incus.volume_has_snapshots` or `incus.volume_has_backups`. A marked volume while a copy runs refuses `incus.copy_in_progress`.
+`absent` deletes the volume only when its `used_by` is empty, else it refuses `incus.volume_in_use`. A DELETE also removes the volume's snapshots and backups, so a volume that has any refuses `incus.volume_has_snapshots` or `incus.volume_has_backups`.
+
+With `with_snapshots: true` it reads neither list and sends the one DELETE, which takes them with the volume. That DELETE follows the fresh read of the volume, so a volume in use, attached to an instance or named by a profile, refuses `incus.volume_in_use` first and keeps every snapshot. Incus itself refuses the DELETE of a volume in use before it deletes a snapshot, and that refusal fails `incus.api_failed`. A marked volume while a copy runs refuses `incus.copy_in_progress`. `present` with `with_snapshots` refuses `incus.input_invalid`.
 
 The ACL's `project` comes from the input, and Incus decides where the ACL lives. A project without `features.networks` keeps its ACLs in the `default` project, and Incus refuses `features.networks` without OVN. So on a Node without OVN, every `incus.acl.ensure` reads and writes the `default` project's ACLs whatever `project` names, and an ACL name must be unique across those projects.
 
@@ -973,9 +1003,31 @@ A rule takes `action` (`allow`, `allow-stateless`, `drop` or `reject`) and `stat
 
 Incus itself refuses to delete a volume that an instance uses, so `absent` has no switch to override `incus.volume_in_use`. A flow first removes the disk with `incus.device.ensure` and then the volume.
 
+Their receipts are fenced like `incus.instance.ensure`'s and `instance.destroy`'s, because they replace steps of the receipt-bound removal in `instance.destroy`. An order that expires before it takes its target lock settles nothing, so a resend of the step acts. A resend after a lost receipt answers the first result. The result goes back only after its `done` record is written. An executor with this reports `incus.acl.ensure_fenced`, `incus.device.ensure_fenced` and `incus.volume.ensure_fenced`, one feature each. An earlier one journals the expiry as the step's result, so the Gateway composes them into a receipt-bound run only on a Node that reports them. The features have no version gate.
+
 Every input is typed. An unknown field, a name that is not one plain path part (`[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`), a socket that is not a plain absolute path, or a `timeout_ms` outside its range refuses `incus.input_invalid` before any request. Each primitive reads the resource back after a change and answers `applied` with its number of changes. When the read-back differs from the input, it fails `incus.not_converged`. A socket it cannot open, an API error or a failed operation answers `incus.api_failed`; its detail goes only to the executor's log.
 
 They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incus resource, a program on the host with its own interface. Its name and input describe the ACL, device or volume, and the Gateway sends every project, pool, name, device, rule and key; the Rust code holds only the Incus default socket and the `user.source` and `user.source.copying` keys. Each is desired state with a read-back. Each sends only typed JSON that it builds itself, never a command from the order.
+
+#### No ZFS dataset repair
+
+Main's `instance.destroy` gives back the missing ZFS datasets of a container or inner volume, empty, after a refused delete, then deletes again. No primitive holds that repair, and `incus.instance.ensure` and `incus.volume.ensure` take no input for it.
+
+Real runs on Incus 7.0.2, the version on the Nodes, decided it. A delete succeeds without a refusal when the container's dataset is outside Incus's view, when one of its snapshot datasets is, or when a custom volume's dataset or snapshot dataset is. A refusal comes only from another cause, such as delete protection or a held snapshot. A repair cannot lift such a cause, and it adds writes to a dataset another holder may own. So a refused delete fails with its own code, `incus.operation_failed` or `incus.api_failed`.
+
+#### incus.volume.list
+
+`incus.volume.list` takes `project`, `pool`, `timeout_ms` (1000 to 600000), and optionally `name_prefix` and `socket`, checked as the other primitives of the family check them. A `name_prefix` is any non-empty text without a `/`, white space or a control character, as Incus admits in a name, so `#`, `%` and `;` are allowed. It never writes and runs outside the journal.
+
+It sends one `GET /1.0/storage-pools/<pool>/volumes?project=<project>`, without recursion, so the answer holds one URL per volume and no configuration. It reads no project first, because it changes nothing. A project without `features.storage.volumes` still lists its own container volumes, and Incus adds the `default` project's custom volumes to that list.
+
+It answers `{"volumes": [{"type", "name"}, …]}` in the order Incus lists them. Each URL must be `/1.0/storage-pools/<pool>/volumes/<type>/<name>` followed by exactly `?project=<project>` or by nothing, as Incus lists an image's volume. Incus percent-encodes the name, so `a#b%c;d` is listed as `a%23b%25c%3Bd`. The list answers the decoded name, and `name_prefix` matches the decoded name.
+
+A URL outside that shape fails `incus.api_failed`. So does a broken escape, a name that is not UTF-8 or that decodes to a `/`, white space, a control character, `.` or `..`. A missing project or pool, and any other Incus error, fail the same way.
+
+The answer is bounded like `incus.instance.read`'s: at most 60 KiB as a JSON string, else `incus.output_too_large`.
+
+It meets the [five conditions](#what-a-primitive-may-be). It reads one Incus pool's volume list in one project and holds no Orbit name or pattern: the Gateway matches the names it owns. The project, pool and prefix come from the Gateway, it only reads, and its one request is fixed.
 
 ### The docker family
 
@@ -1113,35 +1165,13 @@ When `instance.t3` receives `pairing` (`{label, scopes}`) on an executor adverti
 
 ### The process family
 
-The `process` family (`crates/process`) predates the catalogue. A unit's start and stop and the Node timer of [`schedule.enable`](/reference/gateway-engine#scheduleenable) compose the strict `systemd.unit.ensure` instead, and a container's start and stop the parity `docker.container.ensure`. A [restart](/reference/gateway-engine#processrestart) composes `systemd.unit.read` and the parity `systemd.unit.restart` for a unit, and `docker.container.read` and the parity `docker.container.restart` for a container. A new admission sends no action of this family; only a step bound with one before the release still sends it, until it ends.
+The `process` family holds no action. Its four actions, `process.ensure_state`, `process.read_instance`, `process.restart` and `schedule.ensure_timer`, predated the catalogue and are deleted (ADR 0271 row 5). A unit's start and stop and the Node timer of [`schedule.enable`](/reference/gateway-engine#scheduleenable) compose the strict `systemd.unit.ensure`, and a container's start and stop the parity `docker.container.ensure`. A [restart](/reference/gateway-engine#processrestart) composes `systemd.unit.read` and the parity `systemd.unit.restart` for a unit, and `docker.container.read` and the parity `docker.container.restart` for a container. A step an Operation bound to a deleted action fails at `Engine::retire` with a code that action gave, so its public failure reads as before.
 
-App-dev enables it from agent 0.31.0 (`NodeExecutorInput::FamilySince`); its restart actions come with agent 0.33.0, and the Gateway routes a restart only to a Node that reports them. App-prod does not enable the family yet. Its actions target a part of the Node (`<node>:process-<id>`, `<node>:schedule-<uuid>`), so two orders for one Process or Schedule run one at a time. Every name is checked against the Process or Schedule it belongs to, and every command is a fixed argv. Each change runs only when the read state differs, so a repeat reports `applied` with 0 changes.
-
-| Shape | Change | Read-back |
-| --- | --- | --- |
-| Host systemd unit | `systemctl enable` or `disable`, then `start` or `stop` | `LoadState=loaded`, `ActiveState` `active` or `inactive` exactly, and the admitted `UnitFileState` (`disabled` for a stop and for an on-demand start) |
-| Host Docker container | `docker container start` or `stop`, by the exact saved name | `State.Status` `running` or `exited` exactly (`created` fails) and the admitted image; an inspect answer for another name fails |
-| Schedule Node timer | `systemctl enable`, then `start`, of `orbit-schedule-<uuid>.timer` only | `LoadState=loaded`, `UnitFileState=enabled`, `ActiveState=active`; the receipt's `output` carries them with `NextElapseUSecRealtime` |
-
-A restart is not a desired state, so the family binds it to its order. `process.read_instance` answers the run in place as `{"instance": …}`: a unit's `InvocationID`, a random ID systemd gives each run and that is empty while the unit is stopped, or a container's `<ID>@<State.StartedAt>`. The Gateway pins that answer into the `process.restart` order, so every send of the step carries the same run. The restart first applies the unit's boot policy, as Swamp's `Set boot policy` does on every run. Then it reads the run again, so a run that changed meanwhile is left alone:
-
-| On the Node | What `process.restart` does | `restarted` |
-| --- | --- | --- |
-| The pinned run, and no attempt for this order | Syncs an attempt file for the order (`/var/lib/orbit/executor/process-restart/<operation>-<step>`), then runs `systemctl restart` or `docker container restart` | `now` |
-| Another run, and no attempt | Nothing: the run it would replace already ended | `already` |
-| An attempt for this order | Never restarts again: it waits up to 30 s for a new run, else fails `process.restart_unresolved` | `recovered` |
-
-The read-back keeps identity and readiness apart. It reads up to 30 times, 1 s apart, while the pinned run is still in place, no run has started yet (an empty InvocationID), or the new run is still changing state, and never restarts while it waits. A verified run is a run other than the pinned one, and a unit loaded, `active` and at its admitted boot policy, or a container `running` with its admitted image. Otherwise the step fails `process.state_mismatch`, `process.restart_unverified`, or `process.restart_unresolved` after an earlier attempt.
-
-The attempt file stays after the result, so the order stays spent across a crash or a reboot before its `done` record is durable. Files older than two days are pruned only after the executor's startup recovery has finished every open order, so an attempt stays while its order is recoverable, however long the outage. A resend whose `done` record exists gets the journal's stored result, as for every fenced action.
-
-Each phase has its own code: `process.boot_failed` for the boot policy, `process.apply_failed` for the read before the restart and the restart, `process.read_failed` for a read after it. The output is a JSON object with `instance` and `restarted`, in key order (`contract/fixtures/executor-process-restart-output.json`).
-
-A unit in an Instance container is not covered: Swamp first moves the container's app account with a script, which no fixed argv reproduces, so the Gateway keeps that shape on Swamp. A property `systemctl show` leaves out never counts as its value. Each failure code names its phase: the change (`process.apply_failed`, `process.unit_missing`, `process.container_missing`), a stop's plain `systemctl stop` after it (`process.unit_stop_failed`), the read-back read (`process.read_failed`, `schedule.read_failed`) or a read of another state (`process.state_mismatch`, `schedule.state_mismatch`); the Gateway keeps these step codes beside the public `operation.native_failed` a Swamp run records.
+App-dev still enables the family (`NodeExecutorInput::RoleFamilies`), as vpn enables `dns`, so every executor keeps the name: one that did not would refuse to start on an enabled file that names it. The Gateway release that stops sending the four actions goes first; the agent pin that deletes them follows it.
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read`, `git.history.read`, `incus.instance.read`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read`, `git.history.read`, `incus.instance.read`, `incus.volume.list`, `systemd.unit.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, and no [journaled read](#journaled-reads), so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
 
@@ -1155,7 +1185,7 @@ The calls, their environment and their overrides are exactly the SSH reader's, s
 
 `systemd.unit.read` and `docker.container.read` take an optional `"replay": "first"`. Only that string opts in: `null`, `{"first": null}`, a list or any other value fails `host.input_invalid` or `docker.input_invalid` before any call, and `Action::replay` reads the order by the same rule. An executor with the host family reports the `systemd.unit.read_replay` feature, and one with the docker family `docker.container.read_replay`. Agent `0.47.0` refuses the field, so the Gateway sends it only to a Node that reports the feature. The read runs the same calls and answers the same.
 
-With it, the order is journaled as `process.read_instance` is (`Action::replay` answers `Replay::First`): a `seen` record, an `open` record, and a `done` record that holds the first answer under the order's Operation, action and target, whether that answer is a run or a failure.
+With it, the order is journaled as the deleted `process.read_instance` was (`Action::replay` answers `Replay::First`): a `seen` record, an `open` record, and a `done` record that holds the first answer under the order's Operation, action and target, whether that answer is a run or a failure.
 
 The answer goes back only once its `done` record is written and synced to disk, so a power loss never drops an answer that went out. When that record cannot be written, the order is refused `journal_write_failed` and no answer is kept. Only a read that ran is a first answer. An order can expire before it runs, while it waits for the target lock or because a crash left only its `seen` record. That expiry settles nothing, and a fresh order for the step reads.
 
@@ -1185,7 +1215,7 @@ At startup, the executor creates the `journal.accepts` marker, marks any `seen`-
 
 An `open`-without-`done` `conn.session.issue` or `conn.pairing.issue` is never replayed: it may have made its item. Recovery records `conn.issue_outcome_unknown` for it instead ([The Conn Server primitives](#the-conn-server-primitives)).
 
-For the fenced actions (`instance.destroy`, `instance.fetch_branch`, the fenced steps of `tasks.sync`, and the Route update's steps), an order that expires before taking the target lock never settles the step, and a result goes back only after its `done` record is durable. A terminal receipt is sent only after the executor appends its `done` record. It retains a terminal refusal, such as `instance.removal_dataset_taken`, just like a successful removal. After a lost receipt, a fresh order for the same step returns that stored result without repeating the deletion, as long as the order expires within the [journal's replay window](/reference/gateway-engine#instancedestroy).
+For the fenced actions (`instance.destroy`, `discard`, `instance.fetch_branch`, the fenced steps of `tasks.sync`, and the Route update's steps), an order that expires before taking the target lock never settles the step, and a result goes back only after its `done` record is durable. A terminal receipt is sent only after the executor appends its `done` record. It retains a terminal refusal, such as `instance.removal_dataset_taken`, just like a successful removal. After a lost receipt, a fresh order for the same step returns that stored result without repeating the deletion, as long as the order expires within the [journal's replay window](/reference/gateway-engine#instancedestroy).
 
 ### Repeated receipts of a copy sync
 
@@ -1249,6 +1279,16 @@ Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway 
 Signed `sleep` saves every non-`max` `memory.swap.max` limit in the container cgroup subtree and freezes via the Incus local API. It scans readable present and swapped pages (excluding kernel guard markers with bit 58) and atomically fsyncs the restore plan under `/var/lib/orbit/executor/power`. It then reclaims memory (waiting up to 2 seconds under the 32 MiB residual policy) and writes the asleep marker last.
 
 `discard` removes the saved plan and limits record after a stop or fresh boot. Containers frozen by the kernel while Incus reports them running refuse with `instance.container_frozen_unmanaged`.
+
+### A fenced discard
+
+`discard` refuses `instance.power_discard_failed` unless Incus reports the container stopped or absent. It is fenced, as a receipt-bound removal needs: an order that expires before the Instance's target lock settles nothing, and its answer goes back only after its `done` record. An executor reports `discard.fenced` from the release that fences it.
+
+### The legacy helper's discard
+
+With `"legacy": true` (feature `discard.legacy`), `discard` first runs main's fixed call of the legacy Python helper, as `instance.destroy` does: `timeout 60 systemd-run --unit=orbit-instance-power-<id> --wait --pipe --collect --quiet /usr/local/libexec/orbit-instance-power discard --instance <id>`. The helper's own unit serializes the call with a helper still at work. While that unit is loaded, the call starts again every 250 ms, 40 starts at most.
+
+The helper must answer `{"outcome": "discarded"}`. Any other answer or failure refuses `instance.power_discard_failed` before this engine's state changes, and the executor logs the redacted error. The id is the order's target, a checked number. The order supplies nothing else, so the call stays inside the power family's [named exception](#primitives-that-span-more-than-one-file-or-call). An order without `legacy`, or with `false`, runs no helper, as before the feature; any other value refuses `instance.power_discard_failed`. `discard` keeps the folder `/var/lib/orbit/executor/power/<id>` itself; a removal flow removes it with `file.ensure`.
 
 ## Rust wake
 
