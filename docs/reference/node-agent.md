@@ -49,8 +49,7 @@ Agents 0.43.0 to 0.46.0 add more host, git and docker primitives, and 0.44.0 rem
 - **Removed in 0.44.0:** Agent `0.44.0` deletes `route.publish_site`, `route.withdraw_site` and `dns.publish_records`. The `route` and `dns` families stay known, so family gates are unchanged.
 - **Container parity in 0.45.0:** `docker.container.ensure` takes `parity` and reports the `docker.container.parity` feature.
 - **Git queries in 0.45.0:** `git.history.read` adds the `ref` and `common_paths` queries, and `git.fetch` works without `into`.
-- **Git features in 0.46.0:** the agent reports `git.history.ref`, `git.history.common_paths` and `git.fetch.objects_only`.
-- **Worktree renames in 0.46.0:** `git.worktree.read` takes `renames` and reports the `git.worktree.renames` feature.
+- **Git features in 0.46.0:** `git.worktree.read` takes `renames`. The agent reports `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only` and `git.worktree.renames`.
 
 Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.ensure` to the [incus family](/reference/executor#the-incus-family) on app-dev. They speak the Incus API over its socket.
 
