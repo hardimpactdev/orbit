@@ -140,7 +140,7 @@ final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineS
         $failed = $run->failed();
         $data = match (true) {
             $failed !== null => ['status' => 'failed', 'error_code' => $failed->error_code,
-                'failure' => ['failed_step' => self::failedStep($failed->name, $failed->error_code), 'stderr_recorded' => false]],
+                'failure' => RouteEngineFlow::failure(self::failedStep($failed->name, $failed->error_code), $failed)],
             $run->succeeded() => ['status' => 'succeeded', 'error_code' => null],
             default => ['status' => 'cancelled', 'error_code' => 'operation.cancelled', 'result' => []],
         };
