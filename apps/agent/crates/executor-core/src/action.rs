@@ -102,7 +102,8 @@ macro_rules! actions {
             /// expiry before the target lock is not journaled as one, and a result goes back only once its `done` record is durable.
             /// A Route withdrawal's DNS and site steps are fenced too: they run inside a receipt-bound removal. The Route actions are
             /// fenced for an engine-run Route update (route.update), whose target stays fenced until each receipt. The host primitives
-            /// that change a resource replace them in the Route flows (ADR 0271, Actions that predate the rule), so they are fenced too.
+            /// that change a resource replace them in the Route flows (ADR 0271, Actions that predate the rule), so they are fenced too. The
+            /// incus writes are fenced because they replace `instance.destroy`'s steps in its receipt-bound removal.
             pub fn receipt_fenced(self) -> bool {
                 match self {
                     $(Self::$variant => flag!(fenced; $($flag)*),)*
@@ -177,8 +178,9 @@ actions! {
     ConnProjectEnsure = "conn.project.ensure", Host, Node;
     /// Issue one session of a Conn Server, its token sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
-    /// Drop a stopped or replaced Instance's prepared state.
-    Discard = "discard", Power, Instance;
+    /// Drop a stopped or replaced Instance's prepared state; with `legacy`, the legacy power helper's state first. Fenced: it
+    /// runs inside a receipt-bound removal.
+    Discard = "discard", Power, Instance, fenced;
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
@@ -216,9 +218,9 @@ actions! {
     /// Read one HTTP answer with a bounded wait and a typed expectation (ADR 0271 N3). Read-only. Its target is the Node.
     HttpProbe = "http.probe", Host, Node, read_only;
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
-    IncusAclEnsure = "incus.acl.ensure", Incus, Node;
+    IncusAclEnsure = "incus.acl.ensure", Incus, Node, fenced;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
-    IncusDeviceEnsure = "incus.device.ensure", Incus, Node;
+    IncusDeviceEnsure = "incus.device.ensure", Incus, Node, fenced;
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure = "incus.instance.ensure", Incus, Node, fenced;
@@ -227,7 +229,10 @@ actions! {
     IncusInstanceRead = "incus.instance.read", Incus, Node, read_only;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
-    IncusVolumeEnsure = "incus.volume.ensure", Incus, Node;
+    IncusVolumeEnsure = "incus.volume.ensure", Incus, Node, fenced;
+    /// Read the type and name of each storage volume of one Incus pool in one project through the Incus API (ADR 0271 N3).
+    /// Read-only. Its target is the Node.
+    IncusVolumeList = "incus.volume.list", Incus, Node, read_only;
     /// Check the copy's workspace out on its branch and merge its `.env` (ADR 0271). Its target is the copy.
     InstanceCheckout = "instance.checkout", Instance, Instance;
     /// Make an Instance container from its default's seed: its ACL, the seed copy and the T3 proxy (ADR 0271). Its target
@@ -267,20 +272,8 @@ actions! {
     JsonEnsure = "json.ensure", Host, Node, fenced;
     /// Converge one entry of the access list of one path (ADR 0271 N3). Its target is the Node.
     PosixAclEnsure = "posix.acl.ensure", Host, Node, fenced;
-    /// Converge one host Process, a systemd unit or a Docker container, to running or stopped and
-    /// its boot policy, and read it back (ADR 0271). Its target is the Node's part for that Process (`<node>:process-<id>`).
-    ProcessEnsureState = "process.ensure_state", Process, Node, fenced;
-    /// Read the run a Process restart replaces: a unit's `InvocationID` or a container's ID and start time (ADR 0271).
-    /// Its target is the Node's part for that Process (`<node>:process-<id>`).
-    ProcessReadInstance = "process.read_instance", Process, Node, fenced;
-    /// Restart one host Process at most once per order, only while it still runs the pinned run, and read a new run back
-    /// (ADR 0271). Its target is the Node's part for that Process (`<node>:process-<id>`).
-    ProcessRestart = "process.restart", Process, Node, fenced;
     /// Does nothing and reports `done`. Its target is the Node itself.
     ProofNoop = "proof.noop", Proof, Node;
-    /// Enable and start a Schedule's own Node timer and read it back (ADR 0271). Its target is the Node's part for that
-    /// Schedule (`<node>:schedule-<uuid>`).
-    ScheduleEnsureTimer = "schedule.ensure_timer", Process, Node, fenced;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
@@ -354,7 +347,8 @@ pub enum Family {
     Dns,
     /// Instance containers made from a seed (ADR 0271).
     Instance,
-    /// A Process's run state and a Schedule's Node timer (ADR 0271).
+    /// No action: a Process's start, stop and restart and a Schedule's Node timer compose the host and docker primitives
+    /// (ADR 0271). App-dev's enabled file still names it.
     Process,
     /// Host-resource primitives: files, lines of a file, dotenv and JSON keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
@@ -436,16 +430,13 @@ mod tests {
         assert_eq!("wake".parse::<Action>(), Ok(Action::Wake));
         assert_eq!(Action::Wake.family(), Family::Power);
         assert!("dns.publish_records".parse::<Action>().is_err(), "a deleted action no longer parses");
+        for deleted in ["process.ensure_state", "process.read_instance", "process.restart", "schedule.ensure_timer"] {
+            assert!(deleted.parse::<Action>().is_err(), "{deleted} is deleted");
+        }
+        // The process family holds no action, as the dns family; a Node whose enabled file still names it starts.
+        assert!(Enabled::parse("process\n").is_ok(), "the process family stays a known name");
         assert_eq!("instance.clone".parse(), Ok(Action::InstanceClone));
         assert!(Enabled::parse("instance\n").expect("valid file").allows(Action::InstanceClone));
-        assert_eq!("process.ensure_state".parse(), Ok(Action::ProcessEnsureState));
-        assert_eq!("schedule.ensure_timer".parse(), Ok(Action::ScheduleEnsureTimer));
-        assert_eq!("process.restart".parse(), Ok(Action::ProcessRestart));
-        assert_eq!("process.read_instance".parse(), Ok(Action::ProcessReadInstance));
-        assert!(Enabled::parse("process\n").expect("valid file").allows(Action::ProcessRestart));
-        assert_eq!(Action::ScheduleEnsureTimer.family(), Family::Process);
-        assert!(Enabled::parse("process\n").expect("valid file").allows(Action::ProcessEnsureState));
-        assert!(!Enabled::parse("instance\n").expect("valid file").allows(Action::ProcessEnsureState));
         assert_eq!("systemd.unit.restart".parse(), Ok(Action::SystemdUnitRestart));
         assert_eq!("systemd.unit.signal".parse(), Ok(Action::SystemdUnitSignal));
         assert!(Enabled::parse("host\n").expect("valid file").allows(Action::SystemdUnitSignal));
@@ -475,7 +466,6 @@ mod tests {
         assert!(Action::SystemdUnitRead.outside_journal(&serde_json::json!(["web.service", 2000, "first"])));
         assert!(Action::DockerContainerRead.outside_journal(&serde_json::json!(["/run/docker.sock", "web-1", 2, "first"])));
         assert!(Action::FileRead.outside_journal(&first));
-        assert!(!Action::ProcessReadInstance.outside_journal(&first));
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
         assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));

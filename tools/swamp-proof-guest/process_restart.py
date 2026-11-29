@@ -14,10 +14,9 @@ class RestartLane(ProcessLane):
     act compares the run identity before and after: it must change exactly once per order."""
     KINDS = ('process.restart',)
     # A unit's restart composes the host family's systemd.unit.read and parity systemd.unit.restart, a container's the docker
-    # family's docker.container.read and parity docker.container.restart. The process family stays enabled, so the Node also
-    # reports process.read_instance and process.restart and the journal shows the Gateway no longer sends them.
+    # family's docker.container.read and parity docker.container.restart. The process family stays enabled and holds no action.
     FAMILY, PRESENT, ABSENT = 'host\nprocess\ndocker', 'systemd.unit.restart', 'systemd.unit.read'
-    ALSO = ('docker.container.read', 'docker.container.restart', 'process.read_instance', 'process.restart')
+    ALSO = ('docker.container.read', 'docker.container.restart')
     # Each runtime's read and restart, and the inputs they need (the read's replay, the restart's parity), without which the whole
     # Operation goes to Swamp.
     ACTIONS = {'systemd': ('systemd.unit.read', 'systemd.unit.restart'), 'docker': ('docker.container.read', 'docker.container.restart')}
@@ -170,7 +169,7 @@ class RestartLane(ProcessLane):
     def read_replay(self, name, sibling=None):
         """process:restart with the read step's receipt dropped after the Node read run A, and a new run B started before the resend:
         the read's `replay: first` order answers A again, so the restart finds B, answers `already` and restarts nothing, as
-        main's journaled process.read_instance did."""
+        main's journaled process.read_instance did before its deletion."""
         fixture = self.processes[name]
         path = f'processes/{fixture["id"]}'
         target = f'{self.node_id}:process-{fixture["id"]}'

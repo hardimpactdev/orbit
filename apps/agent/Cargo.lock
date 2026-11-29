@@ -1700,7 +1700,6 @@ dependencies = [
  "orbit-executor-incus",
  "orbit-executor-instance",
  "orbit-executor-power",
- "orbit-executor-process",
  "orbit-executor-route",
  "serde",
  "serde_json",
@@ -1750,6 +1749,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "orbit-executor-core",
+ "orbit-executor-instance",
  "serde",
  "serde_json",
  "sha2",
@@ -1807,14 +1807,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "orbit-executor-process"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
