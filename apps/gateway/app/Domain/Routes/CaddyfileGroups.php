@@ -62,13 +62,18 @@ final readonly class CaddyfileGroups
             array_splice($pieces, $at + 1, 0, [$insert]);
         }
         $composed = implode('', array_map(static fn (array $piece): string => $piece['raw'].$piece['gap'], $pieces));
-        // The names only the withdrawn blocks served must be served by no block that is left.
-        $withdrawn = array_diff(array_merge([], ...array_map(static fn (array $block): array => self::names($block['text']), $removed)), self::names($after));
-        foreach (array_slice(self::pieces($composed, $node), 1) as $piece) {
-            $kept = array_intersect(self::names($piece['text']), $withdrawn);
-            if ($kept !== []) {
-                self::conflict($node, 'serves '.reset($kept).' in site '.str_replace("\0", ' ', (string) $piece['key']).', which this Route did not write');
+        // The hosts only the withdrawn blocks served must be served nowhere in what is left: the global options and any text before
+        // the first marker included, whatever the scheme, port or indentation of the address that names them.
+        $withdrawn = array_diff(array_merge([], ...array_map(static fn (array $block): array => self::hosts($block['text']), $removed)), self::hosts($after));
+        $kept = array_intersect(self::hosts($composed), $withdrawn);
+        if ($kept !== []) {
+            $at = 'outside its site blocks';
+            foreach (self::pieces($composed, $node) as $piece) {
+                if ($piece['key'] !== null && array_intersect(self::hosts($piece['text']), $kept) !== []) {
+                    $at = 'in site '.str_replace("\0", ' ', $piece['key']);
+                }
             }
+            self::conflict($node, 'still serves '.reset($kept).' '.$at.', which this Route did not write');
         }
 
         return $composed;
@@ -124,15 +129,33 @@ final readonly class CaddyfileGroups
     }
 
     /**
-     * The site addresses a Caddyfile text serves: each top-level line that opens a site block, split at commas and spaces.
+     * The hosts a Caddyfile text serves, as Caddy reads its site addresses: each line that opens a block outside any other block,
+     * whatever its indentation, but the global options and a snippet. Each address loses its scheme, path and port, so
+     * `https://shop.orbit:444` and `shop.orbit` are one host.
      *
      * @return list<string>
      */
-    private static function names(string $text): array
+    public static function hosts(string $text): array
     {
-        preg_match_all('/^([^\s#{(][^{\n]*?)\s*\{\s*$/m', $text, $matches);
+        $hosts = [];
+        $depth = 0;
+        foreach (explode("\n", $text) as $line) {
+            $line = trim($line);
+            if ($line === '' || str_starts_with($line, '#')) {
+                continue;
+            }
+            if ($depth === 0 && str_ends_with($line, '{') && ! str_starts_with($line, '(')) {
+                foreach (preg_split('/[\s,]+/', rtrim(substr($line, 0, -1)), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $address) {
+                    $host = (string) preg_replace(['#\A[a-z][a-z0-9+.-]*://#i', '#/.*\z#', '#:\d*\z#'], '', $address);
+                    if ($host !== '') {
+                        $hosts[] = strtolower($host);
+                    }
+                }
+            }
+            $depth = max(0, $depth + substr_count($line, '{') - substr_count($line, '}'));
+        }
 
-        return array_values(array_unique(array_merge([], ...array_map(static fn (string $line): array => preg_split('/[\s,]+/', $line, -1, PREG_SPLIT_NO_EMPTY) ?: [], $matches[1]))));
+        return array_values(array_unique($hosts));
     }
 
     private static function conflict(int $node, string $why): never

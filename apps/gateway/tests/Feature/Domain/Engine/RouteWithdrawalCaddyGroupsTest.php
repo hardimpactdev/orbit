@@ -357,3 +357,33 @@ it('asks each range in the shape the executor admits', function (): void {
     expect(array_unique(array_map(static fn (array $input): string => json_encode(array_keys($input['content'])), $node->ranges)))->toBe(['["offset","length"]'])
         ->and(array_unique(array_column(array_column($node->ranges, 'content'), 'length')))->toBe([32_768]);
 });
+
+/** The recorded format (Op 38031): the departing web-root Route first, its address with a scheme, a nested block in the body. */
+const GroupsOwned = "# orbit: app-dev app-instance-16\nhttps://owned-95efde14.proof.test {\n\tlog {\n\t\toutput discard\n\t}\n\treverse_proxy 10.44.0.16:80\n}\n";
+
+const GroupsOwnedDev = "# orbit: app-dev app-instance-16-dev\nhttps://owned-95efde14.proof.test:444 {\n\treverse_proxy 10.44.0.16:5173\n}\n";
+
+const GroupsMerged = "# orbit: app-dev app-instance-17\nhttps://merged.proof-clones-95efde14.nested-dev {\n\treverse_proxy 10.44.0.17:80\n}\n";
+
+it('refuses, before any write, a departing host still served anywhere outside the blocks it removes', function (string $live, bool $refused): void {
+    $withdraw = fn () => CaddyfileGroups::withdraw(groupsCaddyfile(GroupsOwned, GroupsMerged, GroupsOwnedDev), groupsCaddyfile(GroupsMerged), $live, 3);
+
+    if ($refused) {
+        expect($withdraw)->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('owned_revision_conflict')
+            ->and($refusal->getMessage())->toContain('still serves owned-95efde14.proof.test'));
+    } else {
+        expect($withdraw())->toBe(groupsCaddyfile(GroupsMerged));
+    }
+})->with([
+    'really absent' => [groupsCaddyfile(GroupsMerged), false],
+    'the first marker removed' => [groupsCaddyfile(str_replace("# orbit: app-dev app-instance-16\n", '', GroupsOwned), GroupsMerged, GroupsOwnedDev), true],
+    'the first marker malformed' => [groupsCaddyfile(str_replace('# orbit: app-dev', '# orbit app-dev', GroupsOwned), GroupsMerged, GroupsOwnedDev), true],
+    'the address indented' => [groupsCaddyfile(str_replace("\nhttps://owned", "\n    https://owned", GroupsOwned), GroupsMerged, GroupsOwnedDev), true],
+    'https://host written as host' => [groupsCaddyfile(str_replace('https://owned', 'owned', GroupsOwned), GroupsMerged, GroupsOwnedDev), true],
+    'only the dev port left, as host:port' => [groupsCaddyfile(GroupsMerged, str_replace('https://owned', 'OWNED', GroupsOwnedDev)), true],
+]);
+
+it('reads hosts as Caddy reads site addresses: outside any block, without scheme, path or port, and never a snippet or directive', function (): void {
+    expect(CaddyfileGroups::hosts("{\n\tadmin off\n}\n(common) {\n\tlog\n}\n  https://a.orbit:444/x, b.orbit {\n\treverse_proxy https://c.orbit {\n\t}\n}\n"))
+        ->toBe(['a.orbit', 'b.orbit']);
+});
