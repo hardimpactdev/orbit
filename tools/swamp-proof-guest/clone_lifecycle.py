@@ -984,6 +984,12 @@ if [ "${n:-0}" -gt 0 ]; then echo "git-config $n"; fi
 SENTINEL = 'x-access-' + 'token:proof-sentinel@example.invalid'
 
 
+def step_timings(steps):
+    """How long each engine step took from its first send to its end. A step the engine settled without sending, such as one the
+    sync did not need, has no first send and no timing."""
+    return {step['name']: step['done_ms'] - step['first_sent_ms'] for step in steps if step['done_ms'] is not None and step['first_sent_ms'] is not None}
+
+
 class SyncLane(CloneLane):
     """Task-copy syncs of one ready clone through the signed executor and through Swamp, read back inside the copy."""
     KINDS = ('instance.create', 'instance.destroy', 'tasks.sync')
@@ -1406,7 +1412,7 @@ class SyncLane(CloneLane):
         signed, legacy = self.syncs[engine], self.syncs[swamp]
         comparison = {'engine_ms': signed['request_through_terminal_ms'], 'swamp_ms': legacy['request_through_terminal_ms'],
                       'swamp_production_median_ms': 24500, 'same_copy': signed['instance'] == legacy['instance'],
-                      'engine_steps_ms': {step['name']: step['done_ms'] - step['first_sent_ms'] for step in signed['operation']['steps'] if step['done_ms']},
+                      'engine_steps_ms': step_timings(signed['operation']['steps']),
                       'swamp_gateway_start_ms': legacy['operation'].get('dispatch_timing'),
                       'same_result': signed['result'] == legacy['result'],
                       'bundled_engine': signed['bundled'], 'both_imported': not signed['before']['holds_tip'] and not legacy['before']['holds_tip']}
