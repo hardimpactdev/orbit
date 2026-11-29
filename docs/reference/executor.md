@@ -675,11 +675,11 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
-| `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref` and `common_paths` queries need features `git.history.ref` and `git.history.common_paths` | `{"answers"}` |
+| `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached` | `{"answers"}` |
 
 `git.fetch`, `git.checkout`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
-An executor with the git family reports the `git.history.ref`, `git.history.common_paths` and `git.fetch.objects_only` features. Earlier agents do not report them. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
+An executor with the git family reports the `git.history.ref`, `git.history.common_paths`, `git.history.count_set`, `git.history.reached` and `git.fetch.objects_only` features. Earlier agents do not report them. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
 
 `git.fetch` fetches `+<ref>:<into>`, both full refs, from a `source` that is either `{"url": {"url", "credential"}}`, with the credential optional, or `{"bundle": {"path"}}`. It reads the source's ref first, with `ls-remote` or `bundle list-heads`. A source that lacks `ref` answers `commit: null`, changes nothing and makes no repository.
 
@@ -714,7 +714,7 @@ A reset or clean also refuses a work tree with assume-unchanged or skip-worktree
 
 Otherwise `git.ref.ensure` runs `update-ref --no-deref <ref> <new> <old>` or `update-ref --no-deref -d <ref> <old>`, Git's compare-and-swap under the ref's lock. A ref that holds neither value fails `git.ref_conflict` and stays as it is.
 
-No primitive acts through a symbolic ref. Each ref it reads is checked with `symbolic-ref --quiet` first: `into`, a branch, `HEAD`'s branch, `against`, every local branch, the ref of `git.ref.ensure` and every ref of `git.history.read`. A symbolic one refuses `git.ref_symbolic`, and its referent is never touched or certified.
+No primitive acts through a symbolic ref. Each ref it reads is checked with `symbolic-ref --quiet` first: `into`, a branch, `HEAD`'s branch, `against`, every local branch, the ref of `git.ref.ensure` and every ref of `git.history.read`. A symbolic one refuses `git.ref_symbolic`, and its referent is never touched or certified. Only the implicit `--remotes` of `count_set`'s `not_remotes` reads through one: it names no ref, and excludes what every ref under `refs/remotes/` reaches, a symbolic `refs/remotes/origin/HEAD` included. A symbolic ref named in a list, under `refs/heads/` for `tips_refs`, or at `refs/stash`, still refuses.
 
 `git.worktree.read` answers `{"state": "present", "head", "branch", "staged", "unstaged", "unmerged", "modified", "untracked", "stashes", "heads"}`. `ahead` and `behind`, against the full ref `against`, are added when asked. `modified` and `untracked` each hold the full `count`, the `paths` exactly as Git names them in Git's order, and `truncated`. The paths stop where the answer, as the receipt embeds it in a JSON string, would pass 48 KiB, which leaves 16 KiB of the relay's 64 KiB. `stashes` lists each stash entry newest first, with its `commit` and its reflog `label`. `heads` maps every ref under `refs/heads/` by its full name to its commit, so no two branches share a key. The Gateway compares these with its recorded baseline and decides whether the work is dirty or published.
 
@@ -823,12 +823,14 @@ When `path` already holds the same bytes, the new file is removed, `path` takes 
 | `{"reachable": {"tips", "not"}}` | `{"commits", "truncated"}`: the commits `tips` reach and `not` does not, newest first |
 | `{"ref": R}` | The object id the full ref R names, as `show-ref --verify --hash` gives it, whatever the object's type, or `null` when R does not exist |
 | `{"common_paths": {"to", "base", "against", "names"}}` | `{"base_count", "count", "names"}`: how many paths `to` changed since `base`, how many of those also differ from `to` in every held revision of `against`, and the first `names` of them |
+| `{"count_set": {"tips", "tips_refs", "not", "not_remotes", "ignore_missing", "minus"}}` | How many commits `tips` and `tips_refs` reach that `not` and, with `not_remotes`, the remote-tracking refs do not, less those of `minus`: exact, as a 64-bit count, with no list |
+| `{"reached": {"commits", "from", "not"}}` | `{"count", "mask"}`: which of `commits` the repository holds and `from` reaches but `not` does not |
 
 A commit is a full object id. X, Y, `from`, `to`, `tips` and `not` each take a full object id or a full ref, and a ref is resolved one level first: a symbolic one refuses `git.ref_symbolic`. A list names at most 5,000 commits. `holds` and `reachable` skip a missing commit or ref (`--ignore-missing`), and any other query on one fails `git.read_failed`. `reachable` stops at 5,000 commits. Both `changed_paths` and `reachable` lists share the answer's 48 KiB bound in query order, whatever their kind, so a later list never takes an earlier one's share, and each says `truncated` when it stops early. The read takes no lock, writes nothing, and fails `git.read_timeout` at `budget_ms`.
 
 `ref` takes a full ref only, never an object id. A symbolic R fails the whole read with `git.ref_symbolic`, and a missing one answers `null`.
 
-A read that asks `ref` or `common_paths` fails `git.repository_missing` only on genuine absence: the repository path is missing, or neither its `HEAD` nor its `.git` entry is. Each is looked up without following a final link, so a `HEAD` that links to an unborn branch is a repository. Any other lookup failure, such as a folder that cannot be read, fails `git.read_failed`. So a caller can read a missing mirror as holding no ref. Every other failure stays `git.read_failed`, and a read without these queries fails as before.
+A read that asks `ref`, `common_paths`, `count_set` or `reached` fails `git.repository_missing` only on genuine absence: the repository path is missing, or neither its `HEAD` nor its `.git` entry is. Each is looked up without following a final link, so a `HEAD` that links to an unborn branch is a repository. Any other lookup failure, such as a folder that cannot be read, fails `git.read_failed`. So a caller can read a missing mirror as holding no ref. Every other failure stays `git.read_failed`, and a read without these queries fails as before.
 
 `common_paths` reads Δ(X, `to`), the paths `diff-tree -r --no-renames --name-only -z` names between X and `to`, compared as raw bytes. `base_count` is |Δ(`base`, `to`)|. `count` is |Δ(`base`, `to`) ∩ Δ(a₁, `to`) ∩ …| over the commits aᵢ that the revisions of `against` name, in order, full and never truncated; the read stops diffing once the intersection is empty. A tag in `against`, as a ref or an id, stands for the commit it names (`rev-list --no-walk`).
 
@@ -845,7 +847,48 @@ Each name is decoded as lossy UTF-8, so a path that is not UTF-8 is counted and 
 
 The path sets stay in the executor's memory. A `ref` or `common_paths` answer is constant in size apart from its names, so it takes nothing from the lists' 48 KiB share. The whole answer must fit the receipt's own bound (`MAX_OUTPUT_BYTES`), so lists give way only when the names are that long. Names that alone pass it fail `git.read_failed`.
 
-In a read that asks `ref` or `common_paths`, `budget_ms` counts from the start of the read: a blob of `against`, every Git call, and the in-memory work after the last one. The intersection, the decoding and the sort check it every 4,096 paths and around the sort. Whatever such a read answers, an error or a success, once its deadline has passed the answer is `git.read_timeout`. With time left, its own failure stays, such as `git.repository_missing` or the receipt bound's `git.read_failed`. With `names: 0` nothing is decoded or sorted. A read of the older queries alone is bounded as before.
+In a read that asks `ref`, `common_paths`, `count_set` or `reached`, `budget_ms` counts from the start of the read: every blob list, every Git call, and the in-memory work after the last one. The subtraction of `minus` and the sets of `reached` check it every 4,096 commits. The intersection, the decoding and the sort check it every 4,096 paths and around the sort.
+
+Whatever such a read answers, an error or a success, once its deadline has passed the answer is `git.read_timeout`. With time left, its own failure stays, such as `git.repository_missing` or the receipt bound's `git.read_failed`. With `names: 0` nothing is decoded or sorted. A read of the older queries alone is bounded as before.
+
+#### Set counts and membership
+
+`count_set` and `reached` read over sets of commits, so the Gateway can count and test what a work tree's branches hold without a list in the answer. They are main's reads of `instance.work_read`: the count of unpublished commits, the count per branch less the inherited ones, and the inherited step against the default copy.
+
+| Operand | Rule |
+| --- | --- |
+| `tips`, `not`, `from`, the `not` of `reached` | Lists of revisions: full object ids or full refs, each ref resolved one level, so a symbolic one refuses `git.ref_symbolic`. |
+| `minus`, `commits` | Lists of full object ids only. |
+| Every list | An inline JSON list of strings, or exactly `{"blob": {"sha256": "<64 lowercase hex>"}}` whose blob holds one. At most 5,000 entries; more fail `git.input_invalid`. |
+| `tips_refs` | A list of kinds, each the string `heads` (every ref under `refs/heads/`) or `stash` (`refs/stash`). Any other entry, such as `{"heads": null}`, fails `git.input_invalid`. |
+| `not`, `minus`, `tips_refs` | May be left out, which means empty. `null` refuses. |
+| Object ids | Full in the repository's own format, as for `common_paths`: any other length fails `git.input_invalid`. |
+| `not_remotes`, `ignore_missing` | Required booleans. |
+
+The order itself holds 4 KiB, so the Gateway sends a list as a blob when the order would pass it inline. A list's entries take the same rules in either form, so a blob of `tips` may hold refs too.
+
+Any other shape of a list fails `git.input_invalid` as the input is parsed, before any blob is looked up. That covers `[["<digest>"]]`, `[{"sha256": …}]`, `{"blob": ["<digest>"]}`, an extra key, and a digest in capitals. So a cached and an uncached blob answer the same.
+
+The executor checks this before it fetches the order's blobs. A `git.history.read` with a `count_set` or `reached` query that would refuse, a blob inside an invalid inline list included, fetches no blob. The read itself then fails `git.input_invalid`, whatever the cache or the store holds. Every other order, and a read of the older queries alone, fetches its blobs as before.
+
+`count_set` runs `rev-list --count [--ignore-missing] [--branches] [--not --remotes --not] --end-of-options <tips> ^<not>… --`. With `minus` it lists instead and counts the commits that `minus` does not hold. The count is exact and unbounded, as main's `rev-list --ignore-missing <tips> --not --remotes <negatives>` is. `not_remotes: true` adds `--remotes`, so every ref under `refs/remotes/` excludes what it reaches. A symbolic `refs/remotes/origin/HEAD` counts through its target, and no remote ref is listed or named. With `ignore_missing: true`, a missing object id is skipped (`--ignore-missing`) and so is a ref of `tips` or `not` that names nothing. With `false`, either fails `git.read_failed`.
+
+Every revision of `tips` and `not` is resolved before anything is counted, and `rev-list` runs whenever anything is left to pass, so an exclusion is checked even with no tip left. With `ignore_missing: false`, a missing ref or object in `not` then fails `git.read_failed`, as Git fails it. A symbolic ref named in `not` fails `git.ref_symbolic`. Only an empty read, with no revision, no kind and no `not_remotes`, answers 0 without Git.
+
+`tips_refs` names tips by kind and never lists them. `heads` adds `--branches`, which is main's tips of a work read: the object of every ref under `refs/heads/`. A symbolic ref there fails `git.ref_symbolic`, read first by `for-each-ref --format=%(symref) refs/heads/`. Git leaves a dangling symbolic branch out of both that listing and `--branches`, so it adds no tip and no refusal. `stash` adds the object `refs/stash` names, resolved one level. A missing stash adds nothing, whatever `ignore_missing` says. The count is a 64-bit number, on the `--count` path and the `minus` path alike; the older `count` stays 32-bit.
+
+`reached` is main's held step. It keeps the commits of `commits` the repository holds (`rev-list --no-walk=unsorted --ignore-missing`), then drops those `rev-list --ignore-missing <held> ^<from>…` names, which `from` does not reach. With `not`, it then keeps only those that `rev-list --ignore-missing <held> ^<not>…` names, which `not` does not reach. A missing id, and a ref of `from` or `not` that names nothing, is skipped. With no `from` left, nothing is reached.
+
+The answer is `{"count", "mask"}`, bounded by the input and never a list:
+
+- `mask` holds one bit per entry of `commits`, in the given order, a blob's order included.
+- A set bit marks a reached entry.
+- Bit `i` is hex digit `i / 4`, with value `8 >> (i % 4)`. So the first entry is the most significant bit of the first digit.
+- The digits are lowercase. The last digit's unused low bits are zero, so `n` entries make exactly `⌈n / 4⌉` digits.
+- No entries make `""`. One reached entry makes `"8"`. 5,000 entries make 1,250 digits.
+- A commit given twice has two bits. `count` is the number of set bits.
+
+Both answers are constant in size, a mask of at most 1,250 digits aside. They take nothing from the lists' 48 KiB share, and the whole answer must fit `MAX_OUTPUT_BYTES`, as for `common_paths`. A read without these queries answers byte for byte as before.
 
 #### Git inside an instance
 

@@ -303,9 +303,14 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerRead) {
         features.push("docker.container.read_replay");
     }
-    // `git.history.read` takes the queries `ref` and `common_paths`.
+    // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitHistoryRead) {
-        features.extend(["git.history.ref", "git.history.common_paths"]);
+        features.extend([
+            "git.history.ref",
+            "git.history.common_paths",
+            "git.history.count_set",
+            "git.history.reached",
+        ]);
     }
     // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitFetch) {
@@ -379,7 +384,7 @@ impl Job {
             Err(refused) => (with_unverified_identity(refused, &wire), format!("refused-{}", short_digest(&wire))),
             Ok(verified) => {
                 let dedup = verified.nonce().to_string();
-                if let Err(code) = self.fetch_blobs(verified.input()).await {
+                if let Err(code) = self.fetch_blobs(verified.action(), verified.input()).await {
                     log(&format!("content of {} unavailable: {code}", verified.operation()));
                     let line = serde_json::json!({"status": "failed", "code": code, "operation": verified.operation(),
                         "action": verified.action(), "target": verified.target(), "node_clock_ms": now});
@@ -419,7 +424,7 @@ impl Job {
         };
         // The content is read within the order's life: the Gateway takes no reply after it, and the read itself stops by then too.
         let left = verified.expires_ms().saturating_sub(server::now_ms());
-        let fetched = tokio::time::timeout(Duration::from_millis(left), self.fetch_blobs(verified.input())).await;
+        let fetched = tokio::time::timeout(Duration::from_millis(left), self.fetch_blobs(verified.action(), verified.input())).await;
         let failed = match fetched {
             Ok(Ok(())) => None,
             Ok(Err(code)) => Some(code),
@@ -475,7 +480,10 @@ impl Job {
 
     /// Reads every blob the order names (`{"blob": {"sha256": …}}` anywhere in its input) from the `CONTENT` bucket into the
     /// local cache, by a direct get of this Node's own key, and checks its hash. A cached blob is not read again.
-    async fn fetch_blobs(&self, input: &serde_json::Value) -> Result<(), &'static str> {
+    async fn fetch_blobs(&self, action: orbit_executor_core::action::Action, input: &serde_json::Value) -> Result<(), &'static str> {
+        if !prefetched(action, input) {
+            return Ok(());
+        }
         let mut digests = Vec::new();
         collect_blobs(input, &mut digests);
         for digest in digests {
@@ -524,6 +532,13 @@ fn with_unverified_identity(mut line: serde_json::Value, wire: &[u8]) -> serde_j
         }
     }
     line
+}
+
+/// Whether the executor fetches an order's blobs before it runs. A `git.history.read` whose `count_set` or `reached` query
+/// has a shape the read refuses fetches none, so the read refuses it `git.input_invalid` whatever the cache or the store
+/// holds. Every other order fetches as before.
+fn prefetched(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
+    action != orbit_executor_core::action::Action::GitHistoryRead || !orbit_executor_git::history_shape_refused(input)
 }
 
 fn collect_blobs(value: &serde_json::Value, digests: &mut Vec<String>) {
@@ -601,6 +616,45 @@ mod tests {
         collect_blobs(&input, &mut digests);
         digests.sort();
         assert_eq!(digests, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_history_read_whose_set_list_has_a_refused_shape_fetches_no_blob() {
+        use orbit_executor_core::action::Action;
+        let d = hex_digest(b"orbit");
+        let id = "a".repeat(40);
+        let shapes = [
+            serde_json::json!({"blob": {"sha256": d}, "extra": 1}),
+            serde_json::json!({"blob": {"sha256": d, "size": 1}}),
+            serde_json::json!([id, {"blob": {"sha256": d}}]),
+            serde_json::json!({"blob": {"sha256": d.to_uppercase()}}),
+        ];
+        for shape in &shapes {
+            for query in [
+                serde_json::json!({"count_set": {"tips": shape, "not_remotes": true, "ignore_missing": true}}),
+                serde_json::json!({"count_set": {"tips": [id], "not": shape, "not_remotes": true, "ignore_missing": true}}),
+                serde_json::json!({"count_set": {"tips": [id], "not_remotes": true, "ignore_missing": true, "minus": shape}}),
+                serde_json::json!({"reached": {"commits": shape, "from": [id]}}),
+                serde_json::json!({"reached": {"commits": [id], "from": shape}}),
+                serde_json::json!({"reached": {"commits": [id], "from": [id], "not": shape}}),
+            ] {
+                let input = serde_json::json!({"repository": "/srv/r", "budget_ms": 100, "queries": [query]});
+                assert!(!prefetched(Action::GitHistoryRead, &input), "{input}");
+                // Every other action fetches as before.
+                assert!(prefetched(Action::FileEnsure, &input), "{input}");
+            }
+            // So does an older query of the same action.
+            let older = serde_json::json!({"repository": "/srv/r", "budget_ms": 100, "queries": [
+                {"common_paths": {"to": id, "base": id, "against": shape, "names": 0}},
+            ]});
+            assert!(prefetched(Action::GitHistoryRead, &older), "{older}");
+        }
+        let valid = serde_json::json!({"blob": {"sha256": d}});
+        let input = serde_json::json!({"repository": "/srv/r", "budget_ms": 100, "queries": [
+            {"count_set": {"tips": valid, "not": valid, "not_remotes": true, "ignore_missing": true, "minus": valid}},
+            {"reached": {"commits": valid, "from": valid, "not": valid}},
+        ]});
+        assert!(prefetched(Action::GitHistoryRead, &input));
     }
 
     #[test]
@@ -686,7 +740,7 @@ mod tests {
         // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
         assert_eq!(
             capability_report(&settings("host\ngit"))["features"],
-            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.fetch.objects_only"])
         );
     }
 
@@ -704,10 +758,10 @@ mod tests {
         };
         assert_eq!(
             capability_report(&settings("git"))["features"],
-            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.fetch.objects_only"])
         );
         let without = capability_report(&settings("host\ndocker"));
-        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
+        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.fetch.objects_only"] {
             assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
         }
         // The docker and git families report both sets, each beside the other.
@@ -725,6 +779,8 @@ mod tests {
                 "docker.container.read_replay",
                 "git.history.ref",
                 "git.history.common_paths",
+                "git.history.count_set",
+                "git.history.reached",
                 "git.fetch.objects_only"
             ])
         );
@@ -755,6 +811,8 @@ mod tests {
                 "docker.container.read_replay",
                 "git.history.ref",
                 "git.history.common_paths",
+                "git.history.count_set",
+                "git.history.reached",
                 "git.fetch.objects_only",
                 "incus.acl.ensure_fenced",
                 "incus.device.ensure_fenced",
