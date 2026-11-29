@@ -25,6 +25,9 @@ struct ReadInput {
     /// The read's budget, 1 ms to 10 s: every call is killed at it.
     #[serde(default, deserialize_with = "crate::given")]
     budget_ms: Option<u64>,
+    /// Detect renames, and copies where the repository asks, as `git status --porcelain=v1` does, so each is one path.
+    #[serde(default)]
+    renames: bool,
 }
 
 /// The paths of one list, in Git's order, each exactly as Git names it.
@@ -49,6 +52,10 @@ pub struct Stash {
 
 /// What one work tree holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one answer per read, serialized at once; `Absent` is the rare case"
+)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Worktree {
     /// Nothing is at the path.
@@ -67,6 +74,9 @@ pub enum Worktree {
         unmerged: u32,
         /// Tracked paths that differ from `HEAD`, in the index or the work tree.
         modified: Listed,
+        /// Only with `renames`: each path of `modified` that Git found renamed or copied, and the path it came from.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        renamed_from: Option<BTreeMap<String, String>>,
         /// Untracked files that are not ignored.
         untracked: Listed,
         /// The stash's reflog, newest first.
@@ -106,43 +116,38 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         ));
     }
     let branch = head_branch(system, CODE, &tree)?;
-    let status = system.bytes(
-        CODE,
-        &tree,
-        &[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-        ],
-    )?;
-    let mut head = None;
-    let (mut staged, mut unstaged, mut unmerged) = (0, 0, 0);
-    let (mut modified, mut untracked) = (Vec::new(), Vec::new());
-    for record in entries(&status) {
-        if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
-            head = (oid != b"(initial)").then(|| String::from_utf8_lossy(oid).into_owned());
-        } else if let Some(rest) = record.strip_prefix(b"1 ") {
-            staged += u32::from(rest.first().is_some_and(|byte| *byte != b'.'));
-            unstaged += u32::from(rest.get(1).is_some_and(|byte| *byte != b'.'));
-            // `1 XY sub mH mI mW hH hI path`: the path follows the eighth space.
-            modified.push(field(rest, 7));
-        } else if let Some(rest) = record.strip_prefix(b"u ") {
-            unmerged += 1;
-            modified.push(field(rest, 9));
-        } else if let Some(rest) = record.strip_prefix(b"? ") {
-            untracked.push(rest);
-        }
+    // With `renames`, the status read takes no rename flag, so Git applies the repository's own `status.renames`, then
+    // `diff.renames`, then its default (renames, no copies), exactly as `git status --porcelain=v1` does.
+    let mut args = vec![
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--untracked-files=all",
+    ];
+    if !input.renames {
+        args.push("--no-renames");
     }
+    let status = system.bytes(CODE, &tree, &args)?;
+    let Status {
+        head,
+        staged,
+        unstaged,
+        unmerged,
+        modified,
+        untracked,
+    } = listed(&status)?;
     let heads = heads(system, &tree)?;
     let stashes = stashes(system, &tree)?;
     let (ahead, behind) = match (against, &head) {
         (Some(against), Some(_)) => counts(system, &tree, against)?,
         _ => (None, None),
     };
-    let (modified, untracked) = (named(&modified)?, named(&untracked)?);
+    let modified = modified
+        .into_iter()
+        .map(|(path, from)| Ok((name(path)?, from.map(name).transpose()?)))
+        .collect::<Result<Vec<_>, Failure>>()?;
+    let untracked = named(&untracked)?;
     let mut read = Worktree::Present {
         head,
         branch,
@@ -154,6 +159,7 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
             paths: Vec::new(),
             truncated: !modified.is_empty(),
         },
+        renamed_from: input.renames.then(BTreeMap::new),
         untracked: Listed {
             count: count(untracked.len()),
             paths: Vec::new(),
@@ -172,14 +178,89 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     })?;
     if let Worktree::Present {
         modified: held_modified,
+        renamed_from,
         untracked: held_untracked,
         ..
     } = &mut read
     {
-        fill(held_modified, modified, &mut left);
+        fill_renamed(held_modified, renamed_from, modified, &mut left);
         fill(held_untracked, untracked, &mut left);
     }
     Ok(read)
+}
+
+/// [`fill`] for `modified`: a renamed path is listed only together with its `renamed_from` entry, both within the bound.
+fn fill_renamed(
+    list: &mut Listed,
+    renamed_from: &mut Option<BTreeMap<String, String>>,
+    paths: Vec<(String, Option<String>)>,
+    left: &mut usize,
+) {
+    let total = paths.len();
+    for (path, from) in paths {
+        let listed = embedded(&path).saturating_sub(2);
+        // The map entry: its key, a colon, its value and a comma, each string escaped as the receipt embeds it.
+        let mapped = from
+            .as_ref()
+            .map_or(0, |from| listed + embedded(from).saturating_sub(2) + 2);
+        let cost = listed + 1 + mapped;
+        if cost > *left {
+            break;
+        }
+        *left -= cost;
+        if let (Some(from), Some(map)) = (from, renamed_from.as_mut()) {
+            map.insert(path.clone(), from);
+        }
+        list.paths.push(path);
+    }
+    list.truncated = list.paths.len() < total;
+}
+
+/// What one `status --porcelain=v2 --branch -z` listing holds, its paths as raw bytes.
+#[derive(Default)]
+struct Status<'a> {
+    head: Option<String>,
+    staged: u32,
+    unstaged: u32,
+    unmerged: u32,
+    /// Each tracked path that differs, in Git's order, with the path it was renamed from.
+    modified: Vec<(&'a [u8], Option<&'a [u8]>)>,
+    untracked: Vec<&'a [u8]>,
+}
+
+fn listed(status: &[u8]) -> Result<Status<'_>, Failure> {
+    let mut listed = Status::default();
+    let mut records = entries(status);
+    while let Some(record) = records.next() {
+        if let Some(oid) = record.strip_prefix(b"# branch.oid ") {
+            listed.head = (oid != b"(initial)").then(|| String::from_utf8_lossy(oid).into_owned());
+        } else if let Some(rest) = record.strip_prefix(b"1 ") {
+            listed.count_xy(rest);
+            // `1 XY sub mH mI mW hH hI path`: the path follows the eighth space.
+            listed.modified.push((field(rest, 7), None));
+        } else if let Some(rest) = record.strip_prefix(b"2 ") {
+            listed.count_xy(rest);
+            // `2 XY sub mH mI mW hH hI Xscore path`, a rename or a copy; the original path is the next field.
+            let from = records
+                .next()
+                .ok_or_else(|| Failure::new(CODE, "status answered a rename without its source"))?;
+            listed.modified.push((field(rest, 8), Some(from)));
+        } else if let Some(rest) = record.strip_prefix(b"u ") {
+            listed.unmerged += 1;
+            listed.modified.push((field(rest, 9), None));
+        } else if let Some(rest) = record.strip_prefix(b"? ") {
+            listed.untracked.push(rest);
+        }
+    }
+    Ok(listed)
+}
+
+impl Status<'_> {
+    /// Counts a changed entry's `XY`: a staged change in X, an unstaged one in Y, `.` for none.
+    fn count_xy(&mut self, rest: &[u8]) {
+        self.staged += u32::from(rest.first().is_some_and(|byte| *byte != b'.'));
+        self.unstaged += u32::from(rest.get(1).is_some_and(|byte| *byte != b'.'));
+    }
 }
 
 /// The answer's bound, as the receipt embeds it: the JSON answer inside a JSON string, so every quote and backslash is
@@ -221,12 +302,11 @@ fn field(record: &[u8], skip: usize) -> &[u8] {
 
 /// Every path as text; one that is not UTF-8 fails the read instead of being changed.
 fn named(paths: &[&[u8]]) -> Result<Vec<String>, Failure> {
-    paths
-        .iter()
-        .map(|path| {
-            String::from_utf8(path.to_vec()).map_err(|_| Failure::new(CODE, "a path is not UTF-8"))
-        })
-        .collect()
+    paths.iter().map(|path| name(path)).collect()
+}
+
+fn name(path: &[u8]) -> Result<String, Failure> {
+    String::from_utf8(path.to_vec()).map_err(|_| Failure::new(CODE, "a path is not UTF-8"))
 }
 
 /// Whether the work tree's index is split: its `link` extension names a shared index by a non-null id. It reads the index
