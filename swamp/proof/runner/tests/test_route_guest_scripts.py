@@ -64,6 +64,19 @@ class RouteGuestScriptsTest(unittest.TestCase):
         self.assertEqual(self.run_on('PARTIAL', file, 'absent.proof.test')[1], file)
 
 
+    def test_partial_reads_openers_as_caddys_lexer_does(self):
+        commented = WEB_ROOT.replace('https://owned-95efde14.proof.test {', 'https://owned-95efde14.proof.test { # keep this upstream until cutover')
+        # A comment-only line naming the host, and a quoted `#` and brace in a directive before the site, open nothing.
+        note = '# https://owned-95efde14.proof.test {\n'
+        quoted = MERGED.replace('\treverse_proxy', '\trespond "#1 { not a block"\n\treverse_proxy')
+        file = HEADER + '\n' + quoted + '\n' + note + commented
+        answer, edited = self.run_on('PARTIAL', file, 'owned-95efde14.proof.test')
+
+        self.assertEqual(answer.returncode, 0, answer.stderr)
+        self.assertEqual(edited, file.replace('until cutover\n', 'until cutover\n' + MARK))
+        self.assertNotEqual(self.run_on('PARTIAL', HEADER + '\n' + note, 'owned-95efde14.proof.test')[0].returncode, 0)
+
+
 class RouteInTldTest(unittest.TestCase):
     def test_a_route_inside_the_tld_answers_without_a_record_line_of_its_own(self):
         sys.path.insert(0, str(GUEST))

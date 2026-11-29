@@ -387,3 +387,20 @@ it('reads hosts as Caddy reads site addresses: outside any block, without scheme
     expect(CaddyfileGroups::hosts("{\n\tadmin off\n}\n(common) {\n\tlog\n}\n  https://a.orbit:444/x, b.orbit {\n\treverse_proxy https://c.orbit {\n\t}\n}\n"))
         ->toBe(['a.orbit', 'b.orbit']);
 });
+
+it('reads a site opener behind a trailing comment, skips a comment-only line and keeps a quoted #, as Caddy\'s lexer does', function (): void {
+    $commented = str_replace('https://owned-95efde14.proof.test {', 'https://owned-95efde14.proof.test { # keep this upstream until cutover', GroupsOwned);
+    $withdraw = fn (string $live) => CaddyfileGroups::withdraw(groupsCaddyfile(GroupsOwned, GroupsMerged), groupsCaddyfile(GroupsMerged), $live, 3);
+    // A comment-only line between blocks, holding what would read as a site opener, serves nothing.
+    $note = "# https://owned-95efde14.proof.test {\n";
+    $quoted = "# orbit: app-dev app-instance-17\nhttps://merged.proof-clones-95efde14.nested-dev {\n\trespond \"#1 { not a block\"\n\theader X-Tag `#2 {`\n}\n";
+
+    expect(fn () => $withdraw(groupsCaddyfile($commented, GroupsMerged)))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('owned_revision_conflict')
+            ->and($refusal->getMessage())->toContain('still serves owned-95efde14.proof.test'))
+        ->and($withdraw(groupsCaddyfile(GroupsMerged)."\n".$note))->toBe(groupsCaddyfile(GroupsMerged)."\n".$note)
+        ->and(CaddyfileGroups::hosts($commented))->toBe(['owned-95efde14.proof.test'])
+        ->and(CaddyfileGroups::hosts($note))->toBe([])
+        // The quoted `#` and braces are a directive's arguments: no comment, no block, so the next opener still counts.
+        ->and(CaddyfileGroups::hosts($quoted.GroupsOwned))->toBe(['merged.proof-clones-95efde14.nested-dev', 'owned-95efde14.proof.test']);
+});

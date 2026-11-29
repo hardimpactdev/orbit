@@ -59,14 +59,39 @@ def hosts(line):
             for token in re.split(r'[\s,]+', line.strip()[:-1]) if token}
 
 
-# Each address line outside any block whose host is the departing one; the HTTPS site without a port first, then any.
+def code(line):
+    # The line as Caddy's lexer reads it: a `#` that starts a token outside quotes or backticks starts a comment
+    # (CaddyfileGroups::code). The code, and the code without its quoted parts, whose braces open or close no block.
+    kept, bare, quote, escaped = '', '', None, False
+    for char in line:
+        if quote is not None:
+            kept += char
+            if escaped:
+                escaped = False
+            elif char == '\\' and quote == '"':
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char == '#' and (kept == '' or kept[-1].isspace()):
+            break
+        if char in '"`':
+            quote = char
+        else:
+            bare += char
+        kept += char
+    return kept.strip(), bare
+
+
+# Each address line outside any block whose host is the departing one; the HTTPS site without a port first, then any. The line goes
+# after the opener's own line, so a comment behind the opener stays where it was.
 found, depth, at = [], 0, 0
 for raw in data.decode().splitlines(keepends=True):
-    line = raw.strip()
-    if line and not line.startswith('#'):
+    line, bare = code(raw)
+    if line:
         if depth == 0 and line.endswith('{') and not line.startswith('(') and domain in hosts(line):
             found.append((':' in line.split('://')[-1], at + len(raw.encode())))
-        depth = max(0, depth + line.count('{') - line.count('}'))
+        depth = max(0, depth + bare.count('{') - bare.count('}'))
     at += len(raw.encode())
 if not found:
     sys.exit(f'no site block serves {sys.argv[2]}')

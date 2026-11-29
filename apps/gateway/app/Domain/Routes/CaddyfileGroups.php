@@ -130,8 +130,8 @@ final readonly class CaddyfileGroups
 
     /**
      * The hosts a Caddyfile text serves, as Caddy reads its site addresses: each line that opens a block outside any other block,
-     * whatever its indentation, but the global options and a snippet. Each address loses its scheme, path and port, so
-     * `https://shop.orbit:444` and `shop.orbit` are one host.
+     * whatever its indentation and whatever comment follows it, but the global options and a snippet. Each address loses its
+     * scheme, path and port, so `https://shop.orbit:444` and `shop.orbit` are one host.
      *
      * @return list<string>
      */
@@ -140,8 +140,8 @@ final readonly class CaddyfileGroups
         $hosts = [];
         $depth = 0;
         foreach (explode("\n", $text) as $line) {
-            $line = trim($line);
-            if ($line === '' || str_starts_with($line, '#')) {
+            [$line, $bare] = self::code($line);
+            if ($line === '') {
                 continue;
             }
             if ($depth === 0 && str_ends_with($line, '{') && ! str_starts_with($line, '(')) {
@@ -152,10 +152,48 @@ final readonly class CaddyfileGroups
                     }
                 }
             }
-            $depth = max(0, $depth + substr_count($line, '{') - substr_count($line, '}'));
+            $depth = max(0, $depth + substr_count($bare, '{') - substr_count($bare, '}'));
         }
 
         return array_values(array_unique($hosts));
+    }
+
+    /**
+     * One line as Caddy's lexer reads it: a `#` that starts a token outside quotes or backticks starts a comment to the end of the
+     * line. Answers the trimmed code, and the code without its quoted parts, whose braces open or close no block.
+     *
+     * @return array{string, string}
+     */
+    private static function code(string $line): array
+    {
+        $code = $bare = '';
+        $quote = null;
+        $escaped = false;
+        foreach (str_split($line) as $char) {
+            if ($quote !== null) {
+                $code .= $char;
+                if ($escaped) {
+                    $escaped = false;
+                } elseif ($char === '\\' && $quote === '"') {
+                    $escaped = true;
+                } elseif ($char === $quote) {
+                    $quote = null;
+                }
+
+                continue;
+            }
+            if ($char === '#' && ($code === '' || ctype_space(substr($code, -1)))) {
+                break;
+            }
+            if ($char === '"' || $char === '`') {
+                $quote = $char;
+            } else {
+                $bare .= $char;
+            }
+            $code .= $char;
+        }
+
+        return [trim($code), $bare];
     }
 
     private static function conflict(int $node, string $why): never
