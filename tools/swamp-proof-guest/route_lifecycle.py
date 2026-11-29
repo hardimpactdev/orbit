@@ -30,6 +30,7 @@ VPN_NODE = 1
 READS = ('file.read', 'http.probe', 'account.read')
 GRACE_MS = 31_000
 RECORDS = '/etc/dnsmasq.d/orbit-records.conf'
+CATALOG = '/var/lib/orbit/private-dns/catalog.json'
 CADDYFILE = '/etc/caddy/Caddyfile'
 PUBLISH_LOCK = '/etc/caddy/.orbit-publish.lock'
 HOLD_UNIT = 'orbit-proof-publish-hold'
@@ -188,6 +189,13 @@ class RouteLane(CloneLane):
             and state['dns_address'] == '10.45.0.2' and state['https'] != '000'
 
     @staticmethod
+    def present_in_tld(state, address):
+        """A Route whose name lies inside the Node's TLD (a clone's own Route, `<clone>.<prefix>.nested-dev`) has no record line of
+        its own: the TLD's `address=/.nested-dev/` line answers it. Its site, its leaf and a DNS answer of the Route Node show it."""
+        return state['caddy_lines'] > 0 and state['caddy_admin'] and state['leaf_paths'] == 1 and state['dns_answers'] > 0 \
+            and state['dns_address'] == address and state['https'] != '000'
+
+    @staticmethod
     def absent(state):
         return (state['caddy_lines'], state['caddy_admin'], state['leaf_paths'], state['dns_record_lines'], state['dns_answers'], state['https']) \
             == (0, False, 0, 0, 0, '000')
@@ -224,7 +232,8 @@ class RouteLane(CloneLane):
             # answer names, trusting only the nested root, show it serves.
             state = self.state(route['domain'], route['scope'])
             page = self.app_page(route['domain'], state['dns_address'] or self.node_ip)
-            require(self.present(state) and page['code'] == '200', f'sibling Route {name} is not healthy: {state} {page["code"]}')
+            served = self.present_in_tld(state, self.node_ip) if route.get('tld') else self.present(state)
+            require(served and page['code'] == '200', f'sibling Route {name} is not healthy: {state} {page["code"]}')
             return {**state, 'page': page}
         if 'token' not in route:
             self.serve_known(route)
@@ -628,6 +637,14 @@ print("\\n".join(sorted(names)))'''
         spaces and the last block included. The blank lines after a block separate it from the next one, which a withdrawal may cut."""
         return json.loads(self.guest(self.node, 'python3', '-I', '-c', GROUPS, CADDYFILE, scope))
 
+    def dns_files(self, domain):
+        """The VPN Node's records lines that answer `domain`, its own or its TLD's `address=/.<tld>/`, and the digests of the records and
+        catalog files."""
+        tld = domain.rsplit('.', 1)[-1]
+        lines = [line for line in self.guest('gateway', 'cat', RECORDS).splitlines() if domain in line or f'/.{tld}/' in line]
+        digests = dict(reversed(line.split()) for line in self.guest('gateway', 'sha256sum', RECORDS, CATALOG).splitlines())
+        return {'lines': lines, 'records_sha256': digests[RECORDS], 'catalog_sha256': digests[CATALOG]}
+
     @traced
     def route_swamp_merge(self, name):
         """A clone created on Swamp, whose instance.create publishes the clone's own Route in merge mode (`clone-route`, `merge: true`):
@@ -644,8 +661,9 @@ print("\\n".join(sorted(names)))'''
         scope = f'app-instance-{instance}'
         state = self.state(rows[0]['domain'], scope)
         require(state['caddy_lines'] > 0 and state['caddy_admin'] and self.groups(scope), f'the merged Route {rows[0]["domain"]} is not in the Caddyfile: {state}')
+        require(self.present_in_tld(state, self.node_ip), f'the merged Route {rows[0]["domain"]} does not answer at the Route Node: {state}')
         self.routes_made[name] = {'domain': rows[0]['domain'], 'route': int(rows[0]['id']), 'instance': instance, 'scope': scope,
-                                  'create': operation, 'https': state['https']}
+                                  'create': operation, 'https': state['https'], 'tld': True}
         self.record(name + '-swamp-merge', {**self.routes_made[name], 'route_publication': publication, 'state': state,
                                             'caddyfile_sha256': self.guest(self.node, 'sha256sum', CADDYFILE).split()[0]})
 
@@ -661,6 +679,7 @@ print("\\n".join(sorted(names)))'''
         before = {'route': self.state(domain, scope), 'resources': self.resources(instance)}
         require(self.present(before['route']) and before['resources']['incus'] == ['Running'], f'Route-owning clone {instance} is not live')
         kept_before = self.groups(self.routes_made[kept]['scope']) if kept else None
+        kept_dns_before = self.dns_files(self.routes_made[kept]['domain']) if kept else None
         require(kept is None or kept_before, f'Route {kept} has no site group to keep')
         names_before = self.served_names(domain)
         started = time.monotonic()
@@ -691,7 +710,10 @@ print("\\n".join(sorted(names)))'''
                   'cli': cli, 'boundary': boundary}
         if kept:
             # Another Route's groups, as Swamp's merge publish wrote them, stay byte for byte (instance:destroy 2243).
-            result['kept'] = {'route': kept, 'before': kept_before, 'after': self.groups(self.routes_made[kept]['scope'])}
+            result['kept'] = {'route': kept, 'before': kept_before, 'after': self.groups(self.routes_made[kept]['scope']),
+                              'dns_before': kept_dns_before, 'dns_after': self.dns_files(self.routes_made[kept]['domain'])}
+            # The VPN Node answers the kept Route's name from the same lines before and after: its own, or the TLD's.
+            require(result['kept']['dns_after']['lines'] == kept_dns_before['lines'], f'Destroy {operation} changed the DNS lines that answer Route {kept}')
             require(result['kept']['after'] == kept_before, f'Destroy {operation} changed the site groups of Route {kept}')
             # It is 2243 evidence only when the guard read the live bytes and they were no Gateway render: not the render captured at
             # admission, and not the desired one, which lacks the withdrawn site the read still held.

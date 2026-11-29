@@ -49,5 +49,20 @@ class RouteGuestScriptsTest(unittest.TestCase):
         self.assertNotEqual(self.run_on('PARTIAL', file, 'absent.orbit')[0].returncode, 0)
 
 
+class RouteInTldTest(unittest.TestCase):
+    def test_a_route_inside_the_tld_answers_without_a_record_line_of_its_own(self):
+        sys.path.insert(0, str(GUEST))
+        from route_lifecycle import RouteLane
+
+        # The merged clone's own Route in the nested proof (Op 37986): the TLD's `address=/.nested-dev/` line answers it.
+        state = {'caddy_lines': 4, 'caddy_admin': True, 'leaf_paths': 1, 'dns_record_lines': 0, 'dns_answers': 1, 'dns_rcode': 0,
+                 'dns_address': '10.45.0.2', 'https': '200'}
+
+        self.assertFalse(RouteLane.present(state))
+        self.assertTrue(RouteLane.present_in_tld(state, '10.45.0.2'))
+        for broken in ({'dns_answers': 0}, {'dns_address': '10.45.0.3'}, {'caddy_admin': False}, {'leaf_paths': 0}, {'https': '000'}):
+            self.assertFalse(RouteLane.present_in_tld({**state, **broken}, '10.45.0.2'), broken)
+
+
 if __name__ == '__main__':
     unittest.main()
