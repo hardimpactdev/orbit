@@ -256,7 +256,9 @@ The removal can still be cancelled during order preparation, deadline scheduling
 
 The Gateway resends the same step with a fresh nonce only within the Node journal's guaranteed replay window. A repeat must expire by the first order's expiry minus the Node's 10-second acceptance window plus 24 hours of journal retention. After that, the Operation stops issuing orders and stays fenced pending a matching terminal receipt or authoritative recovery. An absent record after compaction does not settle the removal.
 
-A Gateway step that refuses (`EngineStepRefusal`) records its code and its detail as the step's `error_detail` and the Operation's `error.detail`. The detail is a fixed sentence with only numeric IDs, step names and fixed codes. A string read from a file, a Node's reply, an exception or user input stays in the exception's message, which nothing records. A terminal receipt, including the original result in a nonce replay, must match the Node, Operation step ID, action and target. A terminal failure keeps the removal intent for the existing retry rules and exposes a bounded, redacted diagnostic in `error.detail`. If no complete line fits in the tail, the error records that the diagnostic was omitted rather than exposing part of a line.
+A Gateway step that refuses (`EngineStepRefusal`) records its code and its detail as the step's `error_detail` and the Operation's `error.detail`. The detail is a fixed sentence with only numeric IDs, step names and fixed codes. A string read from a file, a Node's reply, an exception or user input stays in the exception's message, which nothing records.
+
+A terminal receipt, including the original result in a nonce replay, must match the Node, Operation step ID, action and target. A terminal failure keeps the removal intent for the existing retry rules and exposes a bounded, redacted diagnostic in `error.detail`. If no complete line fits in the tail, the error records that the diagnostic was omitted rather than exposing part of a line.
 
 ### process.start and process.stop
 

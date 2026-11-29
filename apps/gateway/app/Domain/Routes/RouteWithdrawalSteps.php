@@ -299,7 +299,7 @@ final readonly class RouteWithdrawalSteps
         $content = app(CaddyfileContentRead::class);
         // Each wait ends by the step's budget, counted from its first send, so a run of the step again gets no fresh one.
         $step = $run->steps["guard-{$node}"] ?? null;
-        $end = hrtime(true) / 1e9 + (($step?->first_sent_ms ?? Engine::nowMs()) + ($step?->budget_ms ?? self::GuardBudgetMs) - Engine::nowMs()) / 1000;
+        $end = hrtime(true) / 1e9 + (($step->first_sent_ms ?? Engine::nowMs()) + ($step->budget_ms ?? self::GuardBudgetMs) - Engine::nowMs()) / 1000;
         if ($read['kind'] === 'file' && $content->available($node, min($end, hrtime(true) / 1e9 + self::ReportReadSeconds))) {
             // The bytes may be newer than the digest read: a writer that replaced the file since is read whole, as it is now.
             $live = $content->read($node, min($end, hrtime(true) / 1e9 + self::ContentReadSeconds));
