@@ -309,11 +309,12 @@ The copy's Node must report these actions: `instance.fetch_branch`, `git.history
 | `base`, `paths` | `facts` | Gateway: the ref holds the head. Then `common_paths` against the head and the published commits, and the approved commit's ancestry when held. |
 | `sync` | `paths`, `kept-after` | Gateway: the base evidence, exactly as `instance.sync_base` answered it. |
 | `clear-*` | `sync` | The Node scratch, the pin (read first), `<mirror>.seeding` and the copy's bundle folder removed. |
-| `clear_after_failure-*` | | The same four as failure steps, at once, after a failed or cancelled step, as the Swamp cleanup job runs. The pin is what this run's own steps read and wrote. |
+| `clear_after_failure-*` | | The same four as failure steps, at once, after a failed or cancelled step, as the Swamp cleanup job runs. |
 
 The same errors keep main's codes:
 
-- `git.ref_conflict` on `move` fails as `tasks.base_ref_mismatch`. So does a `move` that answers 0 changes: the ref already held the head, though it held another value at the read, so another writer moved it.
+- `git.ref_conflict` on `move` fails as `tasks.base_ref_mismatch`.
+- A `move` that answers 0 changes fails the same way. The ref held another value at the read and the head now, so another writer moved it.
 - A ref that does not hold the head after the move fails as `tasks.base_ref_mismatch` too.
 - Every other failure, a primitive's code or a Gateway check (`instance.sync_base_failed`), projects as `tasks.sync_failed`. The failed step is `Bring in the base`, or `Discard the base scratch` for a `clear*` step.
 
