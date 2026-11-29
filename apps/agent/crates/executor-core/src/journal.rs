@@ -95,8 +95,11 @@ impl Outcome {
         }
     }
 
+    /// Whether this outcome settles the order's step, so a later order for the step gets it. An order that expired before it
+    /// ran settles neither a fenced action nor a read: a read is in the journal only to keep the first answer of a read that
+    /// ran (`Replay::First`), so a fresh order for the step reads.
     pub(crate) fn ends_operation(&self, action: Action) -> bool {
-        !action.receipt_fenced() || !matches!(self, Self::Failed { code, .. } if code == ORDER_EXPIRED)
+        !(action.receipt_fenced() || action.read_only()) || !matches!(self, Self::Failed { code, .. } if code == ORDER_EXPIRED)
     }
 }
 
@@ -392,6 +395,9 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct Journal {
     commands: Sender<Command>,
+    /// The journal file's length at its last explicit sync, so a test can drop what a power loss may drop.
+    #[cfg(test)]
+    durable_len: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for Command {
@@ -604,6 +610,8 @@ struct Writer {
     appended: usize,
     next_compact: Instant,
     in_flight: Option<InFlight>,
+    #[cfg(test)]
+    durable_len: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Writer {
@@ -650,6 +658,8 @@ impl Writer {
         write_record(&self.file, &self.path, &record)?;
         if durability == Durability::Synced {
             self.file.sync_data().map_err(io_error("sync", &self.path))?;
+            #[cfg(test)]
+            self.durable_len.store(self.file.metadata().map_or(0, |meta| meta.len()), std::sync::atomic::Ordering::SeqCst);
         }
         self.live.apply(&record);
         self.appended += 1;
@@ -743,6 +753,8 @@ impl Journal {
         log: fn(&str),
     ) -> Result<Self, JournalError> {
         let file = Arc::new(rewrite(path, &live.records())?);
+        #[cfg(test)]
+        let durable_len = Arc::new(std::sync::atomic::AtomicU64::new(file.metadata().map_or(0, |meta| meta.len())));
         let (syncer, jobs) = mpsc::channel();
         let sync_thread = Syncer {
             path: path.to_owned(),
@@ -765,12 +777,25 @@ impl Journal {
             appended: 0,
             next_compact: Instant::now() + compaction.interval,
             in_flight: None,
+            #[cfg(test)]
+            durable_len: Arc::clone(&durable_len),
         };
         thread::Builder::new()
             .name("journal".to_owned())
             .spawn(move || writer.run(&received))
             .map_err(io_error("start the writer for", path))?;
-        Ok(Self { commands })
+        Ok(Self {
+            commands,
+            #[cfg(test)]
+            durable_len,
+        })
+    }
+
+    /// The journal file's length at its last explicit sync: start-up's rewrite or a synced append. A power loss may drop
+    /// every byte after it, since the syncer's periodic sync may not have run yet.
+    #[cfg(test)]
+    pub(crate) fn synced_len(&self) -> u64 {
+        self.durable_len.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Appends one record and waits until it is written. It never waits for a disk sync.
