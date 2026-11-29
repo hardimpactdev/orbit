@@ -61,7 +61,7 @@ final readonly class Engine
      * never unlocks a later step, signs or publishes; a step that already ended keeps its outcome.
      */
     private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
-        InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed'],
+        InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed', InstanceDestroyEngineFlow::LegacyRemove => InstanceDestroyEngineFlow::Incomplete],
         RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions,
         'process.start' => ProcessControlEngineFlow::RetiredActions, 'process.stop' => ProcessControlEngineFlow::RetiredActions,
         'process.restart' => ProcessControlEngineFlow::RetiredActions,
