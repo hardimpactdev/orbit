@@ -17,6 +17,8 @@ struct Container {
     started_at: String,
     auto_remove: bool,
     image: String,
+    /// The bytes of one label, to make an inspect as large as a container with large labels.
+    label_bytes: usize,
     volumes: Vec<String>,
 }
 
@@ -35,6 +37,8 @@ struct State {
     reads_left: Option<u32>,
     /// A start or stop that Docker fails with a 500.
     refuse_changes: bool,
+    /// How long Docker takes to answer each request, in order; a request past the list answers at once.
+    delays: Vec<std::time::Duration>,
 }
 
 struct Fake {
@@ -68,6 +72,7 @@ impl Fake {
                 started_at: "2026-11-28T10:00:00.5Z".to_owned(),
                 auto_remove: false,
                 image: "redis:7".to_owned(),
+                label_bytes: 0,
                 volumes: Vec::new(),
             },
         );
@@ -115,7 +120,15 @@ fn serve(mut stream: UnixStream, state: &Arc<Mutex<State>>) {
     let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or_default().to_owned();
     let mut parts = line.split(' ');
     let (method, target) = (parts.next().unwrap_or_default().to_owned(), parts.next().unwrap_or_default().to_owned());
-    let (status, body) = answer(&mut state.lock().expect("state"), &method, &target);
+    let (status, body, delay) = {
+        let mut state = state.lock().expect("state");
+        let (status, body) = answer(&mut state, &method, &target);
+        let delay = if state.delays.is_empty() { None } else { Some(state.delays.remove(0)) };
+        (status, body, delay)
+    };
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
+    }
     let body = body.map(|body| body.to_string()).unwrap_or_default();
     let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
 }
@@ -146,7 +159,8 @@ fn answer(state: &mut State, method: &str, target: &str) -> (u16, Option<Value>)
             (
                 200,
                 Some(json!({"Id": found.id, "Name": format!("/{name}"), "State": {"Status": found.status, "StartedAt": found.started_at},
-                    "HostConfig": {"AutoRemove": found.auto_remove}, "Config": {"Image": found.image}})),
+                    "HostConfig": {"AutoRemove": found.auto_remove},
+                    "Config": {"Image": found.image, "Labels": {"big": "x".repeat(found.label_bytes)}}})),
             )
         }
         ("POST", "start" | "stop") if state.refuse_changes => (500, Some(json!({"message": "refused"}))),
@@ -474,10 +488,22 @@ fn parity_input_is_typed_and_takes_no_removal_stop_wait_or_force() {
         with("image", json!("")),
         with("image", json!("redis 7")),
         with("timeout_seconds", json!(601)),
-        with("timeout_seconds", json!(10)),
+        with("timeout_seconds", json!(0)),
         with("argv", json!(["docker", "stop"])),
-        // `image` is a parity field.
+        // A field the parity input lacks is refused by its presence, whatever its value.
+        with("force", json!(false)),
+        with("stop_seconds", json!(null)),
+        with("stop_seconds", json!(0)),
+        // An explicit null is not an omitted field.
+        with("image", json!(null)),
+        with("socket", json!(null)),
+        with("parity", json!(null)),
+        with("parity", json!(false)),
+        with("parity", json!("true")),
+        // `image` is a parity field, by its presence too.
         fake.order(&json!({"state": "running", "image": "redis:7"})),
+        fake.order(&json!({"state": "absent", "force": true, "image": null})),
+        fake.order(&json!({"state": "running", "image": null})),
     ] {
         assert_eq!(parity_code(&order), Err("docker.input_invalid"), "{order}");
     }
@@ -491,4 +517,64 @@ fn parity_stops_an_auto_remove_container_as_the_base_did_and_its_read_back_fails
     fake.change("web-1", |container| container.auto_remove = true);
     assert_eq!(parity_code(&fake.parity("stopped")), Err("docker.readback_failed"));
     assert_eq!(fake.status("web-1"), None);
+}
+
+#[test]
+fn an_order_without_parity_keeps_its_answers_and_a_parity_field_is_refused_by_its_presence() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "exited");
+    // Main refuses `image` as an unknown field, `null` included, so the container stays.
+    assert_eq!(parity_code(&fake.order(&json!({"state": "absent", "image": null}))), Err("docker.input_invalid"));
+    assert_eq!(parity_code(&fake.order(&json!({"state": "stopped", "parity": false}))), Err("docker.input_invalid"));
+    assert_eq!(fake.requests(), Vec::<String>::new());
+    // As main, an order without parity takes a null `stop_seconds` or `socket` as omitted.
+    assert_eq!(parity_code(&fake.order(&json!({"state": "running", "stop_seconds": null, "timeout_seconds": 20}))), Ok(1));
+    assert_eq!(parity_code(&fake.order(&json!({"state": "stopped", "socket": fake.socket, "force": false}))), Ok(1));
+    assert_eq!(parity_code(&fake.order(&json!({"state": "absent"}))), Ok(1));
+}
+
+#[test]
+fn parity_reads_an_inspect_over_the_answer_limit_in_both_reads_and_other_reads_keep_the_limit() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "exited");
+    // Over the 4 MiB of a whole answer, as a container with large labels.
+    fake.change("web-1", |container| container.label_bytes = 4_405_534);
+    assert_eq!(parity_code(&fake.parity("running")), Ok(1));
+    assert_eq!(fake.status("web-1").as_deref(), Some("running"));
+    assert_eq!(parity_code(&fake.parity("running")), Ok(0));
+    // Its read-back reads the image past the labels.
+    fake.change("web-1", |container| container.image = "redis:8".to_owned());
+    assert_eq!(parity_code(&fake.parity("stopped")), Err("docker.image_mismatch"));
+    assert_eq!(fake.status("web-1").as_deref(), Some("exited"));
+    // Without parity the limit stays.
+    assert_eq!(parity_code(&fake.order(&json!({"state": "running"}))), Err("docker.api_failed"));
+}
+
+#[test]
+fn parity_gives_each_request_its_own_limit() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "exited");
+    // Each of the three requests takes most of the 2 s each one may take: one deadline across them would expire.
+    fake.state.lock().expect("state").delays = vec![std::time::Duration::from_millis(1500); 3];
+    let order = json!({"socket": fake.socket, "name": "web-1", "state": "running", "image": "redis:7", "timeout_seconds": 2, "parity": true});
+    assert_eq!(parity_code(&order), Ok(1));
+    assert_eq!(fake.requests().len(), 3);
+}
+
+#[test]
+fn parity_names_a_request_past_its_limit_by_its_phase() {
+    let late = std::time::Duration::from_millis(1500);
+    let quick = std::time::Duration::ZERO;
+    let cases = [(vec![late], "docker.container_missing"), (vec![quick, late], "docker.api_failed"), (vec![quick, quick, late], "docker.readback_failed")];
+    std::thread::scope(|scope| {
+        for (delays, code) in cases {
+            scope.spawn(move || {
+                let fake = Fake::new();
+                fake.with("web-1", "abc123", "exited");
+                fake.state.lock().expect("state").delays = delays;
+                let order = json!({"socket": fake.socket, "name": "web-1", "state": "running", "timeout_seconds": 1, "parity": true});
+                assert_eq!(parity_code(&order), Err(code));
+            });
+        }
+    });
 }
