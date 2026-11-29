@@ -687,6 +687,7 @@ A repository's own configuration can name keys that no fixed setting covers for 
 - `url.*.insteadOf` or `pushInsteadOf`, `protocol.*`, `credential.*`, `http.*`;
 - `filter.*`, `merge.*.driver`, `diff.*.command`, `diff.*.textconv`, `diff.external`;
 - `remote.*.uploadpack`, `receivepack` or `proxy`, and `uploadpack.*`;
+- a partial clone: `extensions.partialClone`, `remote.*.promisor` or `remote.*.partialCloneFilter`;
 - `core.fsmonitor`, `hooksPath`, `sshCommand`, `askPass`, `gitProxy` or `worktree`;
 - an `include` or `includeIf`.
 
@@ -741,7 +742,9 @@ The checks that read the disk run there too, as the same user, through the guest
 
 For `git.checkout`, another call lists every entry below the work tree for its collision and nested repository guards; it prunes the work tree's own `.git` (`-path <tree>/.git -prune`), so that folder is never read. Any Git command that reads a split index freshens the shared index, so inside an instance `git.worktree.read` refuses `git.repository_refused` when the Git folder holds any `sharedindex.*` file, which `find` alone finds, before any command reads the index.
 
-The refused configuration keys apply inside an instance exactly as on the Node (driver decision (c), rewritten 2026-11-28 after the executor merge gate). Inside a copy, a repository's own configuration would otherwise be a command channel: `url.*.insteadOf` could rewrite the order's URL to `ext::` and run a helper, and a checkout would run smudge filters, as the order's user. So a guest repository whose configuration sets a refused key answers `git.repository_refused`, before any other Git call. Every guest Git call also sets `protocol.allow=never` and then `protocol.file.allow=always`, so a rewritten URL reaches neither `ext::` nor the network unless the order allows its transport.
+The refused configuration keys apply inside an instance exactly as on the Node (driver decision (c), rewritten 2026-11-28 after the executor merge gate). Inside a copy, a repository's own configuration would otherwise be a command channel: `url.*.insteadOf` could rewrite the order's URL to `ext::` and run a helper, and a checkout would run smudge filters, as the order's user. So a guest repository whose configuration sets a refused key answers `git.repository_refused`, before any other Git call.
+
+Every Git call, on the Node and inside an instance, has `protocol.allow=never`. Only a fetch adds the one transport its order names: `https` for a URL source, and `file` for a bundle source, whose path is the order's validated plain file. So no other call reaches any transport, such as a checkout that would fetch a promisor's missing objects from a `file://` path the order never named.
 
 This differs from today's `instance.work_read`, which honours such configuration. The `tasks.sync` and work read moves must account for it.
 

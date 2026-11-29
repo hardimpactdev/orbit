@@ -390,16 +390,11 @@ impl NodeSystem {
             git.push(KILL.to_owned());
         }
         git.extend([bound, GIT.to_owned(), "--no-optional-locks".to_owned()]);
-        // Inside an instance every call also allows the file transport alone, after `protocol.allow=never`: whatever the
-        // guest's Git would make of a URL, it reaches neither `ext::` nor the network unless the order allowed it.
-        let guest_only = self
-            .guest
-            .as_ref()
-            .map(|_| "protocol.file.allow=always".to_owned());
+        // Every call has `protocol.allow=never`; only a fetch adds the one transport its order names, so no other call, such
+        // as a checkout that would fetch a promisor's missing objects, reaches any transport.
         for setting in FIXED
             .iter()
             .map(|setting| (*setting).to_owned())
-            .chain(guest_only)
             .chain(settings.iter().cloned())
         {
             git.push("-c".to_owned());
@@ -997,7 +992,7 @@ pub(crate) enum Kind {
 /// Configuration a repository may not hold, by lowercase key prefix and suffix: each can redirect a transport, start a
 /// program, or make a read write. Git applies the repository's own value where no fixed `-c` covers every name (a
 /// `protocol.<name>.allow`, a `url.<base>.insteadOf`, a filter or merge driver), so such a repository is refused instead.
-const REFUSED: [(&str, &str); 21] = [
+const REFUSED: [(&str, &str); 24] = [
     ("url.", ".insteadof"),
     ("url.", ".pushinsteadof"),
     ("protocol.", ""),
@@ -1011,6 +1006,10 @@ const REFUSED: [(&str, &str); 21] = [
     ("remote.", ".uploadpack"),
     ("remote.", ".receivepack"),
     ("remote.", ".proxy"),
+    // A partial clone fetches missing objects from its promisor remote during a checkout or a read.
+    ("extensions.partialclone", ""),
+    ("remote.", ".promisor"),
+    ("remote.", ".partialclonefilter"),
     ("core.fsmonitor", ""),
     ("core.hookspath", ""),
     ("core.sshcommand", ""),

@@ -2490,6 +2490,9 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
         "core.worktree",
         "include.path",
         "includeif.gitdir:/srv/.path",
+        "extensions.partialclone",
+        "remote.origin.promisor",
+        "remote.origin.partialclonefilter",
     ];
     for key in keys {
         let listing = format!("local\0{key}\nvalue\0");
@@ -2548,13 +2551,8 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
                 "--show-scope".to_owned(),
                 "--includes".to_owned()
             ]));
-            // Every guest Git call allows the file transport alone after `protocol.allow=never`.
-            assert!(gits[0]
-                .windows(2)
-                .any(|pair| pair == ["-c", "protocol.allow=never"]));
-            assert!(gits[0]
-                .windows(2)
-                .any(|pair| pair == ["-c", "protocol.file.allow=always"]));
+            // The listing reaches no transport: `protocol.allow=never` and no protocol allowed after it.
+            assert_eq!(settings_of(gits[0]), fixed(&[]), "{name} with {key}");
         }
     }
 }
@@ -2883,5 +2881,200 @@ fn a_probe_takes_the_reason_from_the_line_end_whatever_find_does_to_the_path() {
         )),
         "git.read_failed",
         "a line without its end"
+    );
+}
+
+/// The `-c` values of one Git argument list, in order.
+fn settings_of(argv: &[String]) -> Vec<String> {
+    argv.windows(2)
+        .filter(|pair| pair[0] == "-c")
+        .map(|pair| pair[1].clone())
+        .collect()
+}
+
+/// The fixed settings every Git call takes, then a call's own.
+fn fixed(extra: &[&str]) -> Vec<String> {
+    FIXED
+        .iter()
+        .chain(extra)
+        .map(|setting| (*setting).to_owned())
+        .collect()
+}
+
+#[test]
+fn only_a_fetch_reaches_a_transport_and_only_the_one_its_order_names() {
+    let bundle = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-maxdepth 0 -printf %y%Y", Some(0), "ff", ""),
+        ("--is-bare-repository", Some(0), "false\n", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        ("symbolic-ref --quiet -- refs/heads/sync", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/heads/sync",
+            Some(1),
+            "",
+            "fatal: 'refs/heads/sync' - not a valid ref",
+        ),
+        (
+            "bundle list-heads",
+            Some(0),
+            "2222222222222222222222222222222222222222 refs/heads/main\n",
+            "",
+        ),
+        ("--show-object-format", Some(0), "sha1\n", ""),
+        ("fetch --quiet", Some(0), "", ""),
+    ]);
+    // The recording never moves the ref, so the read-back fails after every call has run.
+    let fetched = fetch(
+        &bundle,
+        &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/sync",
+        "source": {"bundle": {"path": "/tmp/sync.bundle"}}, "at": at()}),
+    );
+    assert_eq!(
+        code(fetched),
+        "git.fetch_failed",
+        "the recording never moves the ref"
+    );
+    let url = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-maxdepth 0 -printf %y%Y", Some(0), "dd", ""),
+        ("--is-bare-repository", Some(0), "false\n", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        ("symbolic-ref --quiet -- refs/heads/sync", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/heads/sync",
+            Some(1),
+            "",
+            "fatal: 'refs/heads/sync' - not a valid ref",
+        ),
+        (
+            "ls-remote",
+            Some(0),
+            "2222222222222222222222222222222222222222\trefs/heads/main\n",
+            "",
+        ),
+        ("--show-object-format", Some(0), "sha1\n", ""),
+        ("fetch --quiet", Some(0), "", ""),
+    ]);
+    let _ = fetch(
+        &url,
+        &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/sync",
+        "source": {"url": {"url": "https://example.com/r.git"}}, "at": at()}),
+    );
+    for (system, transport) in [
+        (&bundle, "protocol.file.allow=always"),
+        (&url, "protocol.https.allow=always"),
+    ] {
+        let gits: Vec<Vec<String>> = calls(system)
+            .into_iter()
+            .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+            .collect();
+        assert!(gits.len() >= 5, "{gits:?}");
+        for argv in &gits {
+            let remote = argv
+                .iter()
+                .any(|part| part == "list-heads" || part == "ls-remote")
+                || argv.windows(2).any(|pair| pair == ["fetch", "--quiet"]);
+            let expected = if remote {
+                fixed(&[transport])
+            } else {
+                fixed(&[])
+            };
+            assert_eq!(settings_of(argv), expected, "{argv:?}");
+        }
+        assert!(
+            gits.iter()
+                .any(|argv| settings_of(argv).contains(&transport.to_owned())),
+            "the source's transport is allowed: {transport}"
+        );
+    }
+}
+
+/// A partial clone of a source that allows filters, with no blob fetched yet: its checkout would fetch them from the
+/// promisor remote.
+fn partial_clone(s: &Scratch) -> PathBuf {
+    let (tree, _, _) = work(s);
+    let source = s.at("source.git");
+    git(
+        s.dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            tree.to_str().expect("path"),
+            source.to_str().expect("path"),
+        ],
+    );
+    git(&source, &["config", "uploadpack.allowFilter", "true"]);
+    let clone = s.at("partial");
+    git(
+        s.dir.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "--quiet",
+            "--no-checkout",
+            "--filter=blob:none",
+            &format!("file://{}", source.display()),
+            clone.to_str().expect("path"),
+        ],
+    );
+    clone
+}
+
+#[test]
+fn a_partial_clone_is_refused_on_the_node_and_its_checkout_fetches_nothing() {
+    let s = scratch();
+    let clone = partial_clone(&s);
+    let objects = || git(&clone, &["count-objects", "-v"]);
+    let before = objects();
+    let name = clone.display().to_string();
+    assert_eq!(
+        code(checkout(
+            &s.system,
+            &json!({"worktree": name, "branch": "main"})
+        )),
+        "git.repository_refused"
+    );
+    assert_eq!(
+        code(worktree_read(&s.system, &json!({"worktree": name}))),
+        "git.repository_refused"
+    );
+    assert_eq!(
+        code(history_read(
+            &s.system,
+            &json!({"repository": name, "budget_ms": 10_000, "queries": [{"holds": []}]})
+        )),
+        "git.repository_refused"
+    );
+    assert_eq!(
+        code(ref_ensure(
+            &s.system,
+            &json!({"repository": name, "ref": "refs/heads/x", "state": "absent", "expect": null})
+        )),
+        "git.repository_refused"
+    );
+    assert_eq!(objects(), before, "no object was fetched");
+    // A promisor remote alone refuses too; a plain remote URL does not.
+    let other = scratch();
+    let (tree, _, _) = work(&other);
+    git(
+        &tree,
+        &["remote", "add", "origin", "https://example.com/r.git"],
+    );
+    let plain = tree.display().to_string();
+    assert_eq!(
+        serde_json::to_value(
+            worktree_read(&s.system, &json!({"worktree": plain}))
+                .expect("a remote URL is no refused key")
+        )
+        .expect("json")["state"],
+        "present"
+    );
+    git(&tree, &["config", "remote.origin.promisor", "true"]);
+    assert_eq!(
+        code(worktree_read(&s.system, &json!({"worktree": plain}))),
+        "git.repository_refused"
     );
 }
