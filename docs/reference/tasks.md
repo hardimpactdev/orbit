@@ -286,9 +286,15 @@ The first condition is a clean merge. C1's commit wraps a merge with no tree cha
 
 The second condition is the same diff. C1's task diff has the patch-id of C0's. A change of main that touches the task's lines changes it, with or without a conflict.
 
-C0's commit is approved when the newest reviewer turn that ended done on that commit posted an accepted `approve` review receipt. That turn may have reviewed any check of the commit, so a repeat check never hides it. Pull request text alone is no approval, and a review row rejected as `no_receipt` never carries. A commit with no review takes the carry of its own clean merge, so chains such as C0, C1, C2 carry; a guard stops only a cycle. Nothing carries in these cases:
+The approval is one reviewer turn that ended done with an accepted `approve` review receipt. C0 is the check that turn reviewed, its `check` input. C0 itself must hold the merge facts, and its own patch-id is the one C1 is compared with.
 
-- a rejected review: a newer reviewer turn on the approved commit, or a reviewer turn on C1, whose receipt is no accepted `approve`;
+A repeat check of C0's commit never supplies facts or a patch-id that C0 lacks, and never hides the approval, which is found by its turn. Pull request text alone is no approval, and a review row rejected as `no_receipt` never carries.
+
+A merge commit with no approval takes the carry of its own check's clean merge, so chains such as C0, C1, C2 carry; a guard stops only a cycle.
+
+Any later rejection kills the carry. A review receipt that is not `approve`, or a `no_receipt` review row, accepted for the subtask after the approval's receipt, means no earlier approval carries. This holds whatever the turn's end, done or failed, and whichever check it was on: the target, a repeat of C0 or an intermediate merge. Receipts are ordered by their turn. A newer approval after the rejection carries again. Nothing carries in these cases:
+
+- a later rejection, as above;
 - a check that did not pass;
 - a check that recorded no merge facts;
 - a group with a final review subtask: a carried approval is no final review, and it writes no reviewed commit (ADR 0203).

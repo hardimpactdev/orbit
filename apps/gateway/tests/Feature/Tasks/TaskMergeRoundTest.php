@@ -534,6 +534,7 @@ function mergeRoundFacts(TaskDoneFixture $world, TaskCheck $c1, string $patch): 
     $world->check->update(['merge_facts' => ['wrapped' => TaskDoneFixture::Commit, 'parents' => [str_repeat('a', 40)], 'default_commit' => str_repeat('a', 40),
         'default_parents' => [str_repeat('a', 40)], 'git_merge' => false, 'tree_changed' => false, 'merge_base' => str_repeat('a', 40), 'patch_id' => str_repeat('1', 40)],
         'review_receipt' => ['verdict' => 'approve', 'findings' => []], 'review_receipt_operation_id' => $world->turn->id]);
+    $world->turn->update(['input' => [...$world->turn->input, 'check' => $world->check->id]]);
     $c1->update(['merge_facts' => ['wrapped' => str_repeat('9', 40), 'parents' => [TaskDoneFixture::Commit, MergeRoundHead], 'default_commit' => MergeRoundHead,
         'default_parents' => [MergeRoundHead], 'git_merge' => true, 'tree_changed' => false, 'merge_base' => MergeRoundHead, 'patch_id' => $patch]]);
 }
