@@ -22,11 +22,11 @@ use LogicException;
  *   dnsmasq tests them and both DNS services restart;
  * - `caddyread-<node>`, `poolread-<node>-<i>`: `file.read` of the Caddyfile and each pool on each Node that served the Route;
  * - `guard-<node>`: the Gateway reads the Caddyfile's bytes when the Node reports `file.read_content` (CaddyfileContentRead) and
- *   refuses a change to the Route's own groups ([CaddyfileGroups]); on any other Node it refuses a Caddyfile that holds neither the
+ *   refuses a change to the Route's own site blocks ([CaddyfileGroups]); on any other Node it refuses a Caddyfile that holds neither the
  *   render it captured at admission nor the desired one;
  * - `caddyunlink-<node>`: `file.ensure` absent of a link in the Caddyfile's place, only then;
  * - `withdraw-<node>`: `config.apply` of the Caddyfile under the Node's publication lock, validated and reloaded: the bytes the
- *   guard read without the Route's own groups, guarded by their digest, or the Gateway's render on a Node that reads no content;
+ *   guard read without the Route's own site blocks, guarded by their digest, or the Gateway's render on a Node that reads no content;
  * - `poll-<node>`: `http.probe` of Caddy's admin API until no withdrawn name is in its live configuration;
  * - `pools-<node>`, `caddyback-<node>`: the pools, and the captured Caddyfile back only after they failed;
  * - `leaf-<node>-<i>`, `leafhome-<node>-<i>`: `file.ensure` absent of each leaf folder;
@@ -273,9 +273,9 @@ final readonly class RouteWithdrawalSteps
 
     /**
      * Refuses, before any write, a change outside this Route (`owned_revision_conflict`). A Node that reports `file.read_content`
-     * answers the Caddyfile's bytes, which the guard records as its output: the withdrawal removes only the Route's own groups from
-     * them, and refuses when one of them holds neither render, so another Route's groups that Swamp's merge or any other writer put
-     * there meanwhile stay byte for byte. On any other Node the Caddyfile must hold the render the Gateway captured at admission or
+     * answers the Caddyfile's bytes, which the guard records as its output: the withdrawal cuts only the Route's own site blocks out
+     * of them, and refuses when one of them is still served in another form, so every other byte, another Route's blocks that
+     * Swamp's merge or any other writer put there meanwhile included, keeps its place. On any other Node the Caddyfile must hold the render the Gateway captured at admission or
      * the desired one. A link in its place passes: `caddyunlink` removes it. A missing Caddyfile or any other kind refuses, as
      * main's withdrawal failed to read it.
      */
@@ -377,7 +377,7 @@ final readonly class RouteWithdrawalSteps
             ? ['sha256' => $live['sha256'], 'content' => $live['content']] : null;
     }
 
-    /** The Caddyfile the Node holds without the Route's own groups, from the render captured at admission and the desired one. */
+    /** The Caddyfile the Node holds without the Route's own site blocks, from the render captured at admission and the desired one. */
     private static function withdrawn(RouteWithdrawal $withdrawal, int $node, string $live): string
     {
         $captured = $withdrawal->guard($node)['caddy_content'] ?? null;
