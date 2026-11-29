@@ -549,6 +549,7 @@ fn worktree_read_counts_changes_heads_stashes_and_ahead_behind_and_writes_nothin
         unstaged,
         unmerged,
         modified,
+        renamed_from,
         untracked,
         stashes,
         heads,
@@ -581,6 +582,10 @@ fn worktree_read_counts_changes_heads_stashes_and_ahead_behind_and_writes_nothin
     assert_eq!(heads.get("refs/heads/side"), Some(&first));
     assert_eq!(heads.get("refs/heads/main"), Some(&second));
     assert_eq!((ahead, behind), (Some(1), Some(0)));
+    assert_eq!(
+        renamed_from, None,
+        "only a read with renames maps renamed paths"
+    );
     assert_eq!(
         snapshot(&tree.join(".git")),
         before,
@@ -2465,6 +2470,10 @@ fn inside_an_instance_a_folder_is_compared_as_exact_bytes() {
 type Action = dyn Fn(&NodeSystem) -> Result<(), Failure>;
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every refused key against every action that takes at"
+)]
 fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
     let keys = [
         "url.ext::sh -c touch% /tmp/pwned.insteadof",
@@ -2517,9 +2526,16 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
             let failure = run(&system);
             (code(failure), calls(&system))
         };
-        let actions: [(&str, &Action); 5] = [
+        let actions: [(&str, &Action); 6] = [
             ("worktree.read", &|system| {
                 worktree_read(system, &json!({"worktree": "/srv/workspace", "at": at()})).map(drop)
+            }),
+            ("worktree.read renames", &|system| {
+                worktree_read(
+                    system,
+                    &json!({"worktree": "/srv/workspace", "renames": true, "at": at()}),
+                )
+                .map(drop)
             }),
             ("checkout", &|system| {
                 checkout(
@@ -4512,5 +4528,495 @@ fn a_spent_budget_answers_a_timeout_for_a_blob_then_a_missing_mirror() {
     assert_eq!(
         code(history::read_since(&s.system, &input, past)),
         "git.read_timeout"
+    );
+}
+
+/// Main's `tasks.sync` count of a work tree: each entry of `git status --porcelain=v1 -z --untracked-files=all`, `??` as
+/// untracked and any other as modified, with a rename's or a copy's source skipped.
+fn v1_counts(tree: &Path) -> (u32, u32) {
+    let status = git_raw(
+        tree,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    );
+    let (mut modified, mut untracked) = (0, 0);
+    let mut entries = status.split(|byte| *byte == 0);
+    while let Some(entry) = entries.next() {
+        if entry.starts_with(b"??") {
+            untracked += 1;
+        } else if !entry.is_empty() {
+            modified += 1;
+            if entry.starts_with(b"R") || entry.starts_with(b"C") {
+                entries.next();
+            }
+        }
+    }
+    (modified, untracked)
+}
+
+/// Test-side Git that may exit with any code, answering its standard output as bytes.
+fn git_raw(at: &Path, args: &[&str]) -> Vec<u8> {
+    Command::new(GIT)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=T", "-c", "user.email=t@t", "-C"])
+        .arg(at)
+        .args(args)
+        .output()
+        .expect("git")
+        .stdout
+}
+
+fn read_json(s: &Scratch, tree: &Path, renames: Option<bool>) -> serde_json::Value {
+    let mut input = json!({"worktree": tree});
+    if let Some(renames) = renames {
+        input["renames"] = json!(renames);
+    }
+    serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of work tree states, each compared with porcelain v1"
+)]
+fn renames_counts_a_staged_rename_once_as_porcelain_v1_and_without_it_the_answer_stays() {
+    type Setup = fn(&Path);
+    let cases: [(&str, Setup, serde_json::Value, serde_json::Value); 5] = [
+        (
+            "a staged rename",
+            |tree| {
+                git(tree, &["mv", "a.txt", "b.txt"]);
+            },
+            json!({"staged": 1, "unstaged": 0, "unmerged": 0,
+                "modified": {"count": 1, "paths": ["b.txt"], "truncated": false}, "renamed_from": {"b.txt": "a.txt"}}),
+            json!({"staged": 2, "unstaged": 0, "unmerged": 0,
+                "modified": {"count": 2, "paths": ["a.txt", "b.txt"], "truncated": false}}),
+        ),
+        (
+            "a staged rename then a change in the work tree",
+            |tree| {
+                git(tree, &["mv", "a.txt", "b.txt"]);
+                std::fs::write(tree.join("b.txt"), "two\nthree\n").expect("change");
+            },
+            json!({"staged": 1, "unstaged": 1, "unmerged": 0,
+                "modified": {"count": 1, "paths": ["b.txt"], "truncated": false}, "renamed_from": {"b.txt": "a.txt"}}),
+            json!({"staged": 2, "unstaged": 1, "unmerged": 0,
+                "modified": {"count": 2, "paths": ["a.txt", "b.txt"], "truncated": false}}),
+        ),
+        (
+            "a staged copy, which neither form detects",
+            |tree| {
+                std::fs::copy(tree.join("a.txt"), tree.join("c.txt")).expect("copy");
+                git(tree, &["add", "c.txt"]);
+            },
+            json!({"staged": 1, "unstaged": 0, "unmerged": 0,
+                "modified": {"count": 1, "paths": ["c.txt"], "truncated": false}, "renamed_from": {}}),
+            json!({"staged": 1, "unstaged": 0, "unmerged": 0,
+                "modified": {"count": 1, "paths": ["c.txt"], "truncated": false}}),
+        ),
+        (
+            "an unmerged path",
+            |tree| {
+                let first = git(tree, &["rev-parse", "HEAD~1"]);
+                git(tree, &["checkout", "--quiet", "-b", "side", &first]);
+                std::fs::write(tree.join("a.txt"), "side\n").expect("side");
+                git(tree, &["commit", "--quiet", "-am", "side"]);
+                git(tree, &["checkout", "--quiet", "main"]);
+                git_raw(tree, &["merge", "--quiet", "side"]);
+            },
+            json!({"staged": 0, "unstaged": 0, "unmerged": 1,
+                "modified": {"count": 1, "paths": ["a.txt"], "truncated": false}, "renamed_from": {}}),
+            json!({"staged": 0, "unstaged": 0, "unmerged": 1,
+                "modified": {"count": 1, "paths": ["a.txt"], "truncated": false}}),
+        ),
+        (
+            "untracked files alone",
+            |_| {},
+            json!({"staged": 0, "unstaged": 0, "unmerged": 0,
+                "modified": {"count": 0, "paths": [], "truncated": false}, "renamed_from": {}}),
+            json!({"staged": 0, "unstaged": 0, "unmerged": 0,
+                "modified": {"count": 0, "paths": [], "truncated": false}}),
+        ),
+    ];
+    let keys = ["staged", "unstaged", "unmerged", "modified", "renamed_from"];
+    let picked = |read: &serde_json::Value| -> serde_json::Value {
+        keys.iter()
+            .filter_map(|key| {
+                read.get(*key)
+                    .map(|value| ((*key).to_owned(), value.clone()))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    for (name, setup, with, without) in cases {
+        let s = scratch();
+        let (tree, _, _) = work(&s);
+        setup(&tree);
+        std::fs::write(tree.join("u.txt"), "u\n").expect("untracked");
+        std::fs::create_dir(tree.join("dir")).expect("dir");
+        std::fs::write(tree.join("dir/v.txt"), "v\n").expect("untracked");
+        let untracked = json!({"count": 2, "paths": ["dir/v.txt", "u.txt"], "truncated": false});
+
+        let renamed = read_json(&s, &tree, Some(true));
+        assert_eq!(picked(&renamed), with, "{name} with renames");
+        assert_eq!(renamed["untracked"], untracked, "{name} with renames");
+        assert_eq!(
+            (
+                renamed["modified"]["count"].clone(),
+                renamed["untracked"]["count"].clone()
+            ),
+            {
+                let (modified, untracked) = v1_counts(&tree);
+                (json!(modified), json!(untracked))
+            },
+            "{name}: renames counts as porcelain v1 does"
+        );
+
+        // Without the option, or with `false`, the answer is main's: no `renamed_from`, a rename as two paths.
+        let plain = read_json(&s, &tree, None);
+        assert_eq!(picked(&plain), without, "{name} without renames");
+        assert_eq!(plain["untracked"], untracked, "{name} without renames");
+        assert_eq!(
+            read_json(&s, &tree, Some(false)),
+            plain,
+            "{name}: renames false is main's read"
+        );
+        let mut same = renamed;
+        for key in keys {
+            same.as_object_mut().expect("object").remove(key);
+        }
+        let mut rest = plain;
+        for key in keys {
+            rest.as_object_mut().expect("object").remove(key);
+        }
+        assert_eq!(same, rest, "{name}: renames changes nothing else");
+    }
+
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    assert_eq!(
+        code(worktree_read(
+            &s.system,
+            &json!({"worktree": tree, "renames": null})
+        )),
+        "git.input_invalid"
+    );
+    assert_eq!(
+        code(worktree_read(
+            &s.system,
+            &json!({"worktree": tree, "renames": "true"})
+        )),
+        "git.input_invalid"
+    );
+}
+
+/// The paths porcelain v1 lists as changed and, for each rename or copy, its source.
+fn v1_paths(tree: &Path) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
+    let status = git_raw(
+        tree,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    );
+    let (mut paths, mut sources) = (Vec::new(), std::collections::BTreeMap::new());
+    let mut entries = status.split(|byte| *byte == 0);
+    while let Some(entry) = entries.next() {
+        if entry.is_empty() || entry.starts_with(b"??") {
+            continue;
+        }
+        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+        if entry.starts_with(b"R") || entry.starts_with(b"C") {
+            let from = entries.next().expect("source");
+            sources.insert(path.clone(), String::from_utf8_lossy(from).into_owned());
+        }
+        paths.push(path);
+    }
+    paths.sort();
+    (paths, sources)
+}
+
+#[test]
+fn renames_follows_the_repository_rename_settings_as_porcelain_v1_does() {
+    // Git's own precedence: `status.renames`, then `diff.renames`, then renames without copies.
+    let cases: [(&[(&str, &str)], u32); 6] = [
+        (&[], 2),
+        (&[("status.renames", "false")], 3),
+        (&[("diff.renames", "false")], 3),
+        (&[("status.renames", "copies")], 2),
+        (&[("diff.renames", "copies")], 2),
+        (&[("diff.renames", "false"), ("status.renames", "true")], 2),
+    ];
+    for (settings, expected) in cases {
+        let s = scratch();
+        let (tree, _, _) = work(&s);
+        for (key, value) in settings {
+            git(&tree, &["config", key, value]);
+        }
+        git(&tree, &["mv", "a.txt", "b.txt"]);
+        std::fs::copy(tree.join("b.txt"), tree.join("c.txt")).expect("copy");
+        git(&tree, &["add", "c.txt"]);
+        let read = read_json(&s, &tree, Some(true));
+        let (v1_count, _) = v1_counts(&tree);
+        let (v1_listed, v1_sources) = v1_paths(&tree);
+        assert_eq!(
+            (read["modified"]["count"].clone(), json!(v1_count)),
+            (json!(expected), json!(expected)),
+            "{settings:?}: renames counts as porcelain v1 does"
+        );
+        let mut listed: Vec<String> =
+            serde_json::from_value(read["modified"]["paths"].clone()).expect("paths");
+        listed.sort();
+        assert_eq!(listed, v1_listed, "{settings:?}");
+        assert_eq!(read["renamed_from"], json!(v1_sources), "{settings:?}");
+    }
+}
+
+#[test]
+fn a_rename_only_in_the_work_tree_reads_as_one_renamed_path() {
+    // `git add -N` of a moved file: porcelain v1 lists ` R b.txt\0a.txt\0`. Main's `tasks.sync` counter skips the source
+    // only after a leading `R` or `C`, so it reads `a.txt` as an entry of its own; this read lists the rename once.
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    std::fs::rename(tree.join("a.txt"), tree.join("b.txt")).expect("move");
+    git(&tree, &["add", "-N", "b.txt"]);
+    assert_eq!(
+        git_raw(&tree, &["status", "--porcelain=v1", "-z"]),
+        b" R b.txt\0a.txt\0"
+    );
+    let read = read_json(&s, &tree, Some(true));
+    assert_eq!(
+        (
+            read["staged"].clone(),
+            read["unstaged"].clone(),
+            read["modified"].clone(),
+            read["renamed_from"].clone()
+        ),
+        (
+            json!(0),
+            json!(1),
+            json!({"count": 1, "paths": ["b.txt"], "truncated": false}),
+            json!({"b.txt": "a.txt"})
+        )
+    );
+}
+
+#[test]
+fn a_rename_is_listed_only_with_its_source_within_the_bound() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    // Each rename's two names take about 1 KiB each, so the bound holds some 24 of 40, each with its source.
+    let segment = "n".repeat(240);
+    let long = format!("{segment}/{segment}/{segment}/{segment}/");
+    std::fs::create_dir_all(tree.join(&long)).expect("folders");
+    for at in 0..40 {
+        let from = format!("{long}{at:02}.from");
+        std::fs::write(tree.join(&from), format!("content {at}\n")).expect("file");
+    }
+    git(&tree, &["add", "."]);
+    git(&tree, &["commit", "--quiet", "-m", "many"]);
+    for at in 0..40 {
+        git(
+            &tree,
+            &[
+                "mv",
+                &format!("{long}{at:02}.from"),
+                &format!("{long}{at:02}.to"),
+            ],
+        );
+    }
+    let read = read_json(&s, &tree, Some(true));
+    let paths = read["modified"]["paths"].as_array().expect("paths");
+    let renamed = read["renamed_from"].as_object().expect("map");
+    assert_eq!(read["modified"]["count"], 40);
+    assert_eq!(read["modified"]["truncated"], true);
+    assert!(!paths.is_empty() && paths.len() < 40, "{}", paths.len());
+    assert_eq!(
+        renamed.len(),
+        paths.len(),
+        "every listed rename names its source"
+    );
+    for path in paths {
+        let path = path.as_str().expect("path");
+        assert_eq!(
+            renamed.get(path).and_then(serde_json::Value::as_str),
+            Some(path.replace(".to", ".from").as_str())
+        );
+    }
+    let answer = serde_json::to_string(&read).expect("json");
+    assert!(
+        serde_json::to_string(&answer).expect("embedded").len() <= read::ANSWER_BYTES,
+        "the answer, as the receipt embeds it, fits its bound"
+    );
+}
+
+#[test]
+fn a_copy_only_in_the_work_tree_reads_as_one_copied_path() {
+    // With copies detection on, `git add -N` of a copy: porcelain v1 lists ` C c.txt\0a.txt\0`, which main's `tasks.sync`
+    // counter misparses as the ` R` case above; this read lists the copy once, with its source.
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    git(&tree, &["config", "status.renames", "copies"]);
+    std::fs::copy(tree.join("a.txt"), tree.join("c.txt")).expect("copy");
+    std::fs::write(tree.join("a.txt"), "two\nmore\n").expect("change");
+    git(&tree, &["add", "-N", "c.txt"]);
+    assert_eq!(
+        git_raw(&tree, &["status", "--porcelain=v1", "-z"]),
+        b" M a.txt\0 C c.txt\0a.txt\0"
+    );
+    let read = read_json(&s, &tree, Some(true));
+    assert_eq!(
+        (
+            read["staged"].clone(),
+            read["unstaged"].clone(),
+            read["modified"].clone(),
+            read["renamed_from"].clone()
+        ),
+        (
+            json!(0),
+            json!(2),
+            json!({"count": 2, "paths": ["a.txt", "c.txt"], "truncated": false}),
+            json!({"c.txt": "a.txt"})
+        )
+    );
+}
+
+/// A guest read of a recorded work tree: a staged rename changed again in the work tree, an added and an unmerged path,
+/// and an untracked file, as `status` lists them with and without rename detection.
+fn guest_rename(renames: Option<bool>) -> (serde_json::Value, Vec<Vec<String>>) {
+    let oid = "1111111111111111111111111111111111111111";
+    let zero = "0000000000000000000000000000000000000000";
+    let tail = format!(
+        "1 A. N... 000000 100644 100644 {zero} {oid} c.txt\0\
+         u UU N... 100644 100644 100644 100644 {oid} {oid} {oid} d.txt\0\
+         ? u.txt\0"
+    );
+    let detected = format!(
+        "# branch.oid {oid}\0# branch.head main\0\
+         2 RM N... 100644 100644 100644 {oid} {oid} R100 b.txt\0a.txt\0{tail}"
+    );
+    let apart = format!(
+        "# branch.oid {oid}\0# branch.head main\0\
+         1 D. N... 100644 000000 000000 {oid} {zero} a.txt\0\
+         1 AM N... 000000 100644 100644 {zero} {oid} b.txt\0{tail}"
+    );
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-printf %y%Y", Some(0), "dd", ""),
+        ("--show-toplevel", Some(0), "/srv/workspace\n", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        ("-name sharedindex.*", Some(0), "", ""),
+        ("symbolic-ref --quiet --no-recurse HEAD", Some(1), "", ""),
+        ("symbolic-ref --quiet -- refs/stash", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/stash",
+            Some(1),
+            "",
+            "fatal: 'refs/stash' - not a valid ref",
+        ),
+        (
+            "--untracked-files=all --no-renames",
+            Some(0),
+            apart.as_str(),
+            "",
+        ),
+        ("status --porcelain=v2", Some(0), detected.as_str(), ""),
+        ("for-each-ref", Some(0), "", ""),
+    ]);
+    let mut input = json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 2000});
+    if let Some(renames) = renames {
+        input["renames"] = json!(renames);
+    }
+    let read = serde_json::to_value(worktree_read(&system, &input).expect("read")).expect("json");
+    (read, calls(&system))
+}
+
+#[test]
+fn with_at_renames_runs_after_the_configuration_read_with_only_the_fixed_settings() {
+    let (read, calls) = guest_rename(Some(true));
+    let (plain, plain_calls) = guest_rename(None);
+    let counts = |read: &serde_json::Value| {
+        (
+            read["staged"].clone(),
+            read["unstaged"].clone(),
+            read["unmerged"].clone(),
+            read["modified"].clone(),
+            read.get("renamed_from").cloned(),
+        )
+    };
+    assert_eq!(
+        counts(&read),
+        (
+            json!(2),
+            json!(1),
+            json!(1),
+            json!({"count": 3, "paths": ["b.txt", "c.txt", "d.txt"], "truncated": false}),
+            Some(json!({"b.txt": "a.txt"})),
+        )
+    );
+    // Without the option the same staged rename is two paths, as on main, and untracked reads the same.
+    assert_eq!(
+        counts(&plain),
+        (
+            json!(3),
+            json!(1),
+            json!(1),
+            json!({"count": 4, "paths": ["a.txt", "b.txt", "c.txt", "d.txt"], "truncated": false}),
+            None,
+        )
+    );
+    assert_eq!(
+        read["untracked"],
+        json!({"count": 1, "paths": ["u.txt"], "truncated": false})
+    );
+    assert_eq!(plain["untracked"], read["untracked"]);
+    let status_of = |calls: &[Vec<String>]| -> Vec<String> {
+        let gits: Vec<&Vec<String>> = calls
+            .iter()
+            .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+            .collect();
+        assert!(
+            gits[0].ends_with(&["--show-scope".to_owned(), "--includes".to_owned()]),
+            "the configuration is read first: {gits:?}"
+        );
+        let status = gits
+            .iter()
+            .find(|argv| argv.iter().any(|part| part == "status"))
+            .expect("status");
+        assert_eq!(
+            status[..4],
+            ["/usr/bin/incus", "--project", "orbit-instances", "exec"]
+        );
+        assert_eq!(settings_of(status), fixed(&[]), "only the fixed settings");
+        assert!(
+            !calls
+                .iter()
+                .flatten()
+                .any(|part| part.contains("protocol") && part != "protocol.allow=never"),
+            "no transport: {calls:?}"
+        );
+        let at = status
+            .iter()
+            .position(|part| part == "status")
+            .expect("status");
+        status[at..].to_vec()
+    };
+    // With `renames` no rename flag is passed, so the repository's own settings apply as in porcelain v1.
+    assert_eq!(
+        status_of(&calls),
+        [
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all"
+        ]
+    );
+    assert_eq!(
+        status_of(&plain_calls),
+        [
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames"
+        ]
     );
 }
