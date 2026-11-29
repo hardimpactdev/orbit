@@ -205,3 +205,16 @@ it('keeps the enabled families at agent 0.48.0, which adds hard-link ACL trees a
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.47.0')['enabled'] ?? null);
     }
 });
+
+it('keeps the enabled families at agent 0.49.0, which adds worktree counts as a git feature', function () use ($artifacts): void {
+    // Agent 0.49.0 adds one option: `counts_only` on git.worktree.read (#4319). It is advertised as the git.worktree.counts_only
+    // feature with the git family, which admission reads; options and features are never families.
+    foreach (['git.worktree.counts_only', 'counts_only'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.49.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.48.0')['enabled'] ?? null);
+    }
+});
