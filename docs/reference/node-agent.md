@@ -39,6 +39,9 @@ The Incus and Git families follow, each on app-dev Nodes only.
 - **Git primitives:** Agent `0.42.0` turns on the [git family](/reference/executor#the-git-family) with `git.fetch`, `git.checkout`, `git.ref.ensure` and `git.worktree.read` on app-dev Nodes.
 - **Docker primitives:** Agent `0.42.0` turns on the [docker family](/reference/executor#the-docker-family) with `docker.container.ensure` and `docker.container.restart` on app-dev Nodes.
 - **Strict units:** Agent `0.42.0` adds `strict` to `systemd.unit.ensure` in the [host family](/reference/executor#the-host-family) and reports the `systemd.unit.strict` feature.
+
+Agents 0.43.0 and 0.44.0 add more host and git primitives, and 0.44.0 removes the old Route and DNS actions.
+
 - **Host primitives in 0.43.0:** Agent `0.43.0` adds `json.ensure` and `file.line.ensure` to the [host family](/reference/executor#the-host-family).
 - **Inside an instance:** `file.ensure` and `account.read` can act inside an Incus instance (`at`).
 - **New features:** the agent reports `posix.acl.tree_options` and `systemd.unit.strict_parity`. No family is new, so the Gateway's family gates stay as they are.
