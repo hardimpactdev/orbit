@@ -108,6 +108,8 @@ The first deploy of an undeployed clone runs in the release controller on the No
 
 The first container deploy of a host checkout builds the commit that the checkout serves (see the cases above), copies shared files and SQLite into `/srv/shared` while the checkout serves, and verifies `hot` privately. At cutover, Orbit fences routes with HTTP `503`, acquires the legacy Schedule lock, stops legacy PHP-FPM/Processes/timers, confirms SQLite did not change since backup, checks `hot` through Caddy, records the migration commit in the Node journal, and opens traffic.
 
+After the fence and the stop of legacy work, and again just before the migration commit, Orbit checks that no process has `orbit-app-<project_id>` as its real, effective, saved or filesystem UID. A running one fails the cutover with `deployment.switch_failed`, and traffic returns to the checkout.
+
 An interruption before the migration commit returns traffic to the host, restored as the table above says; an interruption after the migration commit recovers forward on the Node with:
 
 ```bash
@@ -132,5 +134,5 @@ Production container deploys and rollbacks report these error codes:
 | `deployment.selection_invalid` | Live link, inventory, or `after_activation` step order drifted, or the commit is already retained as `live` or `old`: a new deploy needs a distinct commit, and `instance:rollback` selects `old` |
 | `deployment.selection_unconfirmed` | Gateway has no confirmed release receipt after recovery; re-run `instance:deploy` |
 | `deployment.step_failed` | A deploy step failed |
-| `deployment.switch_failed` | Caddy validation or reload failed during cutover, or at the first cutover of a migrating checkout a process still runs as the Instance account `orbit-app-<project_id>` (any process whose real, effective, saved or filesystem UID is that account's), checked after the fence and the stop of legacy work and again before the migration commit; Orbit restores the checkout as above |
+| `deployment.switch_failed` | Caddy validation or reload failed during cutover, or a process still ran as the checkout's account at a [first cutover](#a-checkout-production-instance) |
 | `rollback.release_not_retained` | No stopped `old` release exists |
