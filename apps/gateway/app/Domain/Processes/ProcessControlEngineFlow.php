@@ -89,9 +89,25 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
      * The process family's action each primitive's step stands for in the public detail: a start or stop for
      * `process.ensure_state`, a restart's read for `process.read_instance` and its restart for `process.restart`.
      */
-    private const array BaseActions = [self::UnitAction => self::Action, self::ContainerAction => self::Action,
-        self::UnitReadAction => self::ReadAction, self::ContainerReadAction => self::ReadAction,
-        self::UnitRestartAction => self::RestartAction, self::ContainerRestartAction => self::RestartAction];
+    private const array BaseActions = [self::UnitAction => self::EnsureDetail, self::ContainerAction => self::EnsureDetail,
+        self::UnitReadAction => self::ReadDetail, self::ContainerReadAction => self::ReadDetail,
+        self::UnitRestartAction => self::RestartDetail, self::ContainerRestartAction => self::RestartDetail];
+
+    /** The deleted process family's action names, which the public detail of a failed step still reads as. */
+    private const string EnsureDetail = 'process.ensure_state';
+
+    private const string ReadDetail = 'process.read_instance';
+
+    private const string RestartDetail = 'process.restart';
+
+    /**
+     * The process family's actions, deleted with ADR 0271 row 5 (Engine::retire): a step an Operation bound to one before that
+     * release fails with a code that action gave, so its public failure reads as main's for the same phase.
+     *
+     * @var array<string, string>
+     */
+    public const array RetiredActions = [self::EnsureDetail => 'process.apply_failed', self::ReadDetail => 'process.read_failed',
+        self::RestartDetail => 'process.apply_failed'];
 
     public const string ContainerAction = 'docker.container.ensure';
 
@@ -140,14 +156,6 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
      * @var list<string>
      */
     public const array ContainerRestartFeatures = ['docker.container.restart_parity'];
-
-    /** The process family's action a start or stop step bound before #4301 and #4305 still carries. */
-    public const string Action = 'process.ensure_state';
-
-    /** The process family's restart actions a restart step bound before this release still carries until it ends. */
-    public const string ReadAction = 'process.read_instance';
-
-    public const string RestartAction = 'process.restart';
 
     /** Each systemctl call's limit, which parity strict mode applies per call: the base's `timeout 20`. */
     private const int CallMs = 20_000;
@@ -201,7 +209,7 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         $running = $operation->kind !== 'process.stop';
         // As Swamp's `Set boot policy`: enabled at boot only while running and not on demand.
         $enabled = $running && $input['on_demand'] !== true;
-        // The input follows the action the step was bound with, so a step bound before a release keeps its own contract.
+        // The input follows the primitive the step was bound with.
         $action = ($run->steps[$step] ?? throw new LogicException("The Process step [{$step}] is not bound."))->action;
         if ($action === self::UnitAction) {
             // A stop ends with Swamp's plain `Stop the unit`, on every run.
@@ -234,24 +242,14 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
                 'expect' => ['id' => ValidatedData::string($read['id'] ?? null), 'started_at' => ValidatedData::string($read['started_at'] ?? null)],
                 'timeout_seconds' => self::RequestSeconds, 'restart_seconds' => intdiv(self::RestartMs, 1000)];
         }
-        // A step bound with the process family's own action before the release keeps its contract until it ends.
-        $process = ['process_id' => $operation->target_id, 'runtime' => $input['runtime'], 'name' => $input['name']];
-        if ($step === self::ReadStep) {
-            return $process;
-        }
-        $order = $restart ? [...$process, 'instance' => ValidatedData::string($pinned()['instance'] ?? null)]
-            : [...$process, 'state' => $running ? 'running' : 'stopped'];
-        if ($input['runtime'] === ProcessRuntime::Docker->value) {
-            return [...$order, 'image' => ValidatedData::string($input['image'])];
-        }
 
-        return [...$order, 'boot' => $enabled ? 'enabled' : 'disabled'];
+        // A step bound to a deleted action fails at Engine::retire before any order is signed.
+        throw new LogicException("The Process step [{$step}] is bound to [{$action}], which no primitive answers.");
     }
 
     /**
      * A restart's steps answer the evidence of the action they were bound with, in any member order: a unit read its four
      * states, a container read its run, status and image, and a restart how it restarted and the new run, never an empty one.
-     * A step bound with the process family's actions answers `{"instance"}`, and its restart also `restarted`.
      */
     public function evidence(Operation $operation, string $step, string $output): bool
     {
@@ -270,11 +268,9 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
             self::ContainerReadAction => [['id', 'image', 'started_at', 'status'], ['id', 'started_at']],
             self::UnitRestartAction => [['invocation_id', 'restarted'], ['invocation_id']],
             self::ContainerRestartAction => [['id', 'restarted', 'started_at'], ['id', 'started_at']],
-            self::ReadAction => [['instance'], []],
-            self::RestartAction => [['instance', 'restarted'], ['instance']],
             default => [null, []],
         };
-        $restart = in_array($action, [self::UnitRestartAction, self::ContainerRestartAction, self::RestartAction], true);
+        $restart = in_array($action, [self::UnitRestartAction, self::ContainerRestartAction], true);
 
         return $keys === $fields && array_all($answer, fn (mixed $value, string $key): bool => is_string($value))
             && array_all($run, fn (string $key): bool => $answer[$key] !== '')
@@ -326,7 +322,7 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
     /**
      * The failure a base run records for the same phase: a primitive's step reads as the process family's step it replaces
      * (`process.ensure_state`, `process.read_instance` or `process.restart`), with that family's code, in its failed step and
-     * its detail.
+     * its detail. A retired step already names that action and carries its code.
      *
      * @return array{failed_step: string, detail: string, stderr_recorded: false}
      */

@@ -62,18 +62,17 @@ final readonly class Engine
      */
     private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
         InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed'],
-        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions];
+        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions,
+        'process.start' => ProcessControlEngineFlow::RetiredActions, 'process.stop' => ProcessControlEngineFlow::RetiredActions,
+        'process.restart' => ProcessControlEngineFlow::RetiredActions,
+        ScheduleEnableEngineFlow::Kind => ScheduleEnableEngineFlow::RetiredActions];
 
     /**
      * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
      * other success status is not its result.
      */
     private const array FencedSuccess = ['instance.destroy' => 'done', 'instance.fetch_branch' => 'output',
-        'tls.ensure_csr' => 'output', ProcessControlEngineFlow::Action => 'applied', ProcessControlEngineFlow::ReadAction => 'output',
-        // A restart step bound with the process family's actions before the release settles on their output until it ends.
-        ProcessControlEngineFlow::RestartAction => 'output',
-        // A Schedule step bound with the process family's timer action before the release settles on its read-back.
-        ScheduleEnableEngineFlow::LegacyAction => 'output',
+        'tls.ensure_csr' => 'output',
         // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
         // changes and the paths its tree walk left out as output.
         'file.ensure' => 'applied', 'dotenv.ensure' => 'applied', 'posix.acl.ensure' => 'output', 'ca.trust.ensure' => 'applied',

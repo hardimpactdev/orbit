@@ -266,7 +266,7 @@ The primitive's code stays on the engine step. The public failure reads as a bas
 | `unit.read_failed`, `docker.readback_failed` | `process.read_failed` |
 | `unit.state_mismatch`, `docker.readback_mismatch`, `docker.image_mismatch` | `process.state_mismatch` |
 
-A step bound with `process.ensure_state` before a release keeps that action's input until it ends; a new admission binds only `systemd.unit.ensure` or `docker.container.ensure`.
+The cutover follows `Engine::retire` (`ProcessControlEngineFlow::RetiredActions`). A step bound to the deleted `process.ensure_state` before the release fails as `process.apply_failed` while it is pending or sent, before any order is signed, and a late receipt settles nothing. The Operation then records `operation.native_failed` with the step's change (`Start the Process`, `Stop the container`) and the detail `process.ensure_state process.apply_failed`, as a base run's failed change did. A new admission binds only `systemd.unit.ensure` or `docker.container.ensure`.
 
 Eligibility comes from the Process and its placement, for both verbs, so one Process never splits its lifecycle across engines. These throw `EngineUnsupported` and run their whole Swamp workflow:
 
@@ -308,13 +308,13 @@ A failure records `operation.native_failed` and the detail the process family's 
 
 A failed `read` records the first Swamp step on the Process (`Set boot policy` for a unit, `Restart the container`). A restart's boot policy also records `Set boot policy`. A failed `restart` otherwise records the change (`Restart the Process`, `Restart the container`), including its read before the restart, its note and an attempt never resolved, the check (`Check the unit`, `Check the container`) for a read after it, or `Verify the state` for a new run in another state or no new run.
 
-A restart step bound with `process.read_instance` or `process.restart` before the release keeps that action, its input and its evidence until it ends, and its failure reads as before.
+A restart step bound to the deleted `process.read_instance` or `process.restart` before the release fails at `Engine::retire` while it is pending or sent: a read as `process.read_failed`, a restart as `process.apply_failed`. The failure reads as a base run's for that phase, such as `process.read_instance process.read_failed` at `Set boot policy` for a unit.
 
 ### schedule.enable
 
 The engine enables a retained host Node timer (`trigger: node`). One step, `timer`, sends `systemd.unit.ensure` with `strict` and `report` for the Schedule's own `orbit-schedule-<uuid>.timer`, which the Gateway names, and settles only on its reported read-back (`StepSpec::success` `output`). A failed `unit.read_failed` records `check_timer`, `unit.state_mismatch` `Check the timer`, and any other code `timer`; the public detail names `schedule.ensure_timer` and the process family's code, such as `schedule.ensure_timer schedule.timer_missing` for `unit.missing`.
 
-A step bound with `schedule.ensure_timer` before a release keeps that action's input and its `output` success rule until it ends. The Node must report the action and every feature in `ScheduleEnableEngineFlow::Features` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone takes the whole Swamp path). Production stays on Swamp by placement: the Schedule's Node must be an app-dev Node placed in development, and an Instance's timer needs an Instance placed on app-dev, whatever the intent carries; the end goes through `ScheduleControlProjection` (`ready: true`).
+A step bound to the deleted `schedule.ensure_timer` before the release fails at `Engine::retire` as `schedule.apply_failed` while it is pending or sent, and the Operation records `operation.native_failed` at `timer` with the detail `schedule.ensure_timer schedule.apply_failed`. The Node must report the action and every feature in `ScheduleEnableEngineFlow::Features` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone takes the whole Swamp path). Production stays on Swamp by placement: the Schedule's Node must be an app-dev Node placed in development, and an Instance's timer needs an Instance placed on app-dev, whatever the intent carries; the end goes through `ScheduleControlProjection` (`ready: true`).
 
 The kind is receipt-bound like a Process start. The run holds the Schedule's own lock (`schedule:<uuid>`), so the owner's other Schedules stay free. Its step settles only on an `output` receipt whose read-back shows the timer enabled and active with an answered next elapse (`EngineEvidence`); other output fails it as `engine.receipt_invalid`.
 

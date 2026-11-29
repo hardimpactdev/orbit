@@ -40,7 +40,7 @@ sequenceDiagram
       N-->>EN: Observed timer<br/>enabled · active · next elapse
       %%> The Node verifies the read-back in the same primitive, as Swamp's `Check the timer`: LoadState=loaded, UnitFileState=enabled, ActiveState=active exactly, and NextElapseUSecRealtime answered (empty when the calendar has none left); a property systemd leaves out fails the step
       %%> `report` answers `output` `{changes, load_state, active_state, unit_file_state, next_elapse}`; the Gateway validates it: the step settles only on that output (`StepSpec::success`) with the timer enabled and active, else `engine.receipt_invalid`
-      %%> A step bound before the release with `schedule.ensure_timer` keeps that action's input (`{schedule_id, unit}`) and its `output` success rule until it ends; a new admission binds only `systemd.unit.ensure`
+      %%> A step bound before the release to the deleted `schedule.ensure_timer` fails at `Engine::retire` as `schedule.apply_failed` before any order (detail `schedule.ensure_timer schedule.apply_failed`); a new admission binds only `systemd.unit.ensure`
       opt the receipt is lost
         EN->>N: Resend the same step<br/>fresh nonce · same step ID
         %%> When:

@@ -684,40 +684,6 @@ mod tests {
     }
 
 
-    #[test]
-    fn a_process_step_that_expired_before_its_lock_runs_on_a_fresh_nonce_and_repeats_after_a_lost_receipt() {
-        for (action, target, step) in [("process.ensure_state", "7:process-417", "converge"), ("process.read_instance", "7:process-417", "read"),
-            ("process.restart", "7:process-417", "restart"),
-            ("schedule.ensure_timer", "7:schedule-7f3c0a5e-1b2c-4d3e-8f90-0123456789ab", "timer")] {
-            let order = |nonce: &str| {
-                let mut fields = payload();
-                fields["action"] = action.into();
-                fields["target"] = target.into();
-                fields["operation"] = format!("42:{step}").into();
-                fields["nonce"] = nonce.into();
-                fields["expires_ms"] = (NOW + 5000).into();
-                fields["input"] = serde_json::json!({});
-                let keys = pinned(1);
-                let enabled = Enabled::parse("process").expect("valid");
-                let node = "7".parse().expect("id");
-                crate::order::check_with_target(&sign(1, &fields), &Checks { keys: &keys, enabled: &enabled, node: &node }, NOW, |_, _| true)
-                    .expect("valid process order")
-            };
-            let directory = tempfile::tempdir().expect("scratch");
-            let path = directory.path().join("journal");
-            let runs = Arc::new(AtomicUsize::new(0));
-            let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
-            let expired = order(N1);
-            assert_eq!(executor.handle(&expired, expired.expires_ms()).expect("expires").outcome, Outcome::failed(ORDER_EXPIRED));
-            drop(executor);
-
-            let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
-            assert!(!executor.handle(&order(N2), NOW).expect("fresh order acts").repeat, "{action}");
-            assert!(executor.handle(&order(N3), NOW).expect("lost receipt").repeat, "{action}: two sends, one execution");
-            assert_eq!(runs.load(Ordering::SeqCst), 1, "{action}");
-        }
-    }
-
     /// A signed `systemd.unit.restart` or `systemd.unit.signal` order for the Node.
     fn unit_order(action: &str, nonce: &str, operation: &str) -> VerifiedOrder {
         let mut fields = payload();
@@ -871,10 +837,6 @@ mod tests {
         assert!(fenced(Action::InstanceFetchBranch), "InstanceFetchBranch is fenced");
         assert!(fenced(Action::JsonEnsure), "JsonEnsure is fenced");
         assert!(fenced(Action::PosixAclEnsure), "PosixAclEnsure is fenced");
-        assert!(fenced(Action::ProcessEnsureState), "ProcessEnsureState is fenced");
-        assert!(fenced(Action::ProcessReadInstance), "ProcessReadInstance is fenced");
-        assert!(fenced(Action::ProcessRestart), "ProcessRestart is fenced");
-        assert!(fenced(Action::ScheduleEnsureTimer), "ScheduleEnsureTimer is fenced");
         assert!(fenced(Action::SystemdUnitEnsure), "SystemdUnitEnsure is fenced");
         assert!(fenced(Action::SystemdUnitRestart), "SystemdUnitRestart is fenced");
         assert!(fenced(Action::SystemdUnitSignal), "SystemdUnitSignal is fenced");
