@@ -319,6 +319,22 @@ class BootstrapTest(unittest.TestCase):
         self.assertTrue(all(unit.startswith(prefixes) for unit in units))
         self.assertFalse(any(unit.startswith(prefixes) for unit in ("orbit-agent-view.service", "orbit-runtime-hibernator.service")))
 
+    def test_each_release_gives_the_containers_php_cli_the_host_clis_limits_and_leaves_the_web_its_own(self):
+        source = ROOT / "swamp/ansible/files/gateway-web/php-cli.ini"
+        script = (ROOT / "swamp/scripts/gateway-release-container.sh").read_text()
+        prepare = script[script.index('enter "$prep" install -d -m 0755 /etc/orbit/gateway-web'):script.index('cache_config "$prep"')]
+        # The static build's compiled config path; its cli SAPI (php and frankenphp php-cli) reads php-cli.ini there.
+        self.assertIn('gateway-web/php-cli.ini" /etc/orbit/php/php-cli.ini', prepare)
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "php-cli.ini").write_text(source.read_text())
+            settings = subprocess.run(
+                ["php", "-r", 'echo json_encode(array_map("ini_get", ["memory_limit", "display_errors", "log_errors"]));'],
+                env={"PATH": os.environ["PATH"], "PHPRC": folder, "PHP_INI_SCAN_DIR": ""},
+                capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(json.loads(settings.stdout), ["-1", "", "1"])
+        # The web workers' per-request limit stays in the Caddyfile, which the cli file never reaches.
+        self.assertIn("php_ini memory_limit 128M", (ROOT / "swamp/ansible/files/gateway-web/Caddyfile").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()
