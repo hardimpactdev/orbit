@@ -230,6 +230,9 @@ actions! {
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
     IncusVolumeEnsure = "incus.volume.ensure", Incus, Node, fenced;
+    /// Read the type and name of each storage volume of one Incus pool in one project through the Incus API (ADR 0271 N3).
+    /// Read-only. Its target is the Node.
+    IncusVolumeList = "incus.volume.list", Incus, Node, read_only;
     /// Check the copy's workspace out on its branch and merge its `.env` (ADR 0271). Its target is the copy.
     InstanceCheckout = "instance.checkout", Instance, Instance;
     /// Make an Instance container from its default's seed: its ACL, the seed copy and the T3 proxy (ADR 0271). Its target

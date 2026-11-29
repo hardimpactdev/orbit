@@ -330,6 +330,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::IncusInstanceEnsure) {
         features.push("incus.instance.stop_frozen");
     }
+    // `incus.volume.ensure` takes `with_snapshots` on `absent`: the delete takes the volume's snapshots and backups with it.
+    if settings.enabled.allows(orbit_executor_core::action::Action::IncusVolumeEnsure) {
+        features.push("incus.volume.absent_snapshots");
+    }
     serde_json::json!({
         "actions": actions,
         "node_targets": node_targets,
@@ -756,7 +760,8 @@ mod tests {
                 "incus.device.ensure_fenced",
                 "incus.volume.ensure_fenced",
                 "incus.instance.read_expanded",
-                "incus.instance.stop_frozen"
+                "incus.instance.stop_frozen",
+                "incus.volume.absent_snapshots"
             ])
         );
     }
@@ -774,7 +779,9 @@ mod tests {
             node: "7".parse().expect("node"),
         };
         let incus = ["incus.acl.ensure_fenced", "incus.device.ensure_fenced", "incus.volume.ensure_fenced", "incus.instance.read_expanded", "incus.instance.stop_frozen"];
-        assert_eq!(capability_report(&settings("incus"))["features"], serde_json::json!(incus));
+        let mut reported = incus.to_vec();
+        reported.push("incus.volume.absent_snapshots");
+        assert_eq!(capability_report(&settings("incus"))["features"], serde_json::json!(reported));
         let without = capability_report(&settings("host
 git
 docker
@@ -783,5 +790,27 @@ power"));
         for feature in incus {
             assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)), "{feature}");
         }
+    }
+
+    #[test]
+    fn capability_report_lists_the_absent_snapshots_option_and_the_volume_list_with_the_incus_family() {
+        use orbit_executor_core::action::Enabled;
+        use orbit_executor_core::caller::Policy;
+        use orbit_executor_core::order::PinnedKeys;
+
+        let settings = |families: &str| Settings {
+            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
+            enabled: Enabled::parse(families).expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        let incus = capability_report(&settings("incus"));
+        assert!(incus["features"].as_array().expect("features").contains(&serde_json::json!("incus.volume.absent_snapshots")));
+        assert!(incus["actions"].as_array().expect("actions").contains(&serde_json::json!("incus.volume.list")));
+        assert!(incus["node_targets"].as_array().expect("node_targets").contains(&serde_json::json!("incus.volume.list")));
+        let without = capability_report(&settings("host
+git"));
+        assert!(!without["actions"].as_array().expect("actions").contains(&serde_json::json!("incus.volume.list")));
+        assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!("incus.volume.absent_snapshots")));
     }
 }
