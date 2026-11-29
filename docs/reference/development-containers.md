@@ -335,7 +335,7 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 ### Turn model and effort
 
-Swamp passes the resolved `model` and `effort` ([Copy turn agents](/reference/tasks#copy-turn-agents)) on each turn request.
+Swamp passes the resolved `model` and `effort` ([Copy turn agents](/reference/tasks#copy-turn-agents)) on each turn request. Before checkout or launch, `task-copy-turn.yml` verifies the provider instance's driver in `settings.json` (`tasks.copy_turn_model_unverified` if unreadable or unknown). Claude and Codex check `model-manifest.json` (plus the Codex probe for uncatalogued Codex models). Because `agy` discovers models dynamically at runtime and T3's static cached `model-manifest.json` omits newer models such as `gemini-4-neon` and `gemini-4-hydrogen`, Antigravity validates the model and effort directly against Orbit's admitted Antigravity model map (`InstanceContainer::AntigravityModels`), failing unoffered models or efforts with `tasks.copy_turn_model_unoffered`.
 
 ## Lifecycle
 

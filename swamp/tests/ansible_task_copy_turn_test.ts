@@ -128,7 +128,8 @@ if rest[:3] == ['/usr/bin/timeout', '20', '/usr/bin/cat']:
         print(json.dumps({'providerInstances': {'claudeMedium': {'driver': 'claudeAgent', 'displayName': 'Claude, medium effort'},
                                                 'codexHigh': {'driver': os.environ.get('T3_CODEX_DRIVER', 'codex'),
                                                               'displayName': 'Codex, high effort'},
-                                                'antigravity': {'driver': 'antigravity', 'enabled': True}}}))
+                                                **({} if os.environ.get('T3_AGY_DRIVER') == 'absent' else {
+                                                    'antigravity': {'driver': os.environ.get('T3_AGY_DRIVER', 'antigravity'), 'enabled': True}})}}))
         sys.exit(0)
     assert rest[3:] == ['/home/agent/.t3/userdata/model-manifest.json'], rest
     if catalog == 'missing':
@@ -141,8 +142,9 @@ if rest[:3] == ['/usr/bin/timeout', '20', '/usr/bin/cat']:
         models = {'claude-opus-5-5': {}}
     if catalog == 'noentry':
         models = [{'name': 'No slug'}, 'claude-fable-5-2']
+    # Match a live copy's stale static manifest: Antigravity's static entries omit dynamically discovered models like gemini-4-neon and gemini-4-hydrogen.
     print(json.dumps({'fetchedAtMs': 1, 'manifest': {'providers': {'claudeAgent': {'models': models}, 'codex': {'models': [{'slug': 'other-model'}, {'slug': 'gpt-6.1-sol'}]},
-                                                                  'antigravity': {'models': [{'slug': 'gemini-4-neon'}, {'slug': 'gemini-3.1-pro'}]}}}}))
+                                                                  'antigravity': {'models': [{'slug': 'gemini-3.1-pro'}]}}}}))
     sys.exit(0)
 if rest[:4] == ['/usr/bin/timeout', '25', '/usr/bin/python3', '-']:
     assert rest[4:] == [os.environ['T3_MODEL']], rest
@@ -654,12 +656,26 @@ Deno.test({ name: "without T3's cached catalog the check is skipped and the turn
     assertEquals([done.model, done.launched], [{ model: "claude-opus-9", offered: null, accepted: true }, true]);
 } });
 
+Deno.test("task-copy-turn.yml mirrors InstanceContainer::AntigravityModels exactly", () => {
+    const plays = parse(Deno.readTextFileSync(`${shipped}/task-copy-turn.yml`)) as { vars?: { antigravity_models?: Record<string, string[]> } }[];
+    const playbookModels = plays[1]?.vars?.antigravity_models;
+    const php = Deno.readTextFileSync(new URL("../../apps/gateway/app/Domain/Instances/InstanceContainer.php", import.meta.url));
+    const block = /public const array AntigravityModels = \[([\s\S]*?)\];/.exec(php)?.[1];
+    assert(block, "InstanceContainer::AntigravityModels constant not found");
+    const phpModels: Record<string, string[]> = {};
+    for (const match of block.matchAll(/'([^']+)'\s*=>\s*\[([^\]]+)\]/g)) {
+        phpModels[match[1]] = [...match[2].matchAll(/'([^']+)'/g)].map((effort) => effort[1]);
+    }
+    assertEquals(playbookModels, phpModels);
+});
+
 Deno.test({ name: "a turn admitted before the base model, with none in its intent, starts a Claude, Codex or Antigravity thread on its model", ignore: !available, async fn() {
     const options = [{ id: "reasoningEffort", value: "high" }];
     for (const [change, copy] of [
         [{ provider: "claudeMedium", model: "claude-opus-5-5", options: [] }, {}],
         [{ provider: "codexHigh", model: "gpt-6.1-sol", options }, { T3_INSTANCE: "codexHigh", T3_MODEL: "gpt-6.1-sol", T3_OPTIONS: JSON.stringify(options) }],
-        [{ provider: "antigravity", model: "gemini-3.8-flash", options: [] }, { T3_INSTANCE: "antigravity", T3_MODEL: "gemini-3.8-flash", T3_CATALOG: "missing" }],
+        [{ provider: "antigravity", model: "gemini-3.8-flash", options: [] }, { T3_INSTANCE: "antigravity", T3_MODEL: "gemini-3.8-flash" }],
+        [{ provider: "antigravity", model: "gemini-4-neon-high", options: [] }, { T3_INSTANCE: "antigravity", T3_MODEL: "gemini-4-neon-high" }],
     ] as [Record<string, unknown>, Record<string, string>][]) {
         // The old intent shape: no `base_model` key at all.
         const done = await phase("completed", { ...change, base_model: undefined }, "clean", "questions", "", copy);
@@ -669,19 +685,43 @@ Deno.test({ name: "a turn admitted before the base model, with none in its inten
         assertEquals([...create.args.slice(20, 24), JSON.parse(create.args[24])], ["create", turn.title, change.provider, change.model, change.options]);
         assertEquals([done.start!.start_exit, done.result.state], [0, "done"]);
     }
+    const invalidLegacy = await phase("completed", { provider: "antigravity", model: "gemini-9-unknown", base_model: undefined, options: [] }, "clean", "questions", "",
+        { T3_INSTANCE: "antigravity", T3_MODEL: "gemini-9-unknown" });
+    assert(!invalidLegacy.ok && invalidLegacy.output.includes("tasks.copy_turn_model_unoffered"), invalidLegacy.output);
+    assertEquals([invalidLegacy.launched, invalidLegacy.start], [false, null]);
 } });
 
-Deno.test({ name: "an Antigravity thread starts on its tiered model, which the catalog's base model confirms; a base it does not list is refused", ignore: !available, async fn() {
-    const agy = { T3_INSTANCE: "antigravity", T3_MODEL: "gemini-4-neon-medium" };
-    const done = await phase("completed", { provider: "antigravity", model: "gemini-4-neon-medium", base_model: "gemini-4-neon", options: [] }, "clean", "questions", "", agy);
-    assert(done.ok, done.output);
-    assertEquals([done.model, done.launched], [{ model: "gemini-4-neon-medium", offered: ["gemini-4-neon", "gemini-3.1-pro"], accepted: true }, true]);
-    const create = done.calls.find((call) => call.args[20] === "create")!;
-    assertEquals(create.args.slice(20, 24), ["create", turn.title, "antigravity", "gemini-4-neon-medium"]);
-    const unlisted = await phase("completed", { provider: "antigravity", model: "gemini-4-carbon-high", base_model: "gemini-4-carbon", options: [] }, "clean", "questions", "",
-        { T3_INSTANCE: "antigravity", T3_MODEL: "gemini-4-carbon-high" });
-    assert(!unlisted.ok && unlisted.output.includes("tasks.copy_turn_model_unoffered"), unlisted.output);
-    assertEquals([unlisted.launched, unlisted.start], [false, null]);
+Deno.test({ name: "an Antigravity thread starts on its admitted tiered model even when T3's static manifest omits it; unoffered models, efforts and unconfigured drivers are refused", ignore: !available, async fn() {
+    for (const [base, effort] of [["gemini-4-neon", "medium"], ["gemini-4-neon", "xhigh"], ["gemini-4-hydrogen", "xhigh"], ["gemini-4-carbon", "high"]] as const) {
+        const model = `${base}-${effort}`;
+        const done = await phase("completed", { provider: "antigravity", model, base_model: base, options: [] }, "clean", "questions", "",
+            { T3_INSTANCE: "antigravity", T3_MODEL: model });
+        assert(done.ok, done.output);
+        assertEquals(reads(done.calls), ["/home/agent/.t3/userdata/settings.json"]);
+        assertEquals([done.model!.model, done.model!.accepted, (done.model!.offered as string[]).includes(model), done.launched], [model, true, true, true]);
+        const create = done.calls.find((call) => call.args[20] === "create")!;
+        assertEquals(create.args.slice(20, 24), ["create", turn.title, "antigravity", model]);
+    }
+    // Unoffered Antigravity models and unoffered efforts for admitted models fail before reviewer checkout or launch.
+    for (const [base, model] of [
+        ["gemini-9-unknown", "gemini-9-unknown-high"],
+        ["gemini-3.1-pro", "gemini-3.1-pro-medium"],
+        ["gemini-4-carbon", "gemini-4-carbon-xhigh"],
+    ] as const) {
+        const refused = await phase("completed", { provider: "antigravity", model, base_model: base, options: [], candidate }, "clean", "questions", "",
+            { T3_INSTANCE: "antigravity", T3_MODEL: model });
+        assert(!refused.ok && refused.output.includes("tasks.copy_turn_model_unoffered"), refused.output);
+        assertEquals([refused.model!.accepted, refused.launched, refused.start, git(refused.calls), refused.result.error_code],
+            [false, false, null, [], "tasks.copy_turn_model_unoffered"], model);
+    }
+    // Unconfigured, unreadable or unknown Antigravity driver fails with tasks.copy_turn_model_unverified before checkout or launch.
+    for (const settings of [{ T3_SETTINGS: "unreadable" }, { T3_AGY_DRIVER: "absent" }, { T3_AGY_DRIVER: "unknown" }] as Record<string, string>[]) {
+        const unresolved = await phase("completed", { provider: "antigravity", model: "gemini-4-neon-medium", base_model: "gemini-4-neon", options: [], candidate },
+            "clean", "questions", "", settings);
+        assertEquals(unresolved.model, { model: "gemini-4-neon-medium", offered: null, accepted: false, driver_unresolved: true }, unresolved.output);
+        assertEquals([unresolved.ok, unresolved.launched, git(unresolved.calls), unresolved.result.error_code],
+            [false, false, [], "tasks.copy_turn_model_unverified"]);
+    }
 } });
 
 Deno.test({ name: "only the Antigravity instance takes a model that differs from its base model, and only as the base and one effort", ignore: !available, async fn() {
