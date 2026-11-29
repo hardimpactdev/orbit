@@ -764,6 +764,8 @@ Deno.test("an Instance that comes or goes does not move the roles digest; a chan
     assertEquals(await moved(host({ machine_names: [], t3_files: [t3("instance-2", "/opt/orbit-agent/current/bin/conn-server")] })), ["agent", "software", "tools", "network"]);
     assertEquals(await moved(host({ machine_names: [], t3_files: [t3("instance-2")], ingress: [{ action: "allow" }] })), ["agent", "software", "tools", "network"]);
     assertEquals(await moved({ ...host({ machine_names: [], t3_files: [t3("instance-2")] }, "two.orbit") }), ["agent", "software", "tools", "network"]);
+    // The time the Gateway found a task copy with no turn open is read fresh for every converge: it moves nothing.
+    assertEquals(await moved(host({ machine_names: [], t3_files: [{ ...t3("instance-2"), idle_since: "2026-11-29T20:10:00.250Z" }] })), [...skippable]);
     // A field of a T3 entry that the projection does not know still counts.
     assertEquals(await moved(host({ machine_names: [], t3_files: [{ ...t3("instance-2"), user: "agent" }] })), ["agent", "software", "tools", "network"]);
 });

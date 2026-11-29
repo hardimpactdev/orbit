@@ -194,6 +194,8 @@ A succeeded full `node:converge` or role Operation records its phase digests in 
 
 Phases run in full whenever the digest changes, no record exists (first run, after failure, or after another locked Node Operation), the Node has a failed agent pin, a T3 restart was deferred, or `--full` is passed. Because `check` always runs, detected drift fails the converge and clears the record so the next run repairs it. Pass `--full` to repair drift outside `check`.
 
+A T3 restart is deferred while the container's server has an open run of any thread. A task copy runs only Orbit's turns. When its group has no `tasks.copy_turn` open, the Gateway names `idle_since`, the time it built the converge input, in the copy's `t3_files` entry. The restart then ignores the copy's runs that were requested before that time: a cancelled, timed-out or parked turn leaves such a run open in the Conn Server, and it holds no converge. A run requested after that time belongs to a new turn and still defers the restart, as does any open run of a copy with a turn open or of a clone that no task owns. The summary's `stale` list names the threads whose runs a restart ignored. T3's own store keeps no request time, so every open run there defers the restart. `idle_since` does not count in the roles digest.
+
 ### Check many files in one read
 
 To avoid extra SSH round trips, phases batch read-only checks into a single call on the target host and pass only drifted items to repair tasks:

@@ -189,3 +189,55 @@ Deno.test({
         }
     },
 });
+
+Deno.test({
+    name: "a task copy the Gateway found with no turn open restarts past a run a cancelled, cut or parked turn left open; a run requested since, or a copy with a turn, still defers",
+    ignore: !hasAnsible,
+    async fn() {
+        const f = await fixture();
+        try {
+            hostTasks(f.folder, ["Bring the T3 unit drop-ins of the existing containers to their text", "Install the shared folders"]);
+            Deno.writeTextFileSync(`${f.folder}/bin/incus`,
+                `#!/bin/sh\nexec '${Deno.execPath()}' run -A '${new URL("fixtures/instance-host-t3-incus.ts", import.meta.url).pathname}' "$@"\n`);
+            const ready = await f.run();
+            assert(ready.ok, ready.output);
+            const server = "/etc/systemd/system/t3.service.d/20-orbit-server.conf";
+            const since = "2026-11-29T20:10:00.250Z";
+            // Each Conn Server's one open run, by when it was requested, and the read time the Gateway names for an idle copy.
+            const copies: Record<string, { requested: string; idle: string | null }> = {
+                "app-cancelled": { requested: "2026-11-29T20:02:13.000Z", idle: since },
+                "app-started": { requested: "2026-11-29T20:10:01.000Z", idle: since },
+                "app-turning": { requested: "2026-11-29T20:02:13.000Z", idle: null },
+            };
+            const state = f.state();
+            state.instances.push(...Object.keys(copies).map((name) => ({ project: "orbit-instances", name, status: "Running" })));
+            state.files = Object.fromEntries(Object.keys(copies).map((name) => [name + server, { content: "# old\n", mode: "0644", uid: "0", gid: "0" }]));
+            Deno.writeTextFileSync(`${f.folder}/state.json`, JSON.stringify(state));
+            for (const [name, { requested }] of Object.entries(copies)) {
+                const home = `${f.folder}/homes/${name}`;
+                Deno.mkdirSync(`${home}/.t3/userdata`, { recursive: true });
+                Deno.mkdirSync(`${home}/bin`);
+                const db = new DatabaseSync(`${home}/.t3/userdata/engine.sqlite`);
+                db.exec("CREATE TABLE entities (thread_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (thread_id, kind, id));");
+                db.prepare("INSERT INTO entities VALUES (?, 'runs', 'run-1', ?)").run(`thread-${name}`, JSON.stringify({ status: "running", requestedAt: requested }));
+                db.close();
+            }
+            f.write({ ...f.instances, t3_files: Object.entries(copies).map(([container, { idle }]) => ({ project: "orbit-instances", container,
+                program: "/opt/orbit-agent/current/agent/bin/conn-server", idle_since: idle, files: [{ path: server, content: "# new\n", mode: "0644" }] })) });
+            const exec = (name: string, ...command: string[]) => ["exec", "--project", "orbit-instances", name, "--", "systemctl", ...command];
+
+            const run = await f.run();
+            assert(run.ok, run.output);
+            const execs = f.calls().filter((call) => call[0] === "exec" && call.includes("try-restart"));
+            assertEquals(execs, [exec("app-cancelled", "try-restart", "t3.service")]);
+            // The ignored run is named; the run requested since, and the copy with a turn, keep their restart on the Node's list.
+            assertStringIncludes(run.output, "thread-app-cancelled");
+            assertStringIncludes(run.output, "open turn in thread-app-started");
+            assertStringIncludes(run.output, "open turn in thread-app-turning");
+            assertEquals(JSON.parse(Deno.readTextFileSync(`${f.folder}/t3-restart.json`)),
+                ["app-started", "app-turning"].map((name) => ({ project: "orbit-instances", name })));
+        } finally {
+            f.cleanup();
+        }
+    },
+});
