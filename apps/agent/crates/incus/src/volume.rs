@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::zfs::{self, Zfs};
 use crate::NodeSystem as Client;
 use crate::{connect, input, not_converged, plain, Failure, State, NAME};
 
@@ -33,10 +32,6 @@ struct Input {
     /// With `absent`: delete the volume with its snapshots and backups, as Incus's `DELETE` does.
     #[serde(default)]
     with_snapshots: bool,
-    /// With `absent`: after a refused delete on a ZFS pool, give back the volume's missing datasets, delete each snapshot,
-    /// then the volume.
-    #[serde(default)]
-    repair_datasets: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,21 +50,15 @@ struct Source {
 /// Present: copies the volume, without its snapshots, from the source volume or snapshot, recording that source in
 /// `user.source`, and sets each given configuration key that differs. A volume of that name from another source, or with no
 /// record, refuses and is never overwritten. Absent: deletes exactly that volume only when nothing uses it, and only when it
-/// holds no snapshot or backup unless `with_snapshots`. With `repair_datasets`, a delete Incus refuses on a ZFS pool gives
-/// back the volume's missing datasets, deletes each snapshot, then the volume. Answers the number of changes, 0 on a repeat.
+/// holds no snapshot or backup unless `with_snapshots`. Answers the number of changes, 0 on a repeat.
 ///
 /// # Errors
 ///
 /// `incus.input_invalid`, `incus.project_missing`, `incus.project_storage_not_owned`, `incus.volume_type_unsupported`,
 /// `incus.volume_source_missing`, `incus.source_incomplete`, `incus.volume_source_conflict`, `incus.copy_in_progress`,
 /// `incus.copy_incomplete`, `incus.volume_in_use`, `incus.volume_has_snapshots`, `incus.volume_has_backups`,
-/// `incus.dataset_taken`, `incus.dataset_repair_failed`, `incus.operation_timeout`, `incus.api_failed` or
-/// `incus.not_converged`.
+/// `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
 pub fn volume_ensure(raw: &Value) -> Result<u32, Failure> {
-    volume_ensure_with(raw, &zfs::NodeZfs)
-}
-
-pub(crate) fn volume_ensure_with(raw: &Value, zfs: &dyn Zfs) -> Result<u32, Failure> {
     let input: Input = input(raw)?;
     if input.config.contains_key(SOURCE_KEY)
         || input.config.contains_key(COPYING_KEY)
@@ -85,16 +74,16 @@ pub(crate) fn volume_ensure_with(raw: &Value, zfs: &dyn Zfs) -> Result<u32, Fail
         input.pool, input.name, input.project
     );
     match (input.state, &input.source) {
-        (State::Absent, None) if input.config.is_empty() => absent(&input, &path, zfs),
-        (State::Present, Some(source)) if !input.with_snapshots && !input.repair_datasets => present(&input, source, &path),
+        (State::Absent, None) if input.config.is_empty() => absent(&input, &path),
+        (State::Present, Some(source)) if !input.with_snapshots => present(&input, source, &path),
         _ => Err(Failure::new(
             "incus.input_invalid",
-            "present takes a source; absent takes no source and no config; only absent takes with_snapshots and repair_datasets",
+            "present takes a source; absent takes no source and no config; only absent takes with_snapshots",
         )),
     }
 }
 
-fn absent(input: &Input, path: &str, zfs: &dyn Zfs) -> Result<u32, Failure> {
+fn absent(input: &Input, path: &str) -> Result<u32, Failure> {
     let client = connect(input.socket.as_deref(), input.timeout_ms, &[&input.project, &input.pool, &input.name])?;
     owns_storage(&client, &input.project)?;
     let Some((volume, _)) = client.get(path)? else { return Ok(0) };
@@ -116,48 +105,18 @@ fn absent(input: &Input, path: &str, zfs: &dyn Zfs) -> Result<u32, Failure> {
             }
         }
     }
-    let mut changes = 1;
-    match client.change("DELETE", path, None, None) {
-        Err(failure) if input.repair_datasets && zfs::refused(&failure) => {
-            if let Some((volume, _)) = client.get(path)? {
-                changes += repair(&client, zfs, input, &volume, failure)?;
-                client.change("DELETE", path, None, None)?;
-            }
-        }
-        deleted => deleted?,
-    }
+    // The one DELETE follows the fresh read: Incus deletes no snapshot of a volume it refuses, and an attached volume refuses
+    // above, so `with_snapshots` removes only what that read found free.
+    client.change("DELETE", path, None, None)?;
     match client.get(path)? {
-        None => Ok(changes),
+        None => Ok(1),
         Some(_) => Err(not_converged(&input.name)),
     }
 }
 
-/// Gives back the missing datasets of a filesystem volume on a ZFS pool after Incus refused its delete, then deletes each of
-/// its snapshots, and answers the changes. Another content type or driver, or nothing missing, leaves the refusal as it was.
-fn repair(client: &Client, zfs: &dyn Zfs, input: &Input, volume: &Value, refusal: Failure) -> Result<u32, Failure> {
-    if volume["content_type"] != "filesystem" {
-        return Err(refusal);
-    }
-    let base = format!("/1.0/storage-pools/{}/volumes/custom/{}/snapshots", input.pool, input.name);
-    let list = format!("{base}?project={}", input.project);
-    let (urls, _) = client.get(&list)?.ok_or_else(|| not_converged(&input.name))?;
-    let snapshots = zfs::listed_names(&urls, &format!("{base}/"), &input.project)
-        .ok_or_else(|| Failure::new(zfs::FAILED, format!("{list}: a snapshot URL outside the volume")))?;
-    let resource = zfs::Resource { pool: &input.pool, kind: "custom", project: &input.project, name: &input.name, snapshots: &snapshots };
-    let made = match zfs::repair(client, zfs, &resource)? {
-        Some(made) if made > 0 => made,
-        _ => return Err(refusal),
-    };
-    // Each name passed the repair's ZFS name check, so it is one plain path part.
-    for snapshot in &snapshots {
-        client.change("DELETE", &format!("{base}/{snapshot}?project={}", input.project), None, None)?;
-    }
-    Ok(made + u32::try_from(snapshots.len()).unwrap_or(u32::MAX))
-}
-
 /// Refuses a project whose custom volumes Incus keeps in `default` (`features.storage.volumes` off), so every read and write
 /// acts in the project the order names and never silently in another.
-pub(crate) fn owns_storage(client: &Client, project: &str) -> Result<(), Failure> {
+fn owns_storage(client: &Client, project: &str) -> Result<(), Failure> {
     let (found, _) = client
         .get(&format!("/1.0/projects/{project}"))?
         .ok_or_else(|| Failure::new("incus.project_missing", project.to_owned()))?;

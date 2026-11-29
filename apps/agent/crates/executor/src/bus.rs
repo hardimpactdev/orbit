@@ -298,14 +298,9 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::GitFetch) {
         features.push("git.fetch.objects_only");
     }
-    // `incus.instance.ensure` takes `repair_datasets` with its `pool` on `absent`: the ZFS dataset repair of a refused delete.
-    if settings.enabled.allows(orbit_executor_core::action::Action::IncusInstanceEnsure) {
-        features.push("incus.instance.absent_repair");
-    }
-    // `incus.volume.ensure` takes `with_snapshots` on `absent`: the delete takes the volume's snapshots and backups with it. And
-    // `repair_datasets`: the ZFS dataset repair of a refused delete.
+    // `incus.volume.ensure` takes `with_snapshots` on `absent`: the delete takes the volume's snapshots and backups with it.
     if settings.enabled.allows(orbit_executor_core::action::Action::IncusVolumeEnsure) {
-        features.extend(["incus.volume.absent_snapshots", "incus.volume.absent_repair"]);
+        features.push("incus.volume.absent_snapshots");
     }
     serde_json::json!({
         "actions": actions,
@@ -719,15 +714,13 @@ mod tests {
                 "git.history.ref",
                 "git.history.common_paths",
                 "git.fetch.objects_only",
-                "incus.instance.absent_repair",
-                "incus.volume.absent_snapshots",
-                "incus.volume.absent_repair"
+                "incus.volume.absent_snapshots"
             ])
         );
     }
 
     #[test]
-    fn capability_report_lists_the_absent_repair_and_snapshot_options_and_the_volume_list_with_the_incus_family() {
+    fn capability_report_lists_the_absent_snapshots_option_and_the_volume_list_with_the_incus_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -739,14 +732,12 @@ mod tests {
             node: "7".parse().expect("node"),
         };
         let incus = capability_report(&settings("incus"));
-        assert_eq!(incus["features"], serde_json::json!(["incus.instance.absent_repair", "incus.volume.absent_snapshots", "incus.volume.absent_repair"]));
+        assert_eq!(incus["features"], serde_json::json!(["incus.volume.absent_snapshots"]));
         assert!(incus["actions"].as_array().expect("actions").contains(&serde_json::json!("incus.volume.list")));
         assert!(incus["node_targets"].as_array().expect("node_targets").contains(&serde_json::json!("incus.volume.list")));
         let without = capability_report(&settings("host
 git"));
         assert!(!without["actions"].as_array().expect("actions").contains(&serde_json::json!("incus.volume.list")));
-        for feature in ["incus.instance.absent_repair", "incus.volume.absent_snapshots", "incus.volume.absent_repair"] {
-            assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
-        }
+        assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!("incus.volume.absent_snapshots")));
     }
 }

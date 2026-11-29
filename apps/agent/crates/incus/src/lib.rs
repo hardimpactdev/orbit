@@ -8,8 +8,6 @@
 //! - [`volume_ensure`] (`incus.volume.ensure`): one custom storage volume copied from a source volume or snapshot, or its absence.
 //! - [`volume_list`] (`incus.volume.list`): the type and name of each storage volume of one pool in one project, read only.
 //!
-//! The one exception to the API: `repair_datasets` gives back the ZFS datasets of a refused delete with fixed `zfs` calls.
-//!
 //! The Gateway sends every project, instance, snapshot and profile name. The socket is the Incus default unless the input
 //! names another one.
 
@@ -20,7 +18,6 @@ mod instance;
 mod list;
 mod read;
 mod volume;
-mod zfs;
 
 #[cfg(test)]
 mod read_tests;

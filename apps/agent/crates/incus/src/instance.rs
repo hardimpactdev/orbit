@@ -8,7 +8,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{Answer, NodeSystem, API_FAILED, TIMEOUT};
-use crate::zfs::{self, Zfs};
 use crate::Failure;
 
 /// The socket of a system Incus, used when the input names none.
@@ -39,12 +38,6 @@ struct Input {
     profiles: Option<Vec<String>>,
     #[serde(default)]
     force: bool,
-    /// With `absent`: after a refused delete on a ZFS pool, give back the instance's missing datasets and delete again.
-    #[serde(default)]
-    repair_datasets: bool,
-    /// The storage pool of the instance's root disk, which `repair_datasets` needs and nothing else takes.
-    #[serde(default)]
-    pool: Option<String>,
     timeout_seconds: u64,
 }
 
@@ -78,19 +71,13 @@ struct Found {
     ephemeral: bool,
     /// The custom storage volumes its devices attach, as `<pool>/<volume>`, `dependent` or not.
     volumes: Vec<String>,
-    /// Whether it is a container, whose datasets the repair knows.
-    container: bool,
-    /// The pool of its expanded root disk.
-    root_pool: Option<String>,
 }
 
 /// Converges the instance to the order's state and answers the number of changes; a repeat answers 0.
 ///
 /// With `source`, a missing instance is first copied from that snapshot with the order's `profiles`, and an existing one
 /// must record that same snapshot. `absent` deletes exactly the named instance in the named project; a running one only with
-/// `force`. With `repair_datasets`, a delete Incus refuses on a container of a ZFS pool gives back the container's missing
-/// datasets and those of its snapshots, empty, and deletes again. Every background operation is awaited within
-/// `timeout_seconds`.
+/// `force`. Every background operation is awaited within `timeout_seconds`.
 ///
 /// # Errors
 ///
@@ -102,13 +89,8 @@ struct Found {
 /// `incus.instance_state_unsupported` for an instance neither running nor stopped; `incus.api_failed` for a request Incus
 /// refuses or answers unexpectedly; `incus.operation_failed` for a background operation that fails;
 /// `incus.operation_timeout` for one that outlasts the budget; `incus.readback_mismatch` when the instance does not read
-/// back as ordered; with `repair_datasets`, `incus.dataset_taken` for a missing dataset's name that another dataset holds
-/// and `incus.dataset_repair_failed` for a repair that could not run.
+/// back as ordered.
 pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
-    instance_ensure_with(input, &zfs::NodeZfs)
-}
-
-pub(crate) fn instance_ensure_with(input: &Value, zfs: &dyn Zfs) -> Result<u32, Failure> {
     let input: Input =
         serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     validate(&input)?;
@@ -122,9 +104,28 @@ pub(crate) fn instance_ensure_with(input: &Value, zfs: &dyn Zfs) -> Result<u32, 
     let mut found = read(&incus, &url)?;
 
     if input.state == State::Absent {
-        return match found {
-            Some(instance) => remove(&incus, zfs, &input, &url, &instance),
-            None => Ok(0),
+        let Some(instance) = found else { return Ok(0) };
+        if !instance.volumes.is_empty() {
+            return Err(Failure::new("incus.instance_volumes_attached", format!("{url} attaches {}", instance.volumes.join(", "))));
+        }
+        if instance.status != "Stopped" {
+            if !input.force {
+                return Err(Failure::new("incus.instance_running", format!("{url} is {}", instance.status)));
+            }
+            change(&incus, &input, Change::Kill)?;
+            changes += 1;
+        }
+        // Stopping an ephemeral instance deletes it, so the delete runs only while the instance is still there.
+        if read(&incus, &url)?.is_some() {
+            match incus.request("DELETE", &url, None)? {
+                Answer::Error(404, _) => {}
+                answer => settle(&incus, answer, &url)?,
+            }
+            changes += 1;
+        }
+        return match read(&incus, &url)? {
+            None => Ok(changes),
+            Some(_) => Err(Failure::new("incus.readback_mismatch", format!("{url} is still there"))),
         };
     }
 
@@ -192,66 +193,6 @@ pub(crate) fn instance_ensure_with(input: &Value, zfs: &dyn Zfs) -> Result<u32, 
     }
 }
 
-/// Removes a present instance: a forced stop when it is not stopped, the delete, the repair of a refused one, the read-back.
-fn remove(incus: &NodeSystem, zfs: &dyn Zfs, input: &Input, url: &str, instance: &Found) -> Result<u32, Failure> {
-    let mut changes = 0;
-    if !instance.volumes.is_empty() {
-        return Err(Failure::new("incus.instance_volumes_attached", format!("{url} attaches {}", instance.volumes.join(", "))));
-    }
-    if instance.status != "Stopped" {
-        if !input.force {
-            return Err(Failure::new("incus.instance_running", format!("{url} is {}", instance.status)));
-        }
-        change(incus, input, Change::Kill)?;
-        changes += 1;
-    }
-    // Stopping an ephemeral instance deletes it, so the delete runs only while the instance is still there.
-    if read(incus, url)?.is_some() {
-        match delete(incus, url) {
-            Err(failure) if input.repair_datasets && zfs::refused(&failure) => {
-                if let Some(instance) = read(incus, url)? {
-                    changes += repair(incus, zfs, input, &instance, failure)?;
-                    delete(incus, url)?;
-                }
-            }
-            deleted => deleted?,
-        }
-        changes += 1;
-    }
-    match read(incus, url)? {
-        None => Ok(changes),
-        Some(_) => Err(Failure::new("incus.readback_mismatch", format!("{url} is still there"))),
-    }
-}
-
-/// Deletes the instance; one already gone counts as deleted.
-fn delete(incus: &NodeSystem, url: &str) -> Result<(), Failure> {
-    match incus.request("DELETE", url, None)? {
-        Answer::Error(404, _) => Ok(()),
-        answer => settle(incus, answer, url),
-    }
-}
-
-/// Gives back the missing datasets of a container on the order's ZFS pool after Incus refused its delete, and answers how many
-/// it made. Any other instance, pool or driver, or nothing missing, leaves the refusal as it was.
-fn repair(incus: &NodeSystem, zfs: &dyn Zfs, input: &Input, instance: &Found, refusal: Failure) -> Result<u32, Failure> {
-    let pool = input.pool.as_deref().unwrap_or_default();
-    if !instance.container || instance.root_pool.as_deref() != Some(pool) {
-        return Err(refusal);
-    }
-    let list = format!("/1.0/instances/{}/snapshots?project={}", input.name, input.project);
-    let snapshots = match incus.request("GET", &list, None)? {
-        Answer::Sync(urls) => zfs::listed_names(&urls, &format!("/1.0/instances/{}/snapshots/", input.name), &input.project)
-            .ok_or_else(|| Failure::new(zfs::FAILED, format!("{list}: a snapshot URL outside the instance")))?,
-        other => return Err(unexpected(&list, &other)),
-    };
-    let resource = zfs::Resource { pool, kind: "containers", project: &input.project, name: &input.name, snapshots: &snapshots };
-    match zfs::repair(incus, zfs, &resource)? {
-        Some(made) if made > 0 => Ok(made),
-        _ => Err(refusal),
-    }
-}
-
 pub(crate) fn invalid(detail: &str) -> Failure {
     Failure::new("incus.input_invalid", detail)
 }
@@ -274,11 +215,6 @@ pub(crate) fn validate_target(socket: Option<&str>, project: &str, name: &str, t
 
 fn validate(input: &Input) -> Result<(), Failure> {
     validate_target(input.socket.as_deref(), &input.project, &input.name, input.timeout_seconds)?;
-    match (&input.pool, input.repair_datasets) {
-        (None, false) => {}
-        (Some(pool), true) if input.state == State::Absent && NAME.is_match(pool) => {}
-        _ => return Err(invalid("repair_datasets takes absent and a pool; pool takes repair_datasets")),
-    }
     match (&input.source, &input.profiles) {
         (None, None) => Ok(()),
         (Some(_), _) if input.state == State::Absent => Err(invalid("source with absent")),
@@ -321,15 +257,7 @@ fn read(incus: &NodeSystem, url: &str) -> Result<Option<Found>, Failure> {
                     Some(format!("{pool}/{volume}"))
                 })
                 .collect();
-            let container = metadata.get("type").and_then(Value::as_str) == Some("container");
-            let root_pool = devices
-                .into_iter()
-                .flatten()
-                .find(|(_, device)| device.get("type").and_then(Value::as_str) == Some("disk") && device.get("path").and_then(Value::as_str) == Some("/"))
-                .and_then(|(_, root)| root.get("pool"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            Ok(Some(Found { status: status.to_owned(), source, ephemeral, volumes, container, root_pool }))
+            Ok(Some(Found { status: status.to_owned(), source, ephemeral, volumes }))
         }
         Answer::Error(404, _) => Ok(None),
         other => Err(unexpected(url, &other)),
