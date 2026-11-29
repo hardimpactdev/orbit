@@ -394,9 +394,25 @@ class CloneLane:
             require(code == 200, f'Operation {operation}: HTTP {code} {error}')
             return row if row['status'] in TERMINAL else None
 
-        row = wait_for(terminal_row, f'Operation {operation} did not reach {expect}', seconds)
+        try:
+            row = wait_for(terminal_row, f'Operation {operation} did not reach {expect}', seconds)
+        except ProofFailure:
+            self.evidence(operation)
+            raise
+        if row['status'] != expect:
+            self.evidence(operation)
         require(row['status'] == expect, f'Operation {operation}: {row["status"]} ({row.get("error_code")}), expected {expect}')
         return row
+
+    def evidence(self, operation):
+        """Records what an Operation that ended otherwise than expected did, for the case's artifacts: its row, its engine steps with
+        their codes and details, and its Swamp steps. Evidence only: it never decides the case."""
+        try:
+            found = {'operation': self.api('GET', f'operations/{operation}')[1], 'engine_steps': self.db(f'''SELECT name,action,target,status,sends,
+                first_sent_ms,done_ms,error_code,error_detail FROM operation_engine_steps WHERE operation_id={operation} ORDER BY id''')}
+        except Exception as error:  # noqa: BLE001 - the evidence must not hide the case's own failure
+            found = {'unreadable': str(error)}
+        self.record(f'operation-{operation}-unexpected', found)
 
     def runtime(self, instance):
         found = self.db(f'''SELECT i.status, r.container_name, r.t3_port, r.seed_commit, r.inner_volume,

@@ -255,7 +255,7 @@ The container's removal composes catalogue primitives on the clone's Node, in ma
 | `read` | `incus.instance.read` with `expanded` | The container's status, configuration, type, `ephemeral` and expanded disks; a fresh read, no journal |
 | `check` | Gateway | Refuses an instance that is not a container on the admitted pool, a custom volume that a profile attaches, or an answer that is not the typed read |
 | `stop` | `incus.instance.ensure` `stopped` with `force` | Only when the container is there and not `Stopped`, a `Frozen` one included; an ephemeral one goes with the delete |
-| `guard` | Gateway | Refuses a container whose own configuration sets `security.protection.delete`, after its stop, as main's delete refused it |
+| `guard` | Gateway | Refuses a container whose own configuration sets `security.protection.delete` (`true`, `1`, `yes` or `on`, in any case, as Incus reads a boolean), after its stop and before any detach, as main's delete refused it |
 | `detach-0`…`detach-3` | `incus.device.ensure` absent | Each of the container's own custom-volume disks, such as `inner-pool` |
 | `delete` | `incus.instance.ensure` absent with `force` | The container with its snapshots, forced as main's `incus delete --force` |
 | `volumes`, `plan` | `incus.volume.list`, Gateway | With an inner volume: its spares, listed by the prefix `spare-inner-<id>-` alone |
@@ -285,7 +285,7 @@ Known differences in what the removal refuses or leaves. Each refuses `instance.
 - The deletions run in slots: more than 4 own custom-volume disks, 4 spares or 16 rules refuses before any of them.
 - A custom volume that a profile attaches refuses at `check`, before any change.
 
-An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. A `remove` that was never published fails as `instance.removal_incomplete` at `Delete the container` before any deadline or retry sends it (`Engine::retire`), and the retry runs the composed steps. A published `remove` may still be deleting on its Node, so it keeps the Instance's fence: the signer refuses to sign a resend, and only its own terminal receipt decides the Operation, as on main. The same holds for the removal's published `dns-<node>` and `withdraw-<node>` steps.
+An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. A `remove` that was never published fails as `instance.removal_incomplete` at `Delete the container` before any deadline or retry sends it (`Engine::retire`), and the retry runs the composed steps. A published `remove` may still be deleting on its Node, so it keeps the Instance's fence and is never resent. Its own terminal receipt decides the Operation, as on main. An order the old release claimed but never delivered, or that expired undelivered, sends no receipt: at its first order's expiry plus the step's budget, the step fails with `instance.removal_incomplete`, the Instance stays removing, and a retry or the reaper runs the composed steps. The same holds for the removal's published `dns-<node>` and `withdraw-<node>` steps, which then fail `route.withdrawal_failed`.
 
 The Gateway binds the steps and takes the Instance's Operation lock in the same transaction, before publishing the start. The existing removal projection deletes the records only after every step succeeds.
 
