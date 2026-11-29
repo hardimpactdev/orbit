@@ -138,7 +138,9 @@ On a Node that reports `file.read_content`, the guard reads the Caddyfile's byte
 
 The withdrawal then removes only the Route's own site blocks (`CaddyfileGroups`): each block the admission render holds and the desired render lacks, such as the block of a clone's web-root Route, which shares one `# orbit:` marker with the clone's main Route. Each is cut out of the live bytes with the separator before it, so every other byte keeps its place: another Route's blocks that Swamp's merge mode published, their order, blank lines and the global options.
 
-When the Node holds an own block in none of its rendered forms, the block counts as withdrawn only if no block left serves its names. An own block edited outside the Route, or kept under a renamed or removed marker, still serves them, and the guard refuses `owned_revision_conflict` before any write. It reads hosts as Caddy reads site addresses, at any indentation outside a block and without scheme, path or port, anywhere in the remaining file, the text before the first marker included. `withdraw-<node>` writes that result guarded by the digest of the bytes read, so a write since then refuses and is never overwritten.
+When the Node holds an own block in none of its rendered forms, the block counts as withdrawn only if no block left serves its names. An own block edited outside the Route, or kept under a renamed or removed marker, still serves them, and the guard refuses `owned_revision_conflict` before any write.
+
+The guard reads hosts as Caddy reads site addresses, at any indentation outside a block and without scheme, path or port, anywhere in the remaining file, the text before the first marker included. `withdraw-<node>` writes that result guarded by the digest of the bytes read, so a write since then refuses and is never overwritten.
 
 On any other Node the Caddyfile guard accepts the render captured at admission and the desired render. Any other digest, a missing Caddyfile or another kind refuses the same way.
 
