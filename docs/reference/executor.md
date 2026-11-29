@@ -151,8 +151,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
-| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
 | `incus.volume.ensure` | One storage volume | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
@@ -868,12 +868,12 @@ An executor reports the git actions from agent 0.41.0; the Gateway enables the f
 
 ### The incus family
 
-The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. `incus.instance.ensure`'s receipt is fenced like the host primitives that change a resource; `incus.instance.read` only reads.
+The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.instance.read` only reads.
 
 | Action | Input | What it does |
 | --- | --- | --- |
 | `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles`, `force` and `socket` | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
-| `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`). Reads only, outside the journal. |
+| `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `expanded` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` also its type, `ephemeral` and expanded disks. Reads only, outside the journal. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
 
@@ -885,12 +885,13 @@ It reads `GET /1.0/instances/<name>?project=<project>`; a 404 is a missing insta
 | Missing, without `source` | `running` or `stopped` | Refuses `incus.instance_missing` |
 | Present, with `source` | `running` or `stopped` | Refuses `incus.source_conflict` unless `user.source_snapshot` names that same snapshot, so a copy never replaces an instance from another source |
 | `Stopped` or `Running` | the other state | `PUT …/state`: `start`; `stop` with the time left as its clean-shutdown timeout, or a forced stop with `force` |
-| `Running` and ephemeral | `stopped` | Refuses `incus.instance_ephemeral` before any stop, because the stop would delete it |
+| `Frozen` | `stopped` with `force` | `PUT …/state`: a forced stop, as `incus stop --force` stops a frozen container (feature `incus.instance.stop_frozen`) |
+| `Running` and ephemeral, or `Frozen` and ephemeral with `force` | `stopped` | Refuses `incus.instance_ephemeral` before any stop, because the stop would delete it |
 | Present, attaching a custom volume | `absent` | Refuses `incus.instance_volumes_attached` before any stop or delete |
 | Present, not `Stopped`, such as `Running` or `Frozen` | `absent` | Refuses `incus.instance_running` without `force`; with it, a forced stop, then the delete unless the stop already removed an ephemeral instance |
 | `Stopped` | `absent` | `DELETE /1.0/instances/<name>?project=<project>`, exactly that instance with its snapshots; a 404 means it is already gone |
 | Missing | `absent` | Nothing: 0 changes |
-| Any status but `Running` or `Stopped`, such as `Frozen` | `running` or `stopped` | Refuses `incus.instance_state_unsupported` |
+| Any status but `Running` or `Stopped`, such as `Frozen` | `running`, or `stopped` without `force` | Refuses `incus.instance_state_unsupported` |
 
 A repeat changes nothing and answers 0. `absent` succeeds only when the final read finds no instance. A custom volume is any disk device in the instance's expanded devices with a `pool` and a `source`, `dependent` or not. The root disk and host folders are not custom volumes. The primitive never deletes a separate volume; a flow detaches it first with `incus.device.ensure`.
 
@@ -903,6 +904,8 @@ Two limits stay for the flow that first sends it. An instance that today's `inst
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one Incus instance. It holds no Orbit name or path, and its only fixed path is the Incus default socket. The order sends every project, instance, snapshot and profile name. It reads back the desired state and answers 0 changes on a repeat. Its input is typed and carries no command; the Rust code fixes every request.
 
 An executor reports it in its actions from agent 0.39.0, so the Gateway admits a flow that uses it only on Nodes that report it.
+
+An executor whose `incus.instance.ensure` stops a frozen instance reports the feature `incus.instance.stop_frozen`. An earlier one refuses that order with `incus.instance_state_unsupported` and changes nothing. So the Gateway sends a forced stop that may find the instance frozen, such as the stop of a sleeping Instance in `instance.destroy`, only to a Node that reports it. The feature has no version gate.
 
 #### incus.instance.read
 
@@ -926,6 +929,18 @@ A 404 on the first request answers `{"state": "absent"}`. Incus also answers 404
 - Incus lists the name in its URL unescaped. The read takes it exactly as listed, so `seed%41` stays `seed%41`.
 - The read refuses only a listed name that cannot be one path part: empty, `.`, `..`, or holding a `/`.
 - An instance without snapshots answers `snapshots: []`.
+
+With `"expanded": true` (feature `incus.instance.read_expanded`) the answer adds three fields, all from the first request's answer, so the read makes no further request:
+
+- `type` is Incus's type of the instance, such as `container` or `virtual-machine`.
+- `ephemeral` is whether a stop deletes it.
+- `disks` lists every `disk` device of the instance's expanded devices, its profiles' included, sorted by key.
+- Each disk is `{"key", "pool", "source", "path", "origin"}`.
+- `pool`, `source` and `path` are the device's own values, or `null` where it has none. The root disk has no `source`; a host folder has no `pool`.
+- `origin` is `instance` for a key in the instance's own devices, also over a profile's device of that key.
+- `origin` is `profile` for a key that only a profile holds.
+
+Without `expanded`, or with `false`, the answer is byte-identical to that of an executor without the feature. The option takes only a boolean, else `incus.input_invalid` before any request. With `expanded`, an answer without a string `type`, a boolean `ephemeral`, an object `devices` and `expanded_devices`, or with a disk field that is not a string, fails `incus.api_failed`. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
 
 Every other Incus error fails `incus.api_failed`, a 404 on the list or on a snapshot removed during the read included. An unreachable socket, an answer for another name, or an answer without a status, a configuration of strings or a creation time fails the same way. So does a snapshot URL that is not `/1.0/instances/<name>/snapshots/<snapshot>` followed by exactly `?project=<project>`, or by nothing for `default`, and a snapshot answer for another name. The deadline fails `incus.operation_timeout`, as for `incus.instance.ensure`.
 
@@ -968,6 +983,8 @@ A rule takes `action` (`allow`, `allow-stateless`, `drop` or `reject`) and `stat
 `incus.volume.ensure` records its source in the volume's configuration at creation, as `user.source` = `<project>/<pool>/<volume>[/<snapshot>]`. A volume of that name whose record differs, or that has none, refuses `incus.volume_source_conflict` before any write, also when it is marked. A source that does not exist refuses `incus.volume_source_missing` before the copy. A `config` that sets `user.source`, `user.source.copying` or a `volatile.` key refuses.
 
 Incus itself refuses to delete a volume that an instance uses, so `absent` has no switch to override `incus.volume_in_use`. A flow first removes the disk with `incus.device.ensure` and then the volume.
+
+Their receipts are fenced like `incus.instance.ensure`'s and `instance.destroy`'s, because they replace steps of the receipt-bound removal in `instance.destroy`. An order that expires before it takes its target lock settles nothing, so a resend of the step acts. A resend after a lost receipt answers the first result. The result goes back only after its `done` record is written. An executor with this reports `incus.acl.ensure_fenced`, `incus.device.ensure_fenced` and `incus.volume.ensure_fenced`, one feature each. An earlier one journals the expiry as the step's result, so the Gateway composes them into a receipt-bound run only on a Node that reports them. The features have no version gate.
 
 Every input is typed. An unknown field, a name that is not one plain path part (`[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`), a socket that is not a plain absolute path, or a `timeout_ms` outside its range refuses `incus.input_invalid` before any request. Each primitive reads the resource back after a change and answers `applied` with its number of changes. When the read-back differs from the input, it fails `incus.not_converged`. A socket it cannot open, an API error or a failed operation answers `incus.api_failed`; its detail goes only to the executor's log.
 
