@@ -1,4 +1,5 @@
-//! `docker.container.ensure` and `docker.container.restart`: one existing Docker container, by its exact name.
+//! `docker.container.ensure`, `docker.container.restart` and `docker.container.read`: one existing Docker container, by its
+//! exact name.
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -16,6 +17,10 @@ pub(crate) const DEFAULT_SOCKET: &str = "/var/run/docker.sock";
 const MAX_SECONDS: u64 = 600;
 /// How long a read-back waits between two reads.
 const PAUSE: Duration = Duration::from_millis(250);
+/// How many reads a parity restart's read-back makes at most.
+const SETTLE_READS: u32 = 30;
+/// How long a parity restart's read-back waits between two reads; the tests wait less.
+const SETTLE_PAUSE: Duration = if cfg!(test) { Duration::from_millis(5) } else { Duration::from_secs(1) };
 
 /// A container name as Docker admits it: no wildcard, no separator, nothing to escape in a URL.
 static NAME: LazyLock<Regex> =
@@ -79,6 +84,8 @@ struct Inspected {
 struct InspectedState {
     #[serde(rename = "Status")]
     status: String,
+    #[serde(rename = "StartedAt", default)]
+    started_at: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -96,6 +103,53 @@ struct RestartInput {
     #[serde(default)]
     stop_seconds: Option<u64>,
     timeout_seconds: u64,
+}
+
+/// A `parity` restart (feature `docker.container.restart_parity`): it has no stop wait, and it names the run it may replace.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartParityInput {
+    parity: bool,
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
+    /// The image the read-back requires as `Config.Image`.
+    image: String,
+    /// The run the restart replaces: any other run answers `already` and is not restarted.
+    expect: Expected,
+    /// Each read's own limit.
+    timeout_seconds: u64,
+    /// The restart request's own limit.
+    restart_seconds: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expected {
+    id: String,
+    started_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadInput {
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
+    timeout_seconds: u64,
+}
+
+/// The answer of `docker.container.read`: one container's run, status and image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Container {
+    /// `Id`.
+    pub id: String,
+    /// `State.StartedAt`.
+    pub started_at: String,
+    /// `State.Status`.
+    pub status: String,
+    /// `Config.Image`.
+    pub image: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -129,8 +183,12 @@ pub enum Attempt<'record> {
 /// The answer of `docker.container.restart`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Restart {
-    /// `now` for this execution's restart, `recovered` for a repeat that found the record of an earlier one.
+    /// `now` for this execution's restart, `recovered` for a repeat that found the record of an earlier one, and under
+    /// `parity` `already` for a run other than the expected one, which it did not restart.
     pub restarted: &'static str,
+    /// The new run's `Id`, answered only under `parity`, where a new run may be another container of that name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// The new run's `State.StartedAt`.
     pub started_at: String,
 }
@@ -228,7 +286,7 @@ fn ensure_parity(input: &Value) -> Result<u32, Failure> {
         Converge::Running => "running",
         Converge::Stopped => "exited",
     };
-    if input.image.as_deref().is_some_and(|image| image.is_empty() || image.len() > 512 || image.chars().any(|c| c.is_whitespace() || c.is_control())) {
+    if input.image.as_deref().is_some_and(|image| !image_valid(image)) {
         return Err(invalid("image"));
     }
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
@@ -274,8 +332,12 @@ fn ensure_parity(input: &Value) -> Result<u32, Failure> {
 /// `docker.container_auto_remove` for a container that Docker deletes when it stops; `docker.record_invalid` for an
 /// incomplete record; `docker.record_failed` when the record cannot be journaled; `docker.api_failed` for a request Docker
 /// refuses or answers unexpectedly; `docker.restart_unverified` when no newer run shows within the budget,
-/// `docker.restart_unresolved` when none shows after an earlier attempt, or a recovered order has no record.
+/// `docker.restart_unresolved` when none shows after an earlier attempt, or a recovered order has no record. An order with
+/// a `parity` field, whatever its value, is a parity order: see [`restart_parity`].
 pub fn container_restart(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -> Result<(), String>) -> Result<Restart, Failure> {
+    if input.get("parity").is_some() {
+        return restart_parity(input, attempt, record);
+    }
     let input: RestartInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     check(input.socket.as_deref(), &input.name, input.timeout_seconds, input.stop_seconds)?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
@@ -306,7 +368,7 @@ pub fn container_restart(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&V
         let after = read(&docker, &input.name)?;
         if let Some(after) = &after {
             if after.id == id && after.status == "running" && started(&after.started_at).is_some_and(|run| run > before) {
-                return Ok(Restart { restarted, started_at: after.started_at.clone() });
+                return Ok(Restart { restarted, id: None, started_at: after.started_at.clone() });
             }
         }
         if docker.remaining().is_none_or(|left| left <= PAUSE) {
@@ -314,6 +376,120 @@ pub fn container_restart(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&V
         }
         std::thread::sleep(PAUSE);
     }
+}
+
+/// `parity`: the container branch of `process.restart`. One read of the run, then the restart only for a fresh order, or a
+/// recovered one without a record, whose run is still the expected one: `POST /containers/<name>/restart` without `t`, so
+/// Docker waits the container's own stop timeout, as `docker container restart`, and with no auto-remove refusal. A recovered
+/// order with a record never restarts again. Then up to 30 reads, 1 s apart, while the run is still the expected one or the
+/// new run is `restarting` or `created`. A new run is any other `Id@StartedAt`; it is ready `running` with `image`. Each read
+/// has `timeout_seconds` of its own, and the restart `restart_seconds`.
+///
+/// # Errors
+///
+/// Each code names one phase: `docker.input_invalid` for the input, which needs `parity: true` and refuses `stop_seconds`
+/// and an explicit `null` for any field; `docker.container_missing` for any failure of the first read; `docker.record_failed`
+/// when the record cannot be journaled; `docker.api_failed` for any failure of the restart; `docker.readback_failed` for any
+/// failure of a later read; `docker.restart_unverified` when the expected run is still in place, `docker.restart_unresolved`
+/// for that after an earlier attempt; then `docker.readback_mismatch` for a new run that is not `running`, and
+/// `docker.image_mismatch` for one with another image.
+fn restart_parity(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -> Result<(), String>) -> Result<Restart, Failure> {
+    if input.as_object().is_some_and(|fields| fields.values().any(Value::is_null)) {
+        return Err(invalid("an explicit null"));
+    }
+    let input: RestartParityInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    if !input.parity {
+        return Err(invalid("parity must be true"));
+    }
+    if !image_valid(&input.image) {
+        return Err(invalid("image"));
+    }
+    if [&input.expect.id, &input.expect.started_at].iter().any(|field| field.is_empty() || field.chars().any(|c| c.is_whitespace() || c.is_control())) {
+        return Err(invalid("expect"));
+    }
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    if input.restart_seconds == 0 || input.restart_seconds > MAX_SECONDS {
+        return Err(invalid("restart_seconds"));
+    }
+    let name = input.name.as_str();
+    let read = |code: &'static str| run_of(input.socket.as_deref(), name, input.timeout_seconds, code);
+    let pinned = format!("{}@{}", input.expect.id, input.expect.started_at);
+    let run = |found: &Inspected| format!("{}@{}", found.id, found.state.started_at);
+    let current = read("docker.container_missing")?;
+    let restarted = if let Attempt::Recovered(Some(_)) = attempt {
+        "recovered"
+    } else if run(&current) != pinned {
+        "already"
+    } else {
+        record(&json!({"id": current.id, "started_at": current.state.started_at}))
+            .map_err(|detail| Failure::new("docker.record_failed", detail))?;
+        // By name, as `docker container restart <name>`; no `t`, so the container's own stop timeout applies.
+        let url = format!("/containers/{name}/restart");
+        // As the Docker client, which `docker container restart` uses, any 2xx or 3xx answer is a success.
+        match system(input.socket.as_deref(), input.restart_seconds).request("POST", &url) {
+            Ok(Answer { status: 200..=399, .. }) => {}
+            Ok(other) => return Err(Failure::new(API_FAILED, unexpected(&url, &other).detail)),
+            Err(failure) => return Err(Failure::new(API_FAILED, failure.detail)),
+        }
+        "now"
+    };
+    let new = |found: &Inspected| run(found) != pinned;
+    let mut after = read("docker.readback_failed")?;
+    for _ in 1..SETTLE_READS {
+        let ready = after.state.status == "running" && after.config.image == input.image;
+        let settling = matches!(after.state.status.as_str(), "restarting" | "created");
+        if new(&after) && (ready || !settling) {
+            break;
+        }
+        std::thread::sleep(SETTLE_PAUSE);
+        after = read("docker.readback_failed")?;
+    }
+    let detail = format!("{name}: {} State.Status={} Config.Image={}", run(&after), after.state.status, after.config.image);
+    if !new(&after) {
+        let code = if restarted == "recovered" { "docker.restart_unresolved" } else { "docker.restart_unverified" };
+        return Err(Failure::new(code, format!("the expected run {pinned} is still in place: {detail}")));
+    }
+    if after.state.status != "running" {
+        return Err(Failure::new("docker.readback_mismatch", detail));
+    }
+    if after.config.image != input.image {
+        return Err(Failure::new("docker.image_mismatch", detail));
+    }
+    Ok(Restart { restarted, id: Some(after.id), started_at: after.state.started_at })
+}
+
+/// Reads one container's run, status and image by its exact name, and changes nothing.
+///
+/// # Errors
+///
+/// `docker.input_invalid` for an input outside the admitted shape, which refuses an explicit `null` for any field;
+/// `docker.container_missing` for any failure of the read: a missing container, an answer for another name, a refused or
+/// late request.
+pub fn container_read(input: &Value) -> Result<Container, Failure> {
+    if input.as_object().is_some_and(|fields| fields.values().any(Value::is_null)) {
+        return Err(invalid("an explicit null"));
+    }
+    let input: ReadInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    let found = run_of(input.socket.as_deref(), &input.name, input.timeout_seconds, "docker.container_missing")?;
+    Ok(Container { id: found.id, started_at: found.state.started_at, status: found.state.status, image: found.config.image })
+}
+
+/// One read of a container's run by its exact name, within its own `timeout` seconds, as one `docker container inspect` of
+/// the process family: any failure, a missing container or a run without its `Id` or `State.StartedAt` is `code`.
+fn run_of(socket: Option<&str>, name: &str, timeout: u64, code: &'static str) -> Result<Inspected, Failure> {
+    let found = inspect(&system(socket, timeout), name)
+        .map_err(|failure| Failure::new(code, failure.detail))?
+        .ok_or_else(|| Failure::new(code, format!("{name} is missing")))?;
+    if found.state.started_at.is_empty() {
+        return Err(Failure::new(code, format!("{name}: no State.StartedAt")));
+    }
+    Ok(found)
+}
+
+/// An image reference as an order may name it: no whitespace or control character, at most 512 bytes.
+fn image_valid(image: &str) -> bool {
+    !image.is_empty() && image.len() <= 512 && !image.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 /// A `State.StartedAt` as a value that orders runs: its seconds, then its fraction in nanoseconds.

@@ -143,6 +143,9 @@ actions! {
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
+    /// Read one Docker container's run, status and image through the Docker Engine API (ADR 0271 N3). Read-only. Its target
+    /// is the Node, because the container may not exist.
+    DockerContainerRead = "docker.container.read", Docker, Node, read_only;
     /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
     DockerContainerRestart = "docker.container.restart", Docker, Node, fenced, once_per_order;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.

@@ -262,6 +262,11 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
         features.push("docker.container.parity");
     }
+    // `docker.container.restart` takes `parity` and its `image`, `expect` and `restart_seconds`: the container branch of
+    // `process.restart`.
+    if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerRestart) {
+        features.push("docker.container.restart_parity");
+    }
     // `git.history.read` takes the queries `ref` and `common_paths`.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitHistoryRead) {
         features.extend(["git.history.ref", "git.history.common_paths"]);
@@ -618,7 +623,7 @@ mod tests {
         };
         assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
-        assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity"]));
+        assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity", "docker.container.restart_parity"]));
     }
 
     #[test]

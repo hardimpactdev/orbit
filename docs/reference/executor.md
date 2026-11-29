@@ -133,6 +133,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `discard` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
+| `docker.container.read` | The run, status and image of one Docker container, read only | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `dotenv.ensure` | Keys of one dotenv file | Built | The `APP_URL` edit of `route.publish_site`; the `.env` merge of `instance.checkout` |
 | `file.ensure` | One file, folder or link on the Node or in one Incus instance (`at`): content from a blob or another file, owner, mode, a digest it must still hold, or absent | Built | Most of `instance.prepare`, `instance.club_key` and `instance.names`; the file removals of `instance.destroy`, `instance.clear_base` and `instance.sync_base`; its bundle push |
@@ -886,12 +887,13 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incu
 
 ### The docker family
 
-The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. No flow sends it yet. Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container, and its receipt is fenced like the host primitives that change a resource.
+The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. No flow sends it yet. Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure` and `docker.container.restart` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
 
 | Action | Input | What it does |
 | --- | --- | --- |
 | `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). See below for `parity`. |
-| `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`). |
+| `docker.container.read` | `name`, `timeout_seconds` (1 to 600), and optionally `socket` | Answers the container's `{"id", "started_at", "status", "image"}` as JSON (`output`). Reads only, outside the journal. See below. |
+| `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket`; with `parity` (feature `docker.container.restart_parity`) `image`, `expect` and `restart_seconds` instead of `stop_seconds` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`), under `parity` `{"restarted", "id", "started_at"}`. See below for `parity`. |
 
 The input refuses an unknown field, so it carries no command or argument list. Its only image is the `parity` read-back's, which is compared and never sent to Docker. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
 
@@ -945,9 +947,46 @@ Either way it reads the container every 250 ms until the same `Id` is `running` 
 
 The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it; past it the order fails `docker.timeout`. A Docker error, an unreachable socket or an answer that is not JSON fails `docker.api_failed`.
 
-They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name, and a parity order its image and the budget of each request. `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows. The input is typed and carries no command; the Rust code fixes every request.
+#### docker.container.read
 
-An executor reports them in its actions from agent 0.42.0, so the Gateway admits a flow that uses them only on Nodes that report them.
+`docker.container.read` reads one container by its exact name and changes nothing. It takes `name`, `timeout_seconds` (1 to 600) and optionally `socket`, with the checks above; an unknown field or an explicit `null` fails `docker.input_invalid` before any request. It sends one `GET /containers/<name>/json` within `timeout_seconds`, parsed as a parity read, so an inspect of any size up to 256 MiB is read.
+
+It answers `{"id", "started_at", "status", "image"}`: the container's `Id`, `State.StartedAt`, `State.Status` and `Config.Image`. Any failure is `docker.container_missing`: a 404, a failed or late request, an answer for another `Name`, or one without `Id` or `State.StartedAt`. That is the container read of `process.read_instance`, which failed `process.container_missing` for any failure of its `docker container inspect`. It is a read-only action: no journal record, no target lock, and the signed-read path as well as an Operation step.
+
+#### Restart parity
+
+`"parity": true` keeps the container restart of `process.restart`. An executor with the docker family reports the `docker.container.restart_parity` feature; agent `0.45.0` does not, and refuses the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
+
+An order with a `parity` field, whatever its value, is a parity restart, and needs `parity: true`. It takes `name`, `image`, `expect` (`{"id", "started_at"}`, both non-empty without whitespace), `timeout_seconds` and `restart_seconds` (each 1 to 600), and optionally `socket`. It has no `stop_seconds` field: one present fails `docker.input_invalid`, whatever its value. An explicit `null` for any field fails `docker.input_invalid` too. An order without `parity` keeps the fields and answers above, so `image`, `expect` and `restart_seconds` are unknown fields there.
+
+`expect` is the run the order may replace, as `docker.container.read` answered it. A run is `<Id>@<StartedAt>`. `image` is only compared, never sent to Docker. Each read has its own limit of `timeout_seconds` and the restart request its own of `restart_seconds`, as the old action ran each `docker container inspect` under `timeout 20` and `docker container restart` under `timeout 60`. No deadline spans the order. Each read is a parity read and keeps only `Id`, `Name`, `State.Status`, `State.StartedAt` and `Config.Image`.
+
+| Step | Request | Failure |
+| --- | --- | --- |
+| First read | `GET /containers/<name>/json` | `docker.container_missing` for a 404, a failed or late request, another `Name`, or an answer without `Id` or `State.StartedAt` |
+| Decide | none: a note (recovered order) answers `recovered`; otherwise a run other than `expect` answers `already` and records and sends nothing | |
+| Record | the journal's `note`, synced, with the run's `Id` and `StartedAt` | `docker.record_failed` |
+| Restart | `POST /containers/<name>/restart` by name, with no `t`, so Docker waits the container's own stop timeout as `docker container restart` does; any 2xx or 3xx answer succeeds, as for the Docker client | `docker.api_failed` for any other answer or a failed request, a timeout included |
+| Settle | up to 30 reads, 1 s apart | `docker.readback_failed` for any failure of a read, as the first read's |
+| Verify | none | `docker.restart_unverified` when the last read still finds `expect`, `docker.restart_unresolved` for that after a note; then `docker.readback_mismatch` unless `State.Status` is `running`, then `docker.image_mismatch` unless `Config.Image` is `image` |
+
+The settle reads again while the run is still `expect`, or a new run is `restarting` or `created`, and stops at the first new run that is ready or settled anywhere else. A new run is any other `<Id>@<StartedAt>`, another container of that name included; it is ready `running` with `image`. A new run that settles `exited` fails `docker.readback_mismatch` at once, never at the deadline. `already` settles the same way, so the found run must be ready too, and its answer names that run.
+
+The auto-remove refusal does not apply: a parity restart restarts such a container, as the old action did. A stopped or `created` container starts, as `docker container restart` starts it. The answer is `{"restarted", "id", "started_at"}` of the new run, `restarted` being `now`, `already` or `recovered`.
+
+| On the Node | What it does | `restarted` |
+| --- | --- | --- |
+| No note, and the run is `expect` | Records the run, restarts it, settles | `now` |
+| No note, and another run | Neither records nor restarts; settles | `already` |
+| A note | Never restarts again, whatever the run; settles | `recovered`, or `docker.restart_unresolved` |
+
+Unlike a restart without `parity`, an order the journal handed back for recovery without a note restarts: it died before its note, so before any restart, as the old action restarted when it found no attempt file. A resend whose `done` record exists gets the journal's stored result, as for every fenced action.
+
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name, a parity order its image and the budget of each request, and a parity restart the run it may replace.
+
+`docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows; the read changes nothing. The input is typed and carries no command; the Rust code fixes every request.
+
+An executor reports `docker.container.ensure` and `docker.container.restart` in its actions from agent 0.42.0, and `docker.container.read` from the next agent release, so the Gateway admits a flow that uses them only on Nodes that report them.
 
 ### The instance family
 
@@ -1000,7 +1039,7 @@ A unit in an Instance container is not covered: Swamp first moves the container'
 
 ### Signed reads
 
-A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read`, `git.history.read` and `incus.instance.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, so a change always takes the durable order stream.
+A read-only action (today `instance.work_read`, `http.probe`, `file.read`, `account.read`, `git.worktree.read`, `git.history.read`, `incus.instance.read` and `docker.container.read`) needs no Operation, stream or receipt. When the Node enables such an action, the executor also subscribes to `orbit.node.<id>.reads` on core NATS. The Gateway sends one signed order there as a request (`ExecutorOrderSigner::signRead`: `operation` `read:<target>`, expiry the request's remaining budget, at most 4 s) and waits for the reply. The executor checks the order exactly as it checks every order, fetches the content it names, runs it and answers its result line as the reply. It answers no other action there, so a change always takes the durable order stream.
 
 A copy that does not run is `asleep` or `stopped` by the Node's asleep marker, and is never woken. A read writes no journal record, waits for no target lock and stores no result: a lost reply is read again with a fresh nonce, and the second read is fresh. The nonce map still refuses the same order twice, and an order that expired before it ran answers `executor.order_expired`.
 
