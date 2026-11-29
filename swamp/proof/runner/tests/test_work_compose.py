@@ -24,11 +24,12 @@ def answer(instance, state='clean', reason=None, **fields):
 class Lane(CloneLane):
     """The lane with every host call replaced: Conn answers by the copy's phase and the bus records the orders the path sends."""
 
-    def __init__(self, sibling_state='clean'):
+    def __init__(self, sibling_state='clean', pages=(0, 1090), duration=5):
         self.clones = {'composed': {'instance': COPY}, 'sibling': {'instance': SIBLING}}
         self.node_id, self.composed, self.phase, self.sibling_state = NODE, None, 'clean', sibling_state
         self.bus, self.bus_lock, self.records = [], threading.Lock(), {}
         self.conn_before = None
+        self.pages, self.duration = pages, duration
 
     def api(self, method, path, body=None, key=None):
         return 200, {'conn': True}, {}
@@ -62,8 +63,11 @@ class Lane(CloneLane):
         if target == SIBLING:
             return 200, answer(SIBLING, self.sibling_state, None if self.sibling_state != 'unknown' else 'timeout'), {}, 40
         actions = list(CloneLane.COMPOSED) + ['git.history.read'] * 4 if self.composed else ['instance.work_read']
+        # The paged held step asks one `reachable` page per history order, at the skips the stand-in names.
+        skips = [[skip] for skip in self.pages] if self.composed and self.phase == 'paged' else []
         with self.bus_lock:
-            self.bus.extend({'event': 'order', 'target': str(NODE if self.composed else COPY), 'action': action, 'at_ms': now} for action in actions)
+            self.bus.extend({'event': 'order', 'target': str(NODE if self.composed else COPY), 'action': action, 'at_ms': now,
+                             'reachable_skips': skips[index] if index < len(skips) else []} for index, action in enumerate(actions))
         time.sleep(0.003)
         found = {
             'clean': answer(COPY), 'back': answer(COPY), 'behind': answer(COPY, head='orbit-proof-behind'),
@@ -72,7 +76,7 @@ class Lane(CloneLane):
             'lossy': answer(COPY, 'dirty', head='orbit-proof-�', untracked={'count': 2, 'names': ['orbit-proof-�.txt']}),
             'paged': answer(COPY, 'dirty', baseline='default_now', unpushed=4991),
         }[self.phase]
-        return 200, found, {}, 120
+        return 200, {**found, 'duration_ms': self.duration}, {}, 120
 
 
 class WorkComposeTest(unittest.TestCase):
@@ -86,6 +90,15 @@ class WorkComposeTest(unittest.TestCase):
         lane.work_compose('composed', 'sibling')
         states = [row['state'] for row in lane.records['work-read-composed']['states']]
         self.assertEqual(states, ['clean', 'behind main', 'local work', 'names that are not UTF-8', '5,000 lost commits paged'])
+
+    def test_the_paged_step_needs_two_reachable_pages_past_skip_zero(self):
+        for pages in ((), (0,)):
+            with self.subTest(pages=pages), self.assertRaisesRegex(ProofFailure, 'over reachable pages at skips'):
+                Lane(pages=pages).work_compose('composed', 'sibling')
+
+    def test_the_readers_own_duration_holds_the_budget_apart_from_http(self):
+        with self.assertRaisesRegex(ProofFailure, 'clean: the composed read took 4250 ms in the Gateway'):
+            Lane(duration=4250).work_compose('composed', 'sibling')
 
     def test_an_unknown_sibling_fails_before_any_comparison(self):
         with self.assertRaisesRegex(ProofFailure, 'before: the sibling read unknown/timeout'):

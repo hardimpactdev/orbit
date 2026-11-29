@@ -39,6 +39,8 @@ WORK_WATCH_SECONDS = 900
 WORK_REPLY_GRACE = 0.3
 # The signed read's request budget, ContainerWorkspaceRead::RequestSeconds, and a margin for HTTP.
 WORK_REQUEST_MS = 4000 + 600
+# The workspace read's own budget inside the request, as the Gateway measures it (`duration_ms`).
+WORK_READ_MS = 4000
 # Lost commits the composed read's held step lists page by page: main hands the default at most 5,000.
 WORK_PAGED = 4990
 
@@ -950,13 +952,14 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             time.sleep(WORK_REPLY_GRACE)
             with self.bus_lock:
                 orders = [event for event in self.bus if event['event'] == 'order' and event['target'] in targets and started <= event['at_ms'] <= ended]
+            skips = [skip for order in orders for skip in order.get('reachable_skips') or []]
             return ({key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')}, sorted({order['action'] for order in orders}),
-                    len(orders), wall)
+                    len(orders), wall, answer['duration_ms'], skips)
 
         def healthy(label):
             # A sibling that reads unknown proves nothing: it must read clean or dirty, and the same, before and after each state.
             self.set_composed(True)
-            answer, _actions, _count, _wall = read(other)
+            answer, _actions, _count, _wall, _duration, _skips = read(other)
             require(answer['state'] in ('clean', 'dirty') and answer['reason'] is None, f'{label}: the sibling read {answer["state"]}/{answer["reason"]}')
             return answer
 
@@ -967,8 +970,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             row = {'state': label}
             for via in ('composed', 'work_read'):
                 self.set_composed(via == 'composed')
-                answer, actions, count, wall = read(instance)
-                row[via] = {'answer': answer, 'actions': actions, 'orders': count, 'wall_ms': wall}
+                answer, actions, count, wall, duration, skips = read(instance)
+                row[via] = {'answer': answer, 'actions': actions, 'orders': count, 'wall_ms': wall, 'duration_ms': duration, 'reachable_skips': skips}
             composed, old = row['composed'], row['work_read']
             if composed['answer'] != old['answer']:
                 self.record('work-read-composed-disagreement', row)
@@ -979,7 +982,9 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             require(old['actions'] == ['instance.work_read'], f'{label}: the old read sent {old["actions"]}')
             require(old['answer']['state'] == expect and old['answer']['reason'] is None,
                     f'{label}: read {old["answer"]["state"]}/{old["answer"]["reason"]}, expected {expect}')
-            require(composed['wall_ms'] < WORK_REQUEST_MS, f'{label}: the composed read took {composed["wall_ms"]} ms')
+            # The reader's own duration holds the request's budget; HTTP adds its overhead on top, which the wall time bounds apart.
+            require(composed['duration_ms'] <= WORK_READ_MS, f'{label}: the composed read took {composed["duration_ms"]} ms in the Gateway')
+            require(composed['wall_ms'] < WORK_REQUEST_MS, f'{label}: the composed request took {composed["wall_ms"]} ms')
             again = healthy(label)
             require(again == neighbour, f'{label}: the sibling read changed ({neighbour} -> {again})')
             rows.append(row)
@@ -1008,9 +1013,9 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                                  f'while [ $i -le {WORK_PAGED} ]; do printf "commit refs/heads/orbit-proof-bulk\\ncommitter proof <proof@invalid> %d +0000\\ndata 5\\nbulk\\n" $((1700000000 + i));'
                                  ' [ $i -eq 1 ] && printf "from %s\\n" "$head"; printf "\\n"; i=$((i + 1)); done | git fast-import --quiet; git reset --quiet --hard')
         paged = compare('5,000 lost commits paged', 'dirty')
-        pages = rows[-1]['composed']['orders']
-        require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and pages >= 6,
-                f'the paged held step read {paged["baseline"]} with {paged["unpushed"]} commits in {pages} orders')
+        skips = rows[-1]['composed']['reachable_skips']
+        require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and len(skips) >= 2 and skips[0] == 0 and max(skips) > 0,
+                f'the paged held step read {paged["baseline"]} with {paged["unpushed"]} commits over reachable pages at skips {skips}')
         self.stop_watch()
         self.record('work-read-composed', {'instance': instance, 'sibling': other, 'sibling_answer': neighbour, 'states': rows})
 

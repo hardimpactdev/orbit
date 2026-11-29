@@ -115,7 +115,11 @@ if ($mode === 'configuration') {
         $inboxes[(string) $replyTo] = count($inboxes) + 1;
         echo json_encode($events[] = ['event' => 'order', 'at_ms' => $now(), 'send' => $inboxes[(string) $replyTo], 'nonce' => $fields['nonce'] ?? null,
             'action' => $fields['action'] ?? null, 'target' => $fields['target'] ?? null, 'expires_ms' => $fields['expires_ms'] ?? null,
-            'budget_ms' => $fields['input']['budget_ms'] ?? null], JSON_THROW_ON_ERROR), "\n";
+            'budget_ms' => $fields['input']['budget_ms'] ?? null,
+            // The skip of each `reachable` page a composed workspace read asks, so a proof counts pages, not orders.
+            'reachable_skips' => array_values(array_map(static fn (array $query): mixed => $query['reachable']['skip'] ?? null,
+                array_filter(is_array($fields['input']['queries'] ?? null) ? $fields['input']['queries'] : [], static fn (mixed $query): bool => is_array($query) && isset($query['reachable']))))],
+            JSON_THROW_ON_ERROR), "\n";
     });
     $watcher->subscribe('_INBOX.>', static function ($payload) use (&$events, &$inboxes, $now): void {
         if (! isset($inboxes[$payload->subject])) {
