@@ -1206,7 +1206,7 @@ The `instance` family (enabled on `app-dev`) executes clone lifecycle steps from
 | `instance.checkout` | Checks out the branch inside the copy, merges `.env` from the seed and Gateway render, and excludes `.env` in `info/exclude` |
 | `instance.t3` | Starts T3, waits up to 30 seconds for readiness, registers the project, and returns sessions (plus optional reserved-clone pairing) sealed to `seal_to` |
 | `instance.destroy` | Force-stops the saved clone, removes its owned Incus storage, ACL and firewall rules, and discards both engines' freeze state before returning `done` |
-| `instance.work_read` | Read-only [signed read](#signed-reads) of the copy's workspace Git state beyond its baseline, as `agent` inside the container; answers the reader's JSON (`output`). The Gateway sends it only to a Node that does not report [the composed read](/reference/gateway-engine#the-workspace-read) |
+| `instance.work_read` | Read-only [signed read](#signed-reads) of the copy's workspace Git state beyond its baseline, as `agent`; answers the reader's JSON. Sent only where [the composed read](/reference/gateway-engine#the-workspace-read) is not reported |
 
 [`tasks.sync`](/reference/gateway-engine#taskssync) composes the git family, `file.ensure` and `account.read` for the import and cleanup that `instance.sync_base` and `instance.clear_base` held; both actions are deleted.
 

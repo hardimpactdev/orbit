@@ -28,7 +28,7 @@ sequenceDiagram
     N-->>GW: Running or not
     alt not running
       GW->>EN: Asleep marker<br/>file.read
-      N-->>GW: unknown · asleep or stopped
+      N-->>GW: unknown<br/>asleep or stopped
       %%> As today: the marker only tells asleep from stopped for a copy that is not running; it is not woken to read it
     else running
       GW->>EN: Work tree<br/>git.worktree.read
@@ -38,13 +38,13 @@ sequenceDiagram
       C-->>N: Paths, heads, stashes
       N-->>GW: Work tree state
       opt no recorded baseline
-        GW->>EN: The default now<br/>incus.instance.read · git.worktree.read
+        GW->>EN: The default now<br/>its instance and tree
         N-->>GW: Default heads and stashes
         %%> main's default_now; a default that does not run or cannot be read leaves baseline none
       end
       GW->>EN: Commit counts<br/>git.history.read count_set
       EN->>N: Beyond baseline, published<br/>and remote-tracking refs
-      N-->>GW: Total and each branch's own
+      N-->>GW: Total and per branch
       %%> tips_refs heads, not_remotes and ignore_missing: main's rev-list <tips> --not --remotes <negative>, exact and unbounded; batches stay inside one order
       opt default_now with 1 to 5,000 such commits
         GW->>EN: The lost commits<br/>reachable · page by page
