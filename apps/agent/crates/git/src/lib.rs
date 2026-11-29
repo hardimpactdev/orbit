@@ -1338,8 +1338,9 @@ pub fn worktree_features() -> &'static [(&'static str, &'static [&'static str])]
 #[must_use]
 pub fn history_features() -> &'static [(&'static str, &'static [&'static str])] {
     &[
-        // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`.
-        ("git.history.read", &["git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached"]),
+        // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`, and `reachable` takes
+        // `not_remotes`, `skip`, and `tips_refs` with blob lists.
+        ("git.history.read", &["git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets"]),
         // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
         ("git.fetch", &["git.fetch.objects_only"]),
     ]

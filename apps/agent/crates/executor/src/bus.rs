@@ -751,6 +751,9 @@ mod tests {
             "git.history.common_paths",
             "git.history.count_set",
             "git.history.reached",
+            "git.history.reachable_not_remotes",
+            "git.history.reachable_skip",
+            "git.history.reachable_sets",
             "git.fetch.objects_only",
         ]);
     }
