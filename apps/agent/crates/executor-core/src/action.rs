@@ -218,7 +218,6 @@ actions! {
     IncusVolumeEnsure = "incus.volume.ensure", Incus, Node;
     /// Check the copy's workspace out on its branch and merge its `.env` (ADR 0271). Its target is the copy.
     InstanceCheckout = "instance.checkout", Instance, Instance;
-    /// Remove what a task copy's sync left on the Node and in the copy. Its target is the copy.
     /// Make an Instance container from its default's seed: its ACL, the seed copy and the T3 proxy (ADR 0271). Its target
     /// is the Node, because the container does not exist yet.
     InstanceClone = "instance.clone", Instance, Node;
@@ -246,8 +245,6 @@ actions! {
     InstanceStart = "instance.start", Instance, Instance;
     /// Stop a copy whose create failed, and keep it (ADR 0271). Its target is the copy.
     InstanceStop = "instance.stop", Instance, Instance;
-    /// Import the default head from the Node mirror into a task copy and move only its `refs/remotes/origin/<default>`
-    /// (docs/reference/tasks.md#bring-main-into-a-copy). Its target is the copy.
     /// Start the copy's T3, issue its two sessions sealed to the Gateway, and add its workspace as a project (ADR 0271).
     /// Its target is the copy.
     InstanceT3 = "instance.t3", Instance, Instance;

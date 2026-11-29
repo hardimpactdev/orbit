@@ -28,6 +28,7 @@ sequenceDiagram
     %%> - the copy, its runtime, its branch, its mirrors and its published and approved commits match the flow's shape and the group's own copy on that Node; a Project that reads with the Gateway's GitHub CLI login runs on Swamp
     %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
     %%> - eligible plan: a task copy (`copy` in the intent); a group without one keeps `tasks.no_workspace`
+    %%> - an intent the primitives cannot carry runs on Swamp: `remotes/origin/<default>` past 255 bytes, or more than 4,999 published commits
     Note over GW: Bind steps, take the lock<br/>commit, publish the start
     %%> - the copy's Instance lock commits with the step rows; a Swamp sync takes none; while the kind is enabled, a confirmed removal of the group's copy (`removing`, or a removal not ended) refuses the sync (`operation.target_busy`) before routing, so neither the engine nor the Swamp fallback starts it; an intent naming no copy of the group falls back as before; the step rows commit before the start event, from the pinned intent alone; an Operation never moves between engines after this
     %%> - the group stays fenced by its running Operation and the copy by the Instance lock: no removal or other writer of the copy starts until the sync ends
@@ -57,22 +58,24 @@ sequenceDiagram
       EN->>C: Import the objects<br/>git.fetch · bundle · no into
       %%> As `agent`, objects only: no ref and no `FETCH_HEAD` is written, with the bundle's prerequisites verified first. A bundle without the pin, or another commit, fails the import (Gateway step `imported`)
       C-->>EN: commit · changes
+      EN->>N: Drop the import's scratch<br/>file.ensure · git.ref.ensure
+      %%> `drop-*`, before the ref moves, as main cleared right after the bundle: the Node scratch, the pin read and then unpinned from the value it holds, `<mirror>.seeding` and the copy's bundle folder. A failure here names `Bring in the base`
     else the copy already holds the head
       Note over C: No bundle to fetch<br/>the ref may still be stale
       %%> A copy can hold the pinned commit (an earlier interrupted sync, a merge into task-42) while `refs/remotes/origin/<default>` still names an older commit
     end
     EN->>C: Set only the remote ref<br/>git.ref.ensure · expect
     %%> `move`, as `agent`: `refs/remotes/origin/<default>` to the head from the value `read-ref` answered, null requiring it absent (`update-ref --no-deref`). No other ref, HEAD, the index, the working tree or stashes is written
-    %%> `git.ref_conflict` fails the sync as `tasks.base_ref_mismatch`; so does an answer of 0 changes, since the ref already held the head although it held another value at the read: another writer moved it. Any other failure is the import's
+    %%> Gateway step `moved` settles it from the move's own receipt: `git.ref_conflict` fails the sync as `tasks.base_ref_mismatch`; so does 0 changes on the first send, since the ref already held the head although it held another value at the read: another writer moved it. A resend that finds the ref at the head found its own write. Any other failure is the import's
     EN->>C: Read base and work<br/>history and work tree reads
     %%> `facts`: the ref (must hold the head, else `tasks.base_ref_mismatch`), the start held, `count` from the branch commit to the head (`behind_by`), the merge base, and the approved commit held. `kept-after`: HEAD and every local branch as before, else the import's failure
-    %%> `paths`: `common_paths` from the merge base to the branch commit against the head and every published commit (a blob; a commit the copy lacks is skipped), five names; `is_ancestor` of the approved commit only when held, else false
+    %%> `paths`: `common_paths` from the merge base to the branch commit against the head and every published commit (a blob; a commit the copy lacks is skipped), five names; `approved`: `is_ancestor` of the approved commit only when held, an optional read of its own, so its failure gives false and keeps every other fact. A ref that names nothing at `facts` fails the import
     C-->>EN: answers · tree state
     Note over EN: The base evidence<br/>Gateway step sync
     %%> The same evidence `instance.sync_base` answered: `default_commit`, `branch_commit`, `behind_by`, `start`, `bundled`, `changed` and `work` {state, head, default_commit, empty, paths {count, names}, uncommitted, untracked, stashes, approved_held}; uncommitted and untracked are the tree read's `modified.count` and `untracked.count`
     EN->>N: Clear the base scratch<br/>file.ensure · git.ref.ensure
     %%> `clear-*` after the sync: the Node scratch, the pin (read first; a pin or mirror that is not there is not unpinned), the seed staging `<mirror>.seeding` and the copy's bundle folder, each removed and read back by its primitive
-    %%> `clear_after_failure-*` after a failed or cancelled step: the same four at once, the pin from what this run's own steps read and wrote
+    %%> `clear_after_failure-*` after a failed or cancelled step: the same four in the same order, the pin read before any unpin, after an early fetch failure or a cancel too
     N-->>EN: Scratch absent
     opt the receipt is lost
       EN->>C: Resend the same step<br/>fresh nonce · same step ID

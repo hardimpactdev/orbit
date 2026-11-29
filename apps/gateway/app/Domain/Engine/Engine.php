@@ -349,6 +349,11 @@ final readonly class Engine
             $until = static fn (OperationEngineStep $step): ?int => $step->node_id === 0 && $definition instanceof EngineWait
                 ? $definition->waitUntilMs($operation, $step->name, new EngineRun($operationId, $steps, 0, null)) : null;
             $done = static fn (string $dep): bool => ($steps[$dep] ?? null)?->status === 'done';
+            // A step may wait for an optional step: it runs once that step ended either way, as the Operation does not fail by it.
+            $row = static fn (string $dep): ?OperationEngineStep => array_key_exists($dep, $steps) ? $steps[$dep] : null;
+            $met = static fn (string $dep): bool => $done($dep) || ($row($dep)?->optional === true && $row($dep)->status === 'failed');
+            // A failure step waits for the failure steps it names while they run, and is skipped once any step it names cannot be done.
+            $blocked = static fn (string $dep): bool => ! $done($dep) && ! ($row($dep)?->on_failure === true && in_array($row($dep)->status, ['pending', 'sent'], true));
             $receiptBound = self::requiresReceipt($operation);
             $cancel = $operation->cancel_requested_at !== null;
             // A receipt-bound cancel or failure sends no new step: it waits for each published order's terminal receipt, then runs
@@ -374,12 +379,12 @@ final readonly class Engine
                     // A failed receipt-bound run still resends each published order until its terminal receipt.
                     continue; // A failed run sends no more of its own steps; a run without a failure none of its failure steps.
                 }
-                if ($step->on_failure && $step->status === 'pending' && ! array_all($step->after, $done)) {
+                if ($step->on_failure && $step->status === 'pending' && array_any($step->after, $blocked)) {
                     $step->update(['status' => 'skipped', 'done_ms' => $now]);
 
                     continue;
                 }
-                $ready = $step->status === 'pending' && array_all($step->after, $done);
+                $ready = $step->status === 'pending' && array_all($step->after, $met);
                 // A receipt-bound run's Gateway step whose worker was lost after it was marked sent runs again: each is idempotent.
                 $overdue = $deadline && $step->status === 'sent' && $now >= ($step->resend_at_ms ?? PHP_INT_MAX)
                     && ($step->node_id > 0 || $receiptBound || $until($step) !== null);
@@ -695,7 +700,7 @@ final readonly class Engine
         try {
             $line = ['status' => 'output', 'stdout' => $definition->local($operation, $name, $this->run($operation->id))];
         } catch (EngineStepRefusal $refusal) {
-            $line = ['status' => 'failed', 'code' => $refusal->errorCode];
+            $line = ['status' => 'failed', 'code' => $refusal->errorCode, ...($refusal->publicDetail ? ['detail' => mb_strcut($refusal->getMessage(), 0, 4096)] : [])];
         } catch (Throwable $exception) {
             report($exception);
             $line = ['status' => 'failed', 'code' => 'engine.'.$name.'_failed'];
@@ -703,6 +708,9 @@ final readonly class Engine
         DB::transaction(static function () use ($operation, $name, $line): void {
             $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->lockForUpdate()->firstOrFail();
             self::record($step, $line);
+            if (is_string($line['detail'] ?? null)) {
+                $step->update(['error_detail' => $line['detail']]);
+            }
         });
         $this->advance($operation->id);
     }

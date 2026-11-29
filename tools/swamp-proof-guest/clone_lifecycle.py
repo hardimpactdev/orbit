@@ -255,7 +255,10 @@ class CloneLane:
         running = self.systemctl(self.node, 'show', '-p', 'MainPID', '--value', EXECUTOR_UNIT)
         executor_hashes = [line.split()[0] for line in self.guest(self.node, 'sha256sum', EXECUTOR, f'/proc/{int(running)}/exe').splitlines()]
         require(executor_hashes == [artifact['executor_sha256']] * 2, 'the staged, on-disk and running executor differ')
+        require(artifact.get('agent_tree') == git('rev-parse', 'HEAD:apps/agent'), 'the executor was not built from the agent tree under review')
         self.record('identity', {**artifact, 'head': head, 'gateway_head': gateway_head, 'gateway_working_directory': gateway_cwd,
+                                # The commit under review's own agent tree, which the reused or new build's `agent_tree` must equal.
+                                'head_agent_tree': git('rev-parse', 'HEAD:apps/agent'),
                                 'gateway_tree': git('rev-parse', 'HEAD:apps/gateway'), 'base': git('merge-base', 'HEAD', 'origin/main'),
                                 'node': self.node_id, 'installed_executor_sha256': executor_hashes[0], 'running_executor_sha256': executor_hashes[1],
                                 'nats': self.nats_identity, 'routes': self.routes, 'advertisement': live})

@@ -479,7 +479,7 @@ function syncBehind(Task $group, array $tree = [], array $paths = ['base_count' 
     [$head, $origin, $branch, $start] = [str_repeat('c', 40), str_repeat('b', 40), str_repeat('d', 40), str_repeat('a', 40)];
     $tree = $tree === [] ? syncTree('task-'.$group->id, $branch) : $tree;
 
-    return ['fetch' => syncOutput(['commit' => $head]), 'read-ref' => syncOutput(['answers' => [$origin, []]]), 'kept' => syncOutput($tree),
+    return ['fetch' => syncOutput(['commit' => $head]), 'read-ref' => syncOutput(['answers' => [$origin, [], null]]), 'kept' => syncOutput($tree),
         'scratch-absent' => ['status' => 'applied', 'changes' => 0], 'scratch' => ['status' => 'applied', 'changes' => 1],
         'pin-read' => syncOutput(['answers' => [null]]), 'gid' => syncOutput(['state' => 'present', 'user' => 'agent', 'uid' => 1000, 'gid' => 1001, 'group' => 'agent', 'home' => '/home/agent']),
         'guest-absent' => ['status' => 'applied', 'changes' => 0], 'pin' => syncOutput(['commit' => $head, 'changes' => 1]),
@@ -488,7 +488,8 @@ function syncBehind(Task $group, array $tree = [], array $paths = ['base_count' 
         'push' => ['status' => 'applied', 'changes' => 1], 'import' => syncOutput(['commit' => $head, 'changes' => 1]),
         'move' => syncOutput(['commit' => $head, 'changes' => 1]), 'facts' => syncOutput(['answers' => [$head, [$start], 2, str_repeat('9', 40)]]),
         'kept-after' => syncOutput($tree), 'paths' => syncOutput(['answers' => [$paths]]),
-        ...syncClearAnswers('clear'), ...syncClearAnswers('clear_after_failure')];
+        'approved' => syncOutput(['answers' => [true]]),
+        ...syncClearAnswers('drop'), ...syncClearAnswers('clear'), ...syncClearAnswers('clear_after_failure')];
 }
 
 /** @return array<string, array<string, mixed>> */
@@ -514,14 +515,14 @@ it('runs a sync of a copy behind main on catalogue primitives alone: the head bu
 
     expect(Engine::owns($operation))->toBeTrue()->and($operation->lock_key)->toBe(OperationStore::lockKey('instance', $copy->id))
         ->and(syncAnswer($bus, $copy->node_id, syncBehind($group)))->toBe(['fetch', 'read-ref', 'kept', 'scratch-absent', 'pin-read', 'gid', 'guest-absent', 'scratch',
-            'pin', 'guest', 'bundle', 'push', 'import', 'move', 'facts', 'kept-after', 'paths', 'clear-scratch', 'clear-pin-read', 'clear-unpin', 'clear-staging', 'clear-guest']);
+            'pin', 'guest', 'bundle', 'push', 'import', 'drop-scratch', 'drop-pin-read', 'drop-unpin', 'drop-staging', 'drop-guest', 'move', 'facts', 'kept-after', 'paths', 'clear-scratch', 'clear-pin-read', 'clear-unpin', 'clear-staging', 'clear-guest']);
 
     // Every order names a catalogue primitive on the Node or in the copy; no predating import or cleanup action is sent.
     expect(array_values(array_unique(array_column($bus->orders, 'action'))))->toBe(['instance.fetch_branch', 'git.history.read', 'git.worktree.read', 'file.ensure',
         'account.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch'])
         ->and(array_unique(array_column($bus->orders, 'target')))->toBe([0 => $copy->node_id.':fetch-'.$copy->id, 1 => (string) $copy->node_id])
         ->and(syncOrder($bus, $operation, 'read-ref')['input'])->toBe(['repository' => '/srv/workspace', 'at' => $agent, 'budget_ms' => 10_000,
-            'queries' => [['ref' => 'refs/remotes/origin/main'], ['holds' => [$head]]]])
+            'queries' => [['ref' => 'refs/remotes/origin/main'], ['holds' => [$head]], ['ref' => 'refs/tags/task-'.$group->id]]])
         // A staged rename counts once in the status counts, as main's porcelain v1 status did (N2).
         ->and(syncOrder($bus, $operation, 'kept')['input'])->toBe(['worktree' => '/srv/workspace', 'at' => $agent, 'budget_ms' => 10_000, 'renames' => true])
         ->and(syncOrder($bus, $operation, 'kept-after')['input'])->toBe(syncOrder($bus, $operation, 'kept')['input'])
@@ -573,11 +574,12 @@ it('reads a copy\'s local work as before: the counts of the tree read, the stash
     $tree = syncTree('task-'.$group->id, str_repeat('d', 40), modified: 2, untracked: 3, stashes: 1);
     $answers = syncBehind($group, $tree, ['base_count' => 4, 'count' => 6, 'names' => ['a.php', 'b.php', 'c.php', 'd.php', 'e.php']]);
     $answers['facts'] = syncOutput(['answers' => [str_repeat('c', 40), [str_repeat('a', 40)], 0, str_repeat('9', 40), [$approved]]]);
-    $answers['paths'] = syncOutput(['answers' => [['base_count' => 4, 'count' => 6, 'names' => ['a.php', 'b.php', 'c.php', 'd.php', 'e.php']], true]]);
+    $answers['paths'] = syncOutput(['answers' => [['base_count' => 4, 'count' => 6, 'names' => ['a.php', 'b.php', 'c.php', 'd.php', 'e.php']]]]);
     syncAnswer($bus, $copy->node_id, $answers);
 
     expect(syncOrder($bus, $operation, 'facts')['input']['queries'][4])->toBe(['holds' => [$approved]])
-        ->and(syncOrder($bus, $operation, 'paths')['input']['queries'][1])->toBe(['is_ancestor' => [$approved, str_repeat('d', 40)]])
+        // The ancestry is a read of its own, so its failure loses no other fact (N3).
+        ->and(syncOrder($bus, $operation, 'approved')['input']['queries'])->toBe([['is_ancestor' => [$approved, str_repeat('d', 40)]]])
         ->and($bus->content[syncOrder($bus, $operation, 'paths')['input']['queries'][0]['common_paths']['against']['blob']['sha256']])
         ->toBe(json_encode([str_repeat('c', 40), ...$published]))
         ->and($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
@@ -596,14 +598,32 @@ it('answers an approved commit the copy does not hold as not held, without askin
     $answers['facts'] = syncOutput(['answers' => [str_repeat('c', 40), [str_repeat('a', 40)], 2, str_repeat('9', 40), []]]);
     syncAnswer($bus, $copy->node_id, $answers);
 
-    expect(syncOrder($bus, $operation, 'paths')['input']['queries'])->toHaveCount(1)
+    expect(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'approved')->value('output'))->toBe('not needed')
+        ->and(collect($bus->orders)->pluck('operation'))->not->toContain($operation->id.':approved')
         ->and($operation->refresh()->result['work']['approved_held'])->toBeFalse();
+});
+
+it('answers a held approved commit whose ancestry read fails as not held, and keeps every other fact, as main did (N3)', function (): void {
+    [$group, $copy] = syncCopyWorld();
+    $bus = syncEngineBus(SyncEngineActions);
+    $operation = app(StartTaskSyncAction::class)->execute($group, 'test', null);
+    $operation->update(['input' => [...$operation->input, 'copy' => [...$operation->input['copy'], 'approved' => str_repeat('7', 40)]]]);
+    app(StartSwampRun::class)->start($operation);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $answers = syncBehind($group);
+    $answers['facts'] = syncOutput(['answers' => [str_repeat('c', 40), [str_repeat('a', 40)], 2, str_repeat('9', 40), [str_repeat('7', 40)]]]);
+    $answers['approved'] = ['status' => 'failed', 'code' => 'git.read_timeout'];
+    syncAnswer($bus, $copy->node_id, $answers);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        ->and($operation->result['behind_by'])->toBe(2)
+        ->and($operation->result['work']['approved_held'])->toBeFalse();
 });
 
 it('imports nothing and moves no ref when the copy already holds the head in its remote ref', function (): void {
     [$operation, $group, $copy, $bus] = syncOnEngine();
     $answers = syncBehind($group);
-    $answers['read-ref'] = syncOutput(['answers' => [str_repeat('c', 40), [str_repeat('c', 40)]]]);
+    $answers['read-ref'] = syncOutput(['answers' => [str_repeat('c', 40), [str_repeat('c', 40)], null]]);
     syncAnswer($bus, $copy->node_id, $answers);
 
     expect(array_column($bus->orders, 'action'))->not->toContain('git.fetch')->not->toContain('git.bundle.ensure')
@@ -639,11 +659,44 @@ it('fails a sync whose copy refuses a configuration key as the import\'s failure
 it('fails as a missing default branch when the origin lacks it, and still clears the scratch', function (): void {
     [$operation, $group, $copy, $bus] = syncOnEngine();
     expect(syncAnswer($bus, $copy->node_id, [...syncBehind($group), 'fetch' => syncOutput(['commit' => null])]))
-        ->toBe(['fetch', 'clear_after_failure-scratch', 'clear_after_failure-staging', 'clear_after_failure-guest']);
+        // After an early failure too, the pin is read before any unpin: never inferred from the run's own steps.
+        ->toBe(['fetch', 'clear_after_failure-scratch', 'clear_after_failure-pin-read', 'clear_after_failure-unpin', 'clear_after_failure-staging', 'clear_after_failure-guest']);
 
     $operation->refresh();
     expect($operation->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('tasks.default_branch_missing')
-        ->and($operation->result)->toBe(['error_code' => 'tasks.default_branch_missing', 'failed_step' => 'Bring in the base']);
+        ->and($operation->result)->toBe(['error_code' => 'tasks.default_branch_missing', 'failed_step' => 'Bring in the base'])
+        // The public detail main's import answered, recorded as main recorded it.
+        ->and($operation->state['native_failure'] ?? null)->toBe(['failed_step' => 'Bring in the base', 'detail' => 'the origin has no default branch', 'stderr_recorded' => true]);
+});
+
+it('fails a copy whose task branch shares its name with a tag, as main\'s short HEAD name did', function (): void {
+    [$operation, $group, $copy, $bus] = syncOnEngine();
+    syncAnswer($bus, $copy->node_id, [...syncBehind($group), 'read-ref' => syncOutput(['answers' => [str_repeat('b', 40), [], str_repeat('e', 40)]])]);
+
+    $operation->refresh();
+    expect($operation->error_code)->toBe('tasks.sync_failed')
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'plan')->first()?->only(['error_code', 'error_detail']))
+        ->toBe(['error_code' => 'instance.sync_base_failed', 'error_detail' => 'the workspace holds heads/task-'.$group->id])
+        ->and(collect($bus->orders)->pluck('operation'))->not->toContain($operation->id.':move')->not->toContain($operation->id.':import');
+});
+
+it('settles the ref move from its own receipt: a resend that finds the ref at the head found its own write', function (): void {
+    [$operation, $group, $copy, $bus] = syncOnEngine();
+    // The move's first send lost its done; the resend finds the ref at the head and changes nothing.
+    syncAnswer($bus, $copy->node_id, [...syncBehind($group), 'move' => function (array $order) use ($operation): array {
+        OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'move')->update(['sends' => 2]);
+
+        return syncOutput(['commit' => str_repeat('c', 40), 'changes' => 0]);
+    }]);
+    expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded);
+});
+
+it('fails a sync whose remote ref is gone before the read-back as the import\'s failure, as main\'s rev-parse did, not as a mismatch', function (): void {
+    [$operation, $group, $copy, $bus] = syncOnEngine();
+    syncAnswer($bus, $copy->node_id, [...syncBehind($group), 'facts' => syncOutput(['answers' => [null, [str_repeat('a', 40)], 2, str_repeat('9', 40)]])]);
+
+    expect($operation->refresh()->error_code)->toBe('tasks.sync_failed')
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'base')->value('error_code'))->toBe('instance.sync_base_failed');
 });
 
 it('fails a sync whose import did not bring the head, and a copy whose branch moved during the import', function (string $step, array $fields): void {
@@ -657,17 +710,71 @@ it('fails a sync whose import did not bring the head, and a copy whose branch mo
     'a branch that moved' => ['kept-after', syncOutput(syncTree('task-0', str_repeat('8', 40)))],
 ]);
 
-it('fails a step bound to the predating import before the release cleanly as the import\'s failure (Engine::retire)', function (): void {
-    [$operation, $group, $copy, $bus] = syncOnEngine();
-    // A sync bound before the release named the import action in its steps; a later send of it is never signed.
-    OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read-ref')->update(['action' => 'instance.sync_base']);
-    syncAnswer($bus, $copy->node_id, syncBehind($group));
+/**
+ * A sync bound before the release: the step rows main's flow bound, on the two deleted actions, in place of the composition's.
+ *
+ * @return array{Operation, Task, Instance, object}
+ */
+function syncBoundBeforeRelease(Closure $rows): array
+{
+    [$group, $copy] = syncCopyWorld();
+    $bus = syncEngineBus(SyncEngineActions);
+    $operation = app(StartTaskSyncAction::class)->execute($group, 'test', null);
+    app(StartSwampRun::class)->start($operation);
+    OperationEngineStep::query()->where('operation_id', $operation->id)->delete();
+    $node = $copy->node_id;
+    foreach ([['fetch', 'instance.fetch_branch', "{$node}:fetch-{$copy->id}", [], false], ['sync', 'instance.sync_base', (string) $copy->id, ['fetch'], false],
+        ['clear', 'instance.clear_base', (string) $copy->id, ['sync'], false], ['clear_after_failure', 'instance.clear_base', (string) $copy->id, [], true]] as [$name, $action, $target, $after, $failure]) {
+        OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => $name, 'node_id' => $node, 'action' => $action, 'target' => $target,
+            'after' => $after, 'budget_ms' => 60_000, 'resend_ms' => 30_000, 'on_failure' => $failure, 'optional' => false, ...$rows($name)]);
+    }
 
+    return [$operation, $group, $copy, $bus];
+}
+
+it('fails a sync bound to the deleted import before the release cleanly, sending neither old action (Engine::retire)', function (): void {
+    [$operation, , $copy, $bus] = syncBoundBeforeRelease(static fn (): array => []);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $steps = static fn (): array => OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->get()
+        ->mapWithKeys(static fn (OperationEngineStep $step): array => [$step->name => [$step->status, $step->error_code]])->all();
+
+    // The pending import and both cleanups fail at once with the import's code, before any order: the run ends there and sends
+    // neither old action, nor the fetch that only an import would have used.
     $operation->refresh();
-    expect(array_column($bus->orders, 'action'))->not->toContain('instance.sync_base')
-        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read-ref')->value('error_code'))->toBe('instance.sync_base_failed')
+    expect($bus->orders)->toBe([])
+        ->and($steps())->toBe(['fetch' => ['pending', null], 'sync' => ['failed', 'instance.sync_base_failed'], 'clear' => ['failed', 'instance.sync_base_failed'],
+            'clear_after_failure' => ['failed', 'instance.sync_base_failed']])
+        ->and($operation->status)->toBe(OperationStatus::Failed)->and($operation->lock_key)->toBeNull()
+        ->and($operation->result)->toBe(['error_code' => 'tasks.sync_failed', 'failed_step' => 'Bring in the base']);
+});
+
+it('fails a sent import order bound before the release, and ignores its late receipt (Engine::retire)', function (): void {
+    [$operation, , $copy, $bus] = syncBoundBeforeRelease(static fn (string $name): array => match ($name) {
+        'fetch' => ['status' => 'done', 'output' => json_encode(['commit' => str_repeat('c', 40)]), 'sends' => 1, 'first_sent_ms' => 1, 'done_ms' => 2],
+        'sync' => ['status' => 'sent', 'sends' => 1, 'first_sent_ms' => 3, 'first_order_expires_ms' => now()->addMinutes(10)->getTimestampMs(), 'resend_at_ms' => 4],
+        default => [],
+    });
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+    $sync = static fn (): OperationEngineStep => OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'sync')->firstOrFail();
+
+    expect($sync()->status)->toBe('failed')->and($sync()->error_code)->toBe('instance.sync_base_failed')
+        ->and(array_column($bus->orders, 'action'))->not->toContain('instance.sync_base')->not->toContain('instance.clear_base');
+
+    // The old order's receipt still comes: it settles nothing and changes no result.
+    syncReceipt($copy->node_id, ['action' => 'instance.sync_base', 'target' => (string) $copy->id, 'operation' => $operation->id.':sync'],
+        ['status' => 'output', 'stdout' => '{"bundled":true}']);
+    $operation->refresh();
+    expect($sync()->status)->toBe('failed')->and($sync()->late)->toBe(1)
         ->and($operation->status)->toBe(OperationStatus::Failed)
         ->and($operation->result)->toBe(['error_code' => 'tasks.sync_failed', 'failed_step' => 'Bring in the base']);
+});
+
+it('takes an unpin only as the ref absent: an answer that names a commit is no unpin', function (): void {
+    [$operation, $group, $copy, $bus] = syncOnEngine();
+    syncAnswer($bus, $copy->node_id, [...syncBehind($group), 'clear-unpin' => syncOutput(['commit' => str_repeat('c', 40), 'changes' => 0])]);
+
+    expect(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'clear-unpin')->value('error_code'))->toBe('engine.receipt_invalid')
+        ->and($operation->refresh()->result)->toBe(['error_code' => 'tasks.sync_failed', 'failed_step' => 'Discard the base scratch']);
 });
 
 it('names the Swamp step of a failed fetch with the Swamp code', function (): void {
@@ -712,7 +819,7 @@ it('ends a cancel after the fetch was published once its receipt came: no new st
     app(CancelOperationAction::class)->execute($operation->refresh());
 
     syncReceipt($copy->node_id, $bus->orders[0], ['status' => 'output', 'stdout' => json_encode(['commit' => str_repeat('c', 40)])]);
-    expect(array_column($bus->orders, 'operation'))->toBe([$operation->id.':fetch', $operation->id.':clear_after_failure-scratch', $operation->id.':clear_after_failure-staging', $operation->id.':clear_after_failure-guest'])
+    expect(array_column($bus->orders, 'operation'))->toBe([$operation->id.':fetch', $operation->id.':clear_after_failure-scratch'])
         ->and($operation->refresh()->status)->toBe(OperationStatus::Running);
 
     syncAnswer($bus, $copy->node_id, syncClearAnswers('clear_after_failure'));
@@ -755,7 +862,7 @@ it('fails a step whose order cannot be signed instead of waiting for a receipt t
     // A target outside the signer's form: every send of this order is refused alike.
     OperationEngineStep::query()->where('operation_id', $unsigned->id)->where('name', 'fetch')->update(['target' => str_repeat('x', 129)]);
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $unsigned->id]);
-    expect(array_column($bus->orders, 'operation'))->toBe([$unsigned->id.':clear_after_failure-scratch', $unsigned->id.':clear_after_failure-staging', $unsigned->id.':clear_after_failure-guest']);
+    expect(array_column($bus->orders, 'operation'))->toBe([$unsigned->id.':clear_after_failure-scratch']);
     syncAnswer($bus, $group->taskable->node_id, syncClearAnswers('clear_after_failure'));
     expect($unsigned->refresh()->status)->toBe(OperationStatus::Failed)->and($unsigned->lock_key)->toBeNull()
         ->and(OperationEngineStep::query()->where('operation_id', $unsigned->id)->where('name', 'fetch')->value('error_code'))->toBe('engine.order_invalid');
@@ -782,6 +889,11 @@ it('runs on Swamp a plan the flow does not cover', function (Closure $change): v
     'no objects-only fetch' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.fetch.objects_only'])))],
     // Without `renames` a staged rename would count twice in `uncommitted`.
     'no rename-aware status' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.worktree.renames'])))],
+    // Inputs the primitives cannot carry, known before binding: `remotes/origin/<default>` past the git family's 255-byte ref, and
+    // more published commits than `common_paths` compares beside the head.
+    'a default branch the remote ref cannot carry' => [fn (Operation $o) => $o->update(['input' => [...$o->input, 'workspace' => [...$o->input['workspace'], 'default_branch' => str_repeat('b', 241)]]])],
+    'a publish history past the path-set limit' => [fn (Operation $o) => $o->update(['input' => [...$o->input, 'copy' => [...$o->input['copy'],
+        'published' => array_map(static fn (int $i): string => sprintf('%040x', $i), range(1, 5000))]]])],
     'no bundle action' => [fn () => syncEngineBus(array_values(array_diff(SyncEngineActions, ['git.bundle.ensure'])))],
     'no account read' => [fn () => syncEngineBus(array_values(array_diff(SyncEngineActions, ['account.read'])))],
     'a project name the executor refuses' => [fn (Operation $o) => $o->update(['input' => [...$o->input, 'copy' => [...$o->input['copy'], 'runtime' => ['project' => 'Team_A', 'name' => $o->input['copy']['runtime']['name']]]]])],
@@ -875,7 +987,7 @@ it('builds resends, the import and cleanup from the pinned intent after the Proj
     expect($bus->orders)->toHaveCount(2)->and($bus->orders[1]['operation'])->toBe($operation->id.':fetch');
 
     syncReceipt($copy->node_id, $bus->orders[1], ['status' => 'failed', 'code' => 'instance.branch_fetch_failed']);
-    expect(array_column($bus->orders, 'operation'))->toBe([$operation->id.':fetch', $operation->id.':fetch', $operation->id.':clear_after_failure-scratch', $operation->id.':clear_after_failure-staging', $operation->id.':clear_after_failure-guest']);
+    expect(array_column($bus->orders, 'operation'))->toBe([$operation->id.':fetch', $operation->id.':fetch', $operation->id.':clear_after_failure-scratch']);
     syncAnswer($bus, $copy->node_id, syncClearAnswers('clear_after_failure'));
     expect($operation->refresh()->status)->toBe(OperationStatus::Failed)->and($operation->lock_key)->toBeNull();
 });

@@ -99,7 +99,16 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
 
     private const string Imported = 'imported';
 
+    /** The bundled import's scratch, removed before the ref moves, as main cleared it right after the bundle. */
+    private const string Drop = 'drop';
+
+    /** The approved commit's ancestry, in a read of its own: a failure answers false, as main's `merge-base --is-ancestor` did. */
+    private const string Approved = 'approved';
+
     private const string Move = 'move';
+
+    /** Gateway: the move's own receipt settles whether another writer moved the ref. */
+    private const string Moved = 'moved';
 
     private const string Facts = 'facts';
 
@@ -135,6 +144,12 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
 
     private const int ReadBudgetMs = 10_000;
 
+    /** The longest ref the git family takes below `refs/` (`branch_name`), so `remotes/origin/<default>` must fit it. */
+    private const int RefBytes = 255;
+
+    /** The most revisions `common_paths` takes in `against`: the head and the published commits. */
+    private const int AgainstRevisions = 5000;
+
     private const string Commit = '/\A[0-9a-f]{40}([0-9a-f]{24})?\z/D';
 
     /** How long the Gateway keeps the admitted credential: the executor journal's replay window, and an hour more. */
@@ -162,6 +177,12 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             || $copy['source_mirror'] !== ($source instanceof Instance ? "/var/lib/orbit/instance-repositories/{$source->id}.git" : '')
             || $instance->project->source_access === ProjectSourceAccess::GhCli) {
             throw new EngineUnsupported('The sync runs on the engine only for the group\'s own copy with scoped repository access.');
+        }
+        // Inputs the primitives cannot carry go to Swamp whole, decided from the intent: a remote ref longer than the git family's ref,
+        // or more published commits than `common_paths` compares beside the head.
+        if (strlen('remotes/origin/'.ValidatedData::string(ValidatedData::object($intent['workspace'])['default_branch'])) > self::RefBytes
+            || count(ValidatedData::stringList($copy['published'] ?? [])) + 1 > self::AgainstRevisions) {
+            throw new EngineUnsupported('The sync\'s default branch or publish history does not fit the git primitives.');
         }
         if (! Cache::has(self::credentialKey($operation))) {
             $this->mint($operation, $instance->project->source_access);
@@ -254,12 +275,16 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             $step(self::Push, 'file.ensure', $copy, [self::Bundle, self::Gid, self::Guest], budget: 300_000),
             $step(self::Import, 'git.fetch', $copy, [self::Push], [self::ObjectsFeature], 300_000),
             $local(self::Imported, [self::Import]),
-            $step(self::Move, 'git.ref.ensure', $copy, [self::Imported]),
-            $step(self::Facts, 'git.history.read', $copy, [self::Move], [self::RefFeature]),
-            $step(self::KeptAfter, 'git.worktree.read', $copy, [self::Move], [self::RenamesFeature]),
+            // The import's scratch goes before the ref moves, as main cleared it right after the bundle, under the import's label.
+            ...self::clearing(self::Drop, [self::Imported], $step, $copy),
+            $step(self::Move, 'git.ref.ensure', $copy, [self::Drop.'-guest']),
+            $local(self::Moved, [self::Move]),
+            $step(self::Facts, 'git.history.read', $copy, [self::Moved], [self::RefFeature]),
+            $step(self::KeptAfter, 'git.worktree.read', $copy, [self::Moved], [self::RenamesFeature]),
             $local(self::Base, [self::Facts]),
+            new StepSpec(self::Approved, $node, 'git.history.read', $copy, [self::Base], budgetMs: 60_000, resendMs: 30_000, optional: true),
             $step(self::Paths, 'git.history.read', $copy, [self::Base], [self::PathsFeature]),
-            $local(self::Sync, [self::Paths, self::KeptAfter]),
+            $local(self::Sync, [self::Paths, self::KeptAfter, self::Approved]),
             ...self::clearing(self::Clear, [self::Sync], $step, $copy),
             // What a failed or cancelled fetch or import left goes too, as the Swamp cleanup job runs after either.
             ...self::clearing(self::ClearAfterFailure, [], $step, $copy, true),
@@ -268,9 +293,8 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
 
     /**
      * The scratch of one sync removed: the Node's bundle folder, the mirror's pin, a stopped mirror seed's staging and the copy's
-     * bundle folder, each read back by its primitive. After the sync the pin is read first, and a pin or a mirror that is not
-     * there is not unpinned. A failure step starts only from steps already done, so after a failure the four go at once and the
-     * pin is the one this run's reads and writes left: the head once the pin step wrote it, else the value read before.
+     * bundle folder, each read back by its primitive. The pin is always read first and unpinned from the value it holds, also after
+     * a failure, so a pin write that failed or never ran is never guessed. A failure step waits for the failure steps before it.
      *
      * @param  list<string>  $after
      * @return list<StepSpec>
@@ -278,44 +302,42 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
     private static function clearing(string $prefix, array $after, Closure $step, string $target, bool $onFailure = false): array
     {
         $name = static fn (string $name): string => "{$prefix}-{$name}";
-        if ($onFailure) {
-            return array_map(static fn (string $part): StepSpec => $step($name($part), $part === 'unpin' ? 'git.ref.ensure' : 'file.ensure', $target, [], onFailure: true),
-                ['scratch', 'unpin', 'staging', 'guest']);
-        }
 
         return [
-            $step($name('scratch'), 'file.ensure', $target, $after),
-            $step($name('pin-read'), 'git.history.read', $target, [$name('scratch')], [self::RefFeature]),
-            $step($name('unpin'), 'git.ref.ensure', $target, [$name('pin-read')]),
-            $step($name('staging'), 'file.ensure', $target, [$name('unpin')]),
-            $step($name('guest'), 'file.ensure', $target, [$name('staging')]),
+            $step($name('scratch'), 'file.ensure', $target, $after, onFailure: $onFailure),
+            $step($name('pin-read'), 'git.history.read', $target, [$name('scratch')], [self::RefFeature], onFailure: $onFailure),
+            $step($name('unpin'), 'git.ref.ensure', $target, [$name('pin-read')], onFailure: $onFailure),
+            $step($name('staging'), 'file.ensure', $target, [$name('unpin')], onFailure: $onFailure),
+            $step($name('guest'), 'file.ensure', $target, [$name('staging')], onFailure: $onFailure),
         ];
     }
 
-    /** The pin a failed run left in the mirror, from its own steps: null when it read none and wrote none. */
-    private static function leftPin(EngineRun $run): ?string
+    /** The cleanup chain a step belongs to, or null. */
+    private static function chain(string $step): ?string
     {
-        $read = $run->steps[self::PinRead] ?? null;
-        if ($read === null || $read->status !== 'done' || $read->output === 'not needed') {
-            return null;
+        foreach ([self::ClearAfterFailure, self::Clear, self::Drop] as $prefix) {
+            if (str_starts_with($step, $prefix.'-')) {
+                return $prefix;
+            }
         }
 
-        return ($run->steps[self::Pin] ?? null)?->status === 'done' ? self::head($run) : (is_string($pin = self::answers($run, self::PinRead)[0]) ? $pin : null);
+        return null;
     }
 
     public function needed(Operation $operation, string $step, EngineRun $run): bool
     {
-        if (in_array($step, self::ImportSteps, true)) {
-            return self::plan($run)['bundled'];
+        $chain = self::chain($step);
+        if ((in_array($step, self::ImportSteps, true) || $chain === self::Drop) && ! self::plan($run)['bundled']) {
+            return false;
+        }
+        if ($chain !== null && str_ends_with($step, '-unpin')) {
+            return self::answers($run, "{$chain}-pin-read")[0] !== null;
         }
         if ($step === self::Move) {
             return self::plan($run)['changed'];
         }
-        if ($step === self::ClearAfterFailure.'-unpin') {
-            return self::leftPin($run) !== null;
-        }
-        if ($step === self::Clear.'-unpin') {
-            return self::answers($run, self::Clear.'-pin-read')[0] !== null;
+        if ($step === self::Approved) {
+            return self::approvedHeld($run);
         }
 
         return true;
@@ -338,14 +360,12 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         $root = ['user' => 'root', 'group' => 'root', 'mode' => '0700'];
         $repository = static fn (array $queries): array => ['repository' => self::Workspace, 'at' => $agent, 'budget_ms' => self::ReadBudgetMs, 'queries' => $queries];
 
-        if (str_starts_with($step, self::ClearAfterFailure.'-') || str_starts_with($step, self::Clear.'-')) {
-            $prefix = str_starts_with($step, self::ClearAfterFailure.'-') ? self::ClearAfterFailure : self::Clear;
-
+        $prefix = self::chain($step);
+        if ($prefix !== null) {
             return match (substr($step, strlen($prefix) + 1)) {
                 'scratch' => ['state' => 'absent', 'path' => $scratch, 'recursive' => true],
                 'pin-read' => ['repository' => $mirror, 'budget_ms' => self::ReadBudgetMs, 'queries' => [['ref' => $pin]]],
-                'unpin' => ['repository' => $mirror, 'ref' => $pin, 'state' => 'absent',
-                    'expect' => $prefix === self::Clear ? self::answers($run, "{$prefix}-pin-read")[0] : self::leftPin($run)],
+                'unpin' => ['repository' => $mirror, 'ref' => $pin, 'state' => 'absent', 'expect' => self::answers($run, "{$prefix}-pin-read")[0]],
                 'staging' => ['state' => 'absent', 'path' => $mirror.'.seeding', 'recursive' => true],
                 'guest' => ['at' => $in, 'state' => 'absent', 'path' => $guest, 'recursive' => true],
                 default => throw new LogicException("Unknown sync step [{$step}]."),
@@ -358,7 +378,8 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             self::Fetch => ['mirror' => $mirror, 'repository' => ValidatedData::string($workspace['repository']),
                 'branch' => ValidatedData::string($workspace['default_branch']), 'protocol' => 'https',
                 'credential' => ['blob' => $this->credential($operation)], 'seed' => ValidatedData::string($copy['source_mirror'])],
-            self::ReadRef => $repository([['ref' => $reference], ['holds' => [$head]]]),
+            // A tag of the task branch's name makes `symbolic-ref --short HEAD` answer `heads/<branch>`, which main refused.
+            self::ReadRef => $repository([['ref' => $reference], ['holds' => [$head]], ['ref' => 'refs/tags/'.ValidatedData::string($workspace['branch'])]]),
             self::Kept, self::KeptAfter => ['worktree' => self::Workspace, 'at' => $agent, 'budget_ms' => self::ReadBudgetMs, 'renames' => true],
             self::ScratchAbsent => ['state' => 'absent', 'path' => $scratch, 'recursive' => true],
             self::Scratch => ['state' => 'directory', 'path' => $scratch, 'owner' => $root],
@@ -382,10 +403,10 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             self::Facts => $repository([['ref' => $reference], ['holds' => [ValidatedData::string($copy['start'])]],
                 ['count' => ['from' => $plan()['branch_commit'], 'to' => $head]], ['merge_base' => [$plan()['branch_commit'], $head]],
                 ...(($copy['approved'] ?? '') === '' ? [] : [['holds' => [ValidatedData::string($copy['approved'])]]])]),
+            self::Approved => $repository([['is_ancestor' => [ValidatedData::string($copy['approved']), $plan()['branch_commit']]]]),
             // The publish history rides in a blob, so no history outgrows the 4 KB order.
             self::Paths => $repository([['common_paths' => ['to' => $plan()['branch_commit'], 'base' => ValidatedData::string(self::answers($run, self::Facts)[3]),
-                'against' => ['blob' => ['content' => json_encode([$head, ...ValidatedData::stringList($copy['published'] ?? [])], JSON_THROW_ON_ERROR)]], 'names' => self::Names]],
-                ...(self::approvedHeld($run) ? [['is_ancestor' => [ValidatedData::string($copy['approved']), $plan()['branch_commit']]]] : [])]),
+                'against' => ['blob' => ['content' => json_encode([$head, ...ValidatedData::stringList($copy['published'] ?? [])], JSON_THROW_ON_ERROR)]], 'names' => self::Names]]]),
             default => throw new LogicException("Unknown sync step [{$step}]."),
         };
     }
@@ -405,6 +426,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             self::Head => json_encode(['commit' => self::head($run)], JSON_THROW_ON_ERROR),
             self::Plan => json_encode(self::planned($run, ValidatedData::string($workspace['branch'])), JSON_THROW_ON_ERROR),
             self::Imported => self::imported($run),
+            self::Moved => self::moved($run),
             self::Base => self::based($run),
             self::Sync => json_encode(self::evidenceOf($operation, $run, $workspace, $copy), JSON_THROW_ON_ERROR),
             default => throw new LogicException("Unknown sync step [{$step}]."),
@@ -437,7 +459,10 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             'file.ensure' => is_int($value) && $value >= 0,
             'git.history.read' => is_array($value) && is_array($value['answers'] ?? null) && array_is_list($value['answers']),
             'git.worktree.read' => is_array($value) && in_array($value['state'] ?? null, ['present', 'absent'], true),
-            'git.ref.ensure', 'git.fetch' => is_array($value) && array_key_exists('commit', $value) && is_int($value['changes'] ?? null),
+            // An unpin answers the ref absent; a pin or the move answers the commit it holds.
+            'git.ref.ensure' => is_array($value) && array_key_exists('commit', $value) && is_int($value['changes'] ?? null)
+                && (str_ends_with($step, '-unpin') ? $value['commit'] === null : self::commit($value['commit'])),
+            'git.fetch' => is_array($value) && array_key_exists('commit', $value) && is_int($value['changes'] ?? null),
             'git.bundle.ensure' => is_array($value) && is_string($value['sha256'] ?? null),
             'account.read' => is_array($value) && is_string($value['state'] ?? null),
             default => false,
@@ -447,7 +472,8 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
     /** The Swamp step a failed engine step stands for, so a failure names the step the Swamp run would. */
     public static function label(string $step): string
     {
-        return str_starts_with($step, self::Clear) ? 'Discard the base scratch' : 'Bring in the base';
+        return in_array(self::chain($step), [self::Clear, self::ClearAfterFailure], true) || in_array($step, [self::Clear, self::ClearAfterFailure], true)
+            ? 'Discard the base scratch' : 'Bring in the base';
     }
 
     /** The fetch receipt's mirror head; an origin without the default branch refuses, as the import did. */
@@ -458,7 +484,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             throw new LogicException('The fetch answered no mirror head.');
         }
 
-        return $output['commit'] ?? throw new EngineStepRefusal('tasks.default_branch_missing', 'The origin has no default branch.');
+        return $output['commit'] ?? throw new EngineStepRefusal('tasks.default_branch_missing', 'the origin has no default branch', publicDetail: true);
     }
 
     /** @return array<string, mixed> */
@@ -479,7 +505,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
 
     private static function failed(string $detail): EngineStepRefusal
     {
-        return new EngineStepRefusal(self::Failed, $detail);
+        return new EngineStepRefusal(self::Failed, $detail, publicDetail: true);
     }
 
     /**
@@ -498,7 +524,10 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         if (($kept['branch'] ?? null) !== $branch || ! self::commit($kept['head'] ?? null)) {
             throw self::failed('the workspace holds '.(is_string($kept['branch'] ?? null) ? $kept['branch'] : ''));
         }
-        [$origin, $held] = self::answers($run, self::ReadRef);
+        [$origin, $held, $tag] = self::answers($run, self::ReadRef);
+        if ($tag !== null) {
+            throw self::failed("the workspace holds heads/{$branch}");
+        }
 
         return ['origin' => is_string($origin) ? $origin : null, 'branch_commit' => ValidatedData::string($kept['head']), 'branch' => $branch, 'heads' => $kept['heads'] ?? null,
             'bundled' => $origin !== $head && $held === [], 'changed' => $origin !== $head];
@@ -531,14 +560,13 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
     private static function based(EngineRun $run): string
     {
         $head = self::head($run);
-        $plan = self::plan($run);
-        $moved = self::output($run, self::Move);
-        if ($plan['changed'] && ($moved['changes'] ?? null) === 0 && $plan['origin'] !== $head) {
-            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'update-ref: another writer moved the remote ref');
-        }
         $answers = self::answers($run, self::Facts);
+        // As main's `rev-parse --verify`: a ref that names nothing fails the import, another value is the mismatch.
+        if ($answers[0] === null) {
+            throw self::failed('git rev-parse: the remote ref is gone');
+        }
         if ($answers[0] !== $head) {
-            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'the remote ref does not hold the head');
+            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'the remote ref does not hold the head', publicDetail: true);
         }
         if ($answers[1] === []) {
             throw self::failed('git cat-file: the copy lacks its start');
@@ -548,6 +576,21 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         }
 
         return 'based';
+    }
+
+    /**
+     * The move's own receipt settles it: 0 changes on its first send although the ref held another value at the read means another
+     * writer put the head there. A resend that finds the ref at the head found this move's own write, whose `done` was lost.
+     */
+    private static function moved(EngineRun $run): string
+    {
+        $plan = self::plan($run);
+        $move = $run->steps[self::Move] ?? null;
+        if ($move !== null && $plan['changed'] && $move->output !== 'not needed' && (self::output($run, self::Move)['changes'] ?? null) === 0 && $move->sends <= 1) {
+            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'update-ref: another writer moved the remote ref', publicDetail: true);
+        }
+
+        return 'moved';
     }
 
     /** Whether the approved commit is held, from the facts read; only then is its ancestry asked, and any other answer is false. */
@@ -577,7 +620,10 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         $facts = self::answers($run, self::Facts);
         $paths = self::answers($run, self::Paths);
         $common = ValidatedData::object($paths[0]);
-        $approved = ($copy['approved'] ?? '') === '' ? null : (self::approvedHeld($run) && ($paths[1] ?? null) === true);
+        // Any answer but true from the ancestry read, a failure included, is false (N3).
+        $approvedStep = $run->steps[self::Approved] ?? null;
+        $approved = ($copy['approved'] ?? '') === '' ? null
+            : (self::approvedHeld($run) && $approvedStep?->status === 'done' && self::answers($run, self::Approved) === [true]);
         $count = static fn (mixed $list): int => ValidatedData::integer(ValidatedData::object($list)['count'] ?? null);
         $stashes = $after['stashes'] ?? null;
         $work = ['head' => $plan['branch_commit'], 'default_commit' => $head, 'empty' => $common['base_count'] === 0,
