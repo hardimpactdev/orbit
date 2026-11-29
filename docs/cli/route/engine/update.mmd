@@ -1,6 +1,6 @@
 sequenceDiagram
-  %% route.update on the Gateway engine: a `--domain` change of a private Route in route/update.mmd (workflow operation-route-update), built from route.create's primitives and route/engine/destroy.mmd's withdrawal and sibling check. Design for ADR 0267 and ADR 0271; RouteUpdateEngineFlow implements it; its admission captures the guarded DNS input's rendered-from digests (`route_update.dns_guards`). Step names describe effects; the implementation settles action names unless an existing action is named.
-  %% Existing actions: `tls.ensure_csr`, `route.publish_site`, `dns.publish_records` (docs/reference/gateway-engine.md#routecreate). From route/engine/destroy.mmd: `route.withdraw_site`, sent over the lasting Caddyfile, and the guarded input of `dns.publish_records` (`dns.guarded_records`).
+  %% route.update on the Gateway engine: a `--domain` change of a private Route in route/update.mmd (workflow operation-route-update), as host catalogue primitives composed in the Gateway (RouteUpdateEngineFlow over route/engine/create.mmd's site parts, RouteEngineFlow and RouteHostSteps). ADR 0271, Routes rewrite PR D (ORB-6356). Its admission captures the DNS files' rendered-from digests (`route_update.dns_guards`).
+  %% Primitives the flow sends, and no other action: `tls.ensure_csr`, `account.read`, `file.read`, `file.ensure`, `ca.trust.ensure`, `config.apply` (fixed validators: caddy, dnsmasq, php-fpm), `systemd.unit.ensure`, `http.probe` (docs/reference/executor.md#the-catalogue). No action that predates the rule (docs/reference/executor-actions-predating.txt).
   %% status: draft
   %% command: route:update
   %% kind: route.update
@@ -25,33 +25,45 @@ sequenceDiagram
     %%> The engine admits nothing here; no run, no Node order
   else Node work needed
     Note over GW: Hold the Route Nodes
-    %%> Admission holds the serving Nodes, as route/update.mmd; the engine start refuses `route.publication_held` in its bind transaction while any other open Route write writes one of its serving, edge, retired or VPN Nodes, and such a write is refused while this update is open
+    %%> Admission holds every Node the plan reads or writes: each phase's site Nodes, the leaf, retired and VPN Nodes (RoutePublicationHolds); the engine start refuses `route.publication_held` in its bind transaction while any other open Route write writes one of its serving, edge, retired or VPN Nodes, and such a write is refused while this update is open
     alt the engine admits the whole Operation
       %%> Admission, one decision per Operation (EngineKinds::routes):
       %%> - `route.update` is in `ORBIT_ENGINE_KINDS`
-      %%> - every Node a step touches reports its action in `$KV.NODES`: `tls.ensure_csr`, `route.publish_site` and the site withdrawal on each Route Node, `dns.publish_records` on each VPN Node
-      %%> - each VPN Node also lists the guarded DNS input in its reported `features` (as `instance.t3_pairing` is listed); the existing decoder refuses unknown fields, so without the feature the whole update stays on Swamp and never fails after a step acted
+      %%> - every Node a step touches reports that step's primitive in `$KV.NODES`; RouteEngineFlow::admitNodes also asks every Node with work, each site, leaf, retired and VPN Node, for the whole `host` family (`account.read`, `config.apply`, `file.read`, `file.ensure`, `dotenv.ensure`, `systemd.unit.ensure`, `ca.trust.ensure`) and `http.probe`, and each leaf Node for `tls.csr_input`
+      %%> - a plan with Caddy access rows in either phase goes to Swamp at admission
+      %%> - production never moves (RouteEngineFlow::admitNodes, shared with route.create): a site, leaf or retired Node that is not an app-dev Node, a DNS Node without the vpn role, a target Instance outside development, or an intent with a production placement or `production_control` keeps the whole Operation on Swamp
+      %%> - a VPN Node without captured DNS digests (`route_update.dns_guards`: the records' and the catalog's rendered bytes) keeps the whole update on Swamp
       %%> - eligible plan: `--domain` on a private Route with no URL write; `APP_URL` lines, `--publication`, a public Route's domain change (Ingress edge, ufw 80/443), LAN rules, a whole `env_files` write (a private production domain) and any other URL write throw `EngineUnsupported`
       Note over GW: Bind steps, take the lock<br/>commit, publish the start
       %%> - the step rows and the Operation lock commit in one transaction before the start event; an Operation never moves between engines after this
+      %%> - the bind's Route write check reads each other write's Nodes from `operations.write_nodes` and filters kind and state in SQL, so it reads no Operation input while it holds the write lock (ORB-6343)
       GW-->>CLI: 202 Accepted<br/>task ID
       Note over EN: Check the Route Nodes<br/>Gateway step · current
       %%> Under the Node hold and outside any transaction: the stored Caddyfiles still equal what the catalog renders now, else `route.publication_stale` before any order; every other step waits for it
+      EN->>N: Check accounts, trust<br/>account.read · file.read
+      %%> route/engine/create.mmd's checks for each phase, `site-node-…` for the publication and `lasting-node-…` for the lasting file, before the first request: an account NSS does not resolve, or a trust anchor holding another root (`route.trust_rotation`), refuses before anything changed
       EN->>N: Make the key and CSR<br/>tls.ensure_csr · csr-i
       %%> The key is made once and never leaves the Node; a resend answers a request for the same key
       N-->>EN: CSR<br/>output
       Note over EN: Sign the CSR<br/>Gateway step · sign-i
       %%> `operation:direct:certificate-sign`; the Orbit CA key stays in the Gateway; a pending cancel refuses
-      EN->>N: Publish the new site<br/>route.publish_site · site-node
-      %%> Leaf, Caddy site, PHP-FPM pool and the admitted `APP_URL` lines, as route.create; the Caddyfile is validated before the move, and Caddy reloads on every publication, also on a replay, so a crash after the move still makes it live
+      EN->>N: Install leaves, trust<br/>host steps · site-node-part
+      %%> route/engine/create.mmd's site parts for the publish phase, with the phase's early leaves only: links, pools (config.apply `pool-install`, units running with systemd.unit.ensure, config.apply `pool-reload`), certificate, `current` link, the account's key and certificate copies, and the root's trust (ca.trust.ensure)
+      EN->>N: Read the Caddyfile<br/>file.read · site-node-read-caddy
+      %%> Digest, type, owner and mode, never content; a link in its place is removed first without following it (file.ensure absent, run only when the read found a link)
+      EN->>N: Apply old and new site<br/>config.apply · site-node-caddy
+      %%> The whole Caddyfile serving both names, guarded by the read's digest under the publication lock, `caddy validate`, then Caddy reloads on every run; its recovery folder is `config-recovery/caddy`, which every Caddyfile write of the host family uses (RouteHostSteps::caddy): the lasting file and the withdrawal reload too
       N-->>EN: Files placed<br/>applied
       EN->>N: Probe the new site<br/>Gateway step · SNI new domain
       %%> TLS handshake over the WireGuard address, trusting only the Orbit root, as route.create's probe
       opt domain outside the TLD
-        EN->>V: Move the DNS answers<br/>dns.publish_records · dns-i
-        %%> Records and catalog with the new name and without the old one; the guarded input carries, per file, the digest the Gateway rendered from and the digest of the desired bytes
-        %%> Per file: live equals desired (this step already wrote it, also one half of a pair) is kept; live equals the rendered-from digest is replaced; anything else refuses `owned_revision_conflict` and writes nothing; then `dnsmasq --test` and the restart run every time
-        V-->>EN: Files and restart<br/>applied · digests
+        EN->>V: Read records and catalog<br/>file.read · dnsread-i-file
+        %%> route.destroy's withdrawal composition (RouteWithdrawalSteps over a DNS-only RouteWithdrawal), with route.update's guard: both files read, digest and type, never content
+        Note over EN: Guard both DNS files<br/>Gateway step · dnsguard-i
+        %%> RouteWithdrawalSteps::dnsGuard, before either file changes: each must be a link, or a plain file holding the admitted state (the rendered bytes, or the catalog in Swamp's serialization of the render or the canonical one) or the desired state (the rendered bytes, or the catalog in its canonical bytes, which is kept as it is); anything else, at either path, refuses `owned_revision_conflict` and leaves both
+        EN->>V: Move the DNS answers<br/>config.apply · dns-i
+        %%> A link the read found is removed first, never followed (file.ensure absent · dnsunlink-i-file); then both files under the DNS lock, each guarded by its read's digest, `dnsmasq --test`, and dnsmasq and the private DNS listener restart on every run; a failed check or restart puts back the files config.apply replaced, but not a link removed before it
+        V-->>EN: Files and restart<br/>applied
       end
       Note over EN: Record the cutover<br/>replacement authoritative
       %%> A Gateway step after the probe and, when present, the DNS move: from here the replacement is authoritative and the old Route `retiring`
@@ -59,16 +71,20 @@ sequenceDiagram
         Note over EN: Wait the DNS grace<br/>31 s: TTL 30 s + 1 s
         %%> A timed Gateway step from the stored DNS receipt (`done_ms`): until it ends the step waits as `waiting` without a worker, and a NATS schedule at its end runs it again; a resend or a retry never shortens it; the old site serves until it ends
       end
-      EN->>N: Write the lasting site<br/>route.publish_site · final-node
-      %%> The Caddyfile without the old name and the late leaves, validated before the move and read back; no `APP_URL`
+      EN->>N: Write the lasting site<br/>host primitives · final-node-part
+      %%> The same site parts for the retire phase, after the `lasting-node-…` checks: the late leaves and the trust, then the Caddyfile without the old name read and applied under its digest; no `APP_URL`
       N-->>EN: Files placed<br/>applied
-      opt a lasting site is replaced
-        EN->>N: Withdraw the old site<br/>route family · withdraw-node
-        %%> The primitive of route/engine/destroy.mmd with the old domain's captured states; it never touches the new site; Caddy reloads on every run
+      opt the old name's leaves leave a Node
+        EN->>N: Reload the lasting site<br/>config.apply · withdraw-node-caddy
+        %%> The lasting Caddyfile is both the guard and the desired bytes, so nothing is written and Caddy reloads; a sibling Route that changed it since refuses `owned_revision_conflict`
+        EN->>N: Remove old leaves<br/>file.ensure · leaf-i
+        %%> Each old leaf's folder and the account's copy in the home the `lasting` check read, removed whole once Caddy no longer serves them; it never touches the new site
+        EN->>N: Read Caddy, old name gone<br/>http.probe · check
+        %%> Caddy's admin API on 127.0.0.1:2019 lacks the old name, read again for 5 s at most
         N-->>EN: Old site absent<br/>read back
-        EN->>N: Probe a sibling Route<br/>TLS over WireGuard
-        %%> The sibling check of route/engine/destroy.mmd on each Node that served the old site, after its withdrawal: another Route on that Node still answers; skipped only for a Node that serves no other Route
       end
+      EN->>N: Probe a sibling Route<br/>Gateway step · sibling-node
+      %%> On each retired Node, after its withdrawal, or after its lasting Caddyfile when no old leaf leaves it: a TLS handshake with another site the Node serves, of any Route kind, by its WireGuard address; a Node that serves no other site passes, one without an address fails
       opt the receipt is lost
         EN->>N: Resend the same step<br/>fresh nonce · same step ID
         %%> When:
@@ -77,7 +93,8 @@ sequenceDiagram
         %%> On the Node:
         %%> - the journal holds `done` for this Operation step, action and target: the executor answers the stored result with `repeat: true` and does not act again
         %%> - an order still `open` replays under the target lock first; an order that expired before the lock did nothing (`executor.order_expired`), and the step is sent again
-        %%> - a replayed site or withdrawal step reloads Caddy again and a replayed DNS step restarts dnsmasq again, so files placed before a crash always become live
+        %%> - a replayed config.apply step reloads Caddy again, a replayed DNS step restarts dnsmasq again, so files placed before a crash always become live; a step's input is built from the plan and recorded reads alone, so a resend carries the same bytes
+        %%> - an order replay is the same Operation's step with the same recovery folder: config.apply first undoes an apply that stopped mid-run, from the restore point it recorded before its first write
         N-->>EN: Stored result<br/>repeat: true
       end
       alt every step verified
@@ -86,22 +103,23 @@ sequenceDiagram
       else failure before the cutover
         EN--xGW: Failed step<br/>error_code · redacted detail
         Note over GW: Old Route authoritative<br/>replacement failed
-        %%> Gateway authority: the old Route stays authoritative and the replacement is `failed`
+        %%> Gateway authority: the old Route stays authoritative and the replacement is `failed`; each step keeps main's chart label and code (NativeRouteUpdateProjection), a guard refusal included
         %%> What resolvers serve, per VPN Node; finished steps stay, no rollback:
         %%> - a Node whose DNS step succeeded answers the new name and no longer the old one
         %%> - a Node whose DNS step never reached it is untouched and still answers the old name
-        %%> - a Node whose `dns.publish_records` apply failed gets no promised answer: after `dns.restart_failed` its new files are already installed and not restored, so it may answer the new name or not answer at all
+        %%> - a Node whose DNS config.apply failed its check or restart has the files it replaced back (config.apply restores and reloads them); a records or catalog link removed before it is not in that restore point and stays removed
+        %%> - an apply that stopped mid-run is undone when the same order replays (same Operation, same recovery folder `recovery/operation-<id>/dns-<i>`); a forward retry is a new Operation with a new folder, which undoes nothing; its `dnsguard-i` must pass first, so if a rollback left the records or the catalog path absent, the guard refuses `owned_revision_conflict` before any config.apply and a retry cannot repair that absence
         %%> Only a successful forward retry brings every VPN Node to the new records
       else failure after the cutover
         EN--xGW: Failed step<br/>error_code · redacted detail
         Note over GW: Replacement authoritative<br/>old Route retiring
         %%> A failure in the grace, the lasting site, the old site's withdrawal or the sibling check; the cutover step's `done` row is its acknowledgement, so every later failure is post-cutover and never demotes the replacement
       end
-      %%> Retry is forward only: the same request resumes; before the cutover it publishes the replacement again (a made key is reused, files repeat with `applied: 0`), after it only the grace remainder, the lasting site, the withdrawal and the sibling check run, from the stored plan of the Operation that committed the cutover
+      %%> Retry is forward only: the same request resumes; before the cutover it publishes the replacement again (a made key is reused, files repeat with `applied: 0`), after it only the `lasting` checks, the grace remainder, the lasting site, the withdrawal and the sibling check run, from the stored plan of the Operation that committed the cutover
       %%> One chain, one engine: a retry of a Swamp-started update stays on Swamp; a Swamp start of an engine-started chain refuses `route.update_engine_chain`
     else the engine does not admit it
       Note over GW: Start the Swamp run<br/>operation-route-update
-      %%> The kind is not enabled, a Node lacks an action or the DNS feature, `$KV.NODES` is unreadable, or the flow throws `EngineUnsupported`: the whole Operation runs route/update.mmd; it never splits across engines
+      %%> The kind is not enabled, a Node lacks a primitive or feature, the production gate refuses, `$KV.NODES` is unreadable, or the flow throws `EngineUnsupported`: the whole Operation runs route/update.mmd; it never splits across engines
     end
     loop every 2 s until terminal
       CLI->>GW: operation:show TASK

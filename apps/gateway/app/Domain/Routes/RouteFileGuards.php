@@ -23,13 +23,16 @@ final readonly class RouteFileGuards
      * With `$after`, the sites the Nodes serve once the write is done, each Node also records the PHP versions its shared pools
      * keep (`php_versions_after`), so a withdrawal can tell a version that disappears from one it leaves untouched.
      *
+     * With `$before`, the sites the Nodes serve now, which a removal that renders its withdrawn Routes' sites in passes.
+     *
      * @param  list<int>  $nodes
      * @param  Collection<int, DevelopmentSite>|null  $after
+     * @param  Collection<int, DevelopmentSite>|null  $before
      * @return array<int, array<string, string>>
      */
-    public function capture(array $nodes, ?Collection $after = null): array
+    public function capture(array $nodes, ?Collection $after = null, ?Collection $before = null): array
     {
-        $sites = $this->sites->all();
+        $sites = $before ?? $this->sites->all();
         $guards = [];
         foreach (array_values(array_unique($nodes)) as $id) {
             $node = Node::query()->find($id);
@@ -112,6 +115,15 @@ final readonly class RouteFileGuards
      */
     public static function catalogDigest(string $catalog): string
     {
+        return hash('sha256', self::canonicalCatalog($catalog));
+    }
+
+    /**
+     * A catalog's canonical bytes, as [catalogDigest] hashes them and Swamp's writers (`orbit_route_withdraw.canonical_catalog`,
+     * `canonicalCatalog`) now write every catalog.
+     */
+    public static function canonicalCatalog(string $catalog): string
+    {
         $canonical = static function (mixed $value) use (&$canonical): mixed {
             if ($value instanceof \stdClass) {
                 $fields = get_object_vars($value);
@@ -123,8 +135,8 @@ final readonly class RouteFileGuards
             return is_array($value) ? ($value === [] ? new \stdClass : array_map($canonical, $value)) : $value;
         };
 
-        return hash('sha256', json_encode($canonical(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR)),
-            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n");
+        return json_encode($canonical(json_decode($catalog, false, 512, JSON_THROW_ON_ERROR)),
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR)."\n";
     }
 
     /**

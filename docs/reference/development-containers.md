@@ -295,7 +295,7 @@ A Linux Node then reads `/health` on the address its unit listens on: `--host=<a
 
 A Mac reads `/health` on 127.0.0.1 with proxies and redirects disabled. A valid Mac response has HTTP status 200, `server: conn-server` and a version string with at least one non-whitespace character. Before any change, including in a dry run, the running server must report its version so a rollback can check it. Linux also requires HTTP 200, `server: conn-server` and a version in this check. Any other answer, or none, fails the Node with `conn_server.health_unreachable`, and nothing is installed or restarted.
 
-A Linux Node makes the `releases` folder beside `current` when it does not exist yet, as on a Node set up before this rollout; a failure to make it is `conn_server.step_failed`. It unpacks the tarball into a new `releases/<X>-<run>` folder, which `mkdir` without `-p` refuses when it exists (`conn_server.backup_exists`), moves `current` to it with one rename, restarts the unit and checks `/health` in the same way. Any failure from the relink until `/health` answers points `current` back and restarts again.
+A Linux Node makes the `releases` folder beside `current` when it does not exist yet, as on a Node set up before this rollout; a failure to make it is `conn_server.step_failed`. It unpacks the tarball into a new `releases/<X>-<run>` folder, which `mkdir` without `-p` refuses when it exists (`conn_server.backup_exists`). Root owns the release, not the service user, because the Node agent runs only a [root-owned `conn-server`](/reference/executor#the-conn-server-primitives). The Node then moves `current` to it with one rename, restarts the unit and checks `/health` in the same way. Any failure from the relink until `/health` answers points `current` back and restarts again.
 
 `orbit.conn.server_rollout_notice` configures notices for a restart or withdrawal. `ORBIT_CONN_SERVER_ROLLOUT_NOTICE_URL` gets a JSON POST of `node_id`, `version`, and `event`. A restart sends `conn_server.restart` and the replacement version; withdrawal sends `conn_server.withdrawal` and the verified running version. `ORBIT_CONN_SERVER_ROLLOUT_NOTICE_COMMAND` runs on the Swamp worker with the Node ID and version appended to its arguments, followed by `conn_server.withdrawal` for a withdrawal only. With neither set, no notice is sent. A failed notice fails the Node with `conn_server.notice_failed` before anything changes. Orbit keeps the URL, command, and their output out of the logs.
 
@@ -335,7 +335,7 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 ### Turn model and effort
 
-Swamp passes the resolved `model` and `effort` ([Copy turn agents](/reference/tasks#copy-turn-agents)) on each turn request.
+Swamp passes the resolved `model` and `effort` ([Copy turn agents](/reference/tasks#copy-turn-agents)) on each turn request. Before checkout or launch, `task-copy-turn.yml` verifies the provider instance's driver in `settings.json` (`tasks.copy_turn_model_unverified` if unreadable or unknown). Claude and Codex check `model-manifest.json` (plus the Codex probe for uncatalogued Codex models). Because `agy` discovers models dynamically at runtime and T3's static cached `model-manifest.json` omits newer models such as `gemini-4-neon` and `gemini-4-hydrogen`, Antigravity validates the model and effort directly against Orbit's admitted Antigravity model map (`InstanceContainer::AntigravityModels`), failing unoffered models or efforts with `tasks.copy_turn_model_unoffered`.
 
 ## Lifecycle
 

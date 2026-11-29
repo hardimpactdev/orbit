@@ -1,0 +1,14 @@
+{
+  "writer": "swamp/ansible/module_utils/orbit_route_withdraw.py merge_dns (and mergeDns): the catalog as the Gateway's canonical render",
+  "before": {
+    "records": "# Managed by Orbit.\nhost-record=other.example,10.44.0.8\nhost-record=shop.example,10.44.0.7\n",
+    "catalog": "{\"records\":{\"shop.example\":\"10.44.0.7\"}}\n"
+  },
+  "after": {
+    "records": "# Managed by Orbit.\nhost-record=other.example,10.44.0.8\n",
+    "catalog": "{\"records\":{}}\n"
+  },
+  "live_before": "{\"requesters\":{\"10.44.0.9\":\"app-dev\"},\"records\":{\"other.example\":\"10.44.0.8\",\"caf\\u00e9.example\":\"10.44.0.6\",\"shop.example\":\"10.44.0.7\"},\"suffixes\":[],\"overrides\":[]}\n",
+  "gateway_render": "{\"requesters\":{\"10.44.0.9\":\"app-dev\"},\"records\":{\"other.example\":\"10.44.0.8\",\"caf\\u00e9.example\":\"10.44.0.6\"},\"suffixes\":[],\"overrides\":[]}\n",
+  "written": "{\"overrides\":{},\"records\":{\"café.example\":\"10.44.0.6\",\"other.example\":\"10.44.0.8\"},\"requesters\":{\"10.44.0.9\":\"app-dev\"},\"suffixes\":{}}\n"
+}

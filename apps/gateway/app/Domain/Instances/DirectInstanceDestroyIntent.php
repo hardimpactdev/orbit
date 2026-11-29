@@ -73,6 +73,9 @@ final readonly class DirectInstanceDestroyIntent
         // The engine places whole files, so it needs each Node's whole after-state and the digests of what it replaces.
         $engine = $previousRoutes !== [] && RouteFileGuards::wanted(InstanceDestroyEngineFlow::Kind)
             ? ['route_engine' => $withdrawal = app(RouteFileGuards::class)->withdrawal((array) $captured['renders'], $beforeSites),
+                // The digests of the files it replaces, as engine route.destroy's composition guards its reads and writes with them.
+                'route_guards' => app(RouteFileGuards::class)->capture(array_keys($withdrawal),
+                    $beforeSites->reject(static fn (DevelopmentSite $site): bool => $attached->contains('domain', $site->domain))->values(), $beforeSites),
                 // Every Node whose whole files the engine replaces, the DNS Nodes too, is held from admission to the withdrawal's end.
                 'route_engine_hold' => ['publications' => array_map(static fn (int $node): array => ['node_id' => $node, 'serves_routes' => true], array_keys($withdrawal))]] : [];
 

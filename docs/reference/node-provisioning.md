@@ -265,8 +265,8 @@ Conflicting roles cannot share a Node (`validation.failed` on `node:role:add`, `
 | `ingress` | `gateway`, `app-dev`, `database` |
 | `vpn` | `database`, `ci-runner` |
 | `app-dev` | `gateway`, `ingress`, `app-prod` |
-| `app-prod` | `gateway`, `app-dev`, `database` |
-| `database` | `gateway`, `vpn`, `ingress`, `app-prod` |
+| `app-prod` | `gateway`, `app-dev` |
+| `database` | `gateway`, `vpn`, `ingress` |
 | `analytics` | `gateway` |
 | `ci-runner` | `gateway`, `vpn` |
 

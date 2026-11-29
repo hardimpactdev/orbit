@@ -393,6 +393,21 @@ describe('the write-through', function (): void {
         threadsCall($this->phone, 'GET', 'threads?project='.$this->project->id)->assertOk()->assertJsonPath('data.*.thread_id', ['instance-thread']);
     });
 
+    it('lets a Node record and list threads of its own server without an edge to itself, and still refuses a Node without access', function (): void {
+        $agent = Node::withoutEvents(fn (): Node => Node::query()->create(['name' => 'agent', 'status' => 'active', 'platform' => 'linux',
+            'public_ssh_host' => '10.44.0.17', 'wireguard_ip' => '10.44.0.17', 'user' => 'orbit']));
+        $agent->accessibleNodes()->attach($this->beast->id);
+        ConnEnvironment::query()->create(['environment_id' => 'env-agent', 'label' => 'agent', 'url' => 'http://10.44.0.17:3773', 'node_id' => $agent->id,
+            'admin_session' => 'agent', 'admin_session_expires_at' => now()->addDays(20), 'registered_at' => now()]);
+
+        threadsCall($agent, 'POST', 'environments/env-agent/threads', ['thread_id' => 'own', 'title' => 'Own thread'])->assertCreated();
+        threadsCall($agent, 'GET', 'threads')->assertOk()->assertJsonPath('data.*.thread_id', ['own']);
+        threadsCall($this->phone, 'POST', 'environments/env-agent/threads', ['thread_id' => 'x', 'title' => 'x'])->assertForbidden()
+            ->assertJsonPath('error.code', 'node_access.required');
+        threadsCall($this->phone, 'GET', 'threads')->assertOk()->assertJsonPath('data', []);
+        expect(ConnThread::hostQuery()->pluck('thread_id')->all())->toBe(['own']);
+    });
+
     it('records the thread of a task copy turn through the plug-in point, but not while Conn is off', function (): void {
         $tool = indexedClone($this->beast, $this->project, 'clone', 'http://10.44.0.7:3840');
         $contribution = collect(app()->tagged(InstanceThreadContribution::class))->first(fn ($c): bool => $c instanceof ConnThreadIndex);

@@ -1,19 +1,23 @@
 //! Host-resource primitives of the executor (ADR 0271 N3; docs/reference/executor.md#primitives). Each acts on one resource
 //! that any Linux host can have, and the Gateway sends every path, name, owner, mode, lock, unit and digest.
 //!
-//! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence.
+//! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence, on the Node or inside one Incus instance on it.
+//! - [`line_ensure`] (`file.line.ensure`): one line or one marked block of lines in one file, present or absent.
 //! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, read only.
 //! - [`session_issue`], [`project_ensure`], [`pairing_issue`] (`conn.session.issue`, `conn.project.ensure`,
 //!   `conn.pairing.issue`): one session, one project and one pairing link of a Conn Server.
-//! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS.
+//! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS, or
+//!   from the account files of one Incus instance on it.
 //! - [`account_ensure`] (`account.ensure`): one local user account and its primary group, or their absence.
 //! - [`dotenv_ensure`] (`dotenv.ensure`): keys of one dotenv file.
+//! - [`json_ensure`] (`json.ensure`): keys of one JSON file, each present with a value or absent.
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
 //! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped.
+//! - [`unit_read`] (`systemd.unit.read`): the load, active and boot state of one unit and its run's `InvocationID`, read only.
 //! - [`unit_restart`] (`systemd.unit.restart`) and [`unit_signal`] (`systemd.unit.signal`): one run of one unit, restarted
-//!   or signalled at most once per order.
+//!   or signalled at most once per order; a parity restart once per order with its journaled note.
 //! - [`config_apply`] (`config.apply`): one set of configuration files that share a lock, validated by a fixed validator,
 //!   loaded by a reload or restart, and put back on failure.
 //! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation.
@@ -24,25 +28,37 @@
 mod account;
 mod account_ensure;
 mod acl;
+mod at;
 mod conn;
 mod config;
 mod dotenv;
 mod file;
 mod fs;
 mod hostname;
+mod json;
+mod line;
 mod lock;
 mod probe;
 mod read;
 mod trust;
 mod unit;
 mod unit_once;
+mod unit_parity;
 
 #[cfg(test)]
 mod conn_tests;
 #[cfg(test)]
+mod line_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod account_tests;
+#[cfg(test)]
+mod at_tests;
+#[cfg(test)]
+mod unit_tests;
+#[cfg(test)]
+mod unit_parity_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -54,17 +70,20 @@ use serde::Deserialize;
 
 pub use account::{account_read, Account};
 pub use account_ensure::account_ensure;
-pub use acl::{acl_ensure, Acl};
+pub use acl::{acl_ensure, Acl, Reason, Skipped};
 pub use conn::{pairing_issue, project_ensure, session_issue, IssuedPairing, IssuedSession};
 pub use config::config_apply;
 pub use dotenv::dotenv_ensure;
 pub use file::file_ensure;
 pub use hostname::hostname_ensure;
+pub use json::json_ensure;
+pub use line::line_ensure;
 pub use probe::probe;
 pub use read::{file_read, Read};
 pub use trust::trust_ensure;
-pub use unit::unit_ensure;
+pub use unit::{unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
+pub use unit_parity::{unit_read, Attempt};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
@@ -126,6 +145,19 @@ pub trait System {
     /// The command's standard error when it fails or cannot start.
     fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String>;
 
+    /// Runs a command as [`System::run`] does, in the executor's own environment, with a time limit in milliseconds, and
+    /// returns how `timeout` exited, so a caller tells a timeout from an answer by the exit status alone. A zero limit is the
+    /// caller's to refuse: `timeout 0` would wait forever.
+    ///
+    /// # Errors
+    ///
+    /// A message when the command cannot start.
+    fn run_for(&self, limit: Duration, argv: &[String]) -> Result<Exit, String> {
+        let millis = limit.as_millis();
+        let output = Command::new(TIMEOUT).arg(format!("{}.{:03}", millis / 1000, millis % 1000)).args(argv).output().map_err(|error| error.to_string())?;
+        Ok(Exit { code: output.status.code(), stdout: output.stdout, stderr: output.stderr })
+    }
+
     /// Runs a command with a time limit, an empty environment and `stdin` on its standard input, and returns how it exited.
     ///
     /// # Errors
@@ -173,6 +205,31 @@ pub trait System {
     fn group(&self, name: &str) -> Result<u32, String> {
         let line = self.run(10, &strings(&["/usr/bin/getent", "group", name]))?;
         line.trim().split(':').nth(2).and_then(|gid| gid.parse().ok()).ok_or_else(|| format!("no group {name}"))
+    }
+
+    /// The uid, gid and permission bits of a path, without following a final link.
+    ///
+    /// # Errors
+    ///
+    /// The system error.
+    fn owner_of(&self, path: &Path) -> Result<(u32, u32, u32), String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        Ok((meta.uid(), meta.gid(), meta.mode() & 0o7777))
+    }
+
+    /// Every group id a user is in: its primary group and each supplementary group.
+    ///
+    /// # Errors
+    ///
+    /// A message when the user does not exist.
+    fn groups(&self, name: &str) -> Result<Vec<u32>, String> {
+        let line = self.run(10, &strings(&["/usr/bin/getent", "passwd", name]))?;
+        let primary = line.trim().split(':').nth(3).and_then(|gid| gid.parse().ok()).ok_or_else(|| format!("no user {name}"))?;
+        let listed = self.run(10, &strings(&["/usr/bin/getent", "initgroups", name]))?;
+        let mut groups: Vec<u32> = listed.split_whitespace().skip(1).map(str::parse).collect::<Result<_, _>>().map_err(|_| format!("no groups for {name}"))?;
+        groups.push(primary);
+        Ok(groups)
     }
 
     /// Changes the owner of a path without following a final link.

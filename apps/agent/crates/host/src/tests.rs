@@ -9,6 +9,9 @@ use serde_json::json;
 
 use super::*;
 
+mod acl_hard_links;
+mod json;
+
 /// What a command answers: its exit code, `None` for a signal, and its output bytes.
 type Answer = (Option<i32>, Vec<u8>);
 
@@ -47,6 +50,10 @@ struct Fake {
     /// Whether user and group lookups fail, as with no NSS, and the folders synced.
     lookups_down: std::cell::Cell<bool>,
     synced: RefCell<Vec<std::path::PathBuf>>,
+    /// The groups the test's own account is in instead of its group, for an owner guard.
+    own_groups: RefCell<Option<Vec<u32>>>,
+    /// A path whose attribute reads fail with this error number, as on a file system without ACLs.
+    unsupported: RefCell<Option<(&'static str, i32)>>,
 }
 
 /// How the fake's next `set_hostname` misbehaves.
@@ -60,7 +67,7 @@ enum HostnameFault {
 
 impl Fake {
     fn new() -> Self {
-        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default() }
+        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default(), own_groups: RefCell::default(), unsupported: RefCell::default() }
     }
 
     fn put(&mut self, content: &[u8]) -> serde_json::Value {
@@ -193,6 +200,14 @@ impl System for Fake {
         })
     }
 
+    fn groups(&self, name: &str) -> Result<Vec<u32>, String> {
+        match name {
+            "ghost" => Err("no user ghost".to_owned()),
+            "other" => Ok(vec![TEAM, STAFF]),
+            _ => Ok(self.own_groups.borrow().clone().unwrap_or_else(|| vec![me().1])),
+        }
+    }
+
     fn group(&self, name: &str) -> Result<u32, String> {
         if self.lookups_down.get() {
             return Err("lookups unavailable".to_owned());
@@ -207,6 +222,12 @@ impl System for Fake {
     fn xattr(&self, fd: std::os::fd::BorrowedFd<'_>, name: &str) -> std::io::Result<Option<Vec<u8>>> {
         if self.fail_next_read.replace(false) {
             return Err(std::io::Error::other("scripted read failure"));
+        }
+        let at = fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&fd))).expect("descriptor path");
+        if let Some((path, errno)) = self.unsupported.borrow().as_ref() {
+            if at == self.path(path) {
+                return Err(std::io::Error::from_raw_os_error(*errno));
+            }
         }
         acl::read_xattr(fd, name)
     }
@@ -1127,6 +1148,8 @@ fn file_read_leaves_the_access_time_as_it_was() {
 const WEB: u32 = 40_001;
 const OTHER_USER: u32 = 40_002;
 const TEAM: u32 = 40_003;
+/// A second group of the `other` account.
+const STAFF: u32 = 40_004;
 const NONE: u32 = u32::MAX;
 
 /// A path's list as `(tag, id, perm)`, read straight from its attribute: `None` when it has none.
@@ -1148,6 +1171,9 @@ fn put(fake: &Fake, path: &str, attribute: &str, entries: &[(u16, u32, u16)]) {
     let file = fs::File::open(fake.path(path)).expect("open");
     acl::write_xattr(std::os::fd::AsFd::as_fd(&file), attribute, Some(&bytes)).expect("write");
 }
+
+/// One list entry as `(tag, id, perm)`.
+type Entry = (u16, u32, u16);
 
 /// What each path of `paths` holds: both lists and the mode.
 type Entries = Option<Vec<(u16, u32, u16)>>;
@@ -1178,7 +1204,7 @@ fn acl_ensure_path_scope_sets_one_entry_on_one_path_and_repeats_with_zero() {
     let fake = Fake::new();
     let paths = app_tree(&fake);
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r-x"});
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 1, skipped_mounts: 0, skipped_hard_links: 0 }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 1, ..Acl::default() }));
     assert_eq!(listed(&fake, "/srv/app", acl::ACCESS), Some(vec![(1, NONE, 7), (2, WEB, 5), (4, NONE, 5), (0x10, NONE, 5), (0x20, NONE, 5)]));
     assert!(paths[1..].iter().all(|path| listed(&fake, path, acl::ACCESS).is_none()), "nothing below the path changes");
     assert_eq!(changes(acl_ensure(&fake, &input)), 0);
@@ -1221,7 +1247,7 @@ fn acl_ensure_tree_converges_one_entry_on_every_folder_and_file() {
     let fake = Fake::new();
     let paths = app_tree(&fake);
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"});
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 6, skipped_mounts: 0, skipped_hard_links: 0 }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { tree: true, changes: 6, ..Acl::default() }));
     for path in &paths {
         let search = !["/srv/app/top.txt", "/srv/app/a/b/file"].contains(path);
         assert_eq!(listed(&fake, path, acl::ACCESS).expect("acl")[1], (2, WEB, if search { 5 } else { 4 }), "{path}");
@@ -1355,12 +1381,402 @@ fn acl_ensure_tree_leaves_hard_linked_files_and_keeps_raw_names() {
     fs::write(&raw, "x").expect("non-UTF-8 name");
     fs::write(fake.path("/srv/app/back\\slash"), "x").expect("backslash name");
     let input = json!({"path": "/srv/app", "user": "web", "perms": "r--", "scope": "tree"});
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 8, skipped_mounts: 0, skipped_hard_links: 1 }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { tree: true, changes: 8, skipped_hard_links: 1, skipped: vec![Skipped { path: "/srv/app/shared".to_owned(), reason: Reason::HardLink }], ..Acl::default() }));
     assert!(listed(&fake, "/outside/shared", acl::ACCESS).is_none(), "a file with a name outside the tree is left as it is");
     let file = fs::File::open(&raw).expect("open");
     assert!(acl::read_xattr(std::os::fd::AsFd::as_fd(&file), acl::ACCESS).expect("read").is_some());
     assert!(listed(&fake, "/srv/app/back\\slash", acl::ACCESS).is_some());
-    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { changes: 0, skipped_mounts: 0, skipped_hard_links: 1 }));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { tree: true, changes: 0, skipped_hard_links: 1, skipped: vec![Skipped { path: "/srv/app/shared".to_owned(), reason: Reason::HardLink }], ..Acl::default() }));
+}
+
+#[test]
+fn acl_ensure_tree_keep_mask_records_an_entry_a_restrictive_mask_cuts_as_setfacl_n_does() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    fs::write(fake.path("/srv/app/secret"), "s").expect("file");
+    fs::set_permissions(fake.path("/srv/app/secret"), fs::Permissions::from_mode(0o600)).expect("mode 0600");
+    let narrow = [(1, NONE, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 5), (0x20, NONE, 5)];
+    put(&fake, "/srv/app/a", acl::ACCESS, &narrow);
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "rwX", "scope": "tree", "mask": "keep"});
+    assert_eq!(changes(acl_ensure(&fake, &input)), 7);
+    // `setfacl -n` records `rw-` and gives a list without a mask the group's bits: a 0600 file leaves the entry `---`.
+    assert_eq!(listed(&fake, "/srv/app/secret", acl::ACCESS), Some(vec![(1, NONE, 6), (2, WEB, 6), (4, NONE, 0), (0x10, NONE, 0), (0x20, NONE, 0)]));
+    assert_eq!(mode_of(&fake, "/srv/app/secret"), 0o600);
+    assert_eq!(listed(&fake, "/srv/app/a", acl::ACCESS), Some(vec![(1, NONE, 7), (2, WEB, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 5), (0x20, NONE, 5)]), "the mask stays");
+    assert_eq!(listed(&fake, "/srv/app/top.txt", acl::ACCESS), Some(vec![(1, NONE, 6), (2, WEB, 6), (4, NONE, 4), (0x10, NONE, 4), (0x20, NONE, 4)]));
+    assert_eq!(changes(acl_ensure(&fake, &input)), 0, "a cut entry is converged");
+}
+
+#[test]
+fn acl_ensure_default_entries_set_the_default_mask_as_setfacl_does() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    for folder in ["/srv/app", "/srv/app/a"] {
+        fs::set_permissions(fake.path(folder), fs::Permissions::from_mode(0o750)).expect("mode");
+        put(&fake, folder, acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 7), (0x20, NONE, 0)]);
+    }
+    // `setfacl -d -m` starts a default list from the owner, group and other entries, and its mask is the union.
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "rwx", "default": true, "scope": "tree", "mask": "recalculate"});
+    put(&fake, "/srv/app/a", acl::DEFAULT, &[(1, NONE, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 0), (0x20, NONE, 0)]);
+    assert_eq!(changes(acl_ensure(&fake, &input)), 3);
+    assert_eq!(listed(&fake, "/srv/app", acl::DEFAULT), Some(vec![(1, NONE, 7), (2, WEB, 7), (4, NONE, 5), (0x10, NONE, 7), (0x20, NONE, 0)]));
+    assert_eq!(listed(&fake, "/srv/app/a", acl::DEFAULT), Some(vec![(1, NONE, 7), (2, WEB, 7), (2, OTHER_USER, 7), (4, NONE, 5), (0x10, NONE, 7), (0x20, NONE, 0)]), "a cut mask is recalculated");
+    assert_eq!(changes(acl_ensure(&fake, &input)), 0);
+    // With `-n` a new default list takes the group's bits as its mask.
+    fs::create_dir(fake.path("/srv/c")).expect("folder");
+    fs::set_permissions(fake.path("/srv/c"), fs::Permissions::from_mode(0o750)).expect("mode");
+    assert_eq!(changes(acl_ensure(&fake, &json!({"path": "/srv/c", "user": "web", "perms": "rwx", "default": true, "scope": "tree", "mask": "keep"}))), 1);
+    assert_eq!(listed(&fake, "/srv/c", acl::DEFAULT), Some(vec![(1, NONE, 7), (2, WEB, 7), (4, NONE, 5), (0x10, NONE, 5), (0x20, NONE, 0)]));
+}
+
+#[test]
+fn acl_ensure_recalculated_mask_never_refuses_a_passage() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    put(&fake, "/srv/app", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 7), (4, NONE, 4), (0x10, NONE, 4), (0x20, NONE, 5)]);
+    let passage = json!({"path": "/srv/app", "user": "web", "perms": "--x"});
+    assert_eq!(acl_ensure(&fake, &passage).expect_err("would widen").code, "acl.ensure_failed");
+    // `setfacl -m u:web:--x` recalculates the mask from every group-class entry and accepts the change.
+    let passage = json!({"path": "/srv/app", "user": "web", "perms": "--x", "mask": "recalculate"});
+    assert_eq!(changes(acl_ensure(&fake, &passage)), 1);
+    assert_eq!(listed(&fake, "/srv/app", acl::ACCESS), Some(vec![(1, NONE, 7), (2, WEB, 1), (2, OTHER_USER, 7), (4, NONE, 4), (0x10, NONE, 7), (0x20, NONE, 5)]));
+    assert_eq!(mode_of(&fake, "/srv/app"), 0o775, "the group bits show the mask; owner and other stay");
+    assert_eq!(changes(acl_ensure(&fake, &passage)), 0);
+}
+
+#[test]
+fn acl_ensure_tree_reports_each_skip_by_reason_and_never_changes_a_name_outside_the_tree() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    fs::create_dir_all(fake.path("/outside")).expect("outside");
+    fs::write(fake.path("/outside/shared"), "s").expect("shared");
+    fs::hard_link(fake.path("/outside/shared"), fake.path("/srv/app/shared")).expect("hard link");
+    assert!(std::process::Command::new("mkfifo").arg(fake.path("/srv/app/a/pipe")).status().expect("mkfifo").success());
+    std::os::unix::fs::symlink(fake.path("/outside"), fake.path("/srv/app/to-folder")).expect("link");
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"});
+    let skipped = |path: &str, reason| Skipped { path: path.to_owned(), reason };
+    let held = acl_ensure(&fake, &input).expect("applied");
+    assert_eq!((held.changes, held.skipped_hard_links, held.skipped_special_files, held.skipped_links), (6, 1, 1, 1));
+    assert_eq!(held.skipped, vec![skipped("/srv/app/a/pipe", Reason::SpecialFile), skipped("/srv/app/shared", Reason::HardLink), skipped("/srv/app/to-folder", Reason::Link)]);
+    let output: serde_json::Value = serde_json::from_str(&serde_json::to_string(&held).expect("json")).expect("parse");
+    assert_eq!(output["skipped"][1], json!({"path": "/srv/app/shared", "reason": "hard_link"}));
+    // Special files change when asked; a file or FIFO with a name outside the tree never does, and a link is never followed.
+    assert!(std::process::Command::new("mkfifo").arg(fake.path("/outside/fifo")).status().expect("mkfifo").success());
+    fs::hard_link(fake.path("/outside/fifo"), fake.path("/srv/app/fifo")).expect("hard-linked fifo");
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "walk": {"special_files": true}});
+    let held = acl_ensure(&fake, &input).expect("applied");
+    assert_eq!((held.changes, held.skipped_hard_links, held.skipped_links), (1, 2, 1));
+    assert_eq!(held.skipped, vec![skipped("/srv/app/fifo", Reason::HardLink), skipped("/srv/app/shared", Reason::HardLink), skipped("/srv/app/to-folder", Reason::Link)]);
+    assert!(listed(&fake, "/outside/shared", acl::ACCESS).is_none(), "the outside name of a file stays untouched");
+    let fifo = rustix::fs::open(fake.path("/outside/fifo"), rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW, rustix::fs::Mode::empty()).expect("open");
+    assert!(acl::read_xattr(std::os::fd::AsFd::as_fd(&fifo), acl::ACCESS).expect("read").is_none(), "the outside name of a FIFO stays untouched");
+    // Without special-file traversal the same FIFO is a special file: one reason per path.
+    let plain = acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"})).expect("applied");
+    assert_eq!((plain.skipped_hard_links, plain.skipped_special_files), (1, 2));
+    assert!(plain.skipped.contains(&skipped("/srv/app/fifo", Reason::SpecialFile)));
+    let pipe = raw(&fake, "/srv/app/a/pipe");
+    assert_eq!((u16::from_le_bytes([pipe[12], pipe[13]]), u32::from_le_bytes([pipe[16], pipe[17], pipe[18], pipe[19]])), (2, WEB));
+    assert!(listed(&fake, "/outside", acl::ACCESS).is_none(), "the link is not followed");
+    assert_eq!(acl_ensure(&fake, &input).expect("applied").changes, 0);
+    assert_eq!(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "walk": {"hard_links": true}})).expect_err("no such option").code, "host.input_invalid");
+    let path_scope = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "walk": {"special_files": true}});
+    assert_eq!(acl_ensure(&fake, &path_scope).expect_err("tree only").code, "host.input_invalid");
+}
+
+#[test]
+fn acl_ensure_owner_guard_leaves_and_reports_foreign_paths_but_walks_their_folders() {
+    let fake = Fake::new();
+    let paths = app_tree(&fake);
+    // Every path belongs to the test's user: `other` owns none of them, `app` all of them.
+    reachable_root(&fake);
+    let foreign = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "owner": "other"});
+    let before = snapshot(&fake, &paths);
+    let held = acl_ensure(&fake, &foreign).expect("applied");
+    assert_eq!((held.changes, held.skipped_foreign_owner), (0, 6), "the walk enters a foreign folder");
+    assert_eq!(held.skipped[0], Skipped { path: "/srv/app".to_owned(), reason: Reason::ForeignOwner });
+    assert_eq!(snapshot(&fake, &paths), before);
+    let own = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "owner": "app"});
+    assert_eq!(acl_ensure(&fake, &own), Ok(Acl { tree: true, changes: 6, ..Acl::default() }));
+    assert_eq!(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "owner": "ghost"})).expect_err("no such owner").code, "acl.ensure_failed");
+}
+
+#[test]
+fn acl_ensure_x_reads_an_execute_bit_the_mask_hides_as_setfacl_does() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    // Each file is 0600 with one entry holding an execute bit that the `---` mask hides; the last has none.
+    let lists: [(&str, Vec<Entry>); 5] = [
+        ("target", vec![(1, NONE, 6), (2, WEB, 1), (4, NONE, 0), (0x10, NONE, 0), (0x20, NONE, 0)]),
+        ("named-user", vec![(1, NONE, 6), (2, OTHER_USER, 1), (4, NONE, 0), (0x10, NONE, 0), (0x20, NONE, 0)]),
+        ("named-group", vec![(1, NONE, 6), (4, NONE, 0), (8, TEAM, 1), (0x10, NONE, 0), (0x20, NONE, 0)]),
+        ("owning-group", vec![(1, NONE, 6), (2, OTHER_USER, 4), (4, NONE, 1), (0x10, NONE, 0), (0x20, NONE, 0)]),
+        ("plain", vec![(1, NONE, 6), (2, OTHER_USER, 4), (4, NONE, 0), (0x10, NONE, 0), (0x20, NONE, 0)]),
+    ];
+    for (name, list) in &lists {
+        let path = format!("/srv/app/a/b/{name}");
+        fs::write(fake.path(&path), "x").expect("file");
+        fs::set_permissions(fake.path(&path), fs::Permissions::from_mode(0o600)).expect("mode 0600");
+        put(&fake, &path, acl::ACCESS, list);
+    }
+    let held = |name: &str| listed(&fake, &format!("/srv/app/a/b/{name}"), acl::ACCESS).expect("acl").into_iter().find(|(tag, id, _)| (*tag, *id) == (2, WEB)).map(|(_, _, perm)| perm);
+    // The default rule reads the mode alone: `r--`.
+    assert_eq!(changes(acl_ensure(&fake, &json!({"path": "/srv/app/a/b", "user": "web", "perms": "r-X", "scope": "tree"}))), 7);
+    assert_eq!(held("named-user"), Some(4));
+    let input = json!({"path": "/srv/app/a/b", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep"});
+    for (name, list) in &lists {
+        put(&fake, &format!("/srv/app/a/b/{name}"), acl::ACCESS, list);
+    }
+    acl_ensure(&fake, &input).expect("applied");
+    for name in ["target", "named-user", "named-group", "owning-group"] {
+        assert_eq!(held(name), Some(5), "{name}: `X` reads the list");
+        assert_eq!(mode_of(&fake, &format!("/srv/app/a/b/{name}")), 0o600, "{name}: the mask stays");
+    }
+    assert_eq!(held("plain"), Some(4));
+    assert_eq!(changes(acl_ensure(&fake, &input)), 0);
+}
+
+#[test]
+fn acl_ensure_owner_guard_walks_only_what_the_account_can_list_and_search() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    for (folder, mode) in [("/srv/app/closed", 0o000), ("/srv/app/search-only", 0o111), ("/srv/app/listed", 0o755)] {
+        fs::create_dir(fake.path(folder)).expect("folder");
+        fs::write(fake.path(&format!("{folder}/inside")), "x").expect("file");
+        fs::set_permissions(fake.path(folder), fs::Permissions::from_mode(mode)).expect("mode");
+    }
+    let inside = snapshot_inside(&fake);
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "app"});
+    let held = acl_ensure(&fake, &input).expect("applied");
+    assert_eq!(held.skipped_inaccessible, 2);
+    let reported: Vec<(String, Reason)> = held.skipped.iter().map(|skipped| (skipped.path.clone(), skipped.reason)).collect();
+    assert_eq!(reported, vec![("/srv/app/closed".to_owned(), Reason::Inaccessible), ("/srv/app/search-only".to_owned(), Reason::Inaccessible)]);
+    // The folders themselves change, as `setfacl` changes a folder before it lists it; nothing inside them does.
+    assert!(listed(&fake, "/srv/app/listed/inside", acl::ACCESS).is_some());
+    assert_eq!(snapshot_inside(&fake), inside, "nothing below an inaccessible folder changes");
+    for folder in ["/srv/app/closed", "/srv/app/search-only"] {
+        fs::set_permissions(fake.path(folder), fs::Permissions::from_mode(0o755)).expect("open to read");
+    }
+    assert_eq!(listed(&fake, "/srv/app/closed", acl::ACCESS).expect("acl")[1], (2, WEB, 5));
+    // A foreign folder the account can list and search is walked; one it cannot is reported.
+    for folder in ["/srv/app/closed", "/srv/app/search-only"] {
+        fs::set_permissions(fake.path(folder), fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    }
+    reachable_root(&fake);
+    let foreign = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "other"});
+    let held = acl_ensure(&fake, &foreign).expect("applied");
+    assert_eq!((held.changes, held.skipped_inaccessible), (0, 2), "0700 is closed to another account; 0755 folders are walked");
+    assert_eq!(held.skipped_foreign_owner, 10);
+}
+
+/// What the files inside the test's closed folders hold, read after they are opened.
+fn snapshot_inside(fake: &Fake) -> Vec<Option<Vec<(u16, u32, u16)>>> {
+    ["/srv/app/closed", "/srv/app/search-only"]
+        .iter()
+        .map(|folder| {
+            let mode = mode_of(fake, folder);
+            fs::set_permissions(fake.path(folder), fs::Permissions::from_mode(0o755)).expect("open");
+            let held = listed(fake, &format!("{folder}/inside"), acl::ACCESS);
+            fs::set_permissions(fake.path(folder), fs::Permissions::from_mode(mode)).expect("close");
+            held
+        })
+        .collect()
+}
+
+#[test]
+fn acl_ensure_owner_guard_clears_setgid_where_the_account_is_not_in_the_group() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    fs::set_permissions(fake.path("/srv/app/a"), fs::Permissions::from_mode(0o2755)).expect("setgid folder");
+    fs::set_permissions(fake.path("/srv/app/a/run.sh"), fs::Permissions::from_mode(0o2755)).expect("setgid file");
+    fs::set_permissions(fake.path("/srv/app/top.txt"), fs::Permissions::from_mode(0o2644)).expect("setgid file");
+    // `app` is in the test's group: setgid stays.
+    let own = json!({"path": "/srv/app/a", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "app"});
+    acl_ensure(&fake, &own).expect("applied");
+    assert_eq!(mode_of(&fake, "/srv/app/a"), 0o2755);
+    // An account outside the group clears it, as the kernel does for its write; its paths are its own here.
+    let paths = ["/srv/app", "/srv/app/top.txt", "/srv/app/a", "/srv/app/a/run.sh"];
+    fake.own_groups.replace(Some(vec![TEAM]));
+    let input = json!({"path": "/srv/app", "user": "other", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "app"});
+    acl_ensure(&fake, &input).expect("applied");
+    assert_eq!(paths.map(|path| mode_of(&fake, path)), [0o755, 0o644, 0o755, 0o755]);
+    assert_eq!(changes(acl_ensure(&fake, &input)), 0);
+    // Without the guard, as for passage, setgid stays.
+    fs::set_permissions(fake.path("/srv/app/top.txt"), fs::Permissions::from_mode(0o2644)).expect("setgid file");
+    acl_ensure(&fake, &json!({"path": "/srv/app/top.txt", "user": "team", "perms": "r--", "mask": "recalculate"})).expect("applied");
+    assert_eq!(mode_of(&fake, "/srv/app/top.txt"), 0o2644);
+}
+
+#[test]
+fn acl_ensure_reports_a_tree_root_that_is_a_link() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    std::os::unix::fs::symlink(fake.path("/srv/app"), fake.path("/srv/to-app")).expect("link");
+    std::os::unix::fs::symlink(fake.path("/srv/gone"), fake.path("/srv/to-gone")).expect("dangling link");
+    let before = snapshot(&fake, &["/srv/app"]);
+    for root in ["/srv/to-app", "/srv/to-gone"] {
+        let held = acl_ensure(&fake, &json!({"path": root, "user": "web", "perms": "r-X", "scope": "tree"})).expect("answered");
+        assert_eq!(held, Acl { tree: true, skipped_links: 1, skipped: vec![Skipped { path: root.to_owned(), reason: Reason::Link }], ..Acl::default() }, "{root}");
+    }
+    assert_eq!(snapshot(&fake, &["/srv/app"]), before, "the link is not followed");
+    assert_eq!(acl_ensure(&fake, &json!({"path": "/srv/to-app", "user": "web", "perms": "r-X"})), Ok(Acl::default()), "path scope as before");
+}
+
+#[test]
+fn acl_ensure_bounds_the_named_skips_by_their_bytes_in_the_receipt() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    // A deep folder of 250-byte names, then 32 links whose names need escaping.
+    let mut deep = String::from("/srv/app");
+    for level in 0..12 {
+        deep.push('/');
+        deep.push_str(&format!("{level:02}").repeat(125));
+    }
+    fs::create_dir_all(fake.path(&deep)).expect("deep");
+    for index in 0..32 {
+        let name = format!("{index:02}\"\\\u{1}{}", "q".repeat(200));
+        std::os::unix::fs::symlink("/", fake.path(&format!("{deep}/{name}"))).expect("link");
+    }
+    let held = acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"})).expect("applied");
+    assert_eq!(held.skipped_links, 32, "the count is exact");
+    assert!(!held.skipped.is_empty() && held.skipped.len() < 32);
+    let output = serde_json::to_string(&held).expect("output");
+    let receipt = serde_json::to_string(&json!({"output": output})).expect("receipt");
+    assert!(receipt.len() < 20_000, "{} bytes", receipt.len());
+    let parsed: serde_json::Value = serde_json::from_str(&output).expect("parse");
+    assert_eq!(parsed["skipped_links"], json!(32));
+    assert_eq!(parsed["skipped"][0]["reason"], json!("link"));
+}
+
+#[test]
+fn acl_ensure_refuses_tree_only_fields_on_one_path() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    for extra in [json!({"mask": "keep"}), json!({"owner": "app"}), json!({"walk": {}}), json!({"walk": {"special_files": false}})] {
+        let mut input = json!({"path": "/srv/app", "user": "web", "perms": "r-X"});
+        input.as_object_mut().expect("object").extend(extra.as_object().expect("object").clone());
+        assert_eq!(acl_ensure(&fake, &input).expect_err("tree only").code, "host.input_invalid", "{extra}");
+    }
+    assert_eq!(changes(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "--x", "mask": "recalculate"}))), 1, "passage stays");
+}
+
+/// Opens the scratch root and `/srv` to every account, as `/` and `/srv` are on a Node.
+fn reachable_root(fake: &Fake) {
+    for folder in [fake.root().to_path_buf(), fake.path("/srv")] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).expect("mode 0755");
+    }
+}
+
+#[test]
+fn acl_ensure_owner_guard_reports_a_root_the_account_cannot_search_to_and_changes_nothing() {
+    let fake = Fake::new();
+    let paths = app_tree(&fake);
+    reachable_root(&fake);
+    let before = snapshot(&fake, &paths);
+    // `/srv` is the account's own and 0600: no search, so no path below it is reachable.
+    fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o600)).expect("mode 0600");
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "app"});
+    let unreachable = Acl { tree: true, skipped_unreachable: 1, skipped: vec![Skipped { path: "/srv/app".to_owned(), reason: Reason::Unreachable }], ..Acl::default() };
+    assert_eq!(acl_ensure(&fake, &input), Ok(unreachable));
+    fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o755)).expect("mode 0755");
+    assert_eq!(snapshot(&fake, &paths), before, "nothing changed");
+    // Search granted to another account by a named entry counts, and the mask cuts it.
+    let foreign = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "other"});
+    fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    put(&fake, "/srv", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 1), (4, NONE, 0), (0x10, NONE, 0), (0x20, NONE, 0)]);
+    let cut = acl_ensure(&fake, &foreign).expect("answered");
+    assert_eq!((cut.changes, cut.skipped_unreachable), (0, 1), "the mask cuts the named entry's search");
+    put(&fake, "/srv", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 1), (4, NONE, 0), (0x10, NONE, 1), (0x20, NONE, 0)]);
+    let held = acl_ensure(&fake, &foreign).expect("answered");
+    assert_eq!((held.skipped_unreachable, held.skipped_foreign_owner), (0, 6), "the root is reached and walked");
+    // A missing root below a reachable folder keeps its own answer.
+    let missing = json!({"path": "/srv/app/gone/deeper", "user": "web", "perms": "r-X", "scope": "tree", "owner": "other", "optional": true});
+    assert_eq!(acl_ensure(&fake, &missing), Ok(Acl { tree: true, ..Acl::default() }));
+    // Without the guard the privileged order is not bound by the account.
+    fs::set_permissions(fake.path("/srv"), fs::Permissions::from_mode(0o700)).expect("mode 0700");
+    assert_eq!(changes(acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree"}))), 6);
+}
+
+#[test]
+fn acl_ensure_owner_guard_checks_listing_and_search_each_through_any_group() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    reachable_root(&fake);
+    // A folder another account reads through one group and searches through another, never both through one entry.
+    fs::create_dir(fake.path("/srv/app/split")).expect("folder");
+    fs::write(fake.path("/srv/app/split/inside"), "x").expect("file");
+    fs::set_permissions(fake.path("/srv/app/split"), fs::Permissions::from_mode(0o700)).expect("mode");
+    put(&fake, "/srv/app/split", acl::ACCESS, &[(1, NONE, 7), (4, NONE, 0), (8, TEAM, 4), (8, STAFF, 1), (0x10, NONE, 5), (0x20, NONE, 0)]);
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "other"});
+    let held = acl_ensure(&fake, &input).expect("applied");
+    assert_eq!(held.skipped_inaccessible, 0, "read and search come from different groups");
+    assert!(held.skipped.iter().any(|skipped| skipped.path == "/srv/app/split/inside"), "the walk listed the folder");
+    // A mask without search closes it.
+    put(&fake, "/srv/app/split", acl::ACCESS, &[(1, NONE, 7), (4, NONE, 0), (8, TEAM, 4), (8, STAFF, 1), (0x10, NONE, 4), (0x20, NONE, 0)]);
+    let held = acl_ensure(&fake, &input).expect("applied");
+    assert_eq!(held.skipped_inaccessible, 1);
+    assert!(held.skipped.iter().any(|skipped| (skipped.path.as_str(), skipped.reason) == ("/srv/app/split", Reason::Inaccessible)));
+}
+
+#[test]
+fn acl_ensure_owner_guard_reads_the_mode_of_an_ancestor_without_acls() {
+    let fake = Fake::new();
+    let paths = app_tree(&fake);
+    reachable_root(&fake);
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "app"});
+    // `/srv` answers "not supported", as ramfs does: its 0755 mode grants search.
+    fake.unsupported.replace(Some(("/srv", 95)));
+    assert_eq!(acl_ensure(&fake, &input), Ok(Acl { tree: true, changes: 6, ..Acl::default() }));
+    // Its 0600 mode does not, also with an ACL that a file system without ACLs cannot hold.
+    let fresh = Fake::new();
+    let fresh_paths = app_tree(&fresh);
+    reachable_root(&fresh);
+    put(&fresh, "/srv", acl::ACCESS, &[(1, NONE, 7), (4, NONE, 0), (0x20, NONE, 0)]);
+    fs::set_permissions(fresh.path("/srv"), fs::Permissions::from_mode(0o600)).expect("mode 0600");
+    fresh.unsupported.replace(Some(("/srv", 95)));
+    let held = acl_ensure(&fresh, &input).expect("answered");
+    assert_eq!((held.changes, held.skipped_unreachable), (0, 1));
+    fs::set_permissions(fresh.path("/srv"), fs::Permissions::from_mode(0o755)).expect("mode 0755");
+    assert!(fresh_paths.iter().all(|path| listed(&fresh, path, acl::ACCESS).is_none()), "nothing changed");
+    // Every other read error fails the order and writes nothing.
+    let failing = Fake::new();
+    let failing_paths = app_tree(&failing);
+    reachable_root(&failing);
+    failing.unsupported.replace(Some(("/srv", 5)));
+    assert_eq!(acl_ensure(&failing, &input).expect_err("EIO").code, "acl.ensure_failed");
+    failing.unsupported.replace(None);
+    assert!(failing_paths.iter().all(|path| listed(&failing, path, acl::ACCESS).is_none()));
+    assert_eq!(paths.len(), 6);
+}
+
+#[test]
+fn acl_ensure_owner_guard_searches_as_the_kernel_does_under_an_empty_mask() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    reachable_root(&fake);
+    let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "scope": "tree", "mask": "keep", "owner": "other"});
+    // 0701 with `user:other:--x` and `mask::---`: the empty group bits make the kernel check the mode, and `other` searches.
+    put(&fake, "/srv", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 1), (4, NONE, 0), (0x10, NONE, 0), (0x20, NONE, 1)]);
+    assert_eq!(mode_of(&fake, "/srv"), 0o701);
+    let held = acl_ensure(&fake, &input).expect("answered");
+    assert_eq!((held.skipped_unreachable, held.skipped_foreign_owner), (0, 6), "the root is reached");
+    // The control: `mask::r--` makes the kernel read the list, and the masked named entry denies search.
+    put(&fake, "/srv", acl::ACCESS, &[(1, NONE, 7), (2, OTHER_USER, 1), (4, NONE, 0), (0x10, NONE, 4), (0x20, NONE, 1)]);
+    assert_eq!(mode_of(&fake, "/srv"), 0o741);
+    let held = acl_ensure(&fake, &input).expect("answered");
+    assert_eq!((held.changes, held.skipped_unreachable, held.skipped_foreign_owner), (0, 1, 0));
+}
+
+#[test]
+fn acl_ensure_path_scope_answers_the_receipt_it_answered_before_the_walk_counts() {
+    let fake = Fake::new();
+    app_tree(&fake);
+    let held = acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-x"})).expect("applied");
+    let output: serde_json::Value = serde_json::from_str(&serde_json::json!(held).to_string()).expect("parse");
+    assert_eq!(output, json!({"changes": 1, "skipped_mounts": 0, "skipped_hard_links": 0}));
+    let tree = acl_ensure(&fake, &json!({"path": "/srv/app", "user": "web", "perms": "r-x", "scope": "tree"})).expect("applied");
+    let output: serde_json::Value = serde_json::from_str(&serde_json::json!(tree).to_string()).expect("parse");
+    assert_eq!(output["skipped"], json!([]));
+    assert_eq!(output["skipped_links"], json!(0));
 }
 
 #[test]
@@ -1705,10 +2121,29 @@ impl System for Systemd {
     }
 }
 
+/// A restart without `parity`, which reads no note and journals none.
+fn fresh_restart(system: &Systemd, input: &serde_json::Value) -> Result<String, Failure> {
+    unit_restart(system, input, Attempt::Fresh, &|_| Err("no note without parity".to_owned()))
+}
+
+#[test]
+fn unit_restart_without_parity_refuses_every_parity_field_as_an_unknown_one() {
+    let systemd = Systemd::new();
+    for field in ["parity", "enabled", "expect_invocation", "call_ms", "polls", "poll_ms"] {
+        for value in [json!(false), json!(null), json!(1)] {
+            let mut input = json!({"unit": "web.service", "budget_ms": 1000});
+            input[field] = value;
+            assert_eq!(fresh_restart(&systemd, &input).expect_err(field).code, "host.input_invalid", "{field}");
+        }
+    }
+    assert_eq!(fresh_restart(&systemd, &json!(["web.service", false, 1000, true])).expect_err("positional").code, "host.input_invalid");
+    assert!(systemd.calls.borrow().is_empty());
+}
+
 #[test]
 fn unit_restart_restarts_once_and_reads_back_a_new_active_run() {
     let systemd = Systemd::new();
-    let answer = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 5000})).expect("restarted");
+    let answer = fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 5000})).expect("restarted");
     let answer: serde_json::Value = serde_json::from_str(&answer).expect("json");
     assert_eq!(answer["state"], "restarted");
     assert_eq!(answer["invocation_id"], format!("{:032x}", 2));
@@ -1722,18 +2157,18 @@ fn unit_restart_restarts_once_and_reads_back_a_new_active_run() {
 fn unit_restart_fails_its_budget_when_no_new_run_shows() {
     let systemd = Systemd::new();
     *systemd.settle.borrow_mut() = None;
-    let failure = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("no new run");
+    let failure = fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("no new run");
     assert_eq!(failure.code, "unit.restart_timeout");
     assert_eq!(systemd.verbs("restart"), 1, "it never restarts again while it waits");
     // A new run that settles failed is no restart.
     let systemd = Systemd { settles_as: "failed", ..Systemd::new() };
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("failed run").code, "unit.restart_failed");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("failed run").code, "unit.restart_failed");
 }
 
 #[test]
 fn unit_restart_and_signal_refuse_a_unit_systemd_has_not_loaded() {
     let systemd = Systemd { load: "not-found", ..Systemd::new() };
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "gone.service", "budget_ms": 1000})).expect_err("unloaded").code, "unit.not_loaded");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "gone.service", "budget_ms": 1000})).expect_err("unloaded").code, "unit.not_loaded");
     assert_eq!(unit_signal(&systemd, &json!({"unit": "gone.service", "signal": "SIGHUP", "budget_ms": 1000})).expect_err("unloaded").code, "unit.not_loaded");
     assert_eq!(systemd.verbs("restart") + systemd.verbs("kill"), 0);
 }
@@ -1756,19 +2191,19 @@ fn unit_signal_delivers_one_signal_to_the_main_process() {
 fn unit_restart_and_signal_refuse_names_signals_and_budgets_outside_their_shape() {
     let systemd = Systemd::new();
     for unit in ["-now.service", "--now.service", ".hidden.service", "../web.service", "/etc/systemd/system/web.service", "web", "web.conf", "web service.service", "worker@1.service", "worker@.service", ""] {
-        assert_eq!(unit_restart(&systemd, &json!({"unit": unit, "budget_ms": 1000})).expect_err(unit).code, "host.input_invalid", "{unit}");
+        assert_eq!(fresh_restart(&systemd, &json!({"unit": unit, "budget_ms": 1000})).expect_err(unit).code, "host.input_invalid", "{unit}");
     }
-    assert_eq!(unit_restart(&systemd, &json!({"unit": format!("{}.service", "a".repeat(250)), "budget_ms": 1000})).expect_err("long").code, "host.input_invalid");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": format!("{}.service", "a".repeat(250)), "budget_ms": 1000})).expect_err("long").code, "host.input_invalid");
     // A template instance passes only when the input admits templates; the bare template never does.
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "worker@.service", "template": true, "budget_ms": 1000})).expect_err("bare").code, "host.input_invalid");
-    assert!(unit_restart(&systemd, &json!({"unit": "worker@1.service", "template": true, "budget_ms": 1000})).is_ok());
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "worker@.service", "template": true, "budget_ms": 1000})).expect_err("bare").code, "host.input_invalid");
+    assert!(fresh_restart(&systemd, &json!({"unit": "worker@1.service", "template": true, "budget_ms": 1000})).is_ok());
     for signal in ["HUP", "SIGSTOP", "9", "sighup"] {
         assert_eq!(unit_signal(&systemd, &json!({"unit": "web.service", "signal": signal, "budget_ms": 1000})).expect_err(signal).code, "host.input_invalid");
     }
     for budget in [0, 999, 300_001] {
-        assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": budget})).expect_err("budget").code, "host.input_invalid");
+        assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": budget})).expect_err("budget").code, "host.input_invalid");
     }
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000, "argv": ["x"]})).expect_err("unknown field").code, "host.input_invalid");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000, "argv": ["x"]})).expect_err("unknown field").code, "host.input_invalid");
     assert_eq!(unit_signal(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("no signal").code, "host.input_invalid");
     assert_eq!(systemd.verbs("restart") + systemd.verbs("kill"), 1, "only the admitted template restarted");
 }
@@ -1779,14 +2214,14 @@ fn unit_restart_and_signal_give_each_call_exactly_the_budget_left_and_never_coun
     // Each call takes 300 ms of a 1,000 ms budget: the read, the restart and the first read-back get 1000, 700 and 400 ms.
     let systemd = Systemd { cost: Duration::from_millis(300), ..Systemd::new() };
     *systemd.settle.borrow_mut() = Some(0);
-    let answer = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect("in time");
+    let answer = fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect("in time");
     assert!(answer.contains("restarted"));
     assert_eq!(*systemd.limits.borrow(), [1000, 700, 400].map(Duration::from_millis));
 
     // At 450 ms a call, the third call has 100 ms left and `timeout` ends it at the deadline: no answer, so no restart counts.
     let systemd = Systemd { cost: Duration::from_millis(450), ..Systemd::new() };
     *systemd.settle.borrow_mut() = Some(0);
-    let failure = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late");
+    let failure = fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late");
     assert_eq!(failure.code, "unit.restart_timeout");
     assert_eq!(*systemd.limits.borrow(), [1000, 550, 100].map(Duration::from_millis), "never rounded up to a whole second");
     assert_eq!(systemd.verbs("restart"), 1);
@@ -1794,11 +2229,11 @@ fn unit_restart_and_signal_give_each_call_exactly_the_budget_left_and_never_coun
     // A call that answers past the deadline anyway: the new active run it reports at 1,350 ms is no timely restart.
     let systemd = Systemd { cost: Duration::from_millis(450), overrun: true, ..Systemd::new() };
     *systemd.settle.borrow_mut() = Some(0);
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late answer").code, "unit.restart_timeout");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late answer").code, "unit.restart_timeout");
 
     // A read that answers after the deadline refuses before any restart.
     let systemd = Systemd { cost: Duration::from_millis(1001), ..Systemd::new() };
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late read").code, "unit.restart_timeout");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late read").code, "unit.restart_timeout");
     assert_eq!(systemd.verbs("restart"), 0);
 
     // A kill that answers after the deadline is no delivered signal.
