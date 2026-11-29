@@ -66,11 +66,11 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
-use Tests\Support\ReportedNodeReads;
 use Mockery\MockInterface;
 use Orbit\Extensions\Conn\Domain\ConnInstanceLifecycle;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
+use Tests\Support\ReportedNodeReads;
 
 uses(LazilyRefreshDatabase::class);
 require_once __DIR__.'/ContainerInstanceHelpers.php';
