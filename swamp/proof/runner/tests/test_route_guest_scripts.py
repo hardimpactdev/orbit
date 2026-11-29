@@ -12,9 +12,12 @@ from pathlib import Path
 GUEST = Path(__file__).resolve().parents[4] / 'tools' / 'swamp-proof-guest'
 
 HEADER = '# Managed by Orbit: Node Caddy build\n{\n}\n'
-MAIN = '# orbit: app-dev app-instance-7\nclone.orbit {\n}\n'
-WEB_ROOT = '# orbit: app-dev app-instance-7\ntests.clone.orbit {\n\troot * /srv/workspace/tests\n}\n'
-MERGED = '# orbit: app-dev app-instance-8\nmerged.orbit {\n}\n'
+# The recorded format (proof run 38031, Op 386's guard read): addresses with a scheme, nested blocks, a dev site on port 444.
+MAIN = '# orbit: app-dev app-instance-16\nhttps://owner.proof-clones-95efde14.nested-dev {\n\tlog {\n\t\toutput discard\n\t}\n\treverse_proxy 10.44.0.16:80\n}\n'
+WEB_ROOT = '# orbit: app-dev app-instance-16\nhttps://owned-95efde14.proof.test {\n\tlog {\n\t\toutput discard\n\t}\n\troot * /srv/workspace/public\n}\n'
+WEB_ROOT_DEV = '# orbit: app-dev app-instance-16-dev\nhttps://owned-95efde14.proof.test:444 {\n\treverse_proxy 10.44.0.16:5173\n}\n'
+MERGED = '# orbit: app-dev app-instance-17\nhttps://merged.proof-clones-95efde14.nested-dev {\n\treverse_proxy 10.44.0.17:80\n}\n'
+MARK = '\t# proof: a change the Gateway did not render\n'
 
 
 def script(name):
@@ -32,8 +35,8 @@ class RouteGuestScriptsTest(unittest.TestCase):
 
     def test_groups_sees_a_trailing_space_and_a_missing_last_newline(self):
         file = HEADER + '\n' + MAIN + '\n' + MERGED
-        hashes = [json.loads(self.run_on('GROUPS', text, 'app-instance-8')[0].stdout)
-                  for text in (file, file + '\n\n', file[:-1], file.replace('{\n}\n', '{\n} \n'))]
+        hashes = [json.loads(self.run_on('GROUPS', text, 'app-instance-17')[0].stdout)
+                  for text in (file, file + '\n\n', file[:-1], file[:-2] + '} \n')]
 
         self.assertEqual(len(hashes[0]), 1)
         # Blank lines after the last block separate it from a next one; its own bytes are the same.
@@ -41,13 +44,24 @@ class RouteGuestScriptsTest(unittest.TestCase):
         self.assertNotEqual(hashes[2], hashes[0])
         self.assertNotEqual(hashes[3], hashes[0])
 
-    def test_partial_edits_only_the_departing_sites_block_in_a_shared_group(self):
-        file = HEADER + '\n' + MAIN + '\n' + WEB_ROOT + '\n' + MERGED
-        answer, edited = self.run_on('PARTIAL', file, 'tests.clone.orbit')
+    def test_partial_edits_only_the_departing_https_block_in_a_shared_group(self):
+        # As the Node held it in proof run 38031: the departing web-root site first, beside the main site under one marker.
+        file = HEADER + '\n' + WEB_ROOT + '\n' + MAIN + '\n' + WEB_ROOT_DEV + '\n' + MERGED
+        answer, edited = self.run_on('PARTIAL', file, 'owned-95efde14.proof.test')
 
         self.assertEqual(answer.returncode, 0, answer.stderr)
-        self.assertEqual(edited, file.replace('tests.clone.orbit {\n', 'tests.clone.orbit {\n\t# proof: a change the Gateway did not render\n'))
-        self.assertNotEqual(self.run_on('PARTIAL', file, 'absent.orbit')[0].returncode, 0)
+        self.assertEqual(edited, file.replace('https://owned-95efde14.proof.test {\n', 'https://owned-95efde14.proof.test {\n' + MARK))
+        self.assertEqual(edited.count(MARK), 1)
+        # The case's restore takes the one line out again, byte for byte.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'Caddyfile'
+            path.write_text(edited)
+            subprocess.run(['sh', '-eu', '-c', 'sed -i "/^\\t# proof: a change the Gateway did not render\\$/d" "$1"', 'sh', str(path)], check=True)
+            self.assertEqual(path.read_text(), file)
+        # Only the dev site left: the line goes into it. A host no site serves changes nothing.
+        self.assertEqual(self.run_on('PARTIAL', HEADER + '\n' + WEB_ROOT_DEV, 'owned-95efde14.proof.test')[1].count(MARK), 1)
+        self.assertNotEqual(self.run_on('PARTIAL', file, 'absent.proof.test')[0].returncode, 0)
+        self.assertEqual(self.run_on('PARTIAL', file, 'absent.proof.test')[1], file)
 
 
 class RouteInTldTest(unittest.TestCase):

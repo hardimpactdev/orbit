@@ -49,13 +49,30 @@ for start, end in zip(starts, starts[1:]):
 print(json.dumps(found))'''
 # One line the Gateway did not render, put after the address line of the site block that serves a domain, in place (`partial`).
 PARTIAL = r'''import re, sys
-path, domain = sys.argv[1], sys.argv[2].encode()
+path, domain = sys.argv[1], sys.argv[2].lower()
 data = open(path, 'rb').read()
-line = re.search(rb'(?m)^' + re.escape(domain) + rb'(?:[ ,][^\n]*)? \{\n', data)
-if line is None:
+
+
+def hosts(line):
+    # A site address as the Gateway's guard reads it: whitespace, the scheme, a path and a port go (CaddyfileGroups::hosts).
+    return {re.sub(r':\d*$', '', re.sub(r'/.*$', '', re.sub(r'^[a-z][a-z0-9+.-]*://', '', token, flags=re.I))).lower()
+            for token in re.split(r'[\s,]+', line.strip()[:-1]) if token}
+
+
+# Each address line outside any block whose host is the departing one; the HTTPS site without a port first, then any.
+found, depth, at = [], 0, 0
+for raw in data.decode().splitlines(keepends=True):
+    line = raw.strip()
+    if line and not line.startswith('#'):
+        if depth == 0 and line.endswith('{') and not line.startswith('(') and domain in hosts(line):
+            found.append((':' in line.split('://')[-1], at + len(raw.encode())))
+        depth = max(0, depth + line.count('{') - line.count('}'))
+    at += len(raw.encode())
+if not found:
     sys.exit(f'no site block serves {sys.argv[2]}')
+end = sorted(found)[0][1]
 with open(path, 'r+b') as stream:
-    stream.write(data[:line.end()] + b'\t# proof: a change the Gateway did not render\n' + data[line.end():])
+    stream.write(data[:end] + b'\t# proof: a change the Gateway did not render\n' + data[end:])
 '''
 # Names no Route withdrawal may change: the Gateway's `.orbit` services and a name under each Instance suffix the VPN Node answers.
 UNAFFECTED_NAMES = ('gateway.orbit', 'reverb.orbit', 'swamp.orbit', 'review-check.nested-prod', 'review-check.nested-dev')
