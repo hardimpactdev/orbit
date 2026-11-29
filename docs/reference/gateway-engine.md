@@ -433,11 +433,15 @@ The features are `git.worktree.lossy_names`, `git.worktree.untracked_except`, `g
 | The state cannot be read | `git.instance_unreachable`, then `incus.instance.read`: a running copy is `not_a_repository` | Absent or failed is `unreachable` |
 | `HEAD`'s short name | The full read's branch; `counts_only`, main's `symbolic-ref --short`, only when `refs/stash`, a Git folder name or `heads/` could share it | A name that is not UTF-8 keeps the decoded name |
 | Names the bound cut | The work tree again with `heads_bound` `first: 0`, when a class holds fewer than its first five names | As the work tree |
-| No recorded baseline | The default's container read the same way, as main's `default_now` | A default that cannot be read leaves `baseline: none` |
+| No recorded baseline | The default's work tree, sent together with the copy's on one connection so the Node reads both at once, as main's `default_now` | A default that does not run or cannot be read leaves `baseline: none` |
 | The commit counts | `git.history.read` `count_set`: `tips: []`, `tips_refs` `heads`, `not_remotes`, `ignore_missing` | Failed is `not_a_repository` |
 | The held step | `reachable` pages with `tips_refs` `heads`, `count_set`'s `not`, `not_remotes` and `skip`, then `reached` on the default | A default that cannot answer inherits nothing |
 
 `untracked_except` carries the baseline's untracked set and the root `.env` and `.env.testing`. The baseline's stashes are left out in PHP, as main compares them. `count_set`'s `not` holds the baseline heads and the published commits of the repository's own object format, as main's `--ignore-missing` skips the others. Above 5,000 of them, only those the copy holds stay, by `reached` of the list from itself. While they still pass 5,000, those another of them reaches are dropped, since main's `--not` excludes them anyway: `reached` checks each part of 5,000 against every other, in up to three partitions.
+
+The first history order asks everything that needs no earlier answer. That is the count, whether the copy holds every head of the default (`reached` of them from themselves), and each branch's membership and own count when they fit the same order.
+
+A lost commit the default reaches from a head the copy holds is reached in the copy too, from that head, which is an exclusion. So a copy that holds every head of the default inherits nothing, and the held step needs no list. The 5,000-lost shape with no baseline takes two round trips: the two work trees together, then that order.
 
 With no lost commit, nothing more is read. Up to 5,000, `reachable` lists main's set page by page, so a branch counts exactly when the set holds its commit. For `default_now`, `reached` on the default then answers main's held step, and `count_set` subtracts it (`minus`). Above 5,000, main inherits nothing and lists nothing: each branch's membership is one commit less with its commit as `minus`. Own counts are read only for the five branches the answer names and the checked-out one, in main's byte order of names.
 

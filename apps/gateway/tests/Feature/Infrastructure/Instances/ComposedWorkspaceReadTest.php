@@ -793,3 +793,23 @@ it('reads not_a_repository above 5,000 held exclusions none of which another rea
     $composed = app(ContainerWorkspaceRead::class)->read($this->clone->refresh(), $published);
     expect(count($published))->toBe(5001)->and($composed['state'])->toBe('unknown')->and($composed['reason'])->toBe('not_a_repository');
 });
+
+it('reads the 5,000-lost-commit shape with no baseline in two round trips, inside the budget of a slow Node', function (): void {
+    // The proof's paged shape (work-read-composed, Op 38297): no recorded baseline, a local commit and 4,990 on a branch over it.
+    $clone = $this->folder.'/clone';
+    composedGit($clone, 'checkout', '-q', '-b', 'work');
+    composedCommit($clone, 'work.txt', "work\n");
+    composedGit($clone, 'checkout', '-q', '-b', 'bulk');
+    composedCommits($clone, 4990);
+    // Each round trip takes 0.9 s on the Node, so five in a row pass the 4 s: the copy's and the default's work trees go together, then one history order.
+    // Main's answer here is the proof's: dirty, 4,991 unpushed over the two branches, all on the checked-out one.
+    $executor = composedExecutor();
+    $executor->latency = 0.9;
+    $composed = app(ContainerWorkspaceRead::class)->read($this->clone);
+    expect($composed['state'])->toBe('dirty')->and($composed['baseline'])->toBe('default_now')->and($composed['unpushed'])->toBe(4991)
+        ->and($composed['commits'])->toBe(['count' => 4991, 'branch_count' => 2, 'branches' => [['name' => 'bulk', 'count' => 4991], ['name' => 'work', 'count' => 1]], 'head' => 4991])
+        ->and($composed['head'])->toBe('bulk')->and($composed['duration_ms'])->toBeLessThan(4000)
+        ->and($executor->rounds)->toBe([2, 1])
+        ->and(collect($executor->orders)->where('action', 'git.history.read')->flatMap(fn (array $order): array => $order['input']['queries'])
+            ->filter(fn (array $query): bool => isset($query['reachable'])))->toBeEmpty();
+});

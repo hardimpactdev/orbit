@@ -39,11 +39,13 @@ sequenceDiagram
       N-->>GW: Work tree state
       opt no recorded baseline
         GW->>EN: The default now<br/>its instance and tree
+        %%> Sent together with the copy's work tree on one connection, so the Node reads both at once: one round trip for the two
         N-->>GW: Default heads and stashes
         %%> main's default_now; a default that does not run or cannot be read leaves baseline none
       end
       %%> A copy whose every branch commit is a recorded head or a published commit has nothing lost: it ends here, one read in all
       GW->>EN: Commit counts<br/>git.history.read count_set
+      %%> One order: the count, whether the copy holds every head of the default (reached), and each branch's membership and own count when they fit
       EN->>N: Beyond baseline, published<br/>and remote-tracking refs
       N-->>GW: Total and per branch
       %%> tips_refs heads, not_remotes and ignore_missing: main's rev-list <tips> --not --remotes <negative>, exact and unbounded; batches stay inside one order
