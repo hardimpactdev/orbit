@@ -151,11 +151,11 @@ def wait_for(read, message, seconds, interval=0.25):
 
 class CloneLane:
     KINDS = ('instance.create', 'instance.destroy')
-    FAMILIES = 'host\npower\nproof\n'
+    FAMILIES = 'power\nproof\n'
     ROOT = '.'
-    # The executor families the capability switch adds (the create's, and the incus and firewall primitives the removal composes), an
+    # The executor families the capability switch adds (the create's, and the incus, firewall and host primitives the removal composes), an
     # action they then report, and one they must stop reporting without them.
-    FAMILY, PRESENT, ABSENT = 'instance\nfirewall\nincus', 'instance.clone', 'incus.instance.ensure'
+    FAMILY, PRESENT, ABSENT = 'instance\nfirewall\nhost\nincus', 'instance.clone', 'incus.instance.ensure'
     # Other actions the families must report exactly when they are enabled.
     ALSO = ('instance.work_read', 'incus.instance.read', 'incus.volume.list', 'ufw.rule.list', 'ufw.ensure_rule')
     # The catalogue primitives a composed removal may journal: never the deleted `instance.destroy`.
