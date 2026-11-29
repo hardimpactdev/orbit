@@ -41,11 +41,12 @@ def addressed_candidate(**interfaces):
     }
 
 
-def cgroup(group, anon=0, shmem=0, kernel=0, cache=0, sock=0, locked=0):
-    """A cgroup v2 memory.current and memory.stat. The kernel counts shmem and locked file pages inside file,
-    but only the file cache sits on the file LRUs; socket buffers are charged apart from kernel memory."""
+def cgroup(group, anon=0, shmem=0, kernel=0, cache=0, sock=0, locked=0, swap=0):
+    """A cgroup v2 memory.current, memory.stat and memory.swap.current. The kernel counts shmem and locked file pages
+    inside file, but only the file cache sits on the file LRUs; socket buffers are charged apart from kernel memory."""
     path = "/sys/fs/cgroup/" + group
     return {path + "/memory.current": f"{anon + shmem + kernel + cache + sock + locked}\n",
+            path + "/memory.swap.current": f"{swap}\n",
             path + "/memory.stat": (f"anon {anon}\nfile {cache + shmem + locked}\nkernel {kernel}\nsock {sock}\nshmem {shmem}\n"
                                     f"active_file {cache // 2}\ninactive_file {cache - cache // 2}\nunevictable {locked}\n")}
 
@@ -73,16 +74,16 @@ class ReleaseTest(unittest.TestCase):
     def test_capacity_refuses_each_shortage_before_mutating_a_release(self):
         gib, mib = 1024**3, 1024**2
         prep = {"name": "prepare-instance-8", "status": "Frozen", "expanded_config": {},
-                "state": {"memory": {"usage": mib, "swap_usage": gib}},
+                "state": {"memory": {"usage": mib, "swap_usage": 0}},
                 "expanded_devices": {"root": {"pool": "selected-pool"}}}
-        # Incus's usage counts live's file cache; the cgroup says what it holds.
+        # Incus's usage counts live's file cache and reports no preparer swap; the cgroups say what each holds.
         live = {"name": "instance-8-" + SHA[:12], "status": "Running", "expanded_config": {"limits.memory": "2GiB"},
                 "state": {"memory": {"usage": 4 * gib, "swap_usage": 0, "total": 2 * gib}}}
         args = ["capacity", "instance-8", "--live", SHA[:12]]
         for ram, swap, disk, shortage in [(6, 1, 10, None), (5, 1, 10, "ram"), (6, 0, 10, "swap"), (6, 1, 3, "pool")]:
             files = {"/proc/meminfo": f"MemAvailable: {ram * gib // 1024} kB\nSwapFree: {swap * gib // 1024} kB",
                      "/proc/swaps": "Filename\tType\tSize\tUsed\tPriority\n/swap.img\tfile\t1\t0\t-2\n",
-                     **cgroup("lxc.payload.orbit-releases_" + prep["name"], kernel=mib),
+                     **cgroup("lxc.payload.orbit-releases_" + prep["name"], kernel=mib, swap=gib),
                      **cgroup("lxc.payload.orbit-releases_" + live["name"], anon=gib - mib, kernel=mib, cache=3 * gib)}
             pool = json.dumps({"space": {"total": disk * gib, "used": 0}})
             with self.subTest(shortage=shortage), patch.object(release, "preparer", return_value=prep), \
@@ -101,18 +102,20 @@ class ReleaseTest(unittest.TestCase):
         gib, mib = 1024**3, 1024**2
         group = "lxc.payload.orbit-releases_gateway-" + SHA[:12]
         container = {"name": "gateway-" + SHA[:12], "status": "Running", "expanded_config": {},
-                     "state": {"memory": {"usage": 3 * gib + 800 * mib, "swap_usage": 100 * mib, "total": 8 * gib}}}
-        with node_files(cgroup(group, anon=700 * mib, shmem=20 * mib, kernel=80 * mib, cache=3 * gib)):
+                     "state": {"memory": {"usage": 3 * gib + 800 * mib, "swap_usage": 0, "total": 8 * gib}}}
+        with node_files(cgroup(group, anon=700 * mib, shmem=20 * mib, kernel=80 * mib, cache=3 * gib, swap=100 * mib)):
             self.assertEqual(release.memory_use(container), (900 * mib, 800 * mib, 100 * mib))
             # A configured limit stays the larger figure.
             limited = {**container, "expanded_config": {"limits.memory": "2GiB"},
                        "state": {"memory": {**container["state"]["memory"], "total": 2 * gib}}}
             self.assertEqual(release.memory_use(limited), (2 * gib, 800 * mib, 100 * mib))
         # Queued socket buffers and locked file pages are charged and cannot be dropped, so they count.
-        with node_files(cgroup(group, anon=700 * mib, sock=25 * mib, locked=6 * mib, cache=3 * gib)):
+        with node_files(cgroup(group, anon=700 * mib, sock=25 * mib, locked=6 * mib, cache=3 * gib, swap=100 * mib)):
             self.assertEqual(release.memory_use(container)[1], 731 * mib)
-        # A frozen preparer that swapped its work out still holds its kernel memory; a zero swap reading is genuine.
-        frozen = {**container, "status": "Frozen", "state": {"memory": {"usage": 30 * mib, "swap_usage": 0}}}
+        # A frozen preparer that swapped its work out still holds its kernel memory; a measured zero swap is genuine.
+        frozen = {**container, "status": "Frozen", "state": None}
+        with node_files(cgroup(group, kernel=30 * mib, swap=18153472)):
+            self.assertEqual(release.memory_use(frozen), (30 * mib + 18153472, 30 * mib, 18153472))
         with node_files(cgroup(group, kernel=30 * mib)):
             self.assertEqual(release.memory_use(frozen), (30 * mib, 30 * mib, 0))
         # A stopped container has no cgroup and holds nothing.
@@ -122,26 +125,19 @@ class ReleaseTest(unittest.TestCase):
     def test_container_memory_refuses_an_unreadable_or_empty_cgroup(self):
         group = "lxc.payload.orbit-releases_gateway-" + SHA[:12]
         files = cgroup(group, anon=1024**2)
-        current, stat = (key for key in files)
-        container = {"name": "gateway-" + SHA[:12], "status": "Running", "expanded_config": {},
-                     "state": {"memory": {"usage": 1024**3, "swap_usage": 0}}}
-        for case, read in (("no memory.current", {stat: files[stat]}), ("no memory.stat", {current: files[current]}),
-                           ("no file LRU field", {current: files[current], stat: "anon 5\nfile 0\n"}),
-                           ("garbled", {current: "many\n", stat: files[stat]}),
-                           ("only file cache", cgroup(group, cache=1024**3))):
-            with self.subTest(case), node_files(read), self.assertRaisesRegex(ValueError, "cannot measure"):
-                release.memory_use(container)
-
-    def test_container_memory_refuses_without_incus_memory_telemetry(self):
-        # Incus reports a usage of 0 when it cannot read a container's cgroup, so its swap reading is unknown too.
-        group = "lxc.payload.orbit-releases_prepare-gateway"
+        current, swap, stat = (key for key in files)
         for status in ("Running", "Frozen"):
-            for case, state in (("no state", None), ("no memory", {}), ("empty memory", {"memory": {}}),
-                                ("zero usage", {"memory": {"usage": 0, "swap_usage": 0}}),
-                                ("no swap reading", {"memory": {"usage": 1024**2}})):
-                container = {"name": "prepare-gateway", "status": status, "expanded_config": {}, "state": state}
-                with self.subTest(status=status, case=case), node_files(cgroup(group, anon=1024**3)), \
-                        self.assertRaisesRegex(ValueError, "cannot measure prepare-gateway"):
+            # Incus reads its usage and swap counters separately; neither is read, so they cannot hide a failed read.
+            container = {"name": "gateway-" + SHA[:12], "status": status, "expanded_config": {},
+                         "state": {"memory": {"usage": 442368, "swap_usage": 0}}}
+            for case, read in (("no memory.current", {swap: files[swap], stat: files[stat]}),
+                               ("no memory.stat", {current: files[current], swap: files[swap]}),
+                               ("no memory.swap.current", {current: files[current], stat: files[stat]}),
+                               ("no file LRU field", {current: files[current], swap: files[swap], stat: "anon 5\nfile 0\n"}),
+                               ("garbled", {current: "many\n", swap: files[swap], stat: files[stat]}),
+                               ("garbled swap", {current: files[current], swap: "max\n", stat: files[stat]}),
+                               ("only file cache", cgroup(group, cache=1024**3))):
+                with self.subTest(status=status, case=case), node_files(read), self.assertRaisesRegex(ValueError, "cannot measure"):
                     release.memory_use(container)
 
     def test_first_gateway_build_counts_host_fpm_and_gateway_processes_without_file_cache(self):
@@ -204,7 +200,7 @@ class ReleaseTest(unittest.TestCase):
         args = ["capacity", "gateway", "--host-gateway"]
         group = "system.slice/orbit-process-4.service"
         whole = cgroup(group, anon=mib)
-        current, stat = (key for key in whole)
+        current, _swap, stat = (key for key in whole)
         for case, files in (("unreadable", {}), ("no memory.current", {stat: whole[stat]}),
                             ("no file LRU field", {current: whole[current], stat: "anon 5\nshmem 0\n"}),
                             ("only file cache", cgroup(group, cache=mib))):

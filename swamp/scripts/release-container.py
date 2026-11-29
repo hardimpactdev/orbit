@@ -73,30 +73,28 @@ def release(target, revision):
     return record
 
 
-def resident(group):
+def cgroup_memory(group, swap=False):
     """The memory a cgroup holds that the kernel cannot drop on demand: its whole charge, less the file cache on the
     file LRUs (active_file and inactive_file), which MemAvailable already counts as free. Anonymous, shared, locked,
-    socket and kernel memory stay counted."""
+    socket and kernel memory stay counted. With swap, also what it has swapped out; swap holds no cache."""
     path = Path("/sys/fs/cgroup") / group.lstrip("/")
     try:
         stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
-        return int((path / "memory.current").read_text()) - int(stat["active_file"]) - int(stat["inactive_file"])
+        held = int((path / "memory.current").read_text()) - int(stat["active_file"]) - int(stat["inactive_file"])
+        return held, int((path / "memory.swap.current").read_text()) if swap else 0
     except (OSError, KeyError, ValueError) as error:
         raise ValueError("cannot measure " + group) from error
 
 
 def memory_use(record):
-    memory = (record.get("state") or {}).get("memory") or {}
     held, swap = 0, 0
     if record["status"] != "Stopped":
-        # Incus's usage counts file cache, so the container's cgroup is read instead. Incus reports a usage of 0 when
-        # it cannot read the cgroup, so a zero there leaves the swap reading unknown. Swap holds no cache.
-        if memory.get("usage", 0) <= 0 or memory.get("swap_usage", -1) < 0:
-            raise ValueError("cannot measure " + record["name"])
-        held, swap = resident("lxc.payload." + PROJECT + "_" + record["name"]), memory["swap_usage"]
-        if held <= 0:
+        # Incus's usage counts file cache and reports an unreadable counter as 0, so the cgroup is read instead.
+        held, swap = cgroup_memory("lxc.payload." + PROJECT + "_" + record["name"], swap=True)
+        if held <= 0 or swap < 0:
             raise ValueError("cannot measure " + record["name"])
     # Incus resolves byte and percentage limits against the Node in the state API.
+    memory = (record.get("state") or {}).get("memory") or {}
     limit = memory.get("total", 0) if record["expanded_config"].get("limits.memory") else 0
     return max(held + swap, limit), held, swap
 
@@ -113,7 +111,7 @@ def host_gateway_memory():
             continue
         if (unit["Id"] == "php8.5-fpm.service"
                 or unit.get("WorkingDirectory", "").rstrip("/") == "/home/orbit/orbit/apps/gateway"):
-            held = resident(unit["ControlGroup"]) if unit.get("ControlGroup") else 0
+            held = cgroup_memory(unit["ControlGroup"])[0] if unit.get("ControlGroup") else 0
             if held <= 0:
                 raise ValueError("cannot measure " + unit["Id"])
             total += held
