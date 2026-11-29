@@ -1,7 +1,7 @@
 id: e8b5f0f8-e494-54e6-ab01-148c1a7dbdba
 name: instance-clone-check
 autoContinue: false
-description: 'Check the clone on the Node: the checked-out commit and the account''s private .env.'
+description: 'Check the clone on the Node: the commit its current link serves and the account''s private .env.'
 vaults:
 - orbit-control-inputs
 inputs:
@@ -117,7 +117,7 @@ jobs:
         - -c
         - core.hooksPath=/dev/null
         - -C
-        - ${{ inputs.intent.checkout }}
+        - ${{ inputs.intent.home.path + "/current" }}
         - rev-parse
         - --verify
         - HEAD^{commit}
@@ -157,7 +157,7 @@ jobs:
       type: assert
       expr: steps.commit.outputs.stdout.trim() == inputs.source.commit && steps.environment.outputs.stdout.trim() == inputs.intent.user
         + " orbit-env 640\n" + inputs.intent.environment_path + "/.env"
-      message: The clone is not on its fetched commit, or its .env is not the account's home file, readable by orbit-env only, that the release links to.
+      message: The clone's current link does not serve its fetched commit, or its .env is not the account's home file, readable by orbit-env only, that the release links to.
       severity: high
     dependsOn:
     - step: environment

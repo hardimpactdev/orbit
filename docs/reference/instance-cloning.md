@@ -58,7 +58,7 @@ Each production Instance gets its own Unix account `orbit-app-<project_id>` and 
 
 ### Source
 
-Orbit fetches committed source from the Project repository into `releases/initial` using a scoped GitHub App read token (or anonymous access for public repos). Working files, dependencies, and logs from the candidate are not copied. When candidate and clone use the same branch, their commits must match. Orbit links the release's `.env` to `<home>/.env` and writes the release-layout marker under `/var/lib/orbit/app-instance-sources/<instance>`.
+Orbit fetches committed source from the Project repository into `releases/initial` using a scoped GitHub App read token (or anonymous access for public repos). Working files, dependencies, and logs from the candidate are not copied. When candidate and clone use the same branch, their commits must match. Orbit links the release's `.env` to `<home>/.env`, links `<home>/current` to `releases/initial`, and writes the release-layout marker under `/var/lib/orbit/app-instance-sources/<instance>`. A retry keeps a `current` that already names `releases/initial` and fails on any other. The first deploy adopts that checkout, as [After a clone](/reference/production-containers#after-a-clone) describes.
 
 ### Environment
 
@@ -74,7 +74,7 @@ Orbit copies the Project's production Process and Schedule definitions at admiss
 
 ### Preview Route
 
-Web-serving Projects receive a private preview Route using `<preview_name>.<node-tld>`. Orbit generates the Node key and CSR, signs it with the Gateway CA, publishes Caddy, and verifies TLS before activating the Route. The production PHP-FPM pool is created on the first deployment.
+Web-serving Projects receive a private preview Route using `<preview_name>.<node-tld>`. Orbit generates the Node key and CSR, signs it with the Gateway CA, publishes Caddy with its root under `<home>/current`, and verifies the TLS chain before activating the Route. Until the first deploy nothing runs PHP for the clone, so the check verifies TLS only and accepts any HTTP status; the first deploy switches the Route to its `live` container, whose readiness requires HTTP `200`.
 
 ## Result and retries
 

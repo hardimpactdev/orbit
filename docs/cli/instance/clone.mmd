@@ -98,7 +98,7 @@ sequenceDiagram
   %%> - creates the account `orbit-app-7` and its home on Node 14 with `@swamp/cfgmgmt/user`
   %%> - writes the vault token as a 0600 credential file with `@swamp/cfgmgmt/file`; git reads it, so the token never enters argv
   %%> - fetches the committed source into the home's release layout and checks out the commit
-  %%> - leaves `current` absent until the first deploy
+  %%> - links `current` to `releases/initial`, the checkout the first deploy adopts
   SW->>N: Write .env, prepare Vite+<br/>@swamp/cfgmgmt/file · vp install
   %%> What it does:
   %%> - creates the `orbit-env` group when the Node lacks it, and gives it traverse on the home with one `setfacl` argv, as Caddy has on a release
@@ -140,8 +140,8 @@ sequenceDiagram
   end
   SW->>N: Check the clone<br/>@swamp/cfgmgmt check · curl
   %%> What it does:
-  %%> - checks the checked-out commit and the `.env` file
-  %%> - probes the preview site over TLS
+  %%> - checks the commit that `current` serves and the `.env` file
+  %%> - probes the preview site's TLS chain; no PHP serves it before the first deploy
   opt --sqlite-source-path
     SW->>C: Remove the snapshot<br/>always runs · best effort
     %%> What it does:

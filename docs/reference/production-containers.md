@@ -87,7 +87,7 @@ Any shell expansion, glob, mismatched Node version, or other path under `/opt/or
 
 ### After a clone
 
-[`instance:clone`](/reference/instance-cloning) creates a host production checkout (optionally seeding `database.sqlite` via `--sqlite-source-path`). Its first container deploy runs the checkout migration below. Placements without an existing checkout start directly with a fresh preparation container and empty `/srv/shared` volume.
+[`instance:clone`](/reference/instance-cloning) leaves a host production checkout: `<home>/releases/initial` at the clone's commit, `<home>/current` linked to it, and `<home>/.env` (optionally seeding `<home>/database.sqlite` via `--sqlite-source-path`). Its first container deploy runs the checkout migration below: it adopts the commit that `current` serves, copies the shared files and SQLite into `/srv/shared`, and switches the preview Route to the new `live` container. Placements without an existing checkout start directly with a fresh preparation container and empty `/srv/shared` volume.
 
 ### A checkout production Instance
 
