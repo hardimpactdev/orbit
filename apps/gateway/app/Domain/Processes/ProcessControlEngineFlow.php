@@ -23,14 +23,16 @@ use LogicException;
  * and restart.mmd), for a host systemd unit or a host Docker container on the Process's Node. A unit's start or stop is one
  * desired-state step on the catalogue primitive `systemd.unit.ensure` in its strict form (a loaded unit, exact states, a code
  * per phase, and a stop's final plain stop), with the unit name, boot policy and budget the Gateway sends. A container's start
- * or stop is still one `process.ensure_state`. A restart is not a desired state, so it is two: `process.read_instance` reads the
- * run it replaces, and `process.restart` carries that run in its order, acts only while the Process still runs it, and records
- * its attempt before it calls the runtime, so a lost receipt or a resend never restarts twice. The container branches and the
- * restart move to the docker and `systemd.unit.restart` primitives once those keep today's read-backs and failed steps (ADR 0271
- * row 5). The end records through the Process's own projection, as a Swamp run's end did.
+ * or stop is one desired-state step on `docker.container.ensure` in its parity form (one read, the change only when the status
+ * differs, a read-back of status and image), with the container name, image and request limit the Gateway sends. A restart is
+ * not a desired state, so it is two: `process.read_instance` reads the run it replaces, and `process.restart` carries that run in
+ * its order, acts only while the Process still runs it, and records its attempt before it calls the runtime, so a lost receipt
+ * or a resend never restarts twice. The restart moves to the docker and `systemd.unit.restart` primitives once those keep
+ * today's read-backs and failed steps (ADR 0271 row 5). The end records through the Process's own projection, as a Swamp run's
+ * end did.
  *
- * A Node that does not report a step's action, or for a unit the strict input (`systemd.unit.strict`), keeps the whole
- * Operation on Swamp (EngineKinds::routes).
+ * A Node that does not report a step's action, or its input (for a unit `systemd.unit.strict` and `systemd.unit.strict_parity`,
+ * for a container `docker.container.parity`), keeps the whole Operation on Swamp (EngineKinds::routes).
  *
  * Eligibility comes from the Process and its placement, for both verbs, so one Process never splits its lifecycle across
  * engines. These stay on Swamp (EngineUnsupported): a dev-server Process (`vp-dev`, `vite`: dev route, listener, awake marker),
@@ -72,7 +74,20 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
      */
     private const array BaseCodes = ['host.input_invalid' => 'process.input_invalid', 'unit.missing' => 'process.unit_missing',
         'unit.apply_failed' => 'process.apply_failed', 'unit.stop_failed' => 'process.unit_stop_failed', 'unit.read_failed' => 'process.read_failed',
-        'unit.state_mismatch' => 'process.state_mismatch'];
+        'unit.state_mismatch' => 'process.state_mismatch', 'docker.input_invalid' => 'process.input_invalid',
+        'docker.container_missing' => 'process.container_missing', 'docker.api_failed' => 'process.apply_failed',
+        'docker.readback_failed' => 'process.read_failed', 'docker.readback_mismatch' => 'process.state_mismatch',
+        'docker.image_mismatch' => 'process.state_mismatch'];
+
+    public const string ContainerAction = 'docker.container.ensure';
+
+    /**
+     * The parity input of docker.container.ensure (ORB-6457): the container branch of `process.ensure_state` for a start or a
+     * stop, with its image read-back and a code per phase. An executor without it goes to Swamp.
+     *
+     * @var list<string>
+     */
+    public const array ContainerFeatures = ['docker.container.parity'];
 
     public const string Action = 'process.ensure_state';
 
@@ -82,6 +97,9 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
 
     /** Each systemctl call's limit, which parity strict mode applies per call: the base's `timeout 20`. */
     private const int CallMs = 20_000;
+
+    /** Each Docker request's limit in a parity order: the base's `timeout 20` on each docker command. */
+    private const int RequestSeconds = 20;
 
     private const string Step = 'converge';
 
@@ -103,7 +121,7 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         }
 
         return [self::unit($operation) ? new StepSpec(self::Step, $node, self::UnitAction, $target, budgetMs: 120_000, resendMs: 15_000, features: self::UnitFeatures)
-            : new StepSpec(self::Step, $node, self::Action, $target, budgetMs: 120_000, resendMs: 15_000)];
+            : new StepSpec(self::Step, $node, self::ContainerAction, $target, budgetMs: 120_000, resendMs: 15_000, features: self::ContainerFeatures)];
     }
 
     public function input(Operation $operation, string $step, EngineRun $run): array
@@ -124,6 +142,10 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
             $unit = ['unit' => ValidatedData::string($input['name']), 'enabled' => $enabled, 'budget_ms' => self::CallMs, 'strict' => true];
 
             return $running ? [...$unit, 'state' => 'running'] : [...$unit, 'state' => 'stopped', 'final_stop' => true];
+        }
+        if ($action === self::ContainerAction) {
+            return ['parity' => true, 'name' => ValidatedData::string($input['name']), 'state' => $running ? 'running' : 'stopped',
+                'image' => ValidatedData::string($input['image']), 'timeout_seconds' => self::RequestSeconds];
         }
         $process = ['process_id' => $operation->target_id, 'runtime' => $input['runtime'], 'name' => $input['name']];
         if ($step === self::ReadStep) {
@@ -196,14 +218,14 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
     }
 
     /**
-     * The failure a base run records for the same phase: a strict unit step reads as the `process.ensure_state` step it replaces,
-     * with the process family's code, in its failed step and its detail.
+     * The failure a base run records for the same phase: a strict unit or parity container step reads as the
+     * `process.ensure_state` step it replaces, with the process family's code, in its failed step and its detail.
      *
      * @return array{failed_step: string, detail: string, stderr_recorded: false}
      */
     private static function failure(Operation $operation, string $step, string $action, string $code): array
     {
-        if ($action === self::UnitAction) {
+        if (in_array($action, [self::UnitAction, self::ContainerAction], true)) {
             [$action, $code] = [self::Action, self::BaseCodes[$code] ?? $code];
         }
 

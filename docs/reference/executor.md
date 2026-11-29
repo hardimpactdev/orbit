@@ -941,7 +941,7 @@ When `instance.t3` receives `pairing` (`{label, scopes}`) on an executor adverti
 
 ### The process family
 
-The `process` family (`crates/process`) runs the container branch of [`process.start`, `process.stop`](/reference/gateway-engine#processstart-and-processstop) and [`process.restart`](/reference/gateway-engine#processrestart). A unit's start and stop and the Node timer of [`schedule.enable`](/reference/gateway-engine#scheduleenable) compose the strict `systemd.unit.ensure` instead: no Gateway flow sends `schedule.ensure_timer`.
+The `process` family (`crates/process`) runs [`process.restart`](/reference/gateway-engine#processrestart). A unit's start and stop and the Node timer of [`schedule.enable`](/reference/gateway-engine#scheduleenable) compose the strict `systemd.unit.ensure` instead, and a container's start and stop the parity `docker.container.ensure`. A new admission sends neither `process.ensure_state` nor `schedule.ensure_timer`; only a step bound with one before the release still sends it.
 
 App-dev enables it from agent 0.31.0 (`NodeExecutorInput::FamilySince`); its restart actions come with agent 0.33.0, and the Gateway routes a restart only to a Node that reports them. App-prod does not enable the family yet. Its actions target a part of the Node (`<node>:process-<id>`, `<node>:schedule-<uuid>`), so two orders for one Process or Schedule run one at a time. Every name is checked against the Process or Schedule it belongs to, and every command is a fixed argv. Each change runs only when the read state differs, so a repeat reports `applied` with 0 changes.
 
