@@ -243,8 +243,6 @@ actions! {
     InstanceClubKey = "instance.club_key", Instance, Node;
     /// Copy a nested-fleet copy's own inner volume from its default's volume seed (ADR 0271). Its target is the Node.
     InstanceCopyVolume = "instance.copy_volume", Instance, Node;
-    /// Force stops and removes a development clone and its admitted Node resources (ADR 0271).
-    InstanceDestroy = "instance.destroy", Instance, Instance, fenced;
     /// Fetch an Instance's branch into the Node's mirror of its repository (ADR 0271). Its target is the Node.
     InstanceFetchBranch = "instance.fetch_branch", Instance, Node, fenced;
     /// Wait until a nested-fleet copy's inner fleet runs and is ready, beside its checkout (ADR 0271). Its target is the

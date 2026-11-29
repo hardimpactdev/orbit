@@ -71,7 +71,7 @@ final readonly class Engine
      * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
      * other success status is not its result.
      */
-    private const array FencedSuccess = ['instance.destroy' => 'done', 'instance.fetch_branch' => 'output',
+    private const array FencedSuccess = ['instance.fetch_branch' => 'output',
         'tls.ensure_csr' => 'output',
         // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
         // changes and the paths its tree walk left out as output.
