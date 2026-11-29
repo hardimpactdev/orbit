@@ -1,5 +1,5 @@
 //! The firewall family of the executor (ADR 0271): `ufw.ensure_rule`, a desired-state primitive on one ufw rule, and
-//! `ufw.rule.list`, a read of the added rules under one comment prefix.
+//! `ufw.rule.list`, a read of ufw's rules under one comment prefix.
 //!
 //! The Gateway sends one typed rule. The primitive reads the Node's own table, places the rule by Orbit's order
 //! ([`plan`]), applies each change as an argument list it builds itself, reads the table again and checks it. It
@@ -45,12 +45,20 @@ pub trait Ufw {
     /// `firewall.read_failed` when ufw cannot be read.
     fn status(&self) -> Result<String, Failure>;
 
-    /// The output of `ufw show added`, which ufw answers whether or not the firewall is active.
+    /// ufw's own rule records of one family, `/etc/ufw/user.rules` or `/etc/ufw/user6.rules`, which ufw keeps whether or
+    /// not the firewall is active.
     ///
     /// # Errors
     ///
-    /// `firewall.read_failed` when ufw cannot be read.
-    fn added(&self) -> Result<String, Failure>;
+    /// `firewall.read_failed` when the file cannot be read.
+    fn records(&self, family: IpFamily) -> Result<String, Failure>;
+
+    /// Whether ufw keeps IPv6 rules: `IPV6=yes` in `/etc/default/ufw`.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.read_failed` when the file cannot be read.
+    fn ipv6(&self) -> Result<bool, Failure>;
 
     /// Runs `ufw` with these arguments.
     ///
@@ -60,17 +68,41 @@ pub trait Ufw {
     fn apply(&self, args: &[String]) -> Result<(), Failure>;
 }
 
+/// One of ufw's two address families, each with its own record file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IpFamily {
+    /// IPv4: `/etc/ufw/user.rules`.
+    Four,
+    /// IPv6: `/etc/ufw/user6.rules`.
+    Six,
+}
+
 /// The Node's own ufw, each call bounded by `timeout`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NodeUfw;
 
 impl Ufw for NodeUfw {
     fn status(&self) -> Result<String, Failure> {
-        read(&["status", "numbered"])
+        match Command::new(TIMEOUT).args(["30", UFW, "status", "numbered"]).output() {
+            Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+            Ok(output) => Err(Failure {
+                code: "firewall.read_failed",
+                detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            }),
+            Err(error) => Err(Failure { code: "firewall.read_failed", detail: error.to_string() }),
+        }
     }
 
-    fn added(&self) -> Result<String, Failure> {
-        read(&["show", "added"])
+    fn records(&self, family: IpFamily) -> Result<String, Failure> {
+        file(match family {
+            IpFamily::Four => "/etc/ufw/user.rules",
+            IpFamily::Six => "/etc/ufw/user6.rules",
+        })
+    }
+
+    fn ipv6(&self) -> Result<bool, Failure> {
+        Ok(file("/etc/default/ufw")?.lines().any(|line| line.trim() == "IPV6=yes"))
     }
 
     fn apply(&self, args: &[String]) -> Result<(), Failure> {
@@ -85,16 +117,18 @@ impl Ufw for NodeUfw {
     }
 }
 
-/// One fixed read of ufw, bounded by `timeout`.
-fn read(args: &[&str]) -> Result<String, Failure> {
-        match Command::new(TIMEOUT).arg("30").arg(UFW).args(args).output() {
-            Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
-            Ok(output) => Err(Failure {
-                code: "firewall.read_failed",
-                detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            }),
-            Err(error) => Err(Failure { code: "firewall.read_failed", detail: error.to_string() }),
-        }
+/// One of ufw's own files, at most 8 MiB.
+fn file(path: &str) -> Result<String, Failure> {
+    use std::io::Read;
+    let failed = |detail: String| Failure { code: "firewall.read_failed", detail };
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(8 << 20).read_to_string(&mut text))
+        .map_err(|error| failed(format!("{path}: {error}")))?;
+    if text.len() >= 8 << 20 {
+        return Err(failed(format!("{path}: over 8 MiB")));
+    }
+    Ok(text)
 }
 
 /// Converges one rule and returns how many ufw changes it made; 0 means the rule was already right.
@@ -123,7 +157,7 @@ pub fn ensure_rule(ufw: &impl Ufw, input: &serde_json::Value) -> Result<u32, Fai
     Ok(u32::try_from(commands.len()).unwrap_or(u32::MAX))
 }
 
-/// `ufw.rule.list`: the added rules whose comment starts with the input's `comment_prefix`, as typed tuples.
+/// `ufw.rule.list`: the rules whose comment starts with the input's `comment_prefix`, as typed tuples.
 ///
 /// # Errors
 ///

@@ -105,9 +105,13 @@ impl Ufw for Double {
         Ok(self.text())
     }
 
-    fn added(&self) -> Result<String, Failure> {
-        // A rule without an exact comment never reads `ufw show added`.
-        Err(Failure::from("test.added_unexpected"))
+    fn records(&self, _: super::IpFamily) -> Result<String, Failure> {
+        // A rule without an exact comment never reads ufw's record files.
+        Err(Failure::from("test.records_unexpected"))
+    }
+
+    fn ipv6(&self) -> Result<bool, Failure> {
+        Err(Failure::from("test.records_unexpected"))
     }
 
     fn apply(&self, args: &[String]) -> Result<(), Failure> {

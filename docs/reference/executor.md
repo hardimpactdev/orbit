@@ -244,32 +244,37 @@ The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action:
 
 | Comment | Form |
 | --- | --- |
-| `orbit` or `orbit <text>` | The port rule `allow\|deny in proto <protocol> from <source> to any port <port>`, matched by its tuple in `ufw status numbered` and placed by Orbit's rule order. It refuses an inactive ufw and the tuple fields below. |
+| `orbit` or `orbit <text>` | The port rule `allow\|deny in proto <protocol> from <source> to any port <port>`, matched by its tuple in `ufw status numbered` and placed by Orbit's rule order. It refuses an inactive ufw and the exact form's fields. |
 | `orbit:<name>`, up to 58 letters, digits, `.`, `_`, `:` or `-` | The exact form: the full tuple, owned by this comment (feature `ufw.ensure_rule_tuple`). |
 
-The exact form's tuple:
+The exact form takes ufw's full tuple. Each new field may be left out, but never sent as `null`, so the positional inputs of six and seven values read as before.
 
-- `route: true` makes a `ufw route` rule.
-- `interface_in` gives `in on <interface>`; `interface_out` gives `out on <interface>`, on a route rule only.
+- `route: true` makes a `ufw route` rule. `action` is `allow`, `deny`, `reject` or `limit`, and `log` is `log` or `log-all`.
+- `interface_in` gives `in on <interface>` and `interface_out` gives `out on <interface>`. A plain rule takes one of them; a route rule takes either or both.
+- `direction` is `in` or `out`. Its default is `out` with `interface_out` alone, and `in` otherwise.
+- A `direction` that disagrees with the interfaces is refused.
 - `source` and `destination` are `any` or one address or network. `destination` is `any` when it is left out.
 - An address is written as ufw writes it back: canonical and without host bits. A prefix of 0 or of the whole address is refused.
-- `protocol` `any` is one line each for `tcp` and `udp`. `retain` is refused.
+- `port` is `any`, one port, a range or a list; `source_port` is optional. `source_app` and `destination_app` name ufw applications.
+- `protocol` is `any` or one protocol, as ufw keeps it: `any` is one rule for every protocol. `retain` is refused.
 
-The exact form reads `ufw show added` and renders each line as ufw writes it there. A line belongs to the rule only when it carries the exact comment:
+The exact form reads ufw's own records: the `### tuple ###` lines of `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`. ufw keeps them whether or not the firewall is active. They hold each family apart and each comment hex-encoded, so a comment over several lines is read whole.
 
-- A line with the same specification and another comment, or none, refuses `firewall.rule_foreign` before any change. This holds for `present` and `absent` alike.
-- ufw keeps one line per specification, so adding over a foreign line would only rewrite its comment.
-- `present` appends the missing line with `ufw [route] <spec> comment <comment>`, as ufw places it. It still refuses an inactive ufw.
-- `absent` deletes its own line with `ufw --force [route] delete <spec>`, on an active or an inactive ufw.
-- Each reads its lines back: `firewall.verify_failed` or `firewall.remove_verify_failed`.
+- The rule's own record matches it in traffic, action, log and comment.
+- ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule.
+- So another record with the rule's traffic refuses `firewall.rule_foreign` before any change. This holds for `present` and `absent` alike.
+- A rule from and to anywhere is one record per family. With `IPV6=yes` in `/etc/default/ufw`, it needs the IPv6 record too.
+- `present` adds the rule for a needed family that lacks it. That repairs a lost half.
+- `present` runs `ufw [route] <spec> comment <comment>` with the words ufw itself writes for the rule, appended as ufw places it. It still refuses an inactive ufw.
+- `absent` runs `ufw --force [route] delete <spec>` while either family holds the rule, on an active or an inactive ufw.
+- Each reads the records back: `firewall.verify_failed` or `firewall.remove_verify_failed`.
 
-`ufw.rule.list` takes `comment_prefix`: `orbit:` and the characters of a name. In `orbit:instance-12-`, the trailing `-` keeps `orbit:instance-120-` out. It reads `ufw show added` on an active or an inactive ufw, and it is read-only: no journal record and no target lock.
+`ufw.rule.list` takes `comment_prefix`: `orbit:` and the characters of a name. In `orbit:instance-12-`, the trailing `-` keeps `orbit:instance-120-` out.
 
-- It answers `{"rules": [...]}`, in ufw's order. Each rule is in the exact form's input without `ensure`, so the Gateway sends it back with `ensure: absent`.
-- A rule's fields are `route`, `action`, `source`, `destination`, `port`, `protocol` and `comment`.
-- `interface_in` and `interface_out` appear only when set.
-- A matching line outside that form refuses `firewall.rule_unaddressable`.
-- Such a line lacks a protocol, or holds a source port, a log option or an application.
+- It answers `{"rules": [...]}` in ufw's order, one entry for both families of a rule.
+- Each rule is in the exact form's input without `ensure`. The Gateway sends it back with `ensure: absent`.
+- An application rule answers its application with `port` and `protocol` `any`: its profile gives them.
+- A matching record whose comment is not exact, such as one over two lines, refuses `firewall.rule_unaddressable`.
 - More than 256 rules, or an answer over the reply bound, refuses `firewall.output_too_large`.
 
 `ufw.ensure_rule` is receipt-fenced (feature `ufw.ensure_rule_fenced`). An order that expires before its target lock settles nothing, and its result goes back only after its `done` record.
