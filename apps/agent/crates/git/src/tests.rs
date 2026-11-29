@@ -6145,7 +6145,16 @@ fn count_set_tips_refs_reads_every_branch_and_the_stash_as_main_does_with_700_br
         )),
         "git.ref_symbolic"
     );
-    for kinds in [json!(["tags"]), json!("heads"), json!(null)] {
+    for kinds in [
+        json!(["tags"]),
+        json!("heads"),
+        json!(null),
+        json!([{"heads": null}]),
+        json!([{"stash": null}]),
+        json!([["heads"]]),
+        json!([1]),
+        json!([null]),
+    ] {
         assert_eq!(
             code(history(
                 &s,
@@ -6334,6 +6343,7 @@ fn set_lists_refuse_every_other_blob_shape_whether_or_not_the_blob_is_cached() {
             json!({"blob": {"sha256": d.to_uppercase()}}),
             json!({"blob": {"sha256": &d[..63]}}),
             json!([1]),
+            json!([chain[1], {"blob": {"sha256": d}}]),
             json!(d),
         ]
     };
@@ -6352,9 +6362,20 @@ fn set_lists_refuse_every_other_blob_shape_whether_or_not_the_blob_is_cached() {
                     "git.input_invalid",
                     "{query}"
                 );
+                // The executor fetches no blob for such an order, so an empty store answers the same.
+                assert!(
+                    history_shape_refused(&json!({"queries": [{"holds": []}, query]})),
+                    "{query}"
+                );
             }
         }
     }
+    let valid = json!({"blob": {"sha256": digest}});
+    assert!(!history_shape_refused(&json!({"queries": [
+        {"count_set": {"tips": valid, "not": valid, "not_remotes": true, "ignore_missing": true, "minus": valid}},
+        {"reached": {"commits": valid, "from": valid, "not": valid}},
+        {"common_paths": {"to": chain[0], "base": chain[0], "against": [[digest]], "names": 0}},
+    ]})));
     // The one blob shape: the cached blob answers, and an uncached one fails as a blob that is not there.
     assert_eq!(
         history(

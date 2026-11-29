@@ -847,7 +847,7 @@ Whatever such a read answers, an error or a success, once its deadline has passe
 | `tips`, `not`, `from`, the `not` of `reached` | Lists of revisions: full object ids or full refs, each ref resolved one level, so a symbolic one refuses `git.ref_symbolic`. |
 | `minus`, `commits` | Lists of full object ids only. |
 | Every list | An inline JSON list of strings, or exactly `{"blob": {"sha256": "<64 lowercase hex>"}}` whose blob holds one. At most 5,000 entries; more fail `git.input_invalid`. |
-| `tips_refs` | A list of kinds: `heads` for every ref under `refs/heads/`, `stash` for `refs/stash`. |
+| `tips_refs` | A list of kinds, each the string `heads` (every ref under `refs/heads/`) or `stash` (`refs/stash`). Any other entry, such as `{"heads": null}`, fails `git.input_invalid`. |
 | `not`, `minus`, `tips_refs` | May be left out, which means empty. `null` refuses. |
 | Object ids | Full in the repository's own format, as for `common_paths`: any other length fails `git.input_invalid`. |
 | `not_remotes`, `ignore_missing` | Required booleans. |
@@ -856,11 +856,13 @@ The order itself holds 4 KiB, so the Gateway sends a list as a blob when the ord
 
 Any other shape of a list fails `git.input_invalid` as the input is parsed, before any blob is looked up. That covers `[["<digest>"]]`, `[{"sha256": …}]`, `{"blob": ["<digest>"]}`, an extra key, and a digest in capitals. So a cached and an uncached blob answer the same.
 
+The executor checks this before it fetches the order's blobs. A `git.history.read` with a `count_set` or `reached` query that would refuse, a blob inside an invalid inline list included, fetches no blob. The read itself then fails `git.input_invalid`, whatever the cache or the store holds. Every other order, and a read of the older queries alone, fetches its blobs as before.
+
 `count_set` runs `rev-list --count [--ignore-missing] [--branches] [--not --remotes --not] --end-of-options <tips> ^<not>… --`. With `minus` it lists instead and counts the commits that `minus` does not hold. The count is exact and unbounded, as main's `rev-list --ignore-missing <tips> --not --remotes <negatives>` is. `not_remotes: true` adds `--remotes`, so every ref under `refs/remotes/` excludes what it reaches. A symbolic `refs/remotes/origin/HEAD` counts through its target, and no remote ref is listed or named. With `ignore_missing: true`, a missing object id is skipped (`--ignore-missing`) and so is a ref of `tips` or `not` that names nothing. With `false`, either fails `git.read_failed`.
 
 Every revision of `tips` and `not` is resolved before anything is counted, and `rev-list` runs whenever anything is left to pass, so an exclusion is checked even with no tip left. With `ignore_missing: false`, a missing ref or object in `not` then fails `git.read_failed`, as Git fails it. A symbolic ref named in `not` fails `git.ref_symbolic`. Only an empty read, with no revision, no kind and no `not_remotes`, answers 0 without Git.
 
-`tips_refs` names tips by kind and never lists them. `heads` adds `--branches`, which is main's tips of a work read: the object of every ref under `refs/heads/`. A symbolic ref there fails `git.ref_symbolic`, read first by `for-each-ref --format=%(symref) refs/heads/`. `stash` adds the object `refs/stash` names, resolved one level. A missing stash adds nothing, whatever `ignore_missing` says. The count is a 64-bit number, on the `--count` path and the `minus` path alike; the older `count` stays 32-bit.
+`tips_refs` names tips by kind and never lists them. `heads` adds `--branches`, which is main's tips of a work read: the object of every ref under `refs/heads/`. A symbolic ref there fails `git.ref_symbolic`, read first by `for-each-ref --format=%(symref) refs/heads/`. Git leaves a dangling symbolic branch out of both that listing and `--branches`, so it adds no tip and no refusal. `stash` adds the object `refs/stash` names, resolved one level. A missing stash adds nothing, whatever `ignore_missing` says. The count is a 64-bit number, on the `--count` path and the `minus` path alike; the older `count` stays 32-bit.
 
 `reached` is main's held step. It keeps the commits of `commits` the repository holds (`rev-list --no-walk=unsorted --ignore-missing`), then drops those `rev-list --ignore-missing <held> ^<from>…` names, which `from` does not reach. With `not`, it then keeps only those that `rev-list --ignore-missing <held> ^<not>…` names, which `not` does not reach. A missing id, and a ref of `from` or `not` that names nothing, is skipped. With no `from` left, nothing is reached.
 

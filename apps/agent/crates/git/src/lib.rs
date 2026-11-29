@@ -33,7 +33,7 @@ use serde::Deserialize;
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
 pub use fetch::fetch;
-pub use history::history_read;
+pub use history::{history_read, history_shape_refused};
 pub use read::worktree_read;
 pub use reference::ref_ensure;
 

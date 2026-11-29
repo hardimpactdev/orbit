@@ -88,14 +88,24 @@ enum Against {
     Blob(BlobRef),
 }
 
-/// The refs `tips_refs` of `count_set` names by kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The refs `tips_refs` of `count_set` names by kind: only the strings `"heads"` and `"stash"`, never an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TipsRef {
     /// Every ref under `refs/heads/`, as `--branches` reads them.
     Heads,
     /// `refs/stash`, when it exists.
     Stash,
+}
+
+impl<'de> Deserialize<'de> for TipsRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        match Value::deserialize(deserializer)? {
+            Value::String(kind) if kind == "heads" => Ok(Self::Heads),
+            Value::String(kind) if kind == "stash" => Ok(Self::Stash),
+            _ => Err(D::Error::custom("a tip kind is \"heads\" or \"stash\"")),
+        }
+    }
 }
 
 /// A list of the set queries: an inline JSON list of strings, or exactly `{"blob": {"sha256": "<64 lowercase hex>"}}`
@@ -211,6 +221,25 @@ pub enum Answer {
 pub struct History {
     /// One answer per query, in order.
     pub answers: Vec<Answer>,
+}
+
+/// Whether a `count_set` or `reached` query of a `git.history.read` input has a shape the read refuses, its lists and
+/// `tips_refs` included. The executor then fetches no blob for the order, so the read itself refuses it
+/// (`git.input_invalid`) before any blob is looked up, whatever the cache or the store holds. Every other query is left to
+/// the read.
+#[must_use]
+pub fn history_shape_refused(input: &Value) -> bool {
+    input
+        .get("queries")
+        .and_then(Value::as_array)
+        .is_some_and(|queries| {
+            queries.iter().any(|query| {
+                query
+                    .as_object()
+                    .is_some_and(|map| map.keys().any(|key| key == "count_set" || key == "reached"))
+                    && serde_json::from_value::<Query>(query.clone()).is_err()
+            })
+        })
 }
 
 /// Answers every query on one repository within the budget. Every call takes no lock and writes nothing. A ref is resolved
