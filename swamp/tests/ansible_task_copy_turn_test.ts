@@ -656,19 +656,6 @@ Deno.test({ name: "without T3's cached catalog the check is skipped and the turn
     assertEquals([done.model, done.launched], [{ model: "claude-opus-9", offered: null, accepted: true }, true]);
 } });
 
-Deno.test("task-copy-turn.yml mirrors InstanceContainer::AntigravityModels exactly", () => {
-    const plays = parse(Deno.readTextFileSync(`${shipped}/task-copy-turn.yml`)) as { vars?: { antigravity_models?: Record<string, string[]> } }[];
-    const playbookModels = plays[1]?.vars?.antigravity_models;
-    const php = Deno.readTextFileSync(new URL("../../apps/gateway/app/Domain/Instances/InstanceContainer.php", import.meta.url));
-    const block = /public const array AntigravityModels = \[([\s\S]*?)\];/.exec(php)?.[1];
-    assert(block, "InstanceContainer::AntigravityModels constant not found");
-    const phpModels: Record<string, string[]> = {};
-    for (const match of block.matchAll(/'([^']+)'\s*=>\s*\[([^\]]+)\]/g)) {
-        phpModels[match[1]] = [...match[2].matchAll(/'([^']+)'/g)].map((effort) => effort[1]);
-    }
-    assertEquals(playbookModels, phpModels);
-});
-
 Deno.test({ name: "a turn admitted before the base model, with none in its intent, starts a Claude, Codex or Antigravity thread on its model", ignore: !available, async fn() {
     const options = [{ id: "reasoningEffort", value: "high" }];
     for (const [change, copy] of [

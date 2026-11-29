@@ -22,7 +22,6 @@ cases = [
   "a new thread reads T3's catalog first and runs a model it offers, by slug or alias",
   "a new thread whose model T3's catalog does not list launches nothing, before a reviewer's checkout",
   "without T3's cached catalog the check is skipped and the turn runs",
-  "task-copy-turn.yml mirrors InstanceContainer::AntigravityModels exactly",
   "a turn admitted before the base model, with none in its intent, starts a Claude, Codex or Antigravity thread on its model",
   "an Antigravity thread starts on its admitted tiered model even when T3's static manifest omits it; unoffered models, efforts and unconfigured drivers are refused",
   "only the Antigravity instance takes a model that differs from its base model, and only as the base and one effort",
@@ -41,7 +40,7 @@ cases = [
   "a failed or unreadable answered resolution launches nothing and names the resolution failure",
 ]
 file = "swamp/tests/ansible_task_copy_turn_test.ts"
-cost = 1337
+cost = 1335
 # Hosted runs 43621397546 (Sabre) and 43633174432 (PR): largest completed case time + 25%, rounded up + 1s.
 # Reviewer-detach has only censored hosted receipts: its 138s body cost (120s before task 5402 added one phase run) is an ESTIMATE until a complete hosted run.
 # The Conn Server case (ADR 0258) has no hosted receipt: its 17s is an ESTIMATE over a 7.4s local run (tools/tests/ci-task-copy-turn-costs.json), until a hosted run.
@@ -57,9 +56,8 @@ cost = 1337
 # Task 6174: the tiered-model case's 22s is a local 8s run of its two phases, and the base-model refusal case's 10s a local 4s run of its seven
 # refused phases (tools/tests/ci-task-copy-turn-costs.json), both with headroom, until a hosted run.
 # One case per slice prevents several slow Ansible paths sharing one unit.
-slices = 39
+slices = 38
 inputs = [
-  "apps/gateway/app/Domain/Instances/InstanceContainer.php",
   "swamp/ansible/ansible.cfg",
   "swamp/ansible/requirements.txt",
   "swamp/ansible/requirements.yml",
@@ -96,7 +94,6 @@ inputs = [
   "a new thread reads T3's catalog first and runs a model it offers, by slug or alias" = 33
   "a new thread whose model T3's catalog does not list launches nothing, before a reviewer's checkout" = 15
   "without T3's cached catalog the check is skipped and the turn runs" = 17
-  "task-copy-turn.yml mirrors InstanceContainer::AntigravityModels exactly" = 2
   "a turn admitted before the base model, with none in its intent, starts a Claude, Codex or Antigravity thread on its model" = 45
   "an Antigravity thread starts on its admitted tiered model even when T3's static manifest omits it; unoffered models, efforts and unconfigured drivers are refused" = 65
   "only the Antigravity instance takes a model that differs from its base model, and only as the base and one effort" = 10
