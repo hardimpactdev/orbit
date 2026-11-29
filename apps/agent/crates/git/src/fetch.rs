@@ -21,8 +21,9 @@ struct FetchInput {
     /// The ref the source holds, such as `refs/heads/main`.
     #[serde(rename = "ref")]
     reference: String,
-    /// The ref it is stored as in the repository.
-    into: String,
+    /// The ref it is stored as in the repository. Left out, a bundle's objects are imported and no ref is written.
+    #[serde(default, deserialize_with = "crate::given")]
+    into: Option<String>,
     /// Makes a missing repository bare, in the source's object format, once the source is known to hold the ref.
     #[serde(default)]
     create: bool,
@@ -69,13 +70,16 @@ enum Missing {
 /// What a fetch answers: the commit the ref now names, `null` when the source lacks the ref, and the changes made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Fetched {
-    /// The object `into` names after the fetch, or `None` when the source has no such ref.
+    /// The object `into` names after the fetch (without `into`, the bundle's object for the ref), or `None` when the source
+    /// has no such ref.
     pub commit: Option<String>,
-    /// 0 when `into` already named the source's object, else 1 (2 when the repository was made too).
+    /// 0 when `into` already named the source's object (without `into`, when the repository already held its commit),
+    /// else 1 (2 when the repository was made too).
     pub changes: u32,
 }
 
-/// Fetches the source's ref into `into`, forced, so `into` mirrors the source. The source's ref and object format are read
+/// Fetches the source's ref into `into`, forced, so `into` mirrors the source. Without `into`, a bundle's objects are
+/// imported into an existing repository and no ref or `FETCH_HEAD` is written. The source's ref and object format are read
 /// first: a source without the ref changes nothing and makes no repository, and a repository is made in the source's format.
 /// Before the repository exists, the read and the init run in a private empty folder, never inside another repository.
 ///
@@ -87,7 +91,12 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
     let input: FetchInput = parse(input)?;
     let repository = path(&input.repository, "repository")?;
     let reference = full_ref(&input.reference)?;
-    let into = full_ref(&input.into)?;
+    let into = input.into.as_deref().map(full_ref).transpose()?;
+    if into.is_none() && (input.create || !matches!(input.source, Source::Bundle { .. })) {
+        return Err(invalid(
+            "a fetch without into takes a bundle source and no create",
+        ));
+    }
     if input.at.is_some() && input.create {
         return Err(invalid("create makes a repository on the Node only"));
     }
@@ -110,7 +119,9 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
             let url = https(url)?;
             let credential = credential
                 .as_ref()
-                .map(|credential| askpass(&credential.bytes(system)?, url))
+                .map(|credential| {
+                    askpass(&credential.bytes(system, "git.credential_missing")?, url)
+                })
                 .transpose()?;
             Checked::Url(url, credential)
         }
@@ -149,8 +160,120 @@ pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
     } else {
         Missing::Refuse
     };
+    let Some(into) = into else {
+        return imported(system, &repository, &source, reference);
+    };
     converge(system, &repository, &source, reference, into, missing)
         .map_err(|failure| failure.without(&masks))
+}
+
+/// A bundle's objects for `reference` imported into an existing repository, writing no ref, no `FETCH_HEAD`, and
+/// starting no automatic gc or maintenance. The fetch checks the bundle's prerequisites before it writes any object, so a
+/// repository that lacks one fails `git.fetch_failed` with no change.
+fn imported(
+    system: &NodeSystem,
+    repository: &Path,
+    source: &Checked<'_>,
+    reference: &str,
+) -> Result<Fetched, Failure> {
+    let Checked::Bundle(bundle) = source else {
+        return Err(invalid("a fetch without into takes a bundle source"));
+    };
+    if !system.exists(CODE, repository)? {
+        return Err(Failure::new(
+            "git.repository_missing",
+            repository.display().to_string(),
+        ));
+    }
+    crate::require_repository(system, CODE, repository, crate::Kind::Repository)?;
+    let (mut settings, _) = transport(source);
+    // The prerequisites are verified before every answer, so a repository that lacks one never reads as importable.
+    let verified = system.run(
+        REMOTE_SECONDS,
+        repository,
+        &settings,
+        &[],
+        &["bundle", "verify", "--quiet", "--", bundle.as_str()],
+    )?;
+    if verified.code != Some(0) {
+        return Err(transport_failure(source, "bundle verify", &verified));
+    }
+    let Some(object) = listed(system, repository, source, reference)? else {
+        return Ok(Fetched {
+            commit: None,
+            changes: 0,
+        });
+    };
+    let held = system.text(CODE, repository, &["rev-parse", "--show-object-format"])?;
+    if held.trim() != format(&object) {
+        return Err(Failure::new(
+            CODE,
+            format!(
+                "the repository is {}, the source {}",
+                held.trim(),
+                format(&object)
+            ),
+        ));
+    }
+    // The ref's object must peel to a commit (a commit, or a tag of one): a tree or blob is refused, before the fetch when
+    // the repository already holds it and after the fetch otherwise, so the answer never names an object it did not verify.
+    let had = peeled(system, repository, &object, "object")?.is_some();
+    if had && peeled(system, repository, &object, "commit")?.is_none() {
+        return Err(Failure::new(CODE, "the bundle's ref names no commit"));
+    }
+    settings.extend(["gc.auto=0".to_owned(), "maintenance.auto=false".to_owned()]);
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        "--",
+        bundle.as_str(),
+        reference,
+    ];
+    let ran = system.run(REMOTE_SECONDS, repository, &settings, &[], &args)?;
+    if ran.code != Some(0) {
+        return Err(transport_failure(source, "fetch", &ran));
+    }
+    if peeled(system, repository, &object, "commit")?.is_none() {
+        return Err(Failure::new(CODE, "the bundle's ref names no commit"));
+    }
+    Ok(Fetched {
+        commit: Some(object),
+        changes: u32::from(!had),
+    })
+}
+
+/// The object `<object>^{<kind>}` names (`kind` is `object` or `commit`), or `None` when the repository lacks it:
+/// `rev-parse --verify --quiet` exits 0 with the id, and 1, silent, when nothing is there. Any other answer, such as an
+/// object that peels to no commit, fails.
+fn peeled(
+    system: &NodeSystem,
+    repository: &Path,
+    object: &str,
+    kind: &str,
+) -> Result<Option<String>, Failure> {
+    let peeled = format!("{object}^{{{kind}}}");
+    let ran = system.git(
+        crate::LOCAL_SECONDS,
+        repository,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &peeled,
+        ],
+    )?;
+    match ran.code {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&ran.stdout).trim().to_owned())),
+        Some(1) if ran.stderr.trim().is_empty() => Ok(None),
+        _ => Err(Failure::new(
+            CODE,
+            format!("rev-parse: {}", ran.stderr.trim()),
+        )),
+    }
 }
 
 fn converge(
