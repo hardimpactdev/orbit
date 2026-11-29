@@ -50,7 +50,23 @@ cases:
     expect:
       - route_compare: {engine: owner, swamp: legacy, kind: clone}
       - clone_cleanup: {}
-  - id: work-read-before-remove
+  - id: route-withdrawal-after-swamp-merge
+    batch: fresh-fleet
+    covers: ["path:admitted", "path:route-withdrawal", "path:succeeded"]
+    summary: Destroy a Route-owning clone on the engine, first try, after Swamp's merge mode published another clone's Route on the same Node, so the Caddyfile is no Gateway render (instance:destroy 2243, Op 37850 refused `owned_revision_conflict` at `guard-9`). The guard reads the live file's bytes and removes only the Route's own groups; the merged Route's groups stay byte for byte and its site answers throughout.
+    exclusive: true
+    fails_on_base: true
+    timeout: 1200
+    setup:
+      - route_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+    act:
+      - clone_create: {name: owner, via: engine}
+      - route_create: {name: owned, clone: owner, via: engine}
+      - clone_create: {name: merged, via: engine}
+      - route_create: {name: merged-route, clone: merged, via: swamp}
+      - route_clone_destroy: {name: owner, via: engine, sibling: merged-route, route: owned, kept: merged-route}
+    expect:
+      - clone_cleanup: {}
     batch: fresh-fleet
     covers: ["path:admitted"]
     summary: >-

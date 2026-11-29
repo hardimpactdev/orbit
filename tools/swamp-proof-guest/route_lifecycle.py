@@ -5,6 +5,7 @@ behind the guard that admits the Gateway's own `orbit` user to the bus."""
 import functools
 import hashlib
 import json
+import re
 import shlex
 import subprocess
 import threading
@@ -211,9 +212,12 @@ class RouteLane(CloneLane):
         return {**state, 'known_page': answer[0]}
 
     @traced
-    def route_create(self, name, clone, web_root=None):
+    def route_create(self, name, clone, web_root=None, via=None):
         """The clone's own Route, or with `web_root` another site of it: route:destroy removes only such a site, because the
-        Instance's own Route goes with the Instance."""
+        Instance's own Route goes with the Instance. `via: swamp` publishes it on Swamp, whose merge mode splices its groups into
+        what the Node holds."""
+        if via is not None:
+            self.set_capability(via == 'engine')
         domain = self.domain(name)
         instance = self.clones[clone]['instance']
         body = {'instance_id': instance, 'domain': domain} | ({'web_root': web_root} if web_root else {})
@@ -511,8 +515,9 @@ print("\\n".join(sorted(names)))'''
         return {'state': state, 'dns_done_ms': rows['dns-0']['done_ms'], 'withdraw_sent_ms_at_read': later['first_sent_ms']}
 
     def partial_withdrawal(self, name, path, key, sibling):
-        """A failure after part of the withdrawal applied: once the DNS step withdrew the answers, the Route Node's Caddyfile gets a
-        change the Gateway did not render, so its withdrawal refuses. The answers stay withdrawn and the site stays served; the fault
+        """A failure after part of the withdrawal applied: once the DNS step withdrew the answers, the Route's own site group in the
+        Route Node's Caddyfile gets a change the Gateway did not render, so its withdrawal refuses: the guard removes only the Route's
+        own groups, and refuses one that holds neither render. The answers stay withdrawn and the site stays served; the fault
         alone is then removed, and the same command converges forward."""
         domain, scope = self.routes_made[name]['domain'], self.routes_made[name]['scope']
         original = self.guest(self.node, 'sha256sum', CADDYFILE).split()[0]
@@ -520,11 +525,11 @@ print("\\n".join(sorted(names)))'''
         operation = int(row['id'])
         try:
             self.dns_done(operation)
-            self.guest(self.node, 'sh', '-eu', '-c', 'printf "# proof: a change the Gateway did not render\\n" >> "$1"', 'sh', CADDYFILE)
+            self.guest(self.node, 'sh', '-eu', '-c', 'grep -q "^# orbit: [^ ]* $2\\$" "$1" && sed -i "/^# orbit: [^ ]* $2\\$/a # proof: a change the Gateway did not render" "$1"',
+                       'sh', CADDYFILE, scope)
             terminal = self.terminal(operation, expect='failed', seconds=120)
         finally:
-            self.guest(self.node, 'sh', '-eu', '-c', 'tail -n 1 "$1" | grep -qx "# proof: a change the Gateway did not render" && sed -i "\\$d" "$1" || :',
-                       'sh', CADDYFILE)
+            self.guest(self.node, 'sh', '-eu', '-c', 'sed -i "/^# proof: a change the Gateway did not render\\$/d" "$1"', 'sh', CADDYFILE)
         require(self.guest(self.node, 'sha256sum', CADDYFILE).split()[0] == original, 'the Caddyfile fault was not removed exactly')
         summary = self.operation(operation, 'engine')
         steps = {step['name']: step for step in summary['steps']}
@@ -598,7 +603,13 @@ print("\\n".join(sorted(names)))'''
             self.systemctl('gateway', 'start', 'orbit-gateway-engine.service')
 
     @traced
-    def route_clone_destroy(self, name, via, sibling, route, fault=None):
+    def groups(self, scope):
+        """The Caddyfile's site groups of one scope (`<scope>`, `<scope>-dev`, `<scope>-bridge`, `<scope>-dev-bridge`), byte for byte."""
+        text = self.guest(self.node, 'cat', CADDYFILE)
+        blocks = re.split(r'(?m)^(?=# orbit: )', text)[1:]
+        return [block for block in blocks if re.match(r'# orbit: \S+ ' + re.escape(scope) + r'(?:-dev-bridge|-dev|-bridge)?\n', block)]
+
+    def route_clone_destroy(self, name, via, sibling, route, fault=None, kept=None):
         """A clone that owns one private development Route: its withdrawal, then the signed container removal, on one engine.
         With `boundary`, the withdrawal's receipt is dropped, so the run stops between the withdrawal on the Node and the
         container removal: the fixture reads the live state there, while the clone still exists."""
@@ -609,6 +620,8 @@ print("\\n".join(sorted(names)))'''
         self.set_dns(via == 'engine')
         before = {'route': self.state(domain, scope), 'resources': self.resources(instance)}
         require(self.present(before['route']) and before['resources']['incus'] == ['Running'], f'Route-owning clone {instance} is not live')
+        kept_before = self.groups(self.routes_made[kept]['scope']) if kept else None
+        require(kept is None or kept_before, f'Route {kept} has no site group to keep')
         names_before = self.served_names(domain)
         started = time.monotonic()
         boundary = None
@@ -636,6 +649,10 @@ print("\\n".join(sorted(names)))'''
                   'served_names': {'before': names_before, 'after': names_after},
                   'sibling': {'before': sibling_before, 'during': sibling_during, 'after': self.healthy(sibling)}, 'request_through_terminal_ms': elapsed,
                   'cli': cli, 'boundary': boundary}
+        if kept:
+            # Another Route's groups, as Swamp's merge publish wrote them, stay byte for byte (instance:destroy 2243).
+            result['kept'] = {'route': kept, 'before': kept_before, 'after': self.groups(self.routes_made[kept]['scope'])}
+            require(result['kept']['after'] == kept_before, f'Destroy {operation} changed the site groups of Route {kept}')
         if via == 'engine':
             # route.destroy's composition without the grace: the reads, guards, DNS and Caddyfile writes and the poll, then the release.
             steps = {step['name']: step for step in summary['steps'] if not step['on_failure']}
