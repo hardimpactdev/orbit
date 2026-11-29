@@ -246,6 +246,8 @@ The wake inside the request therefore costs the route, the Ed25519 signature (*a
 
 **OPcache.** Each container's OPcache is private and built once per worker boot. `opcache.validate_timestamps` turns off: a release container's code never changes, so the per-file stat of today goes. *A few µs per included file per request (guess)*.
 
+**PHP CLI settings.** The runtime folder's static PHP has no php.ini of its own, so its CLI would run with PHP's built-in `memory_limit` of 128M where the host's php8.5 CLI had `-1`. The release prepare phase therefore installs `swamp/ansible/files/gateway-web/php-cli.ini` from the checkout to `/etc/orbit/php/php-cli.ini` in `preparation`, after the checkout and before Composer runs. The build reads that file for the `cli` SAPI only, so Horizon, the scheduler, the agent view, every `artisan` call in a release phase and an operator's `incus exec ... php artisan` run with `memory_limit = -1`, `display_errors = Off` and `log_errors = On`; errors go to the log and stderr, not into a command's stdout. The candidate keeps the file when `preparation` becomes it. The web workers do not read it and keep their own limits from the gateway-web Caddyfile's `php_ini` lines, `memory_limit 128M` among them.
+
 ### 5. Security
 
 Unlike an app container, the Gateway's container is the control plane. Anyone who runs code in live already reaches every Node as `orbit` with sudo. The container does not make the Gateway safer against its own code, and this design does not claim it. It isolates releases from each other and from the host.
