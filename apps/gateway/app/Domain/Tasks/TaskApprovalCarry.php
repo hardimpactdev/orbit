@@ -18,8 +18,8 @@ use Illuminate\Support\Str;
  * The one rule of a carried approval (docs/reference/tasks.md#a-carried-approval): an approval carries to a newer passed handoff check
  * of its subtask only when that check's commit wraps a clean Git merge of an approved check's commit with a commit on the default branch,
  * adds no tree change, and the task's diff has the patch-id that the approved check itself recorded. The approved check is the one that a
- * reviewer turn with an accepted `approve` receipt reviewed, and any later receipt of the subtask that is not `approve` kills it; a merge
- * commit with no approval takes the carry of its own check's merge in turn. Completion, publish (TaskHandoffs, TaskGroupDone), the
+ * reviewer turn with an accepted `approve` receipt reviewed, and only the subtask's newest reviewer turn may approve: any newer reviewer
+ * turn disqualifies it. A merge commit with no approval takes the carry of its own check's merge in turn. Completion, publish (TaskHandoffs, TaskGroupDone), the
  * merge round, the merge evidence and the work's review read this one chain, so none of them disagree.
  */
 final class TaskApprovalCarry
@@ -143,41 +143,31 @@ final class TaskApprovalCarry
     }
 
     /**
-     * The approvals that may carry, newest first: each a reviewer turn of the subtask that ended done with an accepted `approve` review
-     * receipt, and the check it reviewed (its `check` input), which holds that receipt. Any receipt that is not `approve`, or a review row
-     * rejected as `no_receipt`, accepted for the subtask after an approval's receipt kills that approval, whatever the turn's end and
-     * whichever check it was on. Receipts are ordered by their turn: a turn's last post is its receipt.
+     * The approval that may carry: only the subtask's newest reviewer turn, of any status or end, by Operation id, and only when it ended
+     * done with an accepted `approve` receipt on the check it reviewed (its `check` input), which must have passed. Any newer reviewer turn,
+     * whatever its receipt, overwrite or end, disqualifies every earlier approval; no overwritable receipt decides whether a rejection
+     * happened.
      *
      * @return list<array{0: Operation, 1: TaskCheck}>
      */
     private static function approvals(Task $group, int $subtask): array
     {
-        $verdicts = [];
-        foreach (TaskCheck::query()->where('task_id', $subtask)->whereNotNull('review_receipt_operation_id')->get() as $check) {
-            $verdicts[] = [(int) $check->review_receipt_operation_id, ($check->review_receipt['verdict'] ?? null) === self::Approve, $check];
+        $turn = Operation::query()->where('kind', OperationKinds::TasksCopyTurn)->where('target_type', OperationKinds::TaskGroupTarget)->where('target_id', $group->id)
+            ->where('input->role', TaskThreadRole::Reviewer->value)->where('input->subtask', $subtask)->orderByDesc('id')->first();
+        if (! $turn instanceof Operation || $turn->status !== OperationStatus::Succeeded || ($turn->result['state'] ?? null) !== AgentThreadState::Done->value) {
+            return [];
         }
-        foreach (TaskHandoff::query()->where('task_id', $subtask)->where('type', TaskHandoffType::Review->value)->whereNotNull('operation_id')->get() as $row) {
-            $verdicts[] = [(int) $row->operation_id, ! $row->rejected && ($row->receipt['verdict'] ?? null) === self::Approve, null];
+        $check = TaskCheck::query()->where('task_id', $subtask)->find($turn->input['check'] ?? null);
+        if (! $check instanceof TaskCheck || $check->status !== TaskCheckStatus::Passed || $check->commit_sha === null || ($turn->input['candidate'] ?? null) !== $check->commit_sha
+            || $check->review_receipt_operation_id !== $turn->id || ($check->review_receipt['verdict'] ?? null) !== self::Approve) {
+            return [];
         }
-        $rejected = max([0, ...array_map(static fn (array $verdict): int => $verdict[0], array_filter($verdicts, static fn (array $verdict): bool => ! $verdict[1]))]);
-        $approvals = [];
-        foreach ($verdicts as [$id, $approve, $check]) {
-            if (! $approve || ! $check instanceof TaskCheck || $id <= $rejected) {
-                continue;
-            }
-            $turn = Operation::query()->where('kind', OperationKinds::TasksCopyTurn)->where('target_type', OperationKinds::TaskGroupTarget)->where('target_id', $group->id)
-                ->whereKey($id)->first();
-            $accepted = ! $group->handoffs_gated || TaskHandoff::query()->where('operation_id', $id)->where('type', TaskHandoffType::Review->value)->where('rejected', false)->exists();
-            if ($turn instanceof Operation && $accepted && ($turn->input['role'] ?? null) === TaskThreadRole::Reviewer->value && ($turn->input['subtask'] ?? null) === $subtask
-                && ($turn->input['check'] ?? null) === $check->id && ($turn->input['candidate'] ?? null) === $check->commit_sha
-                && $turn->status === OperationStatus::Succeeded && ($turn->result['state'] ?? null) === AgentThreadState::Done->value
-                && $check->status === TaskCheckStatus::Passed) {
-                $approvals[$id] = [$turn, $check];
-            }
+        if ($group->handoffs_gated && ! TaskHandoff::query()->where('operation_id', $turn->id)->where('type', TaskHandoffType::Review->value)->where('rejected', false)
+            ->get()->contains(static fn (TaskHandoff $row): bool => ($row->receipt['verdict'] ?? null) === self::Approve)) {
+            return [];
         }
-        krsort($approvals);
 
-        return array_values($approvals);
+        return [[$turn, $check]];
     }
 
     private static function finalReview(Task $group): bool

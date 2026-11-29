@@ -292,9 +292,9 @@ A repeat check of C0's commit never supplies facts or a patch-id that C0 lacks, 
 
 A merge commit with no approval takes the carry of its own check's clean merge, so chains such as C0, C1, C2 carry; a guard stops only a cycle.
 
-Any later rejection kills the carry. A review receipt that is not `approve`, or a `no_receipt` review row, accepted for the subtask after the approval's receipt, means no earlier approval carries. This holds whatever the turn's end, done or failed, and whichever check it was on: the target, a repeat of C0 or an intermediate merge. Receipts are ordered by their turn. A newer approval after the rejection carries again. Nothing carries in these cases:
+Only the subtask's newest reviewer turn can approve. The approval carries only when its turn is the subtask's most recent `tasks.copy_turn` with role reviewer, of any status or end, by Operation id. Any newer reviewer turn disqualifies it, whatever its receipt, an overwrite of a receipt, or its end. No overwritable receipt decides whether a rejection happened. The newer turn's own approval may then carry, through its own reviewed check only. Nothing carries in these cases:
 
-- a later rejection, as above;
+- a newer reviewer turn, as above;
 - a check that did not pass;
 - a check that recorded no merge facts;
 - a group with a final review subtask: a carried approval is no final review, and it writes no reviewed commit (ADR 0203).

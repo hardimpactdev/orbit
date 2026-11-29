@@ -395,3 +395,48 @@ it('carries along 20 successive clean merges', function (): void {
         ->and(TaskApprovalCarry::source($world->group, $previous)?->commit_sha)->toBe(sprintf('%040x', 0xB000 + 19))
         ->and(app(TaskGroupDone::class)->check($world->group->refresh())?->id)->toBe($previous->id);
 });
+
+it('carries no approval of C0 to a sibling merge once a newer reviewer turn ran, even after a re-review overwrote the rejection', function (bool $gated, OperationStatus $rereview): void {
+    [$world, $c1] = carryWorld();
+    if ($gated) {
+        $world->group->update(['handoffs_gated' => true]);
+        TaskHandoff::query()->create(['task_id' => $world->subtask->id, 'operation_id' => $world->turn->id, 'type' => TaskHandoffType::Review,
+            'receipt' => ['verdict' => 'approve', 'findings' => []], 'rejected' => false, 'rejection_reason' => '']);
+    }
+    // A reviewer rejects C1; in the gated group a turn then fails; a re-review posts approve on C1 and overwrites C1's receipt.
+    $rejection = carryReview($world, $c1, 'changes');
+    if ($gated) {
+        TaskHandoff::query()->create(['task_id' => $world->subtask->id, 'operation_id' => $rejection->id, 'type' => TaskHandoffType::Review,
+            'receipt' => ['verdict' => 'changes', 'findings' => ['correctness']], 'rejected' => false, 'rejection_reason' => '']);
+        $failed = TaskDoneFixture::reviewerTurn($world->group, $world->subtask, $world->reviewer, CarryCommit, now(), 'failed');
+        $failed->update(['status' => OperationStatus::Failed, 'input' => [...$failed->input, 'check' => $c1->id]]);
+    }
+    $approval = carryReview($world, $c1, 'approve', $rereview);
+    if ($gated) {
+        TaskHandoff::query()->create(['task_id' => $world->subtask->id, 'operation_id' => $approval->id, 'type' => TaskHandoffType::Review,
+            'receipt' => ['verdict' => 'approve', 'findings' => []], 'rejected' => false, 'rejection_reason' => '']);
+    }
+    // A sibling clean merge of C0 with a newer main, with C0's task diff.
+    $sibling = TaskDoneFixture::check($world->group, $world->subtask, str_repeat('6', 40));
+    $sibling->update(['merge_facts' => carryFacts(['parents' => [TaskDoneFixture::Commit, str_repeat('5', 40)], 'default_parents' => [str_repeat('5', 40)]])]);
+
+    expect(TaskApprovalCarry::source($world->group->refresh(), $sibling->refresh()))->toBeNull()
+        ->and(Activity::query()->where('description', TaskApprovalCarry::Activity)->exists())->toBeFalse()
+        ->and(carryPublishCode($world))->toBe('tasks.not_done');
+})->with([
+    'gated: a rejection, a failed turn, then a successful re-review' => [true, OperationStatus::Succeeded],
+    'ungated: a rejection, then a succeeding re-review' => [false, OperationStatus::Succeeded],
+    'ungated: a rejection, then a failing re-review' => [false, OperationStatus::Failed],
+]);
+
+it('lets only the newest reviewer turn approve: its approval carries through its own reviewed check, and a newer turn of any end disqualifies it', function (): void {
+    [$world, $c1] = carryWorld();
+    $failed = TaskDoneFixture::reviewerTurn($world->group, $world->subtask, $world->reviewer, str_repeat('9', 40), now(), 'failed');
+    $failed->update(['status' => OperationStatus::Failed]);
+
+    expect(TaskApprovalCarry::source($world->group, $c1))->toBeNull();
+
+    $approval = carryReview($world, $world->check, 'approve');
+    expect(TaskApprovalCarry::source($world->group, $c1->refresh())?->id)->toBe($world->check->id)
+        ->and(Activity::query()->where('description', TaskApprovalCarry::Activity)->sole()->properties?->get('review_operation_id'))->toBe($approval->id);
+});
