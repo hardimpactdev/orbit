@@ -898,7 +898,7 @@ Both answers are constant in size, a mask of at most 1,250 digits aside. They ta
 
 #### Paging reachable
 
-`reachable` takes optional, typed inputs, so the Gateway can read main's list of lost commits (`instance/src/work.rs`) a page at a time. Main lists them with `rev-list --ignore-missing <tips> --not --remotes <negatives>`, its tips being every branch's object, and its held step takes at most 5,000.
+`reachable` takes optional, typed inputs, so the Gateway can read main's list of lost commits (`instance/src/work.rs`) a page at a time. Main lists them with `rev-list --ignore-missing <tips> --not --remotes <negatives>`, its tips being every branch's object.
 
 | Input | Rule |
 | --- | --- |
@@ -911,13 +911,26 @@ Both answers are constant in size, a mask of at most 1,250 digits aside. They ta
 
 `null`, another type, a negative, fractional or larger `skip`, and an unknown key fail `git.input_invalid`. So do empty `tips` without a `tips_refs` kind.
 
+A query with a blob list or a tip kind is in the set form, and takes `count_set`'s rules:
+
+- Every object id of `tips` and `not`, inline or in a blob, is full in the repository's own format.
+- So a 40-digit prefix of a SHA-256 id fails `git.input_invalid`, and so does a 64-digit id in SHA-1.
+- The legacy inline form keeps main's rule: any 40 or 64 hex digits.
+- The budget counts from the start of the read, blob lists and their checks included.
+- Once the deadline has passed, the answer is `git.read_timeout`, whatever the read found.
+- The legacy form counts from after its checks, as before.
+
+Every refusal the order itself shows comes before any blob is fetched: a larger `skip`, an empty inline `tips` with no kind, an inline list over 5,000 entries or with an invalid entry, and two inline lists over 5,000 together. The executor then fetches no blob, so the cache never changes the refusal.
+
 The query runs `rev-list --ignore-missing --max-count=5001 [--skip=<skip>] [--not --remotes --not] --end-of-options <tips> ^<not>… --`. The tips are the listed ones in order, then with `heads` every branch's object once each, sorted by id as main's tips are, then with `stash` the stash's. Main's held step sends `tips_refs: ["heads"]` and its negatives as a blob, so no order passes 4 KiB. Each operand of `tips` and `not` takes the rules above. `--not --remotes --not` is the same code as `count_set`'s. It names no remote ref, and a symbolic `refs/remotes/origin/HEAD` excludes through its target.
 
 The list is main's, in main's order. Every commit a remote-tracking ref reaches stays out of the list, wherever Git reads it, and the tips keep their given order. So `rev-list` orders the commits it lists as main's call does, also when commit times tie.
 
 A page holds at most 5,000 commits, within the 48 KiB bound the lists share, about 1,090 SHA-1 ids. With `skip`, the answer adds `next_skip`: `skip` plus the commits the page holds, so the next page asks from there. `truncated` says that the list goes on past the page. A page past the list's end answers no commits, `truncated: false` and `next_skip` equal to `skip`. A read with no tip left answers the same.
 
-The Gateway pages from `skip: 0` with the same `tips`, `not` and `not_remotes`. It stops at the first page that is not `truncated`, or once it holds 5,000 ids, and keeps the first 5,000.
+Paging itself is the primitive's whole contract: any `skip` answers the list from there, and the pages read in order are the list.
+
+How many ids to read is the consumer's rule. Main's held step lists every lost commit and runs its reach test only when there are at most 5,000. Above that it runs no test and holds nothing (`work.rs`, `held`), so it never classifies the first 5,000. So the Gateway pages from `skip: 0` with the same inputs until a page is not `truncated`, and stops once it holds more than 5,000 ids. With more than 5,000 it runs no reach test, as main does.
 
 Each page is its own read. A repository that changes between two pages, such as a commit, a fetch or a moved remote-tracking ref, can shift the list under `skip`: a commit can be read twice or not at all. This is the accepted snapshot race of the work read (G9). Main's single call has the same race against the reads after it.
 

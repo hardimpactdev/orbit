@@ -13,6 +13,8 @@ use crate::{
 
 const CODE: &str = "git.read_failed";
 const QUERIES: usize = 64;
+/// The refusal of a list with no tip, or of more than 5,000 commits.
+const NO_TIP: &str = "a list names no commit or more than 5000";
 /// How many commits one list may name, and how many `reachable` answers.
 const COMMITS: usize = 5000;
 /// How many paths `common_paths` names at most.
@@ -59,6 +61,9 @@ enum Query {
         /// How many commits of the list to pass over first; the answer then says where the next page starts.
         #[serde(default, deserialize_with = "crate::given")]
         skip: Option<u32>,
+        /// Whether `tips` or `not` was a blob list, recorded before [`check`] reads it.
+        #[serde(skip)]
+        set_form: bool,
     },
     /// The object a full ref names, or none.
     Ref(String),
@@ -240,9 +245,9 @@ pub struct History {
 }
 
 /// Whether a `count_set`, `reached` or `reachable` query of a `git.history.read` input has a shape the read refuses, its
-/// lists and `tips_refs` included. The executor then fetches no blob for the order, so the read itself refuses it
-/// (`git.input_invalid`) before any blob is looked up, whatever the cache or the store holds. Every other query is left to
-/// the read.
+/// lists and `tips_refs` included, or a `reachable` query breaks any other rule its order shows. The executor then fetches
+/// no blob for the order, so the read itself refuses it (`git.input_invalid`) before any blob is looked up, whatever the
+/// cache or the store holds. Every other query is left to the read.
 #[must_use]
 pub fn history_shape_refused(input: &Value) -> bool {
     input
@@ -253,7 +258,8 @@ pub fn history_shape_refused(input: &Value) -> bool {
                 query.as_object().is_some_and(|map| {
                     map.keys()
                         .any(|key| matches!(key.as_str(), "count_set" | "reached" | "reachable"))
-                }) && serde_json::from_value::<Query>(query.clone()).is_err()
+                }) && serde_json::from_value::<Query>(query.clone())
+                    .map_or(true, |query| reachable_shape(&query).is_err())
             })
         })
 }
@@ -269,8 +275,8 @@ pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failu
     read_since(system, input, std::time::Instant::now())
 }
 
-/// [`history_read`] with its budget counted from `since`. A read that asks `ref`, `common_paths`, `count_set` or `reached`
-/// takes one budget rule here: whatever it answers, an error or a success, once its deadline has passed the answer is
+/// [`history_read`] with its budget counted from `since`. A read that asks `ref`, `common_paths`, `count_set`, `reached`
+/// or a `reachable` in its set form takes one budget rule here: whatever it answers, an error or a success, once its deadline has passed the answer is
 /// `git.read_timeout`. Every other read is bounded as on main.
 pub(crate) fn read_since(
     system: &NodeSystem,
@@ -278,7 +284,7 @@ pub(crate) fn read_since(
     since: std::time::Instant,
 ) -> Result<History, Failure> {
     let input: HistoryInput = parse(input)?;
-    if !input.queries.iter().any(Query::constant) {
+    if !input.queries.iter().any(Query::timed) {
         return read(system, input, since);
     }
     let deadline = crate::budget(input.budget_ms)
@@ -303,13 +309,15 @@ fn read(
     if input.queries.is_empty() || input.queries.len() > QUERIES {
         return Err(invalid("queries holds 1 to 64 questions"));
     }
+    // Only a read that asks `ref`, `common_paths`, `count_set`, `reached` or a `reachable` in its set form counts its budget
+    // from the read's start, its blob lists included, and checks it in its in-memory work; every other read is bounded from
+    // after its checks, as on main.
+    let timed = input.queries.iter().any(Query::timed);
     for query in &mut input.queries {
         check(system, query)?;
     }
-    // Only a read that asks `ref`, `common_paths`, `count_set` or `reached` counts its budget from the read's start and
-    // checks it in its in-memory work; every other read is bounded from here, as on main.
     let typed = input.queries.iter().any(Query::constant);
-    let since = if typed {
+    let since = if timed {
         since
     } else {
         std::time::Instant::now()
@@ -328,7 +336,7 @@ fn read(
         matches!(
             query,
             Query::CommonPaths { .. } | Query::CountSet { .. } | Query::Reached { .. }
-        )
+        ) || query.set_form()
     }) {
         width(system, &repository)?
     } else {
@@ -443,6 +451,24 @@ impl Query {
             self,
             Self::Ref(_) | Self::CommonPaths { .. } | Self::CountSet { .. } | Self::Reached { .. }
         )
+    }
+
+    /// Whether the query is a `reachable` in its set form: a blob list or a tip kind. Its object ids are then full in the
+    /// repository's own format, and its budget counts from the read's start, as `count_set`'s are and does.
+    fn set_form(&self) -> bool {
+        matches!(
+            self,
+            Self::Reachable { tips, not, tips_refs, set_form, .. }
+                if *set_form
+                    || !tips_refs.is_empty()
+                    || matches!(tips, Set::Blob(_))
+                    || matches!(not, Set::Blob(_))
+        )
+    }
+
+    /// Whether the read's budget counts from its start: [`Self::constant`] or [`Self::set_form`].
+    fn timed(&self) -> bool {
+        self.constant() || self.set_form()
     }
 }
 
@@ -579,7 +605,7 @@ fn answer(
             })
         }
         Query::Reachable { .. } => {
-            let (commits, answer) = page(system, repository, query)?;
+            let (commits, answer) = page(system, repository, query, width)?;
             reached.push((index, commits));
             answer
         }
@@ -888,12 +914,14 @@ fn mask(commits: &[String], held: &std::collections::HashSet<String>) -> (u32, S
     (count, digits)
 }
 
-/// `reachable`: its commits, and its answer with no commit yet. With `skip`, `next_skip` is sized for every listed commit
+/// `reachable`: its commits, and its answer with no commit yet. In its set form every object id is full first, as for
+/// `count_set`. With `skip`, `next_skip` is sized for every listed commit
 /// here, and the fill lowers it to the commits that fit.
 fn page(
     system: &NodeSystem,
     repository: &Path,
     query: &Query,
+    width: usize,
 ) -> Result<(Vec<String>, Answer), Failure> {
     let Query::Reachable {
         tips,
@@ -901,10 +929,14 @@ fn page(
         tips_refs,
         not_remotes,
         skip,
+        ..
     } = query
     else {
         return Err(Failure::new(CODE, "no reachable query"));
     };
+    if query.set_form() {
+        full(tips.listed()?.iter().chain(not.listed()?), width)?;
+    }
     let (commits, truncated) = reachable(
         system,
         repository,
@@ -1025,13 +1057,9 @@ fn merge_base(
 /// Every operand of a query, checked before anything runs. A blob of `against` is read here, from the executor's cache,
 /// into the list it holds.
 fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
-    let revision = |value: &String| {
-        if value.starts_with("refs/") {
-            full_ref(value).map(|_| ())
-        } else {
-            commit(value).map(|_| ())
-        }
-    };
+    let revision = |value: &String| operand(value);
+    // What a `reachable` order shows refuses before any of its blobs is read, so the cache never changes the refusal.
+    reachable_shape(query)?;
     match query {
         Query::Holds(commits) if commits.len() <= COMMITS => commits
             .iter()
@@ -1040,13 +1068,10 @@ fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
             tips,
             not,
             tips_refs,
-            skip,
+            set_form,
             ..
         } => {
-            // `rev-list --skip` takes a C `int`: a larger skip would fail in Git, so it refuses here.
-            if skip.is_some_and(|skip| i32::try_from(skip).is_err()) {
-                return Err(invalid("skip is at most 2147483647"));
-            }
+            *set_form = matches!(tips, Set::Blob(_)) || matches!(not, Set::Blob(_));
             let mut listed = 0;
             for list in [&mut *tips, &mut *not] {
                 let list = bounded(load(system, list)?)?;
@@ -1054,11 +1079,11 @@ fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
                 listed += list.len();
             }
             if (tips.listed()?.is_empty() && tips_refs.is_empty()) || listed > COMMITS {
-                return Err(invalid("a list names no commit or more than 5000"));
+                return Err(invalid(NO_TIP));
             }
             Ok(())
         }
-        Query::Holds(_) => Err(invalid("a list names no commit or more than 5000")),
+        Query::Holds(_) => Err(invalid(NO_TIP)),
         Query::Count { from, to } | Query::ChangedPaths { from, to } => {
             revision(from).and_then(|()| revision(to))
         }
@@ -1116,6 +1141,46 @@ fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
             Ok(())
         }
     }
+}
+
+/// A revision: a full ref, or a full object id.
+fn operand(value: &str) -> Result<(), Failure> {
+    if value.starts_with("refs/") {
+        full_ref(value).map(|_| ())
+    } else {
+        commit(value).map(|_| ())
+    }
+}
+
+/// Every rule of a `reachable` query its order shows, without its blobs: `skip`, each inline list's bound and entries,
+/// both inline lists' bound together, and a tip to start from when `tips` is an empty inline list. Any other query passes.
+fn reachable_shape(query: &Query) -> Result<(), Failure> {
+    let Query::Reachable {
+        tips,
+        not,
+        tips_refs,
+        skip,
+        ..
+    } = query
+    else {
+        return Ok(());
+    };
+    // `rev-list --skip` takes a C `int`: a larger skip would fail in Git, so it refuses here.
+    if skip.is_some_and(|skip| i32::try_from(skip).is_err()) {
+        return Err(invalid("skip is at most 2147483647"));
+    }
+    let mut listed = 0;
+    for list in [tips, not] {
+        if let Set::Listed(list) = list {
+            bounded(list)?.iter().try_for_each(|value| operand(value))?;
+            listed += list.len();
+        }
+    }
+    let no_tip = matches!(tips, Set::Listed(tips) if tips.is_empty()) && tips_refs.is_empty();
+    if no_tip || listed > COMMITS {
+        return Err(invalid(NO_TIP));
+    }
+    Ok(())
 }
 
 /// A list of at most 5,000 entries.

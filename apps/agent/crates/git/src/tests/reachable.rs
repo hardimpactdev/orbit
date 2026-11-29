@@ -1,4 +1,4 @@
-//! `reachable` with `not_remotes` and `skip`, paged as the Gateway pages it, against main's own
+//! `reachable` with `not_remotes` and `skip`, paged from `skip: 0`, against main's own
 //! `rev-list --ignore-missing <tips> --not --remotes <negatives>` (`instance/src/work.rs`) on the same repository.
 
 use super::*;
@@ -33,7 +33,7 @@ fn page(
     answered["answers"][0].clone()
 }
 
-/// Pages as the Gateway does, until a page is not `truncated` or `cap` ids are read, checking each page's `next_skip`.
+/// Pages from `skip: 0` until a page is not `truncated` or `cap` ids are read, checking each page's `next_skip`.
 /// Answers the ids, cut to `cap`, and how many pages it read.
 fn paged(cap: usize, mut ask: impl FnMut(u32) -> serde_json::Value) -> (Vec<String>, usize) {
     let (mut ids, mut pages, mut skip) = (Vec::new(), 0, 0_u32);
@@ -790,6 +790,161 @@ fn reachable_sets_refuse_as_count_set_lists_do() {
     );
 }
 
+#[test]
+fn reachable_set_form_ids_are_full_in_the_repository_format_as_count_set_ids_are() {
+    let s = scratch();
+    let wide = s.at("wide");
+    std::fs::create_dir(&wide).expect("wide");
+    git(&wide, &["init", "--quiet", "--object-format=sha256"]);
+    git(&wide, &["commit", "--quiet", "--allow-empty", "-m", "one"]);
+    let id = git(&wide, &["rev-parse", "HEAD"]);
+    assert_eq!(id.len(), 64);
+    let short = id[..40].to_owned();
+    let (narrow, chain, _) = graph(&s, "narrow", 4, 1);
+    let long = "a".repeat(64);
+    for (repository, wrong, tip) in [(&wide, &short, &id), (&narrow, &long, &chain[3])] {
+        for query in [
+            json!({"tips": blob_of(&s, &json!([wrong])), "not": []}),
+            json!({"tips": [tip], "not": blob_of(&s, &json!([wrong]))}),
+            json!({"tips": [wrong], "tips_refs": ["heads"], "not": []}),
+            json!({"tips": [], "tips_refs": ["heads"], "not": [wrong]}),
+        ] {
+            assert_eq!(
+                code(history(&s, repository, &json!([{"reachable": query}]))),
+                "git.input_invalid",
+                "{query}"
+            );
+        }
+        // count_set refuses the same ids.
+        assert_eq!(
+            code(history(
+                &s,
+                repository,
+                &json!([{"count_set": {"tips": blob_of(&s, &json!([wrong])), "not_remotes": true, "ignore_missing": true}}])
+            )),
+            "git.input_invalid"
+        );
+        // Full ids answer, in a blob as inline; the legacy inline form takes any 40 or 64 digits, as on main.
+        assert!(history(
+            &s,
+            repository,
+            &json!([{"reachable": {"tips": blob_of(&s, &json!([tip])), "not": []}}])
+        )
+        .is_ok());
+        assert!(history(
+            &s,
+            repository,
+            &json!([{"reachable": {"tips": [tip], "not": [wrong]}}])
+        )
+        .is_ok());
+    }
+}
+
+#[test]
+fn every_reachable_refusal_its_order_shows_comes_before_any_blob() {
+    let s = scratch();
+    let (repository, chain, _) = graph(&s, "cold", 4, 1);
+    let cold = json!({"blob": {"sha256": "0".repeat(64)}});
+    let over: Vec<String> = (0..5001).map(|_| chain[0].clone()).collect();
+    for query in [
+        json!({"tips": [chain[3]], "not": cold, "skip": 2_147_483_648_u64}),
+        json!({"tips": [], "not": cold}),
+        json!({"tips": [], "tips_refs": [], "not": cold}),
+        json!({"tips": ["not-a-revision"], "not": cold}),
+        json!({"tips": cold, "not": ["refs/heads/a b"]}),
+        json!({"tips": cold, "not": [chain[0][..12]]}),
+        json!({"tips": cold, "not": over}),
+        json!({"tips": vec![chain[3].clone(); 2500], "not": vec![chain[0].clone(); 2501]}),
+    ] {
+        let input = json!({"queries": [{"reachable": query}]});
+        assert!(history_shape_refused(&input), "{query}");
+        assert_eq!(
+            code(history(&s, &repository, &json!([{"reachable": query}]))),
+            "git.input_invalid",
+            "{query}"
+        );
+    }
+    // With nothing to refuse in the order, the blobs are fetched, and a cold one fails as a blob that is not there.
+    for query in [
+        json!({"tips": [chain[3]], "not": cold, "skip": 2_147_483_647}),
+        json!({"tips": cold, "not": [chain[0]]}),
+        json!({"tips": [], "tips_refs": ["heads"], "not": cold}),
+    ] {
+        assert!(
+            !history_shape_refused(&json!({"queries": [{"reachable": query}]})),
+            "{query}"
+        );
+        assert_eq!(
+            code(history(&s, &repository, &json!([{"reachable": query}]))),
+            "git.read_failed",
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn a_set_form_reachable_counts_its_budget_from_the_start_of_the_read_and_the_legacy_form_as_before()
+{
+    let s = scratch();
+    let (repository, chain, _) = graph(&s, "budget", 4, 1);
+    // 5,000 cached entries whose last is no object id.
+    let mut entries: Vec<String> = (0..4999).map(|_| chain[3].clone()).collect();
+    entries.push("a".repeat(39));
+    let bad = blob_of(&s, &json!(entries));
+    let good = blob_of(&s, &json!([chain[0]]));
+    let past = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_millis(50))
+        .expect("a past instant");
+    let input = |budget: u64, query: serde_json::Value| json!({"repository": repository.display().to_string(), "budget_ms": budget, "queries": [{"reachable": query}]});
+    for query in [
+        json!({"tips": bad, "not": []}),
+        json!({"tips": [chain[3]], "not": bad}),
+        json!({"tips": [chain[3]], "not": good}),
+        json!({"tips": [], "tips_refs": ["heads"], "not": []}),
+    ] {
+        assert_eq!(
+            code(history::read_since(
+                &s.system,
+                &input(1, query.clone()),
+                past
+            )),
+            "git.read_timeout",
+            "{query}"
+        );
+        assert_eq!(
+            code(history::read_since(&s.system, &input(1, query), past)),
+            code(history::read_since(
+                &s.system,
+                &json!({"repository": repository.display().to_string(), "budget_ms": 1, "queries": [
+                    {"count_set": {"tips": bad, "not_remotes": true, "ignore_missing": true}}
+                ]}),
+                past
+            ))
+        );
+    }
+    // With time left, the refusal stays.
+    assert_eq!(
+        code(history::read_since(
+            &s.system,
+            &input(10_000, json!({"tips": bad, "not": []})),
+            past
+        )),
+        "git.input_invalid"
+    );
+    // The legacy form counts from after its checks, as on main: the same read with a start long past answers.
+    assert!(history::read_since(
+        &s.system,
+        &input(
+            10_000,
+            json!({"tips": [chain[3]], "not": [chain[0]], "not_remotes": true, "skip": 0})
+        ),
+        std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(20))
+            .expect("a past instant")
+    )
+    .is_ok());
+}
+
 /// The guest of the real `at` comparison, from `ORBIT_GIT_AT_PROOF=<project>/<instance>/<user>`, and its repository.
 struct Guest {
     project: String,
@@ -849,7 +1004,7 @@ impl Guest {
 
 /// The real `at` comparison: `ORBIT_GIT_AT_PROOF=<project>/<instance>/<user>` names a running Incus instance whose user
 /// has `/usr/bin/git`. The test makes a bare repository under `/tmp` there with remote-tracking refs, a symbolic
-/// `origin/HEAD` among them, pages `reachable` with `at` as the Gateway does, compares it with main's own `rev-list` run in
+/// `origin/HEAD` among them, pages `reachable` with `at` from `skip: 0`, compares it with main's own `rev-list` run in
 /// the same instance, and removes the repository.
 #[test]
 #[ignore = "needs a running Incus instance: ORBIT_GIT_AT_PROOF=<project>/<instance>/<user>"]
