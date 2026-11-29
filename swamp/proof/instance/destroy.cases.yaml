@@ -67,6 +67,7 @@ cases:
       - route_clone_destroy: {name: owner, via: engine, sibling: merged-route, route: owned, kept: merged-route}
     expect:
       - clone_cleanup: {}
+  - id: work-read-before-remove
     batch: fresh-fleet
     covers: ["path:admitted"]
     summary: >-

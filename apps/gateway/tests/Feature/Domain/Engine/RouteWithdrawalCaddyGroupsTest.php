@@ -8,6 +8,7 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Routes\CaddyfileGroups;
 use App\Domain\Routes\RouteDestroyEngineFlow;
 use App\Domain\Routes\RouteWithdrawalSteps;
 use App\Models\Node;
@@ -44,10 +45,10 @@ function groupsTaskRoute(): string
 }
 
 /** An admitted route.destroy of shop.orbit on Node 3, its Caddyfile rendered by the Gateway at admission with and without it. */
-function groupsOperation(): Operation
+function groupsOperation(?string $before = null, ?string $after = null): Operation
 {
     $empty = ['acl' => [], 'url_lines' => [], 'env_files' => [], 'links' => [], 'lan' => []];
-    $before = groupsCaddyfile(GroupsShop, GroupsOther);
+    $before ??= groupsCaddyfile(GroupsShop, GroupsOther);
 
     return (new Operation)->forceFill(['id' => 51, 'kind' => 'route.destroy', 'node_id' => 3, 'input' => [
         'route_id' => 9, 'offline' => false, 'route_private_development' => true,
@@ -55,7 +56,7 @@ function groupsOperation(): Operation
             'nodes' => [['node_id' => 3, 'production_instance_ids' => []]]],
         'route_lifecycle' => ['plan' => [
             'offline' => false, 'nodes' => ['3' => ['account' => 'orbit']], 'answer_nodes' => [], 'dns' => [], 'grace' => [],
-            'retire' => [...$empty, 'caddy' => [['node_id' => 3, 'content' => groupsCaddyfile(GroupsOther)]], 'site_nodes' => [3]],
+            'retire' => [...$empty, 'caddy' => [['node_id' => 3, 'content' => $after ?? groupsCaddyfile(GroupsOther)]], 'site_nodes' => [3]],
             'cleanup' => [], 'lan_absent' => [], 'retire_nodes' => [3],
             'pools' => [...$empty, 'php_files' => [], 'php_tests' => [], 'php_reloads' => [], 'site_nodes' => []],
             'lan_remove' => [], 'ingress_close' => [], 'firewall_nodes' => [], 'check_nodes' => [3],
@@ -80,6 +81,9 @@ function groupsNode(array $features, string $file, array $swaps = []): object
         /** @var list<array<string, mixed>> */
         public array $ranges = [];
 
+        /** @var list<int> how long each signed range order lives, in ms */
+        public array $lifetimes = [];
+
         public function __construct(private array $features, public string $file, private array $swaps) {}
 
         public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array
@@ -87,6 +91,7 @@ function groupsNode(array $features, string $file, array $swaps = []): object
             $payload = json_decode((string) base64_decode(explode('.', $order->wire)[0], true), true, flags: JSON_THROW_ON_ERROR);
             $this->file = $this->swaps[count($this->ranges)] ?? $this->file;
             $this->ranges[] = $payload['input'];
+            $this->lifetimes[] = $payload['expires_ms'] - (int) now()->getTimestampMs();
             ['offset' => $offset, 'length' => $length] = $payload['input']['content'];
 
             return ['status' => 'output', 'action' => 'file.read', 'stdout' => json_encode(['state' => 'present', 'type' => 'file',
@@ -156,11 +161,12 @@ function groupsRun(string $file, ?string $guard = null): EngineRun
 }
 
 /** The Caddyfile `withdraw-3` writes and the digest it is guarded by, after the guard ran on the Node's `$file`. */
-function groupsWithdraw(string $file): array
+function groupsWithdraw(string $file, ?Operation $operation = null): array
 {
     $flow = app(RouteDestroyEngineFlow::class);
-    $guard = $flow->local(groupsOperation(), 'guard-3', groupsRun($file));
-    $write = $flow->input(groupsOperation(), 'withdraw-3', groupsRun($file, $guard))['files'][0];
+    $operation ??= groupsOperation();
+    $guard = $flow->local($operation, 'guard-3', groupsRun($file));
+    $write = $flow->input($operation, 'withdraw-3', groupsRun($file, $guard))['files'][0];
 
     return [$write['content']['blob']['content'], $write['from_sha256']];
 }
@@ -177,7 +183,9 @@ it('withdraws the Route after Swamp\'s merge publish of another Route, keeping t
         ->and($from)->toBe(hash('sha256', $live))
         // The 72 KiB file came in 32 KiB ranges, each asked from where the last ended.
         ->and(array_column(array_column($node->ranges, 'content'), 'offset'))->toBe([0, 32_768, 65_536])
-        ->and($node->ranges[0])->toBe(['path' => '/etc/caddy/Caddyfile', 'content' => ['offset' => 0, 'length' => 32_768]]);
+        ->and($node->ranges[0])->toBe(['path' => '/etc/caddy/Caddyfile', 'content' => ['offset' => 0, 'length' => 32_768]])
+        // Each range order lives as long as its own request, within the executor's 10 s ceiling with room for a Node's clock.
+        ->and(max($node->lifetimes))->toBeLessThanOrEqual(4_000);
 });
 
 it('refuses the same file on a Node that reads no content, as before: its guard compares whole renders', function (): void {
@@ -252,3 +260,52 @@ it('guards the write by the bytes the guard read, so a publish after that read r
         ->and(RouteWithdrawalSteps::mainCode('withdraw-3', 'owned_revision_conflict'))->toBe('owned_revision_conflict')
         ->and(RouteDestroyEngineFlow::chartStep('withdraw-3'))->toBe('Withdraw site, remove cert-3');
 });
+
+/** A clone's main Route and its web-root Route, both under the clone's own marker. */
+const GroupsMain = "# orbit: app-dev app-instance-7\nclone.orbit {\n\treverse_proxy 10.44.0.7:80\n}\n";
+
+const GroupsWebRoot = "# orbit: app-dev app-instance-7\ntests.clone.orbit {\n\troot * /srv/workspace/tests\n}\n";
+
+it('withdraws a web-root Route beside its clone\'s main Route under one marker, and keeps a sibling published after admission', function (): void {
+    $before = groupsCaddyfile(GroupsOther, GroupsMain, GroupsWebRoot);
+    $operation = groupsOperation($before, groupsCaddyfile(GroupsOther, GroupsMain));
+    $late = "# orbit: app-dev app-instance-7\nlate.clone.orbit {\n\troot * /srv/workspace/late\n}\n";
+    $node = groupsNode(['file.read_content'], $before);
+    $exact = groupsWithdraw($before, $operation)[0];
+    $node->file = $live = groupsCaddyfile(GroupsOther, GroupsMain, GroupsWebRoot, $late);
+
+    expect($exact)->toBe(groupsCaddyfile(GroupsOther, GroupsMain))
+        ->and(groupsWithdraw($live, $operation)[0])->toBe(groupsCaddyfile(GroupsOther, GroupsMain, $late));
+});
+
+it('cuts the Route\'s blocks out of the live bytes, keeping every other block, its place and its blank lines', function (): void {
+    // Swamp's merge publish keeps the Node's blocks where they stood: another Instance's two Routes in A, B, A order, odd blank lines.
+    $a = "# orbit: app-dev app-instance-2\na.orbit {\n}\n";
+    $b = "# orbit: app-dev app-instance-3\nb.orbit {\n}\n";
+    $a2 = "# orbit: app-dev app-instance-2\ntests.a.orbit {\n}\n";
+    $live = GroupsHeader."\n\n".$a."\n".GroupsShop."\n\n\n".$b."\n".$a2."\n".GroupsOther;
+
+    expect(CaddyfileGroups::withdraw(groupsCaddyfile(GroupsShop, GroupsOther), groupsCaddyfile(GroupsOther), $live, 3))
+        ->toBe(GroupsHeader."\n\n".$a."\n\n\n".$b."\n".$a2."\n".GroupsOther)
+        // The last block goes with the separator before it.
+        ->and(CaddyfileGroups::withdraw(groupsCaddyfile(GroupsOther, GroupsShop), groupsCaddyfile(GroupsOther), groupsCaddyfile($a, GroupsOther, GroupsShop), 3))
+        ->toBe(groupsCaddyfile($a, GroupsOther));
+});
+
+it('passes a block already withdrawn, and refuses one still served under an edited, renamed or removed marker', function (string $live, bool $refused): void {
+    $withdraw = fn () => CaddyfileGroups::withdraw(groupsCaddyfile(GroupsShop, GroupsOther), groupsCaddyfile(GroupsOther), $live, 3);
+
+    if ($refused) {
+        expect($withdraw)->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('owned_revision_conflict')
+            ->and($refusal->getMessage())->toContain('shop.orbit'));
+    } else {
+        expect($withdraw())->toBe(groupsCaddyfile(GroupsOther));
+    }
+})->with([
+    'already withdrawn' => [groupsCaddyfile(GroupsOther), false],
+    'renamed marker' => [groupsCaddyfile(str_replace('app-dev shop', 'app-dev shop-renamed', GroupsShop), GroupsOther), true],
+    'an uncaptured -dev marker' => [groupsCaddyfile(str_replace('app-dev shop', 'app-dev shop-dev', GroupsShop), GroupsOther), true],
+    'a -dev-bridge marker' => [groupsCaddyfile(str_replace('app-dev shop', 'app-dev shop-dev-bridge', GroupsShop), GroupsOther), true],
+    'marker removed' => [groupsCaddyfile(GroupsOther, str_replace("# orbit: app-dev shop\n", '', GroupsShop)), true],
+    'edited body' => [groupsCaddyfile(str_replace('10.44.0.7', '10.44.0.66', GroupsShop), GroupsOther), true],
+]);

@@ -8,134 +8,130 @@ use App\Domain\Engine\EngineStepRefusal;
 use App\Infrastructure\Caddy\Build\NodeCaddyfileRenderer;
 
 /**
- * A Route's withdrawal applied to the Caddyfile a Node holds, by the rule of Swamp's merge (`merge_caddy`, `scope_family` and
- * `check_untouched` in swamp/ansible/module_utils/orbit_route_withdraw.py): the groups that the Gateway's renders before and after
- * the withdrawal disagree about are the Route's own, and only they change. Every other group, its bytes, its order and the global
- * options stay as the Node holds them, whichever writer put them there. An own group that holds neither render is a change outside
- * the Route and refuses `owned_revision_conflict`, as the guard always answered.
+ * A Route's withdrawal applied to the Caddyfile a Node holds, block by block, as Swamp's merge publish places a Route's own blocks
+ * (`compose_publication` in swamp/ansible/module_utils/orbit_route_withdraw.py): the site blocks the Gateway's render before the
+ * withdrawal holds and its render after it lacks are the Route's own. Each is cut out of the live bytes with the separator before
+ * it, so every other byte keeps its place, whichever writer put it there and in whatever order: another Route's blocks, a sibling
+ * block under the same `# orbit:` marker (a clone's main Route beside its web-root Route), blank lines and the global options.
+ *
+ * An own block the Node no longer holds is already withdrawn only when no block serves its names any more: an own block edited
+ * outside the Route, or kept under another marker, still serves them and refuses `owned_revision_conflict` before any write.
  */
 final readonly class CaddyfileGroups
 {
-    /** The site groups of one scope (RouteCaddySiteSource): `<scope>`, `<scope>-dev`, `<scope>-bridge` and `<scope>-dev-bridge`. */
-    private const string ScopeSuffix = '/-(?:dev-bridge|dev|bridge)\z/';
-
     /** The Caddyfile the Node holds without the Route: `$before` and `$after` are the Gateway's renders, `$live` the Node's bytes. */
     public static function withdraw(string $before, string $after, string $live, int $node): string
     {
-        $original = self::sections($before, $node);
-        $desired = self::sections($after, $node);
+        $original = self::pieces($before, $node);
+        $desired = self::pieces($after, $node);
         if ($live === '') {
-            if ($original[1] !== []) {
+            if (count($original) > 1) {
                 self::conflict($node, 'holds no Caddyfile');
             }
-            $live = $original[0];
+            $live = $original[0]['text'];
         }
-        $observed = self::sections($live, $node);
-        // A withdrawal that leaves the global options alone keeps them as the Node holds them: a Node converge may have rebuilt them.
-        $header = $original[0] === $desired[0] ? $observed[0] : $desired[0];
-        if ($header === $desired[0] && ! in_array($observed[0], [$original[0], $desired[0]], true)) {
-            self::conflict($node, 'has other global options');
+        $pieces = self::pieces($live, $node);
+        // The global options stay as the Node holds them unless the withdrawal changes them.
+        if ($original[0]['text'] !== $desired[0]['text']) {
+            if (! in_array($pieces[0]['text'], [$original[0]['text'], $desired[0]['text']], true)) {
+                self::conflict($node, 'has other global options');
+            }
+            $pieces[0]['raw'] = $desired[0]['text'];
         }
-        $groups = $observed[1];
-        foreach (array_keys($original[1] + $desired[1]) as $key) {
-            $previous = $original[1][$key] ?? null;
-            $wanted = $desired[1][$key] ?? null;
-            if ($previous === $wanted) {
-                continue;
-            }
-            $actual = $observed[1][$key] ?? null;
-            if ($actual !== $previous && $actual !== $wanted) {
-                self::conflict($node, 'holds site '.str_replace("\0", ' ', (string) $key).' in a form this Route did not write');
-            }
-            if ($wanted === null) {
-                unset($groups[$key]);
-            } else {
-                $groups[$key] = $wanted;
+        $removed = self::without(array_slice($original, 1), array_slice($desired, 1));
+        $added = self::without(array_slice($desired, 1), array_slice($original, 1));
+        foreach ($removed as $block) {
+            foreach ($pieces as $index => $piece) {
+                if ($index > 0 && $piece['key'] === $block['key'] && $piece['text'] === $block['text']) {
+                    // The block goes with the separator before it; the one after it now follows the piece before.
+                    $pieces[$index - 1]['gap'] = $piece['gap'];
+                    array_splice($pieces, $index, 1);
+                    break;
+                }
             }
         }
-        // The live groups of a withdrawn scope that neither render names: an older Orbit wrote them under another name of the scope.
-        $family = self::family($original[1], $desired[1], $groups);
-        $groups = array_diff_key($groups, array_flip($family));
-        $composed = self::join($header, $groups);
-        self::untouched($original[1], $desired[1], $family, $observed, self::sections($composed, $node), $node);
+        foreach ($added as $block) {
+            $at = count($pieces) - 1;
+            foreach ($pieces as $index => $piece) {
+                if ($index > 0 && $piece['key'] === $block['key']) {
+                    $at = $index;
+                }
+            }
+            array_splice($pieces, $at + 1, 0, [['key' => $block['key'], 'text' => $block['text'], 'raw' => $block['text'], 'gap' => $pieces[$at]['gap']]]);
+            $pieces[$at]['gap'] = "\n";
+        }
+        $composed = implode('', array_map(static fn (array $piece): string => $piece['raw'].$piece['gap'], $pieces));
+        // The names only the withdrawn blocks served must be served by no block that is left.
+        $withdrawn = array_diff(array_merge([], ...array_map(static fn (array $block): array => self::names($block['text']), $removed)), self::names($after));
+        foreach (array_slice(self::pieces($composed, $node), 1) as $piece) {
+            $kept = array_intersect(self::names($piece['text']), $withdrawn);
+            if ($kept !== []) {
+                self::conflict($node, 'serves '.reset($kept).' in site '.str_replace("\0", ' ', (string) $piece['key']).', which this Route did not write');
+            }
+        }
 
         return $composed;
     }
 
     /**
-     * The global options and each group's blocks in file order, keyed `<source>\0<name>`, as `caddy_sections` splits them.
+     * The file as its global options, then each site block from its `# orbit:` marker, in file order: `raw` its bytes up to its
+     * last line, `gap` the blank lines after it, `text` its lines as the writers compare them (one final newline).
      *
-     * @return array{string, array<string, list<string>>}
+     * @return list<array{key: ?string, text: string, raw: string, gap: string}>
      */
-    public static function sections(string $content, int $node): array
+    public static function pieces(string $content, int $node): array
     {
         if (! str_starts_with($content, NodeCaddyfileRenderer::Marker."\n") || str_contains($content, "\0")) {
             self::conflict($node, 'is not an Orbit Caddyfile');
         }
         preg_match_all('/^# orbit: (\S+) ([^\r\n]+)\n/m', $content, $matches, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
-        $header = rtrim(substr($content, 0, $matches === [] ? strlen($content) : $matches[0][0][1]), "\n")."\n";
-        $groups = [];
-        foreach ($matches as $index => $match) {
-            $end = isset($matches[$index + 1]) ? $matches[$index + 1][0][1] : strlen($content);
-            $groups["{$match[1][0]}\0{$match[2][0]}"][] = rtrim(substr($content, $match[0][1], $end - $match[0][1]), "\n")."\n";
+        $starts = [0, ...array_map(static fn (array $match): int => $match[0][1], $matches)];
+        $pieces = [];
+        foreach ($starts as $index => $start) {
+            $segment = substr($content, $start, ($starts[$index + 1] ?? strlen($content)) - $start);
+            $raw = rtrim($segment, "\n");
+            $raw .= strlen($raw) < strlen($segment) ? "\n" : '';
+            $pieces[] = ['key' => $index === 0 ? null : "{$matches[$index - 1][1][0]}\0{$matches[$index - 1][2][0]}",
+                'text' => rtrim($segment, "\n")."\n", 'raw' => $raw, 'gap' => substr($segment, strlen($raw))];
         }
 
-        return [$header, $groups];
-    }
-
-    /** @param array<string, list<string>> $groups */
-    private static function join(string $header, array $groups): string
-    {
-        $blocks = array_merge(...array_values($groups));
-
-        return $header.($blocks === [] ? '' : "\n".implode("\n", $blocks));
+        return $pieces;
     }
 
     /**
-     * @param  array<string, list<string>>  $before
-     * @param  array<string, list<string>>  $after
-     * @param  array<string, list<string>>  $live
+     * The blocks of `$blocks` that `$others` lacks, each counted as often as it appears.
+     *
+     * @param  list<array{key: ?string, text: string, raw: string, gap: string}>  $blocks
+     * @param  list<array{key: ?string, text: string, raw: string, gap: string}>  $others
+     * @return list<array{key: ?string, text: string, raw: string, gap: string}>
+     */
+    private static function without(array $blocks, array $others): array
+    {
+        $left = [];
+        foreach ($blocks as $block) {
+            foreach ($others as $index => $other) {
+                if ($other['key'] === $block['key'] && $other['text'] === $block['text']) {
+                    unset($others[$index]);
+
+                    continue 2;
+                }
+            }
+            $left[] = $block;
+        }
+
+        return $left;
+    }
+
+    /**
+     * The site addresses a Caddyfile text serves: each top-level line that opens a site block, split at commas and spaces.
+     *
      * @return list<string>
      */
-    private static function family(array $before, array $after, array $live): array
+    private static function names(string $text): array
     {
-        $withdrawn = array_diff_key($before, $after);
-        $family = [];
-        foreach (array_keys($live) as $key) {
-            [$source, $name] = explode("\0", (string) $key, 2);
-            if (! isset($before[$key]) && ! isset($after[$key]) && isset($withdrawn[$source."\0".preg_replace(self::ScopeSuffix, '', $name)])) {
-                $family[] = (string) $key;
-            }
-        }
+        preg_match_all('/^([^\s#{(][^{\n]*?)\s*\{\s*$/m', $text, $matches);
 
-        return $family;
-    }
-
-    /**
-     * Refuses a composition that changes a group outside the Route's own, or the global options: checked apart from the merge.
-     *
-     * @param  array<string, list<string>>  $before
-     * @param  array<string, list<string>>  $after
-     * @param  list<string>  $family
-     * @param  array{string, array<string, list<string>>}  $read
-     * @param  array{string, array<string, list<string>>}  $result
-     */
-    private static function untouched(array $before, array $after, array $family, array $read, array $result, int $node): void
-    {
-        $owned = array_flip($family);
-        foreach (array_keys($before) as $key) {
-            if (! isset($after[$key])) {
-                $owned[$key] = true;
-            }
-        }
-        foreach (array_keys($read[1] + $result[1]) as $key) {
-            if (! isset($owned[$key]) && ($read[1][$key] ?? null) !== ($result[1][$key] ?? null)) {
-                self::conflict($node, 'would change site '.str_replace("\0", ' ', (string) $key).' outside this Route');
-            }
-        }
-        if ($read[0] !== $result[0]) {
-            self::conflict($node, 'would change its global options');
-        }
+        return array_values(array_unique(array_merge([], ...array_map(static fn (string $line): array => preg_split('/[\s,]+/', $line, -1, PREG_SPLIT_NO_EMPTY) ?: [], $matches[1]))));
     }
 
     private static function conflict(int $node, string $why): never

@@ -47,11 +47,12 @@ final readonly class CaddyfileContentRead
         $digest = null;
         while ($now() < $deadline) {
             $offset = strlen($content);
-            $left = $deadline - $now();
+            // Each range is its own request: its order lives as long as its own send, never the whole read's budget.
+            $budget = min(self::SendSeconds, $deadline - $now());
             try {
                 $order = $signer->signRead($node, 'file.read', (string) $node, ['path' => RouteWithdrawalSteps::Caddyfile,
-                    'content' => ['offset' => $offset, 'length' => self::RangeBytes]], (int) ceil($left * 1000));
-                $line = $this->reads->read($node, $order, min($deadline, $now() + self::SendSeconds));
+                    'content' => ['offset' => $offset, 'length' => self::RangeBytes]], (int) ceil($budget * 1000));
+                $line = $this->reads->read($node, $order, $now() + $budget);
             } catch (Throwable) {
                 continue; // A lost connection is a lost reply: the range goes again.
             }
