@@ -8,10 +8,11 @@ cases:
     batch: fresh-fleet
     covers: ["path:admitted", "path:access", "path:dns", "path:sibling", "path:swamp"]
     summary: >-
-      A Route with Caddy access rows, on a retained host checkout of a Laravel tree with vendor/ and node_modules/ (14,000 paths), is created
+      A Route with Caddy access rows, on a retained host checkout of a Laravel tree with vendor/ and node_modules/ (14,000 paths) and a
+      file of two names, is created
       once on Swamp (the VPN Node without the host family, main's setfacl -R path) and once on the signed executor, on byte-identical
       trees. The engine create succeeds on its first try. Each posix.acl.ensure step is a Gateway-signed order whose receipt settles
-      on its output, and one tree order changes more paths than the default open-file soft limit of 1,024. getfacl -R of both trees is
+      on its output with no hard link left out, and one tree order changes more paths than the default open-file soft limit of 1,024. getfacl -R of both trees is
       identical. Every other name the VPN Node serves, the production names included, answers the same before and after, and a sibling
       Route, created on Swamp, answers 200 throughout.
     exclusive: true
@@ -32,7 +33,7 @@ cases:
     covers: ["path:access", "path:refused"]
     summary: >-
       Two web roots on one host checkout. The checkout's own Route (public) is made on Swamp and answers 200. A second Route
-      (resources) holds a file with two names in its tree, so the engine create refuses with route.publish_failed at the Node's
+      (resources) holds a bind mount in its tree, so the engine create refuses with route.publish_failed at the Node's
       site step at the last access check (aclcheck-all), after every deny and grant order ran and before any other site step. The sibling web root answers 200 before,
       during and after the refused create, and getfacl -R of its tree is unchanged.
     exclusive: true
@@ -48,5 +49,5 @@ cases:
       - clone_cleanup: {}
 uncovered:
   "path:access": "One served root (public) of a checkout not marked Laravel: a Laravel Instance's own Route rewrites its whole .env, so it runs on Swamp. Laravel's public storage behind its link is covered by Gateway tests only. A checkout with several served roots, a nested worktree, and a tree past the executor's 1,048,576 open files are covered by Gateway and executor tests only."
-  "path:refused": "A refusal on a mount, a path of another owner, a folder the account cannot read and a root it cannot reach is covered by Gateway tests and the local parity run only."
+  "path:refused": "A refusal on a path of another owner, a folder the account cannot read and a root it cannot reach is covered by Gateway tests and the local parity run only."
   "path:failed": "A failed posix.acl.ensure order is covered by executor tests (acl.ensure_failed puts every changed path back) and Gateway tests only."

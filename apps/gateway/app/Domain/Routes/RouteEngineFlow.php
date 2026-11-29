@@ -71,6 +71,15 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
      */
     public const string TreeOptionsFeature = 'posix.acl.tree_options';
 
+    /**
+     * The feature of `hard_links: change` on a tree order (ORB-6478), which changes a file with more than one name as main's
+     * `setfacl -R -P` does. An executor without it refuses the field.
+     */
+    public const string TreeHardLinksFeature = 'posix.acl.tree_hard_links';
+
+    /** What a Node with Caddy access rows reports beside `posix.acl.ensure`, and each access order requires. */
+    public const array TreeFeatures = [self::TreeFeature, self::TreeOptionsFeature, self::TreeHardLinksFeature];
+
     public const string Domain = '/\A(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\z/D';
 
     /** Earlier outputs as a step's shape check reads them before anything runs: a certificate, and a present file, so each order is sized with a real 64-hex guard. */
@@ -208,7 +217,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     /**
      * route.create runs on the engine only when every Node with work reports the `host` family (each host primitive the flow
      * sends), every leaf Node also reports `tls.csr_input`, and every Node with Caddy access rows also reports `posix.acl.tree`
-     * and `posix.acl.tree_options` (RouteHostSteps::access). The `host` family comes with agent 0.36.0 (NodeExecutorInput::FamilySince), which every build
+     * `posix.acl.tree_options` and `posix.acl.tree_hard_links` (TreeFeatures, RouteHostSteps::access). The `host` family comes with agent 0.36.0 (NodeExecutorInput::FamilySince), which every build
      * after file.ensure `source_path` carries, so it also stands for the key copy; that input has no feature of its own. Any
      * other route.create runs on Swamp, as a whole.
      */
@@ -220,8 +229,8 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['dns'] ?? [])), false);
         foreach (array_unique(array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['acl'] ?? []))) as $node) {
             if (! in_array('posix.acl.ensure', $this->bus->nodeActions($node), true)
-                || array_diff([self::TreeFeature, self::TreeOptionsFeature], $this->bus->nodeFeatures($node)) !== []) {
-                throw new EngineUnsupported("Node {$node} lacks posix.acl.tree with its options; the Route runs on Swamp.");
+                || array_diff(self::TreeFeatures, $this->bus->nodeFeatures($node)) !== []) {
+                throw new EngineUnsupported("Node {$node} lacks posix.acl.tree with its options and hard links; the Route runs on Swamp.");
             }
         }
     }
@@ -284,15 +293,15 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         $mine = self::mine($plan, $node);
         $parts = [];
         // Main runs each access kind as one command over all its paths and stops after the first that fails. So each kind's orders
-        // all run, then its tree orders' checks refuse on what main's command fails on; what main changes and goes on past (hard
-        // links, mounts) refuses only after every access order ran (RouteHostSteps::refusal). Either way the access left behind is
+        // all run, then its tree orders' checks refuse on what main's command fails on; a mount, which main crosses and goes on
+        // past, refuses only after every access order ran (RouteHostSteps::refusal). Either way the access left behind is
         // main's for the same Route.
         $index = 0;
         $tree = false;
         foreach (array_map(self::access(...), $mine('acl')) as $row) {
             $checks = [];
             foreach (RouteHostSteps::access([$row]) as $order) {
-                $parts[] = ["acl-{$index}", 'posix.acl.ensure', [self::TreeFeature, self::TreeOptionsFeature], 150_000];
+                $parts[] = ["acl-{$index}", 'posix.acl.ensure', self::TreeFeatures, 150_000];
                 if ($order['scope'] === 'tree') {
                     $checks[] = ["aclcheck-{$index}", 'acl.check', [], 10_000];
                 }

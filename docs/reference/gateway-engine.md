@@ -82,13 +82,13 @@ After an Orbit root CA rotation, route.create stays off in `ORBIT_ENGINE_KINDS` 
 
 Caddy's access is each site Node's first step after the signatures: one `posix.acl.ensure` order per access row and path, in the order of `RouteWebRootCommands::access`, for the user `caddy`. The deny over each checkout is a default entry `---` and an access entry `---`, each with `scope: tree`. Passage through each folder above the served roots is an access entry `--x` on that folder alone. The grant over each served root is a default entry `r-x` and an access entry `r-X`, each with `scope: tree`. A path that main skips when missing, such as Laravel's public storage, is `optional`.
 
-Each order matches main's command for its row. A default order is `find -type d -exec setfacl -m d:…`, so it sets `mask: recalculate`. A tree access order is `setfacl -P -R -n -m`, so it sets `mask: keep` and `walk.special_files`. Both run as the checkout account under `runuser`, so they name it as `owner`. The passage is root's `setfacl -m`, so it sets `mask: recalculate` and no owner. The executor runs no `setfacl`; it opens each path through its parent's descriptor and never follows a link ([`posix.acl.ensure`](/reference/executor#the-host-family)).
+Each order matches main's command for its row. A default order is `find -type d -exec setfacl -m d:…`, so it sets `mask: recalculate`. A tree access order is `setfacl -P -R -n -m`, so it sets `mask: keep` and `walk.special_files`. Both run as the checkout account under `runuser`, so they name it as `owner`. `setfacl -R -P` and `find -P` change a file with more than one name, so every tree order sets `hard_links: change`. The passage is root's `setfacl -m`, so it sets `mask: recalculate` and no owner. The executor runs no `setfacl`; it opens each path through its parent's descriptor and never follows a link ([`posix.acl.ensure`](/reference/executor#the-host-family)).
 
 Main runs each access kind as one command over all its paths and stops after the first command that fails. The Gateway checks each tree order's answer so that a refusal leaves the access main leaves for the same Route. Both checks refuse with `route.publish_failed`, main's code for a failed access command.
 
 `site-<node>-aclcheck-<k>` runs after the last order of tree order `k`'s kind, before the next kind. It refuses on `foreign_owner`, `inaccessible` and `unreachable`. `setfacl` or `find` run as the account fails on such a path, so main stops after that command. Every earlier command has run there, and no later one.
 
-`site-<node>-aclcheck-all` runs after every access order, before the Node's next step. It refuses on `hard_link` and `mount` in any tree order. `setfacl -R -P` changes a file with more than one name and crosses into another mount, and main runs every later command.
+`site-<node>-aclcheck-all` runs after every access order, before the Node's next step. It refuses on `mount` in any tree order. `setfacl -R -P` crosses into another mount, and main runs every later command. A file with more than one name is changed, so it is no skip.
 
 A check decides from its orders' recorded answers alone. A worker lost after it marked a check sent runs it again once its resend time has passed, so the decision after a restart is the same. A failed order puts back each path it changed, and nothing after it runs; a cancel stops between two orders. Either way the access left is within main's for a command that failed at the same kind. A crash between two orders resumes the run at the next unsent order.
 
@@ -100,7 +100,7 @@ The publication hold covers every Node of the plan: site and leaf Nodes, and eac
 
 Admission runs `route.create` on the engine only when all of these hold:
 
-- Every Node with Caddy access rows reports `posix.acl.ensure` with the `posix.acl.tree` and `posix.acl.tree_options` features.
+- Every Node with Caddy access rows reports `posix.acl.ensure` with the `posix.acl.tree`, `posix.acl.tree_options` and `posix.acl.tree_hard_links` features.
 - Each site or leaf Node is an app-dev Node, and each Node with DNS work alone has the vpn role.
 - No target Instance lies outside development, and the intent has no production placement and no `production_control`.
 - Every Node with work reports the `host` family with `account.read` (agent 0.37.0), which also brings `file.read` and the `source_path` input of `file.ensure`.
@@ -110,7 +110,7 @@ Admission runs `route.create` on the engine only when all of these hold:
 
 The owner names the Gateway records are the Route's account and each other link owner, so a name such as `Orbit` or `Dev.Team` keeps the Route on Swamp. A name NSS answers outside the pattern refuses at `site-<node>-accounts`, before any request.
 
-An executor that reports the tree scope alone refuses `mask`, `owner` and `walk`. Agent 0.43.0 and later report `posix.acl.tree_options`.
+An executor that reports the tree scope alone refuses `mask`, `owner` and `walk`. Agent 0.43.0 and later report `posix.acl.tree_options`. An executor without `posix.acl.tree_hard_links` refuses `hard_links`.
 
 Any other `route.create` runs on Swamp as a whole. Routes that need an Ingress edge, Cluster Router LAN rules, a production `.env` or awake markers stay on Swamp in any case, as do Routes with other PHP-FPM pools.
 

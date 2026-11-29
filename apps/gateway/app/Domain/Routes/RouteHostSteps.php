@@ -198,17 +198,19 @@ final readonly class RouteHostSteps
     public const array MainFails = ['skipped_foreign_owner' => 'foreign_owner', 'skipped_inaccessible' => 'inaccessible', 'skipped_unreachable' => 'unreachable'];
 
     /**
-     * Skips of a tree order that main's `setfacl -R -P` changes and goes past: files with more than one name and paths on another
-     * mount. Main runs every later command, so the Route refuses only after every access order. Links are never followed or
-     * changed by either, so they are accepted. Special files take the access entry here as with `setfacl -R -P`
-     * (`walk.special_files`); a default order, like `find -type d`, never applies to them.
+     * Skips of a tree order that main's `setfacl -R -P` changes and goes past: paths on another mount. Main runs every later
+     * command, so the Route refuses only after every access order. A file with more than one name is changed, as main changes it
+     * (`hard_links: change`), so it is no skip. Links are never followed or changed by either, so they are accepted. Special
+     * files take the access entry here as with `setfacl -R -P` (`walk.special_files`); a default order, like `find -type d`,
+     * never applies to them.
      */
-    public const array MainChanges = ['skipped_hard_links' => 'hard_link', 'skipped_mounts' => 'mount'];
+    public const array MainChanges = ['skipped_mounts' => 'mount'];
 
     /**
      * Caddy's access to one Route's files, in RouteWebRootCommands::access's order: one `posix.acl.ensure` order per row and
      * path. The deny and grant rows recurse over a checkout or its served roots (`setfacl -R`, `find -type d`), so they take
-     * `scope: tree`, guarded by the checkout account as `owner`, as main runs them under `runuser`; the passage through the
+     * `scope: tree`, guarded by the checkout account as `owner`, as main runs them under `runuser`, and change a file with more
+     * than one name (`hard_links: change`), as `setfacl -R -P` does; the passage through the
      * folders above the roots stays on each folder alone, as root. A path outside a row's required folders is optional, as
      * main skips it when it is missing.
      *
@@ -223,6 +225,7 @@ final readonly class RouteHostSteps
             foreach ($row['paths'] as $path) {
                 $orders[] = ['path' => $path, 'user' => 'caddy', 'perms' => $perms, 'default' => $default,
                     'optional' => in_array($path, $row['optional_paths'], true), 'scope' => $scope, 'mask' => $mask,
+                    ...($scope === 'tree' ? ['hard_links' => 'change'] : []),
                     ...($guarded ? ['owner' => $row['user'] ?? throw new LogicException("Access kind [{$row['kind']}] needs its account.")] : []),
                     ...($scope === 'tree' && ! $default ? ['walk' => ['special_files' => true]] : [])];
             }

@@ -98,7 +98,7 @@ it('keeps a Route on Swamp when one condition fails', function (Closure $operati
     }],
 ]);
 
-it('runs a Route with Caddy access rows on the engine only when its Node reports posix.acl.ensure with posix.acl.tree and its options', function (array $actions, array $features, bool $engine): void {
+it('runs a Route with Caddy access rows on the engine only when its Node reports posix.acl.ensure with posix.acl.tree, its options and hard links', function (array $actions, array $features, bool $engine): void {
     $bus = Mockery::mock(MachineBus::class);
     $bus->shouldReceive('nodeActions')->andReturn(['tls.ensure_csr', 'account.read', 'file.read', 'file.ensure', 'dotenv.ensure', 'config.apply', 'systemd.unit.ensure',
         'ca.trust.ensure', ...$actions]);
@@ -109,11 +109,13 @@ it('runs a Route with Caddy access rows on the engine only when its Node reports
 
     expect(($this->routes)(admissionOperation(admissionPlan(['acl' => $acl]))))->toBe($engine);
 })->with([
-    'with posix.acl.tree and its options' => [['posix.acl.ensure'], ['tls.csr_input', 'posix.acl.tree', 'posix.acl.tree_options'], true],
+    'with posix.acl.tree, its options and hard links' => [['posix.acl.ensure'], ['tls.csr_input', 'posix.acl.tree', 'posix.acl.tree_options', 'posix.acl.tree_hard_links'], true],
     // An executor before #4283 reports the tree scope but refuses mask, owner and walk.
-    'with posix.acl.tree alone' => [['posix.acl.ensure'], ['tls.csr_input', 'posix.acl.tree'], false],
-    'without posix.acl.tree' => [['posix.acl.ensure'], ['tls.csr_input', 'posix.acl.tree_options'], false],
-    'without posix.acl.ensure' => [[], ['tls.csr_input', 'posix.acl.tree', 'posix.acl.tree_options'], false],
+    'with posix.acl.tree alone' => [['posix.acl.ensure'], ['tls.csr_input', 'posix.acl.tree', 'posix.acl.tree_hard_links'], false],
+    // An executor before ORB-6478 refuses hard_links: change.
+    'without posix.acl.tree_hard_links' => [['posix.acl.ensure'], ['tls.csr_input', 'posix.acl.tree', 'posix.acl.tree_options'], false],
+    'without posix.acl.tree' => [['posix.acl.ensure'], ['tls.csr_input', 'posix.acl.tree_options', 'posix.acl.tree_hard_links'], false],
+    'without posix.acl.ensure' => [[], ['tls.csr_input', 'posix.acl.tree', 'posix.acl.tree_options', 'posix.acl.tree_hard_links'], false],
 ]);
 
 it('keeps a Route to an Instance outside development on Swamp', function (): void {

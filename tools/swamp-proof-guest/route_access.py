@@ -79,6 +79,10 @@ class AccessLane(RouteLane):
         path = '/home/orbit/' + label
         self.guest(self.node, 'sh', '-c', 'test ! -e "$1"', 'sh', path)
         self.guest(self.node, 'runuser', '-u', 'orbit', '--', 'sh', '-eu', '-c', 'mkdir "$1"; tar xzf /run/orbit-proof-access.tgz -C "$1"', 'sh', path, timeout=120)
+        # A second name for one file of vendor/, inside the tree, as pnpm and bun install node_modules/: main's setfacl -R -P
+        # changes it, and so must every tree order (hard_links: change).
+        self.guest(self.node, 'runuser', '-u', 'orbit', '--', 'sh', '-eu', '-c',
+                   'first=$(find "$1/vendor" -type f | head -n 1); test -n "$first"; ln "$first" "$1/.proof-second-name"', 'sh', path)
         branch, commit = (self.guest(self.node, 'runuser', '-u', 'orbit', '--', 'git', '-C', path, 'rev-parse', *flag, 'HEAD') for flag in (['--abbrev-ref'], []))
         instance = int(self.helper('host-route-instance', self.host_project, self.node_id, label, path, branch, commit)['instance'])
         self.hosts[name] = {'instance': instance, 'label': label, 'path': path}
@@ -127,17 +131,17 @@ class AccessLane(RouteLane):
 
     @traced
     def host_refused_site(self, name, host, web_root):
-        """A second web root on a host fixture's checkout whose tree holds a file with two names: the engine create must refuse
-        with `route.publish_failed` at the Node's site step, after every grant ran, and the fixture's own Route (the sibling web
-        root, `public`) must answer 200 before, during and after it, with `getfacl` of its tree unchanged."""
+        """A second web root on a host fixture's checkout whose tree holds a bind mount: the engine create must refuse with
+        `route.publish_failed` at the Node's site step, after every grant ran, and the fixture's own Route (the sibling web root,
+        `public`) must answer 200 before, during and after it, with `getfacl` of its tree unchanged."""
         fixture = self.hosts[host]
         sibling = fixture['domain']
         served = fixture['path'] + '/public'
-        link = f"{fixture['path']}/{web_root}/.proof-second-name"
+        mount = f"{fixture['path']}/{web_root}/.proof-mount"
         before = {'page': self.static_page(sibling), 'acl': self.tree_acl(served)}
         require(before['page'] == '200', f'sibling web root {sibling} answers {before["page"]} before the create')
-        self.guest(self.node, 'runuser', '-u', 'orbit', '--', 'sh', '-eu', '-c',
-                   'first=$(find "$1" -type f | head -n 1); test -n "$first"; ln "$first" "$2"', 'sh', f"{fixture['path']}/{web_root}", link)
+        self.guest(self.node, 'runuser', '-u', 'orbit', '--', 'mkdir', '--', mount)
+        self.guest(self.node, 'sh', '-eu', '-c', 'mkdir -p /run/orbit-proof-mount; mount --bind /run/orbit-proof-mount "$1"', 'sh', mount)
         self.set_dns(True)
         domain = self.domain(name)
         samples, done = [], threading.Event()
@@ -156,7 +160,7 @@ class AccessLane(RouteLane):
         finally:
             done.set()
             watcher.join(10)
-            self.guest(self.node, 'rm', '-f', '--', link)
+            self.guest(self.node, 'sh', '-c', 'umount "$1"; rmdir "$1" /run/orbit-proof-mount', 'sh', mount)
         summary = self.operation(operation, 'engine')
         failure = self.db(f"SELECT error_code, failed_step FROM operations WHERE id={operation}")[0]
         steps = {step['name']: step for step in summary['steps']}
@@ -171,7 +175,7 @@ class AccessLane(RouteLane):
         self.record(name + '-refused-site', result)
         require(failure['error_code'] == 'route.publish_failed' and failure['failed_step'] == f'Install cert, publish site-{self.node_id}',
                 f'the refused create recorded {failure}')
-        # A file of two names is a skip main's `setfacl -R -P` changes and goes past: the refusal comes after every access order.
+        # A mount is a skip main's `setfacl -R -P` crosses and goes past: the refusal comes after every access order.
         require([step['name'] for step in refused] == [f'site-{self.node_id}-aclcheck-all'] and refused[0]['error_code'] == 'route.publish_failed',
                 f'not the last access check refused: {result}')
         require(result['orders_done'] == result['orders'], f'a refusal stopped before every access order ran: {result}')
@@ -181,7 +185,8 @@ class AccessLane(RouteLane):
 
     def access_receipts(self, summary, operation):
         """Each `posix.acl.ensure` step is a Gateway-signed order whose receipt settles only on `output`: the step's recorded output
-        is the executor's `{changes, skipped_mounts, skipped_hard_links}`, and the Node journal holds its one signed result."""
+        is the executor's `{changes, skipped_mounts, skipped_hard_links}`, with no hard link left out, and the Node journal holds its
+        one signed result."""
         acl = [step for step in summary['steps'] if step['action'] == 'posix.acl.ensure']
         require(acl, f'route.create {operation} sent no posix.acl.ensure order')
         journal = {entry['operation']: entry for entry in summary['journal'] if entry['record'] == 'done'}
@@ -190,7 +195,7 @@ class AccessLane(RouteLane):
             output = json.loads(step['output'] or 'null')
             entry = journal.get(f'{operation}:{step["name"]}')
             require(step['status'] == 'done' and step['error_code'] is None and step['sends'] == 1 and isinstance(output, dict)
-                    and ACL_OUTPUT <= set(output) and entry and entry['outcome']['status'] == 'output',
+                    and ACL_OUTPUT <= set(output) and output['skipped_hard_links'] == 0 and entry and entry['outcome']['status'] == 'output',
                     f'step {step["name"]} of {operation} has no signed output receipt: {step} {entry}')
             receipts.append({'step': step['name'], 'output': output, 'journal': entry['outcome']})
         require(max(receipt['output']['changes'] for receipt in receipts) > 1024,

@@ -236,16 +236,17 @@ it('sends Caddy access as one posix.acl.ensure order per row and path, each with
     $orders = array_map(static fn ($step): array => app(RouteEngineFlow::class)->input($operation, $step->name, routeRun()), $acl);
     // `find … -exec setfacl -m d:…` as the account: a recalculated default mask over every folder.
     $defaults = static fn (string $path, string $perms, bool $optional = false): array => ['path' => $path, 'user' => 'caddy', 'perms' => $perms,
-        'default' => true, 'optional' => $optional, 'scope' => 'tree', 'mask' => 'recalculate', 'owner' => 'orbit'];
+        'default' => true, 'optional' => $optional, 'scope' => 'tree', 'mask' => 'recalculate', 'hard_links' => 'change', 'owner' => 'orbit'];
     // `setfacl -P -R -n -m` as the account: the kept access mask on every path, special files included.
     $tree = static fn (string $path, string $perms, bool $optional = false): array => ['path' => $path, 'user' => 'caddy', 'perms' => $perms,
-        'default' => false, 'optional' => $optional, 'scope' => 'tree', 'mask' => 'keep', 'owner' => 'orbit', 'walk' => ['special_files' => true]];
+        'default' => false, 'optional' => $optional, 'scope' => 'tree', 'mask' => 'keep', 'hard_links' => 'change', 'owner' => 'orbit',
+        'walk' => ['special_files' => true]];
     // Root's `setfacl -m u:caddy:--x` on one folder: a recalculated mask, no account.
     $passage = static fn (string $path, bool $optional = false): array => ['path' => $path, 'user' => 'caddy', 'perms' => '--x', 'default' => false,
         'optional' => $optional, 'scope' => 'path', 'mask' => 'recalculate'];
 
     expect(array_column($acl, 'action'))->each->toBe('posix.acl.ensure')
-        ->and(array_map(static fn ($step): array => $step->features, $acl))->each->toBe(['posix.acl.tree', 'posix.acl.tree_options'])
+        ->and(array_map(static fn ($step): array => $step->features, $acl))->each->toBe(['posix.acl.tree', 'posix.acl.tree_options', 'posix.acl.tree_hard_links'])
         ->and($orders)->toBe([
             // The deny over the checkout: the default entry on every folder, then the access entry on every path.
             $defaults('/home/orbit/apps/shop', '---'),
@@ -362,8 +363,6 @@ it('refuses the Route with main\'s code when a tree order left out a path main\'
             ->not->toContain('node_modules/.bin/x', 'skipped_links');
     }
 })->with([
-    // setfacl -R -P changes a file with more than one name.
-    'a hard link' => ['skipped_hard_links', 'hard_link', 'site-3-aclcheck-all'],
     // setfacl -R and find cross into another mount.
     'another mount' => ['skipped_mounts', 'mount', 'site-3-aclcheck-all'],
     // setfacl as the account fails on a path of another owner.
@@ -381,11 +380,16 @@ it('accepts a tree order that left out only what main\'s command never changes',
 
     expect($flow->local($operation, 'site-3-aclcheck-1', $run))->toBe('site-3-acl-1 left out nothing main changes')
         // A default order, as find -type d, applies to folders only: its special files are not main's either.
-        ->and($flow->local($operation, 'site-3-aclcheck-0', $run))->toBe('site-3-acl-0 left out nothing main changes');
+        ->and($flow->local($operation, 'site-3-aclcheck-0', $run))->toBe('site-3-acl-0 left out nothing main changes')
+        // Nor does the last check, over every tree order.
+        ->and($flow->local($operation, 'site-3-aclcheck-all', routeRun(array_fill_keys(array_map(static fn (int $order): string => "site-3-acl-{$order}",
+            [0, 1, 8, 9, 10, 11]), aclAnswer($counts)))))->toBe('site-3-acl-0,1,8,9,10,11 left out nothing main changes');
 })->with([
     'nothing' => [[]],
     // Neither setfacl -P nor find -P follows or changes a link.
     'links' => [['skipped_links' => 4]],
+    // A file with more than one name is changed (hard_links: change), as setfacl -R -P changes it, so no check refuses on it.
+    'a hard link' => [['skipped_hard_links' => 2]],
     // An optional root that is missing answers no change.
     'a missing optional root' => [['changes' => 0]],
 ]);
