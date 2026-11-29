@@ -66,6 +66,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Queue;
+use Tests\Support\ReportedNodeReads;
 use Mockery\MockInterface;
 use Orbit\Extensions\Conn\Domain\ConnInstanceLifecycle;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
@@ -190,28 +191,7 @@ function configureDestroyEngine(): void
     $pair = sodium_crypto_sign_keypair();
     config(['orbit.engine.kinds' => ['instance.destroy'], 'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey($pair))]);
     // A read of a Node's report on a connection of its own answers what the test's bus reports.
-    app()->instance(NodeReadBus::class, new class implements NodeReadBus
-    {
-        public function actions(int $node, float $deadline): array
-        {
-            return app(MachineBus::class)->nodeActions($node);
-        }
-
-        public function features(int $node, float $deadline): ?array
-        {
-            return app(MachineBus::class)->nodeFeatures($node);
-        }
-
-        public function content(int $node, string $content, float $deadline): ?array
-        {
-            return null;
-        }
-
-        public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array
-        {
-            return null;
-        }
-    });
+    app()->instance(NodeReadBus::class, new ReportedNodeReads);
 }
 
 function destroyBus(): MockInterface

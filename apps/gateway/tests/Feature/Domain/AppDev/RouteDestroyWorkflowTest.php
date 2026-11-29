@@ -7,6 +7,7 @@ use App\Data\Operations\OperationData;
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineUnsupported;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Routes\NativeRoutePublicationInput;
@@ -28,11 +29,14 @@ use App\Models\Route;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Queue;
 use Symfony\Component\Process\Process;
+use Tests\Support\ReportedNodeReads;
 
 uses(LazilyRefreshDatabase::class);
 
 beforeEach(function (): void {
     Queue::fake();
+    // The guard reads each Node's report as readable, with the features the test's bus reports.
+    app()->instance(NodeReadBus::class, new ReportedNodeReads);
     $this->mock(LeafCertificateSigner::class)->shouldReceive('rootCertificate')->andReturn('fixture-public-root');
     app()->instance(SwampDispatch::class, new class
     {
