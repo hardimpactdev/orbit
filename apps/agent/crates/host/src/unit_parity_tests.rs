@@ -212,6 +212,21 @@ fn read_with_replay_first_reads_the_same_two_shows_and_answers_the_same() {
 }
 
 #[test]
+fn read_refuses_an_added_positional_slot_before_any_call_and_reads_its_own_slots_as_before() {
+    // `replay` is a named field only: an array keeps the read's two slots, so any third element is refused.
+    for input in [json!([UNIT, 20_000, "first"]), json!([UNIT, 20_000, 1]), json!([UNIT, 20_000, null])] {
+        let script = Script::new(vec![]);
+        assert_eq!(unit_read(&script, &input).expect_err("refused").code, "host.input_invalid", "{input}");
+        assert_eq!(script.done(), Vec::<String>::new(), "{input}: no systemctl call");
+    }
+    let script = Script::new(vec![shown("loaded", "active", "enabled"), id(A)]);
+    let positional = unit_read(&script, &json!([UNIT, 20_000])).expect("read");
+    assert_eq!(script.done(), read_log(1));
+    let named = unit_read(&Script::new(vec![shown("loaded", "active", "enabled"), id(A)]), &json!({"unit": UNIT, "budget_ms": 20_000}));
+    assert_eq!(Ok(positional), named);
+}
+
+#[test]
 fn read_answers_an_empty_run_for_an_inactive_unit() {
     let script = Script::new(vec![shown("loaded", "inactive", "disabled"), id("")]);
     let answer: Value = serde_json::from_str(

@@ -476,6 +476,9 @@ mod tests {
                 assert!(read.outside_journal(&serde_json::json!({"replay": other})), "{read} {other}");
             }
         }
+        // A positional input has no `replay` slot: it classifies as a plain read, and both families refuse an added slot.
+        assert!(Action::SystemdUnitRead.outside_journal(&serde_json::json!(["web.service", 2000, "first"])));
+        assert!(Action::DockerContainerRead.outside_journal(&serde_json::json!(["/run/docker.sock", "web-1", 2, "first"])));
         assert!(Action::FileRead.outside_journal(&first));
         assert!(!Action::ProcessReadInstance.outside_journal(&first));
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));

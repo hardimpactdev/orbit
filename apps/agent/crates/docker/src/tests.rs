@@ -691,6 +691,20 @@ fn read_input_is_typed() {
 }
 
 #[test]
+fn read_refuses_an_added_positional_slot_before_any_request_and_reads_its_own_slots_as_before() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    // `replay` is a named field only: an array keeps the read's three slots, so any fourth element is refused.
+    for order in [json!([fake.socket, "web-1", 20, "first"]), json!([fake.socket, "web-1", 20, 1]), json!([fake.socket, "web-1", 20, null])] {
+        assert_eq!(container_read(&order).map_err(|failure| failure.code), Err("docker.input_invalid"), "{order}");
+    }
+    assert_eq!(fake.requests(), Vec::<String>::new(), "no Docker inspect");
+    let positional = container_read(&json!([fake.socket, "web-1", 20]));
+    assert_eq!(positional, container_read(&json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20})));
+    assert_eq!(fake.requests(), ["GET /containers/web-1/json", "GET /containers/web-1/json"]);
+}
+
+#[test]
 fn parity_restart_sends_no_t_by_name_and_answers_the_new_run() {
     let fake = Fake::new();
     fake.with("web-1", "abc123", "running");

@@ -25,28 +25,20 @@ struct ReadInput {
     unit: String,
     /// How long each `systemctl show` may take.
     budget_ms: u64,
-    /// `first` (feature `systemd.unit.read_replay`): the executor journals the read's first answer under its order and answers
-    /// it to every later delivery (docs/reference/executor.md#journaled-reads). The read itself is the same.
-    #[serde(default, deserialize_with = "replay_first")]
-    #[expect(
-        dead_code,
-        reason = "the executor's journal reads it from the order; the read itself is the same"
-    )]
-    replay: Option<ReadReplay>,
 }
 
-/// The one value of a read's `replay`.
-#[derive(Debug)]
-enum ReadReplay {
-    First,
-}
-
-/// A read's `replay`: only the string `"first"`, the value `Action::replay` reads from the order. `null`, a map such as
-/// `{"first": null}`, a list and any other string are refused.
-fn replay_first<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<ReadReplay>, D::Error> {
-    match String::deserialize(field)?.as_str() {
-        "first" => Ok(Some(ReadReplay::First)),
-        other => Err(serde::de::Error::invalid_value(serde::de::Unexpected::Str(other), &"\"first\"")),
+/// The input without its `replay`, which only the named field `"replay": "first"` sets: the executor's journal reads it from
+/// the order (`Action::replay`), and the read itself is the same. Any other value is refused. A positional input keeps the
+/// read's own slots and no more, so an added slot, `"first"` included, is refused as any extra element is.
+fn without_replay(input: &Value) -> Result<Value, Failure> {
+    let mut input = input.clone();
+    match input
+        .as_object_mut()
+        .and_then(|fields| fields.remove("replay"))
+    {
+        Some(Value::String(replay)) if replay == "first" => Ok(input),
+        Some(_) => Err(invalid("replay")),
+        None => Ok(input),
     }
 }
 
@@ -190,7 +182,7 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// `host.input_invalid` for a unit name or budget outside the admitted shape, `unit.read_failed` for a failed `show` or one
 /// that leaves a property out, and `unit.missing` for a unit systemd has not loaded.
 pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure> {
-    let input: ReadInput = parse(input)?;
+    let input: ReadInput = parse(&without_replay(input)?)?;
     if !crate::unit_once::plain(&input.unit)
         || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
     {
