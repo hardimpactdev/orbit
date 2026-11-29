@@ -38,8 +38,22 @@
     copy_git: "{{ copy_exec + ['/usr/bin/timeout', '20', 'git', '-C', '/srv/workspace'] }}"
     reviewer: "{{ intent.turn.candidate | default(none) is not none }}"
     base_model: "{{ intent.turn.base_model | default(intent.turn.model, true) }}"
-    # Every effort of an Antigravity model (InstanceContainer::antigravityEfforts); the Gateway checks each model's own at set time and admission.
-    antigravity_efforts: ['low', 'medium', 'high', 'xhigh']
+    # The Antigravity models of a task copy and the efforts `agy` offers each (InstanceContainer::AntigravityModels).
+    # `agy` discovers models dynamically at runtime, so T3's static cached `model-manifest.json` omits models such as
+    # `gemini-4-neon` and `gemini-4-hydrogen`; a parity test keeps this map in step with InstanceContainer::AntigravityModels.
+    antigravity_models:
+      gemini-4-neon: ['low', 'medium', 'high', 'xhigh']
+      gemini-4-hydrogen: ['low', 'medium', 'high', 'xhigh']
+      gemini-4-carbon: ['low', 'medium', 'high']
+      gemini-4-argon: ['low', 'medium', 'high']
+      gemini-3.8-flash: ['low', 'medium', 'high']
+      gemini-3.7-flash: ['low', 'medium', 'high']
+      gemini-3.6-flash: ['low', 'medium', 'high']
+      gemini-3.1-pro: ['low', 'high']
+    antigravity_efforts: "{{ antigravity_models.values() | list | flatten | unique | list }}"
+    antigravity_tiered: >-
+      {% set tiered = [] %}{% for name, efforts in antigravity_models.items() %}{% for effort in efforts %}{%
+      set _ = tiered.append(name ~ '-' ~ effort) %}{% endfor %}{% endfor %}{{ tiered }}
     # T3's run statuses that end a run, and the thread states that run nothing; the result step's RunOver and ThreadOver hold the same
     # lists (task-copy-turn/mod.ts). A state in neither is unknown and names no end.
     run_over: ['completed', 'failed', 'cancelled', 'interrupted', 'rolled_back']
@@ -92,33 +106,38 @@
       ansible.builtin.command:
         argv: "{{ copy_exec + ['/usr/bin/true'] }}"
       changed_when: false
-    # Stock T3 leaves model validation to the run. Check its cached catalog first, then ask the Codex provider when its catalog
-    # does not confirm the slug. Do this before any checkout or launch. An Antigravity thread's tiered model is checked by its base:
-    # the catalog lists `gemini-4-neon`, and `agy` takes `gemini-4-neon-medium`. Any other driver's model is checked as it is sent.
+    # Stock T3 leaves model validation to the run. Check the provider instance's driver in `settings.json` first, before any checkout
+    # or launch. For Antigravity, `agy` discovers models dynamically at runtime and T3's static cached `model-manifest.json` omits
+    # newer models such as `gemini-4-neon` and `gemini-4-hydrogen`, so check against `antigravity_models` instead of the stale manifest.
+    # For Claude and Codex, check T3's cached catalog first, then ask the Codex provider when its catalog does not confirm the slug.
     - name: Check the new thread's model
       when: intent.turn.thread == 'new'
       vars:
-        listed_model: "{{ base_model if model_driver | default(none) == 'antigravity' else intent.turn.model }}"
         catalog_match: >-
           {{ model_entries is not none
-             and listed_model in (model_entries | map(attribute='slug') | list
+             and intent.turn.model in (model_entries | map(attribute='slug') | list
                  + (model_entries | map(attribute='aliases', default=[]) | flatten)) }}
         driver_known: "{{ model_driver | default(none) in ['claudeAgent', 'codex', 'antigravity'] }}"
         codex_model: "{{ model_driver | default(none) == 'codex' }}"
+        antigravity_model: "{{ model_driver | default(none) == 'antigravity' }}"
+        antigravity_match: >-
+          {{ antigravity_model
+             and ((intent.turn.base_model | default(none, true) is not none
+                   and base_model in antigravity_models
+                   and intent.turn.model.startswith(base_model ~ '-')
+                   and intent.turn.model[base_model | length + 1:] in antigravity_models[base_model])
+                  or (intent.turn.base_model | default(none, true) is none
+                      and (intent.turn.model in antigravity_models or intent.turn.model in antigravity_tiered))) }}
         probe_exit: "{{ model_probe.rc | default(none) }}"
-        model_accepted: "{{ driver_known and (catalog_match or (probe_exit == 0 if codex_model else model_entries is none)) }}"
+        model_accepted: >-
+          {{ driver_known
+             and (antigravity_match if antigravity_model
+                  else (catalog_match or (probe_exit == 0 if codex_model else model_entries is none))) }}
       block:
         - name: Read T3's provider instances
           ansible.builtin.command:
             argv: "{{ copy_exec + ['/usr/bin/timeout', '20', '/usr/bin/cat', '/home/agent/.t3/userdata/settings.json'] }}"
           register: model_settings
-          failed_when: false
-          changed_when: false
-          no_log: true
-        - name: Read T3's model catalog
-          ansible.builtin.command:
-            argv: "{{ copy_exec + ['/usr/bin/timeout', '20', '/usr/bin/cat', '/home/agent/.t3/userdata/model-manifest.json'] }}"
-          register: model_catalog
           failed_when: false
           changed_when: false
           no_log: true
@@ -128,11 +147,19 @@
               {{ (model_settings.stdout | from_json).get('providerInstances', {}).get(intent.turn.provider, {}).get('driver')
                  if model_settings.rc == 0 else none }}
           no_log: true
+        - name: Read T3's model catalog
+          when: model_driver | default(none) in ['claudeAgent', 'codex']
+          ansible.builtin.command:
+            argv: "{{ copy_exec + ['/usr/bin/timeout', '20', '/usr/bin/cat', '/home/agent/.t3/userdata/model-manifest.json'] }}"
+          register: model_catalog
+          failed_when: false
+          changed_when: false
+          no_log: true
         - name: Read the driver's model list
           ansible.builtin.set_fact:
             model_listed: >-
               {{ (model_catalog.stdout | from_json).get('manifest', {}).get('providers', {}).get(model_driver, {}).get('models')
-                 if model_catalog.rc == 0 else none }}
+                 if model_catalog.rc | default(1) == 0 else none }}
           no_log: true
         # A list with at least one entry that has a slug is a catalog.
         - name: Keep the entries with a slug
@@ -163,7 +190,8 @@
           ansible.builtin.copy:
             content: >-
               {{ {'model': intent.turn.model,
-                  'offered': none if model_entries is none else model_entries | map(attribute='slug') | list,
+                  'offered': antigravity_tiered if antigravity_model
+                             else (none if model_entries | default(none) is none else model_entries | map(attribute='slug') | list),
                   'accepted': model_accepted}
                   | combine({'driver_unresolved': true} if not driver_known else {})
                   | combine({} if probe_exit is none else {'probe': {0: 'confirmed', 2: 'rejected'}.get(probe_exit, 'unavailable')})

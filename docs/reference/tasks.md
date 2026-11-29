@@ -120,7 +120,7 @@ Turn agent selection resolves `task` -> `project` -> `gateway` settings (`ORBIT_
 | `codex` | T3 catalog or probed Codex models (such as `gpt-6.1-sol`) | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
 | `antigravity` | `gemini-4-neon`, `gemini-4-hydrogen` (`low`–`xhigh`); `gemini-4-carbon`, `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.7-flash`, `gemini-3.6-flash` (`low`–`high`); `gemini-3.1-pro` (`low`, `high`) | Per model (Conn Server copies only) |
 
-Admission validates provider and effort (`422 tasks.copy_turn_unoffered`), and turn start verifies the model against T3's `model-manifest.json` or Codex probe (`tasks.copy_turn_model_unoffered`, `tasks.copy_turn_model_unverified`).
+Admission validates provider and effort (`422 tasks.copy_turn_unoffered`), and turn start verifies the provider instance's driver in `settings.json` and checks the model against T3's `model-manifest.json` (Claude/Codex), the Codex probe, or Orbit's admitted Antigravity model map (`tasks.copy_turn_model_unoffered`, `tasks.copy_turn_model_unverified`).
 
 ### Drivers
 

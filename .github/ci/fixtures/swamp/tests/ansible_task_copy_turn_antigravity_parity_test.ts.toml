@@ -1,0 +1,10 @@
+order = 813
+cases = [
+  "task-copy-turn.yml mirrors InstanceContainer::AntigravityModels exactly",
+]
+file = "swamp/tests/ansible_task_copy_turn_antigravity_parity_test.ts"
+cost = 1
+inputs = [
+  "apps/gateway/app/Domain/Instances/InstanceContainer.php",
+  "swamp/ansible/task-copy-turn.yml",
+]

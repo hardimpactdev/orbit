@@ -177,3 +177,17 @@ it('keeps the enabled families at agent 0.46.0, which only advertises git input 
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.45.0')['enabled'] ?? null);
     }
 });
+
+it('keeps the enabled families at agent 0.47.0, which adds restart reads and restart parity features', function () use ($artifacts): void {
+    // Agent 0.47.0 adds systemd.unit.read (host) and docker.container.read (docker), new actions in known families (#4313, #4315).
+    // `parity` on systemd.unit.restart and docker.container.restart is advertised as the systemd.unit.restart_parity and
+    // docker.container.restart_parity host features, which admission reads; neither actions nor features are families.
+    foreach (['systemd.unit.read', 'docker.container.read', 'systemd.unit.restart_parity', 'docker.container.restart_parity', 'parity'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.47.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.46.0')['enabled'] ?? null);
+    }
+});
