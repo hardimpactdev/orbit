@@ -28,6 +28,10 @@ struct ReadInput {
     /// Detect renames, and copies where the repository asks, as `git status --porcelain=v1` does, so each is one path.
     #[serde(default)]
     renames: bool,
+    /// Answer only `HEAD`, its branch, whether that branch exists, the top folder and the counts, naming no path or other
+    /// branch.
+    #[serde(default)]
+    counts_only: bool,
 }
 
 /// The paths of one list, in Git's order, each exactly as Git names it.
@@ -52,10 +56,6 @@ pub struct Stash {
 
 /// What one work tree holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one answer per read, serialized at once; `Absent` is the rare case"
-)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Worktree {
     /// Nothing is at the path.
@@ -90,11 +90,32 @@ pub enum Worktree {
         #[serde(skip_serializing_if = "Option::is_none")]
         behind: Option<u32>,
     },
+    /// A work tree is there, read with `counts_only`: no path, stash label or other branch is named.
+    #[serde(rename = "present")]
+    Counted {
+        /// The commit `HEAD` names, `None` before the first commit.
+        head: Option<String>,
+        /// The branch `HEAD` names, as `symbolic-ref --short` abbreviates it: `heads/<name>` where another ref, such as a
+        /// tag, holds the short name. Only Git's line terminator is dropped, so white space in the name stays. `None` when
+        /// `HEAD` is detached.
+        branch: Option<String>,
+        /// Whether the exact, untrimmed ref `HEAD` names exists under `refs/heads/`; `false` when `HEAD` is detached or unborn.
+        branch_exists: bool,
+        /// The work tree's top folder as `rev-parse --show-toplevel` prints it.
+        toplevel: String,
+        /// How many tracked paths differ from `HEAD`, in the index or the work tree, counted as `modified.count` is.
+        modified: u32,
+        /// How many untracked files are not ignored.
+        untracked: u32,
+        /// How many entries the stash's reflog holds.
+        stashes: u32,
+    },
 }
 
 /// Reads one work tree. Every call takes no lock (`--no-optional-locks`) and refreshes no index, and an active split index
 /// refuses, so the read writes no file. A symbolic branch, `HEAD` naming one, or a symbolic `against` refuses. A path or a
-/// branch name that is not UTF-8 fails the read instead of being changed.
+/// branch name that is not UTF-8 fails the read instead of being changed. With `counts_only` only `HEAD`'s own branch is
+/// read and no path is decoded, so neither another branch nor a path can refuse it.
 ///
 /// # Errors
 ///
@@ -104,6 +125,9 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     let input: ReadInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
     let against = input.against.as_deref().map(full_ref).transpose()?;
+    if input.counts_only && against.is_some() {
+        return Err(crate::invalid("against does not go with counts_only"));
+    }
     let system = &system.targeted(input.at.as_ref(), input.budget_ms)?;
     if system.probe(CODE, &tree)?.0 == crate::Entry::Missing {
         return Ok(Worktree::Absent);
@@ -115,20 +139,13 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
             "the work tree uses a split index",
         ));
     }
+    if input.counts_only {
+        return counted(system, &tree, &input);
+    }
     let branch = head_branch(system, CODE, &tree)?;
     // With `renames`, the status read takes no rename flag, so Git applies the repository's own `status.renames`, then
     // `diff.renames`, then its default (renames, no copies), exactly as `git status --porcelain=v1` does.
-    let mut args = vec![
-        "status",
-        "--porcelain=v2",
-        "--branch",
-        "-z",
-        "--untracked-files=all",
-    ];
-    if !input.renames {
-        args.push("--no-renames");
-    }
-    let status = system.bytes(CODE, &tree, &args)?;
+    let status = system.bytes(CODE, &tree, &status_args(&input))?;
     let Status {
         head,
         staged,
@@ -187,6 +204,82 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         fill(held_untracked, untracked, &mut left);
     }
     Ok(read)
+}
+
+/// The status call; with `renames` it takes no rename flag.
+fn status_args(input: &ReadInput) -> Vec<&'static str> {
+    let mut args = vec![
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--untracked-files=all",
+    ];
+    if !input.renames {
+        args.push("--no-renames");
+    }
+    args
+}
+
+/// The `counts_only` read: the same status and stash reads, counted without decoding a path, and `HEAD`'s own branch
+/// alone, so no other branch, symbolic or not UTF-8, and no number of branches can refuse it.
+fn counted(system: &NodeSystem, tree: &Path, input: &ReadInput) -> Result<Worktree, Failure> {
+    let (branch, branch_exists) = match head_branch_ref(system, tree)? {
+        Some(exists) => {
+            let short =
+                system.bytes(CODE, tree, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+            let short = String::from_utf8(short)
+                .map_err(|_| Failure::new(CODE, "HEAD names a ref that is not UTF-8"))?;
+            (Some(short.trim_end_matches('\n').to_owned()), exists)
+        }
+        None => (None, false),
+    };
+    let toplevel = system.text(CODE, tree, &["rev-parse", "--show-toplevel"])?;
+    let status = system.bytes(CODE, tree, &status_args(input))?;
+    let listed = listed(&status)?;
+    let stashes = if resolve(system, CODE, tree, "refs/stash")?.is_none() {
+        0
+    } else {
+        let log = system.bytes(
+            CODE,
+            tree,
+            &[
+                "log",
+                "--walk-reflogs",
+                "-z",
+                "--format=%H",
+                "refs/stash",
+                "--",
+            ],
+        )?;
+        count(entries(&log).count())
+    };
+    let read = Worktree::Counted {
+        head: listed.head,
+        branch,
+        branch_exists,
+        toplevel: toplevel.trim_end_matches('\n').to_owned(),
+        modified: count(listed.modified.len()),
+        untracked: count(listed.untracked.len()),
+        stashes,
+    };
+    if embedded(&read) > ANSWER_BYTES {
+        return Err(Failure::new(
+            CODE,
+            "the branch and top folder exceed the answer's bound",
+        ));
+    }
+    Ok(read)
+}
+
+/// Whether the branch `HEAD` names exists, by the rules of [`head_branch`]; `None` when `HEAD` is detached.
+fn head_branch_ref(system: &NodeSystem, tree: &Path) -> Result<Option<bool>, Failure> {
+    let Some(branch) = head_branch(system, CODE, tree)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        resolve(system, CODE, tree, &format!("refs/heads/{branch}"))?.is_some(),
+    ))
 }
 
 /// [`fill`] for `modified`: a renamed path is listed only together with its `renamed_from` entry, both within the bound.
