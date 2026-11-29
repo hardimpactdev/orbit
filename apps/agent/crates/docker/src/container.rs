@@ -165,6 +165,18 @@ struct ReadInput {
     timeout_seconds: u64,
 }
 
+/// The input without its `replay`, which only the named field `"replay": "first"` sets: the executor's journal reads it from
+/// the order (`Action::replay`), and the read itself is the same. Any other value is refused. A positional input keeps the
+/// read's own slots and no more, so an added slot, `"first"` included, is refused as any extra element is.
+fn without_replay(input: &Value) -> Result<Value, Failure> {
+    let mut input = input.clone();
+    match input.as_object_mut().and_then(|fields| fields.remove("replay")) {
+        Some(Value::String(replay)) if replay == "first" => Ok(input),
+        Some(_) => Err(invalid("replay")),
+        None => Ok(input),
+    }
+}
+
 /// The answer of `docker.container.read`: one container's run, status and image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Container {
@@ -496,7 +508,7 @@ pub fn container_read(input: &Value) -> Result<Container, Failure> {
     if input.as_object().is_some_and(|fields| fields.values().any(Value::is_null)) {
         return Err(invalid("an explicit null"));
     }
-    let input: ReadInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    let input: ReadInput = serde_json::from_value(without_replay(input)?).map_err(|error| invalid(&error.to_string()))?;
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
     run_of(input.socket.as_deref(), &input.name, input.timeout_seconds, "docker.container_missing")
 }

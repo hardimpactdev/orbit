@@ -89,7 +89,7 @@ final readonly class RoleRegistry
                 assignableDuringProvisioning: true,
                 mutable: true,
                 relocatable: false,
-                conflicts: [RoleName::Gateway, RoleName::AppDev, RoleName::Database],
+                conflicts: [RoleName::Gateway, RoleName::AppDev],
             ),
             RoleName::Metrics => new RoleDefinition(
                 name: $role,
@@ -104,12 +104,8 @@ final readonly class RoleRegistry
                 assignableDuringProvisioning: true,
                 mutable: true,
                 relocatable: false,
-                conflicts: [
-                    RoleName::Gateway,
-                    RoleName::Vpn,
-                    RoleName::Ingress,
-                    RoleName::AppProd,
-                ],
+                // app-prod shares the Node: the role only ensures Docker and owns no host state app-prod uses.
+                conflicts: [RoleName::Gateway, RoleName::Vpn, RoleName::Ingress],
             ),
             RoleName::WebSocket => new RoleDefinition(
                 name: $role,

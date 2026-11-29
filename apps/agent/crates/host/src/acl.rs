@@ -1,6 +1,7 @@
 //! `posix.acl.ensure`: one user or group entry of the access or default list of one path, or, with `scope: tree`, of one
 //! folder tree: the root and every folder and file below it. The tree scope is the one exception to "one resource" (Nick,
-//! 2026-11-28; docs/reference/executor.md#primitives). The subject, the path, the permissions and the scope come from input.
+//! 2026-11-28), widened by `hard_links: change` to a plain file whose other names lie outside the tree (Nick, 2026-11-29;
+//! docs/reference/executor.md#primitives). The subject, the path, the permissions and the scope come from input.
 //!
 //! Every path is opened without following a link, relative to its parent's descriptor from `/` down, and its list is read
 //! and written as the `system.posix_acl_*` attribute of that descriptor, so the path that was checked is the one that
@@ -70,13 +71,25 @@ struct Input {
 }
 
 /// What a tree walk changes beyond folders and plain files. A symbolic link is never followed or changed, and nothing
-/// but a folder with more than one name is, since another name may lie outside the tree.
+/// but a folder with more than one name is, since another name may lie outside the tree, unless [`HardLinks::Change`]
+/// admits a plain file.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Walk {
     /// FIFOs, sockets and device nodes, which take an access entry as `setfacl -R` gives it.
     #[serde(default)]
     special_files: bool,
+}
+
+/// What a tree walk does with a plain file of more than one name, whose other names may lie outside the tree. The order's
+/// `hard_links` is read by name alone, never by position, so an order without it decodes as before it existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HardLinks {
+    /// Left as it is and reported; also when the order has no `hard_links`.
+    Skip,
+    /// Changed as `setfacl -R -m` changes it: the list belongs to the file, so every name of it shows the entry, also one
+    /// outside the tree. A file met under two names changes once; the second name reads the entry as held.
+    Change,
 }
 
 /// How the mask of a changed list is set; owner and other entries never change.
@@ -323,6 +336,7 @@ struct Run<'a, S: System> {
     tree: bool,
     mask: MaskRule,
     walk: Walk,
+    hard_links: HardLinks,
     /// The account every changed path must belong to; the walk enters only what it can list and search.
     owner: Option<Account>,
     /// The root's file system and mount; the walk never leaves them.
@@ -352,7 +366,15 @@ struct Changed {
 /// folder, and `acl.ensure_failed` for a missing path, a link among the ancestors, or a failed read, walk, change or
 /// read-back anywhere in the tree.
 pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl, Failure> {
-    let input: Input = parse(input)?;
+    let (input, hard_links) = match input {
+        serde_json::Value::Object(fields) if fields.contains_key("hard_links") => {
+            let mut fields = fields.clone();
+            let hard_links = fields.remove("hard_links");
+            (serde_json::Value::Object(fields), hard_links)
+        }
+        _ => (input.clone(), None),
+    };
+    let input: Input = parse(&input)?;
     let ((Some(name), None) | (None, Some(name))) = (&input.user, &input.group) else {
         return Err(invalid("acl subject"));
     };
@@ -362,6 +384,13 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     if input.scope == Scope::Path && (input.walk.is_some() || input.owner.is_some() || input.mask == MaskRule::Keep) {
         return Err(invalid("acl walk, owner or kept mask without the tree scope"));
     }
+    // Present at all, `null` included, it takes the tree scope and exactly `skip` or `change`.
+    let hard_links = match (input.scope, hard_links.as_ref().map(|value| value.as_str())) {
+        (_, None) | (Scope::Tree, Some(Some("skip"))) => HardLinks::Skip,
+        (Scope::Path, Some(_)) => return Err(invalid("acl hard links without the tree scope")),
+        (Scope::Tree, Some(Some("change"))) => HardLinks::Change,
+        (Scope::Tree, Some(_)) => return Err(invalid("acl hard links: skip or change")),
+    };
     let failed = |detail: String| Failure::new("acl.ensure_failed", detail);
     let tree = input.scope == Scope::Tree;
     // A guarded order acts as the account would: a root below an ancestor it may not search is reported and nothing changes,
@@ -410,6 +439,7 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
         tree,
         mask: input.mask,
         walk: input.walk.unwrap_or_default(),
+        hard_links,
         owner,
         device: stat.st_dev,
         mount,
@@ -579,8 +609,9 @@ impl<S: System> Run<'_, S> {
                 self.acl.skip(Reason::SpecialFile, &named);
                 continue;
             }
-            // Anything but a folder with another name, of any type, is left: that name may be outside the tree.
-            if !kind.is_dir() && stat.st_nlink > 1 {
+            // Anything but a folder with another name, of any type, is left: that name may be outside the tree. A plain file
+            // changes when asked, as `setfacl -R` changes it; a mount is still left below.
+            if !kind.is_dir() && stat.st_nlink > 1 && !(kind.is_file() && self.hard_links == HardLinks::Change) {
                 self.acl.skip(Reason::HardLink, &named);
                 continue;
             }
