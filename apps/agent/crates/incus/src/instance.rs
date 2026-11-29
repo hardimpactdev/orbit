@@ -85,8 +85,9 @@ struct Found {
 /// source; `incus.source_missing` for a source snapshot Incus does not hold; `incus.source_conflict` for an existing instance
 /// from another source; `incus.instance_running` for a running instance to remove without `force`;
 /// `incus.instance_volumes_attached` for an instance to remove whose devices attach a custom storage volume;
-/// `incus.instance_ephemeral` for a running ephemeral instance ordered `stopped`, which the stop would delete;
-/// `incus.instance_state_unsupported` for an instance neither running nor stopped; `incus.api_failed` for a request Incus
+/// `incus.instance_ephemeral` for a running or frozen ephemeral instance ordered `stopped`, which the stop would delete;
+/// `incus.instance_state_unsupported` for an instance neither running nor stopped, unless a frozen one is ordered `stopped`
+/// with `force`; `incus.api_failed` for a request Incus
 /// refuses or answers unexpectedly; `incus.operation_failed` for a background operation that fails;
 /// `incus.operation_timeout` for one that outlasts the budget; `incus.readback_mismatch` when the instance does not read
 /// back as ordered.
@@ -158,13 +159,15 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
 
     let instance = found.ok_or_else(|| Failure::new("incus.readback_mismatch", format!("{url} is missing after its copy")))?;
     let status = instance.status;
-    if input.state == State::Stopped && status == "Running" && instance.ephemeral {
+    if input.state == State::Stopped && (status == "Running" || status == "Frozen" && input.force) && instance.ephemeral {
         return Err(Failure::new("incus.instance_ephemeral", format!("{url} is ephemeral: stopping it would delete it")));
     }
     let action = match (input.state, status.as_str()) {
         (State::Running, "Running") | (State::Stopped, "Stopped") => None,
         (State::Running, "Stopped") => Some(Change::Start),
         (State::Stopped, "Running") => Some(if input.force { Change::Kill } else { Change::Stop }),
+        // A forced stop also stops a frozen instance, as `incus stop --force` does.
+        (State::Stopped, "Frozen") if input.force => Some(Change::Kill),
         _ => {
             return Err(Failure::new(
                 "incus.instance_state_unsupported",
