@@ -215,6 +215,12 @@ Each list of actions holds one entry per line in wire-name order, ending in its 
 
 A new primitive ships in an agent release and reaches a Node through the pin. A flow that uses only existing primitives ships in a Gateway release alone.
 
+#### No Orbit literal
+
+`bin/check-executor-actions` also holds the executor's Rust to [explicit input](#what-a-primitive-may-be). A string literal in an executor crate's code holds no Orbit word in any case or spelling, such as `orbit:`, `orbit-`, `/etc/orbit` or `ORBIT_`, and no Instance name such as `instance-{id}`. The check reads every `orbit-executor` crate's `src/` except the `instance` crate of the predating actions. It skips comments, doc comments, `#[cfg(test)]` and `#[test]` items and the files of `#[cfg(test)]` modules, so a test may name Orbit's paths.
+
+A legitimate name, such as the `orbit-agent` binary, has one line with its reason in `docs/reference/executor-literals-allowed.txt`; it allows that whole name only. A literal from before the check has one line, its file and the literal's word, in `docs/reference/executor-literals-predating.txt`. That list only shrinks, as the list of predating actions does, and a line that no literal matches fails. Take a new name or path from the order instead.
+
 ## The machine bus
 
 When `/etc/orbit/executor/nats.json` is present, `orbit-executor serve` also connects to the [Gateway engine](/reference/gateway-engine) NATS JetStream bus without credentials (admitted by WireGuard IP and guarded by `orbit_bus_guard` nftables so only `root` can connect).

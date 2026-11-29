@@ -1,0 +1,4 @@
+# Names that executor Rust may hold although they read as Orbit literals (docs/reference/executor.md#no-orbit-literal;
+# bin/check-executor-actions). One line each: the whole name, then why it is no Orbit concept. Keep the list short.
+orbit-agent The binary the executor ships in and its systemd unit, whose name the caller check and the usage text must spell.
+orbit-executor The executor's own binary and service name, as its socket is named.

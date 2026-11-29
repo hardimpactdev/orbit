@@ -4,23 +4,32 @@ declare(strict_types=1);
 
 use Symfony\Component\Process\Process;
 
-it('keeps every executor action to a built catalogue row or a line of the shrinking list', function (array $patches, int $exitCode, string $message): void {
-    $process = new Process(['node', '-', dirname(__DIR__, 4), json_encode($patches, JSON_THROW_ON_ERROR)], env: ['BASE' => 'base']);
-    // The base commit's list is the list on disk, read before any patch. PHP still reads the patched signer.
+it('keeps every executor action to a built catalogue row or a line of the shrinking list', function (array $patches, int $exitCode, string $message, array $files = []): void {
+    $process = new Process(['node', '-', dirname(__DIR__, 4), json_encode($patches, JSON_THROW_ON_ERROR), json_encode($files, JSON_THROW_ON_ERROR)], env: ['BASE' => 'base']);
+    // The base commit's lists are the lists on disk, read before any patch. PHP still reads the patched signer. Each added
+    // file, a fixture under tests/Fixtures, appears in its folder's listing at its path.
     $process->setInput(<<<'JS'
 const fs = require('node:fs')
 const child = require('node:child_process')
+const path = require('node:path')
 const read = fs.readFileSync
+const list = fs.readdirSync
 const run = child.execFileSync
+const root = process.argv[2]
 const patches = JSON.parse(process.argv[3])
-const before = read(process.argv[2] + '/docs/reference/executor-actions-predating.txt', 'utf8')
-child.execFileSync = (command, args, options) => command === 'git' ? (args[0] === 'show' ? before : '') : run(command, args, options)
-fs.readFileSync = function (path, ...args) {
-  let text = read.call(this, path, ...args)
-  for (const [file, search, replace] of patches) if (String(path).endsWith(file)) text = text.replace(search, replace)
+const files = Object.fromEntries(Object.entries(JSON.parse(process.argv[4])).map(([file, fixture]) => [`${root}/${file}`, read(`${root}/${fixture}`, 'utf8')]))
+child.execFileSync = (command, args, options) => command === 'git' ? (args[0] === 'show' ? read(`${root}/${args[1].replace(/^[^:]*:/, '')}`, 'utf8') : '') : run(command, args, options)
+fs.readdirSync = function (dir, ...args) {
+  const entries = list.call(this, dir, ...args)
+  for (const file of Object.keys(files)) if (path.dirname(file) === String(dir)) entries.push({ name: path.basename(file), isDirectory: () => false, isFile: () => true })
+  return entries
+}
+fs.readFileSync = function (file, ...args) {
+  let text = files[String(file)] ?? read.call(this, file, ...args)
+  for (const [name, search, replace] of patches) if (String(file).endsWith(name)) text = text.replace(search, replace)
   return text
 }
-require(process.argv[2] + '/bin/check-executor-actions')
+require(root + '/bin/check-executor-actions')
 JS);
     $process->run();
 
@@ -31,6 +40,11 @@ JS);
     $root = dirname(__DIR__, 4);
     $source = (string) file_get_contents("$root/apps/agent/crates/executor-core/src/action.rs");
     $page = (string) file_get_contents("$root/docs/reference/executor.md");
+    $lines = static fn (string $file): array => array_values(array_filter(array_map('trim', explode("\n", (string) file_get_contents("$root/docs/reference/$file"))), static fn (string $line): bool => $line !== '' && ! str_starts_with($line, '#')));
+    $allowed = $lines('executor-literals-allowed.txt');
+    $literals = $lines('executor-literals-predating.txt');
+    $positive = 'apps/docs/tests/Fixtures/ExecutorLiterals/positive.rs';
+    $negative = 'apps/docs/tests/Fixtures/ExecutorLiterals/negative.rs';
     $predating = array_values(array_filter(array_map('trim', explode("\n", (string) file_get_contents("$root/docs/reference/executor-actions-predating.txt"))), static fn (string $line): bool => $line !== '' && ! str_starts_with($line, '#')));
     // The rows of the actions! table: [line, variant, name].
     $table = substr($source, (int) strpos($source, "\nactions! {\n"));
@@ -110,5 +124,18 @@ JS);
         'a signer entry twice' => [[$signed($builtRow[2])], 1, "Actions names {$builtRow[2]} twice"],
         'a catalogue row that names two primitives' => [[['/executor.md', $builtLine, str_replace("| `{$builtRow[2]}` |", "| `{$builtRow[2]}`, `$secondBuilt` |", $builtLine)]], 1, 'a catalogue row names one primitive'],
         'a catalogue row out of name order' => [[['/executor.md', "\n$builtLine\n", "\n"], ['/executor.md', "\n{$built[$secondBuilt]}\n", "\n{$built[$secondBuilt]}\n$builtLine\n"]], 1, 'is not in name order'],
+        // The literal check: a fixture placed in an executor crate.
+        'an Orbit literal in executor code' => [[], 1, 'apps/agent/crates/host/src/fixture.rs:6: "/etc/orbit/node-name" is an Orbit literal', ['apps/agent/crates/host/src/fixture.rs' => $positive]],
+        'Orbit words only in comments, tests and allowed names' => [[], 0, 'all executor actions ok', ['apps/agent/crates/host/src/fixture.rs' => $negative]],
+        'an Orbit literal in the predating crate' => [[], 0, 'all executor actions ok', ['apps/agent/crates/instance/src/fixture.rs' => $positive]],
+        'an allowed name without a reason' => [[['/executor-literals-allowed.txt', "\n{$allowed[0]}", "\n".strtok($allowed[0], ' ')]], 1, strtok($allowed[0], ' ').' gives no reason'],
+        'an allowed name that no literal uses' => [[['/executor-literals-allowed.txt', "\n{$allowed[0]}", "\n{$allowed[0]}\norbit-gone Nothing uses it."]], 1, 'no executor literal uses orbit-gone; remove the line'],
+        'a literal line that no literal matches' => [[['/executor-literals-predating.txt', "\n{$literals[0]}\n", "\n{$literals[0]}\napps/agent/crates/host/src/lib.rs orbit-gone\n"]], 1, 'no executor literal is apps/agent/crates/host/src/lib.rs orbit-gone; remove the line'],
+        'a new line in the literal list' => [
+            [['/executor-literals-predating.txt', "\n{$literals[0]}\n", "\n{$literals[0]}\napps/agent/crates/host/src/fixture.rs /etc/orbit/node-name\n"]],
+            1,
+            'apps/agent/crates/host/src/fixture.rs /etc/orbit/node-name is new; the list may only shrink',
+            ['apps/agent/crates/host/src/fixture.rs' => $positive],
+        ],
     ];
 });
