@@ -176,6 +176,14 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
         /** Bytes a full worktree read without `heads_bound` leaves for paths after its heads and stashes; null for no bound. */
         public ?int $room = null;
 
+        /** @var list<int> how many orders each round trip carried: a round is one `read`, or one `readAll` of orders sent together */
+        public array $rounds = [];
+
+        /** Seconds each round trip takes on the Node, as a slow real one does: orders sent together share one. */
+        public float $latency = 0.0;
+
+        private bool $joint = false;
+
         public function __construct(public array $actions, public array $features, public int $page) {}
 
         public function capabilities(int $node, float $deadline): array
@@ -190,8 +198,24 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             return ['sha256' => hash('sha256', $content)];
         }
 
+        public function readAll(int $node, array $orders, float $deadline): array
+        {
+            $this->rounds[] = count($orders);
+            usleep((int) ($this->latency * 1e6));
+            $this->joint = true;
+            try {
+                return array_map(fn (SignedExecutorOrder $order): ?array => $this->read($node, $order, $deadline), $orders);
+            } finally {
+                $this->joint = false;
+            }
+        }
+
         public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array
         {
+            if (! $this->joint) {
+                $this->rounds[] = 1;
+                usleep((int) ($this->latency * 1e6));
+            }
             $payload = json_decode((string) base64_decode(explode('.', $order->wire)[0], true), true, flags: JSON_THROW_ON_ERROR);
             $this->orders[] = ['action' => $payload['action'], 'input' => $payload['input']];
             $line = ['operation' => $order->operation, 'action' => $payload['action'], 'target' => $payload['target']];
@@ -594,7 +618,7 @@ it('answers stopped and asleep without reading Git, and not_a_repository for a f
     $executor = composedExecutor();
     $executor->markers = [RuntimeHibernation::asleepPath(RuntimeHibernation::key($this->clone->id))];
     expect(app(ContainerWorkspaceRead::class)->read($this->clone)['reason'])->toBe('asleep')
-        ->and(array_column($executor->orders, 'action'))->toBe(['git.worktree.read', 'file.read']);
+        ->and(array_column($executor->orders, 'action'))->toBe(['git.worktree.read', 'git.worktree.read', 'file.read'])->and($executor->rounds)->toBe([2, 1]);
 
     $this->containers[$runtime->container_name] = ['status' => 'Running', 'repo' => $this->folder];
     [$main, $composed] = composedBoth($this->clone);
@@ -704,7 +728,8 @@ it('gives unreachable, as main\'s signed read, for a read the executor could not
     expect($runtime->workspace_baseline)->toBeNull()
         ->and($read(["git.worktree.read {$default}" => 'git.read_failed'])['baseline'])->toBe('none')
         ->and($read(["git.worktree.read {$default}" => 'blob.fetch_failed'])['reason'])->toBe('unreachable')
-        ->and($read(["incus.instance.read {$default}" => 'incus.api_failed'])['baseline'])->toBe('none');
+        ->and($read(["git.worktree.read {$default}" => 'git.instance_unreachable'])['baseline'])->toBe('none')
+        ->and($read(["git.worktree.read {$default}" => 'git.instance_unavailable'])['baseline'])->toBe('none');
     composedCommit($this->folder.'/clone', 'own.txt', "own\n");
     composedGit($this->folder.'/default', 'checkout', '-q', 'feature-a');
     composedCommit($this->folder.'/default', 'a.txt', "a3\n");

@@ -42,4 +42,15 @@ interface NodeReadBus
      *                          after the order went out is a missing reply, null.
      */
     public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array;
+
+    /**
+     * Several reads sent together on one connection, so the executor answers them at once: each result line in the orders'
+     * order, null for one whose reply did not come by `$deadline`.
+     *
+     * @param  list<SignedExecutorOrder>  $orders
+     * @return list<array<string, mixed>|null>
+     *
+     * @throws RuntimeException `engine.read_failed` when the orders were not sent.
+     */
+    public function readAll(int $node, array $orders, float $deadline): array;
 }

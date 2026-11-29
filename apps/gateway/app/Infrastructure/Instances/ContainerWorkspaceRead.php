@@ -6,6 +6,7 @@ namespace App\Infrastructure\Instances;
 
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Hibernation\RuntimeHibernation;
 use App\Domain\Instances\DefaultInstanceName;
 use App\Domain\Instances\InstanceContainer;
@@ -319,9 +320,16 @@ final readonly class ContainerWorkspaceRead
             $kind = $baseline !== null ? 'recorded' : 'none';
             $known = is_array($baseline['untracked'] ?? null) ? array_values(array_filter($baseline['untracked'], is_string(...))) : [];
             $except = ['untracked_except' => $this->carry($instance, array_values(array_unique([...$known, ...self::OrbitFiles])), $deadline)];
-            // The work tree first: the git family reads the instance's state itself, so a running copy takes no Incus read.
+            // The work tree first: the git family reads the instance's state itself, so a running copy takes no Incus read. A copy
+            // with no recorded baseline also needs the default's, which does not depend on it: both go together, read at once.
+            $defaulted = $baseline === null && $default !== null;
+            $outcomes = $defaulted
+                ? $this->callAll($instance, [['git.worktree.read', self::tree($copy, $except), 'not_a_repository'],
+                    ['git.worktree.read', self::tree(['project' => $default->incus_project, 'name' => $default->container_name]), self::Unreadable]], $deadline)
+                : [self::outcome($this->ask($instance, 'git.worktree.read', (string) $instance->node_id, self::tree($copy, $except), $deadline, null),
+                    'git.worktree.read', 'not_a_repository')];
             try {
-                $tree = $this->worktree($instance, $copy, $deadline, 'not_a_repository', $except);
+                $tree = self::present($outcomes[0] instanceof WorkspaceReadUnknown ? throw $outcomes[0] : $outcomes[0], 'not_a_repository');
             } catch (WorkspaceReadUnknown $unknown) {
                 if ($unknown->failure === 'git.instance_unavailable') {
                     return $asleep();
@@ -337,8 +345,8 @@ final readonly class ContainerWorkspaceRead
                 throw new WorkspaceReadUnknown('not_a_repository');
             }
             $defaultHeads = [];
-            if ($baseline === null && $default !== null) {
-                $found = $this->defaultBaseline($instance, $default, $deadline);
+            if ($defaulted) {
+                $found = self::defaultBaseline($outcomes[1]);
                 if ($found !== null) {
                     [$defaultHeads, $baseline, $kind] = [$found['heads'], $found, 'default_now'];
                 }
@@ -422,13 +430,31 @@ final readonly class ContainerWorkspaceRead
      */
     private function worktree(Instance $instance, array $container, float $deadline, string $failure, array $options = []): array
     {
-        $tree = $this->call($instance, 'git.worktree.read', static fn (int $budgetMs): array => ['worktree' => self::Workspace,
-            'at' => ['instance' => $container, 'user' => 'agent'], 'budget_ms' => min(10_000, $budgetMs), 'lossy_names' => true, ...$options], $deadline, $failure);
-        if (($tree['state'] ?? null) !== 'present') {
-            throw new WorkspaceReadUnknown($failure);
-        }
+        return self::present($this->call($instance, 'git.worktree.read', self::tree($container, $options), $deadline, $failure), $failure);
+    }
 
-        return $tree;
+    /**
+     * The input of a `git.worktree.read` of `/srv/workspace` as `agent`, with every name decoded as main decodes it.
+     *
+     * @param  array{project: string, name: string}  $container
+     * @param  array<string, mixed>  $options
+     * @return callable(int): array<string, mixed>
+     */
+    private static function tree(array $container, array $options = []): callable
+    {
+        return static fn (int $budgetMs): array => ['worktree' => self::Workspace, 'at' => ['instance' => $container, 'user' => 'agent'],
+            'budget_ms' => min(10_000, $budgetMs), 'lossy_names' => true, ...$options];
+    }
+
+    /**
+     * A work tree read's answer when a work tree is there; an absent one is `$failure`.
+     *
+     * @param  array<string, mixed>  $tree
+     * @return array<string, mixed>
+     */
+    private static function present(array $tree, string $failure): array
+    {
+        return ($tree['state'] ?? null) === 'present' ? $tree : throw new WorkspaceReadUnknown($failure);
     }
 
     /**
@@ -463,19 +489,16 @@ final readonly class ContainerWorkspaceRead
     }
 
     /**
-     * The default's branch heads and stashes now, as the baseline of a copy that recorded none; null when the default does not run
-     * or Git cannot read it. A read that was not delivered, or ran out of time, ends the whole read.
+     * The default's branch heads and stashes now, from its work tree read, as the baseline of a copy that recorded none; null when
+     * the default does not run or Git cannot read it. A read that was not delivered, or ran out of time, ends the whole read.
      *
+     * @param  array<string, mixed>|WorkspaceReadUnknown  $outcome
      * @return array{heads: list<string>, stashes: list<string>, untracked: null}|null
      */
-    private function defaultBaseline(Instance $instance, InstanceRuntime $default, float $deadline): ?array
+    private static function defaultBaseline(array|WorkspaceReadUnknown $outcome): ?array
     {
-        $container = ['project' => $default->incus_project, 'name' => $default->container_name];
         try {
-            if (! $this->running($instance, $container, $deadline, self::Unreadable)) {
-                return null;
-            }
-            $tree = $this->worktree($instance, $container, $deadline, self::Unreadable);
+            $tree = self::present($outcome instanceof WorkspaceReadUnknown ? throw $outcome : $outcome, self::Unreadable);
         } catch (WorkspaceReadUnknown $unknown) {
             if ($unknown->reason !== self::Unreadable) {
                 throw $unknown;
@@ -510,14 +533,45 @@ final readonly class ContainerWorkspaceRead
         $query = static fn (array $tips, bool $branches, array $minus): array => ['count_set' => ['tips' => $tips,
             ...($branches ? ['tips_refs' => ['heads']] : []), 'not' => $not, 'not_remotes' => true, 'ignore_missing' => true,
             ...($minus === [] ? [] : ['minus' => $minus])]];
-        $total = self::number($this->history($instance, $copy, [$query([], true, [])], $deadline)[0]);
+        // The first order asks everything that needs no earlier answer: the count, whether the copy holds every head of the default
+        // (`reached` of them from themselves), and, when they fit the same order, each tip's membership and own count.
+        $width = strlen($tips[0]);
+        $defaultHeads = $default === null ? [] : array_slice(array_values(array_filter($defaultHeads ?? [], static fn (string $head): bool => strlen($head) === $width)), 0, self::ListEntries);
+        $first = [$query([], true, [])];
+        if ($defaultHeads !== []) {
+            $listed = $this->carry($instance, $defaultHeads, $deadline);
+            $first[] = ['reached' => ['commits' => $listed, 'from' => $listed]];
+        }
+        $perTip = [];
+        foreach ($tips as $tip) {
+            array_push($perTip, $query([], true, [$tip]), $query([$tip], false, []));
+        }
+        $folded = count(self::batches([...$first, ...$perTip])) === 1;
+        $answers = $this->history($instance, $copy, $folded ? [...$first, ...$perTip] : $first, $deadline);
+        $total = self::number($answers[0]);
         if ($total === 0) {
             return [0, [], []];
         }
+        // A lost commit the default reaches from a head the copy holds is reached in the copy too, from that head, which is one of
+        // the exclusions: so a copy that holds every head of the default inherits nothing, and main's held step needs no list.
+        $inheriting = $defaultHeads !== [] && count(self::masked($defaultHeads, $answers[1] ?? null)) < count($defaultHeads) && $total <= self::HeldCommits;
+        if ($folded && ! $inheriting) {
+            [$members, $own] = [[], []];
+            foreach ($tips as $index => $tip) {
+                $at = count($first) + 2 * $index;
+                if ($total - self::number($answers[$at] ?? null) === 1) {
+                    $members[$tip] = true;
+                }
+                $own[$tip] = self::number($answers[$at + 1] ?? null);
+            }
+
+            return [$total, $members, $own];
+        }
         $inherited = [];
         if ($total <= self::HeldCommits) {
+            // Up to 5,000 the list itself, main's set, tells each tip's membership, a page per 1,090 commits instead of a query per tip.
             $lost = $this->lost($instance, $copy, $not, $deadline);
-            if ($defaultHeads !== null && $defaultHeads !== [] && $default !== null && count($lost) <= self::HeldCommits) {
+            if ($inheriting && count($lost) <= self::HeldCommits) {
                 $inherited = $this->held($instance, $default, $lost, $defaultHeads, $deadline);
             }
             $kept = array_flip(array_diff($lost, $inherited));
@@ -807,21 +861,67 @@ final readonly class ContainerWorkspaceRead
     private function call(Instance $instance, string $action, callable $input, float $deadline, string $failure): array
     {
         // A composed read is a chain: each read takes what is left of the request, so a slow Git call is not cut at a fixed slice.
-        $reply = $this->ask($instance, $action, (string) $instance->node_id, $input, $deadline, null);
+        $outcome = self::outcome($this->ask($instance, $action, (string) $instance->node_id, $input, $deadline, null), $action, $failure);
+
+        return $outcome instanceof WorkspaceReadUnknown ? throw $outcome : $outcome;
+    }
+
+    /**
+     * Reads that do not depend on each other, sent together on one connection so the executor runs them at once: each read's
+     * output, or its `WorkspaceReadUnknown` as `call` would throw it, in the reads' order. A reply missing at the joint wait is
+     * read once more alone, with what is left of the budget.
+     *
+     * @param  list<array{string, callable(int): array<string, mixed>, string}>  $reads  action, input and failure, as `call` takes them
+     * @return list<array<string, mixed>|WorkspaceReadUnknown>
+     */
+    private function callAll(Instance $instance, array $reads, float $deadline): array
+    {
+        $node = $instance->node_id;
+        $target = (string) $node;
+        $now = static fn (): float => hrtime(true) / 1e9;
+        $replies = array_fill(0, count($reads), null);
+        if (($left = $deadline - $now()) > self::ReplySeconds) {
+            try {
+                $signer = ExecutorOrderSigner::fromConfig();
+                $budget = max(1, (int) floor(($left - self::ReplySeconds) * 1000));
+                $orders = array_map(static fn (array $read): SignedExecutorOrder => $signer->signRead($node, $read[0], $target, ($read[1])($budget), (int) ceil($left * 1000)), $reads);
+                foreach ($this->reads->readAll($node, $orders, $deadline) as $index => $line) {
+                    $replies[$index] = $line === null ? null : self::answer($line, $orders[$index]->operation, $target, $reads[$index][0]);
+                }
+            } catch (Throwable $error) {
+                Log::warning('Signed workspace reads sent together lost their connection.', ['instance_id' => $instance->id,
+                    'error' => $error::class.': '.mb_strcut($error->getMessage(), 0, 200)]);
+            }
+        }
+
+        return array_map(fn (array $read, ?array $reply): array|WorkspaceReadUnknown => self::outcome(
+            $reply ?? $this->ask($instance, $read[0], $target, $read[1], $deadline, null), $read[0], $read[2]), $reads, $replies);
+    }
+
+    /**
+     * A read's output, or the `WorkspaceReadUnknown` it ends in. A spent budget is `timeout`. A failure of the action's own
+     * family, the executor having read and found the resource unreadable, is `$failure`. Every other failure is a read that was
+     * not delivered, such as a blob it could not fetch or input it refused, and is `unreachable`, as main's signed read gives it.
+     *
+     * @param  array{output: array<string, mixed>}|array{failed: string}|array{reason: string}  $reply
+     * @return array<string, mixed>|WorkspaceReadUnknown
+     */
+    private static function outcome(array $reply, string $action, string $failure): array|WorkspaceReadUnknown
+    {
         if (isset($reply['output'])) {
             return $reply['output'];
         }
         if (isset($reply['failed'])) {
             $code = $reply['failed'];
             if (in_array($code, ['git.read_timeout', 'incus.operation_timeout'], true)) {
-                throw new WorkspaceReadUnknown('timeout');
+                return new WorkspaceReadUnknown('timeout');
             }
             $family = strstr($action, '.', true).'.';
 
-            throw new WorkspaceReadUnknown(str_starts_with($code, $family) && ! str_ends_with($code, '.input_invalid') ? $failure : 'unreachable', $code);
+            return new WorkspaceReadUnknown(str_starts_with($code, $family) && ! str_ends_with($code, '.input_invalid') ? $failure : 'unreachable', $code);
         }
 
-        throw new WorkspaceReadUnknown($reply['reason']);
+        return new WorkspaceReadUnknown($reply['reason']);
     }
 
     /**

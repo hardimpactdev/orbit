@@ -172,6 +172,26 @@ final class EngineBus implements MachineBus, NodeReadBus
         return is_array($line) ? ValidatedData::object($line) : [];
     }
 
+    public function readAll(int $node, array $orders, float $deadline): array
+    {
+        $host = GatewayBus::address() ?? throw new RuntimeException('engine.read_failed');
+        try {
+            $bodies = DeadlineRequest::sendAll($host, GatewayBus::port(), GatewayBus::gatewaySeed(), "orbit.node.{$node}.reads",
+                array_map(static fn (SignedExecutorOrder $order): string => $order->wire, $orders), $deadline);
+        } catch (NotSent $exception) {
+            throw new RuntimeException('engine.read_failed', previous: $exception);
+        }
+
+        return array_map(static function (?string $body): ?array {
+            if ($body === null) {
+                return null;
+            }
+            $line = json_decode($body, true);
+
+            return is_array($line) ? ValidatedData::object($line) : [];
+        }, $bodies);
+    }
+
     public function capabilities(int $node, float $deadline): array
     {
         try {

@@ -47,6 +47,80 @@ final class DeadlineRequest
         }
     }
 
+    /**
+     * Several requests to one subject on one connection, each with its own inbox, so the replier answers them at once: each
+     * reply's body in the payloads' order, null for one that did not come by `$deadline`. The connection's rules are `send`'s.
+     *
+     * @param  list<string>  $payloads
+     * @return list<?string>
+     *
+     * @throws NotSent when a request was not written, the server refused one, or nobody subscribes to the subject.
+     */
+    public static function sendAll(string $host, int $port, #[SensitiveParameter] string $seed, string $subject, array $payloads, float $deadline): array
+    {
+        $request = new self($deadline);
+        try {
+            $request->handshake($host, $port, $seed);
+
+            return $request->exchangeAll($subject, $payloads);
+        } finally {
+            if (is_resource($request->socket)) {
+                fclose($request->socket);
+            }
+        }
+    }
+
+    /**
+     * @param  list<string>  $payloads
+     * @return list<?string>
+     */
+    private function exchangeAll(string $subject, array $payloads): array
+    {
+        $prefix = '_INBOX.'.bin2hex(random_bytes(12)).'.';
+        $commands = '';
+        foreach ($payloads as $index => $payload) {
+            $sid = $index + 1;
+            $commands .= "SUB {$prefix}{$sid} {$sid}\r\nPUB {$subject} {$prefix}{$sid} ".strlen($payload)."\r\n{$payload}\r\n";
+        }
+        // Requests the server did not take whole were not sent: a partial publication is never delivered.
+        if (! $this->write($commands)) {
+            throw new NotSent('engine.request_incomplete');
+        }
+        $replies = array_fill(0, count($payloads), null);
+        $open = count($payloads);
+        while ($open > 0 && ($line = $this->line()) !== null) {
+            if (str_starts_with($line, '-ERR')) {
+                throw new NotSent('engine.request_refused');
+            }
+            $fields = explode(' ', $line);
+            $headed = $fields[0] === 'HMSG';
+            $sizes = $headed ? array_slice($fields, -2) : array_slice($fields, -1);
+            if (! in_array($fields[0], ['MSG', 'HMSG'], true) || ! in_array(count($fields), $headed ? [5, 6] : [4, 5], true)
+                || array_filter($sizes, static fn (string $size): bool => ! ctype_digit($size)) !== []) {
+                continue;
+            }
+            $body = $this->bytes((int) end($sizes));
+            $index = ctype_digit($fields[2] ?? '') ? (int) $fields[2] - 1 : -1;
+            // A reply read after the deadline is dropped, as if it never came.
+            if ($body === null || $this->left() <= 0) {
+                break;
+            }
+            if (! array_key_exists($index, $replies) || $replies[$index] !== null) {
+                continue;
+            }
+            if ($headed) {
+                if (preg_match('/\ANATS\/1\.0 503\b/', substr($body, 0, (int) $sizes[0])) === 1) {
+                    throw new NotSent('engine.no_responders');
+                }
+                $body = substr($body, (int) $sizes[0]);
+            }
+            $replies[$index] = $body;
+            $open--;
+        }
+
+        return $replies;
+    }
+
     private function left(): float
     {
         return $this->deadline - hrtime(true) / 1e9;

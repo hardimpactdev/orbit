@@ -405,6 +405,11 @@ function connSignedReads(array $actions, array $replies = []): object
             return $this->acknowledged ? ['sha256' => hash('sha256', $content)] : null;
         }
 
+        public function readAll(int $node, array $orders, float $deadline): array
+        {
+            return array_map(fn (SignedExecutorOrder $order): ?array => $this->read($node, $order, $deadline), $orders);
+        }
+
         public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array
         {
             $payload = json_decode((string) base64_decode(explode('.', $order->wire)[0], true), true, flags: JSON_THROW_ON_ERROR);
