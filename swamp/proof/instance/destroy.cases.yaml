@@ -7,7 +7,7 @@ cases:
   - id: signed-and-swamp-clone-lifecycle
     batch: fresh-fleet
     covers: ["path:admitted", "path:default-unavailable", "path:force-required", "path:removal-failed", "path:succeeded"]
-    summary: Create ready disposable clones, remove them through both engines, and recover a dropped signed receipt without repeating deletion or releasing the fence early.
+    summary: Create ready disposable clones, remove them through both engines (the engine's removal composes catalogue primitives only), and recover a dropped receipt of the container's delete without repeating it or releasing the fence early.
     exclusive: true
     fails_on_base: true
     timeout: 600

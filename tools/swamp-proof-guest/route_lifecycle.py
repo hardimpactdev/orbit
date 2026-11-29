@@ -62,7 +62,7 @@ def traced(method):
 
 
 # Predating Node actions no engine Route flow may send (bin/check-executor-actions).
-FORBIDDEN_ACTIONS = ('dns.publish_records', 'route.publish_site', 'route.withdraw_site')
+FORBIDDEN_ACTIONS = ('dns.publish_records', 'instance.destroy', 'route.publish_site', 'route.withdraw_site')
 
 
 def forbidden_actions(steps, journal):
@@ -641,9 +641,9 @@ print("\\n".join(sorted(names)))'''
             steps = {step['name']: step for step in summary['steps'] if not step['on_failure']}
             require(all(step['status'] == 'done' for step in steps.values())
                     and {'dnsread-0-records', 'dnsread-0-catalog', 'dns-0', f'caddyread-{self.node_id}', f'guard-{self.node_id}', f'withdraw-{self.node_id}',
-                         f'poll-{self.node_id}', f'sibling-{self.node_id}', 'release', 'remove'} <= set(steps) and 'grace' not in steps,
+                         f'poll-{self.node_id}', f'sibling-{self.node_id}', 'release', 'read', 'delete'} <= set(steps) and 'grace' not in steps,
                     f'Destroy {operation} did not run the Route withdrawal on host primitives before the signed removal')
-            require(steps['remove']['first_sent_ms'] >= steps[f'withdraw-{self.node_id}']['done_ms'], f'Destroy {operation} removed the container before the withdrawal')
+            require(steps['read']['first_sent_ms'] >= steps[f'withdraw-{self.node_id}']['done_ms'], f'Destroy {operation} removed the container before the withdrawal')
             result['journal'] = self.engine_receipts(summary, operation)
             # Every declared step, failure-only ones included, and both Nodes' journals for this Operation.
             found = forbidden_actions(summary['steps'], result['journal'])
@@ -679,7 +679,7 @@ print("\\n".join(sorted(names)))'''
             steps = {row['name']: row['status'] for row in self.steps(operation)}
             # DNS and Caddy are withdrawn; the leaf removal follows the poll, which the stopped engine never sent.
             require(state['caddy_lines'] == 0 and state['dns_record_lines'] == 0 and state['dns_answers'] == 0 and state['leaf_paths'] == 1
-                    and resources['incus'] == ['Running'] and steps.get('remove') == 'pending' and steps.get(step) != 'done'
+                    and resources['incus'] == ['Running'] and steps.get('read') == 'pending' and steps.get(step) != 'done'
                     and self.runtime(instance) is not None,
                     f'Destroy {operation} did not stand between the withdrawal and the removal: {state} {resources["incus"]} {steps}')
             capture = {'state_with_clone_present': state, 'container': resources['incus'], 'steps': steps, 'dropped': dropped,

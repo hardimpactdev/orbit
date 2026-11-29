@@ -151,12 +151,16 @@ def wait_for(read, message, seconds, interval=0.25):
 
 class CloneLane:
     KINDS = ('instance.create', 'instance.destroy')
-    FAMILIES = 'power\nproof\n'
+    FAMILIES = 'host\npower\nproof\n'
     ROOT = '.'
-    # The executor family the capability switch adds, an action it then reports, and one it must stop reporting without it.
-    FAMILY, PRESENT, ABSENT = 'instance', 'instance.clone', 'instance.destroy'
-    # Other actions the family must report exactly when it is enabled.
-    ALSO = ('instance.work_read',)
+    # The executor families the capability switch adds (the create's, and the incus and firewall primitives the removal composes), an
+    # action they then report, and one they must stop reporting without them.
+    FAMILY, PRESENT, ABSENT = 'instance\nfirewall\nincus', 'instance.clone', 'incus.instance.ensure'
+    # Other actions the families must report exactly when they are enabled.
+    ALSO = ('instance.work_read', 'incus.instance.read', 'incus.volume.list', 'ufw.rule.list', 'ufw.ensure_rule')
+    # The catalogue primitives a composed removal may journal: never the deleted `instance.destroy`.
+    REMOVAL_ACTIONS = {'incus.instance.read', 'incus.instance.ensure', 'incus.device.ensure', 'incus.volume.list', 'incus.volume.ensure',
+                       'incus.acl.ensure', 'ufw.rule.list', 'ufw.ensure_rule', 'discard', 'file.ensure'}
 
     def __init__(self, run, fleet_contract):
         self.run = run
@@ -533,26 +537,29 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             admitted = self.admitted('DELETE', path, {'force': True}, key)
             operation = int(admitted['id'])
 
-            def published():
-                rows = self.steps(operation)
-                return rows if len(rows) == 1 and rows[0]['first_order_expires_ms'] else None
-
-            dispatch = wait_for(published, f'Destroy {operation} did not publish its order', 8)
-            queued = wait_for(lambda: self.helper('pending-order', self.node_id, operation, instance),
-                              f'Destroy {operation} had no signed order on JetStream', 5)
-            self.systemctl('gateway', 'stop', ENGINE_UNIT)
+            # The executor runs the read once it continues; the order of `delete`, the container's deletion, is the write whose receipt drops.
             self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
-            dropped = wait_for(lambda: self.helper('drop-receipt', self.node_id, operation, instance),
+
+            def published():
+                rows = {row['name']: row for row in self.steps(operation)}
+                return rows['delete'] if rows.get('delete', {}).get('first_order_expires_ms') else None
+
+            dispatch = wait_for(published, f'Destroy {operation} did not publish its delete', 30, interval=0.02)
+            self.systemctl('gateway', 'stop', ENGINE_UNIT)
+            queued = wait_for(lambda: self.helper('pending-order', self.node_id, operation, self.node_id, 'delete', 'incus.instance.ensure'),
+                              f'Destroy {operation} had no signed delete on JetStream', 5)
+            dropped = wait_for(lambda: self.helper('drop-receipt', self.node_id, operation, self.node_id, 'delete', 'incus.instance.ensure'),
                                f'Destroy {operation} did not leave the expected queued receipt', 20)
             held = self.removal(operation)
             runtime = self.runtime(instance)
             resources = self.resources(instance)
             denied = self.api('POST', path + '/wake', {})
             pending_replay = self.admitted('DELETE', path, {'force': True}, key)
-            require(not any(resources.values()) and runtime and runtime['status'] == 'removing'
+            delete = next(row for row in self.steps(operation) if row['name'] == 'delete')
+            require(not resources['incus'] and runtime and runtime['status'] == 'removing'
                     and held['lock_key'] == f'instance:{instance}' and held['removal_status'] == 'removing'
                     and denied[2] == 'instance.lifecycle_busy' and pending_replay['id'] == operation
-                    and pending_replay['status'] not in TERMINAL and self.steps(operation)[0]['status'] != 'done',
+                    and pending_replay['status'] not in TERMINAL and delete['status'] != 'done',
                     f'Destroy {operation} did not keep its Gateway fence after Node deletion without a receipt')
             self.record('discarded-receipt', {'dispatch': dispatch, 'queued_signed_order': queued, 'dropped': dropped, 'removal': held, 'runtime': runtime,
                                              'resources': resources, 'wake_refusal': denied[2],
@@ -573,7 +580,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             self.terminal(operation, expect='failed')
             summary, removal = self.operation(operation, 'engine'), self.removal(operation)
             resources, runtime = self.resources(instance), self.runtime(instance)
-            require(summary['error_code'] == 'instance.removal_incomplete' and summary['steps'][0]['status'] == 'failed'
+            failed = [row for row in summary['steps'] if row['status'] == 'failed']
+            require(summary['error_code'] == 'instance.removal_incomplete' and [row['name'] for row in failed] == ['inner']
                     and any(item['record'] == 'done' and item['outcome']['status'] == 'failed' for item in summary['journal'])
                     and removal['removal_status'] == 'failed' and runtime['status'] == 'removing' and not resources['incus']
                     and resources['volumes'] == [f'custom:{inner}'] and resources['snapshots'] == ['proof'],
@@ -625,15 +633,19 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         fresh = self.api('DELETE', path, {'force': True}, key + '-new-after-removal')
         require(fresh[0] == 404, 'a fresh admission of the deleted Instance did not refuse')
         if via == 'engine':
-            require(len(summary['steps']) == 1 and summary['steps'][0]['name'] == 'remove' and summary['steps'][0]['status'] == 'done',
-                    f'Destroy {operation} did not record its terminal engine receipt')
+            steps = {row['name']: row for row in summary['steps']}
+            require(all(row['status'] == 'done' for row in steps.values()) and {'read', 'delete', 'acl', 'inner', 'discard', 'file-power'} <= set(steps)
+                    and 'remove' not in steps and {row['action'] for row in steps.values()} <= self.REMOVAL_ACTIONS | {'instance.destroy_check'},
+                    f'Destroy {operation} did not record each composed step done')
             journal = summary['journal']
-            require(sum(item['record'] == 'open' for item in journal) == 1
-                    and [item['outcome']['status'] for item in journal if item['record'] == 'done'] == ['done'],
-                    f'Destroy {operation} did not execute once in the Node journal')
+            opened = [item['operation'] for item in journal if item['record'] == 'open']
+            require({item['action'] for item in journal} <= self.REMOVAL_ACTIONS and len(opened) == len(set(opened))
+                    and all(item['outcome']['status'] in ('done', 'applied', 'output') for item in journal if item['record'] == 'done'),
+                    f'Destroy {operation} journaled an action outside the catalogue, or ran a write twice')
             if fault == 'receipt':
-                require(summary['steps'][0]['sends'] >= 2 and sum(item['record'] == 'seen' for item in journal) >= 2,
-                        f'Destroy {operation} did not redeliver a new signed order')
+                require(steps['delete']['sends'] >= 2 and sum(item['record'] == 'seen' and item['operation'] == f'{operation}:delete' for item in journal) >= 2
+                        and opened.count(f'{operation}:delete') == 1,
+                        f'Destroy {operation} did not redeliver the delete as a new signed order answered from the journal')
         else:
             native_done = {step['name'] for step in summary['native_steps'] if step['status'] == 'succeeded'}
             require({'Stop the container', 'Delete the container', 'Clean container files'} <= native_done,
@@ -654,10 +666,10 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         comparison['swamp_minus_engine_ms'] = {phase: comparison['swamp'][phase] - comparison['engine'][phase] for phase in comparison['engine']}
         signed = self.clones[engine]['destroy_result']['operation']
         legacy = self.clones[swamp]['destroy_result']['operation']
-        step = signed['steps'][0]
-        node_start_ms = next(entry['at_ms'] for entry in signed['journal'] if entry['record'] == 'done')
-        comparison['signed_destroy_ms'] = {'send_to_node_start': node_start_ms - step['first_sent_ms'],
-                                           'send_to_gateway_done': step['done_ms'] - step['first_sent_ms']}
+        first, last = signed['steps'][0], max(signed['steps'], key=lambda row: row['done_ms'] or 0)
+        node_start_ms = min(entry['at_ms'] for entry in signed['journal'] if entry['record'] == 'done')
+        comparison['signed_destroy_ms'] = {'send_to_node_start': node_start_ms - first['first_sent_ms'],
+                                           'send_to_gateway_done': last['done_ms'] - first['first_sent_ms']}
         comparison['swamp_gateway_start_ms'] = legacy['dispatch_timing']
         named = {'Prepare container removal', 'Stop the container', 'Delete the container', 'Read container removal', 'Clean container files'}
         comparison['swamp_destroy_steps_ms'] = {
