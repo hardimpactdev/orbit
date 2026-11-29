@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Models;
 
+use App\Domain\Instances\Deployment\RecordedReleases;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
@@ -301,6 +302,16 @@ final class Instance extends Model
             $this->placementEnvironment() === 'production'
             && is_string($this->production_home)
             && str_starts_with($this->checkout_path, "{$this->production_home}/releases/");
+    }
+
+    /**
+     * A clone that no release has served: its home holds releases/initial and no current, and its preview
+     * answers the fixed unavailable response until its first deploy (docs/reference/instance-cloning.md#preview-route).
+     */
+    public function awaitsFirstProductionRelease(): bool
+    {
+        return $this->clone_candidate_id !== null && $this->production_release === null && $this->placedOnAppProd()
+            && RecordedReleases::of($this) === ['initial' => null];
     }
 
     public function placedOnAppProd(): bool

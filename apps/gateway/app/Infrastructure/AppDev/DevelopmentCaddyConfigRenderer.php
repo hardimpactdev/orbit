@@ -11,6 +11,16 @@ use Illuminate\Support\Collection;
 
 final readonly class DevelopmentCaddyConfigRenderer
 {
+    /**
+     * An undeployed production clone's fixed response, rendered in place of its checkout. The release phase's switch-back
+     * and restoration receipt expect its adapted body byte for byte (instance-release-phase.py UNDEPLOYED).
+     */
+    public const string UndeployedResponse = <<<'CADDY'
+        header Cache-Control "no-store"
+        header Content-Type "text/plain; charset=utf-8"
+        respond "Orbit Route unavailable" 503
+        CADDY;
+
     public const string ORBIT_ROOT_CA_PATH = '/usr/local/share/ca-certificates/orbit-managed-root-ca.crt';
 
     /** The system bundle that update-ca-certificates writes: the public roots and, on Orbit Nodes, the Orbit root. */
@@ -277,6 +287,7 @@ final readonly class DevelopmentCaddyConfigRenderer
 
         $application = implode(PHP_EOL, array_filter([
             "root * {$site->checkoutPath}/{$site->documentRoot}",
+            $site->undeployed ? self::UndeployedResponse : null,
             'encode zstd gzip',
             $site->phpVersion === null ? null : $this->phpHandler($site),
             'file_server',
