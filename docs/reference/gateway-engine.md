@@ -140,7 +140,7 @@ The withdrawal then removes only the Route's own site blocks (`CaddyfileGroups`)
 
 When the Node holds an own block in none of its rendered forms, the block counts as withdrawn only if no block left serves its names. An own block edited outside the Route, or kept under a renamed or removed marker, still serves them, and the guard refuses `owned_revision_conflict` before any write.
 
-The guard reads hosts as Caddy reads site addresses, after dropping each `#` comment that starts a token outside quotes, as Caddy's lexer does, at any indentation outside a block and without scheme, path or port, anywhere in the remaining file, the text before the first marker included. `withdraw-<node>` writes that result guarded by the digest of the bytes read, so a write since then refuses and is never overwritten.
+The guard reads hosts as Caddy reads site addresses: at any indentation outside a block, without scheme, path or port, anywhere in the remaining file, the text before the first marker included. Like Caddy's lexer, it drops each `#` comment that starts a token outside quotes. `withdraw-<node>` writes that result guarded by the digest of the bytes read, so a write since then refuses and is never overwritten.
 
 On any other Node the Caddyfile guard accepts the render captured at admission and the desired render. Any other digest, a missing Caddyfile or another kind refuses the same way.
 
