@@ -14,6 +14,7 @@ use App\Infrastructure\Gateway\GatewayHorizon;
 use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Process;
 use App\Support\ValidatedData;
 use LogicException;
@@ -25,14 +26,15 @@ use LogicException;
  * per phase, and a stop's final plain stop), with the unit name, boot policy and budget the Gateway sends. A container's start
  * or stop is one desired-state step on `docker.container.ensure` in its parity form (one read, the change only when the status
  * differs, a read-back of status and image), with the container name, image and request limit the Gateway sends. A restart is
- * not a desired state, so it is two: `process.read_instance` reads the run it replaces, and `process.restart` carries that run in
- * its order, acts only while the Process still runs it, and records its attempt before it calls the runtime, so a lost receipt
- * or a resend never restarts twice. The restart moves to the docker and `systemd.unit.restart` primitives once those keep
- * today's read-backs and failed steps (ADR 0271 row 5). The end records through the Process's own projection, as a Swamp run's
- * end did.
+ * not a desired state, so it is two: a read (`systemd.unit.read`, `docker.container.read`) pins the run it replaces and, with
+ * `replay: first`, answers that first read to every send, and the restart primitive in its parity form (`systemd.unit.restart`,
+ * `docker.container.restart`) carries that run in its order, acts only while the Process still runs it, and journals its note
+ * before it calls the runtime, so a lost receipt or a resend never restarts twice. The end records through the Process's own projection, as a Swamp run's end did.
  *
  * A Node that does not report a step's action, or its input (for a unit `systemd.unit.strict` and `systemd.unit.strict_parity`,
- * for a container `docker.container.parity`), keeps the whole Operation on Swamp (EngineKinds::routes).
+ * or `systemd.unit.read_replay` and `systemd.unit.restart_parity` for a restart; for a container `docker.container.parity`, or
+ * `docker.container.read_replay` and `docker.container.restart_parity` for a restart), keeps the whole Operation on Swamp
+ * (EngineKinds::routes).
  *
  * Eligibility comes from the Process and its placement, for both verbs, so one Process never splits its lifecycle across
  * engines. These stay on Swamp (EngineUnsupported): a dev-server Process (`vp-dev`, `vite`: dev route, listener, awake marker),
@@ -71,13 +73,25 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
     /**
      * The process family's code each strict unit code stands for. The public detail names the action and code a base run
      * records, so a unit step reads exactly as `process.ensure_state` did; the primitive's own code stays on the engine step.
+     * The same phase has the same code in the read and restart primitives, so one map serves every step.
      */
     private const array BaseCodes = ['host.input_invalid' => 'process.input_invalid', 'unit.missing' => 'process.unit_missing',
         'unit.apply_failed' => 'process.apply_failed', 'unit.stop_failed' => 'process.unit_stop_failed', 'unit.read_failed' => 'process.read_failed',
-        'unit.state_mismatch' => 'process.state_mismatch', 'docker.input_invalid' => 'process.input_invalid',
-        'docker.container_missing' => 'process.container_missing', 'docker.api_failed' => 'process.apply_failed',
+        'unit.state_mismatch' => 'process.state_mismatch', 'unit.boot_failed' => 'process.boot_failed',
+        'unit.restart_unverified' => 'process.restart_unverified', 'unit.restart_unresolved' => 'process.restart_unresolved',
+        'docker.input_invalid' => 'process.input_invalid', 'docker.container_missing' => 'process.container_missing',
+        'docker.api_failed' => 'process.apply_failed', 'docker.record_failed' => 'process.apply_failed',
         'docker.readback_failed' => 'process.read_failed', 'docker.readback_mismatch' => 'process.state_mismatch',
-        'docker.image_mismatch' => 'process.state_mismatch'];
+        'docker.image_mismatch' => 'process.state_mismatch', 'docker.restart_unverified' => 'process.restart_unverified',
+        'docker.restart_unresolved' => 'process.restart_unresolved'];
+
+    /**
+     * The process family's action each primitive's step stands for in the public detail: a start or stop for
+     * `process.ensure_state`, a restart's read for `process.read_instance` and its restart for `process.restart`.
+     */
+    private const array BaseActions = [self::UnitAction => self::Action, self::ContainerAction => self::Action,
+        self::UnitReadAction => self::ReadAction, self::ContainerReadAction => self::ReadAction,
+        self::UnitRestartAction => self::RestartAction, self::ContainerRestartAction => self::RestartAction];
 
     public const string ContainerAction = 'docker.container.ensure';
 
@@ -89,8 +103,48 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
      */
     public const array ContainerFeatures = ['docker.container.parity'];
 
+    /** A restart's read of a unit: its load state and its run's InvocationID, read only. */
+    public const string UnitReadAction = 'systemd.unit.read';
+
+    /**
+     * The `replay: first` input of systemd.unit.read (ORB-6483): the executor journals the read's first answer, success or
+     * failure, and answers it again to every send of the order, as the journaled `process.read_instance` did. A lost read
+     * receipt then never pins a run that started after it. An executor without it goes to Swamp.
+     *
+     * @var list<string>
+     */
+    public const array UnitReadFeatures = ['systemd.unit.read_replay'];
+
+    public const string UnitRestartAction = 'systemd.unit.restart';
+
+    /**
+     * The parity input of systemd.unit.restart (ORB-6474): the unit branch of `process.restart`, its boot policy first, the
+     * pinned compare, the journaled note, the blocking restart, the settle and a code per phase. An executor without it goes to Swamp.
+     *
+     * @var list<string>
+     */
+    public const array UnitRestartFeatures = ['systemd.unit.restart_parity'];
+
+    /** A restart's read of a container: its run, status and image by its exact name, read only. */
+    public const string ContainerReadAction = 'docker.container.read';
+
+    /** The `replay: first` input of docker.container.read (ORB-6483), as for a unit's read. */
+    public const array ContainerReadFeatures = ['docker.container.read_replay'];
+
+    public const string ContainerRestartAction = 'docker.container.restart';
+
+    /**
+     * The parity input of docker.container.restart (ORB-6476): the container branch of `process.restart`, with its image
+     * read-back, the expected run, the settle and a code per phase. An executor without it goes to Swamp.
+     *
+     * @var list<string>
+     */
+    public const array ContainerRestartFeatures = ['docker.container.restart_parity'];
+
+    /** The process family's action a start or stop step bound before #4301 and #4305 still carries. */
     public const string Action = 'process.ensure_state';
 
+    /** The process family's restart actions a restart step bound before this release still carries until it ends. */
     public const string ReadAction = 'process.read_instance';
 
     public const string RestartAction = 'process.restart';
@@ -100,6 +154,14 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
 
     /** Each Docker request's limit in a parity order: the base's `timeout 20` on each docker command. */
     private const int RequestSeconds = 20;
+
+    /** The restart call's own limit: the base's `systemctl restart` and `docker container restart` under `timeout 60`. */
+    private const int RestartMs = 60_000;
+
+    /** The base restart's settle: up to 30 reads, 1 s apart. */
+    private const int SettlePolls = 30;
+
+    private const int SettlePollMs = 1_000;
 
     private const string Step = 'converge';
 
@@ -116,8 +178,12 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         // The target is the Node's part for this Process: two orders for one Process run one after the other.
         $target = "{$node}:process-{$operation->target_id}";
         if ($operation->kind === 'process.restart') {
-            return [new StepSpec(self::ReadStep, $node, self::ReadAction, $target, budgetMs: 60_000, resendMs: 15_000),
-                new StepSpec(self::RestartStep, $node, self::RestartAction, $target, after: [self::ReadStep], budgetMs: 120_000, resendMs: 15_000)];
+            [$read, $readFeatures, $restart, $features] = self::unit($operation)
+                ? [self::UnitReadAction, self::UnitReadFeatures, self::UnitRestartAction, self::UnitRestartFeatures]
+                : [self::ContainerReadAction, self::ContainerReadFeatures, self::ContainerRestartAction, self::ContainerRestartFeatures];
+
+            return [new StepSpec(self::ReadStep, $node, $read, $target, budgetMs: 60_000, resendMs: 15_000, features: $readFeatures),
+                new StepSpec(self::RestartStep, $node, $restart, $target, after: [self::ReadStep], budgetMs: 120_000, resendMs: 15_000, features: $features)];
         }
 
         return [self::unit($operation) ? new StepSpec(self::Step, $node, self::UnitAction, $target, budgetMs: 120_000, resendMs: 15_000, features: self::UnitFeatures)
@@ -147,12 +213,33 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
             return ['parity' => true, 'name' => ValidatedData::string($input['name']), 'state' => $running ? 'running' : 'stopped',
                 'image' => ValidatedData::string($input['image']), 'timeout_seconds' => self::RequestSeconds];
         }
+        // A read answers its first execution to every send, so a resend pins the run the first send read.
+        if ($action === self::UnitReadAction) {
+            return ['unit' => ValidatedData::string($input['name']), 'budget_ms' => self::CallMs, 'replay' => 'first'];
+        }
+        if ($action === self::ContainerReadAction) {
+            return ['name' => ValidatedData::string($input['name']), 'timeout_seconds' => self::RequestSeconds, 'replay' => 'first'];
+        }
+        // A restart's order carries the run its read answered; every send of the step reads the same recorded output.
+        $pinned = fn (): array => self::answer((string) $run->output(self::ReadStep));
+        if ($action === self::UnitRestartAction) {
+            return ['unit' => ValidatedData::string($input['name']), 'budget_ms' => self::CallMs, 'parity' => true, 'enabled' => $enabled,
+                'expect_invocation' => ValidatedData::string($pinned()['invocation_id'] ?? null), 'call_ms' => self::RestartMs,
+                'polls' => self::SettlePolls, 'poll_ms' => self::SettlePollMs];
+        }
+        if ($action === self::ContainerRestartAction) {
+            $read = $pinned();
+
+            return ['parity' => true, 'name' => ValidatedData::string($input['name']), 'image' => ValidatedData::string($input['image']),
+                'expect' => ['id' => ValidatedData::string($read['id'] ?? null), 'started_at' => ValidatedData::string($read['started_at'] ?? null)],
+                'timeout_seconds' => self::RequestSeconds, 'restart_seconds' => intdiv(self::RestartMs, 1000)];
+        }
+        // A step bound with the process family's own action before the release keeps its contract until it ends.
         $process = ['process_id' => $operation->target_id, 'runtime' => $input['runtime'], 'name' => $input['name']];
         if ($step === self::ReadStep) {
             return $process;
         }
-        // A restart's order carries the run its read answered; every send of the step reads the same recorded output.
-        $order = $restart ? [...$process, 'instance' => self::instance((string) $run->output(self::ReadStep))]
+        $order = $restart ? [...$process, 'instance' => ValidatedData::string($pinned()['instance'] ?? null)]
             : [...$process, 'state' => $running ? 'running' : 'stopped'];
         if ($input['runtime'] === ProcessRuntime::Docker->value) {
             return [...$order, 'image' => ValidatedData::string($input['image'])];
@@ -161,33 +248,52 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         return [...$order, 'boot' => $enabled ? 'enabled' : 'disabled'];
     }
 
-    /** A read answers `{"instance": <run>}`; a restart also says how it restarted, and never answers an empty run. Member order is free. */
+    /**
+     * A restart's steps answer the evidence of the action they were bound with, in any member order: a unit read its four
+     * states, a container read its run, status and image, and a restart how it restarted and the new run, never an empty one.
+     * A step bound with the process family's actions answers `{"instance"}`, and its restart also `restarted`.
+     */
     public function evidence(Operation $operation, string $step, string $output): bool
     {
+        if (! in_array($step, [self::ReadStep, self::RestartStep], true)) {
+            return true;
+        }
         $answer = json_decode($output, true);
-        if (! is_array($answer) || array_is_list($answer) || ! is_string($answer['instance'] ?? null)) {
+        if (! is_array($answer) || array_is_list($answer)) {
             return false;
         }
         $keys = array_keys($answer);
         sort($keys);
-
-        return match ($step) {
-            self::ReadStep => $keys === ['instance'],
-            self::RestartStep => $keys === ['instance', 'restarted'] && $answer['instance'] !== ''
-                && in_array($answer['restarted'], ['now', 'already', 'recovered'], true),
-            default => true,
+        $action = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $step)->value('action');
+        [$fields, $run] = match ($action) {
+            self::UnitReadAction => [['active_state', 'invocation_id', 'load_state', 'unit_file_state'], []],
+            self::ContainerReadAction => [['id', 'image', 'started_at', 'status'], ['id', 'started_at']],
+            self::UnitRestartAction => [['invocation_id', 'restarted'], ['invocation_id']],
+            self::ContainerRestartAction => [['id', 'restarted', 'started_at'], ['id', 'started_at']],
+            self::ReadAction => [['instance'], []],
+            self::RestartAction => [['instance', 'restarted'], ['instance']],
+            default => [null, []],
         };
+        $restart = in_array($action, [self::UnitRestartAction, self::ContainerRestartAction, self::RestartAction], true);
+
+        return $keys === $fields && array_all($answer, fn (mixed $value, string $key): bool => is_string($value))
+            && array_all($run, fn (string $key): bool => $answer[$key] !== '')
+            && (! $restart || in_array($answer['restarted'], ['now', 'already', 'recovered'], true));
     }
 
-    /** The run a read answered, which its evidence check already accepted. */
-    private static function instance(string $output): string
+    /**
+     * The answer of a restart's read, which its evidence check already accepted.
+     *
+     * @return array<mixed>
+     */
+    private static function answer(string $output): array
     {
         $answer = json_decode($output, true);
-        if (! is_array($answer) || ! is_string($answer['instance'] ?? null)) {
+        if (! is_array($answer)) {
             throw new LogicException('The restart has no read run to pin.');
         }
 
-        return $answer['instance'];
+        return $answer;
     }
 
     /** Whether the Process is a host systemd unit, whose start and stop compose the strict unit primitive. */
@@ -218,15 +324,16 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
     }
 
     /**
-     * The failure a base run records for the same phase: a strict unit or parity container step reads as the
-     * `process.ensure_state` step it replaces, with the process family's code, in its failed step and its detail.
+     * The failure a base run records for the same phase: a primitive's step reads as the process family's step it replaces
+     * (`process.ensure_state`, `process.read_instance` or `process.restart`), with that family's code, in its failed step and
+     * its detail.
      *
      * @return array{failed_step: string, detail: string, stderr_recorded: false}
      */
     private static function failure(Operation $operation, string $step, string $action, string $code): array
     {
-        if (in_array($action, [self::UnitAction, self::ContainerAction], true)) {
-            [$action, $code] = [self::Action, self::BaseCodes[$code] ?? $code];
+        if (isset(self::BaseActions[$action])) {
+            [$action, $code] = [self::BaseActions[$action], self::BaseCodes[$code] ?? $code];
         }
 
         return ['failed_step' => self::swampStep($operation, $step, $code), 'detail' => $action.' '.$code, 'stderr_recorded' => false];

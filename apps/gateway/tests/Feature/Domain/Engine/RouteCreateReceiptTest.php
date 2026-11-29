@@ -6,12 +6,15 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
+use App\Domain\Engine\EngineWait;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Routes\RouteEngineFlow;
 use App\Domain\Routes\RouteHostSteps;
+use App\Domain\Routes\RouteWebRootCommands;
+use App\Models\Instance;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
@@ -182,3 +185,111 @@ it('records an account.read receipt in the executor\'s shape as the answer the n
     expect($read->output)->toBe($stdout)
         ->and(RouteEngineFlow::owner($read->output))->toBe(['staff', '/srv/orbit', 2000, 'orbit']);
 });
+
+/** route.create's Caddy access on the real flow (RouteEngineFlow::siteParts, ::local, ::waitUntilMs) for one Node, over the engine. */
+final class RouteAccessCheckDefinition implements EngineDefinition, EngineWait
+{
+    /** @var array<string, int> */
+    public array $checks = [];
+
+    /** @var array{string, ?string}|null */
+    public ?array $finished = null;
+
+    public function __construct(private RouteEngineFlow $flow, private int $node) {}
+
+    public function steps(Operation $operation): array
+    {
+        // As RouteEngineFlow::steps chains a Node's site parts: each after the one before it, a check on the Gateway.
+        $steps = $after = [];
+        foreach ($this->flow->siteParts($operation->input['route_create'], $this->node) as [$part, $action, $features, $budget]) {
+            $name = "site-{$this->node}-{$part}";
+            $steps[] = $action === 'acl.check' ? new StepSpec($name, 0, $action, 'gateway', $after, budgetMs: $budget)
+                : new StepSpec($name, $this->node, $action, (string) $this->node, $after, budgetMs: $budget, resendMs: 15_000, features: $features);
+            $after = [$name];
+        }
+
+        return $steps;
+    }
+
+    public function input(Operation $operation, string $step, EngineRun $run): array
+    {
+        return ['step' => $step];
+    }
+
+    public function local(Operation $operation, string $step, EngineRun $run): string
+    {
+        $this->checks[$step] = ($this->checks[$step] ?? 0) + 1;
+
+        return $this->flow->local($operation, $step, $run);
+    }
+
+    public function waitUntilMs(Operation $operation, string $step, EngineRun $run): ?int
+    {
+        return $this->flow->waitUntilMs($operation, $step, $run);
+    }
+
+    public function finish(Operation $operation, EngineRun $run): void
+    {
+        $failed = $run->failed();
+        $this->finished = $failed !== null ? [$failed->name, $failed->error_code] : [$run->succeeded() ? 'succeeded' : 'cancelled', null];
+        $operation->forceFill(['status' => $failed === null && $run->succeeded() ? OperationStatus::Succeeded : OperationStatus::Failed])->save();
+    }
+}
+
+/** A tree order's answer, as the executor records it. */
+function accessAnswer(array $counts = []): string
+{
+    return json_encode([...['changes' => 14131, 'skipped_mounts' => 0, 'skipped_hard_links' => 0, 'skipped_links' => 2, 'skipped_special_files' => 0,
+        'skipped_foreign_owner' => 0, 'skipped_inaccessible' => 0, 'skipped_unreachable' => 0, 'skipped' => []], ...$counts], JSON_THROW_ON_ERROR);
+}
+
+it('decides an access check lost past its old budget from the recorded answers, as an uninterrupted run would', function (string $lost, string $order, array $counts, array $finished): void {
+    $node = $this->node->id;
+    // One served root: acl-0 deny defaults, acl-1 deny, acl-2 … acl-5 passage, acl-6 grant defaults, acl-7 grant.
+    $plan = ['acl' => RouteWebRootCommands::access($node, ['user' => 'orbit', 'sites' => [['checkout' => '/home/orbit/apps/shop', 'relative_root' => 'public',
+        'application' => '/home/orbit/apps/shop']]], (new Instance)->forceFill(['source_is_laravel' => false])), 'leaves' => [], 'trust' => []];
+    $definition = new RouteAccessCheckDefinition(app()->build(RouteEngineFlow::class), $node);
+    $this->app->instance(RouteEngineFlow::class, $definition);
+    $operation = Operation::query()->forceCreate(['kind' => 'route.create', 'status' => OperationStatus::Running, 'target_type' => 'route',
+        'target_id' => 10, 'node_id' => null, 'input' => ['route_create' => $plan]]);
+    $operation->forceFill(['state' => ['swamp_run_id' => 'engine-'.$operation->id]])->save();
+    $this->bus->sent = [];
+    app(Engine::class)->start($operation);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $step = static fn (string $name): OperationEngineStep => OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->firstOrFail();
+    $answer = fn (string $name) => app(Engine::class)->onReceipt(['node' => $node, 'line' => ['operation' => $operation->id.':'.$name,
+        'status' => 'output', 'stdout' => accessAnswer($name === "site-{$node}-{$order}" ? $counts : [])]]);
+    $orders = array_map(static fn (int $index): string => "site-{$node}-acl-{$index}", range(0, 7));
+    $before = $lost === 'aclcheck-1' ? 1 : 7;
+    foreach (array_slice($orders, 0, $before) as $name) {
+        $answer($name);
+    }
+    // The last order's receipt is recorded and the check before the lost one ran; the worker that then marked the lost check sent
+    // died before it ran it.
+    $step($orders[$before])->update(['status' => 'done', 'done_ms' => Engine::nowMs(), 'output' => accessAnswer("acl-{$before}" === $order ? $counts : [])]);
+    if ($lost === 'aclcheck-all') {
+        $step("site-{$node}-aclcheck-7")->update(['status' => 'done', 'done_ms' => Engine::nowMs(), 'output' => "site-{$node}-acl-7 left out nothing main changes"]);
+    }
+    $step("site-{$node}-{$lost}")->update(['status' => 'sent', 'sends' => 1, 'first_sent_ms' => Engine::nowMs(), 'resend_at_ms' => Engine::nowMs() + 5_000]);
+
+    // The Gateway is down for 11 seconds, past the 10 seconds a check once had.
+    Carbon::setTestNow(now()->addSeconds(11));
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+    foreach (array_slice($orders, $before + 1) as $name) {
+        if ($step($name)->status === 'sent') {
+            $answer($name);
+        }
+    }
+
+    expect($step("site-{$node}-{$lost}")->error_code)->not->toBe('engine.step_budget_exceeded')
+        ->and($definition->checks["site-{$node}-{$lost}"])->toBe(1)
+        ->and($definition->finished)->toBe([str_replace('NODE', (string) $node, $finished[0]), $finished[1]])
+        // Every access order the run reached went out once; a refusal sends none after its check.
+        ->and(array_values(array_filter($this->bus->sent, static fn (int $sends): bool => $sends !== 1)))->toBe([])
+        ->and(array_keys($this->bus->sent))->toBe($finished[0] === 'succeeded' || $lost === 'aclcheck-all' ? $orders : array_slice($orders, 0, 2));
+})->with([
+    'a clean deny check continues' => ['aclcheck-1', 'acl-1', [], ['succeeded', null]],
+    'a deny check still refuses on a path of another owner' => ['aclcheck-1', 'acl-1', ['skipped_foreign_owner' => 1], ['site-NODE-aclcheck-1', 'route.publish_failed']],
+    'a clean last check continues' => ['aclcheck-all', 'acl-7', [], ['succeeded', null]],
+    'the last check still refuses on a mount' => ['aclcheck-all', 'acl-7', ['skipped_mounts' => 1], ['site-NODE-aclcheck-all', 'route.publish_failed']],
+]);

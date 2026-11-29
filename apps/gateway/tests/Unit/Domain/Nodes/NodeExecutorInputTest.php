@@ -30,7 +30,7 @@ it('pins the binary digest, the keys, the Node id and the role allowlist for app
 });
 
 it('runs the executor from a plain service that only starts and restarts it', function (): void {
-    expect(NodeExecutorInput::unit())->toContain("ExecStart=/usr/local/libexec/orbit-executor serve\n", "Restart=always\n", "WantedBy=multi-user.target\n")
+    expect(NodeExecutorInput::unit())->toContain("ExecStart=/usr/local/libexec/orbit-executor serve\n", "Restart=always\n", "LimitNOFILE=1048576\n", "WantedBy=multi-user.target\n")
         ->not->toContain('ExecStartPre')->not->toContain('Type=oneshot')->not->toContain('.path')->not->toContain('.socket');
 });
 
@@ -189,5 +189,32 @@ it('keeps the enabled families at agent 0.47.0, which adds restart reads and res
     foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
         expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.47.0')['enabled'] ?? null)
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.46.0')['enabled'] ?? null);
+    }
+});
+
+it('keeps the enabled families at agent 0.48.0, which adds hard-link ACL trees and journaled reads as features', function () use ($artifacts): void {
+    // Agent 0.48.0 adds options only: `hard_links` on posix.acl.ensure (#4318) and `"replay": "first"` on systemd.unit.read and
+    // docker.container.read (#4320). They are advertised as the posix.acl.tree_hard_links, systemd.unit.read_replay and
+    // docker.container.read_replay host features, which admission reads; options and features are never families.
+    foreach (['posix.acl.tree_hard_links', 'systemd.unit.read_replay', 'docker.container.read_replay', 'hard_links', 'replay'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.48.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.47.0')['enabled'] ?? null);
+    }
+});
+
+it('keeps the enabled families at agent 0.49.0, which adds worktree counts as a git feature', function () use ($artifacts): void {
+    // Agent 0.49.0 adds one option: `counts_only` on git.worktree.read (#4319). It is advertised as the git.worktree.counts_only
+    // feature with the git family, which admission reads; options and features are never families.
+    foreach (['git.worktree.counts_only', 'counts_only'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.49.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.48.0')['enabled'] ?? null);
     }
 });

@@ -39,7 +39,7 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `instance.create` | `clone`, `fetch`, `copy_volume`, `prepare`, `start`, `club_key`, `checkout`, `spare`, `t3`, `stop` | `instance.clone`, `instance.fetch_branch`, `instance.copy_volume`, `instance.prepare`, `instance.start`, `instance.club_key`, `instance.checkout`, `instance.spare_volume`, `instance.t3`, `instance.stop` |
 | `instance.destroy` | route.destroy's Route steps without `grace` (a clone with Routes), `release`, `remove` | `file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read`, `instance.destroy` |
 | `process.start`, `process.stop` | `converge` on the Process's Node | `systemd.unit.ensure` (strict, with `systemd.unit.strict` and `systemd.unit.strict_parity`) for a unit; `docker.container.ensure` (parity, with `docker.container.parity`) for a container |
-| `process.restart` | `read`, then `restart`, on the Process's Node | `process.read_instance`, `process.restart` |
+| `process.restart` | `read`, then `restart`, on the Process's Node | `systemd.unit.read` (`replay: first`, with `systemd.unit.read_replay`), then `systemd.unit.restart` (parity, with `systemd.unit.restart_parity`) for a unit; `docker.container.read` (`replay: first`, with `docker.container.read_replay`), then `docker.container.restart` (parity, with `docker.container.restart_parity`) for a container |
 | `schedule.enable` | `timer` on the Schedule's Node | `systemd.unit.ensure` (strict, `report`, with `systemd.unit.strict` and `systemd.unit.strict_parity`) |
 | `instance.fleet` (engine-only; follows `instance.create`) | `fleet_ready` | `instance.fleet_ready` |
 | `instance.complete` (follows `instance.create`) | zero steps (when nothing remains on the Node) | none |
@@ -80,13 +80,31 @@ The engine installs the Orbit root only under the one trust anchor `orbit-manage
 
 After an Orbit root CA rotation, route.create stays off in `ORBIT_ENGINE_KINDS` until the `ca.trust.ensure` rotation fix, which drops a replaced source's old `.pem` link before the update, is released and pinned and has repaired the subject-hash link on every development Node. Swamp rotating the file alone is not enough. Unrelated roots are never named.
 
+Caddy's access is each site Node's first step after the signatures: one `posix.acl.ensure` order per access row and path, in the order of `RouteWebRootCommands::access`, for the user `caddy`. The deny over each checkout is a default entry `---` and an access entry `---`, each with `scope: tree`. Passage through each folder above the served roots is an access entry `--x` on that folder alone. The grant over each served root is a default entry `r-x` and an access entry `r-X`, each with `scope: tree`. A path that main skips when missing, such as Laravel's public storage, is `optional`.
+
+Each order matches main's command for its row. A default order is `find -type d -exec setfacl -m d:…`, so it sets `mask: recalculate`. A tree access order is `setfacl -P -R -n -m`, so it sets `mask: keep` and `walk.special_files`. Both run as the checkout account under `runuser`, so they name it as `owner`. `setfacl -R -P` and `find -P` change a file with more than one name, so every tree order sets `hard_links: change`. The passage is root's `setfacl -m`, so it sets `mask: recalculate` and no owner. The executor runs no `setfacl`; it opens each path through its parent's descriptor and never follows a link ([`posix.acl.ensure`](/reference/executor#the-host-family)).
+
+Main runs each access kind as one command over all its paths and stops after the first command that fails. The Gateway checks each tree order's answer so that a refusal leaves the access main leaves for the same Route. Both checks refuse with `route.publish_failed`, main's code for a failed access command.
+
+`site-<node>-aclcheck-<k>` runs after the last order of tree order `k`'s kind, before the next kind. It refuses on `foreign_owner`, `inaccessible` and `unreachable`. `setfacl` or `find` run as the account fails on such a path, so main stops after that command. Every earlier command has run there, and no later one.
+
+`site-<node>-aclcheck-all` runs after every access order, before the Node's next step. It refuses on `mount` and `hard_link` in any tree order, and main runs every later command. `setfacl -R -P` crosses into another mount. It also changes a FIFO, socket or device node with more than one name, which `hard_links: change` still leaves. A plain file with more than one name is changed, so it is no skip.
+
+A check decides from its orders' recorded answers alone. A worker lost after it marked a check sent runs it again once its resend time has passed, so the decision after a restart is the same. A check waits on no Node, so no budget expires it however long the outage; its orders keep their own.
+
+A failed order puts back each path it changed, and nothing after it runs; a cancel stops between two orders. Either way the access left is within main's for a command that failed at the same kind. A crash between two orders resumes the run at the next unsent order.
+
+Between the checkout's deny and the grant of a served root, a live sibling Route on the same checkout answers 403, as on main, whose `setfacl` commands run in the same order. The proof measured about one second on each path. Closing that window is a follow-up.
+
+It accepts `link`, which neither command follows or changes, and `special_file` on a default order, which `find -type d` never reaches. A missing optional root answers no change. An answer without a change count refuses too.
+
 Each account the Node's steps write for is read first, before any request, with `account.read`: the Node's account for the leaf copies and the pools, and each other link owner. Its recorded answer gives the home, the primary group and the canonical name that owns the files, so a retry sends the same bytes. The Gateway step `site-<node>-accounts` then checks the answers. An account NSS does not resolve now refuses there, before anything changed, and the Route records `route.publish_failed`, as `route.publish_site` did.
 
 The publication hold covers every Node of the plan: site and leaf Nodes, and each VPN Node with DNS work. A failed step records main's code for its chart step: `route.publish_failed` for `Install cert, publish site-<node>` and `private_dns.publication_failed` for `Publish private DNS-<i>`. A guard refusal records its chart step's code too, as main maps it.
 
 Admission runs `route.create` on the engine only when all of these hold:
 
-- The Route has no Caddy access rows. Their recursive work stays on Swamp until `posix.acl.ensure` takes `scope: tree` (A4).
+- Every Node with Caddy access rows reports `posix.acl.ensure` with the `posix.acl.tree`, `posix.acl.tree_options` and `posix.acl.tree_hard_links` features.
 - Each site or leaf Node is an app-dev Node, and each Node with DNS work alone has the vpn role.
 - No target Instance lies outside development, and the intent has no production placement and no `production_control`.
 - Every Node with work reports the `host` family with `account.read` (agent 0.37.0), which also brings `file.read` and the `source_path` input of `file.ensure`.
@@ -95,6 +113,8 @@ Admission runs `route.create` on the engine only when all of these hold:
 - Each order fits the signer's limit with real 64-hex guards.
 
 The owner names the Gateway records are the Route's account and each other link owner, so a name such as `Orbit` or `Dev.Team` keeps the Route on Swamp. A name NSS answers outside the pattern refuses at `site-<node>-accounts`, before any request.
+
+An executor that reports the tree scope alone refuses `mask`, `owner` and `walk`. Agent 0.43.0 and later report `posix.acl.tree_options`. An executor without `posix.acl.tree_hard_links` refuses `hard_links`.
 
 Any other `route.create` runs on Swamp as a whole. Routes that need an Ingress edge, Cluster Router LAN rules, a production `.env` or awake markers stay on Swamp in any case, as do Routes with other PHP-FPM pools.
 
@@ -271,13 +291,24 @@ The end goes through `ProcessControlProjection`, so the success rows and result 
 
 ### process.restart
 
-The engine restarts the shapes it starts and stops, with the same eligibility, lock and fence; everything else runs `operation-process-control`. The Node must report both `process.read_instance` and `process.restart`; a Node on an older agent takes the whole Swamp path. Two steps run on the Process's Node part (`<node>:process-<id>`).
+The engine restarts the shapes it starts and stops, with the same eligibility, lock, fence and production limit; everything else runs `operation-process-control`. Two steps run on the Process's Node part (`<node>:process-<id>`), on catalogue primitives only. A unit needs `systemd.unit.read`, `systemd.unit.restart` and the features `systemd.unit.read_replay` and `systemd.unit.restart_parity`; a container needs `docker.container.read`, `docker.container.restart`, `docker.container.read_replay` and `docker.container.restart_parity`. A Node that lacks any of them takes the whole Swamp path; no restart is admitted on the process family's own actions.
 
-The `read` step sends `process.read_instance`, which answers the run in place without changing anything. The `restart` step waits for it and sends `process.restart` with that run pinned in its input. The input also carries the Process's boot policy, as for a start and disabled on demand, or the container's image. Every send of the step rebuilds the same input from the recorded `read` output.
+| Step | Unit | Container |
+| --- | --- | --- |
+| `read` | `systemd.unit.read` with the unit, `budget_ms` 20000 (the base's `timeout 20` per call) and `replay: first` | `docker.container.read` with the container name, `timeout_seconds` 20 and `replay: first` |
+| `restart` | `systemd.unit.restart` with `parity`, the boot policy as `enabled` (as for a start, disabled on demand), `expect_invocation` the read's `invocation_id`, `budget_ms` 20000, `call_ms` 60000, `polls` 30 and `poll_ms` 1000 | `docker.container.restart` with `parity`, the admitted `image`, `expect` the read's `id` and `started_at`, `timeout_seconds` 20 and `restart_seconds` 60 |
 
-Each step settles only on an `output` receipt that is its evidence (`ProcessControlEngineFlow::evidence`): `{"instance": …}` for `read`, and `{"restarted": "now"|"already"|"recovered", "instance": <non-empty>}` for `restart`. Any other answer fails the step `engine.receipt_invalid`. A lost receipt is resent under the same step ID, and the Node's journal and the order's attempt file keep it to one restart ([the process family](/reference/executor#the-process-family)). A new Operation reads a new run and restarts once more.
+Every send of `restart` rebuilds the same input from the recorded `read` output, so a resend pins the same run. With `replay: first` the executor journals a read's first answer, success or failure, and answers it to every send of the same step. So a lost read receipt never pins a run that started after the first read: the restart then finds another run and answers `already`, as the journaled `process.read_instance` did.
 
-The end records through `ProcessControlProjection`, as a Swamp restart's does: `ready` and `state` `active` or `running`, and the desired state `running`. A failed `read` records the first Swamp step on the Process (`Set boot policy` for a unit, `Restart the container`). A restart's `process.boot_failed` also records `Set boot policy`. A failed `restart` otherwise records the change (`Restart the Process`, `Restart the container`), including its read before the restart, the check (`Check the unit`, `Check the container`) for a read after it, or `Verify the state` for a read-back in another state or on the pinned run. The evidence check takes the members in any order.
+Each step settles only on an `output` receipt that is the evidence of the action it was bound with (`ProcessControlEngineFlow::evidence`), in any member order. That is a unit read's `load_state`, `active_state`, `unit_file_state` and `invocation_id`; a container read's `id`, `started_at`, `status` and `image`; a restart's `restarted` (`now`, `already` or `recovered`) with its new run, never an empty one. Any other answer fails the step `engine.receipt_invalid`. A lost receipt is resent under the same step ID, and the Node's journal and the restart's journaled note keep it to one restart ([systemd](/reference/executor#systemdunitread-and-restart-parity), [Docker](/reference/executor#restart-parity)). A new Operation reads a new run and restarts once more.
+
+The end records through `ProcessControlProjection`, as a Swamp restart's does: `ready` and `state` `active` or `running`, and the desired state `running`.
+
+A failure records `operation.native_failed` and the detail the process family's run recorded: `process.read_instance <code>` for the read and `process.restart <code>` for the restart, with the family's code for the primitive's (`unit.read_failed` is `process.read_failed`, `unit.boot_failed` `process.boot_failed`, `docker.api_failed` and `docker.record_failed` `process.apply_failed`, `docker.image_mismatch` `process.state_mismatch` …). The primitive's own code stays on the engine step.
+
+A failed `read` records the first Swamp step on the Process (`Set boot policy` for a unit, `Restart the container`). A restart's boot policy also records `Set boot policy`. A failed `restart` otherwise records the change (`Restart the Process`, `Restart the container`), including its read before the restart, its note and an attempt never resolved, the check (`Check the unit`, `Check the container`) for a read after it, or `Verify the state` for a new run in another state or no new run.
+
+A restart step bound with `process.read_instance` or `process.restart` before the release keeps that action, its input and its evidence until it ends, and its failure reads as before.
 
 ### schedule.enable
 
