@@ -951,7 +951,13 @@ The order has one absolute deadline, `timeout_seconds` after it starts. The conn
 
 `docker.container.read` reads one container by its exact name and changes nothing. It takes `name`, `timeout_seconds` (1 to 600) and optionally `socket`, with the checks above; an unknown field or an explicit `null` fails `docker.input_invalid` before any request. It sends one `GET /containers/<name>/json` within `timeout_seconds`, parsed as a parity read, so an inspect of any size up to 256 MiB is read.
 
-It answers `{"id", "started_at", "status", "image"}`: the container's `Id`, `State.StartedAt`, `State.Status` and `Config.Image`. Any failure is `docker.container_missing`: a 404, a failed or late request, an answer for another `Name`, or one without `Id` or `State.StartedAt`. That is the container read of `process.read_instance`, which failed `process.container_missing` for any failure of its `docker container inspect`. It is a read-only action: no journal record, no target lock, and the signed-read path as well as an Operation step.
+It answers `{"id", "started_at", "status", "image"}`: the container's `Id`, `State.StartedAt`, `State.Status` and `Config.Image`. Any failure is `docker.container_missing`: a 404, a failed or late request, an answer for another `Name`, or a [run it cannot use](#a-usable-run). That is the container read of `process.read_instance`, which failed `process.container_missing` for any failure of its `docker container inspect`.
+
+##### A usable run
+
+`docker.container.read` and every read of a parity restart read a run as the old action's `docker container inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}} {{.State.Status}} {{.Config.Image}}'` did, which needed exactly five whitespace-separated fields. A run is unusable without `State` or `Config`, or when `Id`, `State.StartedAt`, `State.Status` or `Config.Image` is missing, `null`, empty or holds whitespace; a field of another type fails the decode, as in the Docker client. `docker.container.ensure` reads no `StartedAt`, whatever its type.
+
+As the Docker client of `docker container inspect`, any 2xx or 3xx answer carries the inspect, a redirect included, since the client uses a GET's last answer. A 204 or a 304 has no body, so it fails; so do a 4xx, a 5xx and a body that is not JSON. The rules were checked against the CLI of Docker 29.1.3 on a fake socket and its client's `CheckRedirect` and `checkResponseErr`. It is a read-only action: no journal record, no target lock, and the signed-read path as well as an Operation step.
 
 #### Restart parity
 
@@ -963,12 +969,16 @@ An order with a `parity` field, whatever its value, is a parity restart, and nee
 
 | Step | Request | Failure |
 | --- | --- | --- |
-| First read | `GET /containers/<name>/json` | `docker.container_missing` for a 404, a failed or late request, another `Name`, or an answer without `Id` or `State.StartedAt` |
+| First read | `GET /containers/<name>/json` | `docker.container_missing` for a 404, a failed or late request, another `Name`, or an [unusable run](#a-usable-run), before any note or restart |
 | Decide | none: a note (recovered order) answers `recovered`; otherwise a run other than `expect` answers `already` and records and sends nothing | |
 | Record | the journal's `note`, synced, with the run's `Id` and `StartedAt` | `docker.record_failed` |
-| Restart | `POST /containers/<name>/restart` by name, with no `t`, so Docker waits the container's own stop timeout as `docker container restart` does; any 2xx or 3xx answer succeeds, as for the Docker client | `docker.api_failed` for any other answer or a failed request, a timeout included |
-| Settle | up to 30 reads, 1 s apart | `docker.readback_failed` for any failure of a read, as the first read's |
+| Restart | `POST /containers/<name>/restart` by name, with no `t`; a 2xx or 3xx answer succeeds, [as for the Docker client](#a-restart-answer) | `docker.api_failed` for any other answer or a failed request, a timeout included |
+| Settle | up to 30 reads, 1 s apart | `docker.readback_failed` for any failure of a read, an unusable run included, as the first read's |
 | Verify | none | `docker.restart_unverified` when the last read still finds `expect`, `docker.restart_unresolved` for that after a note; then `docker.readback_mismatch` unless `State.Status` is `running`, then `docker.image_mismatch` unless `Config.Image` is `image` |
+
+##### A restart answer
+
+The restart sends no `t`, so Docker waits the container's own stop timeout, as `docker container restart` does. As the Docker client of that command, any 2xx or 3xx answer succeeds, whatever its body: a 200 with text or a 202 goes on to the settle. A 301, 302, 303, 307 or 308 with a `Location` is a redirect the client refuses for a POST, so it fails `docker.api_failed`. The same status without a `Location`, a 300 and a 304 succeed.
 
 The settle reads again while the run is still `expect`, or a new run is `restarting` or `created`, and stops at the first new run that is ready or settled anywhere else. A new run is any other `<Id>@<StartedAt>`, another container of that name included; it is ready `running` with `image`. A new run that settles `exited` fails `docker.readback_mismatch` at once, never at the deadline. `already` settles the same way, so the found run must be ready too, and its answer names that run.
 

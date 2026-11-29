@@ -84,14 +84,40 @@ struct Inspected {
 struct InspectedState {
     #[serde(rename = "Status")]
     status: String,
-    #[serde(rename = "StartedAt", default)]
-    started_at: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct InspectedConfig {
     #[serde(rename = "Image", default)]
     image: String,
+}
+
+/// The fields a read of a run takes from a container's inspect, each as `docker container inspect` decodes it: a missing or
+/// `null` string is empty, and a value of another type fails the read.
+#[derive(Debug, Deserialize)]
+struct InspectedRun {
+    #[serde(rename = "Id", default)]
+    id: Option<String>,
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "State", default)]
+    state: Option<RunState>,
+    #[serde(rename = "Config", default)]
+    config: Option<RunConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunState {
+    #[serde(rename = "Status", default)]
+    status: Option<String>,
+    #[serde(rename = "StartedAt", default)]
+    started_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunConfig {
+    #[serde(rename = "Image", default)]
+    image: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,48 +440,49 @@ fn restart_parity(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -
     let name = input.name.as_str();
     let read = |code: &'static str| run_of(input.socket.as_deref(), name, input.timeout_seconds, code);
     let pinned = format!("{}@{}", input.expect.id, input.expect.started_at);
-    let run = |found: &Inspected| format!("{}@{}", found.id, found.state.started_at);
+    let run = |found: &Container| format!("{}@{}", found.id, found.started_at);
     let current = read("docker.container_missing")?;
     let restarted = if let Attempt::Recovered(Some(_)) = attempt {
         "recovered"
     } else if run(&current) != pinned {
         "already"
     } else {
-        record(&json!({"id": current.id, "started_at": current.state.started_at}))
+        record(&json!({"id": current.id, "started_at": current.started_at}))
             .map_err(|detail| Failure::new("docker.record_failed", detail))?;
         // By name, as `docker container restart <name>`; no `t`, so the container's own stop timeout applies.
         let url = format!("/containers/{name}/restart");
-        // As the Docker client, which `docker container restart` uses, any 2xx or 3xx answer is a success.
-        match system(input.socket.as_deref(), input.restart_seconds).request("POST", &url) {
-            Ok(Answer { status: 200..=399, .. }) => {}
-            Ok(other) => return Err(Failure::new(API_FAILED, unexpected(&url, &other).detail)),
+        // As the Docker client of `docker container restart`: any 2xx or 3xx answer succeeds, whatever its body, except a
+        // redirect it would follow, which it refuses for a POST.
+        match system(input.socket.as_deref(), input.restart_seconds).status("POST", &url) {
+            Ok((status @ 200..=399, location)) if !(location && matches!(status, 301 | 302 | 303 | 307 | 308)) => {}
+            Ok((status, location)) => return Err(Failure::new(API_FAILED, format!("POST {url}: HTTP {status}, Location {location}"))),
             Err(failure) => return Err(Failure::new(API_FAILED, failure.detail)),
         }
         "now"
     };
-    let new = |found: &Inspected| run(found) != pinned;
+    let new = |found: &Container| run(found) != pinned;
     let mut after = read("docker.readback_failed")?;
     for _ in 1..SETTLE_READS {
-        let ready = after.state.status == "running" && after.config.image == input.image;
-        let settling = matches!(after.state.status.as_str(), "restarting" | "created");
+        let ready = after.status == "running" && after.image == input.image;
+        let settling = matches!(after.status.as_str(), "restarting" | "created");
         if new(&after) && (ready || !settling) {
             break;
         }
         std::thread::sleep(SETTLE_PAUSE);
         after = read("docker.readback_failed")?;
     }
-    let detail = format!("{name}: {} State.Status={} Config.Image={}", run(&after), after.state.status, after.config.image);
+    let detail = format!("{name}: {} State.Status={} Config.Image={}", run(&after), after.status, after.image);
     if !new(&after) {
         let code = if restarted == "recovered" { "docker.restart_unresolved" } else { "docker.restart_unverified" };
         return Err(Failure::new(code, format!("the expected run {pinned} is still in place: {detail}")));
     }
-    if after.state.status != "running" {
+    if after.status != "running" {
         return Err(Failure::new("docker.readback_mismatch", detail));
     }
-    if after.config.image != input.image {
+    if after.image != input.image {
         return Err(Failure::new("docker.image_mismatch", detail));
     }
-    Ok(Restart { restarted, id: Some(after.id), started_at: after.state.started_at })
+    Ok(Restart { restarted, id: Some(after.id), started_at: after.started_at })
 }
 
 /// Reads one container's run, status and image by its exact name, and changes nothing.
@@ -464,27 +491,47 @@ fn restart_parity(input: &Value, attempt: Attempt<'_>, record: &dyn Fn(&Value) -
 ///
 /// `docker.input_invalid` for an input outside the admitted shape, which refuses an explicit `null` for any field;
 /// `docker.container_missing` for any failure of the read: a missing container, an answer for another name, a refused or
-/// late request.
+/// late request, or a run that `docker container inspect` would not give as five fields (see [`run_of`]).
 pub fn container_read(input: &Value) -> Result<Container, Failure> {
     if input.as_object().is_some_and(|fields| fields.values().any(Value::is_null)) {
         return Err(invalid("an explicit null"));
     }
     let input: ReadInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
-    let found = run_of(input.socket.as_deref(), &input.name, input.timeout_seconds, "docker.container_missing")?;
-    Ok(Container { id: found.id, started_at: found.state.started_at, status: found.state.status, image: found.config.image })
+    run_of(input.socket.as_deref(), &input.name, input.timeout_seconds, "docker.container_missing")
 }
 
-/// One read of a container's run by its exact name, within its own `timeout` seconds, as one `docker container inspect` of
-/// the process family: any failure, a missing container or a run without its `Id` or `State.StartedAt` is `code`.
-fn run_of(socket: Option<&str>, name: &str, timeout: u64, code: &'static str) -> Result<Inspected, Failure> {
-    let found = inspect(&system(socket, timeout), name)
-        .map_err(|failure| Failure::new(code, failure.detail))?
-        .ok_or_else(|| Failure::new(code, format!("{name} is missing")))?;
-    if found.state.started_at.is_empty() {
-        return Err(Failure::new(code, format!("{name}: no State.StartedAt")));
+/// One read of a container's run by its exact name, within its own `timeout` seconds, as the process family's
+/// `docker container inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}} {{.State.Status}} {{.Config.Image}}'`, which
+/// needed exactly five whitespace-separated fields. Any failure is `code`: a failed request, an answer the Docker client
+/// would not read, a missing container, another `Name`, no `State` or `Config`, or an `Id`, `StartedAt`, `Status` or
+/// `Image` that is empty or holds whitespace.
+fn run_of(socket: Option<&str>, name: &str, timeout: u64, code: &'static str) -> Result<Container, Failure> {
+    let url = format!("/containers/{name}/json");
+    let fail = |detail: String| Failure::new(code, detail);
+    // As the Docker client of `docker container inspect`: a 2xx or 3xx answer, a redirect included, carries the inspect.
+    // A 204 or a 304 has no body, so it fails as the client's decode of an empty body does.
+    let found = match system(socket, timeout).read_fields_when::<InspectedRun>(&url, |status| (200..400).contains(&status) && status != 204 && status != 304) {
+        Ok((_, Some(found))) => found,
+        Ok((status, None)) => return Err(fail(format!("{url}: HTTP {status}"))),
+        Err(failure) => return Err(fail(failure.detail)),
+    };
+    let (Some(state), Some(config)) = (found.state, found.config) else {
+        return Err(fail(format!("{url}: no State or Config")));
+    };
+    if found.name.as_deref() != Some(format!("/{name}").as_str()) {
+        return Err(fail(format!("{url}: an answer for {:?}", found.name)));
     }
-    Ok(found)
+    let field = |value: Option<String>, key: &str| match value {
+        Some(value) if !value.is_empty() && !value.chars().any(char::is_whitespace) => Ok(value),
+        other => Err(fail(format!("{url}: {key} {other:?}"))),
+    };
+    Ok(Container {
+        id: field(found.id, "Id")?,
+        started_at: field(state.started_at, "State.StartedAt")?,
+        status: field(state.status, "State.Status")?,
+        image: field(config.image, "Config.Image")?,
+    })
 }
 
 /// An image reference as an order may name it: no whitespace or control character, at most 512 bytes.

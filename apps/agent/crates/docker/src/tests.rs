@@ -42,6 +42,11 @@ struct State {
     /// The status each next read finds, in order, as a container that settles after a restart; a read past the list finds
     /// the container as it is.
     statuses: Vec<&'static str>,
+    /// Changes to every inspect answer: a JSON pointer set to a value, or removed for `None`.
+    patches: Vec<(&'static str, Option<Value>)>,
+    /// Another status line, `Location` and raw body for every answer to a request whose last path part is the key, such as
+    /// `restart` or `json`; Docker still does what it answers for.
+    overrides: BTreeMap<&'static str, (u16, Option<&'static str>, Option<&'static str>)>,
 }
 
 struct Fake {
@@ -129,17 +134,45 @@ fn serve(mut stream: UnixStream, state: &Arc<Mutex<State>>) {
     let line = String::from_utf8_lossy(&raw).lines().next().unwrap_or_default().to_owned();
     let mut parts = line.split(' ');
     let (method, target) = (parts.next().unwrap_or_default().to_owned(), parts.next().unwrap_or_default().to_owned());
-    let (status, body, delay) = {
+    let (status, body, delay, location) = {
         let mut state = state.lock().expect("state");
-        let (status, body) = answer(&mut state, &method, &target);
+        let (mut status, found) = answer(&mut state, &method, &target);
+        let mut body = found.map(|mut found| {
+            if target.ends_with("/json") {
+                for (pointer, value) in &state.patches {
+                    patch(&mut found, pointer, value.clone());
+                }
+            }
+            found.to_string()
+        });
+        let last = target.split('?').next().unwrap_or_default().rsplit('/').next().unwrap_or_default();
+        let mut location = None;
+        if let Some((code, at, raw)) = state.overrides.get(last) {
+            status = *code;
+            location = *at;
+            if let Some(raw) = raw {
+                body = Some((*raw).to_owned());
+            }
+        }
         let delay = if state.delays.is_empty() { None } else { Some(state.delays.remove(0)) };
-        (status, body, delay)
+        (status, body, delay, location)
     };
     if let Some(delay) = delay {
         std::thread::sleep(delay);
     }
-    let body = body.map(|body| body.to_string()).unwrap_or_default();
-    let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+    let body = body.unwrap_or_default();
+    let location = location.map(|at| format!("Location: {at}\r\n")).unwrap_or_default();
+    let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\n{location}Connection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+}
+
+/// Sets the value at `pointer`, or removes its key for `None`.
+fn patch(found: &mut Value, pointer: &str, value: Option<Value>) {
+    let (parent, key) = pointer.rsplit_once('/').expect("a pointer");
+    let Some(Value::Object(fields)) = found.pointer_mut(parent) else { return };
+    match value {
+        Some(value) => fields.insert(key.to_owned(), value),
+        None => fields.remove(key),
+    };
 }
 
 fn answer(state: &mut State, method: &str, target: &str) -> (u16, Option<Value>) {
@@ -921,4 +954,101 @@ fn a_restart_without_parity_keeps_its_answers_and_a_parity_field_is_refused_by_i
     // Its answer has no `id`, and it sends its stop wait by ID.
     assert_eq!(restarted(&Journal::default(), &fake.order(&json!({}))), Ok(json!({"restarted": "now", "started_at": "2026-11-28T11:00:01Z"})));
     assert_eq!(fake.changing(), ["POST /containers/abc123/restart?t=1"]);
+}
+
+/// Inspect answers that `docker container inspect --format '{{.Name}} {{.Id}} {{.State.StartedAt}} {{.State.Status}}
+/// {{.Config.Image}}'` would not give as five fields, so the process family failed its read.
+fn unusable_runs() -> Vec<(&'static str, Option<Value>)> {
+    vec![
+        ("/Config", None),
+        ("/Config", Some(Value::Null)),
+        ("/Config/Image", None),
+        ("/Config/Image", Some(Value::Null)),
+        ("/Config/Image", Some(json!(""))),
+        ("/Config/Image", Some(json!("redis :7"))),
+        ("/State/Status", Some(json!(""))),
+        ("/State/Status", Some(json!("run ning"))),
+        ("/State/StartedAt", Some(Value::Null)),
+        ("/State/StartedAt", Some(json!(""))),
+        ("/State/StartedAt", Some(json!(17))),
+        ("/State", None),
+        ("/Id", Some(json!("abc 123"))),
+    ]
+}
+
+#[test]
+fn read_and_restart_fail_an_unusable_run_before_any_note_or_post() {
+    for unusable in unusable_runs() {
+        let fake = Fake::new();
+        fake.with("web-1", "abc123", "running");
+        fake.state.lock().expect("state").patches = vec![unusable.clone()];
+        let read = container_read(&json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20})).map_err(|failure| failure.code);
+        assert_eq!(read, Err("docker.container_missing"), "read {unusable:?}");
+        let journal = Journal::default();
+        assert_eq!(journal.restart(&fake.restart_parity("abc123", RUN)).map(|_| ()), Err("docker.container_missing"), "restart {unusable:?}");
+        assert_eq!(*journal.notes.borrow(), Vec::<Value>::new(), "{unusable:?}");
+        assert_eq!(fake.changing(), Vec::<String>::new(), "{unusable:?}");
+    }
+}
+
+#[test]
+fn restart_settle_fails_an_unusable_run_readback_failed() {
+    for unusable in unusable_runs() {
+        let fake = Fake::new();
+        fake.with("web-1", "abc123", "running");
+        let state = Arc::clone(&fake.state);
+        let answer = container_restart(&fake.restart_parity("abc123", RUN), Attempt::Fresh, &|_| {
+            state.lock().expect("state").patches = vec![unusable.clone()];
+            Ok(())
+        });
+        assert_eq!(answer.map_err(|failure| failure.code), Err("docker.readback_failed"), "{unusable:?}");
+        assert_eq!(fake.changing(), ["POST /containers/web-1/restart"], "{unusable:?}");
+    }
+}
+
+#[test]
+fn restart_answers_as_the_docker_client_classifies_them() {
+    // As `docker container restart` 29.1.3: any 2xx or 3xx succeeds whatever its body, except a 301, 302, 303, 307 or 308
+    // with a Location, a redirect the client refuses for a POST.
+    let succeed = [(200, None, Some("restarted")), (202, None, None), (204, None, Some("not json")), (302, None, None), (304, None, None), (300, Some("/elsewhere"), None)];
+    let fail = [(302, Some("/elsewhere"), None), (301, Some("/elsewhere"), None), (307, Some("/elsewhere"), None), (308, Some("/elsewhere"), None), (303, Some("/elsewhere"), None), (400, None, None), (500, None, None)];
+    for (answer, code) in succeed.iter().map(|answer| (answer, Ok("now"))).chain(fail.iter().map(|answer| (answer, Err("docker.api_failed")))) {
+        let fake = Fake::new();
+        fake.with("web-1", "abc123", "running");
+        fake.state.lock().expect("state").overrides.insert("restart", *answer);
+        let restart = Journal::default().restart(&fake.restart_parity("abc123", RUN));
+        assert_eq!(restart.map(|restart| restart.restarted), code, "{answer:?}");
+    }
+}
+
+#[test]
+fn read_and_restart_read_an_inspect_as_the_docker_client_does() {
+    // As `docker container inspect` 29.1.3: a 2xx or 3xx answer carries the inspect, a redirect included; a 304 has no body.
+    for (status, location) in [(201, None), (203, None), (206, None), (302, None), (302, Some("/elsewhere")), (307, Some("/elsewhere"))] {
+        let fake = Fake::new();
+        fake.with("web-1", "abc123", "running");
+        fake.state.lock().expect("state").overrides.insert("json", (status, location, None));
+        let read = container_read(&json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20})).map(|found| found.id);
+        assert_eq!(read, Ok("abc123".to_owned()), "{status} {location:?}");
+        assert_eq!(Journal::default().restart(&fake.restart_parity("abc123", RUN)).map(|restart| restart.restarted), Ok("now"), "{status} {location:?}");
+    }
+    for status in [304, 404, 500] {
+        let fake = Fake::new();
+        fake.with("web-1", "abc123", "running");
+        fake.state.lock().expect("state").overrides.insert("json", (status, None, None));
+        let read = container_read(&json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20})).map_err(|failure| failure.code);
+        assert_eq!(read, Err("docker.container_missing"), "{status}");
+        assert_eq!(fake.changing(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn ensure_ignores_started_at_whatever_its_type() {
+    for started_at in [Value::Null, json!(17), json!(true), json!({"at": "now"})] {
+        let fake = Fake::new();
+        fake.with("web-1", "abc123", "running");
+        fake.state.lock().expect("state").patches = vec![("/State/StartedAt", Some(started_at.clone()))];
+        assert_eq!(parity_code(&fake.parity("running")), Ok(0), "{started_at}");
+        assert_eq!(parity_code(&fake.parity("stopped")), Ok(1), "{started_at}");
+    }
 }
