@@ -61,14 +61,15 @@ final readonly class Engine
      * never unlocks a later step, signs or publishes; a step that already ended keeps its outcome.
      */
     private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
-        InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed']];
+        InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed'],
+        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions];
 
     /**
      * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
      * other success status is not its result.
      */
-    private const array FencedSuccess = ['instance.destroy' => 'done', 'dns.publish_records' => 'applied', 'route.withdraw_site' => 'applied', 'instance.fetch_branch' => 'output', 'instance.sync_base' => 'output',
-        'instance.clear_base' => 'output', 'tls.ensure_csr' => 'output', 'route.publish_site' => 'applied', ProcessControlEngineFlow::Action => 'applied', ProcessControlEngineFlow::ReadAction => 'output',
+    private const array FencedSuccess = ['instance.destroy' => 'done', 'instance.fetch_branch' => 'output', 'instance.sync_base' => 'output',
+        'instance.clear_base' => 'output', 'tls.ensure_csr' => 'output', ProcessControlEngineFlow::Action => 'applied', ProcessControlEngineFlow::ReadAction => 'output',
         ProcessControlEngineFlow::RestartAction => 'output',
         // A Schedule step bound with the process family's timer action before the release settles on its read-back.
         ScheduleEnableEngineFlow::LegacyAction => 'output',

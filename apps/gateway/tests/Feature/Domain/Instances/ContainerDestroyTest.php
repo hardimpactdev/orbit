@@ -1235,7 +1235,7 @@ it('fails an Operation bound before the composed withdrawal as main fails a with
     $sent = [];
     destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload(json_encode(['actions' => [...DestroyRoutePrimitives, 'dns.publish_records', 'route.withdraw_site'], 'features' => ['dns.guarded_records']], JSON_THROW_ON_ERROR));
+            return new Payload(json_encode(['actions' => [...DestroyRoutePrimitives], 'features' => []], JSON_THROW_ON_ERROR));
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
@@ -1306,7 +1306,7 @@ it('leaves an Operation bound before the composed withdrawal to its published re
     $sent = [];
     destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload(json_encode(['actions' => [...DestroyRoutePrimitives, 'dns.publish_records', 'route.withdraw_site'], 'features' => ['dns.guarded_records']], JSON_THROW_ON_ERROR));
+            return new Payload(json_encode(['actions' => [...DestroyRoutePrimitives], 'features' => []], JSON_THROW_ON_ERROR));
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];

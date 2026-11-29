@@ -244,18 +244,6 @@ it('leaves a Route that needs a part the engine does not run to Swamp', function
     'an access command of another shape' => ['acl', ['node_id' => 3, 'argv' => ['/usr/bin/chmod', '777', '/home/orbit']]],
 ]);
 
-it('sends route.update\'s Node typed access kinds that rebuild the admitted commands, and its content as blobs', function (): void {
-    $input = app(RouteEngineFlow::class)->siteInput(routePlan(['acl' => routeAccess(), 'links' => []]), 3, static fn (): string => routeRun()->output('sign-0') ?? '');
-
-    expect($input['account'])->toBe('orbit')
-        ->and(array_column($input['acl'], 'kind'))->toBe(['deny_defaults', 'deny', 'passage', 'grant_defaults', 'grant'])
-        ->and($input['acl'][2])->toMatchArray(['user' => null])
-        ->and($input['acl'][4]['optional_paths'])->toBe(['/home/orbit/apps/shop/storage/app/public'])
-        ->and($input['url_lines'])->toBe([['path' => '/home/orbit/apps/shop/.env', 'url' => 'https://shop.orbit', 'owner' => 'orbit']])
-        ->and($input['leaves'])->toBe([['scope' => 'app-instance-7', 'version' => '0123456789abcdef',
-            'certificate' => ['blob' => ['content' => "-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----\n"]]]]);
-});
-
 it('puts step content into the Node\'s content keys and leaves only its hash in the order', function (): void {
     $bus = new class implements MachineBus
     {

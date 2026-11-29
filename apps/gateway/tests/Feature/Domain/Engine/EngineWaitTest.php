@@ -81,9 +81,9 @@ final readonly class WaitDefinition implements EngineDefinition, EngineWait
     public function steps(Operation $operation): array
     {
         return [
-            new StepSpec('dns-0', $this->node, 'dns.publish_records', (string) $this->node, budgetMs: 120_000, resendMs: 20_000),
+            new StepSpec('dns-0', $this->node, 'config.apply', (string) $this->node, budgetMs: 120_000, resendMs: 20_000),
             new StepSpec('grace', 0, 'route.dns_grace', 'gateway', ['dns-0'], budgetMs: 60_000),
-            new StepSpec('withdraw-3', $this->node, 'route.withdraw_site', (string) $this->node, ['grace'], budgetMs: 600_000, resendMs: 30_000),
+            new StepSpec('withdraw-3', $this->node, 'config.apply', (string) $this->node, ['grace'], budgetMs: 600_000, resendMs: 30_000),
         ];
     }
 
@@ -130,7 +130,7 @@ beforeEach(function (): void {
     app(Engine::class)->start($this->operation);
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $this->operation->id]);
     $this->dnsReceipt = fn () => app(Engine::class)->onReceipt(['node' => $this->node, 'line' => [
-        'operation' => $this->operation->id.':dns-0', 'action' => 'dns.publish_records', 'target' => (string) $this->node, 'status' => 'applied', 'changes' => 1,
+        'operation' => $this->operation->id.':dns-0', 'action' => 'config.apply', 'target' => (string) $this->node, 'status' => 'applied', 'changes' => 1,
     ]]);
     $this->deadline = fn () => app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $this->operation->id]);
     // What `operation:show` reads: the public summary's current step and the step list's running rows.

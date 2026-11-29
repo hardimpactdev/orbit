@@ -37,6 +37,9 @@ struct CheckoutInput {
     /// Allows `reset` and `clean`, which discard tracked changes and untracked files inside this work tree.
     #[serde(default)]
     destructive: bool,
+    /// The instance and user Git runs as, instead of the Node.
+    #[serde(default, deserialize_with = "crate::given")]
+    at: Option<crate::At>,
 }
 
 /// What a checkout answers: the branch, its commit and the changes made.
@@ -93,6 +96,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
             "clean is an order of its own, after the switch or reset",
         ));
     }
+    let system = &system.targeted(input.at.as_ref(), None)?;
     require_repository(system, CODE, &tree, crate::Kind::WorkTree)?;
     if input.clean && head_branch(system, CODE, &tree)?.as_deref() != Some(wanted) {
         return Err(invalid(
@@ -100,7 +104,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         ));
     }
     // No step runs while another repository sits anywhere below the work tree's root.
-    nested_repositories(&tree)?;
+    nested_repositories(system, &tree)?;
     if reset.is_some() || input.clean {
         guard_index(system, &tree)?;
     }
@@ -229,8 +233,11 @@ fn switch(
     Ok(1)
 }
 
-/// What the disk holds at one path of a work tree, without following a final link.
-fn kind(tree: &Path, relative: &[u8]) -> Result<Option<bool>, Failure> {
+/// What the disk holds at one path of a work tree, without following a final link: from the instance's listing with `at`.
+fn kind(tree: &Path, disk: Option<&Disk>, relative: &[u8]) -> Result<Option<bool>, Failure> {
+    if let Some(disk) = disk {
+        return Ok(disk.get(relative).copied());
+    }
     match std::fs::symlink_metadata(below(tree, relative)) {
         Ok(meta) => Ok(Some(meta.is_dir())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -257,6 +264,7 @@ fn guard_tree(system: &NodeSystem, tree: &Path, target: &str) -> Result<(), Fail
         ],
     )?;
     let staged = system.bytes(CODE, tree, &["ls-files", "-z", "--stage"])?;
+    let disk = system.listing(tree, WALK_LIMIT)?;
     let mut wanted = Vec::new();
     for entry in entries(&listed) {
         let (meta, path) = split_tab(entry)?;
@@ -274,7 +282,7 @@ fn guard_tree(system: &NodeSystem, tree: &Path, target: &str) -> Result<(), Fail
         tracked.insert(path);
     }
     for path in wanted.iter().chain(tracked.iter()) {
-        match kind(tree, path)? {
+        match kind(tree, disk.as_ref(), path)? {
             Some(true) => {
                 return refused("a folder sits at a path the work tree tracks or the target holds")
             }
@@ -286,7 +294,7 @@ fn guard_tree(system: &NodeSystem, tree: &Path, target: &str) -> Result<(), Fail
     }
     let folders: HashSet<&[u8]> = wanted.iter().flat_map(|path| ancestors(path)).collect();
     for folder in folders {
-        match kind(tree, folder)? {
+        match kind(tree, disk.as_ref(), folder)? {
             Some(false) if !tracked.contains(folder) => {
                 return refused("an untracked file sits where the target needs a folder")
             }
@@ -324,7 +332,10 @@ fn repository(folder: &Path) -> bool {
 /// Refuses (`git.nested_repository`) when any folder below the work tree's root, tracked or untracked, ignored or not, is
 /// another repository. The walk reads the disk, never follows a link, and skips only the root's own `.git`. A tree too
 /// large to walk refuses too.
-pub(crate) fn nested_repositories(tree: &Path) -> Result<(), Failure> {
+pub(crate) fn nested_repositories(system: &NodeSystem, tree: &Path) -> Result<(), Failure> {
+    if let Some(disk) = system.listing(tree, WALK_LIMIT)? {
+        return nested_in(&disk);
+    }
     let failed = |error: std::io::Error| Failure::new(CODE, error.to_string());
     let mut pending = vec![tree.to_path_buf()];
     let mut seen = 0;
@@ -350,6 +361,34 @@ pub(crate) fn nested_repositories(tree: &Path) -> Result<(), Failure> {
             if item.file_type().map_err(failed)?.is_dir() {
                 pending.push(item.path());
             }
+        }
+    }
+    Ok(())
+}
+
+/// Every entry below a work tree inside an instance, by relative path: whether it is a folder.
+type Disk = std::collections::HashMap<Vec<u8>, bool>;
+
+/// The walk of [`nested_repositories`] over an instance's listing: the root's own `.git` and all below it are skipped.
+fn nested_in(disk: &Disk) -> Result<(), Failure> {
+    let child = |folder: &[u8], name: &[u8]| {
+        let mut path = folder.to_vec();
+        path.push(b'/');
+        path.extend_from_slice(name);
+        disk.get(&path).copied()
+    };
+    for (folder, _) in disk.iter().filter(|(path, folder)| {
+        **folder && path.as_slice() != b".git" && !path.starts_with(b".git/")
+    }) {
+        if child(folder, b".git").is_some()
+            || (child(folder, b"HEAD") == Some(false)
+                && child(folder, b"objects") == Some(true)
+                && child(folder, b"refs") == Some(true))
+        {
+            return Err(Failure::new(
+                "git.nested_repository",
+                "another repository sits below the work tree",
+            ));
         }
     }
     Ok(())

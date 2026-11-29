@@ -1,0 +1,270 @@
+//! `git.bundle.ensure`: one bundle file of one ref, written from a repository on the Node.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    commit, full_ref, invalid, parse, path, require_repository, resolve, Failure, NodeSystem,
+};
+
+const CODE: &str = "git.bundle_failed";
+/// How many commits the bundle may assume the receiver holds.
+const EXCLUDE: usize = 16;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleInput {
+    repository: String,
+    /// The full ref the bundle carries.
+    #[serde(rename = "ref")]
+    reference: String,
+    /// Commits the receiver holds: the bundle leaves out what they reach. One the repository lacks is dropped.
+    #[serde(default)]
+    exclude: Vec<String>,
+    /// The bundle file.
+    path: String,
+    /// Its permission bits, as four octal digits such as `0644`.
+    mode: String,
+}
+
+/// What a bundle ensure answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Bundled {
+    /// The bundle file.
+    pub path: String,
+    /// The SHA-256 of its bytes.
+    pub sha256: String,
+    /// Its size.
+    pub bytes: u64,
+    /// The refs it carries, each with its commit, in the bundle's order.
+    pub heads: Vec<Head>,
+    /// The commits a receiver must hold to read it.
+    pub prerequisites: Vec<String>,
+    /// 0 when the file already held these bytes, else 1.
+    pub changes: u32,
+}
+
+/// One ref a bundle carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Head {
+    /// The full ref name.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    /// The commit it names.
+    pub commit: String,
+}
+
+/// Writes the bundle of `ref` minus what `exclude` reaches. It is written into a private folder in the target's own folder,
+/// verified with `git bundle verify` against the repository, and renamed over the target only when its bytes differ; an equal
+/// file answers 0 changes, takes the exact mode, and the new one is removed.
+///
+/// # Errors
+///
+/// `git.input_invalid`, `git.repository_missing`, `git.repository_refused`, `git.ref_symbolic`, `git.ref_missing` or
+/// `git.bundle_failed`.
+pub fn bundle_ensure(system: &NodeSystem, input: &Value) -> Result<Bundled, Failure> {
+    let input: BundleInput = parse(input)?;
+    let repository = path(&input.repository, "repository")?;
+    let reference = full_ref(&input.reference)?;
+    if input.exclude.len() > EXCLUDE {
+        return Err(invalid("exclude names more than 16 commits"));
+    }
+    let exclude = input
+        .exclude
+        .iter()
+        .map(|value| commit(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    let target = path(&input.path, "path")?;
+    let mode = mode(&input.mode)?;
+    if !repository.exists() {
+        return Err(Failure::new(
+            "git.repository_missing",
+            repository.display().to_string(),
+        ));
+    }
+    require_repository(system, CODE, &repository, crate::Kind::Root)?;
+    if resolve(system, CODE, &repository, reference)?.is_none() {
+        return Err(Failure::new(
+            "git.ref_missing",
+            format!("{reference} names no object"),
+        ));
+    }
+    let mut kept = Vec::new();
+    for excluded in exclude {
+        let probe = format!("{excluded}^{{commit}}");
+        let ran = system.git(
+            crate::LOCAL_SECONDS,
+            &repository,
+            &["cat-file", "-e", "--end-of-options", &probe],
+        )?;
+        if ran.code == Some(0) {
+            kept.push(format!("^{excluded}"));
+        }
+    }
+    let temporary = Temporary::beside(&target)?;
+    let name = temporary.file().display().to_string();
+    let mut args = vec!["bundle", "create", "--quiet", "--", &name, reference];
+    args.extend(kept.iter().map(String::as_str));
+    system.text(CODE, &repository, &args)?;
+    system.text(
+        CODE,
+        &repository,
+        &["bundle", "verify", "--quiet", "--", &name],
+    )?;
+    let bytes =
+        std::fs::read(temporary.file()).map_err(|error| Failure::new(CODE, error.to_string()))?;
+    let (heads, prerequisites) = header(&bytes)?;
+    if !heads.iter().any(|head| head.reference == reference) {
+        return Err(Failure::new(CODE, "the bundle does not carry the ref"));
+    }
+    let sha256 = digest(&bytes);
+    let held = match std::fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() => {
+            std::fs::read(&target).is_ok_and(|old| digest(&old) == sha256)
+        }
+        Ok(_) => {
+            return Err(Failure::new(
+                CODE,
+                "path holds something that is no plain file",
+            ))
+        }
+        Err(_) => false,
+    };
+    // `changes` counts bytes: a file that already holds them answers 0, even when only its mode had to be set.
+    let changes = if held {
+        set_mode(&target, mode)?;
+        0
+    } else {
+        set_mode(&temporary.file(), mode)?;
+        std::fs::rename(temporary.file(), &target)
+            .map_err(|error| Failure::new(CODE, error.to_string()))?;
+        1
+    };
+    Ok(Bundled {
+        path: input.path,
+        sha256,
+        bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        heads,
+        prerequisites,
+        changes,
+    })
+}
+
+/// Permission bits as four octal digits, at most `0777`.
+fn mode(value: &str) -> Result<u32, Failure> {
+    if value.len() == 4
+        && value.starts_with('0')
+        && value.bytes().all(|byte| matches!(byte, b'0'..=b'7'))
+    {
+        u32::from_str_radix(value, 8).map_err(|_| invalid("mode"))
+    } else {
+        Err(invalid("mode is not four octal digits up to 0777"))
+    }
+}
+
+/// Sets the file's mode to exactly `mode`: every other bit, setuid, setgid and sticky included, is cleared.
+fn set_mode(file: &Path, mode: u32) -> Result<(), Failure> {
+    let held = std::fs::symlink_metadata(file)
+        .map_err(|error| Failure::new(CODE, error.to_string()))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    if held != mode {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))
+            .map_err(|error| Failure::new(CODE, error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// The heads and prerequisites a bundle's header names (`# v2 git bundle` or `# v3 git bundle` with capabilities). The
+/// header is read as bytes: only the object ids and the ref names are decoded, never a prerequisite's subject.
+pub(crate) fn header(bytes: &[u8]) -> Result<(Vec<Head>, Vec<String>), Failure> {
+    let unreadable = || Failure::new(CODE, "the bundle has no readable header");
+    let end = bytes
+        .windows(2)
+        .position(|pair| pair == b"\n\n")
+        .ok_or_else(unreadable)?;
+    let mut lines = bytes[..end].split(|byte| *byte == b'\n');
+    if !matches!(lines.next(), Some(b"# v2 git bundle" | b"# v3 git bundle")) {
+        return Err(unreadable());
+    }
+    let object = |field: &[u8]| {
+        std::str::from_utf8(field)
+            .ok()
+            .and_then(|text| commit(text).ok())
+            .map(str::to_owned)
+            .ok_or_else(unreadable)
+    };
+    let (mut heads, mut prerequisites) = (Vec::new(), Vec::new());
+    for line in lines {
+        if line.starts_with(b"@") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(b"-") {
+            prerequisites.push(object(
+                rest.split(|byte| *byte == b' ').next().unwrap_or_default(),
+            )?);
+        } else {
+            let at = line
+                .iter()
+                .position(|byte| *byte == b' ')
+                .ok_or_else(unreadable)?;
+            heads.push(Head {
+                reference: String::from_utf8(line[at + 1..].to_vec()).map_err(|_| unreadable())?,
+                commit: object(&line[..at])?,
+            });
+        }
+    }
+    Ok((heads, prerequisites))
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+            hex
+        })
+}
+
+/// A private folder (mode 0700) in the target's folder that holds the new bundle, so its bytes are never readable through
+/// another user's path from Git's first write on; removed with what it holds when dropped.
+struct Temporary(PathBuf);
+
+impl Temporary {
+    fn beside(target: &Path) -> Result<Self, Failure> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let folder = target
+            .parent()
+            .ok_or_else(|| invalid("path has no folder"))?;
+        let name = target
+            .file_name()
+            .ok_or_else(|| invalid("path has no file name"))?
+            .to_string_lossy();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |at| at.as_nanos());
+        let staging = folder.join(format!(".{name}.{}-{nanos}.tmp", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .map_err(|error| Failure::new(CODE, format!("staging: {error}")))?;
+        Ok(Self(staging))
+    }
+
+    fn file(&self) -> PathBuf {
+        self.0.join("bundle")
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.file());
+        let _ = std::fs::remove_file(self.0.join("bundle.lock"));
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}

@@ -6,6 +6,8 @@ namespace App\Models;
 
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Operations\RoutePublicationHolds;
+use App\Domain\Operations\RouteWriteNodes;
 use App\Infrastructure\Swamp\NativeRunStepTimes;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
@@ -30,6 +32,7 @@ use Illuminate\Support\Carbon;
  * @property string|null $lock_key
  * @property array<string, mixed> $input
  * @property array<string, mixed>|null $state
+ * @property list<int>|null $write_nodes The Nodes a Route write changes files on (RouteWriteNodes::of), kept from its input on every save.
  * @property array<string, mixed>|null $result
  * @property array<string, mixed>|null $executor_result The executor's result line for this Operation's order (ADR 0266), written once by the agent view subscriber.
  * @property int|null $executor_result_received_us Gateway receipt time in Unix microseconds, written with the first result.
@@ -146,6 +149,10 @@ final class Operation extends Model
             if ($operation->isDirty('status') && $operation->status->terminal()) {
                 $operation->state = NativeRunStepTimes::settle($operation->state, $operation->status);
             }
+            // The engine bind reads a Route write's Nodes from this column, never its input (RouteWriteNodes::refuseEngineBeside).
+            if ($operation->isDirty(['kind', 'input'])) {
+                $operation->write_nodes = RoutePublicationHolds::tracks($operation->kind) ? RouteWriteNodes::of($operation->input ?? []) : null;
+            }
         });
     }
 
@@ -157,6 +164,7 @@ final class Operation extends Model
             'node_id' => 'integer',
             'input' => 'array',
             'state' => 'array',
+            'write_nodes' => 'array',
             'result' => 'array',
             'executor_result' => 'array',
             'executor_result_received_us' => 'integer',
