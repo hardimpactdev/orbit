@@ -35,6 +35,11 @@ impl Api for Fake {
 }
 static POOL: std::sync::OnceLock<pool::Pool> = std::sync::OnceLock::new();
 
+/// A fixture runs no command: only a legacy discard runs one, and its tests set their own.
+fn no_command(argv: &[String]) -> Result<String, String> {
+    Err(format!("no command expected: {argv:?}"))
+}
+
 fn fixture() -> (tempfile::TempDir, Power, Fake) {
     let dir = tempfile::tempdir().expect("tempdir");
     let power = Power {
@@ -53,6 +58,8 @@ fn fixture() -> (tempfile::TempDir, Power, Fake) {
         readers: std::sync::Mutex::default(),
         reader_bound: Duration::from_secs(10),
         reader: wake::restore,
+        command: no_command,
+        legacy_retry: Duration::ZERO,
     };
     let root = power.cgroups.join("lxc.payload.orbit-instances_instance-2");
     fs::create_dir_all(root.join("child")).expect("cgroup");
@@ -667,6 +674,84 @@ fn signed_discard_cannot_delete_the_state_of_a_frozen_target() {
         .discard_stopped_with(&api, "2")
         .expect("discard after stop");
     assert!(!power.state.join("2/limits.json").exists());
+}
+
+/// Each legacy helper call of a test thread, and the answers its next calls get.
+type Legacy = (Vec<Vec<String>>, Vec<Result<String, String>>);
+
+thread_local! {
+    static LEGACY: std::cell::RefCell<Legacy> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+fn legacy_answers(answers: Vec<Result<String, String>>) {
+    LEGACY.with(|legacy| *legacy.borrow_mut() = (Vec::new(), answers.into_iter().rev().collect()));
+}
+
+fn legacy_calls() -> Vec<Vec<String>> {
+    LEGACY.with(|legacy| legacy.borrow().0.clone())
+}
+
+fn legacy_helper(argv: &[String]) -> Result<String, String> {
+    LEGACY.with(|legacy| {
+        let mut legacy = legacy.borrow_mut();
+        legacy.0.push(argv.to_vec());
+        legacy.1.pop().expect("an answer for each legacy call")
+    })
+}
+
+const LOADED: &str = "Failed to start transient service unit: Unit orbit-instance-power-2.service was already loaded or has a fragment file.";
+
+#[test]
+fn a_legacy_discard_runs_mains_fixed_helper_call_before_its_own_discard() {
+    let (_dir, mut power, api) = fixture();
+    power.command = legacy_helper;
+    power.sleep_with(&api, "2", "op1").expect("freeze");
+    api.instance.lock().expect("instance").status = "stopped".to_owned();
+    legacy_answers(vec![Ok(r#"{"outcome":"discarded","instance":2}"#.to_owned())]);
+    power.discard_stopped_legacy_with(&api, "2").expect("legacy discard");
+    let argv = "/usr/bin/timeout 60 /usr/bin/systemd-run --unit=orbit-instance-power-2 --wait --pipe --collect --quiet /usr/local/libexec/orbit-instance-power discard --instance 2";
+    assert_eq!(legacy_calls(), vec![argv.split(' ').map(str::to_owned).collect::<Vec<_>>()]);
+    assert!(!power.state.join("2/limits.json").exists() && !power.state.join("2/plan.json").exists());
+    // Without `legacy`, no helper runs.
+    legacy_answers(Vec::new());
+    power.discard_stopped_with(&api, "2").expect("discard");
+    assert_eq!(legacy_calls().len(), 0, "no helper call");
+}
+
+#[test]
+fn a_legacy_discard_starts_again_while_the_helper_unit_is_loaded_up_to_forty_times() {
+    let (_dir, mut power, api) = fixture();
+    power.command = legacy_helper;
+    api.instance.lock().expect("instance").status = "stopped".to_owned();
+    let mut answers = vec![Err(LOADED.to_owned()); 39];
+    answers.push(Ok(r#"{"outcome":"discarded"}"#.to_owned()));
+    legacy_answers(answers);
+    power.discard_stopped_legacy_with(&api, "2").expect("the 40th start answers");
+    assert_eq!(legacy_calls().len(), 40);
+
+    legacy_answers(vec![Err(LOADED.to_owned()); 40]);
+    let error = power.discard_stopped_legacy_with(&api, "2").expect_err("still loaded after 40 starts");
+    assert!(error.to_string().starts_with(DISCARD_FAILED), "{error}");
+    assert_eq!(legacy_calls().len(), 40, "no 41st start");
+}
+
+#[test]
+fn a_legacy_discard_refuses_any_other_answer_and_keeps_this_engines_state() {
+    let (_dir, mut power, api) = fixture();
+    power.command = legacy_helper;
+    power.sleep_with(&api, "2", "op1").expect("freeze");
+    // A frozen target refuses before the helper runs.
+    legacy_answers(Vec::new());
+    assert_eq!(power.discard_stopped_legacy_with(&api, "2").expect_err("frozen").to_string(), DISCARD_FAILED);
+    assert_eq!(legacy_calls().len(), 0, "no helper call");
+    api.instance.lock().expect("instance").status = "stopped".to_owned();
+    for answer in [Ok(r#"{"outcome":"busy"}"#.to_owned()), Ok("not json".to_owned()), Err("exit 1: helper failed".to_owned())] {
+        legacy_answers(vec![answer.clone()]);
+        let error = power.discard_stopped_legacy_with(&api, "2").expect_err("not discarded");
+        assert!(error.to_string().starts_with(DISCARD_FAILED), "{answer:?}: {error}");
+        assert_eq!(legacy_calls().len(), 1, "{answer:?}: another failure is not retried");
+        assert!(power.state.join("2/limits.json").exists(), "{answer:?}: the state stays");
+    }
 }
 
 #[test]

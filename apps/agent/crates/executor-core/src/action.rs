@@ -178,8 +178,9 @@ actions! {
     ConnProjectEnsure = "conn.project.ensure", Host, Node;
     /// Issue one session of a Conn Server, its token sealed to the Gateway (ADR 0271 N3). Its target is the Node.
     ConnSessionIssue = "conn.session.issue", Host, Node, issues_once;
-    /// Drop a stopped or replaced Instance's prepared state.
-    Discard = "discard", Power, Instance;
+    /// Drop a stopped or replaced Instance's prepared state; with `legacy`, the legacy power helper's state first. Fenced: it
+    /// runs inside a receipt-bound removal.
+    Discard = "discard", Power, Instance, fenced;
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;

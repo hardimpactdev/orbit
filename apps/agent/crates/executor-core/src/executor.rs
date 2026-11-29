@@ -956,6 +956,7 @@ mod tests {
         assert!(fenced(Action::AccountEnsure), "AccountEnsure is fenced");
         assert!(fenced(Action::CaTrustEnsure), "CaTrustEnsure is fenced");
         assert!(fenced(Action::ConfigApply), "ConfigApply is fenced");
+        assert!(fenced(Action::Discard), "Discard is fenced");
         assert!(fenced(Action::DockerContainerEnsure), "DockerContainerEnsure is fenced");
         assert!(fenced(Action::DockerContainerRestart), "DockerContainerRestart is fenced");
         assert!(fenced(Action::DotenvEnsure), "DotenvEnsure is fenced");
@@ -991,6 +992,67 @@ mod tests {
         assert!(reads(Action::HttpProbe), "HttpProbe reads only");
         assert!(reads(Action::IncusInstanceRead), "IncusInstanceRead reads only");
         assert!(reads(Action::InstanceWorkRead), "InstanceWorkRead reads only");
+    }
+
+    /// A signed `discard` of Instance 12, as a receipt-bound removal sends it: with `legacy: true`.
+    fn discard_order(nonce: &str, expiry: u64) -> VerifiedOrder {
+        let mut fields = payload();
+        fields["action"] = "discard".into();
+        fields["target"] = "12".into();
+        fields["operation"] = "42:discard".into();
+        fields["nonce"] = nonce.into();
+        fields["expires_ms"] = expiry.into();
+        fields["input"] = serde_json::json!({"legacy": true});
+        let keys = pinned(1);
+        let enabled = Enabled::parse("power").expect("valid");
+        let node = "7".parse().expect("id");
+        crate::order::check_with_target(&sign(1, &fields), &Checks { keys: &keys, enabled: &enabled, node: &node }, NOW, |action, target| {
+            action == Action::Discard && target.as_str() == "12"
+        })
+        .expect("valid discard")
+    }
+
+    #[test]
+    fn a_discard_that_expired_before_its_lock_runs_on_a_fresh_nonce_after_restart_and_repeats_after_a_lost_receipt() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let path = directory.path().join("journal");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+        let expired = discard_order(N1, NOW + 5000);
+        assert_eq!(executor.handle(&expired, expired.expires_ms()).expect("expires").outcome, Outcome::failed(ORDER_EXPIRED));
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "an expired discard never acts");
+        // The expiry settles nothing: a fresh nonce of the same step acts, before and after a restart.
+        drop(executor);
+        let (executor, recovered) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
+        assert_eq!(recovered, vec![]);
+        let fresh = executor.handle(&discard_order(N2, NOW + 5000), NOW).expect("fresh order acts");
+        assert!(!fresh.repeat && fresh.outcome == Outcome::Done);
+        // A resend after a lost receipt answers the stored result and never discards again, also after a restart.
+        let again = executor.handle(&discard_order(N3, NOW + 5000), NOW).expect("lost receipt");
+        assert!(again.repeat && again.outcome == Outcome::Done, "two sends, one execution");
+        drop(executor);
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
+        let stored = executor.handle(&discard_order("00000000000000000000000000000004", NOW + 5000), NOW).expect("stored result");
+        assert!(stored.repeat && stored.outcome == Outcome::Done);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_discard_answers_only_after_its_done_record_so_a_dropped_receipt_is_never_a_stored_result() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let path = directory.path().join("journal");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+        // The done record cannot be written: no answer goes back, and nothing settles the step.
+        executor.fail_done.store(true, Ordering::SeqCst);
+        assert_eq!(executor.handle(&discard_order(N1, NOW + 5000), NOW), Err(StateRefusal::JournalWrite));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        executor.fail_done.store(false, Ordering::SeqCst);
+        // A resend runs the discard again, which a discard allows, and its answer goes back after its done record.
+        let resend = executor.handle(&discard_order(N2, NOW + 5000), NOW).expect("resend");
+        assert!(!resend.repeat && resend.outcome == Outcome::Done);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(records(&path).iter().any(|record| matches!(record, Record::Done { nonce, .. } if nonce.to_string() == N2)));
     }
 
     #[test]
