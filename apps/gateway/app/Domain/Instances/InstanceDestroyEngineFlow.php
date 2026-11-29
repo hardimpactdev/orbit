@@ -22,7 +22,6 @@ use App\Models\Operation;
 use App\Models\Route;
 use App\Support\ValidatedData;
 use Closure;
-use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use LogicException;
 use Throwable;

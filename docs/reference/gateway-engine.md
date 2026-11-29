@@ -258,10 +258,10 @@ The lists are known only at run time, so their deletions are bound slots that `n
 
 Known differences from main:
 
-- `instance.removal_dataset_taken` no longer occurs. Incus 7.0.2 deletes an instance or a volume whose dataset is missing, so main's dataset repair is gone; a refused delete answers `instance.removal_incomplete`.
-- `error.detail` is diagnostic text. The primitives log their detail on the Node, so a failed step usually answers the fixed sentence with `stderr_recorded: false`. The code and the failed step are main's.
+- The removal never answers `instance.removal_dataset_taken`. Incus 7.0.2 deletes an instance or a volume whose dataset is missing, so the removal holds no dataset repair. A refused delete answers `instance.removal_incomplete`.
+- `error.detail` is diagnostic text. The primitives log their detail on the Node. A failed step usually answers the fixed sentence with `stderr_recorded: false`, and the code and the failed step are main's.
 - A rule under the Instance's prefix in a shape `ufw.ensure_rule` cannot address refuses the removal at `plan`, where main deleted it by its text.
-- In legacy mode, `discard` can store `instance.restore_readers_busy` after the helper already discarded its state. The step fails, and a retry discards again: the helper's discard and the executor's are both repeatable.
+- In legacy mode, `discard` can store `instance.restore_readers_busy` after the helper already discarded its state. That step fails. A retry discards again, because both discards are repeatable.
 - A cancel stops the removal at the next step boundary, after each published order's receipt.
 
 An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. While it is pending or sent, the engine fails it as `instance.removal_incomplete` at `Delete the container` before any receipt, deadline or retry settles or resends it (`Engine::retire`). The Instance stays removing, and the retry runs the composed steps, which find absent what the earlier order already removed.

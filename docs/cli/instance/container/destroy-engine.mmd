@@ -31,7 +31,7 @@ sequenceDiagram
     %%> - the saved identity is the signed contract: container and ACL `instance-42`, project `orbit-instances` or `orbit-instances-nested`, pool `orbit-instances`, mirror `/var/lib/orbit/instance-repositories/42.git`, firewall prefix `orbit:instance-42-`, the asleep marker, inner volume `inner-42` when present
     %%> - with a Route: the clone's Node has an active `app-dev` role and each DNS Node an active `vpn` role (route.destroy's production gate, checked again at the bind); each Node with a step reports the host primitives it runs (`file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read` for pools or leaves); never `dns.publish_records`, `route.publish_site`, `route.withdraw_site` or `instance.destroy`
     %%> - else `EngineUnsupported`, and the whole removal runs on Swamp before any write
-    Note over GW: Bind the steps, take the lock<br/>commit, publish the start
+    Note over GW: Bind steps, take the lock<br/>commit, publish the start
     %%> The Gateway binds every step (Node steps: resend 15 s) and the Instance's Operation lock in one transaction before it publishes the start
     %%> Cancel still works during order preparation, deadline scheduling and the Node consumer's setup; just before the first publish the Gateway checks cancel and records the first order's signed expiry under the same lock
     GW-->>CLI: 202 Accepted<br/>task #5132
@@ -68,13 +68,13 @@ sequenceDiagram
     %%> `detach-0`…`detach-3`: `incus.device.ensure` absent for each of the container's own custom-volume disks (`inner-pool`)
     EN->>N: Delete the clone<br/>incus.instance.ensure absent
     %%> `delete`: the container with its snapshots; `force` only for an ephemeral one; a refused delete is `instance.removal_incomplete` (no dataset repair: Incus 7.0.2 deletes with a missing dataset)
-    EN->>N: List and remove what it owned<br/>volume.list · rule.list · ensure absent
+    EN->>N: Remove what it owned<br/>volume.list · rule.list · absent
     %%> `volumes` (`incus.volume.list`) and `rules` (`ufw.rule.list`, prefix `orbit:instance-42-`), fresh reads; Gateway step `plan` refuses an `unaddressable` rule or a list longer than its slots
     %%> `acl` (`incus.acl.ensure` absent in `default`), `inner` and `spare-0`…`spare-3` (`incus.volume.ensure` absent `with_snapshots`: the inner volume, its builder and spares by main's names), `rule-0`…`rule-15` (`ufw.ensure_rule` absent, each listed rule as answered)
     %%> `relist` and Gateway step `verify`: the container's volume or an owned custom volume still listed refuses `instance.removal_incomplete`
-    EN->>N: Discard and remove its files<br/>discard · file.ensure absent
+    EN->>N: Discard, remove its files<br/>discard · file.ensure absent
     %%> `discard` with `legacy` on the Instance's target lock: the legacy helper's state, then the executor's; then `file-*` (`file.ensure` absent, `recursive`): mail folder, mirror, seed staging, task base scratch, hibernation asleep, cold, log and awake files, the emptied executor power folder
-    N-->>EN: One terminal receipt per step
+    N-->>EN: A terminal receipt each<br/>one per Node step
     %%> Every write is receipt-fenced: an order that expires before its target lock settles nothing; each receipt goes back after its `done` record
     opt a receipt is lost
       EN->>N: Resend the same step<br/>fresh nonce · same step ID
