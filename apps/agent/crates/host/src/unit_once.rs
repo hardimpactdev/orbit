@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::unit_parity::{self, Attempt, Parity};
 use crate::{invalid, parse, strings, Failure, System};
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -25,6 +26,10 @@ const MAX_UNIT: usize = 255;
 const MAX_BUDGET_MS: u64 = 300_000;
 /// The shortest: each `systemctl` call is bounded in whole seconds.
 const MIN_BUDGET_MS: u64 = 1_000;
+/// The fields a restart takes only with `parity: true`.
+const PARITY_FIELDS: [&str; 6] = ["parity", "enabled", "expect_invocation", "call_ms", "polls", "poll_ms"];
+/// The fields the positional form of a restart takes: `unit`, `template` and `budget_ms`.
+const POSITIONAL: usize = 3;
 /// How often a restarting unit is read again.
 const INTERVAL: Duration = Duration::from_millis(250);
 
@@ -35,8 +40,40 @@ struct RestartInput {
     /// Admits a template instance such as `worker@1.service`.
     #[serde(default)]
     template: bool,
-    /// How long the restart and the read-back of the new run may take, from the order's start.
+    /// How long the restart and the read-back of the new run may take, from the order's start. With `parity`, how long each
+    /// read and the boot policy's call may take.
     budget_ms: u64,
+    /// The process family's unit restart, call for call ([`crate::unit_parity`]); each field below comes with it.
+    #[serde(default)]
+    parity: bool,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    expect_invocation: Option<String>,
+    #[serde(default)]
+    call_ms: Option<u64>,
+    #[serde(default)]
+    polls: Option<u32>,
+    #[serde(default)]
+    poll_ms: Option<u64>,
+}
+
+impl RestartInput {
+    /// The parity fields: all of them with `parity`, none without.
+    fn parity(&self) -> Result<Option<Parity>, Failure> {
+        match (self.parity, self.enabled, &self.expect_invocation, self.call_ms, self.polls, self.poll_ms) {
+            (false, None, None, None, None, None) => Ok(None),
+            (true, Some(enabled), Some(expect_invocation), Some(call_ms), Some(polls), Some(poll_ms)) => {
+                let parity = Parity { enabled, expect_invocation: expect_invocation.clone(), call_ms, polls, poll_ms };
+                if unit_parity::admitted(&parity) {
+                    Ok(Some(parity))
+                } else {
+                    Err(invalid("parity"))
+                }
+            }
+            _ => Err(invalid("parity")),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +209,11 @@ enum Names {
     Templates,
 }
 
+/// Whether `name` is a plain unit name: no template instance.
+pub(crate) fn plain(name: &str) -> bool {
+    PLAIN.is_match(name) && name.len() <= MAX_UNIT && !name.starts_with(['-', '.'])
+}
+
 /// The unit, checked, and the order's absolute deadline.
 fn unit<'a, S: System>(system: &'a S, name: &'a str, names: Names, budget_ms: u64) -> Result<Unit<'a, S>, Failure> {
     let deadline = system.now() + Duration::from_millis(budget_ms);
@@ -184,16 +226,27 @@ fn unit<'a, S: System>(system: &'a S, name: &'a str, names: Names, budget_ms: u6
 
 /// Restarts the unit once and reads back a new run: `active`, with an `InvocationID` other than the one before, or a later
 /// `ActiveEnterTimestampMonotonic` when either run has none. Answers `{"state": "restarted", "invocation_id",
-/// "active_enter_timestamp_monotonic"}`.
+/// "active_enter_timestamp_monotonic"}`. With `parity`, [`unit_parity::restart`] instead, which journals its `note` before it
+/// restarts and reads an earlier execution's note from `attempt`; without it neither is used.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for a unit name or budget outside the admitted shape, `unit.not_loaded` for a unit systemd has not
-/// loaded, `unit.restart_failed` for a failed read or restart or a new run that failed, and `unit.restart_timeout` when no
-/// new active run shows within the budget, a read answers only after it, or the budget ends before the restart call answers.
-pub fn unit_restart(system: &impl System, input: &serde_json::Value) -> Result<String, Failure> {
+/// `host.input_invalid` for a unit name or budget outside the admitted shape, or a parity field without `parity` or outside
+/// its shape; `unit.not_loaded` for a unit systemd has not loaded, `unit.restart_failed` for a failed read or restart or a new
+/// run that failed, and `unit.restart_timeout` when no new active run shows within the budget, a read answers only after it,
+/// or the budget ends before the restart call answers. A parity order answers the codes of [`unit_parity::restart`].
+pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: Attempt<'_>, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Result<String, Failure> {
+    // Without `parity: true` an order takes only the fields it took before: a parity field, `null` and `parity: false`
+    // included, is refused as an unknown field was, and the positional form keeps its three fields.
+    let parity = input.get("parity") == Some(&serde_json::Value::Bool(true));
+    if (!parity && PARITY_FIELDS.iter().any(|field| input.get(field).is_some())) || input.as_array().is_some_and(|fields| fields.len() > POSITIONAL) {
+        return Err(invalid("parity"));
+    }
     let input: RestartInput = parse(input)?;
     let unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms)?;
+    if let Some(parity) = input.parity()? {
+        return unit_parity::restart(system, &input.unit, input.budget_ms, &parity, attempt, note);
+    }
     let failed = |detail: String| Failure::new("unit.restart_failed", detail);
     let call = |call: Call| call.into_failure("unit.restart_failed", "unit.restart_timeout", &input.unit);
     let before = unit.loaded("unit.restart_failed", "unit.restart_timeout")?;

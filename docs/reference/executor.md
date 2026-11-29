@@ -156,7 +156,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped | Built | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
-| `systemd.unit.restart` | One run of one unit, restarted at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
+| `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
+| `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
 | `ufw.ensure_rule` | One ufw rule, port or route | Built for port rules; route rules planned | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
@@ -245,7 +246,8 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner` and `walk` `{special_files}` (`mask`, `owner` and `walk` need feature `posix.acl.tree_options`) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state` | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
-| `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`) |
+| `systemd.unit.read` | Plain `unit`, and `budget_ms` from 1 s to 300 s for each call | Reads the unit and changes nothing; answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`output`) |
+| `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; with `"parity": true` also `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks` | Reads the URL with `curl` until an answer meets the expectation, within the budget. Reads only, outside the journal. |
@@ -588,6 +590,43 @@ A signal answers `{"state": "delivered", "signal", "main_pid"}` once systemd has
 Both fail `unit.not_loaded` when the `LoadState` is not `loaded`, before they act, and their read fails `unit.restart_failed` or `unit.signal_failed`.
 
 They meet the [five conditions](#what-a-primitive-may-be). Each acts on one run of one unit and holds no Orbit name. The Gateway sends every name, signal and budget. A restart or signal has no desired state, so it is bound to its order. The input is typed, and `systemctl` and its verbs are fixed in Rust. An executor reports both in its actions from agent 0.42.0. They replace `process.read_instance` and `process.restart` for units and the reload of `instance.names` when those rewrites land; no flow sends them yet.
+
+#### systemd.unit.read and restart parity
+
+`systemd.unit.read` and `systemd.unit.restart` with `"parity": true` keep the unit branch of `process.read_instance` and `process.restart` call for call. Each call is `systemctl <args> -- <unit>` in the executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans the order. Only `timeout`'s exit (124 or 137) marks a call as outlasting its limit. `unit` is a plain unit name, as above, for the read; the restart keeps its own rule for `template`.
+
+`systemd.unit.read` reads the unit with `systemctl show --property=LoadState --property=ActiveState --property=SubState --property=UnitFileState --property=NextElapseUSecRealtime`, then its run with `systemctl show --property=InvocationID --value`, each within `budget_ms`. It answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}`; the invocation is `""` while the unit runs none. A failed `show`, or one that leaves out `LoadState`, `ActiveState`, `SubState` or `UnitFileState`, fails `unit.read_failed`; a unit whose `LoadState` is not `loaded` fails `unit.missing`. It is read-only: it runs outside the journal and the target lock, and a repeat is a fresh read. The Node admits it through its actions list, so it needs no feature.
+
+A parity restart takes, besides `unit` and `budget_ms` (the limit of each read and of the boot policy's call):
+
+| Field | Meaning |
+| --- | --- |
+| `enabled` | The boot policy: `true` for `enabled`, `false` for `disabled` |
+| `expect_invocation` | The run `systemd.unit.read` pinned: its `invocation_id`, any string, compared verbatim; `""` allowed |
+| `call_ms` | The limit of the blocking `systemctl restart`, 1 s to 300 s |
+| `polls`, `poll_ms` | At most `polls` reads in the settle, `poll_ms` apart; `polls` ≥ 1, `poll_ms` ≥ 1, and (`polls` − 1) × `poll_ms` at most 300 s |
+
+Each is required with `parity` and refused without it: a parity field, `parity: false` and an explicit `null` fail `host.input_invalid`, as an unknown field did, and the positional form keeps its three fields. Without `parity` every input answers as above.
+
+Its phases, each with its own code:
+
+| # | Call | Failure |
+| --- | --- | --- |
+| 1 | The `show` of the read | `unit.apply_failed`; not `loaded`: `unit.missing` |
+| 2 | `systemctl enable` or `disable`, only when `UnitFileState` is not exactly `enabled` or `disabled` as asked | `unit.boot_failed` |
+| 3 | The `show` and the `InvocationID` read of the run | `unit.apply_failed` |
+| 4 | With an earlier execution's note: `recovered`, nothing sent. Else, a run other than `expect_invocation`: `already`, nothing sent | |
+| 5 | The note `{"unit", "invocation_id"}`, journaled and synced | `unit.apply_failed` |
+| 6 | Blocking `systemctl restart` within `call_ms`; a failed job exits non-zero | `unit.apply_failed` |
+| 7 | The settle: the `show` and the `InvocationID` read, at most `polls` times, `poll_ms` apart, while no new run shows or the new run is `activating`, `reloading` or `deactivating` | `unit.read_failed` |
+| 8 | No new run: `unit.restart_unverified`, or `unit.restart_unresolved` after a note | |
+| 9 | A new run not ready | `unit.state_mismatch` |
+
+A new run has a non-empty `InvocationID` other than `expect_invocation`; an empty one is no run yet, and the settle waits for one. It is ready when it is `loaded`, `active` and at the exact `UnitFileState` asked. It answers `{"invocation_id", "restarted"}`, `restarted` being `now`, `already` or `recovered`.
+
+A parity order is once per order (`Action::replay`), as `docker.container.restart` is, instead of at most once. Its open record and its note are synced before it acts, and a result whose `done` record failed stays in memory. Start-up recovery runs an open parity order again: with its note it never restarts and waits for the new run, `recovered` or `unit.restart_unresolved`; without one, it never reached the restart and runs as a fresh order. An executor that runs this reports the `systemd.unit.restart_parity` feature, so the Gateway sends `parity` only to a Node that names it.
+
+The read and the parity mode meet the [five conditions](#what-a-primitive-may-be). Each acts on one unit and holds no Orbit name: the Gateway sends the unit, its boot policy, the pinned run and every limit. The input is typed, the new run is read back, and the `systemctl` verbs are fixed in Rust.
 
 `config.apply` takes the lock the input names, for example `/etc/caddy/.orbit-publish.lock` or `/run/lock/orbit-dnsmasq.lock`, so it shares the lock with Swamp's writers of the same files. Under it, each live file must hold its `from_sha256` or already the desired bytes, or be absent when the input names no digest. Otherwise it refuses `owned_revision_conflict` before any write. It writes the changed files, runs each validator, and reloads or restarts each unit on every run. A validator comes from a fixed list, and Rust builds its command:
 

@@ -71,6 +71,7 @@ final readonly class ExecutorOrderSigner
         'schedule.ensure_timer',
         'sleep',
         'systemd.unit.ensure',
+        'systemd.unit.read',
         'systemd.unit.restart',
         'systemd.unit.signal',
         'tls.ensure_csr',

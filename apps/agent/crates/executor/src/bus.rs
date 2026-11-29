@@ -258,6 +258,11 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
         features.extend(["systemd.unit.strict", "systemd.unit.strict_parity"]);
     }
+    // `systemd.unit.restart` takes `parity` and its fields `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms`: the
+    // unit branch of `process.restart`, once per order with its journaled note.
+    if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitRestart) {
+        features.push("systemd.unit.restart_parity");
+    }
     // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitWorktreeRead) {
         features.push("git.worktree.renames");
@@ -620,9 +625,14 @@ mod tests {
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
         };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity"]));
+        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
         assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity"]));
+        // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
+        assert_eq!(
+            capability_report(&settings("host\ngit"))["features"],
+            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+        );
     }
 
     #[test]
