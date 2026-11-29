@@ -39,6 +39,8 @@ WORK_WATCH_SECONDS = 900
 WORK_REPLY_GRACE = 0.3
 # The signed read's request budget, ContainerWorkspaceRead::RequestSeconds, and a margin for HTTP.
 WORK_REQUEST_MS = 4000 + 600
+# Lost commits the composed read's held step lists page by page: main hands the default at most 5,000.
+WORK_PAGED = 4990
 
 
 class ProofFailure(Exception):
@@ -942,24 +944,31 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
 
         def read(target):
             started = int(time.time() * 1000)
-            code, answer, error = self.conn('GET', f'instances/{target}/work')
+            code, answer, error, wall = self.conn('GET', f'instances/{target}/work')
             ended = int(time.time() * 1000)
             require(code == 200 and answer['instance_id'] == target, f'work read of {target}: HTTP {code} {error.get("code")}')
             time.sleep(WORK_REPLY_GRACE)
             with self.bus_lock:
                 orders = [event for event in self.bus if event['event'] == 'order' and event['target'] in targets and started <= event['at_ms'] <= ended]
-            return {key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')}, sorted({order['action'] for order in orders}), len(orders)
+            return ({key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')}, sorted({order['action'] for order in orders}),
+                    len(orders), wall)
 
-        self.set_composed(True)
-        neighbour, _actions, _count = read(other)
+        def healthy(label):
+            # A sibling that reads unknown proves nothing: it must read clean or dirty, and the same, before and after each state.
+            self.set_composed(True)
+            answer, _actions, _count, _wall = read(other)
+            require(answer['state'] in ('clean', 'dirty') and answer['reason'] is None, f'{label}: the sibling read {answer["state"]}/{answer["reason"]}')
+            return answer
+
+        neighbour = healthy('before')
         rows = []
 
         def compare(label, expect):
             row = {'state': label}
             for via in ('composed', 'work_read'):
                 self.set_composed(via == 'composed')
-                answer, actions, count = read(instance)
-                row[via] = {'answer': answer, 'actions': actions, 'orders': count}
+                answer, actions, count, wall = read(instance)
+                row[via] = {'answer': answer, 'actions': actions, 'orders': count, 'wall_ms': wall}
             composed, old = row['composed'], row['work_read']
             if composed['answer'] != old['answer']:
                 self.record('work-read-composed-disagreement', row)
@@ -968,9 +977,10 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             require(composed['actions'] and set(composed['actions']) <= set(self.COMPOSED),
                     f'{label}: the composed read sent {composed["actions"]}, not only catalogue reads')
             require(old['actions'] == ['instance.work_read'], f'{label}: the old read sent {old["actions"]}')
-            require(old['answer']['state'] == expect, f'{label}: read {old["answer"]["state"]}/{old["answer"]["reason"]}, expected {expect}')
-            self.set_composed(True)
-            again, _actions, _count = read(other)
+            require(old['answer']['state'] == expect and old['answer']['reason'] is None,
+                    f'{label}: read {old["answer"]["state"]}/{old["answer"]["reason"]}, expected {expect}')
+            require(composed['wall_ms'] < WORK_REQUEST_MS, f'{label}: the composed read took {composed["wall_ms"]} ms')
+            again = healthy(label)
             require(again == neighbour, f'{label}: the sibling read changed ({neighbour} -> {again})')
             rows.append(row)
             return old['answer']
@@ -990,6 +1000,17 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         lossy = compare('names that are not UTF-8', 'dirty')
         require(lossy['head'] == 'orbit-proof-\ufffd' and 'orbit-proof-\ufffd.txt' in lossy['untracked']['names'],
                 f'names that are not UTF-8 read as head {lossy["head"]}, untracked {lossy["untracked"]["names"]}')
+
+        # The held step pages: with no recorded baseline the copy reads against the default now, and main hands the default its
+        # lost commits, here WORK_PAGED of them, which the composed read lists page by page on the real Node inside the 4 s.
+        self.db(f'UPDATE instance_runtimes SET workspace_baseline = NULL, workspace_baseline_at = NULL WHERE instance_id = {instance}')
+        self.workspace(instance, 'git checkout --quiet -b orbit-proof-bulk; head=$(git rev-parse HEAD); i=1; '
+                                 f'while [ $i -le {WORK_PAGED} ]; do printf "commit refs/heads/orbit-proof-bulk\\ncommitter proof <proof@invalid> %d +0000\\ndata 5\\nbulk\\n" $((1700000000 + i));'
+                                 ' [ $i -eq 1 ] && printf "from %s\\n" "$head"; printf "\\n"; i=$((i + 1)); done | git fast-import --quiet; git reset --quiet --hard')
+        paged = compare('5,000 lost commits paged', 'dirty')
+        pages = rows[-1]['composed']['orders']
+        require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and pages >= 6,
+                f'the paged held step read {paged["baseline"]} with {paged["unpushed"]} commits in {pages} orders')
         self.stop_watch()
         self.record('work-read-composed', {'instance': instance, 'sibling': other, 'sibling_answer': neighbour, 'states': rows})
 

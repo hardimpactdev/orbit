@@ -76,8 +76,9 @@ cases:
     summary: >-
       Read one disposable clone's unsaved work through Conn's GET .../work by the composed read (catalogue reads only) and by the
       predating instance.work_read, switched by the Node's report: clean, behind main, with local work (commit, stash, tracked
-      edit, untracked file) and with names that are not UTF-8. Both answer alike, the bus shows only catalogue reads for the composed
-      read, and a sibling clone reads as before.
+      edit, untracked file), with names that are not UTF-8, and without a baseline over 4,990 lost commits that the held step pages
+      on the real Node inside the 4 s. Both answer alike and never unknown, the bus shows only catalogue reads for the composed
+      read, and a sibling clone reads clean or dirty, the same, before and after every state.
     exclusive: true
     fails_on_base: true
     timeout: 900
