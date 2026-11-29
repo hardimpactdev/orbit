@@ -242,6 +242,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::InstanceT3) {
         features.extend(["instance.t3_pairing", "instance.fetch_seed"]);
     }
+    // `discard` is fenced, and takes `legacy: true`: the legacy power helper's discard runs first.
+    if settings.enabled.allows(orbit_executor_core::action::Action::Discard) {
+        features.extend(["discard.fenced", "discard.legacy"]);
+    }
     // `tls.ensure_csr` takes its folder's owner and modes and the request's subject from the Gateway (ADR 0271 N3).
     if settings.enabled.allows(orbit_executor_core::action::Action::TlsEnsureCsr) {
         features.push("tls.csr_input");
@@ -645,7 +649,7 @@ mod tests {
             node: "7".parse().expect("node"),
         };
         assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay"]));
-        assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
+        assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!(["discard.fenced", "discard.legacy"]));
         assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity", "docker.container.restart_parity", "docker.container.read_replay"]));
         // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
         assert_eq!(
@@ -694,6 +698,8 @@ mod tests {
             serde_json::json!([
                 "instance.t3_pairing",
                 "instance.fetch_seed",
+                "discard.fenced",
+                "discard.legacy",
                 "tls.csr_input",
                 "posix.acl.tree",
                 "posix.acl.tree_options",

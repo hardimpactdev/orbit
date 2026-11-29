@@ -133,7 +133,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.session.issue` | One session of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
-| `discard` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
+| `discard` | The frozen state of one container; fenced (feature `discard.fenced`); with `legacy` (feature `discard.legacy`) the legacy power helper's state too | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | The power helper call and the state removal of `instance.destroy` |
 | `docker.container.ensure` | One existing Docker container: running, stopped or absent | Built; [its contract](#the-docker-family) | The container branches of the process family |
 | `docker.container.read` | The run, status and image of one Docker container, read only; with `replay` (feature `docker.container.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#the-docker-family) | The container branch of `process.read_instance` |
 | `docker.container.restart` | One run of one Docker container, restarted at most once per order | Built; [its contract](#the-docker-family) | The container branches of the process family |
@@ -1185,7 +1185,7 @@ At startup, the executor creates the `journal.accepts` marker, marks any `seen`-
 
 An `open`-without-`done` `conn.session.issue` or `conn.pairing.issue` is never replayed: it may have made its item. Recovery records `conn.issue_outcome_unknown` for it instead ([The Conn Server primitives](#the-conn-server-primitives)).
 
-For the fenced actions (`instance.destroy`, `instance.fetch_branch`, the fenced steps of `tasks.sync`, and the Route update's steps), an order that expires before taking the target lock never settles the step, and a result goes back only after its `done` record is durable. A terminal receipt is sent only after the executor appends its `done` record. It retains a terminal refusal, such as `instance.removal_dataset_taken`, just like a successful removal. After a lost receipt, a fresh order for the same step returns that stored result without repeating the deletion, as long as the order expires within the [journal's replay window](/reference/gateway-engine#instancedestroy).
+For the fenced actions (`instance.destroy`, `discard`, `instance.fetch_branch`, the fenced steps of `tasks.sync`, and the Route update's steps), an order that expires before taking the target lock never settles the step, and a result goes back only after its `done` record is durable. A terminal receipt is sent only after the executor appends its `done` record. It retains a terminal refusal, such as `instance.removal_dataset_taken`, just like a successful removal. After a lost receipt, a fresh order for the same step returns that stored result without repeating the deletion, as long as the order expires within the [journal's replay window](/reference/gateway-engine#instancedestroy).
 
 ### Repeated receipts of a copy sync
 
@@ -1249,6 +1249,10 @@ Nested proof runs (`swamp/proof/node/converge.cases.yaml`) generate a throwaway 
 Signed `sleep` saves every non-`max` `memory.swap.max` limit in the container cgroup subtree and freezes via the Incus local API. It scans readable present and swapped pages (excluding kernel guard markers with bit 58) and atomically fsyncs the restore plan under `/var/lib/orbit/executor/power`. It then reclaims memory (waiting up to 2 seconds under the 32 MiB residual policy) and writes the asleep marker last.
 
 `discard` removes the saved plan and limits record after a stop or fresh boot. Containers frozen by the kernel while Incus reports them running refuse with `instance.container_frozen_unmanaged`.
+
+`discard` refuses `instance.power_discard_failed` unless Incus reports the container stopped or absent. It is fenced, as a receipt-bound removal needs: an order that expires before the Instance's target lock settles nothing, and its answer goes back only after its `done` record. An executor reports `discard.fenced` from the release that fences it.
+
+With `"legacy": true` (feature `discard.legacy`), `discard` first runs main's fixed call of the legacy Python helper, as `instance.destroy` does: `timeout 60 systemd-run --unit=orbit-instance-power-<id> --wait --pipe --collect --quiet /usr/local/libexec/orbit-instance-power discard --instance <id>`. The helper's own unit serializes the call with a helper still at work. While that unit is loaded, the call starts again every 250 ms, 40 starts at most. The helper must answer `{"outcome": "discarded"}`. Any other answer or failure refuses `instance.power_discard_failed` before this engine's state changes, and the executor logs the redacted error. The id is the order's target, a checked number. The order supplies nothing else, so the call stays inside the power family's [named exception](#primitives-that-span-more-than-one-file-or-call). An order without `legacy`, or with `false`, runs no helper, as before the feature; any other value refuses `instance.power_discard_failed`. `discard` keeps the folder `/var/lib/orbit/executor/power/<id>` itself; a removal flow removes it with `file.ensure`.
 
 ## Rust wake
 

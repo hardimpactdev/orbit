@@ -210,15 +210,27 @@ impl Families {
         }
     }
 
-    /// Drops a stopped or replaced container's prepared state.
+    /// Drops a stopped or replaced container's prepared state. With `legacy: true` (feature `discard.legacy`) it runs the
+    /// legacy power helper's discard first; an order without it, as every order before the feature, does not.
     fn discard(&self, order: &VerifiedOrder) -> Outcome {
-        match self.0.discard_stopped(order.target().as_str()) {
+        let Some(legacy) = discard_legacy(order.input()) else {
+            return Outcome::failed(orbit_executor_power::DISCARD_FAILED);
+        };
+        let discarded = if legacy { self.0.discard_stopped_legacy(order.target().as_str()) } else { self.0.discard_stopped(order.target().as_str()) };
+        match discarded {
             Ok(()) => Outcome::Done,
-            Err(error) => Outcome::failed(if error.to_string() == orbit_executor_power::READERS_BUSY {
-                orbit_executor_power::READERS_BUSY
-            } else {
-                "instance.power_discard_failed"
-            }),
+            Err(error) if error.to_string() == orbit_executor_power::READERS_BUSY => Outcome::failed(orbit_executor_power::READERS_BUSY),
+            Err(error) => {
+                if legacy {
+                    log(&format!(
+                        "{} {} failed: {}",
+                        order.action(),
+                        order.operation(),
+                        orbit_agent_contract::redact::redact_text(&error.to_string())
+                    ));
+                }
+                Outcome::failed(orbit_executor_power::DISCARD_FAILED)
+            }
         }
     }
 
@@ -243,6 +255,15 @@ impl Families {
                 )
             }
         }
+    }
+}
+
+/// The discard input's `legacy`: absent is `false`, as in every order before the feature; a value other than a boolean is none.
+fn discard_legacy(input: &serde_json::Value) -> Option<bool> {
+    match input.get("legacy") {
+        None => Some(false),
+        Some(serde_json::Value::Bool(legacy)) => Some(*legacy),
+        Some(_) => None,
     }
 }
 
@@ -645,6 +666,18 @@ fn instance<T>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_discard_runs_the_legacy_helper_only_for_legacy_true_and_refuses_another_value() {
+        // Every order before the feature: no input slot, an empty map or the empty list the Gateway's PHP encodes.
+        for input in [serde_json::json!({}), serde_json::json!([]), serde_json::Value::Null, serde_json::json!({"legacy": false})] {
+            assert_eq!(discard_legacy(&input), Some(false), "{input}");
+        }
+        assert_eq!(discard_legacy(&serde_json::json!({"legacy": true})), Some(true));
+        for input in [serde_json::json!({"legacy": "true"}), serde_json::json!({"legacy": 1}), serde_json::json!({"legacy": null})] {
+            assert_eq!(discard_legacy(&input), None, "{input}");
+        }
+    }
 
     #[test]
     fn an_output_over_the_reply_bound_is_refused_whole_never_cut() {
