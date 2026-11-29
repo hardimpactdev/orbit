@@ -246,9 +246,9 @@ class Release:
             prep = self.ctl["instance"](self.prep)
             if prep:
                 self.ctl["owned"](prep, {"target": self.owner, "role": "prepare"})
-            prepared = self.ctl["memory_use"](prep) if prep else (0, 0, 0)
+            prepared = self.memory(prep) if prep else (0, 0, 0)
             if live:
-                served = self.ctl["memory_use"](self.identity(live))
+                served = self.memory(self.identity(live))
             elif plan.get("legacy"):
                 size = 0
                 for name in plan["legacy"]["units"]:
@@ -295,6 +295,12 @@ class Release:
             # These watermarks belong to the Node only once.
             save(filename, {"operation_id": self.operation, "ram": needed["ram"] - 1024**3,
                             "swap": needed["swap"], "pool": disk, "copy": copy})
+
+    def memory(self, record):
+        try:
+            return self.ctl["memory_use"](record)
+        except ValueError as error:
+            raise Refusal(f"deployment.node_capacity: {error}") from error
 
     def legacy_usage(self, legacy, paths):
         usage = run(["runuser", "-u", "orbit-app-" + str(legacy["project_id"]), "--", "du", "-scxb", "--", *paths]).stdout
