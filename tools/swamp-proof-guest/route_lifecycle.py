@@ -737,7 +737,7 @@ print("\\n".join(sorted(names)))'''
         """A clone that owns one private development Route: its withdrawal, then the signed container removal, on one engine.
         With `boundary`, the withdrawal's receipt is dropped, so the run stops between the withdrawal on the Node and the
         container removal: the fixture reads the live state there, while the clone still exists."""
-        require(fault in (None, 'boundary') and (fault is None or via == 'engine'), 'invalid clone destroy case')
+        require(fault in (None, 'boundary', 'report') and (fault is None or via == 'engine'), 'invalid clone destroy case')
         instance, domain, scope = self.clones[name]['instance'], self.routes_made[route]['domain'], self.routes_made[route]['scope']
         sibling_before = self.healthy(sibling)
         self.set_capability(via == 'engine')
@@ -752,6 +752,8 @@ print("\\n".join(sorted(names)))'''
         boundary = None
         if fault == 'boundary':
             admitted, boundary = self.withdrawal_boundary(instance, name, domain, scope, sibling)
+        elif fault == 'report':
+            admitted, boundary = self.unreadable_report(instance, name)
         elif via == 'engine':
             admitted = self.cli_destroy(['instance:destroy', str(instance), '--yes', '--force'], 'instance.destroy', instance)
         else:
@@ -761,6 +763,11 @@ print("\\n".join(sorted(names)))'''
         terminal = self.terminal(operation, seconds=300)
         elapsed = round((time.monotonic() - started) * 1000)
         cli = self.cli_end(operation) if via == 'engine' and fault is None else None
+        if fault == 'report':
+            # The guard ran while the Node had no report, waited for the one its executor wrote on connecting, and read the live bytes.
+            guard = next(row for row in self.steps(operation) if row['name'] == f'guard-{self.node_id}')
+            boundary['guard_ms'] = guard['done_ms'] - guard['first_sent_ms']
+            require(guard['status'] == 'done' and boundary['guard_ms'] >= 500, f'Destroy {operation} did not wait at its guard for the report: {guard}')
         summary = self.operation(operation, via)
         removal = self.removal(operation)
         after = {'route': self.state(domain, scope), 'resources': self.resources(instance)}
@@ -808,6 +815,31 @@ print("\\n".join(sorted(names)))'''
             require(not summary['steps'], f'Swamp destroy {operation} ran engine steps')
         self.clones[name]['destroy_result'] = result
         self.record(name + '-route-clone-destroy', result)
+
+    def unreadable_report(self, instance, name):
+        """The guard runs while the Route Node has no executor report, as instance:destroy 2243's guard read none (Op 38284): the
+        engine's receipt consumer stops once the DNS write is published, the report is purged, the consumer starts, and the
+        executor restarts 2 s later, so it writes its report again on connecting while the guard waits."""
+        admitted = self.admitted('DELETE', f'instances/{instance}', {'force': True}, name + '-destroy')
+        operation = int(admitted['id'])
+        guard = f'guard-{self.node_id}'
+
+        def published():
+            rows = [row for row in self.steps(operation) if row['name'] == 'dns-0']
+            return rows[0] if rows and rows[0]['first_sent_ms'] else None
+
+        wait_for(published, f'Destroy {operation} did not publish its DNS write', 90, interval=0.1)
+        self.systemctl('gateway', 'stop', 'orbit-gateway-engine.service')
+        try:
+            steps = {row['name']: row['status'] for row in self.steps(operation)}
+            require(steps.get(guard) == 'pending', f'Destroy {operation} reached its guard before the engine stopped: {steps}')
+            self.helper('purge-report', self.node_id)
+            require(self.helper('report', self.node_id) is None, f'Node {self.node_id} still has an executor report')
+        finally:
+            self.systemctl('gateway', 'start', 'orbit-gateway-engine.service')
+        time.sleep(2)
+        self.systemctl(self.node, 'restart', EXECUTOR_UNIT)
+        return admitted, {'purged': True, 'report_after': self.helper('report', self.node_id)}
 
     def withdrawal_boundary(self, instance, name, domain, scope, sibling):
         """The Caddyfile write waits on the held publication lock until the engine's receipt consumer is stopped; then it runs and

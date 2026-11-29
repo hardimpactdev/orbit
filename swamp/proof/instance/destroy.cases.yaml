@@ -66,6 +66,22 @@ cases:
       - route_clone_destroy: {name: owner, via: engine, sibling: merged, route: owned, kept: merged}
     expect:
       - clone_cleanup: {}
+  - id: route-withdrawal-report-unreadable
+    batch: fresh-fleet
+    covers: ["path:admitted", "path:route-withdrawal", "path:succeeded"]
+    summary: Destroy a Route-owning clone on the engine whose guard runs while the Route Node has no executor report (instance:destroy 2243, Op 38284 refused `owned_revision_conflict` at `guard-9` in 15 ms, when the engine's read of the report failed and counted as a Node without `file.read_content`). The Caddyfile is no Gateway render, as in `route-withdrawal-after-swamp-merge`, so only the content read can withdraw it. Once the DNS write is published, `orbit-gateway-engine` stops, the Node's report is purged from KV `NODES`, the engine starts and the Node's executor restarts 2 s later, writing its report again on connecting. The guard waits for that report (at least 500 ms), reads the live bytes and the destroy succeeds; the merged Route's blocks keep their sha256 and its site answers throughout.
+    exclusive: true
+    fails_on_base: true
+    timeout: 1200
+    setup:
+      - route_fixture: {repository: "https://github.com/laravel/react-starter-kit.git", branch: main, project_type: laravel-app, root: public}
+    act:
+      - clone_create: {name: owner, via: engine}
+      - route_create: {name: owned, clone: owner, web_root: public}
+      - route_swamp_merge: {name: merged}
+      - route_clone_destroy: {name: owner, via: engine, sibling: merged, route: owned, kept: merged, fault: report}
+    expect:
+      - clone_cleanup: {}
   - id: work-read-before-remove
     batch: fresh-fleet
     covers: ["path:admitted"]

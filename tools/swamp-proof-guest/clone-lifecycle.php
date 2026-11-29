@@ -157,6 +157,12 @@ if ($mode === 'configuration') {
         'branch' => $argv[6], 'starting_commit' => $argv[7], 'status' => 'active', 'provisioning_step' => 'active',
         'development_projection_pending' => false, 'source_is_laravel' => false])->save();
     $result = ['instance' => $instance->id];
+} elseif ($mode === 'purge-report' && count($argv) === 3 && ctype_digit($argv[2])) {
+    // The Node's executor report goes from KV NODES, as when none under five minutes old is there; its executor writes it again
+    // when it connects and every minute after.
+    $result = $request('$JS.API.STREAM.PURGE.KV_NODES', ['filter' => '$KV.NODES.n'.$argv[2]]);
+} elseif ($mode === 'report' && count($argv) === 3 && ctype_digit($argv[2])) {
+    $result = $app->make(EngineBus::class)->features((int) $argv[2], hrtime(true) / 1e9 + 2.0);
 } else {
     throw new RuntimeException('Unknown clone proof guest action.');
 }
