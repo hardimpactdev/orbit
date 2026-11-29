@@ -27,8 +27,10 @@ class ProcessLane(CloneLane):
     FAMILY, PRESENT, ABSENT = 'host\nprocess\ndocker', 'systemd.unit.ensure', 'schedule.ensure_timer'
     ALSO = ('process.ensure_state', 'docker.container.ensure')
     UNIT_ACTION, CONTAINER_ACTION = 'systemd.unit.ensure', 'docker.container.ensure'
-    # The parity input a container's start or stop needs: without it the whole Operation would go to Swamp.
-    FEATURES = ('docker.container.parity',)
+    # The inputs a family's acts in these lanes need, by the family line that enables them: a container's start or stop needs the
+    # docker family's parity input, without which the whole Operation would go to Swamp. A lane that enables no docker family,
+    # such as the restart and production lanes, needs none of them.
+    FAMILY_FEATURES = {'docker': ('docker.container.parity',)}
 
     def __init__(self, run, fleet_contract):
         super().__init__(run, fleet_contract)
@@ -77,10 +79,15 @@ print(json.dumps(found))'''
         return {'parity': True, 'name': self.processes[name]['unit'], 'state': 'running' if verb == 'start' else 'stopped', 'image': IMAGE,
                 'timeout_seconds': 20}
 
+    def features(self):
+        """The inputs the executor must report while this lane's families are on."""
+        return tuple(feature for family in self.FAMILY.split('\n') for feature in self.FAMILY_FEATURES.get(family, ()))
+
     def set_capability(self, enabled):
         live = super().set_capability(enabled)
         if enabled:
-            require(all(feature in live.get('features', []) for feature in self.FEATURES), f'executor did not report {self.FEATURES}: {live.get("features")}')
+            missing = [feature for feature in self.features() if feature not in live.get('features', [])]
+            require(not missing, f'executor did not report {missing}: {live.get("features")}')
         return live
 
     def cli(self, *args, timeout=150):
@@ -596,8 +603,6 @@ class ProductionLane(ProcessLane):
     KINDS = ('process.start', 'process.stop', 'process.restart')
     FAMILY, PRESENT, ABSENT = 'host\nprocess', 'process.ensure_state', 'schedule.ensure_timer'
     ALSO = ('process.read_instance', 'process.restart', 'systemd.unit.ensure')
-    # Its cases control no container.
-    FEATURES = ()
     PROD = 'app-prod'
     PROD_IP = '10.45.0.3'
     PROD_PATHS = ('/etc/orbit/executor', '/var/lib/orbit/executor', EXECUTOR, '/etc/systemd/system/' + EXECUTOR_UNIT)
