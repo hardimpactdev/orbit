@@ -1493,6 +1493,8 @@ it('stops, detaches and deletes the container as main did, and removes what the 
         ->and($flow->input($operation, 'discard', $frozen))->toBe(['legacy' => true])
         ->and($flow->input($operation, 'file-power', $frozen))->toBe(['state' => 'absent', 'path' => '/var/lib/orbit/executor/power/'.$clone->id, 'recursive' => true])
         ->and($flow->input($operation, 'file-mirror', $frozen)['path'])->toBe("/var/lib/orbit/instance-repositories/{$clone->id}.git")
+        ->and($flow->local($operation, 'guard', $frozen))->toBe('unprotected')
+        ->and($flow->local($operation, 'guard', $run(['read' => destroyRead(['config' => ['security.protection.delete' => 'false']])])))->toBe('unprotected')
         ->and($flow->local($operation, 'check', $frozen))->toBe('checked')->and($flow->local($operation, 'plan', $frozen))->toBe('planned');
 });
 
@@ -1515,6 +1517,10 @@ it('refuses as main did: a foreign container, a profile volume, an unaddressable
     'the container volume still listed' => ['verify', ['relist' => '{"volumes":[{"type":"container","name":"NAME"}]}']],
     // A protected container refuses after its stop, as main's delete refused it: its disks stay attached.
     'a protected container' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => 'true']])]],
+    'a container protected by yes' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => 'yes']])]],
+    'a container protected by TRUE' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => 'TRUE']])]],
+    'a container protected by On' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => 'On']])]],
+    'a container protected by 1' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => '1']])]],
     // An inventory is never read as empty: a missing or mistyped answer refuses before any step is skipped or success projected.
     'a rule list without its rules' => ['ruleplan', ['rules' => '{}']],
     'a rule list of another shape' => ['ruleplan', ['rules' => '{"rules":"none"}']],

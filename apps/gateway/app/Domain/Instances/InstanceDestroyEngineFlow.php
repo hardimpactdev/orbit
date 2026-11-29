@@ -305,7 +305,9 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
                     || count(self::disks($run)) > self::DiskSlots => $refuse('a custom volume the removal cannot detach is attached'),
                 default => 'checked',
             },
-            self::Guard => $read !== null && $read['state'] === 'present' && ($read['config']['security.protection.delete'] ?? null) === 'true'
+            // Incus reads a boolean key as true for `true`, `1`, `yes` or `on`, in any case.
+            self::Guard => $read !== null && $read['state'] === 'present'
+                && in_array(strtolower((string) ($read['config']['security.protection.delete'] ?? '')), ['true', '1', 'yes', 'on'], true)
                 ? $refuse('the container is protected from deletion') : 'unprotected',
             self::Plan => count(self::spares($operation, $run)) > self::SpareSlots ? $refuse('more owned spare volumes than the removal deletes') : 'planned',
             self::Verify => array_any(self::inventory($run, self::Relist, 'volumes'), static fn (array $volume): bool => $volume['type'] === 'container'
