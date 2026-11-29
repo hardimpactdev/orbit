@@ -834,7 +834,9 @@ Each name is decoded as lossy UTF-8, so a path that is not UTF-8 is counted and 
 
 The path sets stay in the executor's memory. A `ref` or `common_paths` answer is constant in size apart from its names, so it takes nothing from the lists' 48 KiB share. The whole answer must fit the receipt's own bound (`MAX_OUTPUT_BYTES`), so lists give way only when the names are that long. Names that alone pass it fail `git.read_failed`.
 
-In a read that asks `ref`, `common_paths`, `count_set` or `reached`, `budget_ms` counts from the start of the read: every blob list, every Git call, and the in-memory work after the last one. The subtraction of `minus` and the sets of `reached` check it every 4,096 commits. The intersection, the decoding and the sort check it every 4,096 paths and around the sort. Whatever such a read answers, an error or a success, once its deadline has passed the answer is `git.read_timeout`. With time left, its own failure stays, such as `git.repository_missing` or the receipt bound's `git.read_failed`. With `names: 0` nothing is decoded or sorted. A read of the older queries alone is bounded as before.
+In a read that asks `ref`, `common_paths`, `count_set` or `reached`, `budget_ms` counts from the start of the read: every blob list, every Git call, and the in-memory work after the last one. The subtraction of `minus` and the sets of `reached` check it every 4,096 commits. The intersection, the decoding and the sort check it every 4,096 paths and around the sort.
+
+Whatever such a read answers, an error or a success, once its deadline has passed the answer is `git.read_timeout`. With time left, its own failure stays, such as `git.repository_missing` or the receipt bound's `git.read_failed`. With `names: 0` nothing is decoded or sorted. A read of the older queries alone is bounded as before.
 
 #### Set counts and membership
 
@@ -844,9 +846,12 @@ In a read that asks `ref`, `common_paths`, `count_set` or `reached`, `budget_ms`
 | --- | --- |
 | `tips`, `not`, `from` | Lists of revisions: full object ids or full refs, each ref resolved one level, so a symbolic one refuses `git.ref_symbolic`. |
 | `minus`, `commits` | Lists of full object ids only. |
-| Every list | Inline, or `{"blob": {"sha256"}}` whose content is a JSON list of full object ids, read as a blob `against` is. At most 5,000 entries, inline or in a blob; more fail `git.input_invalid`. The order itself holds 4 KiB, so the Gateway sends a blob when an inline list would pass it. `not`, `minus` and the `not` of `reached` may be left out, which means empty; `null` refuses. |
+| Every list | Inline, or a blob of full object ids, as `against` is. At most 5,000 entries; more fail `git.input_invalid`. |
+| `not`, `minus` | May be left out, which means empty. `null` refuses. |
 | Object ids | Full in the repository's own format, as for `common_paths`: any other length fails `git.input_invalid`. |
 | `not_remotes`, `ignore_missing` | Required booleans. |
+
+The order itself holds 4 KiB, so the Gateway sends a list as a blob when the order would pass it inline.
 
 `count_set` runs `rev-list --count [--ignore-missing] [--not --remotes --not] --end-of-options <tips> ^<not>… --`. With `minus` it lists instead and counts the commits that `minus` does not hold. The count is exact and unbounded, as main's `rev-list --ignore-missing <tips> --not --remotes <negatives>` is. `not_remotes: true` adds `--remotes`, so every ref under `refs/remotes/` excludes what it reaches. A symbolic `refs/remotes/origin/HEAD` counts through its target, and no remote ref is listed or named. With `ignore_missing: true`, a missing object id is skipped (`--ignore-missing`) and so is a ref of `tips` or `not` that names nothing. With `false`, either fails `git.read_failed`. No tip left answers 0.
 
@@ -854,10 +859,12 @@ In a read that asks `ref`, `common_paths`, `count_set` or `reached`, `budget_ms`
 
 The answer is `{"count", "mask"}`, bounded by the input and never a list:
 
-- `mask` holds one bit per entry of `commits`, in the given order, a blob's order included. The bit is set when that entry is reached.
+- `mask` holds one bit per entry of `commits`, in the given order, a blob's order included.
+- A set bit marks a reached entry.
 - Bit `i` is hex digit `i / 4`, with value `8 >> (i % 4)`. So the first entry is the most significant bit of the first digit.
-- The digits are lowercase. The last digit's unused low bits are zero, so `n` entries make exactly `⌈n / 4⌉` digits. No entries make `""`, one reached entry makes `"8"`, and 5,000 make 1,250 digits.
-- A commit given twice has two bits, and `count` is the number of set bits.
+- The digits are lowercase. The last digit's unused low bits are zero, so `n` entries make exactly `⌈n / 4⌉` digits.
+- No entries make `""`. One reached entry makes `"8"`. 5,000 entries make 1,250 digits.
+- A commit given twice has two bits. `count` is the number of set bits.
 
 Both answers are constant in size, a mask of at most 1,250 digits aside. They take nothing from the lists' 48 KiB share, and the whole answer must fit `MAX_OUTPUT_BYTES`, as for `common_paths`. A read without these queries answers byte for byte as before.
 
