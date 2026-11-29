@@ -60,6 +60,21 @@ macro_rules! actions {
                 }
             }
 
+            /// How the journal keeps one order of this action from acting twice: the table's flag, except that a
+            /// `systemd.unit.restart` with `parity: true` journals its note before it restarts, so it is once per order and
+            /// its recovery reads the note (docs/reference/executor.md#the-host-family).
+            pub fn replay(self, input: &serde_json::Value) -> Replay {
+                if self == Self::SystemdUnitRestart && input.get("parity") == Some(&serde_json::Value::Bool(true)) {
+                    Replay::OncePerOrder
+                } else if self.at_most_once() {
+                    Replay::AtMostOnce
+                } else if self.once_per_order() {
+                    Replay::OncePerOrder
+                } else {
+                    Replay::Repeatable
+                }
+            }
+
             /// Whether the action makes one new item per order, such as a session: crash recovery never runs it again.
             pub fn issues_once(self) -> bool {
                 match self {
@@ -104,6 +119,18 @@ macro_rules! actions {
             }
         }
     };
+}
+
+/// How the journal keeps one order from acting twice ([`Action::replay`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Replay {
+    /// A recovery or a resend may run it again.
+    Repeatable,
+    /// [`Action::at_most_once`].
+    AtMostOnce,
+    /// [`Action::once_per_order`].
+    OncePerOrder,
 }
 
 /// Whether an action's flags in the [`actions!`] table hold the one asked for. Any other word fails the build.
@@ -251,6 +278,9 @@ actions! {
     Sleep = "sleep", Power, Instance;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
+    /// Read one systemd unit's load, active and boot state and its run's `InvocationID` (ADR 0271 N3). Read-only. Its target
+    /// is the Node.
+    SystemdUnitRead = "systemd.unit.read", Host, Node, read_only;
     /// Restart one run of one systemd unit at most once per order and read a new active run back (ADR 0271 N3). Its target
     /// is the Node.
     SystemdUnitRestart = "systemd.unit.restart", Host, Node, fenced, at_most_once;
@@ -413,6 +443,16 @@ mod tests {
         assert_eq!("systemd.unit.signal".parse(), Ok(Action::SystemdUnitSignal));
         assert!(Enabled::parse("host\n").expect("valid file").allows(Action::SystemdUnitSignal));
         assert!(Action::SystemdUnitRestart.at_most_once() && !Action::SystemdUnitEnsure.at_most_once());
+        let parity = serde_json::json!({"unit": "web.service", "parity": true});
+        assert_eq!(Action::SystemdUnitRestart.replay(&parity), Replay::OncePerOrder);
+        assert_eq!(Action::SystemdUnitRestart.replay(&serde_json::json!({"unit": "web.service", "parity": false})), Replay::AtMostOnce);
+        assert_eq!(Action::SystemdUnitSignal.replay(&parity), Replay::AtMostOnce);
+        assert_eq!(Action::DockerContainerRestart.replay(&serde_json::json!({})), Replay::OncePerOrder);
+        // A docker restart journals its note in both modes, so a parity one is once per order too.
+        assert_eq!(Action::DockerContainerRestart.replay(&serde_json::json!({"name": "web-1", "parity": true})), Replay::OncePerOrder);
+        assert_eq!(Action::SystemdUnitEnsure.replay(&parity), Replay::Repeatable);
+        assert_eq!("systemd.unit.read".parse(), Ok(Action::SystemdUnitRead));
+        assert!(Action::SystemdUnitRead.read_only());
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
         assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));

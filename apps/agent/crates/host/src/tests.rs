@@ -2120,10 +2120,29 @@ impl System for Systemd {
     }
 }
 
+/// A restart without `parity`, which reads no note and journals none.
+fn fresh_restart(system: &Systemd, input: &serde_json::Value) -> Result<String, Failure> {
+    unit_restart(system, input, Attempt::Fresh, &|_| Err("no note without parity".to_owned()))
+}
+
+#[test]
+fn unit_restart_without_parity_refuses_every_parity_field_as_an_unknown_one() {
+    let systemd = Systemd::new();
+    for field in ["parity", "enabled", "expect_invocation", "call_ms", "polls", "poll_ms"] {
+        for value in [json!(false), json!(null), json!(1)] {
+            let mut input = json!({"unit": "web.service", "budget_ms": 1000});
+            input[field] = value;
+            assert_eq!(fresh_restart(&systemd, &input).expect_err(field).code, "host.input_invalid", "{field}");
+        }
+    }
+    assert_eq!(fresh_restart(&systemd, &json!(["web.service", false, 1000, true])).expect_err("positional").code, "host.input_invalid");
+    assert!(systemd.calls.borrow().is_empty());
+}
+
 #[test]
 fn unit_restart_restarts_once_and_reads_back_a_new_active_run() {
     let systemd = Systemd::new();
-    let answer = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 5000})).expect("restarted");
+    let answer = fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 5000})).expect("restarted");
     let answer: serde_json::Value = serde_json::from_str(&answer).expect("json");
     assert_eq!(answer["state"], "restarted");
     assert_eq!(answer["invocation_id"], format!("{:032x}", 2));
@@ -2137,18 +2156,18 @@ fn unit_restart_restarts_once_and_reads_back_a_new_active_run() {
 fn unit_restart_fails_its_budget_when_no_new_run_shows() {
     let systemd = Systemd::new();
     *systemd.settle.borrow_mut() = None;
-    let failure = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("no new run");
+    let failure = fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("no new run");
     assert_eq!(failure.code, "unit.restart_timeout");
     assert_eq!(systemd.verbs("restart"), 1, "it never restarts again while it waits");
     // A new run that settles failed is no restart.
     let systemd = Systemd { settles_as: "failed", ..Systemd::new() };
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("failed run").code, "unit.restart_failed");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("failed run").code, "unit.restart_failed");
 }
 
 #[test]
 fn unit_restart_and_signal_refuse_a_unit_systemd_has_not_loaded() {
     let systemd = Systemd { load: "not-found", ..Systemd::new() };
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "gone.service", "budget_ms": 1000})).expect_err("unloaded").code, "unit.not_loaded");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "gone.service", "budget_ms": 1000})).expect_err("unloaded").code, "unit.not_loaded");
     assert_eq!(unit_signal(&systemd, &json!({"unit": "gone.service", "signal": "SIGHUP", "budget_ms": 1000})).expect_err("unloaded").code, "unit.not_loaded");
     assert_eq!(systemd.verbs("restart") + systemd.verbs("kill"), 0);
 }
@@ -2171,19 +2190,19 @@ fn unit_signal_delivers_one_signal_to_the_main_process() {
 fn unit_restart_and_signal_refuse_names_signals_and_budgets_outside_their_shape() {
     let systemd = Systemd::new();
     for unit in ["-now.service", "--now.service", ".hidden.service", "../web.service", "/etc/systemd/system/web.service", "web", "web.conf", "web service.service", "worker@1.service", "worker@.service", ""] {
-        assert_eq!(unit_restart(&systemd, &json!({"unit": unit, "budget_ms": 1000})).expect_err(unit).code, "host.input_invalid", "{unit}");
+        assert_eq!(fresh_restart(&systemd, &json!({"unit": unit, "budget_ms": 1000})).expect_err(unit).code, "host.input_invalid", "{unit}");
     }
-    assert_eq!(unit_restart(&systemd, &json!({"unit": format!("{}.service", "a".repeat(250)), "budget_ms": 1000})).expect_err("long").code, "host.input_invalid");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": format!("{}.service", "a".repeat(250)), "budget_ms": 1000})).expect_err("long").code, "host.input_invalid");
     // A template instance passes only when the input admits templates; the bare template never does.
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "worker@.service", "template": true, "budget_ms": 1000})).expect_err("bare").code, "host.input_invalid");
-    assert!(unit_restart(&systemd, &json!({"unit": "worker@1.service", "template": true, "budget_ms": 1000})).is_ok());
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "worker@.service", "template": true, "budget_ms": 1000})).expect_err("bare").code, "host.input_invalid");
+    assert!(fresh_restart(&systemd, &json!({"unit": "worker@1.service", "template": true, "budget_ms": 1000})).is_ok());
     for signal in ["HUP", "SIGSTOP", "9", "sighup"] {
         assert_eq!(unit_signal(&systemd, &json!({"unit": "web.service", "signal": signal, "budget_ms": 1000})).expect_err(signal).code, "host.input_invalid");
     }
     for budget in [0, 999, 300_001] {
-        assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": budget})).expect_err("budget").code, "host.input_invalid");
+        assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": budget})).expect_err("budget").code, "host.input_invalid");
     }
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000, "argv": ["x"]})).expect_err("unknown field").code, "host.input_invalid");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000, "argv": ["x"]})).expect_err("unknown field").code, "host.input_invalid");
     assert_eq!(unit_signal(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("no signal").code, "host.input_invalid");
     assert_eq!(systemd.verbs("restart") + systemd.verbs("kill"), 1, "only the admitted template restarted");
 }
@@ -2194,14 +2213,14 @@ fn unit_restart_and_signal_give_each_call_exactly_the_budget_left_and_never_coun
     // Each call takes 300 ms of a 1,000 ms budget: the read, the restart and the first read-back get 1000, 700 and 400 ms.
     let systemd = Systemd { cost: Duration::from_millis(300), ..Systemd::new() };
     *systemd.settle.borrow_mut() = Some(0);
-    let answer = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect("in time");
+    let answer = fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect("in time");
     assert!(answer.contains("restarted"));
     assert_eq!(*systemd.limits.borrow(), [1000, 700, 400].map(Duration::from_millis));
 
     // At 450 ms a call, the third call has 100 ms left and `timeout` ends it at the deadline: no answer, so no restart counts.
     let systemd = Systemd { cost: Duration::from_millis(450), ..Systemd::new() };
     *systemd.settle.borrow_mut() = Some(0);
-    let failure = unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late");
+    let failure = fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late");
     assert_eq!(failure.code, "unit.restart_timeout");
     assert_eq!(*systemd.limits.borrow(), [1000, 550, 100].map(Duration::from_millis), "never rounded up to a whole second");
     assert_eq!(systemd.verbs("restart"), 1);
@@ -2209,11 +2228,11 @@ fn unit_restart_and_signal_give_each_call_exactly_the_budget_left_and_never_coun
     // A call that answers past the deadline anyway: the new active run it reports at 1,350 ms is no timely restart.
     let systemd = Systemd { cost: Duration::from_millis(450), overrun: true, ..Systemd::new() };
     *systemd.settle.borrow_mut() = Some(0);
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late answer").code, "unit.restart_timeout");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late answer").code, "unit.restart_timeout");
 
     // A read that answers after the deadline refuses before any restart.
     let systemd = Systemd { cost: Duration::from_millis(1001), ..Systemd::new() };
-    assert_eq!(unit_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late read").code, "unit.restart_timeout");
+    assert_eq!(fresh_restart(&systemd, &json!({"unit": "web.service", "budget_ms": 1000})).expect_err("late read").code, "unit.restart_timeout");
     assert_eq!(systemd.verbs("restart"), 0);
 
     // A kill that answers after the deadline is no delivered signal.
