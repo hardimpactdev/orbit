@@ -172,6 +172,7 @@ final readonly class TaskCheckProjection implements DirectOperationProjection, D
             'exit_code' => $result['exit_code'] ?? null, 'changed_paths' => $result['changed_paths'] ?? [],
             'output' => $result['output'] ?? '', 'failed_step' => $result['failed_step'] ?? null,
             'deliverable_evidence' => $result['evidence'] ?? null, 'parts' => is_array($result['parts'] ?? null) ? $result['parts'] : null, 'commit_sha' => $result['commit'] ?? null,
+            'merge_facts' => is_array($result['merge'] ?? null) ? $result['merge'] : null,
             'pushed_at' => $ci['pushed_at'] ?? null, 'finished_at' => $pending ? null : now(),
         ]);
     }

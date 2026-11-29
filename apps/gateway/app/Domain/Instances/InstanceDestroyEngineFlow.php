@@ -37,6 +37,40 @@ use Throwable;
  */
 final readonly class InstanceDestroyEngineFlow implements EngineDefinition, EngineSkip
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        self::Kind => self::class,
+    ];
+
+    /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
+    public const bool ReceiptBound = true;
+
+    /** The actions this kind no longer sends, with the code a step bound to one ends with (`Engine::retire`). */
+    public const array RetiredActions = [self::LegacyDns => 'route.withdrawal_failed', self::LegacyWithdraw => 'route.withdrawal_failed',
+        self::LegacyRemove => self::Incomplete];
+
+    /** A retired step the old release published keeps its fence until its own receipt or its drain (`Engine::retire`). */
+    public const bool DrainsRetired = true;
+
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        // A retired step that was published before its release settles on its own receipt (`DrainsRetired`).
+        'instance.destroy' => 'done',
+        'dns.publish_records' => 'applied',
+        'route.withdraw_site' => 'applied',
+        // The Incus reads (ADR 0271 N3) answer the instance or `absent`, and a pool's volumes, as output.
+        'incus.instance.read' => 'output',
+        'incus.volume.list' => 'output',
+        // The Incus writes, the ufw rule and the file removals answer their changes; the rule list its rules.
+        'incus.instance.ensure' => 'applied',
+        'incus.device.ensure' => 'applied',
+        'incus.volume.ensure' => 'applied',
+        'incus.acl.ensure' => 'applied',
+        'ufw.ensure_rule' => 'applied',
+        'ufw.rule.list' => 'output',
+        'file.ensure' => 'applied',
+    ];
+
     public const string Kind = 'instance.destroy';
 
     private const string Read = 'read';
@@ -83,12 +117,12 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
 
     private const int RuleSlots = 16;
 
-    /** main's one step, on the predating action, which an Operation bound before this release still names (Engine::RetiredActions). */
+    /** main's one step, on the predating action, which an Operation bound before this release still names (`RetiredActions`). */
     public const string LegacyRemove = 'instance.destroy';
 
     private const string Release = 'release';
 
-    /** The actions main bound a clone's Route steps to, which an Operation bound before this release still names (Engine::RetiredActions). */
+    /** The actions main bound a clone's Route steps to, which an Operation bound before this release still names (`RetiredActions`). */
     public const string LegacyDns = 'dns.publish_records';
 
     public const string LegacyWithdraw = 'route.withdraw_site';

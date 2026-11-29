@@ -5,13 +5,10 @@ declare(strict_types=1);
 namespace App\Domain\Engine;
 
 use App\Domain\Executor\ExecutorOrderSigner;
-use App\Domain\Instances\InstanceDestroyEngineFlow;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
-use App\Domain\Processes\ProcessControlEngineFlow;
-use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Schedules\ScheduleEnableEngineFlow;
 use App\Domain\Tasks\TaskSyncEngineFlow;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
@@ -47,51 +44,6 @@ final readonly class Engine
     public const string ProjectionFailed = 'engine.projection_failed';
 
     public const string ProjectionStep = 'projection';
-
-    /**
-     * Kinds whose target stays fenced until each sent step's terminal receipt: no budget fails a sent step, no expiry ends the
-     * Operation, and a lost receipt is sent again under the same step ID, so the executor's journal repeats the stored result.
-     */
-    private const array ReceiptBound = [InstanceDestroyEngineFlow::Kind, TaskSyncEngineFlow::Kind, ...ProcessControlEngineFlow::Kinds, ScheduleEnableEngineFlow::Kind, 'route.destroy',
-        RouteUpdateEngineFlow::Kind];
-
-    /**
-     * Actions a kind no longer sends, with the code a step bound to one ends with: an Operation bound before the release that retired
-     * them still names them. [retire] fails such a step while it is pending or sent, whatever its receipt, deadline or retry, so it
-     * never unlocks a later step, signs or publishes; a step that already ended keeps its outcome.
-     */
-    /** Kinds whose retired step, once published, may still act on its Node: it keeps its fence until its own receipt (retire). */
-    private const array RetireUnpublishedOnly = [InstanceDestroyEngineFlow::Kind];
-
-    private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
-        InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed', InstanceDestroyEngineFlow::LegacyRemove => InstanceDestroyEngineFlow::Incomplete],
-        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions,
-        'process.start' => ProcessControlEngineFlow::RetiredActions, 'process.stop' => ProcessControlEngineFlow::RetiredActions,
-        'process.restart' => ProcessControlEngineFlow::RetiredActions,
-        ScheduleEnableEngineFlow::Kind => ScheduleEnableEngineFlow::RetiredActions];
-
-    /**
-     * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
-     * other success status is not its result.
-     */
-    private const array FencedSuccess = ['instance.fetch_branch' => 'output',
-        // A removal's retired step that was published before its release keeps its fence and settles on its own receipt (retire).
-        'instance.destroy' => 'done', 'dns.publish_records' => 'applied', 'route.withdraw_site' => 'applied',
-        'tls.ensure_csr' => 'output',
-        // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
-        // changes and the paths its tree walk left out as output.
-        'file.ensure' => 'applied', 'dotenv.ensure' => 'applied', 'posix.acl.ensure' => 'output', 'ca.trust.ensure' => 'applied',
-        'systemd.unit.ensure' => 'applied', 'docker.container.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output',
-        // The Incus reads (ADR 0271 N3) answer the instance or `absent`, and a pool's volumes, as output.
-        'incus.instance.read' => 'output', 'incus.volume.list' => 'output',
-        // The Incus writes, the ufw rule and the host's file removal of instance.destroy answer their changes; the rule list its rules.
-        'incus.instance.ensure' => 'applied', 'incus.device.ensure' => 'applied', 'incus.volume.ensure' => 'applied', 'incus.acl.ensure' => 'applied',
-        'ufw.ensure_rule' => 'applied', 'ufw.rule.list' => 'output',
-        // A Process restart's unit and container reads answer the run they pin, and its restarts how they restarted, as output.
-        ProcessControlEngineFlow::UnitReadAction => 'output', ProcessControlEngineFlow::ContainerReadAction => 'output',
-        ProcessControlEngineFlow::UnitRestartAction => 'output', ProcessControlEngineFlow::ContainerRestartAction => 'output',
-        // The git family (ADR 0271 N3) answers its JSON as output.
-        'git.bundle.ensure' => 'output', 'git.fetch' => 'output', 'git.history.read' => 'output', 'git.ref.ensure' => 'output', 'git.worktree.read' => 'output'];
 
     public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations) {}
 
@@ -172,7 +124,7 @@ final readonly class Engine
     /**
      * Retirement stops only a new use of a retired action (RetiredActions): a step bound to one that is still pending or sent fails
      * with the kind's code, before a receipt, deadline or retry settles or resends it, so no later step unlocks. In a removal
-     * (RetireUnpublishedOnly) a step that was never published fails at once. A published one may still act on its Node: it keeps
+     * (`EngineDefinition::DrainsRetired`) a step that was never published fails at once. A published one may still act on its Node: it keeps
      * its fence and is never resent, until its own terminal receipt or its drain time (drainMs), when it fails with the same
      * retryable code, so no claimed-but-undelivered or expired order strands the Operation. A step that
      * already ended stays as it ended, and every later step then decides its own outcome. A code may follow one field of the
@@ -194,7 +146,7 @@ final readonly class Engine
     /** The code a step bound to a retired action of its kind ends with, or null for a current action. */
     private static function retiredCode(Operation $operation, OperationEngineStep $step): ?string
     {
-        $retired = self::RetiredActions[$operation->kind][$step->action] ?? null;
+        $retired = self::retiredActions($operation->kind)[$step->action] ?? null;
         if (is_array($retired)) {
             $field = (string) array_key_first($retired);
             $value = $operation->input[$field] ?? null;
@@ -205,13 +157,13 @@ final readonly class Engine
     }
 
     /**
-     * When a removal's retired step that was published stops waiting for its receipt (RetireUnpublishedOnly): its first order's
+     * When a removal's retired step that was published stops waiting for its receipt (`EngineDefinition::DrainsRetired`): its first order's
      * expiry plus its budget. No resend is signed, so an order the old path claimed but never delivered, or that expired
      * undelivered, ends there; an order the Node ran answers before it. Null for every other step.
      */
     private static function drainMs(Operation $operation, OperationEngineStep $step): ?int
     {
-        return $step->first_order_expires_ms !== null && in_array($operation->kind, self::RetireUnpublishedOnly, true) && self::retiredCode($operation, $step) !== null
+        return $step->first_order_expires_ms !== null && self::drainsRetired($operation->kind) && self::retiredCode($operation, $step) !== null
             ? $step->first_order_expires_ms + $step->budget_ms : null;
     }
 
@@ -255,9 +207,41 @@ final readonly class Engine
         return ($operation->state['swamp_run_id'] ?? null) === EngineRun::runIdOf($operation->id);
     }
 
+    /**
+     * The actions the kind's flow no longer sends, with their codes (`EngineDefinition::RetiredActions`).
+     *
+     * @return array<string, string|array<string, array<string, string>>>
+     */
+    private static function retiredActions(string $kind): array
+    {
+        $flow = EngineKinds::Definitions[$kind] ?? null;
+
+        return $flow === null ? [] : $flow::RetiredActions;
+    }
+
+    /** The one successful receipt status of a fenced action, as the flows that send it register it (`FencedSuccess`). */
+    private static function fencedSuccess(string $action): ?string
+    {
+        foreach (EngineKinds::Definitions as $flow) {
+            if (isset($flow::FencedSuccess[$action])) {
+                return $flow::FencedSuccess[$action];
+            }
+        }
+
+        return null;
+    }
+
+    /** Whether the kind's published retired steps keep their fence until their receipt or drain (`EngineDefinition::DrainsRetired`). */
+    private static function drainsRetired(string $kind): bool
+    {
+        $flow = EngineKinds::Definitions[$kind] ?? null;
+
+        return $flow !== null && $flow::DrainsRetired;
+    }
+
     public static function receiptBound(string $kind): bool
     {
-        return in_array($kind, self::ReceiptBound, true);
+        return (EngineKinds::Definitions[$kind] ?? EngineDefinition::class)::ReceiptBound;
     }
 
     /**
@@ -313,7 +297,7 @@ final readonly class Engine
             return;
         }
         if ($receiptBound !== null) {
-            $success = $step->success ?? self::FencedSuccess[$step->action] ?? 'done';
+            $success = $step->success ?? self::fencedSuccess($step->action) ?? 'done';
             // An expired order and content the executor could not read never ran: only a terminal result settles the step.
             if (! in_array($status, [$success, 'failed', ...($success === 'done' ? [] : ['done', 'applied', 'output'])], true)
                 || ($line['action'] ?? null) !== $step->action || ($line['target'] ?? null) !== $step->target

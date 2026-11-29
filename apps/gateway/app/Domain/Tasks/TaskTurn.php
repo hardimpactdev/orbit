@@ -6,6 +6,7 @@ namespace App\Domain\Tasks;
 
 use App\Data\Tasks\TaskTurnData;
 use App\Domain\Instances\InstanceContainer;
+use App\Domain\Operations\NativeRunCancellation;
 use App\Domain\Operations\OperationKinds;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
@@ -266,6 +267,31 @@ final readonly class TaskTurn
                 && is_string($turn->result['t3_thread_id'] ?? null) && $turn->result['t3_thread_id'] !== '');
 
         return $reported ? self::Overwritten : self::Provisional;
+    }
+
+    /**
+     * The runs that the group's ended copy turns left in the copy and no Orbit turn owns any more: each turn that recorded its run, is not
+     * settled, and whose Swamp run has a recorded end (NativeRunCancellation::settled), so a cancelled, failed or timed-out turn. Each
+     * is named by identity only, as the next turn's settle names the run it stops: its T3 thread and that recorded run. A turn that
+     * recorded no run names none: no identity ties a run in the copy to it, so its run still defers. The Node converge ignores only an
+     * open run of exactly this identity (docs/reference/development-containers.md#idle-task-copies); sorted, so the list changes only
+     * when a turn ends so or is settled.
+     *
+     * @return list<array{thread: string, run: string}>
+     */
+    public static function abandoned(Task $group): array
+    {
+        $native = app(NativeRunCancellation::class);
+        $runs = [];
+        foreach (self::unsettled($group) as $turn) {
+            $earlier = self::earlier($turn);
+            if ($native->settled($turn) && $earlier['sent'] && is_string($earlier['t3_thread_id']) && is_string($earlier['run_id'])) {
+                $runs[] = ['thread' => $earlier['t3_thread_id'], 'run' => $earlier['run_id']];
+            }
+        }
+        usort($runs, static fn (array $one, array $two): int => [$one['thread'], $one['run']] <=> [$two['thread'], $two['run']]);
+
+        return $runs;
     }
 
     /**

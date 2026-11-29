@@ -17,8 +17,11 @@ use App\Domain\Nodes\NativeNodeRoleRuntimeInput;
 use App\Domain\Nodes\NodeBridges;
 use App\Domain\Nodes\NodeRoleRuntimeInput;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Operations\OperationKinds;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\Projects\ProjectType;
 use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskGroupStatus;
 use App\Infrastructure\Firewall\NodeFirewallDesiredRules;
 use App\Infrastructure\Firewall\NodeFirewallRuleCatalog;
 use App\Infrastructure\MachineSoftware\ArtifactPin;
@@ -35,6 +38,7 @@ use App\Models\Node;
 use App\Models\NodeFact;
 use App\Models\Operation;
 use App\Models\Project;
+use App\Models\Task;
 use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -223,13 +227,13 @@ describe('the container branch of the app-dev converge', function (): void {
         $files = app(InstanceHostIntent::class)->for($node->refresh())['t3_files'];
 
         expect($files)->toBe([
-            ['project' => 'orbit-instances', 'container' => $t3->container_name, 'program' => '/opt/orbit-agent/current/agent/bin/t3', 'files' => [
+            ['project' => 'orbit-instances', 'container' => $t3->container_name, 'program' => '/opt/orbit-agent/current/agent/bin/t3', 'abandoned' => [], 'files' => [
                 ['path' => InstanceContainer::T3BootDropIn, 'mode' => '0644', 'content' => $boot],
                 ['path' => InstanceContainer::ServerDropIn, 'mode' => '0644',
                     'content' => "# Managed by Orbit.\n[Service]\nExecStart=\nExecStart=/opt/orbit-agent/current/agent/bin/t3{$serve}\n"],
             ]],
             // A Conn container's server drop-in carries the preview browser of the recipe's agent folder, and Antigravity's updater off.
-            ['project' => 'orbit-instances-nested', 'container' => $conn->container_name, 'program' => '/opt/orbit-agent/current/agent/bin/conn-server', 'files' => [
+            ['project' => 'orbit-instances-nested', 'container' => $conn->container_name, 'program' => '/opt/orbit-agent/current/agent/bin/conn-server', 'abandoned' => [], 'files' => [
                 ['path' => InstanceContainer::T3BootDropIn, 'mode' => '0644', 'content' => $boot],
                 ['path' => InstanceContainer::ServerDropIn, 'mode' => '0644',
                     'content' => "# Managed by Orbit.\n[Service]\nExecStart=\nExecStart=/opt/orbit-agent/current/agent/bin/conn-server{$serve}\n"
@@ -239,6 +243,62 @@ describe('the container branch of the app-dev converge', function (): void {
         ])
             // The same texts a clone's create writes before its first start.
             ->and($files[1]['files'])->toBe(InstanceContainer::t3DropIns($conn, app(CurrentRecipe::class)->currentRecipe()->instances ?? throw new LogicException('no folders')));
+    });
+
+    // docs/reference/development-containers.md#idle-task-copies: the converge ignores only the runs that ended copy turns left, by identity.
+    it('names the runs a cancelled, timed-out or parked copy\'s ended turns left, by thread and recorded run, and none of a turn that runs, ended, recorded no run or still has its Swamp run', function (): void {
+        $node = instanceHostNode();
+        app(InstanceHostIntent::class)->prepare($node);
+        $project = Project::query()->create(['name' => 'tool', 'slug' => 'tool', 'type' => ProjectType::NodePackage, 'repository_url' => 'https://github.com/nckrtl/tool.git',
+            'default_branch' => 'main', 'root' => '.', 'is_laravel' => false]);
+        $sequence = 0;
+        $copy = static function (string $name, TaskGroupStatus $status = TaskGroupStatus::Running, bool $grouped = true) use ($node, $project): array {
+            $task = $grouped ? Task::query()->create(['project_id' => $project->id, 'title' => $name, 'brief' => 'Brief', 'status' => $status]) : null;
+            $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $node->id, 'name' => $name, 'checkout_path' => '/srv/'.$name, 'status' => 'active',
+                'task_workspace_owner_id' => $task?->id]);
+            InstanceRuntime::query()->create(['instance_id' => $instance->id, 'node_id' => $node->id, 'incus_project' => 'orbit-instances',
+                'container_name' => 'instance-'.$instance->id, 'bridge_address' => '10.253.0.'.($instance->id + 1), 'runtime_version' => 'r', 'agent_version' => 'a',
+                't3_port' => 3800 + $instance->id, 'container_server' => ContainerServer::Conn, 'power_state' => InstanceRuntimePowerState::Running]);
+            $task?->update(['taskable_type' => $instance->getMorphClass(), 'taskable_id' => $instance->id]);
+
+            return [$task, 'instance-'.$instance->id];
+        };
+        // One copy turn of the group on T3 thread `$thread`, with its Swamp run and the outcome given.
+        $turn = static function (?Task $group, string $thread, OperationStatus $status, array $result = [], ?string $error = null, array $state = []) use ($node, &$sequence): void {
+            Operation::query()->create(['kind' => OperationKinds::TasksCopyTurn, 'target_type' => OperationKinds::TaskGroupTarget, 'target_id' => $group?->id,
+                'node_id' => $node->id, 'status' => $status, 'sequence' => ++$sequence, 'attempts' => 1, 'error_code' => $error,
+                'state' => ['swamp_run_id' => 'swamp-'.$sequence, ...$state], 'result' => $result === [] ? null : $result,
+                'finished_at' => $status->terminal() ? now() : null,
+                'input' => ['subtask' => 1, 'thread_id' => 1, 'candidate' => null, 'turn' => ['title' => 'Orbit task 1 thread '.$sequence,
+                    'prompt' => 'Prompt of '.$thread, 't3_thread_id' => $thread, 'admission' => 'confirmed', 'message_id' => 'message-'.$sequence]]]);
+        };
+        [$cancelled, $cancelledName] = $copy('cancelled');
+        $turn($cancelled, 'thread-b', OperationStatus::Cancelled, ['run_id' => 'run-b']);
+        $turn($cancelled, 'thread-a', OperationStatus::Succeeded, ['state' => 'done', 'ended' => true, 'run_id' => 'run-ended']);
+        $turn($cancelled, 'thread-a', OperationStatus::Cancelled, ['run_id' => 'run-a']);
+        // A turn cut before it recorded its run: no identity ties a run in the copy to it, so it names none and its run defers.
+        $turn($cancelled, 'thread-c', OperationStatus::Cancelled);
+        [$timedOut, $timedOutName] = $copy('timed-out');
+        $turn($timedOut, 'thread-t', OperationStatus::Failed, ['run_id' => 'run-t'], 'operation.timed_out', ['native_timeout' => ['native_terminal_status' => 'cancelled']]);
+        // A timed-out turn whose Swamp run has no recorded end may still drive its run: it is no one's yet.
+        $turn($timedOut, 'thread-u', OperationStatus::Failed, ['run_id' => 'run-u'], 'operation.timed_out');
+        [$parked, $parkedName] = $copy('parked', TaskGroupStatus::WaitingForReview);
+        $turn($parked, 'thread-p', OperationStatus::Failed, ['run_id' => 'run-p'], 'tasks.copy_turn_failed');
+        [$running, $runningName] = $copy('running');
+        $turn($running, 'thread-r', OperationStatus::Running);
+        [, $cloneName] = $copy('clone', grouped: false);
+
+        $abandoned = array_column(app(InstanceHostIntent::class)->for($node->refresh())['t3_files'], 'abandoned', 'container');
+
+        expect($abandoned)->toBe([
+            // Sorted by thread, not by when the turn ended.
+            $cancelledName => [['thread' => 'thread-a', 'run' => 'run-a'], ['thread' => 'thread-b', 'run' => 'run-b']],
+            $timedOutName => [['thread' => 'thread-t', 'run' => 'run-t']],
+            $parkedName => [['thread' => 'thread-p', 'run' => 'run-p']],
+            $runningName => [], $cloneName => [],
+        ])
+            // It holds no time: the Instance host's digest, which the fleet refresh compares, is the same on every read.
+            ->and(app(InstanceHostIntent::class)->digest($node))->toBe(app(InstanceHostIntent::class)->digest($node));
     });
 
     it('lets the bridge ACL admit what a container\'s ACL may admit: the Node to FrankenPHP and the development ports, and T3\'s clients', function (): void {

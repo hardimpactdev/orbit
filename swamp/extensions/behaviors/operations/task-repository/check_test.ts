@@ -152,6 +152,16 @@ Deno.test("a committed candidate must keep the checked tree and parent", () => {
         candidateResult(input, local, read([commit, tree, head])).commit,
         commit,
     );
+    // The commit's merge facts ride on the candidate (docs/reference/tasks.md#a-carried-approval); none recorded is null.
+    const facts = { wrapped: head, patch_id: "e".repeat(40) };
+    assertEquals(
+        candidateResult(input, local, read([commit, tree, head]), facts).merge,
+        facts,
+    );
+    assertEquals(
+        candidateResult(input, local, read([commit, tree, head])).merge,
+        null,
+    );
     for (
         const lines of [[commit, "d".repeat(40), head], [
             commit,

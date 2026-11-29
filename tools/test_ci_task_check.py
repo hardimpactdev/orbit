@@ -691,6 +691,8 @@ class CiPolicyTest(unittest.TestCase):
                  (['apps/docs/app/Documentation/DocsImpact.php'], ['check-flows', 'docs-lint']),
                  (['swamp/workflows/workflow-operation-instance-create.yaml'], ['check-flows', 'docs-lint']),
                  (['apps/agent/src/commands/ci_runner.rs'], ['ci-policy']),
+                 # bin/check-executor-actions reads every executor crate's literals.
+                 (['apps/agent/crates/power/src/lib.rs'], ['check-flows']),
                  (['apps/pi-server/src/main.ts'], []),
                  (['.node-version'], ['ci-policy']),
                  (['apps/gateway/app/Support/ValidatedData.php'], ['check-flows', 'docs-lint', 'ci-policy']),
