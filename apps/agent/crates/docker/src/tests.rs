@@ -676,6 +676,10 @@ fn read_input_is_typed() {
         json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "image": "redis:7"}),
         json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "replay": "last"}),
         json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "replay": null}),
+        json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "replay": "First"}),
+        json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "replay": {"first": null}}),
+        json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "replay": ["first"]}),
+        json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "replay": ["first", 1]}),
     ] {
         assert_eq!(container_read(&order).map_err(|failure| failure.code), Err("docker.input_invalid"), "{order}");
     }

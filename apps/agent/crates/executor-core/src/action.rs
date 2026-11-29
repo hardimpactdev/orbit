@@ -471,7 +471,10 @@ mod tests {
             assert_eq!(read.replay(&first), Replay::First, "{read}");
             assert!(!read.outside_journal(&first), "{read}");
             assert!(read.outside_journal(&serde_json::json!({"unit": "web.service"})), "{read}");
-            assert!(read.outside_journal(&serde_json::json!({"replay": "last"})), "{read}");
+            // Only the string "first" opts in, as the families' typed inputs read it; they refuse every other value.
+            for other in [serde_json::json!("last"), serde_json::json!("First"), serde_json::Value::Null, serde_json::json!({"first": null}), serde_json::json!(["first"]), serde_json::json!(["first", 1])] {
+                assert!(read.outside_journal(&serde_json::json!({"replay": other})), "{read} {other}");
+            }
         }
         assert!(Action::FileRead.outside_journal(&first));
         assert!(!Action::ProcessReadInstance.outside_journal(&first));

@@ -165,16 +165,24 @@ struct ReadInput {
     timeout_seconds: u64,
     /// `first` (feature `docker.container.read_replay`): the executor journals the read's first answer under its order and
     /// answers it to every later delivery (docs/reference/executor.md#journaled-reads). The read itself is the same.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "replay_first")]
     #[expect(dead_code, reason = "the executor's journal reads it from the order; the read itself is the same")]
     replay: Option<ReadReplay>,
 }
 
 /// The one value of a read's `replay`.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug)]
 enum ReadReplay {
     First,
+}
+
+/// A read's `replay`: only the string `"first"`, the value `Action::replay` reads from the order. `null`, a map such as
+/// `{"first": null}`, a list and any other string are refused.
+fn replay_first<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<ReadReplay>, D::Error> {
+    match String::deserialize(field)?.as_str() {
+        "first" => Ok(Some(ReadReplay::First)),
+        other => Err(serde::de::Error::invalid_value(serde::de::Unexpected::Str(other), &"\"first\"")),
+    }
 }
 
 /// The answer of `docker.container.read`: one container's run, status and image.

@@ -94,6 +94,9 @@ impl StateRefusal {
 struct SeenNonce {
     expires_ms: u64,
     key: DoneKey,
+    /// Whether the order is in the journal, so a replay of its nonce may carry the step's stored result. A read outside the
+    /// journal has none, even when a journaled read of the same step stored one.
+    journaled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +236,7 @@ impl<R: Run> Executor<R> {
                     SeenNonce {
                         expires_ms,
                         key: key.clone(),
+                        journaled: true,
                     },
                 )
             })
@@ -350,21 +354,23 @@ impl<R: Run> Executor<R> {
             let mut nonces = self.nonces.lock().expect("nonce map lock poisoned");
             nonces.retain(|_, seen| seen.expires_ms > now_ms);
             if let Some(seen) = nonces.get(&order.nonce()) {
-                Some(seen.key.clone())
+                Some((seen.key.clone(), seen.journaled))
             } else {
                 nonces.insert(
                     order.nonce(),
                     SeenNonce {
                         expires_ms: order.expires_ms(),
                         key: key.clone(),
+                        journaled: !key.action.outside_journal(order.input()),
                     },
                 );
                 None
             }
         };
-        if let Some(first_key) = replayed {
-            let first = self
-                .finished(&first_key)
+        if let Some((first_key, journaled)) = replayed {
+            let first = journaled
+                .then(|| self.finished(&first_key))
+                .flatten()
                 .map(|finished| Box::new(reply(&first_key, finished.outcome, Source::Stored)));
             return Err(StateRefusal::ReplayedNonce { first });
         }
@@ -473,10 +479,12 @@ impl<R: Run> Executor<R> {
             outcome: outcome.clone(),
             at_ms: now_ms,
         };
+        // A journaled read's answer is synced before it goes back, so a power loss never drops an answer that went out.
+        let append = |record: &Record| if replay == Replay::First { self.journal.append_synced(record) } else { self.journal.append(record) };
         #[cfg(test)]
-        let written = if self.fail_done.load(std::sync::atomic::Ordering::SeqCst) { Err(JournalError::WriterGone) } else { self.journal.append(&record) };
+        let written = if self.fail_done.load(std::sync::atomic::Ordering::SeqCst) { Err(JournalError::WriterGone) } else { append(&record) };
         #[cfg(not(test))]
-        let written = self.journal.append(&record);
+        let written = append(&record);
         // An at-most-once action keeps its result in memory even when the record is lost: it acted, so a resend answers the
         // result and never runs it again, and after a restart its synced open record ends it as interrupted.
         if !outcome.ends_operation(key.action) || (answers_after_done(key.action, replay) && written.is_err() && replay != Replay::AtMostOnce) {
@@ -1734,5 +1742,99 @@ mod tests {
         assert_eq!(recovered.iter().map(|order| order.outcome.clone()).collect::<Vec<_>>(), vec![run_answer("B")]);
         *run.lock().expect("run lock") = run_answer("C");
         assert_eq!(first_of(executor.handle(&restart_read_order("docker.container.read", N1, FIRST), NOW + 1000)).map(|first| first.outcome), Some(run_answer("B")));
+    }
+
+    /// A power loss: the journal keeps only what was synced. The syncer's periodic sync may not have run yet.
+    fn lose_unsynced<R>(executor: Executor<R>, path: &Path) {
+        let synced = executor.journal.synced_len();
+        drop(executor);
+        std::fs::OpenOptions::new().write(true).open(path).expect("journal").set_len(synced).expect("truncate");
+    }
+
+    #[test]
+    fn a_replay_first_answer_is_synced_before_it_goes_back_so_a_power_loss_keeps_it() {
+        for action in READS {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("journal");
+            let run = Arc::new(std::sync::Mutex::new(run_answer("A")));
+            let (executor, _) = Executor::start(&path, Reading(Arc::clone(&run)), || NOW, |_| {}).expect("start");
+            assert_eq!(executor.handle(&restart_read_order(action, N1, FIRST), NOW).expect("reads").outcome, run_answer("A"));
+            lose_unsynced(executor, &path);
+            *run.lock().expect("run lock") = run_answer("B");
+            let (executor, _) = Executor::start(&path, Reading(Arc::clone(&run)), || NOW + 1000, |_| {}).expect("restart");
+            let first = first_of(executor.handle(&restart_read_order(action, N1, FIRST), NOW + 1000)).expect("the first answer");
+            assert_eq!(first.outcome, run_answer("A"), "{action}: the answer that went out survives the power loss");
+            let again = executor.handle(&restart_read_order(action, N2, FIRST), NOW + 1000).expect("stored");
+            assert_eq!((again.outcome, again.repeat), (run_answer("A"), true), "{action}");
+        }
+    }
+
+    #[test]
+    fn a_replay_first_read_that_expired_waiting_for_its_lock_leaves_the_step_to_a_fresh_nonce() {
+        for action in READS {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("journal");
+            let run = Arc::new(std::sync::Mutex::new(run_answer("A")));
+            let (executor, _) = Executor::start(&path, Reading(Arc::clone(&run)), || NOW, |_| {}).expect("start");
+            let expired = restart_read_order(action, N1, FIRST);
+            assert_eq!(executor.handle(&expired, expired.expires_ms()).expect("expires").outcome, Outcome::failed(ORDER_EXPIRED));
+            let fresh = executor.handle(&restart_read_order(action, N2, FIRST), NOW).expect("reads");
+            assert_eq!((fresh.outcome, fresh.repeat), (run_answer("A"), false), "{action}: the expiry is no first answer");
+            drop(executor);
+            // Nor after a restart: the expiry's done record settles nothing, and the read that ran is the first answer.
+            *run.lock().expect("run lock") = run_answer("B");
+            let (executor, _) = Executor::start(&path, Reading(Arc::clone(&run)), || NOW + 1000, |_| {}).expect("restart");
+            let again = executor.handle(&restart_read_order(action, N3, FIRST), NOW + 1000).expect("stored");
+            assert_eq!((again.outcome, again.repeat), (run_answer("A"), true), "{action}");
+        }
+    }
+
+    #[test]
+    fn a_replay_first_read_that_a_crash_left_only_accepted_leaves_the_step_to_a_fresh_nonce() {
+        for action in READS {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("journal");
+            let accepted = restart_read_order(action, N1, FIRST);
+            let seen = Record::Seen {
+                nonce: accepted.nonce(),
+                key: DoneKey { operation: accepted.operation().clone(), action: accepted.action(), target: accepted.target().clone() },
+                expires_ms: accepted.expires_ms(),
+            };
+            std::fs::write(&path, format!("{}\n", serde_json::to_string(&seen).expect("json"))).expect("journal");
+            let run = Arc::new(std::sync::Mutex::new(run_answer("B")));
+            let (executor, recovered) = Executor::start(&path, Reading(Arc::clone(&run)), || NOW, |_| {}).expect("start");
+            assert_eq!(recovered, vec![], "{action}");
+            assert_eq!(first_of(executor.handle(&accepted, NOW)), None, "{action}: the accepted order never answered");
+            let fresh = executor.handle(&restart_read_order(action, N2, FIRST), NOW).expect("reads");
+            assert_eq!((fresh.outcome, fresh.repeat), (run_answer("B"), false), "{action}: start-up's expiry is no first answer");
+        }
+    }
+
+    #[test]
+    fn a_plain_read_replayed_on_its_own_nonce_never_carries_a_journaled_read_of_the_same_step() {
+        for action in READS {
+            // A journaled read first, then a plain read of the same step.
+            let run = Arc::new(std::sync::Mutex::new(run_answer("A")));
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (executor, _) = Executor::start(&dir.path().join("journal"), Reading(Arc::clone(&run)), || NOW, |_| {}).expect("start");
+            executor.handle(&restart_read_order(action, N1, FIRST), NOW).expect("journaled read");
+            *run.lock().expect("run lock") = run_answer("B");
+            let plain = executor.handle(&restart_read_order(action, N2, None), NOW).expect("plain read");
+            assert_eq!((plain.outcome, plain.repeat), (run_answer("B"), false), "{action}");
+            assert_eq!(first_of(executor.handle(&restart_read_order(action, N2, None), NOW)), None, "{action}: as on main");
+            assert_eq!(first_of(executor.handle(&restart_read_order(action, N1, FIRST), NOW)).map(|first| first.outcome), Some(run_answer("A")));
+
+            // A plain read first, then a journaled read of the same step.
+            let run = Arc::new(std::sync::Mutex::new(run_answer("A")));
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (executor, _) = Executor::start(&dir.path().join("journal"), Reading(Arc::clone(&run)), || NOW, |_| {}).expect("start");
+            executor.handle(&restart_read_order(action, N1, None), NOW).expect("plain read");
+            assert_eq!(first_of(executor.handle(&restart_read_order(action, N1, None), NOW)), None, "{action}");
+            *run.lock().expect("run lock") = run_answer("B");
+            let journaled = executor.handle(&restart_read_order(action, N2, FIRST), NOW).expect("journaled read");
+            assert_eq!((journaled.outcome, journaled.repeat), (run_answer("B"), false), "{action}");
+            assert_eq!(first_of(executor.handle(&restart_read_order(action, N1, None), NOW)), None, "{action}: as on main");
+            assert_eq!(first_of(executor.handle(&restart_read_order(action, N2, FIRST), NOW)).map(|first| first.outcome), Some(run_answer("B")));
+        }
     }
 }

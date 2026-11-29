@@ -263,7 +263,12 @@ fn read_refuses_names_and_budgets_outside_their_shape_before_any_call() {
         json!({"unit": UNIT, "budget_ms": 300_001}),
         json!({"unit": UNIT, "budget_ms": 20_000, "argv": ["x"]}),
         json!({"unit": UNIT, "budget_ms": 20_000, "replay": "last"}),
+        json!({"unit": UNIT, "budget_ms": 20_000, "replay": "First"}),
         json!({"unit": UNIT, "budget_ms": 20_000, "replay": true}),
+        json!({"unit": UNIT, "budget_ms": 20_000, "replay": null}),
+        json!({"unit": UNIT, "budget_ms": 20_000, "replay": {"first": null}}),
+        json!({"unit": UNIT, "budget_ms": 20_000, "replay": ["first"]}),
+        json!({"unit": UNIT, "budget_ms": 20_000, "replay": ["first", 1]}),
     ] {
         assert_eq!(
             unit_read(&Script::new(vec![]), &input)

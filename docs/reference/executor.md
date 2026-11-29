@@ -1114,13 +1114,19 @@ The calls, their environment and their overrides are exactly the SSH reader's, s
 
 ### Journaled reads
 
-`systemd.unit.read` and `docker.container.read` take an optional `"replay": "first"`, the field's only value. An executor with the host family reports the `systemd.unit.read_replay` feature, and one with the docker family `docker.container.read_replay`. Agent `0.47.0` refuses the field, so the Gateway sends it only to a Node that reports the feature. The read runs the same calls and answers the same.
+`systemd.unit.read` and `docker.container.read` take an optional `"replay": "first"`. Only that string opts in: `null`, `{"first": null}`, a list or any other value fails `host.input_invalid` or `docker.input_invalid` before any call, and `Action::replay` reads the order by the same rule. An executor with the host family reports the `systemd.unit.read_replay` feature, and one with the docker family `docker.container.read_replay`. Agent `0.47.0` refuses the field, so the Gateway sends it only to a Node that reports the feature. The read runs the same calls and answers the same.
 
 With it, the order is journaled as `process.read_instance` is (`Action::replay` answers `Replay::First`): a `seen` record, an `open` record, and a `done` record that holds the first answer under the order's Operation, action and target, whether that answer is a run or a failure.
 
-The answer goes back only once its `done` record is written. When that record cannot be written, the order is refused `journal_write_failed` and no answer is kept. Every later delivery of the order gets the recorded answer, within the journal's 24 hours: a resend with the same nonce is refused `replayed_nonce` with it as `first`, and a fresh nonce for the same step gets it with `"repeat": true`.
+The answer goes back only once its `done` record is written and synced to disk, so a power loss never drops an answer that went out. When that record cannot be written, the order is refused `journal_write_failed` and no answer is kept. Only a read that ran is a first answer. An order can expire before it runs, while it waits for the target lock or because a crash left only its `seen` record. That expiry settles nothing, and a fresh order for the step reads.
 
-This holds across an executor restart, and across a reboot once the syncer has synced the record. A read that saw run A answers A after B replaced the run, and a failed read never replays as a success. An `open` read without `done` runs once at startup, and that answer becomes the order's first, since none went back before it.
+A later delivery gets the recorded answer in two windows, across executor restarts and reboots.
+
+The first window is the same order while it is valid. A resend with the same nonce before the order's expiry is refused `replayed_nonce`, with the answer as `first`. After the expiry, the order check refuses the resend, as it refuses every expired order.
+
+The second window is a fresh signed order for the same step. It has a new nonce and the same Operation, action and target. It gets the answer with `"repeat": true` for as long as the journal keeps `done` records, 24 hours.
+
+A read that saw run A answers A after B replaced the run, and a failed read never replays as a success. An `open` read without `done` runs once at startup, and that answer becomes the order's first, since none went back before it. A plain read of the same step stays apart: a resend of its own nonce is refused `replayed_nonce` without a `first`, as it was before, even when a journaled read of the step stored an answer.
 
 The record stays small. An answer whose encoded outcome is over 4 KiB (`MAX_FIRST_ANSWER_BYTES`) is journaled and answered as `executor.answer_too_large`; the read of a run is a few short fields, and a failure keeps only its code. The signed-read path refuses a journaled read (`executor.not_a_read`): its `operation` `read:<target>` is the same for every read of the target, so the order takes the durable order stream as an Operation's step. Without `replay`, a read is unchanged: outside the journal and the target lock, and a resend is a fresh read.
 
