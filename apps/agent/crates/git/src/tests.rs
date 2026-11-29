@@ -5432,3 +5432,391 @@ fn counts_only_gives_the_branch_raw_where_main_trims_unicode_white_space() {
     assert_eq!(main_sync(&tree)["branch"], json!("task-6485"));
     assert_eq!(read["branch"].as_str().map(str::trim), Some("task-6485"));
 }
+
+/// Writes a JSON list into the blob cache and answers its reference.
+fn blob_of(s: &Scratch, content: &serde_json::Value) -> serde_json::Value {
+    use sha2::Digest as _;
+    let bytes = serde_json::to_vec(content).expect("json");
+    let digest = sha2::Sha256::digest(&bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+            hex
+        });
+    std::fs::write(s.at("blobs").join(&digest), bytes).expect("blob");
+    json!({"blob": {"sha256": digest}})
+}
+
+/// A bare repository made by `fast-import`: a chain of `length` empty commits on `main`, and `sides` branches `side-<i>`
+/// of one commit each, branched from the chain in turn. Answers the chain, oldest first, and the side commits.
+fn graph(
+    s: &Scratch,
+    name: &str,
+    length: usize,
+    sides: usize,
+) -> (PathBuf, Vec<String>, Vec<String>) {
+    use std::fmt::Write as _;
+    let repository = s.at(name);
+    std::fs::create_dir(&repository).expect("repository");
+    git(&repository, &["init", "--quiet", "--bare"]);
+    let mut stream = String::new();
+    for mark in 1..=length {
+        let _ = write!(
+            stream,
+            "commit refs/heads/main\nmark :{mark}\ncommitter T <t@t> {mark} +0000\ndata 0\n"
+        );
+        if mark > 1 {
+            let _ = writeln!(stream, "from :{}", mark - 1);
+        }
+        stream.push('\n');
+    }
+    for side in 0..sides {
+        let mark = length + 1 + side;
+        let _ = write!(
+            stream,
+            "commit refs/heads/side-{side}\nmark :{mark}\ncommitter T <t@t> {mark} +0000\ndata 0\nfrom :{}\n\n",
+            1 + side % length
+        );
+    }
+    let marks = s.at(&format!("{name}.marks"));
+    let mut child = Command::new(GIT)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(&repository)
+        .args(["fast-import", "--quiet"])
+        .arg(format!("--export-marks={}", marks.display()))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("fast-import");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stream.as_bytes())
+        .expect("stream");
+    assert!(child.wait().expect("fast-import").success());
+    let mut ids = vec![String::new(); length + sides];
+    for line in std::fs::read_to_string(&marks).expect("marks").lines() {
+        let (mark, id) = line.split_once(' ').expect("mark");
+        let mark: usize = mark.trim_start_matches(':').parse().expect("mark");
+        ids[mark - 1] = id.to_owned();
+    }
+    let sides = ids.split_off(length);
+    (repository, ids, sides)
+}
+
+/// Main's own `rev-list` call (`work.rs`, `unreachable`): `rev-list --ignore-missing <tips> --not --remotes <negatives>`.
+fn main_unreachable(
+    repository: &Path,
+    tips: &[String],
+    negatives: &[String],
+) -> std::collections::BTreeSet<String> {
+    let mut args = vec!["rev-list", "--ignore-missing"];
+    args.extend(tips.iter().map(String::as_str));
+    args.extend(["--not", "--remotes"]);
+    args.extend(negatives.iter().map(String::as_str));
+    git(repository, &args).lines().map(str::to_owned).collect()
+}
+
+/// Main's `held` step (`work.rs`): `rev-list --no-walk --ignore-missing <commits>`, then
+/// `rev-list --ignore-missing <found> --not <heads>`, and the found commits the second call does not name.
+fn main_held(
+    repository: &Path,
+    commits: &[String],
+    heads: &[String],
+) -> std::collections::BTreeSet<String> {
+    let mut args = vec!["rev-list", "--no-walk", "--ignore-missing"];
+    args.extend(commits.iter().map(String::as_str));
+    let found: std::collections::BTreeSet<String> =
+        git(repository, &args).lines().map(str::to_owned).collect();
+    if found.is_empty() || heads.is_empty() {
+        return std::collections::BTreeSet::new();
+    }
+    let mut args = vec!["rev-list", "--ignore-missing"];
+    args.extend(found.iter().map(String::as_str));
+    args.push("--not");
+    args.extend(heads.iter().map(String::as_str));
+    let beyond: std::collections::BTreeSet<String> =
+        git(repository, &args).lines().map(str::to_owned).collect();
+    found.difference(&beyond).cloned().collect()
+}
+
+/// The mask `reached` answers for `held` over `commits`, built bit by bit, independently of the primitive's own encoder.
+fn expected_mask(
+    commits: &[String],
+    held: &std::collections::BTreeSet<String>,
+) -> serde_json::Value {
+    let bits: Vec<bool> = commits.iter().map(|commit| held.contains(commit)).collect();
+    let mask: String = bits
+        .chunks(4)
+        .map(|group| {
+            let value = group
+                .iter()
+                .enumerate()
+                .map(|(at, bit)| if *bit { 1 << (3 - at) } else { 0 })
+                .sum::<u32>();
+            char::from_digit(value, 16).expect("digit")
+        })
+        .collect();
+    json!({"count": bits.iter().filter(|bit| **bit).count(), "mask": mask})
+}
+
+#[test]
+fn count_set_excludes_every_remote_tracking_ref_through_a_symbolic_origin_head_as_main_does() {
+    let s = scratch();
+    let (repository, chain, sides) = graph(&s, "remotes", 40, 6);
+    // origin/main at commit 10, origin/HEAD a symbolic ref to it, and upstream/x at side 3, which only it reaches.
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/origin/main", &chain[9]],
+    );
+    git(
+        &repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/upstream/x", &sides[3]],
+    );
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+    let tips = vec![
+        chain[39].clone(),
+        sides[3].clone(),
+        sides[20 % 6].clone(),
+        missing.clone(),
+    ];
+    let negatives = vec![chain[29].clone(), missing.clone()];
+    let lost = main_unreachable(&repository, &tips, &negatives);
+    assert_eq!(lost.len(), 10 + 1, "chain 31 to 40 and side 2");
+    // The inherited set main subtracts per head, given as a blob.
+    let inherited: Vec<String> = vec![chain[35].clone(), chain[36].clone(), sides[2].clone()];
+    let per_head = |head: &String| {
+        main_unreachable(&repository, std::slice::from_ref(head), &negatives)
+            .into_iter()
+            .filter(|commit| !inherited.contains(commit))
+            .count()
+    };
+    let minus = blob_of(&s, &json!(inherited));
+    let answered = history(&s, &repository, &json!([
+        {"count_set": {"tips": tips, "not": negatives, "not_remotes": true, "ignore_missing": true}},
+        {"count_set": {"tips": [chain[39]], "not": negatives, "not_remotes": true, "ignore_missing": true, "minus": minus}},
+        {"count_set": {"tips": ["refs/heads/side-2", "refs/heads/gone"], "not": negatives, "not_remotes": true, "ignore_missing": true, "minus": minus}},
+        {"count_set": {"tips": tips, "not": negatives, "not_remotes": false, "ignore_missing": true}},
+        {"count_set": {"tips": [missing], "not_remotes": true, "ignore_missing": true}},
+        {"count_set": {"tips": [], "not_remotes": true, "ignore_missing": true}},
+    ]))
+    .expect("history");
+    let mut without_remotes = vec!["rev-list", "--ignore-missing", "--count"];
+    without_remotes.extend(tips.iter().map(String::as_str));
+    without_remotes.push("--not");
+    without_remotes.extend(negatives.iter().map(String::as_str));
+    let without_remotes: usize = git(&repository, &without_remotes).parse().expect("count");
+    assert_eq!(
+        answered,
+        json!({"answers": [lost.len(), per_head(&chain[39]), per_head(&sides[2]), without_remotes, 0, 0]})
+    );
+    assert_eq!(
+        without_remotes,
+        10 + 2,
+        "side 3 counts once the remotes stop excluding it"
+    );
+    // A missing tip without `ignore_missing` fails the read, as a missing ref does.
+    for tips in [json!([missing]), json!(["refs/heads/gone"])] {
+        assert_eq!(
+            code(history(
+                &s,
+                &repository,
+                &json!([
+                    {"count_set": {"tips": tips, "not_remotes": true, "ignore_missing": false}},
+                ])
+            )),
+            "git.read_failed",
+            "{tips}"
+        );
+    }
+    // A symbolic ref given as a revision still refuses: only `not_remotes` reads through one.
+    assert_eq!(
+        code(history(
+            &s,
+            &repository,
+            &json!([
+                {"count_set": {"tips": ["refs/remotes/origin/HEAD"], "not_remotes": false, "ignore_missing": true}},
+            ])
+        )),
+        "git.ref_symbolic"
+    );
+}
+
+#[test]
+fn count_set_counts_past_5000_commits_from_over_1000_tips_given_as_blobs() {
+    let s = scratch();
+    let (repository, chain, sides) = graph(&s, "large", 6000, 1200);
+    git(
+        &repository,
+        &["update-ref", "refs/remotes/origin/main", &chain[499]],
+    );
+    git(
+        &repository,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    let mut tips = sides.clone();
+    tips.push(chain[5999].clone());
+    let negatives: Vec<String> = sides[..10].to_vec();
+    let lost = main_unreachable(&repository, &tips, &negatives);
+    assert!(lost.len() > 5000 + 1000, "{}", lost.len());
+    let minus: Vec<String> = lost.iter().take(5000).cloned().collect();
+    let answered = history(&s, &repository, &json!([
+        {"count_set": {"tips": blob_of(&s, &json!(tips)), "not": blob_of(&s, &json!(negatives)), "not_remotes": true, "ignore_missing": true}},
+        {"count_set": {"tips": blob_of(&s, &json!(tips)), "not": negatives, "not_remotes": true, "ignore_missing": true, "minus": blob_of(&s, &json!(minus))}},
+    ]))
+    .expect("history");
+    assert_eq!(
+        answered,
+        json!({"answers": [lost.len(), lost.len() - 5000]})
+    );
+    // 5,001 entries in any list refuse before anything runs.
+    let mut over = tips.clone();
+    over.extend(chain[..5001 - tips.len()].iter().cloned());
+    for query in [
+        json!({"count_set": {"tips": blob_of(&s, &json!(over)), "not_remotes": true, "ignore_missing": true}}),
+        json!({"count_set": {"tips": [chain[0]], "not": blob_of(&s, &json!(over)), "not_remotes": true, "ignore_missing": true}}),
+        json!({"count_set": {"tips": [chain[0]], "not_remotes": true, "ignore_missing": true, "minus": blob_of(&s, &json!(over))}}),
+        json!({"reached": {"commits": blob_of(&s, &json!(over)), "from": [chain[0]]}}),
+        json!({"reached": {"commits": [chain[0]], "from": blob_of(&s, &json!(over))}}),
+        json!({"reached": {"commits": [chain[0]], "from": [chain[0]], "not": blob_of(&s, &json!(over))}}),
+    ] {
+        assert_eq!(
+            code(history(&s, &repository, &json!([query]))),
+            "git.input_invalid",
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn reached_answers_main_held_step_as_a_mask_at_1_8_4999_and_5000_commits() {
+    let s = scratch();
+    let (repository, chain, sides) = graph(&s, "held", 5200, 40);
+    let missing = "abcdefabcdefabcdefabcdefabcdefabcdefabcd".to_owned();
+    // The default's heads: chain 3000 and sides 0 to 9; `not` excludes what chain 1000 reaches.
+    let heads: Vec<String> = std::iter::once(chain[2999].clone())
+        .chain(sides[..10].iter().cloned())
+        .collect();
+    // Every list mixes held commits on both sides of the heads, side commits and a missing id.
+    let pool: Vec<String> = chain
+        .iter()
+        .rev()
+        .cloned()
+        .chain(sides.iter().cloned())
+        .collect();
+    for size in [1_usize, 8, 4999, 5000] {
+        let mut commits: Vec<String> = pool.iter().skip(100).take(size).cloned().collect();
+        if size >= 8 {
+            commits[1] = missing.clone();
+            commits[3] = chain[4000].clone();
+            commits[5] = sides[4].clone();
+            commits[6] = sides[30].clone();
+            commits[7] = commits[0].clone();
+        }
+        let held = main_held(&repository, &commits, &heads);
+        // Chain 3000 down to the list's last commit, and side 4.
+        assert!(size < 4999 || held.len() == size - 2099, "{}", held.len());
+        let input = if size > 8 {
+            blob_of(&s, &json!(commits))
+        } else {
+            json!(commits)
+        };
+        let answered = history(
+            &s,
+            &repository,
+            &json!([
+                {"reached": {"commits": input, "from": heads}},
+                {"reached": {"commits": input, "from": heads, "not": [chain[999]]}},
+            ]),
+        )
+        .expect("history");
+        let below: std::collections::BTreeSet<String> =
+            git(&repository, &["rev-list", &chain[999]])
+                .lines()
+                .map(str::to_owned)
+                .collect();
+        let outside: std::collections::BTreeSet<String> =
+            held.difference(&below).cloned().collect();
+        assert_eq!(
+            answered,
+            json!({"answers": [expected_mask(&commits, &held), expected_mask(&commits, &outside)]}),
+            "{size}"
+        );
+        assert_eq!(
+            answered["answers"][0]["mask"].as_str().map(str::len),
+            Some(size.div_ceil(4))
+        );
+        if size == 8 {
+            // Commits 0, 2 and 4 are chain 5100, 5098 and 5096, past every head; 1 is missing, 3 is chain 4001, also past them, 5
+            // is side 4 under a head, 6 is side 30 under none, and 7 repeats 0.
+            assert_eq!(answered["answers"][0], json!({"count": 1, "mask": "04"}));
+        }
+    }
+    assert_eq!(
+        history(
+            &s,
+            &repository,
+            &json!([{"reached": {"commits": [chain[0]], "from": [chain[0]]}}])
+        ),
+        Ok(json!({"answers": [{"count": 1, "mask": "8"}]}))
+    );
+    assert_eq!(
+        history(
+            &s,
+            &repository,
+            &json!([
+                {"reached": {"commits": [], "from": [chain[0]]}},
+                {"reached": {"commits": [chain[0]], "from": []}},
+                {"reached": {"commits": [chain[0]], "from": ["refs/heads/gone", missing]}},
+            ])
+        ),
+        Ok(
+            json!({"answers": [{"count": 0, "mask": ""}, {"count": 0, "mask": "0"}, {"count": 0, "mask": "0"}]})
+        )
+    );
+}
+
+#[test]
+fn set_queries_refuse_short_ids_unknown_fields_and_nulls() {
+    let s = scratch();
+    let (repository, chain, _) = graph(&s, "refusals", 3, 0);
+    let short = &chain[0][..39];
+    for query in [
+        json!({"count_set": {"tips": [short], "not_remotes": true, "ignore_missing": true}}),
+        json!({"count_set": {"tips": [chain[0]], "not_remotes": true, "ignore_missing": true, "minus": [short]}}),
+        json!({"count_set": {"tips": [chain[0]], "not_remotes": true, "ignore_missing": true, "minus": ["refs/heads/main"]}}),
+        json!({"count_set": {"tips": [chain[0]], "not_remotes": true}}),
+        json!({"count_set": {"tips": [chain[0]], "not_remotes": true, "ignore_missing": true, "not": null}}),
+        json!({"count_set": {"tips": [chain[0]], "not_remotes": true, "ignore_missing": true, "limit": 5}}),
+        json!({"reached": {"commits": ["refs/heads/main"], "from": [chain[0]]}}),
+        json!({"reached": {"commits": [chain[0]], "from": [short]}}),
+        json!({"reached": {"commits": [chain[0]]}}),
+        json!({"reached": {"commits": blob_of(&s, &json!(["refs/heads/main"])), "from": [chain[0]]}}),
+    ] {
+        assert_eq!(
+            code(history(&s, &repository, &json!([query]))),
+            "git.input_invalid",
+            "{query}"
+        );
+    }
+    // A set query tells a missing repository apart, as `ref` does.
+    assert_eq!(
+        code(history(
+            &s,
+            &s.at("gone"),
+            &json!([
+                {"reached": {"commits": [chain[0]], "from": [chain[0]]}},
+            ])
+        )),
+        "git.repository_missing"
+    );
+}

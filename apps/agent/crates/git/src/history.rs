@@ -54,17 +54,51 @@ enum Query {
     CommonPaths {
         to: String,
         base: String,
-        against: Against,
+        against: Set,
         names: u8,
+    },
+    /// How many commits `tips` reach that neither `not` nor, with `not_remotes`, any ref under `refs/remotes/` reaches, less
+    /// the commits of `minus`: exact, with no list.
+    CountSet {
+        tips: Set,
+        #[serde(default)]
+        not: Set,
+        not_remotes: bool,
+        ignore_missing: bool,
+        #[serde(default)]
+        minus: Set,
+    },
+    /// Which of `commits` the repository holds and `from` reaches but `not` does not, as a mask over `commits`.
+    Reached {
+        commits: Set,
+        from: Set,
+        #[serde(default)]
+        not: Set,
     },
 }
 
-/// The revisions of `common_paths`: a list in the order, or a blob that holds a JSON list of full object ids.
+/// A list of an order: inline, or a blob that holds a JSON list of full object ids. Either holds at most 5,000 entries.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum Against {
+enum Set {
     Listed(Vec<String>),
     Blob(BlobRef),
+}
+
+impl Default for Set {
+    fn default() -> Self {
+        Self::Listed(Vec::new())
+    }
+}
+
+impl Set {
+    /// The list, once [`check`] has read a blob into it.
+    fn listed(&self) -> Result<&[String], Failure> {
+        match self {
+            Self::Listed(listed) => Ok(listed),
+            Self::Blob(_) => Err(Failure::new(CODE, "a blob list was not read")),
+        }
+    }
 }
 
 /// One answer, in the order of the queries.
@@ -73,7 +107,7 @@ enum Against {
 pub enum Answer {
     /// `holds` and `reachable` without truncation flags are lists of commits; `reachable` adds its flag.
     Commits(Vec<String>),
-    /// `count`.
+    /// `count` and `count_set`.
     Count(u32),
     /// `merge_base` and `ref`.
     Commit(Option<String>),
@@ -97,6 +131,14 @@ pub enum Answer {
         /// The first of those paths, decoded as lossy UTF-8 and sorted.
         names: Vec<String>,
     },
+    /// `reached`.
+    Reached {
+        /// How many of the given commits are reached.
+        count: u32,
+        /// One bit per given commit, in order and most significant first, as lowercase hex padded with zero bits to a
+        /// whole digit.
+        mask: String,
+    },
 }
 
 /// What a history read answers.
@@ -117,9 +159,9 @@ pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failu
     read_since(system, input, std::time::Instant::now())
 }
 
-/// [`history_read`] with its budget counted from `since`. A read that asks `ref` or `common_paths` takes one budget rule
-/// here: whatever it answers, an error or a success, once its deadline has passed the answer is `git.read_timeout`. Every
-/// other read is bounded as on main.
+/// [`history_read`] with its budget counted from `since`. A read that asks `ref`, `common_paths`, `count_set` or `reached`
+/// takes one budget rule here: whatever it answers, an error or a success, once its deadline has passed the answer is
+/// `git.read_timeout`. Every other read is bounded as on main.
 pub(crate) fn read_since(
     system: &NodeSystem,
     input: &Value,
@@ -154,8 +196,8 @@ fn read(
     for query in &mut input.queries {
         check(system, query)?;
     }
-    // Only a read that asks `ref` or `common_paths` counts its budget from the read's start and checks it in its in-memory
-    // work; every other read is bounded from here, as on main.
+    // Only a read that asks `ref`, `common_paths`, `count_set` or `reached` counts its budget from the read's start and
+    // checks it in its in-memory work; every other read is bounded from here, as on main.
     let typed = input.queries.iter().any(Query::constant);
     let since = if typed {
         since
@@ -163,8 +205,8 @@ fn read(
         std::time::Instant::now()
     };
     let system = &system.targeted_since(input.at.as_ref(), Some(input.budget_ms), since)?;
-    // A read that asks `ref` or `common_paths` tells a missing repository apart, so a caller can read a missing mirror as
-    // holding no ref; every other read fails as before.
+    // A read that asks `ref`, `common_paths`, `count_set` or `reached` tells a missing repository apart, so a caller can
+    // read a missing mirror as holding no ref; every other read fails as before.
     if typed && !present(system, &repository)? {
         return Err(Failure::new(
             "git.repository_missing",
@@ -172,11 +214,12 @@ fn read(
         ));
     }
     require_repository(system, CODE, &repository, crate::Kind::Root)?;
-    let width = if input
-        .queries
-        .iter()
-        .any(|query| matches!(query, Query::CommonPaths { .. }))
-    {
+    let width = if input.queries.iter().any(|query| {
+        matches!(
+            query,
+            Query::CommonPaths { .. } | Query::CountSet { .. } | Query::Reached { .. }
+        )
+    }) {
         width(system, &repository)?
     } else {
         0
@@ -204,8 +247,9 @@ fn read(
     }
     let mut history = History { answers };
     system.mark("sizing");
-    // `ref` and `common_paths` answers are constant in size apart from at most 5 names: they take nothing from the lists'
-    // share, and the whole answer is held to the receipt's own bound below.
+    // `ref`, `count_set`, `common_paths` and `reached` answers are constant in size apart from at most 5 names or a mask of
+    // at most 1,250 digits: they take nothing from the lists' share, and the whole answer is held to the receipt's own
+    // bound below.
     let shared = History {
         answers: history
             .answers
@@ -274,9 +318,13 @@ fn width(system: &NodeSystem, repository: &Path) -> Result<usize, Failure> {
 }
 
 impl Query {
-    /// Whether the query's answer is constant in size: `ref`, and `common_paths` apart from its at most 5 names.
+    /// Whether the query's answer is constant in size: `ref`, `count_set`, `common_paths` apart from its at most 5 names, and
+    /// `reached` apart from its mask of at most 1,250 digits.
     fn constant(&self) -> bool {
-        matches!(self, Self::Ref(_) | Self::CommonPaths { .. })
+        matches!(
+            self,
+            Self::Ref(_) | Self::CommonPaths { .. } | Self::CountSet { .. } | Self::Reached { .. }
+        )
     }
 }
 
@@ -426,13 +474,233 @@ fn answer(
             base,
             against,
             names,
-        } => {
-            let Against::Listed(against) = against else {
-                return Err(Failure::new(CODE, "against's blob was not read"));
-            };
-            common_paths(system, repository, [to, base], against, *names, width)?
-        }
+        } => common_paths(
+            system,
+            repository,
+            [to, base],
+            against.listed()?,
+            *names,
+            width,
+        )?,
+        Query::CountSet { .. } | Query::Reached { .. } => sets(system, repository, query, width)?,
     })
+}
+
+/// `count_set` and `reached`, once every object id is checked to be full.
+fn sets(
+    system: &NodeSystem,
+    repository: &Path,
+    query: &Query,
+    width: usize,
+) -> Result<Answer, Failure> {
+    match query {
+        Query::CountSet {
+            tips,
+            not,
+            not_remotes,
+            ignore_missing,
+            minus,
+        } => {
+            let lists = [tips.listed()?, not.listed()?, minus.listed()?];
+            full(lists.iter().flat_map(|list| list.iter()), width)?;
+            let missing = if *ignore_missing {
+                Missing::Skip
+            } else {
+                Missing::Fail
+            };
+            let remotes = if *not_remotes {
+                Remotes::Excluded
+            } else {
+                Remotes::Ignored
+            };
+            Ok(Answer::Count(count_set(
+                system, repository, lists, remotes, missing,
+            )?))
+        }
+        Query::Reached { commits, from, not } => {
+            let lists = [commits.listed()?, from.listed()?, not.listed()?];
+            full(lists.iter().flat_map(|list| list.iter()), width)?;
+            membership(system, repository, lists)
+        }
+        _ => Err(Failure::new(CODE, "no set query")),
+    }
+}
+
+/// What a revision that names nothing does: skipped, or the read fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    Skip,
+    Fail,
+}
+
+/// Whether `count_set` excludes what every ref under `refs/remotes/` reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Remotes {
+    Excluded,
+    Ignored,
+}
+
+/// Refuses an object id that is not full in the repository's object format (`width` hex digits), so no shorter one resolves
+/// as an abbreviation.
+fn full<'a>(values: impl IntoIterator<Item = &'a String>, width: usize) -> Result<(), Failure> {
+    if values
+        .into_iter()
+        .any(|value| !value.starts_with("refs/") && value.len() != width)
+    {
+        return Err(invalid(
+            "an object id is not full in the repository's object format",
+        ));
+    }
+    Ok(())
+}
+
+/// The objects a list of revisions names, in order: an object id as given, a ref resolved one level. A ref that names
+/// nothing is skipped or fails, as `missing` says.
+fn objects(
+    system: &NodeSystem,
+    repository: &Path,
+    values: &[String],
+    missing: Missing,
+) -> Result<Vec<String>, Failure> {
+    let mut objects = Vec::with_capacity(values.len());
+    for value in values {
+        if !value.starts_with("refs/") {
+            objects.push(value.clone());
+        } else if let Some(object) = resolve(system, CODE, repository, value)? {
+            objects.push(object);
+        } else if missing == Missing::Fail {
+            return Err(Failure::new(CODE, format!("{value} names no object")));
+        }
+    }
+    Ok(objects)
+}
+
+/// The commits `tips` reach and `not` does not, missing ones skipped (`--ignore-missing`), as a set, checking the budget
+/// every [`BATCH`] commits.
+fn walked(
+    system: &NodeSystem,
+    repository: &Path,
+    tips: &[String],
+    not: &[String],
+) -> Result<std::collections::HashSet<String>, Failure> {
+    let excluded: Vec<String> = not.iter().map(|object| format!("^{object}")).collect();
+    let mut args = vec!["rev-list", "--ignore-missing", "--end-of-options"];
+    args.extend(tips.iter().chain(&excluded).map(String::as_str));
+    args.push("--");
+    let listed = system.text(CODE, repository, &args)?;
+    let mut walked = std::collections::HashSet::new();
+    for (index, commit) in listed.lines().enumerate() {
+        if index % BATCH == 0 {
+            system.within_budget()?;
+        }
+        walked.insert(commit.to_owned());
+    }
+    system.within_budget()?;
+    Ok(walked)
+}
+
+/// `count_set`: `rev-list [--ignore-missing] --not --remotes --not <tips> ^<not>…`, with `--count` when `minus` is empty,
+/// else listed and counted without the commits of `minus`, checking the budget every [`BATCH`] commits. `--remotes` reads
+/// every ref under `refs/remotes/`, a symbolic one through its target, and names none of them.
+fn count_set(
+    system: &NodeSystem,
+    repository: &Path,
+    [tips, not, minus]: [&[String]; 3],
+    remotes: Remotes,
+    missing: Missing,
+) -> Result<u32, Failure> {
+    let tips = objects(system, repository, tips, missing)?;
+    if tips.is_empty() {
+        return Ok(0);
+    }
+    let excluded: Vec<String> = objects(system, repository, not, missing)?
+        .into_iter()
+        .map(|object| format!("^{object}"))
+        .collect();
+    let mut args = vec!["rev-list"];
+    if missing == Missing::Skip {
+        args.push("--ignore-missing");
+    }
+    if minus.is_empty() {
+        args.push("--count");
+    }
+    if remotes == Remotes::Excluded {
+        args.extend(["--not", "--remotes", "--not"]);
+    }
+    args.push("--end-of-options");
+    args.extend(tips.iter().chain(&excluded).map(String::as_str));
+    args.push("--");
+    let listed = system.text(CODE, repository, &args)?;
+    let count = if minus.is_empty() {
+        listed
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| Failure::new(CODE, "rev-list answered no count"))?
+    } else {
+        let minus: std::collections::HashSet<&str> = minus.iter().map(String::as_str).collect();
+        let mut count = 0;
+        for (index, commit) in listed.lines().enumerate() {
+            if index % BATCH == 0 {
+                system.within_budget()?;
+            }
+            count += usize::from(!minus.contains(commit));
+        }
+        system.within_budget()?;
+        count
+    };
+    u32::try_from(count).map_err(|_| Failure::new(CODE, "the count passes 2^32"))
+}
+
+/// `reached`: the commits of `commits` the repository holds (`rev-list --no-walk --ignore-missing`), less those not
+/// reached from `from` (`rev-list --ignore-missing <held> ^<from>…`), less those reached from `not`. A ref of `from` or
+/// `not` that names nothing, and a missing object id, is skipped.
+fn membership(
+    system: &NodeSystem,
+    repository: &Path,
+    [commits, from, not]: [&[String]; 3],
+) -> Result<Answer, Failure> {
+    let from = objects(system, repository, from, Missing::Skip)?;
+    let not = objects(system, repository, not, Missing::Skip)?;
+    let mut held = std::collections::HashSet::new();
+    if !from.is_empty() && !commits.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        let found: Vec<String> = holds(system, repository, commits)?
+            .into_iter()
+            .filter(|commit| seen.insert(commit.clone()))
+            .collect();
+        if !found.is_empty() {
+            let beyond = walked(system, repository, &found, &from)?;
+            held = found
+                .into_iter()
+                .filter(|commit| !beyond.contains(commit))
+                .collect();
+        }
+        if !not.is_empty() && !held.is_empty() {
+            let tips: Vec<String> = held.iter().cloned().collect();
+            let outside = walked(system, repository, &tips, &not)?;
+            held.retain(|commit| outside.contains(commit));
+        }
+    }
+    let (count, mask) = mask(commits, &held);
+    Ok(Answer::Reached { count, mask })
+}
+
+/// One bit per commit of the list, in order: bit `i` is the `8 >> (i % 4)` bit of hex digit `i / 4`, set when `held` holds
+/// commit `i`. The last digit's unused bits are zero, so `n` commits make `⌈n / 4⌉` lowercase digits. Answers the set bits too.
+fn mask(commits: &[String], held: &std::collections::HashSet<String>) -> (u32, String) {
+    let mut count = 0;
+    let mut digits = String::with_capacity(commits.len().div_ceil(4));
+    for group in commits.chunks(4) {
+        let mut digit = 0;
+        for (bit, commit) in group.iter().enumerate() {
+            if held.contains(commit) {
+                digit |= 8 >> bit;
+                count += 1;
+            }
+        }
+        digits.extend(char::from_digit(digit, 16));
+    }
+    (count, digits)
 }
 
 /// `common_paths`: Δ(base, to), then its intersection with Δ(c, to) for the commit c each held revision of `against` names,
@@ -561,17 +829,7 @@ fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
             against,
             names,
         } => {
-            if let Against::Blob(blob) = against {
-                let listed: Vec<String> = serde_json::from_slice(&blob.bytes(system, CODE)?)
-                    .map_err(|_| invalid("against's blob holds no JSON list of commits"))?;
-                listed
-                    .iter()
-                    .try_for_each(|value| commit(value).map(|_| ()))?;
-                *against = Against::Listed(listed);
-            }
-            let Against::Listed(against) = against else {
-                return Err(invalid("against's blob was not read"));
-            };
+            let against = load(system, against)?;
             if against.len() > COMMITS || *names > NAMES {
                 return Err(invalid(
                     "against names more than 5000 revisions, or names is not 0 to 5",
@@ -581,6 +839,53 @@ fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
                 .and_then(|()| revision(base))
                 .and_then(|()| against.iter().try_for_each(revision))
         }
+        Query::CountSet {
+            tips, not, minus, ..
+        } => {
+            for list in [&mut *tips, &mut *not] {
+                bounded(load(system, list)?)?
+                    .iter()
+                    .try_for_each(revision)?;
+            }
+            bounded(load(system, minus)?)?
+                .iter()
+                .try_for_each(|value| commit(value).map(|_| ()))
+        }
+        Query::Reached { commits, from, not } => {
+            bounded(load(system, commits)?)?
+                .iter()
+                .try_for_each(|value| commit(value).map(|_| ()))?;
+            for list in [&mut *from, &mut *not] {
+                bounded(load(system, list)?)?
+                    .iter()
+                    .try_for_each(revision)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A list of at most 5,000 entries.
+fn bounded(list: &[String]) -> Result<&[String], Failure> {
+    if list.len() > COMMITS {
+        return Err(invalid("a list names more than 5000 entries"));
+    }
+    Ok(list)
+}
+
+/// The list a [`Set`] holds: a blob is read here, from the executor's cache, into the list of full object ids it holds.
+fn load<'a>(system: &NodeSystem, set: &'a mut Set) -> Result<&'a mut Vec<String>, Failure> {
+    if let Set::Blob(blob) = set {
+        let listed: Vec<String> = serde_json::from_slice(&blob.bytes(system, CODE)?)
+            .map_err(|_| invalid("a blob holds no JSON list of commits"))?;
+        listed
+            .iter()
+            .try_for_each(|value| commit(value).map(|_| ()))?;
+        *set = Set::Listed(listed);
+    }
+    match set {
+        Set::Listed(listed) => Ok(listed),
+        Set::Blob(_) => Err(invalid("a blob list was not read")),
     }
 }
 
