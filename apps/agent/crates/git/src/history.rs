@@ -112,6 +112,16 @@ pub struct History {
 /// `git.input_invalid`, `git.repository_refused`, `git.ref_symbolic`, `git.read_failed`, `git.read_timeout`,
 /// `git.instance_unavailable` or `git.instance_unreachable`.
 pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failure> {
+    read_since(system, input, std::time::Instant::now())
+}
+
+/// [`history_read`] with its budget counted from `since`, so the budget covers the whole read, a blob of `against`
+/// included, and the decoding after the last call: a read that ends past it fails `git.read_timeout`.
+pub(crate) fn read_since(
+    system: &NodeSystem,
+    input: &Value,
+    since: std::time::Instant,
+) -> Result<History, Failure> {
     let mut input: HistoryInput = parse(input)?;
     let repository = path(&input.repository, "repository")?;
     if input.queries.is_empty() || input.queries.len() > QUERIES {
@@ -120,8 +130,32 @@ pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failu
     for query in &mut input.queries {
         check(system, query)?;
     }
-    let system = &system.targeted(input.at.as_ref(), Some(input.budget_ms))?;
+    let system = &system.targeted_since(input.at.as_ref(), Some(input.budget_ms), since)?;
+    // A read that asks `ref` or `common_paths` tells a missing repository apart, so a caller can read a missing mirror as
+    // holding no ref; every other read fails as before.
+    if input.queries.iter().any(Query::constant) && !present(system, &repository)? {
+        return Err(Failure::new(
+            "git.repository_missing",
+            repository.display().to_string(),
+        ));
+    }
     require_repository(system, CODE, &repository, crate::Kind::Root)?;
+    let width = if input
+        .queries
+        .iter()
+        .any(|query| matches!(query, Query::CommonPaths { .. }))
+    {
+        match system
+            .text(CODE, &repository, &["rev-parse", "--show-object-format"])?
+            .trim()
+        {
+            "sha1" => 40,
+            "sha256" => 64,
+            other => return Err(Failure::new(CODE, format!("object format {other}"))),
+        }
+    } else {
+        0
+    };
     let mut answers = Vec::with_capacity(input.queries.len());
     let mut changed = Vec::new();
     let mut reached = Vec::new();
@@ -131,6 +165,7 @@ pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failu
             &repository,
             query,
             answers.len(),
+            width,
             &mut changed,
             &mut reached,
         )?;
@@ -143,9 +178,25 @@ pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failu
         }
     }
     let mut history = History { answers };
-    let mut left = ANSWER_BYTES
-        .checked_sub(embedded(&history))
+    // `ref` and `common_paths` answers are constant in size apart from at most 5 names: they take nothing from the lists'
+    // share, and the whole answer is held to the receipt's own bound below.
+    let shared = History {
+        answers: history
+            .answers
+            .iter()
+            .zip(&input.queries)
+            .filter(|(_, query)| !query.constant())
+            .map(|(answer, _)| answer.clone())
+            .collect(),
+    };
+    let shared_left = ANSWER_BYTES
+        .checked_sub(embedded(&shared))
         .ok_or_else(|| Failure::new(CODE, "the answers exceed the answer's bound"))?;
+    // Only when the names are so long that the lists' share would pass the receipt's bound do the lists give way.
+    let receipt_left = orbit_executor_core::relay::MAX_OUTPUT_BYTES
+        .checked_sub(embedded(&history))
+        .ok_or_else(|| Failure::new(CODE, "the answers exceed the receipt's bound"))?;
+    let mut left = shared_left.min(receipt_left);
     // Every list shares the bound in query order, whatever its kind: an earlier answer is never cut for a later one.
     let mut pending: Vec<(usize, Vec<String>)> = changed.into_iter().chain(reached).collect();
     pending.sort_by_key(|(at, _)| *at);
@@ -169,7 +220,27 @@ pub fn history_read(system: &NodeSystem, input: &Value) -> Result<History, Failu
             _ => {}
         }
     }
+    let fits = serde_json::to_string(&history)
+        .is_ok_and(|output| orbit_executor_core::relay::output_fits(&output));
+    if !fits {
+        return Err(Failure::new(CODE, "the answers exceed the receipt's bound"));
+    }
+    system.within_budget()?;
     Ok(history)
+}
+
+impl Query {
+    /// Whether the query's answer is constant in size: `ref`, and `common_paths` apart from its at most 5 names.
+    fn constant(&self) -> bool {
+        matches!(self, Self::Ref(_) | Self::CommonPaths { .. })
+    }
+}
+
+/// Whether a repository is there to read: the path resolves and holds `HEAD` (a bare repository) or `.git`.
+fn present(system: &NodeSystem, repository: &Path) -> Result<bool, Failure> {
+    Ok(system.exists(CODE, repository)?
+        && (system.exists(CODE, &repository.join("HEAD"))?
+            || system.exists(CODE, &repository.join(".git"))?))
 }
 
 /// One query's answer. `changed_paths` and `reachable` answer empty lists here and leave their items in `changed` and
@@ -179,6 +250,7 @@ fn answer(
     repository: &Path,
     query: &Query,
     index: usize,
+    width: usize,
     changed: &mut Vec<(usize, Vec<String>)>,
     reached: &mut Vec<(usize, Vec<String>)>,
 ) -> Result<Answer, Failure> {
@@ -267,21 +339,31 @@ fn answer(
             let Against::Listed(against) = against else {
                 return Err(Failure::new(CODE, "against's blob was not read"));
             };
-            common_paths(system, repository, to, base, against, *names)?
+            common_paths(system, repository, [to, base], against, *names, width)?
         }
     })
 }
 
-/// `common_paths`: Δ(base, to), then its intersection with Δ(a, to) for each held revision a of `against` in order, until
-/// the intersection is empty. Paths are compared as the raw bytes Git names them; only the names shown are decoded.
+/// `common_paths`: Δ(base, to), then its intersection with Δ(c, to) for the commit c each held revision of `against` names,
+/// in order, until the intersection is empty. Paths are compared as the raw bytes Git names them; only the names shown are
+/// decoded. Every object id is full in the repository's own format (`width` hex digits), so no shorter one resolves.
 fn common_paths(
     system: &NodeSystem,
     repository: &Path,
-    to: &str,
-    base: &str,
+    [to, base]: [&str; 2],
     against: &[String],
     names: u8,
+    width: usize,
 ) -> Result<Answer, Failure> {
+    if [to, base]
+        .into_iter()
+        .chain(against.iter().map(String::as_str))
+        .any(|value| !value.starts_with("refs/") && value.len() != width)
+    {
+        return Err(invalid(
+            "an object id is not full in the repository's object format",
+        ));
+    }
     let (to, base) = (
         object(system, repository, to)?,
         object(system, repository, base)?,
@@ -306,27 +388,27 @@ fn common_paths(
     };
     let mut common = delta(&base)?;
     let base_count = u32::try_from(common.len()).unwrap_or(u32::MAX);
-    let mut revisions = Vec::with_capacity(against.len());
-    for value in against {
-        if value.starts_with("refs/") {
-            revisions.extend(resolve(system, CODE, repository, value)?);
-        } else {
-            revisions.push(value.clone());
-        }
-    }
-    for from in holds(system, repository, &revisions)? {
+    // A ref that names nothing fails, as `to` and `base` do; a missing object id is skipped below.
+    let revisions = against
+        .iter()
+        .map(|value| object(system, repository, value))
+        .collect::<Result<Vec<_>, _>>()?;
+    for from in commits(system, repository, &revisions)? {
         if common.is_empty() {
             break;
         }
         let other = delta(&from)?;
         common.retain(|path| other.contains(path));
     }
-    let mut shown: Vec<String> = common
-        .iter()
-        .map(|path| String::from_utf8_lossy(path).into_owned())
-        .collect();
-    shown.sort();
-    shown.truncate(usize::from(names));
+    let mut shown: Vec<String> = Vec::new();
+    if names > 0 {
+        shown = common
+            .iter()
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect();
+        shown.sort();
+        shown.truncate(usize::from(names));
+    }
     Ok(Answer::Common {
         base_count,
         count: u32::try_from(common.len()).unwrap_or(u32::MAX),
@@ -424,6 +506,33 @@ fn object(system: &NodeSystem, repository: &Path, value: &str) -> Result<String,
     }
     resolve(system, CODE, repository, value)?
         .ok_or_else(|| Failure::new(CODE, format!("{value} names no object")))
+}
+
+/// The commits the objects of a list name, peeled (a tag to the commit it names), in the list's order and once each; an
+/// object the repository lacks is skipped.
+fn commits(
+    system: &NodeSystem,
+    repository: &Path,
+    objects: &[String],
+) -> Result<Vec<String>, Failure> {
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec![
+        "rev-list",
+        "--no-walk=unsorted",
+        "--ignore-missing",
+        "--end-of-options",
+    ];
+    args.extend(objects.iter().map(String::as_str));
+    args.push("--");
+    let listed = system.text(CODE, repository, &args)?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(listed
+        .lines()
+        .filter(|commit| seen.insert(*commit))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// The commits of a list the repository holds, in the list's order.

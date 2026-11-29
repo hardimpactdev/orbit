@@ -333,11 +333,21 @@ impl NodeSystem {
         at: Option<&At>,
         budget_ms: Option<u64>,
     ) -> Result<Self, Failure> {
+        self.targeted_since(at, budget_ms, Instant::now())
+    }
+
+    /// [`Self::targeted`], with the budget counted from `since`: the moment the order's work began.
+    pub(crate) fn targeted_since(
+        &self,
+        at: Option<&At>,
+        budget_ms: Option<u64>,
+        since: Instant,
+    ) -> Result<Self, Failure> {
         let guest = at.map(At::checked).transpose()?;
         let budget_ms = budget_ms.map(budget).transpose()?;
         let mut system = self.clone();
         if let Some(ms) = budget_ms {
-            system.deadline = Some(Instant::now() + Duration::from_millis(ms));
+            system.deadline = Some(since + Duration::from_millis(ms));
         }
         if let Some(guest) = &guest {
             let url = format!(
@@ -364,6 +374,20 @@ impl NodeSystem {
         }
         system.guest = guest;
         Ok(system)
+    }
+
+    /// `git.read_timeout` once the order's budget is spent, so work done after the last call never answers late.
+    pub(crate) fn within_budget(&self) -> Result<(), Failure> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(Failure::new(
+                "git.read_timeout",
+                "the order's budget is spent",
+            ));
+        }
+        Ok(())
     }
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {

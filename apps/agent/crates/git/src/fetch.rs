@@ -186,6 +186,18 @@ fn imported(
         ));
     }
     crate::require_repository(system, CODE, repository, crate::Kind::Repository)?;
+    let (mut settings, _) = transport(source);
+    // The prerequisites are verified before every answer, so a repository that lacks one never reads as importable.
+    let verified = system.run(
+        REMOTE_SECONDS,
+        repository,
+        &settings,
+        &[],
+        &["bundle", "verify", "--quiet", "--", bundle.as_str()],
+    )?;
+    if verified.code != Some(0) {
+        return Err(transport_failure(source, "bundle verify", &verified));
+    }
     let Some(object) = listed(system, repository, source, reference)? else {
         return Ok(Fetched {
             commit: None,
@@ -203,8 +215,13 @@ fn imported(
             ),
         ));
     }
-    let had = holds_commit(system, repository, &object)?;
-    let (mut settings, _) = transport(source);
+    // The ref must name a commit itself: a tag, tree or blob is refused, before the fetch when the repository already holds
+    // it and after the fetch otherwise, so the answer never names an object it did not verify as a commit.
+    let had = match peeled(system, repository, &object)? {
+        Some(commit) if commit == object => true,
+        None => false,
+        Some(_) => return Err(Failure::new(CODE, "the bundle's ref names no commit")),
+    };
     settings.extend(["gc.auto=0".to_owned(), "maintenance.auto=false".to_owned()]);
     let args = [
         "fetch",
@@ -220,15 +237,18 @@ fn imported(
     if ran.code != Some(0) {
         return Err(transport_failure(source, "fetch", &ran));
     }
+    if peeled(system, repository, &object)?.as_deref() != Some(object.as_str()) {
+        return Err(Failure::new(CODE, "the bundle's ref names no commit"));
+    }
     Ok(Fetched {
         commit: Some(object),
         changes: u32::from(!had),
     })
 }
 
-/// Whether the repository holds `<object>^{commit}`: `rev-parse --verify --quiet` exits 0 when it does and 1, silent, when
-/// it does not. Any other answer fails.
-fn holds_commit(system: &NodeSystem, repository: &Path, object: &str) -> Result<bool, Failure> {
+/// The commit `<object>^{commit}` names, or `None` when the repository lacks it: `rev-parse --verify --quiet` exits 0 with
+/// the commit, and 1, silent, when nothing is there. Any other answer, such as an object that peels to no commit, fails.
+fn peeled(system: &NodeSystem, repository: &Path, object: &str) -> Result<Option<String>, Failure> {
     let peeled = format!("{object}^{{commit}}");
     let ran = system.git(
         crate::LOCAL_SECONDS,
@@ -242,8 +262,8 @@ fn holds_commit(system: &NodeSystem, repository: &Path, object: &str) -> Result<
         ],
     )?;
     match ran.code {
-        Some(0) => Ok(true),
-        Some(1) if ran.stderr.trim().is_empty() => Ok(false),
+        Some(0) => Ok(Some(String::from_utf8_lossy(&ran.stdout).trim().to_owned())),
+        Some(1) if ran.stderr.trim().is_empty() => Ok(None),
         _ => Err(Failure::new(
             CODE,
             format!("rev-parse: {}", ran.stderr.trim()),
