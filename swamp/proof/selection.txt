@@ -341,7 +341,6 @@ apps/gateway/app/Domain/Tasks/TaskSyncEngineFlow.php  task:sync
 apps/agent/crates/instance/src/sync.rs  task:sync
 swamp/proof/task/cancel.cases.yaml  task:cancel
 swamp/proof/task/turn.cases.yaml  task:turn
-tools/swamp-proof-guest/stale_run.py  task:turn
 swamp/ansible/instance_container_files.py  task:turn
 apps/gateway/app/Domain/Tasks/TaskEnd.php  task:cancel
 apps/gateway/app/Domain/Tasks/TaskCancelIntent.php  task:cancel
