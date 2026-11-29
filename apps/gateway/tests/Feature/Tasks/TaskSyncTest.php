@@ -408,7 +408,8 @@ function syncEngineBus(array $actions, array $features = SyncEngineFeatures): Ma
 
 const SyncEngineActions = ['instance.fetch_branch', 'git.history.read', 'git.worktree.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch', 'file.ensure', 'account.read'];
 
-const SyncEngineFeatures = ['instance.fetch_seed', 'git.history.ref', 'git.history.common_paths', 'git.fetch.objects_only', 'git.worktree.renames'];
+const SyncEngineFeatures = ['instance.fetch_seed', 'git.history.ref', 'git.history.common_paths', 'git.fetch.objects_only', 'git.worktree.renames',
+    'git.worktree.counts_only'];
 
 /** @return array{Operation, Task, Instance, object} */
 function syncOnEngine(): array
@@ -462,11 +463,9 @@ function syncOutput(mixed $value): array
 /** @return array<string, mixed> */
 function syncTree(string $branch, string $head, int $modified = 0, int $untracked = 0, int $stashes = 0): array
 {
-    $list = static fn (int $count): array => ['count' => $count, 'paths' => [], 'truncated' => $count > 0];
-
-    return ['state' => 'present', 'head' => $head, 'branch' => $branch, 'staged' => 0, 'unstaged' => 0, 'unmerged' => 0, 'modified' => $list($modified),
-        'untracked' => $list($untracked), 'stashes' => array_fill(0, $stashes, ['commit' => str_repeat('e', 40), 'label' => 'stash@{0}: WIP']),
-        'heads' => ["refs/heads/{$branch}" => $head]];
+    // A counted read (`counts_only`): the branch raw, as `symbolic-ref --short` printed it without its newline.
+    return ['state' => 'present', 'head' => $head, 'branch' => $branch, 'branch_exists' => true, 'toplevel' => '/srv/workspace', 'modified' => $modified,
+        'untracked' => $untracked, 'stashes' => $stashes];
 }
 
 /**
@@ -479,7 +478,7 @@ function syncBehind(Task $group, array $tree = [], array $paths = ['base_count' 
     [$head, $origin, $branch, $start] = [str_repeat('c', 40), str_repeat('b', 40), str_repeat('d', 40), str_repeat('a', 40)];
     $tree = $tree === [] ? syncTree('task-'.$group->id, $branch) : $tree;
 
-    return ['fetch' => syncOutput(['commit' => $head]), 'read-ref' => syncOutput(['answers' => [$origin, [], null]]), 'kept' => syncOutput($tree),
+    return ['fetch' => syncOutput(['commit' => $head]), 'read-ref' => syncOutput(['answers' => [$origin, []]]), 'kept' => syncOutput($tree),
         'scratch-absent' => ['status' => 'applied', 'changes' => 0], 'scratch' => ['status' => 'applied', 'changes' => 1],
         'pin-read' => syncOutput(['answers' => [null]]), 'gid' => syncOutput(['state' => 'present', 'user' => 'agent', 'uid' => 1000, 'gid' => 1001, 'group' => 'agent', 'home' => '/home/agent']),
         'guest-absent' => ['status' => 'applied', 'changes' => 0], 'pin' => syncOutput(['commit' => $head, 'changes' => 1]),
@@ -522,9 +521,9 @@ it('runs a sync of a copy behind main on catalogue primitives alone: the head bu
         'account.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch'])
         ->and(array_unique(array_column($bus->orders, 'target')))->toBe([0 => $copy->node_id.':fetch-'.$copy->id, 1 => (string) $copy->node_id])
         ->and(syncOrder($bus, $operation, 'read-ref')['input'])->toBe(['repository' => '/srv/workspace', 'at' => $agent, 'budget_ms' => 10_000,
-            'queries' => [['ref' => 'refs/remotes/origin/main'], ['holds' => [$head]], ['ref' => 'refs/tags/task-'.$group->id]]])
+            'queries' => [['ref' => 'refs/remotes/origin/main'], ['holds' => [$head]]]])
         // A staged rename counts once in the status counts, as main's porcelain v1 status did (N2).
-        ->and(syncOrder($bus, $operation, 'kept')['input'])->toBe(['worktree' => '/srv/workspace', 'at' => $agent, 'budget_ms' => 10_000, 'renames' => true])
+        ->and(syncOrder($bus, $operation, 'kept')['input'])->toBe(['worktree' => '/srv/workspace', 'at' => $agent, 'budget_ms' => 10_000, 'renames' => true, 'counts_only' => true])
         ->and(syncOrder($bus, $operation, 'kept-after')['input'])->toBe(syncOrder($bus, $operation, 'kept')['input'])
         ->and(syncOrder($bus, $operation, 'scratch')['input'])->toBe(['state' => 'directory', 'path' => '/var/tmp/orbit-task-base-'.$copy->id,
             'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0700']])
@@ -623,7 +622,7 @@ it('answers a held approved commit whose ancestry read fails as not held, and ke
 it('imports nothing and moves no ref when the copy already holds the head in its remote ref', function (): void {
     [$operation, $group, $copy, $bus] = syncOnEngine();
     $answers = syncBehind($group);
-    $answers['read-ref'] = syncOutput(['answers' => [str_repeat('c', 40), [str_repeat('c', 40)], null]]);
+    $answers['read-ref'] = syncOutput(['answers' => [str_repeat('c', 40), [str_repeat('c', 40)]]]);
     syncAnswer($bus, $copy->node_id, $answers);
 
     expect(array_column($bus->orders, 'action'))->not->toContain('git.fetch')->not->toContain('git.bundle.ensure')
@@ -669,9 +668,28 @@ it('fails as a missing default branch when the origin lacks it, and still clears
         ->and($operation->state['native_failure'] ?? null)->toBe(['failed_step' => 'Bring in the base', 'detail' => 'the origin has no default branch', 'stderr_recorded' => true]);
 });
 
+it('compares the copy\'s branch and top folder as main did: Unicode white space trimmed, a detached HEAD as no branch', function (array $kept, string $detail): void {
+    [$operation, $group, $copy, $bus] = syncOnEngine();
+    $tree = array_map(static fn (mixed $value): mixed => is_string($value) ? str_replace('TASK', 'task-'.$group->id, $value) : $value,
+        [...syncTree('task-'.$group->id, str_repeat('d', 40)), ...$kept]);
+    syncAnswer($bus, $copy->node_id, syncBehind($group, $tree));
+
+    $plan = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'plan')->firstOrFail();
+    $detail === '' ? expect($plan->status)->toBe('done')->and($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
+        : expect($plan->only(['status', 'error_code', 'error_detail']))->toBe(['status' => 'failed', 'error_code' => 'instance.sync_base_failed',
+            'error_detail' => str_replace('TASK', 'task-'.$group->id, $detail)]);
+})->with([
+    'a branch with a no-break space after it' => [['branch' => "TASK\u{00A0}"], ''],
+    'a top folder with a trailing line separator' => [['toplevel' => "/srv/workspace\u{2028}"], ''],
+    'a detached HEAD' => [['branch' => null, 'branch_exists' => false], 'the workspace holds '],
+    'another top folder' => [['toplevel' => '/srv/other'], 'the workspace is not the copy\'s'],
+    'an unborn branch' => [['head' => null, 'branch_exists' => false], 'git rev-parse: HEAD names no commit'],
+]);
+
 it('fails a copy whose task branch shares its name with a tag, as main\'s short HEAD name did', function (): void {
     [$operation, $group, $copy, $bus] = syncOnEngine();
-    syncAnswer($bus, $copy->node_id, [...syncBehind($group), 'read-ref' => syncOutput(['answers' => [str_repeat('b', 40), [], str_repeat('e', 40)]])]);
+    // Git abbreviates HEAD's branch to `heads/<branch>` when a tag holds the short name; main compared that name and refused.
+    syncAnswer($bus, $copy->node_id, [...syncBehind($group), 'kept' => syncOutput(syncTree('heads/task-'.$group->id, str_repeat('d', 40)))]);
 
     $operation->refresh();
     expect($operation->error_code)->toBe('tasks.sync_failed')
@@ -708,6 +726,7 @@ it('fails a sync whose import did not bring the head, and a copy whose branch mo
 })->with([
     'a bundle without the head' => ['import', syncOutput(['commit' => null, 'changes' => 0])],
     'a branch that moved' => ['kept-after', syncOutput(syncTree('task-0', str_repeat('8', 40)))],
+    'a branch that went' => ['kept-after', syncOutput([...syncTree('task-0', str_repeat('d', 40)), 'branch_exists' => false])],
 ]);
 
 /**
@@ -889,6 +908,8 @@ it('runs on Swamp a plan the flow does not cover', function (Closure $change): v
     'no objects-only fetch' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.fetch.objects_only'])))],
     // Without `renames` a staged rename would count twice in `uncommitted`.
     'no rename-aware status' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.worktree.renames'])))],
+    // Without `counts_only` the status read lists every path and branch, and refuses names main's Git calls took.
+    'no counted status' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.worktree.counts_only'])))],
     // Inputs the primitives cannot carry, known before binding: `remotes/origin/<default>` past the git family's 255-byte ref, and
     // more published commits than `common_paths` compares beside the head.
     'a default branch the remote ref cannot carry' => [fn (Operation $o) => $o->update(['input' => [...$o->input, 'workspace' => [...$o->input['workspace'], 'default_branch' => str_repeat('b', 241)]]])],

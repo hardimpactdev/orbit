@@ -24,7 +24,7 @@ sequenceDiagram
   alt the engine admits the whole Operation
     %%> Admission, one decision per Operation (EngineKinds::routes):
     %%> - `tasks.sync` is in `ORBIT_ENGINE_KINDS`
-    %%> - the copy's Node reports `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read` in `$KV.NODES`, and the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only` (ORB-6468) and `git.worktree.renames`; an executor without them, such as the 0.44.0 pin, runs the whole sync on Swamp
+    %%> - the copy's Node reports `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read` in `$KV.NODES`, and the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only` (ORB-6468), `git.worktree.renames` and `git.worktree.counts_only`; an executor without them, such as the 0.44.0 pin, runs the whole sync on Swamp
     %%> - the copy, its runtime, its branch, its mirrors and its published and approved commits match the flow's shape and the group's own copy on that Node; a Project that reads with the Gateway's GitHub CLI login runs on Swamp
     %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
     %%> - eligible plan: a task copy (`copy` in the intent); a group without one keeps `tasks.no_workspace`
@@ -44,7 +44,7 @@ sequenceDiagram
     Note over EN: Check the head<br/>Gateway step head
     %%> A null mirror head fails the Operation as `tasks.default_branch_missing`; no old mirror head is ever imported. The head the fetch receipt returned is pinned: a resend imports the same commit even when origin moved
     EN->>C: Read the ref and HEAD<br/>history and work tree reads
-    %%> `read-ref`: `{"ref": "refs/remotes/origin/<default>"}` (null when absent; a symbolic ref refuses) and `{"holds": [head]}` in `/srv/workspace` as `agent`. `kept`: the work tree's HEAD, branch, `refs/heads/*`, status counts and stashes, with `renames: true` so a staged rename counts once, as main's porcelain v1 status did
+    %%> `read-ref`: `{"ref": "refs/remotes/origin/<default>"}` (null when absent; a symbolic ref refuses) and `{"holds": [head]}` in `/srv/workspace` as `agent`. `kept`: the counted read (`counts_only: true`, `renames: true`): HEAD's commit, its short branch name, whether the branch exists, the top folder, and the modified, untracked and stash counts, listing no path or branch. The Gateway trims the branch and top folder as main did
     C-->>EN: Ref value and branches<br/>held · HEAD · refs/heads
     Note over EN: Plan the import<br/>Gateway step plan
     %%> HEAD must be on `task-42`, else the import's failure. `bundled` = the ref differs from the head and the copy lacks it; `changed` = the ref differs from the head. Every import step below runs only when bundled (EngineSkip), and the ref move only when changed
@@ -68,7 +68,7 @@ sequenceDiagram
     %%> `move`, as `agent`: `refs/remotes/origin/<default>` to the head from the value `read-ref` answered, null requiring it absent (`update-ref --no-deref`). No other ref, HEAD, the index, the working tree or stashes is written
     %%> Gateway step `moved` settles it from the move's own receipt: `git.ref_conflict` fails the sync as `tasks.base_ref_mismatch`; so does 0 changes on the first send, since the ref already held the head although it held another value at the read: another writer moved it. A resend that finds the ref at the head found its own write. Any other failure is the import's
     EN->>C: Read base and work<br/>history and work tree reads
-    %%> `facts`: the ref (must hold the head, else `tasks.base_ref_mismatch`), the start held, `count` from the branch commit to the head (`behind_by`), the merge base, and the approved commit held. `kept-after`: HEAD and every local branch as before, else the import's failure
+    %%> `facts`: the ref (must hold the head, else `tasks.base_ref_mismatch`), the start held, `count` from the branch commit to the head (`behind_by`), the merge base, and the approved commit held. `kept-after`: HEAD's branch, its commit and the branch's existence as before, else the import's failure; the other local branches are not read (a known gap)
     %%> `paths`: `common_paths` from the merge base to the branch commit against the head and every published commit (a blob; a commit the copy lacks is skipped), five names; `approved`: `is_ancestor` of the approved commit only when held, an optional read of its own, so its failure gives false and keeps every other fact. A ref that names nothing at `facts` fails the import
     C-->>EN: answers · tree state
     Note over EN: The base evidence<br/>Gateway step sync

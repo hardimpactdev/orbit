@@ -293,21 +293,21 @@ While the run holds its lock, any admission for that Schedule, a create's reserv
 
 The engine runs `task:sync` of a [task copy](/reference/tasks#bring-main-into-a-copy) (an intent with `copy`) as the chart `docs/cli/task/engine/sync.mmd` draws it. After `instance.fetch_branch` it composes [catalogue primitives](/reference/executor#primitives) alone, on the Node or in the copy (`at`, user `agent`).
 
-The copy's Node must report these actions: `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`. It must also report the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only` and `git.worktree.renames`. An executor of the 0.44.0 pin lacks the four git features, so the whole sync runs on Swamp there. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
+The copy's Node must report these actions: `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`. It must also report the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only`, `git.worktree.renames` and `git.worktree.counts_only`. An executor without one of the git features, such as the 0.44.0 pin, runs the whole sync on Swamp. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
 
 | Step | After | What it does |
 | --- | --- | --- |
 | `fetch` | | `instance.fetch_branch` with the default branch into the copy's mirror, with the read token minted at routing. |
 | `head` | `fetch` | Gateway: the head the fetch receipt returned, or `tasks.default_branch_missing`. |
-| `read-ref`, `kept` | `head` | `git.history.read` of `refs/remotes/origin/<default>`, whether the copy holds the head, and `refs/tags/<task branch>`. `git.worktree.read` of the copy's work tree, with `renames`, so a staged rename counts once. |
-| `plan` | both | Gateway: HEAD on the task branch and no tag of its name (main's short name was then `heads/<branch>`), the origin value, `bundled` and `changed`. |
+| `read-ref`, `kept` | `head` | `git.history.read` of `refs/remotes/origin/<default>` and whether the copy holds the head. The counted `git.worktree.read` of the copy (below). |
+| `plan` | both | Gateway: the copy's top folder, branch and commit as main checked them (below), the origin value, `bundled` and `changed`. |
 | `scratch-absent`, `scratch`, `pin-read`, `pin`, `bundle` | `plan` | On the Node, only when `bundled`: a fresh 0700 scratch folder, the pin `refs/orbit/task-base-<instance>` set from its read value, and the bundle of the pin without the copy's origin and branch commits. |
 | `gid`, `guest-absent`, `guest`, `push`, `import` | `plan`, `bundle` | In the copy, only when `bundled`: the agent gid, a fresh `0:0 0755` bundle folder, the bundle pushed as `0:<gid> 0640`, and its objects fetched as `agent` without a ref. |
 | `imported` | `import` | Gateway: the bundle brought the head. |
 | `drop-*` | `imported` | Only when `bundled`: the Node scratch, the pin (read first), `<mirror>.seeding` and the copy's bundle folder removed before the ref moves, as main cleared them right after the bundle. A failure names `Bring in the base`. |
 | `move` | `drop-guest` | `git.ref.ensure` of the remote ref to the head from the value read, only when `changed`. |
 | `moved` | `move` | Gateway: the move's own receipt settles another writer (below). |
-| `facts`, `kept-after` | `moved` | The ref, the start, `behind_by`, the merge base and the approved commit held. HEAD and every local branch again. |
+| `facts`, `kept-after` | `moved` | The ref, the start, `behind_by`, the merge base and the approved commit held. HEAD's branch, its commit and the branch's existence again. |
 | `base` | `facts` | Gateway: the ref holds the head; a ref that names nothing fails the import, as main's `rev-parse --verify` did. |
 | `approved`, `paths` | `base` | `is_ancestor` of the approved commit, only when held, as an optional read: its failure answers `approved_held: false` and keeps every other fact. `common_paths` against the head and the published commits. |
 | `sync` | `paths`, `kept-after`, `approved` | Gateway: the base evidence, exactly as `instance.sync_base` answered it. |
@@ -321,6 +321,12 @@ The same errors keep main's codes:
 - A resend of `move` that finds the ref at the head succeeds. It found this move's own write, whose `done` was lost.
 - A ref that does not hold the head after the move fails as `tasks.base_ref_mismatch` too.
 - Every other failure, a primitive's code or a Gateway check (`instance.sync_base_failed`), projects as `tasks.sync_failed`. The failed step is `Bring in the base`, or `Discard the base scratch` for a `clear*` step.
+
+`kept` and `kept-after` send `renames` and `counts_only`. The answer holds HEAD's commit, its short branch name, whether that branch exists, the top folder and the counts. It lists no path or other branch, so no name main took refuses it.
+
+`plan` trims the top folder and the branch of Unicode white space, as main's `str::trim` did. They must be `/srv/workspace` and the task branch. A tag of the branch's name makes Git answer `heads/<branch>`, which fails as on main. HEAD must name a commit.
+
+Main compared every local branch before and after the import. No counted read lists `refs/heads/`, and the full read refuses names main took, so only HEAD's branch is compared. A concurrent writer that moves another local branch during the sync is not detected: a known gap, whose smallest fix is a digest of the raw `refs/heads/` listing in the counted read.
 
 A Gateway check that refuses records main's public detail and `stderr_recorded`, such as `the origin has no default branch`. A Git or host primitive's failure carries its code and no diagnostic, so its detail is the generic sentence.
 

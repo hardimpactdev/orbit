@@ -58,6 +58,12 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
     /** `git.worktree.read` with `renames`: a staged rename counts once, as main's porcelain v1 status counted it. */
     public const string RenamesFeature = 'git.worktree.renames';
 
+    /** `git.worktree.read` with `counts_only`: HEAD's branch, its commit, the top folder and the counts, listing no path or other branch. */
+    public const string CountsFeature = 'git.worktree.counts_only';
+
+    /** Unicode White_Space, which Rust's `str::trim` removed from main's Git answers before it compared them. */
+    private const string Space = '[\x{0009}-\x{000D}\x{0020}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]';
+
     /** The code every failed check of the import ends with, as `instance.sync_base` answered it. */
     public const string Failed = 'instance.sync_base_failed';
 
@@ -262,7 +268,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             new StepSpec(self::Fetch, $node, 'instance.fetch_branch', "{$node}:fetch-{$instance}", budgetMs: 200_000, resendMs: 60_000, features: [self::SeedFeature]),
             $local(self::Head, [self::Fetch]),
             $step(self::ReadRef, 'git.history.read', $copy, [self::Head], [self::RefFeature]),
-            $step(self::Kept, 'git.worktree.read', $copy, [self::Head], [self::RenamesFeature]),
+            $step(self::Kept, 'git.worktree.read', $copy, [self::Head], [self::RenamesFeature, self::CountsFeature]),
             $local(self::Plan, [self::ReadRef, self::Kept]),
             $step(self::ScratchAbsent, 'file.ensure', $copy, [self::Plan]),
             $step(self::Scratch, 'file.ensure', $copy, [self::ScratchAbsent]),
@@ -280,7 +286,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             $step(self::Move, 'git.ref.ensure', $copy, [self::Drop.'-guest']),
             $local(self::Moved, [self::Move]),
             $step(self::Facts, 'git.history.read', $copy, [self::Moved], [self::RefFeature]),
-            $step(self::KeptAfter, 'git.worktree.read', $copy, [self::Moved], [self::RenamesFeature]),
+            $step(self::KeptAfter, 'git.worktree.read', $copy, [self::Moved], [self::RenamesFeature, self::CountsFeature]),
             $local(self::Base, [self::Facts]),
             new StepSpec(self::Approved, $node, 'git.history.read', $copy, [self::Base], budgetMs: 60_000, resendMs: 30_000, optional: true),
             $step(self::Paths, 'git.history.read', $copy, [self::Base], [self::PathsFeature]),
@@ -378,9 +384,9 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             self::Fetch => ['mirror' => $mirror, 'repository' => ValidatedData::string($workspace['repository']),
                 'branch' => ValidatedData::string($workspace['default_branch']), 'protocol' => 'https',
                 'credential' => ['blob' => $this->credential($operation)], 'seed' => ValidatedData::string($copy['source_mirror'])],
-            // A tag of the task branch's name makes `symbolic-ref --short HEAD` answer `heads/<branch>`, which main refused.
-            self::ReadRef => $repository([['ref' => $reference], ['holds' => [$head]], ['ref' => 'refs/tags/'.ValidatedData::string($workspace['branch'])]]),
-            self::Kept, self::KeptAfter => ['worktree' => self::Workspace, 'at' => $agent, 'budget_ms' => self::ReadBudgetMs, 'renames' => true],
+            self::ReadRef => $repository([['ref' => $reference], ['holds' => [$head]]]),
+            // Counts only: no path, stash label or other branch is decoded, so none refuses the read that main's Git calls took.
+            self::Kept, self::KeptAfter => ['worktree' => self::Workspace, 'at' => $agent, 'budget_ms' => self::ReadBudgetMs, 'renames' => true, 'counts_only' => true],
             self::ScratchAbsent => ['state' => 'absent', 'path' => $scratch, 'recursive' => true],
             self::Scratch => ['state' => 'directory', 'path' => $scratch, 'owner' => $root],
             self::PinRead => ['repository' => $mirror, 'budget_ms' => self::ReadBudgetMs, 'queries' => [['ref' => $pin]]],
@@ -458,7 +464,10 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             'instance.fetch_branch' => is_array($value) && array_keys($value) === ['commit'] && ($value['commit'] === null || self::commit($value['commit'])),
             'file.ensure' => is_int($value) && $value >= 0,
             'git.history.read' => is_array($value) && is_array($value['answers'] ?? null) && array_is_list($value['answers']),
-            'git.worktree.read' => is_array($value) && in_array($value['state'] ?? null, ['present', 'absent'], true),
+            // A counted read: HEAD, its branch and existence, the top folder and three counts.
+            'git.worktree.read' => is_array($value) && (($value['state'] ?? null) === 'absent' || (($value['state'] ?? null) === 'present'
+                && array_key_exists('head', $value) && array_key_exists('branch', $value) && is_bool($value['branch_exists'] ?? null) && is_string($value['toplevel'] ?? null)
+                && is_int($value['modified'] ?? null) && is_int($value['untracked'] ?? null) && is_int($value['stashes'] ?? null))),
             // An unpin answers the ref absent; a pin or the move answers the commit it holds.
             'git.ref.ensure' => is_array($value) && array_key_exists('commit', $value) && is_int($value['changes'] ?? null)
                 && (str_ends_with($step, '-unpin') ? $value['commit'] === null : self::commit($value['commit'])),
@@ -509,37 +518,45 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
     }
 
     /**
-     * What the copy holds before the import: its branch and every local branch, which no step writes, the origin ref's value or null
-     * for an absent ref, whether the copy lacks the head (`bundled`) and whether the ref must move (`changed`).
+     * What the copy holds before the import, as main's `kept` read it: the top folder and HEAD's short branch name, each trimmed
+     * as Rust's `str::trim` did, the commit HEAD names, the origin ref's value or null for an absent ref, whether the copy lacks the
+     * head (`bundled`) and whether the ref must move (`changed`). A tag named like the branch makes the short name `heads/<branch>`.
      *
-     * @return array{origin: ?string, branch_commit: string, branch: string, heads: mixed, bundled: bool, changed: bool}
+     * @return array{origin: ?string, branch_commit: string, branch: string, branch_exists: mixed, bundled: bool, changed: bool}
      */
     private static function planned(EngineRun $run, string $branch): array
     {
         $head = self::head($run);
         $kept = self::output($run, self::Kept);
-        if (($kept['state'] ?? null) !== 'present') {
+        if (($kept['state'] ?? null) !== 'present' || self::trimmed($kept['toplevel'] ?? null) !== self::Workspace) {
             throw self::failed('the workspace is not the copy\'s');
         }
-        if (($kept['branch'] ?? null) !== $branch || ! self::commit($kept['head'] ?? null)) {
-            throw self::failed('the workspace holds '.(is_string($kept['branch'] ?? null) ? $kept['branch'] : ''));
+        $now = self::trimmed($kept['branch'] ?? null);
+        if ($now !== $branch) {
+            throw self::failed("the workspace holds {$now}");
         }
-        [$origin, $held, $tag] = self::answers($run, self::ReadRef);
-        if ($tag !== null) {
-            throw self::failed("the workspace holds heads/{$branch}");
+        if (! self::commit($kept['head'] ?? null)) {
+            throw self::failed('git rev-parse: HEAD names no commit');
         }
+        [$origin, $held] = self::answers($run, self::ReadRef);
 
-        return ['origin' => is_string($origin) ? $origin : null, 'branch_commit' => ValidatedData::string($kept['head']), 'branch' => $branch, 'heads' => $kept['heads'] ?? null,
-            'bundled' => $origin !== $head && $held === [], 'changed' => $origin !== $head];
+        return ['origin' => is_string($origin) ? $origin : null, 'branch_commit' => ValidatedData::string($kept['head']), 'branch' => $branch,
+            'branch_exists' => $kept['branch_exists'] ?? null, 'bundled' => $origin !== $head && $held === [], 'changed' => $origin !== $head];
     }
 
-    /** @return array{origin: ?string, branch_commit: string, branch: string, heads: mixed, bundled: bool, changed: bool} */
+    /** A Git answer as main compared it: Unicode white space trimmed from both ends; a detached HEAD is the empty name. */
+    private static function trimmed(mixed $value): string
+    {
+        return is_string($value) ? (string) preg_replace('/\A'.self::Space.'+|'.self::Space.'+\z/u', '', $value) : '';
+    }
+
+    /** @return array{origin: ?string, branch_commit: string, branch: string, branch_exists: mixed, bundled: bool, changed: bool} */
     private static function plan(EngineRun $run): array
     {
         $plan = self::output($run, self::Plan);
 
         return ['origin' => is_string($plan['origin'] ?? null) ? $plan['origin'] : null, 'branch_commit' => ValidatedData::string($plan['branch_commit'] ?? null),
-            'branch' => ValidatedData::string($plan['branch'] ?? null), 'heads' => $plan['heads'] ?? null,
+            'branch' => ValidatedData::string($plan['branch'] ?? null), 'branch_exists' => $plan['branch_exists'] ?? null,
             'bundled' => ($plan['bundled'] ?? null) === true, 'changed' => ($plan['changed'] ?? null) === true];
     }
 
@@ -614,7 +631,10 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         $head = self::head($run);
         $plan = self::plan($run);
         $after = self::output($run, self::KeptAfter);
-        if (($after['branch'] ?? null) !== $plan['branch'] || ($after['head'] ?? null) !== $plan['branch_commit'] || ($after['heads'] ?? null) !== $plan['heads']) {
+        // HEAD's branch, its commit and the branch's existence as before. The other local branches are not read: no counted read
+        // lists them, a known gap (docs/reference/gateway-engine.md#taskssync).
+        if (($after['state'] ?? null) !== 'present' || self::trimmed($after['branch'] ?? null) !== $plan['branch'] || ($after['head'] ?? null) !== $plan['branch_commit']
+            || ($after['branch_exists'] ?? null) !== $plan['branch_exists']) {
             throw self::failed('HEAD or a local branch moved during the import');
         }
         $facts = self::answers($run, self::Facts);
@@ -624,11 +644,9 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         $approvedStep = $run->steps[self::Approved] ?? null;
         $approved = ($copy['approved'] ?? '') === '' ? null
             : (self::approvedHeld($run) && $approvedStep?->status === 'done' && self::answers($run, self::Approved) === [true]);
-        $count = static fn (mixed $list): int => ValidatedData::integer(ValidatedData::object($list)['count'] ?? null);
-        $stashes = $after['stashes'] ?? null;
         $work = ['head' => $plan['branch_commit'], 'default_commit' => $head, 'empty' => $common['base_count'] === 0,
-            'paths' => ['count' => $common['count'], 'names' => $common['names']], 'uncommitted' => $count($after['modified'] ?? null),
-            'untracked' => $count($after['untracked'] ?? null), 'stashes' => is_array($stashes) ? count($stashes) : throw new LogicException('The read answered no stashes.'),
+            'paths' => ['count' => $common['count'], 'names' => $common['names']], 'uncommitted' => ValidatedData::integer($after['modified'] ?? null),
+            'untracked' => ValidatedData::integer($after['untracked'] ?? null), 'stashes' => ValidatedData::integer($after['stashes'] ?? null),
             'approved_held' => $approved];
         $dirty = $work['paths']['count'] > 0 || $work['uncommitted'] > 0 || $work['untracked'] > 0 || $work['stashes'] > 0;
         $evidence = ['default_branch' => $workspace['default_branch'], 'default_commit' => $head, 'branch' => $workspace['branch'],
