@@ -191,3 +191,17 @@ it('keeps the enabled families at agent 0.47.0, which adds restart reads and res
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.46.0')['enabled'] ?? null);
     }
 });
+
+it('keeps the enabled families at agent 0.48.0, which adds hard-link ACL trees and journaled reads as features', function () use ($artifacts): void {
+    // Agent 0.48.0 adds options only: `hard_links` on posix.acl.ensure (#4318) and `"replay": "first"` on systemd.unit.read and
+    // docker.container.read (#4320). They are advertised as the posix.acl.tree_hard_links, systemd.unit.read_replay and
+    // docker.container.read_replay host features, which admission reads; options and features are never families.
+    foreach (['posix.acl.tree_hard_links', 'systemd.unit.read_replay', 'docker.container.read_replay', 'hard_links', 'replay'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.48.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.47.0')['enabled'] ?? null);
+    }
+});

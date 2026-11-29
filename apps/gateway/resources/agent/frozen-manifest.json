@@ -1,26 +1,26 @@
 {
-  "commit": "1c665533c4195f4fef1937a1b73a24ce9ed7dc4e",
-  "version": "0.47.0",
+  "commit": "3863b3ef1894484fd1132c7031c65bbd5614a10e",
+  "version": "0.48.0",
   "artifacts": {
     "linux-x86_64": {
       "path": "orbit-agent-linux-x86_64",
-      "sha256": "31e369f70e36bc6c7274547f27d3e168ed66b46514799a4ed8339c4349c0b1db",
-      "url": "https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11053.0/orbit-agent-linux-x86_64"
+      "sha256": "7eaa3efd34bfc9f97127053c4fe1cfb30d8aa5be7b50cda29fe8c141ed94620e",
+      "url": "https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11060.0/orbit-agent-linux-x86_64"
     },
     "executor-linux-x86_64": {
       "path": "orbit-executor-linux-x86_64",
-      "sha256": "aa6a509ab2ebd0bdabb7d40662d46d1f11a3c7422508040a6487d337d84ddb39",
-      "url": "https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11053.0/orbit-executor-linux-x86_64"
+      "sha256": "95c1f37eac469bd5083263171015aa9a4feb099a96a990c2c60ceac73d292ebc",
+      "url": "https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11060.0/orbit-executor-linux-x86_64"
     },
     "macos-aarch64": {
       "path": "orbit-agent-macos-aarch64",
-      "sha256": "8599bb26fe793ec949b02e3e13029e054812c524d13b690effdb99f477709b51",
-      "url": "https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11053.0/orbit-agent-macos-aarch64"
+      "sha256": "abc89e0ec92c2cfe6c92ae6b94702552c2ed7b8a420ce22dc437dcb20311e9eb",
+      "url": "https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11060.0/orbit-agent-macos-aarch64"
     },
     "macos-x86_64": {
       "path": "orbit-agent-macos-x86_64",
-      "sha256": "c4d66c7866368392bb8ebb77abbe65184906d1f2fda535fb9d1d865f9e711be9",
-      "url": "https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11053.0/orbit-agent-macos-x86_64"
+      "sha256": "0568dce5d4ec50a2c3b55b2c88580abad5214a4ac8d29d682ec8445c43366434",
+      "url": "https://github.com/hardimpactdev/orbit/releases/download/cli-v0.11060.0/orbit-agent-macos-x86_64"
     }
   }
 }
