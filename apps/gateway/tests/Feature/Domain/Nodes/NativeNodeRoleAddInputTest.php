@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Domain\Instances\ProductionPhpRuntimeIdentity;
 use App\Domain\Nodes\NativeNodeRoleAddInput;
+use App\Domain\Nodes\NodeRoleRuntimeInput;
 use App\Domain\Nodes\RoleName;
 use App\Models\Instance;
 use App\Models\Node;
@@ -98,9 +99,16 @@ it('keeps app-prod and database converges from undoing each other on one Node', 
     $capture = fn ($assignment): array => app(NativeNodeRoleAddInput::class)->capture($node->refresh(), $assignment, $snapshot, [], new Operation)['intent'];
     $comments = static fn (array $commands): array => array_map(static fn (array $command): string => $command[array_key_last($command)], $commands);
 
-    $db = $capture($database);
+    // Admission prepares the Node before each capture: app-prod allocates its release bridge, database leaves it alone.
+    app(NodeRoleRuntimeInput::class)->prepare($node->refresh(), $production);
+    $bridge = $node->refresh()->instance_bridge;
     $prod = $capture($production);
+    app(NodeRoleRuntimeInput::class)->prepare($node->refresh(), $database);
+    $db = $capture($database);
 
+    expect($bridge)->not->toBeNull()
+        ->and($prod['runtime']['production_releases'])->toMatchArray(['cidr' => $bridge, 'node_id' => $node->id])
+        ->and($node->refresh()->instance_bridge)->toBe($bridge);
     // The database converge ensures Docker only: no Caddy, no publication, no release host, and no app-prod rule removed.
     expect($db['packages'])->toBe(['docker.io'])
         ->and($db['caddy_package'])->toBeNull()

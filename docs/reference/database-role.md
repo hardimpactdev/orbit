@@ -39,6 +39,8 @@ Keeping container lifecycles in Node Processes avoids giving shared databases tw
 
 ### Production apps beside a database
 
-`app-prod` shares a Node with `database` because the two roles own nothing in common on the host. The `database` role only ensures Docker; it adds no firewall rules, Caddy sites, Incus pools, or bridges, and its removal changes nothing on the Node. `app-prod` already installs the same Docker package itself.
+`app-prod` shares a Node with `database` because the two roles own nothing in common on the host. The `database` role owns only its Docker prerequisite: it adds no database firewall rules, Caddy sites, Incus pools, or bridges, and removing it leaves Docker and every Process in place. `app-prod` already installs the same Docker package itself.
+
+Like every role, a `database` converge also applies the Node's shared firewall baseline. It keeps `orbit:wireguard-members`, which trusts WireGuard members, and removes `orbit:public-ssh-recovery` and the old `orbit:vpn-ssh` rule that no role uses any more, so the Node is reachable only over WireGuard. Removing `database` when it is the Node's last host role restores `orbit:public-ssh-recovery` (see [Public SSH](/reference/node-provisioning#public-ssh)). These rules belong to the Node, not to either role, so they are the same whichever of the two roles converges.
 
 The `app-prod` role owns the `orbit-releases` Incus pool and project, the release bridge with its egress proxy and lease rule, the memory-reclaim service, and its Caddy sites. A release container reaches the outside only through the egress proxy and reaches its databases through listeners that connect from the host, so Docker's forwarding rules do not affect it. The `app-prod` role opens no public port of its own, so a private service can run in production next to its database.

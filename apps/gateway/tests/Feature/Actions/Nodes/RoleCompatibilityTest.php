@@ -2,8 +2,10 @@
 
 declare(strict_types=1);
 
-use App\Actions\Nodes\AddNodeRoleAction;
-use App\Actions\Nodes\AssignRoleAction;
+use App\Actions\Nodes\AdmitNodeRoleOperationAction;
+use App\Data\Nodes\ProvisionNodeData;
+use App\Domain\Nodes\NodeEnrollmentPolicy;
+use App\Domain\Nodes\NodeRoleValidationException;
 use App\Domain\Nodes\RoleAssignmentException;
 use App\Domain\Nodes\RoleName;
 use App\Infrastructure\Logging\GatewayExceptionStatus;
@@ -23,52 +25,76 @@ beforeEach(function (): void {
     config(['instances.fleet_marker' => sys_get_temp_dir().'/orbit-no-instance-fleet-'.getmypid()]);
     $this->make = static fn (string $name, string $ip): Node => Node::withoutEvents(static fn (): Node => Node::query()->create([
         'name' => $name, 'status' => 'active', 'platform' => 'linux', 'architecture' => 'x86_64',
-        'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit',
+        'wireguard_ip' => $ip, 'public_ssh_host' => $ip, 'user' => 'orbit', 'tld' => $name.'.test',
         'ssh_host_fingerprint' => 'SHA256:fixture', 'ssh_host_key_type' => 'ssh-ed25519', 'ssh_host_key' => 'fixture-public-key',
     ]));
 });
 
-/** The role:add and relocate preflights on a Node that holds `$held`, and the node:add preflight that requests both roles at once. */
-function roleCompatibilityEntryPoints(Node $node, RoleName $held, RoleName $role): array
+/** node:add --role through the enrollment policy: a new Node that requests both roles, and the enrolled Node that holds `$held`. An app-dev Node needs a TLD, so both have one. */
+function roleCompatibilityEnrollments(Node $node, RoleName $held, RoleName $role): array
 {
+    $policy = app(NodeEnrollmentPolicy::class);
+
     return [
-        'node:role:add' => static fn () => app(AssignRoleAction::class)->preflight($node, $role),
-        'node:role:relocate' => static fn () => app(AssignRoleAction::class)->preflightTransfer($node, $role),
-        'node:add --role' => static fn () => app(AddNodeRoleAction::class)->preflightDuringProvisioning(new Node, $role, [$held, $role]),
+        'new Node' => static fn () => $policy->prepare(new Node(['name' => 'joining']), new ProvisionNodeData(name: 'joining',
+            publicSshHost: '192.0.2.9', roles: [$held, $role], wireguardIp: '10.44.0.30', expectedSshHostFingerprint: 'SHA256:joining', tld: 'joining.test')),
+        'enrolled Node' => static fn () => $policy->prepare($node, new ProvisionNodeData(name: $node->name,
+            publicSshHost: $node->public_ssh_host, roles: [$role])),
     ];
 }
 
-it('admits app-prod beside database and database beside app-prod at every entry point', function (RoleName $held, RoleName $role): void {
+it('admits node:add --role with app-prod and database together', function (RoleName $held, RoleName $role): void {
     $node = ($this->make)('services', '10.44.0.2');
     $node->roles()->create(['role' => $held, 'status' => 'active']);
 
-    foreach (roleCompatibilityEntryPoints($node, $held, $role) as $preflight) {
-        $preflight();
+    foreach (roleCompatibilityEnrollments($node, $held, $role) as $entry => $enroll) {
+        expect($enroll()['mode'])->toBe('linux', $entry);
     }
-
     expect($node->roles()->pluck('role')->all())->toBe([$held]);
     Http::assertNothingSent();
 })->with([
-    'app-prod on a database Node' => [RoleName::Database, RoleName::AppProd],
-    'database on an app-prod Node' => [RoleName::AppProd, RoleName::Database],
+    'app-prod with database' => [RoleName::Database, RoleName::AppProd],
+    'database with app-prod' => [RoleName::AppProd, RoleName::Database],
 ]);
 
-it('still refuses app-prod beside app-dev and gateway with node.role_conflict at every entry point', function (RoleName $held, RoleName $role): void {
+it('still refuses node:add --role with app-prod beside app-dev or gateway with node.role_conflict', function (RoleName $held, RoleName $role): void {
     $node = ($this->make)('shared', '10.44.0.2');
     $node->roles()->create(['role' => $held, 'status' => 'active']);
 
-    foreach (roleCompatibilityEntryPoints($node, $held, $role) as $entry => $preflight) {
-        expect($preflight)->toThrow(function (RoleAssignmentException $error) use ($entry): void {
+    foreach (roleCompatibilityEnrollments($node, $held, $role) as $entry => $enroll) {
+        expect($enroll)->toThrow(function (RoleAssignmentException $error) use ($entry): void {
             expect($error->apiErrorCode())->toBe('node.role_conflict', $entry)
                 ->and(GatewayExceptionStatus::for($error))->toBe(422);
         });
     }
     Http::assertNothingSent();
 })->with([
-    'app-prod on an app-dev Node' => [RoleName::AppDev, RoleName::AppProd],
-    'app-dev on an app-prod Node' => [RoleName::AppProd, RoleName::AppDev],
-    'app-prod on the Gateway Node' => [RoleName::Gateway, RoleName::AppProd],
-    'gateway on an app-prod Node' => [RoleName::AppProd, RoleName::Gateway],
+    'app-prod with app-dev' => [RoleName::AppDev, RoleName::AppProd],
+    'app-dev with app-prod' => [RoleName::AppProd, RoleName::AppDev],
+    'app-prod with gateway' => [RoleName::Gateway, RoleName::AppProd],
+    'gateway with app-prod' => [RoleName::AppProd, RoleName::Gateway],
+]);
+
+// Compatible placement is not permission to move: neither role is relocatable, so relocation refuses before any conflict check.
+it('keeps node:role:relocate refusing app-prod and database as roles that cannot move', function (RoleName $held, RoleName $role): void {
+    $source = ($this->make)('source', '10.44.0.3');
+    $source->roles()->create(['role' => $role, 'status' => 'active']);
+    $target = ($this->make)('services', '10.44.0.2');
+    $target->roles()->create(['role' => $held, 'status' => 'active']);
+
+    expect(fn () => app(AdmitNodeRoleOperationAction::class)->relocate($target, $role, true))
+        ->toThrow(function (NodeRoleValidationException $error) use ($role): void {
+            expect($error->apiErrorCode())->toBe('validation.failed')
+                ->and($error->getMessage())->toBe("Role [{$role->value}] cannot be relocated.");
+        });
+
+    expect(Operation::query()->count())->toBe(0)
+        ->and($source->roles()->pluck('role')->all())->toBe([$role])
+        ->and($target->roles()->pluck('role')->all())->toBe([$held]);
+    Http::assertNothingSent();
+})->with([
+    'app-prod onto a database Node' => [RoleName::Database, RoleName::AppProd],
+    'database onto an app-prod Node' => [RoleName::AppProd, RoleName::Database],
 ]);
 
 describe('node:role:add over the API', function (): void {
