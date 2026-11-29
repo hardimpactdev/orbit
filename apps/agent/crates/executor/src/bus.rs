@@ -258,6 +258,11 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
         features.extend(["systemd.unit.strict", "systemd.unit.strict_parity"]);
     }
+    // `systemd.unit.restart` takes `parity` and its fields `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms`: the
+    // unit branch of `process.restart`, once per order with its journaled note.
+    if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitRestart) {
+        features.push("systemd.unit.restart_parity");
+    }
     // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
     if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
         features.push("docker.container.parity");
@@ -616,7 +621,7 @@ mod tests {
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
         };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity"]));
+        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
         assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity"]));
     }

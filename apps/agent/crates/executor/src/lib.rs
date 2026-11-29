@@ -57,12 +57,13 @@ impl Run for Families {
         }
         self.0.target_exists(target.as_str())
     }
-    // The docker family journals a restart's record; every other action runs as `run`. `run` alone has no journal, so a
+    // The docker family and a parity `systemd.unit.restart` journal a restart's record; every other action runs as `run`. `run` alone has no journal, so a
     // restart there refuses `docker.record_failed` before it calls Docker.
     fn run_noted(&self, order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
         match order.action() {
             Action::DockerContainerEnsure => docker_ensure(order),
             Action::DockerContainerRestart => docker_restart(order, note),
+            Action::SystemdUnitRestart => unit_restart(order, note),
             _ => self.run(order),
         }
     }
@@ -122,7 +123,8 @@ impl Run for Families {
             Action::ScheduleEnsureTimer => process(order),
             Action::Sleep => self.sleep(order),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
-            Action::SystemdUnitRestart => host(order, orbit_executor_host::unit_restart, output),
+            Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
+            Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),
             Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),
@@ -482,6 +484,24 @@ fn docker_restart(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Re
         orbit_executor_docker::Attempt::Fresh
     };
     orbit_executor_docker::container_restart(order.input(), attempt, note).map_or_else(|failure| docker_failed(order, &failure), json)
+}
+
+/// `systemd.unit.restart` of the host family: with `parity` it journals its note through `note` before it restarts, and a
+/// repeat of the order reads it back from the journal; without it, it uses neither.
+fn unit_restart(order: &VerifiedOrder, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Outcome {
+    let attempt = if order.is_recovered() {
+        orbit_executor_host::Attempt::Recovered(order.note())
+    } else {
+        orbit_executor_host::Attempt::Fresh
+    };
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    orbit_executor_host::unit_restart(&system, order.input(), attempt, note).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        output,
+    )
 }
 
 /// A docker primitive's failure: its code goes to the Gateway, its detail only to the log.
