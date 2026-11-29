@@ -3,7 +3,8 @@
 //!
 //! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence, on the Node or inside one Incus instance on it.
 //! - [`line_ensure`] (`file.line.ensure`): one line or one marked block of lines in one file, present or absent.
-//! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, read only.
+//! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, and one range of a plain file's bytes when
+//!   asked, read only.
 //! - [`session_issue`], [`project_ensure`], [`pairing_issue`] (`conn.session.issue`, `conn.project.ensure`,
 //!   `conn.pairing.issue`): one session, one project and one pairing link of a Conn Server.
 //! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS, or
@@ -79,7 +80,7 @@ pub use hostname::hostname_ensure;
 pub use json::json_ensure;
 pub use line::line_ensure;
 pub use probe::probe;
-pub use read::{file_read, Read};
+pub use read::{file_read, Content, Read};
 pub use trust::trust_ensure;
 pub use unit::{unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
