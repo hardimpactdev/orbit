@@ -41,6 +41,21 @@ def addressed_candidate(**interfaces):
     }
 
 
+def memory_stat(anon=0, shmem=0, kernel=0, cache=0):
+    """A cgroup v2 memory.stat: the kernel counts shmem inside file, next to the file cache on the file LRUs."""
+    return (f"anon {anon}\nfile {cache + shmem}\nkernel {kernel}\nshmem {shmem}\n"
+            f"active_file {cache // 2}\ninactive_file {cache - cache // 2}\nslab_reclaimable {kernel // 2}\n")
+
+
+def node_files(files):
+    """Path.read_text over these files; any other path is missing, as on a host without that cgroup."""
+    def read(path):
+        if str(path) not in files:
+            raise FileNotFoundError(str(path))
+        return files[str(path)]
+    return patch.object(Path, "read_text", autospec=True, side_effect=read)
+
+
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
         # The Gateway inventory names live and old; nothing else is owned.
@@ -53,39 +68,122 @@ class ReleaseTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def test_capacity_refuses_each_shortage_before_mutating_a_release(self):
-        gib = 1024**3
+        gib, mib = 1024**3, 1024**2
         prep = {"name": "prepare-instance-8", "status": "Frozen", "expanded_config": {},
                 "state": {"memory": {"usage": 0, "swap_usage": gib}},
                 "expanded_devices": {"root": {"pool": "selected-pool"}}}
+        # Incus's usage counts live's file cache; the cgroup says what it holds.
         live = {"name": "instance-8-" + SHA[:12], "status": "Running", "expanded_config": {"limits.memory": "2GiB"},
-                "state": {"memory": {"usage": gib, "swap_usage": 0, "total": 2 * gib}}}
+                "state": {"memory": {"usage": 4 * gib, "swap_usage": 0, "total": 2 * gib}}}
+        groups = "/sys/fs/cgroup/lxc.payload.orbit-releases_"
         args = ["capacity", "instance-8", "--live", SHA[:12]]
         for ram, swap, disk, shortage in [(6, 1, 10, None), (5, 1, 10, "ram"), (6, 0, 10, "swap"), (6, 1, 3, "pool")]:
-            meminfo = f"MemAvailable: {ram * gib // 1024} kB\nSwapFree: {swap * gib // 1024} kB"
+            files = {"/proc/meminfo": f"MemAvailable: {ram * gib // 1024} kB\nSwapFree: {swap * gib // 1024} kB",
+                     "/proc/swaps": "Filename\tType\tSize\tUsed\tPriority\n/swap.img\tfile\t1\t0\t-2\n",
+                     groups + prep["name"] + "/memory.stat": memory_stat(kernel=mib),
+                     groups + live["name"] + "/memory.stat": memory_stat(anon=gib - mib, kernel=mib, cache=3 * gib)}
             pool = json.dumps({"space": {"total": disk * gib, "used": 0}})
             with self.subTest(shortage=shortage), patch.object(release, "preparer", return_value=prep), \
-                    patch.object(release, "release", return_value=live), patch.object(Path, "read_text", return_value=meminfo), \
+                    patch.object(release, "release", return_value=live), node_files(files), \
                     patch("subprocess.check_output", return_value=pool) as query, patch.object(release, "power") as power, \
                     patch.object(release, "datasets", return_value="tank"), patch.object(release, "zfs", return_value=f"{3 * gib}\n"):
                 if shortage:
                     with self.assertRaisesRegex(ValueError, f"deployment.node_capacity: {shortage} needs"):
                         release.main(args)
                 else:
-                    self.assertEqual(release.main(args)["required_bytes"], {"ram": 6 * gib, "swap": gib, "pool": 4 * gib})
+                    self.assertEqual(release.main(args)["required_bytes"], {"ram": 6 * gib - mib, "swap": gib, "pool": 4 * gib})
                 self.assertEqual(query.call_args.args[0][-1], "/1.0/storage-pools/selected-pool/resources")
                 power.assert_not_called()
 
-    def test_first_gateway_build_counts_host_fpm_and_gateway_processes(self):
+    def test_container_memory_counts_anon_shmem_and_kernel_but_not_file_cache(self):
+        gib, mib = 1024**3, 1024**2
+        stat = memory_stat(anon=700 * mib, shmem=20 * mib, kernel=80 * mib, cache=3 * gib)
+        container = {"name": "gateway-" + SHA[:12], "status": "Running", "expanded_config": {},
+                     "state": {"memory": {"usage": 3 * gib + 800 * mib, "swap_usage": 100 * mib, "total": 8 * gib}}}
+        with node_files({"/sys/fs/cgroup/lxc.payload.orbit-releases_gateway-" + SHA[:12] + "/memory.stat": stat}):
+            self.assertEqual(release.memory_use(container), (900 * mib, 800 * mib, 100 * mib))
+            # A configured limit stays the larger figure.
+            limited = {**container, "expanded_config": {"limits.memory": "2GiB"},
+                       "state": {"memory": {**container["state"]["memory"], "total": 2 * gib}}}
+            self.assertEqual(release.memory_use(limited), (2 * gib, 800 * mib, 100 * mib))
+        # A stopped container has no cgroup and holds nothing.
+        with node_files({}):
+            self.assertEqual(release.memory_use({**container, "status": "Stopped", "state": None}), (0, 0, 0))
+
+    def test_container_memory_refuses_an_unreadable_or_empty_cgroup(self):
+        path = "/sys/fs/cgroup/lxc.payload.orbit-releases_gateway-" + SHA[:12] + "/memory.stat"
+        container = {"name": "gateway-" + SHA[:12], "status": "Running", "expanded_config": {},
+                     "state": {"memory": {"usage": 1024**3, "swap_usage": 0}}}
+        for case, files in (("missing", {}), ("no kernel field", {path: "anon 5\nshmem 0\nfile 9\n"}),
+                            ("garbled", {path: "anon five\nshmem 0\nkernel 1\n"}),
+                            ("zero", {path: memory_stat(cache=1024**3)})):
+            with self.subTest(case), node_files(files), self.assertRaisesRegex(ValueError, "cannot measure"):
+                release.memory_use(container)
+
+    def test_first_gateway_build_counts_host_fpm_and_gateway_processes_without_file_cache(self):
         services = [
-            ("php8.5-fpm.service", "", "active", "6000"),
-            ("orbit-process-4.service", "/home/orbit/orbit/apps/gateway", "active", "1234"),
-            ("orbit-process-5.service", "/other/app", "active", "15000"),
-            ("orbit-process-6.service", "/home/orbit/orbit/apps/gateway", "inactive", "[not set]"),
+            ("php8.5-fpm.service", "", "active", "/system.slice/php8.5-fpm.service"),
+            ("orbit-process-4.service", "/home/orbit/orbit/apps/gateway", "active", "/system.slice/orbit-process-4.service"),
+            ("orbit-process-5.service", "/other/app", "active", "/system.slice/orbit-process-5.service"),
+            ("orbit-process-6.service", "/home/orbit/orbit/apps/gateway", "inactive", ""),
         ]
-        output = "\n\n".join(f"Id={name}\nWorkingDirectory={cwd}\nActiveState={active}\nMemoryCurrent={memory}"
-                               for name, cwd, active, memory in services)
-        with patch("subprocess.check_output", return_value=output):
+        output = "\n\n".join(f"Id={name}\nWorkingDirectory={cwd}\nActiveState={active}\nControlGroup={group}"
+                               for name, cwd, active, group in services)
+        files = {"/sys/fs/cgroup/system.slice/php8.5-fpm.service/memory.stat": memory_stat(5000, 600, 400, cache=90000),
+                 "/sys/fs/cgroup/system.slice/orbit-process-4.service/memory.stat": memory_stat(1000, 0, 234, cache=5000),
+                 "/sys/fs/cgroup/system.slice/orbit-process-5.service/memory.stat": memory_stat(15000)}
+        with patch("subprocess.check_output", return_value=output) as show, node_files(files):
             self.assertEqual(release.host_gateway_memory(), (7234, 7234, 0))
+        self.assertIn("Id,WorkingDirectory,ActiveState,ControlGroup", show.call_args.args[0])
+
+    def first_move(self, units, prep_stat):
+        """Node 14 on 2026-11-29: 4829 MiB available, and a host Gateway whose units hold the given memory.stat.
+        A unit without one is active, but its cgroup cannot be read."""
+        mib = 1024**2
+        prep = {"name": "prepare-gateway", "status": "Running", "expanded_config": {},
+                "state": {"memory": {"usage": 227 * mib, "swap_usage": 0}}, "expanded_devices": {"root": {"pool": "releases"}}}
+        show = "\n\n".join(f"Id={name}\nWorkingDirectory=/home/orbit/orbit/apps/gateway\nActiveState=active\n"
+                             f"ControlGroup=/system.slice/{name}" for name in units)
+        files = {"/proc/meminfo": f"MemAvailable: {4829 * 1024} kB\nSwapFree: 0 kB",
+                 "/sys/fs/cgroup/lxc.payload.orbit-releases_prepare-gateway/memory.stat": prep_stat,
+                 **{f"/sys/fs/cgroup/system.slice/{name}/memory.stat": stat for name, stat in units.items() if stat is not None}}
+        pool = json.dumps({"space": {"total": 50 * 1024**3, "used": 0}})
+        stack = __import__("contextlib").ExitStack()
+        stack.enter_context(patch.object(release, "preparer", return_value=prep))
+        stack.enter_context(patch.object(release, "host_gateway_usage", return_value=200 * mib))
+        stack.enter_context(node_files(files))
+        stack.enter_context(patch("subprocess.check_output", side_effect=lambda argv, **_: show if argv[0] == "systemctl" else pool))
+        return stack, stack.enter_context(patch.object(release, "power"))
+
+    def test_a_host_gateway_held_mostly_in_file_cache_is_admitted_but_anon_memory_counts_in_full(self):
+        mib = 1024**2
+        args = ["capacity", "gateway", "--host-gateway"]
+        prep = memory_stat(anon=150 * mib, kernel=50 * mib, cache=27 * mib)
+        # 3350 MiB in MemoryCurrent, 1784 MiB of it file cache: the old rule asked 7497 MiB and refused the move.
+        cached = {"php8.5-fpm.service": memory_stat(anon=1100 * mib, shmem=16 * mib, kernel=150 * mib, cache=1584 * mib),
+                  "orbit-process-4.service": memory_stat(anon=250 * mib, kernel=50 * mib, cache=200 * mib)}
+        stack, power = self.first_move(cached, prep)
+        with stack:
+            # 2 x 1566 MiB working - 200 MiB preparation + 1 GiB.
+            self.assertEqual(release.main(args)["required_bytes"]["ram"], (2 * 1566 - 200 + 1024) * mib)
+        power.assert_not_called()
+        # The same 3350 MiB as anonymous memory needs it all and is refused.
+        held = {"php8.5-fpm.service": memory_stat(anon=2684 * mib, shmem=16 * mib, kernel=150 * mib),
+                "orbit-process-4.service": memory_stat(anon=450 * mib, kernel=50 * mib)}
+        stack, power = self.first_move(held, prep)
+        with stack, self.assertRaisesRegex(ValueError, f"gateway.release_node_capacity: ram needs {(2 * 3350 - 200 + 1024) * mib} bytes"):
+            release.main(args)
+        power.assert_not_called()
+
+    def test_a_host_gateway_unit_without_a_readable_or_positive_figure_refuses_before_anything_wakes(self):
+        mib = 1024**2
+        args = ["capacity", "gateway", "--host-gateway"]
+        prep = memory_stat(anon=150 * mib, kernel=50 * mib)
+        for case, stat in (("unreadable", None), ("no kernel field", "anon 5\nshmem 0\n"), ("zero", memory_stat(cache=mib))):
+            stack, power = self.first_move({"php8.5-fpm.service": memory_stat(anon=mib, kernel=mib), "orbit-process-4.service": stat}, prep)
+            with self.subTest(case), stack, self.assertRaisesRegex(ValueError, "gateway.release_node_capacity: cannot measure"):
+                release.main(args)
+            power.assert_not_called()
 
     def test_address_is_reserved_once_and_cannot_silently_drift_after_boot(self):
         ip = "10.123.45.67"
@@ -538,7 +636,10 @@ class ReleaseTest(unittest.TestCase):
         zfs = stack.enter_context(patch.object(release, "zfs", return_value=referenced))
         stack.enter_context(patch.object(release, "host_gateway_memory", return_value=(gib, gib, 0)))
         stack.enter_context(patch.object(Path, "resolve", autospec=True, side_effect=lambda path: Path(resolved[str(path)])))
-        stack.enter_context(patch.object(Path, "read_text", return_value=f"MemAvailable: {6 * gib // 1024} kB\nSwapFree: 0 kB"))
+        groups = "/sys/fs/cgroup/lxc.payload.orbit-releases_"
+        stack.enter_context(node_files({"/proc/meminfo": f"MemAvailable: {6 * gib // 1024} kB\nSwapFree: 0 kB",
+                                        groups + prep["name"] + "/memory.stat": memory_stat(anon=gib),
+                                        groups + live["name"] + "/memory.stat": memory_stat(anon=gib)}))
         power = stack.enter_context(patch.object(release, "power"))
         query = stack.enter_context(patch("subprocess.check_output", side_effect=lambda argv, **_: outputs.get(argv[0], pool)))
         return stack, {"zfs": zfs, "query": query, "power": power}

@@ -73,19 +73,33 @@ def release(target, revision):
     return record
 
 
+def resident(group):
+    """The memory a cgroup holds that the kernel cannot drop on demand: anonymous memory, shared memory (counted
+    in file, but only swap can take it out of RAM) and all kernel memory, whose reclaimable slab the kernel frees
+    only in part. File cache (active_file and inactive_file) is left out: MemAvailable already counts it as free."""
+    try:
+        stat = dict(line.split() for line in (Path("/sys/fs/cgroup") / group.lstrip("/") / "memory.stat").read_text().splitlines())
+        return sum(int(stat[key]) for key in ("anon", "shmem", "kernel"))
+    except (OSError, KeyError, ValueError) as error:
+        raise ValueError("cannot measure " + group) from error
+
+
 def memory_use(record):
     memory = (record.get("state") or {}).get("memory") or {}
-    resident, swap = memory.get("usage", 0), memory.get("swap_usage", 0)
-    if min(resident, swap) < 0 or (resident + swap == 0 and record["status"] != "Stopped"):
-        raise ValueError("cannot measure " + record["name"])
+    held, swap = 0, 0
+    if record["status"] != "Stopped":
+        # Incus's usage counts file cache, so the container's cgroup is read instead. Swap holds no cache.
+        held, swap = resident("lxc.payload." + PROJECT + "_" + record["name"]), memory.get("swap_usage", 0)
+        if held <= 0 or swap < 0:
+            raise ValueError("cannot measure " + record["name"])
     # Incus resolves byte and percentage limits against the Node in the state API.
     limit = memory.get("total", 0) if record["expanded_config"].get("limits.memory") else 0
-    return max(resident + swap, limit), resident, swap
+    return max(held + swap, limit), held, swap
 
 
 def host_gateway_memory():
     output = subprocess.check_output([
-        "systemctl", "show", "-p", "Id,WorkingDirectory,ActiveState,MemoryCurrent",
+        "systemctl", "show", "-p", "Id,WorkingDirectory,ActiveState,ControlGroup",
         "php8.5-fpm.service", "orbit-*.service",
     ], text=True)
     total = 0
@@ -95,7 +109,10 @@ def host_gateway_memory():
             continue
         if (unit["Id"] == "php8.5-fpm.service"
                 or unit.get("WorkingDirectory", "").rstrip("/") == "/home/orbit/orbit/apps/gateway"):
-            total += int(unit["MemoryCurrent"])
+            held = resident(unit["ControlGroup"]) if unit.get("ControlGroup") else 0
+            if held <= 0:
+                raise ValueError("cannot measure " + unit["Id"])
+            total += held
     if total <= 0:
         raise ValueError("could not measure the serving host Gateway")
     return total, total, 0
