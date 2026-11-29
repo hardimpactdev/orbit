@@ -30,6 +30,11 @@ use LogicException;
  */
 final readonly class ScheduleEnableEngineFlow implements EngineDefinition, EngineEvidence
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        self::Kind => self::class,
+    ];
+
     /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
     public const bool ReceiptBound = true;
 

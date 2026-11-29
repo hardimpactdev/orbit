@@ -18,6 +18,14 @@ use LogicException;
  */
 final readonly class InstanceFinalizeEngineFlow implements EngineDefinition
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        'instance.finalize' => self::class,
+    ];
+
+    /** It runs only on the engine, as part of `instance.create`'s flow: it is on whenever that kind is (`EngineKinds::Follows`). */
+    public const array Follows = ['instance.finalize' => 'instance.create'];
+
     /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
     public const array FencedSuccess = [
         'instance.fetch_branch' => 'output',

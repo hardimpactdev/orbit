@@ -35,6 +35,11 @@ use RuntimeException;
  */
 final readonly class RouteDestroyEngineFlow implements EngineDefinition, EngineSkip, EngineWait
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        'route.destroy' => self::class,
+    ];
+
     /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
     public const bool ReceiptBound = true;
 

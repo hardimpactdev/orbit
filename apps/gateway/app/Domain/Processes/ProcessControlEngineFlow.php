@@ -49,6 +49,13 @@ use LogicException;
  */
 final readonly class ProcessControlEngineFlow implements EngineDefinition, EngineEvidence
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        'process.start' => self::class,
+        'process.stop' => self::class,
+        'process.restart' => self::class,
+    ];
+
     /** Its target stays fenced until each sent step's terminal receipt (`Engine::receiptBound`). */
     public const bool ReceiptBound = true;
 

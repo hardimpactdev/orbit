@@ -40,6 +40,11 @@ use LogicException;
  */
 final readonly class InstanceCreateEngineFlow implements EngineDefinition
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        'instance.create' => self::class,
+    ];
+
     /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
     public const array FencedSuccess = [
         'instance.fetch_branch' => 'output',

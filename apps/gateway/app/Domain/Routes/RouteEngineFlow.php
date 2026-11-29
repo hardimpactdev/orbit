@@ -40,6 +40,11 @@ use RuntimeException;
  */
 final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinition, EngineSkip, EngineWait
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        'route.create' => self::class,
+    ];
+
     /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
     public const array FencedSuccess = [
         'tls.ensure_csr' => 'output',
