@@ -203,6 +203,15 @@ fn read_pins_the_run_with_two_shows_each_under_its_budget() {
 }
 
 #[test]
+fn read_with_replay_first_reads_the_same_two_shows_and_answers_the_same() {
+    let script = Script::new(vec![shown("loaded", "active", "enabled"), id(A)]);
+    let first = unit_read(&script, &json!({"unit": UNIT, "budget_ms": 20_000, "replay": "first"})).expect("read");
+    assert_eq!(script.done(), read_log(1));
+    let plain = unit_read(&Script::new(vec![shown("loaded", "active", "enabled"), id(A)]), &json!({"unit": UNIT, "budget_ms": 20_000}));
+    assert_eq!(Ok(first), plain);
+}
+
+#[test]
 fn read_answers_an_empty_run_for_an_inactive_unit() {
     let script = Script::new(vec![shown("loaded", "inactive", "disabled"), id("")]);
     let answer: Value = serde_json::from_str(
@@ -253,6 +262,8 @@ fn read_refuses_names_and_budgets_outside_their_shape_before_any_call() {
         json!({"unit": UNIT, "budget_ms": 999}),
         json!({"unit": UNIT, "budget_ms": 300_001}),
         json!({"unit": UNIT, "budget_ms": 20_000, "argv": ["x"]}),
+        json!({"unit": UNIT, "budget_ms": 20_000, "replay": "last"}),
+        json!({"unit": UNIT, "budget_ms": 20_000, "replay": true}),
     ] {
         assert_eq!(
             unit_read(&Script::new(vec![]), &input)

@@ -674,10 +674,16 @@ fn read_input_is_typed() {
         json!({"socket": "docker.sock", "name": "web-1", "timeout_seconds": 20}),
         json!({"socket": null, "name": "web-1", "timeout_seconds": 20}),
         json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "image": "redis:7"}),
+        json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "replay": "last"}),
+        json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "replay": null}),
     ] {
         assert_eq!(container_read(&order).map_err(|failure| failure.code), Err("docker.input_invalid"), "{order}");
     }
     assert_eq!(fake.requests(), Vec::<String>::new());
+    // `replay: "first"` is for the executor's journal: the read itself is the same one request and answer.
+    let first = container_read(&json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "replay": "first"}));
+    assert_eq!(first, container_read(&json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20})));
+    assert_eq!(fake.requests(), ["GET /containers/web-1/json", "GET /containers/web-1/json"]);
 }
 
 #[test]

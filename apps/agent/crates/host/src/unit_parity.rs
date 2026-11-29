@@ -25,6 +25,21 @@ struct ReadInput {
     unit: String,
     /// How long each `systemctl show` may take.
     budget_ms: u64,
+    /// `first` (feature `systemd.unit.read_replay`): the executor journals the read's first answer under its order and answers
+    /// it to every later delivery (docs/reference/executor.md#journaled-reads). The read itself is the same.
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "the executor's journal reads it from the order; the read itself is the same"
+    )]
+    replay: Option<ReadReplay>,
+}
+
+/// The one value of a read's `replay`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ReadReplay {
+    First,
 }
 
 /// The parity fields of `systemd.unit.restart`, each required with `parity`.
