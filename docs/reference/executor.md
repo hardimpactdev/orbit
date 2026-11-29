@@ -676,7 +676,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | `git.fetch` | `repository`, `ref`, optional `into` (left out: feature `git.fetch.objects_only`), `source`, `create` | `{"commit", "changes"}` |
 | `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
-| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`) | `{"state": "absent"}`, or the state of the work tree |
+| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref` and `common_paths` queries need features `git.history.ref` and `git.history.common_paths` | `{"answers"}` |
 
@@ -732,6 +732,33 @@ A rename or copy only in the work tree reads as one path with its source in `ren
 Main's `tasks.sync` counter skips the source only after a leading `R` or `C`, so there the source reads as an entry of its own, and its count depends on the source's name. That is a parse defect in that counter, and this read does not copy it. This is a known difference that affects only work-tree-only renames and copies (`git add -N`).
 
 An executor with the git family reports the `git.worktree.renames` feature. Agent 0.45.0 does not, and refuses the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature. With `at`, every rule of [Git inside an instance](#git-inside-an-instance) holds: the configuration is read for refused keys first, and the call takes the fixed settings and reaches no transport.
+
+`"counts_only": true` answers `{"state": "present", "head", "branch", "branch_exists", "toplevel", "modified", "untracked", "stashes"}` and lists no name. `modified`, `untracked` and `stashes` are numbers: `modified` and `untracked` are the counts `modified.count` and `untracked.count` would hold, `renames` included, and `stashes` is the number of entries in the stash's reflog. `head` is as above, and `toplevel` is the work tree's top folder as `rev-parse --show-toplevel` prints it.
+
+`branch` is the branch `HEAD` names as `symbolic-ref --quiet --short HEAD` abbreviates it, and `null` when `HEAD` is detached. Where another ref holds the short name, such as a tag named like the branch, Git answers `heads/<name>`. `branch_exists` says whether the exact ref `HEAD` names, `refs/heads/<name>`, exists, so it is `false` on an unborn or detached `HEAD`.
+
+`branch` is raw: only Git's line terminator is dropped, so a name such as U+2003 `task-1` U+00A0 keeps both. `branch_exists` is about that exact, untrimmed ref. Main's `sync.rs` trims Unicode white space from Git's answer before it compares the branch (`Copy::text`, Rust's `str::trim`). A caller that wants main's comparison trims `branch` the same way.
+
+The read decodes no path and reads no branch but `HEAD`'s own. So a path or another branch whose name is not UTF-8, a symbolic ref under `refs/heads/` that `HEAD` does not name, and any number of branches never refuse it. The answer holds no list, and one whose branch and top folder pass 48 KiB fails `git.read_failed`.
+
+The configuration scan, the split index check, `budget_ms` and every rule of [Git inside an instance](#git-inside-an-instance) apply as to the full read. `HEAD` on a symbolic branch still refuses `git.ref_symbolic`, and a `HEAD` branch name that is not UTF-8 fails `git.read_failed`. `against` with `counts_only` fails `git.input_invalid`. Without the option, or with `false`, the answer is exactly as before.
+
+These are the facts main's `tasks.sync` reads of a copy in `instance/src/sync.rs`, and `counts_only` covers each but one:
+
+| Fact in `sync.rs` | Its Git call there | `counts_only` |
+| --- | --- | --- |
+| The copy's top folder (`kept`) | `rev-parse --show-toplevel` | `toplevel` |
+| HEAD's branch, compared with the task branch (`kept`) | `symbolic-ref --quiet --short HEAD`, trimmed of Unicode white space | `branch`, the same call, untrimmed: the caller trims it |
+| HEAD's commit (`kept`) | `rev-parse HEAD` | `head` |
+| Uncommitted and untracked work (`work`) | `status --porcelain=v1 -z --untracked-files=all`, counted | `modified` and `untracked` with `renames`, except a rename or copy only in the work tree |
+| Stashed work (`work`) | `for-each-ref refs/stash`, then `reflog show refs/stash`, counted | `stashes` |
+| Every local branch and its commit, unchanged by the import (`kept`) | `for-each-ref --format=%(refname) %(objectname) refs/heads` | Not covered: only `branch_exists` and `head` |
+
+`modified` does not give main's count for a rename or copy only in the work tree (`git add -N`). Main's counter reads that record's source as one more entry, and with `renames` this read counts it once. That is the known difference of the `renames` option above, accepted with it in #4312. Every other record counts as main counts it.
+
+The last fact is the whole of `refs/heads/`, and no count stands for it: two reads can match in number while a branch moved. So it needs the listing, which the full read gives within its bound. `counts_only` answers only whether `HEAD`'s branch exists and the commit it names.
+
+An executor with the git family reports the `git.worktree.counts_only` feature. Earlier agents refuse the field with `git.input_invalid`, so the Gateway sends it only to a Node that reports the feature.
 
 The read parses Git's NUL-separated output as bytes. A path or a branch name that is not UTF-8 fails `git.read_failed` instead of being changed. Every call runs with `--no-optional-locks` and `core.untrackedCache=false`. A work tree whose index is split refuses. The read finds it in the index file itself, read in Rust: a `link` extension whose shared index id is not null. It runs no Git command for it, so the read writes no file under `.git`. A leftover `sharedindex.*` file or `core.splitIndex=false` alone does not refuse.
 
