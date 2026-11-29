@@ -992,7 +992,7 @@ pub(crate) enum Kind {
 /// Configuration a repository may not hold, by lowercase key prefix and suffix: each can redirect a transport, start a
 /// program, or make a read write. Git applies the repository's own value where no fixed `-c` covers every name (a
 /// `protocol.<name>.allow`, a `url.<base>.insteadOf`, a filter or merge driver), so such a repository is refused instead.
-const REFUSED: [(&str, &str); 24] = [
+const REFUSED: [(&str, &str); 21] = [
     ("url.", ".insteadof"),
     ("url.", ".pushinsteadof"),
     ("protocol.", ""),
@@ -1006,10 +1006,6 @@ const REFUSED: [(&str, &str); 24] = [
     ("remote.", ".uploadpack"),
     ("remote.", ".receivepack"),
     ("remote.", ".proxy"),
-    // A partial clone fetches missing objects from its promisor remote during a checkout or a read.
-    ("extensions.partialclone", ""),
-    ("remote.", ".promisor"),
-    ("remote.", ".partialclonefilter"),
     ("core.fsmonitor", ""),
     ("core.hookspath", ""),
     ("core.sshcommand", ""),
@@ -1128,6 +1124,7 @@ fn refuse_configuration(system: &NodeSystem, code: &'static str, at: &Path) -> R
         if REFUSED
             .iter()
             .any(|(prefix, suffix)| key.starts_with(prefix) && key.ends_with(suffix))
+            || partial_clone(&key)
         {
             return Err(Failure::new(
                 "git.repository_refused",
@@ -1136,6 +1133,18 @@ fn refuse_configuration(system: &NodeSystem, code: &'static str, at: &Path) -> R
         }
     }
     Ok(())
+}
+
+/// Whether a lowercased key makes the repository a partial clone, which fetches missing objects from its promisor remote
+/// during a checkout or a read: exactly `extensions.partialclone`, or `remote.<name>.promisor` or
+/// `remote.<name>.partialclonefilter` with a named remote. A key that only looks alike, such as
+/// `extensions.partialclonebackup` or `remote.promisor`, is no partial clone.
+fn partial_clone(key: &str) -> bool {
+    if key == "extensions.partialclone" {
+        return true;
+    }
+    let parts: Vec<&str> = key.split('.').collect();
+    matches!(parts.as_slice(), ["remote", name, "promisor" | "partialclonefilter"] if !name.is_empty())
 }
 
 /// Paths a NUL-separated Git listing names, as raw bytes; a trailing `/` (a folder Git collapsed) is kept.

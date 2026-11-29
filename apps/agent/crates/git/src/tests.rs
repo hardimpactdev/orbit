@@ -3078,3 +3078,41 @@ fn a_partial_clone_is_refused_on_the_node_and_its_checkout_fetches_nothing() {
         "git.repository_refused"
     );
 }
+
+#[test]
+fn keys_that_only_look_like_a_partial_clone_read_as_on_main() {
+    for (key, value) in [
+        ("extensions.partialCloneBackup", "origin"),
+        ("remote.promisor", "true"),
+        ("remote.partialCloneFilter", "blob:none"),
+    ] {
+        let s = scratch();
+        let (tree, _, _) = work(&s);
+        git(&tree, &["config", key, value]);
+        let read =
+            worktree_read(&s.system, &json!({"worktree": tree.display().to_string()})).expect(key);
+        assert_eq!(
+            serde_json::to_value(read).expect("json")["state"],
+            "present",
+            "{key}"
+        );
+    }
+    // The partial-clone keys themselves, in any case, still refuse.
+    for key in [
+        "extensions.partialClone",
+        "remote.origin.promisor",
+        "Remote.Origin.PartialCloneFilter",
+    ] {
+        let s = scratch();
+        let (tree, _, _) = work(&s);
+        git(&tree, &["config", key, "x"]);
+        assert_eq!(
+            code(worktree_read(
+                &s.system,
+                &json!({"worktree": tree.display().to_string()})
+            )),
+            "git.repository_refused",
+            "{key}"
+        );
+    }
+}
