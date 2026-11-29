@@ -89,13 +89,28 @@ Any shell expansion, glob, mismatched Node version, or other path under `/opt/or
 
 ### After a clone
 
-[`instance:clone`](/reference/instance-cloning) creates a host production checkout (optionally seeding `database.sqlite` via `--sqlite-source-path`). Its first container deploy runs the checkout migration below. Placements without an existing checkout start directly with a fresh preparation container and empty `/srv/shared` volume.
+[`instance:clone`](/reference/instance-cloning) leaves an **undeployed clone**: `<home>/releases/initial` at the clone's commit and `<home>/.env` (optionally `<home>/database.sqlite` via `--sqlite-source-path`), with no `<home>/current`. Its preview Route answers the fixed unavailable response, HTTP `503` with the body `Orbit Route unavailable`, and serves no file. Its first container deploy runs the checkout migration below and adopts the recorded checkout, `releases/initial`, after checking that the path it reads resolves to a directory directly inside `<home>/releases`. Placements without an existing checkout start directly with a fresh preparation container and empty `/srv/shared` volume.
+
+The first deploy decides once, from the home, which of two cases it migrates:
+
+| Case | On the Node | Commit read from | Restored means |
+| --- | --- | --- | --- |
+| Undeployed clone | no `<home>/current` | the recorded checkout | the preview answers its fixed unavailable response, behind the fence and after it is removed |
+| Serving host checkout | `<home>/current` exists | what `current` selects | HTTP `200`, behind the fence and after it is removed |
+
+A switch-back, and the restoration receipt after a failure before cutover, apply the same rule; any other answer, such as the same `502` as before, is not restored.
+
+### Rollout
+
+The first deploy of an undeployed clone runs in the release controller on the Node. An existing app-prod Node adopts a clone only after the Gateway is updated and the Node is converged with `orbit node:converge <node> --roles=app-prod`, which installs the new controller. Until then its first deploy fails at `Build the Instance release` with `deployment.step_failed`.
 
 ### A checkout production Instance
 
-The first container deploy of a host checkout builds the serving commit, copies shared files and SQLite into `/srv/shared` while the checkout serves, and verifies `hot` privately. At cutover, Orbit fences routes with HTTP `503`, acquires the legacy Schedule lock, stops legacy PHP-FPM/Processes/timers, confirms SQLite did not change since backup, checks `hot` through Caddy, records the migration commit in the Node journal, and opens traffic.
+The first container deploy of a host checkout builds the commit that the checkout serves (see the cases above), copies shared files and SQLite into `/srv/shared` while the checkout serves, and verifies `hot` privately. At cutover, Orbit fences routes with HTTP `503`, acquires the legacy Schedule lock, stops legacy PHP-FPM/Processes/timers, confirms SQLite did not change since backup, checks `hot` through Caddy, records the migration commit in the Node journal, and opens traffic.
 
-An interruption before the migration commit returns traffic to the host; an interruption after the migration commit recovers forward on the Node with:
+After the fence and the stop of legacy work, and again just before the migration commit, Orbit checks that no process has `orbit-app-<project_id>` as its real, effective, saved or filesystem UID. A running one fails the cutover with `deployment.switch_failed`, and traffic returns to the checkout.
+
+An interruption before the migration commit returns traffic to the host, restored as the table above says; an interruption after the migration commit recovers forward on the Node with:
 
 ```bash
 sudo /usr/local/libexec/orbit-instance-release-phase recover <instance-id> <full-commit> <operation-id>
@@ -116,8 +131,8 @@ Production container deploys and rollbacks report these error codes:
 | `deployment.host_path_unsupported` | Command or environment references an unmapped host path |
 | `deployment.node_capacity` | Insufficient RAM, swap, or storage pool headroom on the Node |
 | `deployment.not_ready` | Candidate failed private readiness checks |
-| `deployment.selection_invalid` | Live link, inventory, or `after_activation` step order drifted |
+| `deployment.selection_invalid` | Live link, inventory, or `after_activation` step order drifted, or the commit is already retained as `live` or `old`: a new deploy needs a distinct commit, and `instance:rollback` selects `old` |
 | `deployment.selection_unconfirmed` | Gateway has no confirmed release receipt after recovery; re-run `instance:deploy` |
 | `deployment.step_failed` | A deploy step failed |
-| `deployment.switch_failed` | Caddy validation or reload failed during cutover |
+| `deployment.switch_failed` | Caddy validation or reload failed during cutover, or a process still ran as the checkout's account at a [first cutover](#a-checkout-production-instance) |
 | `rollback.release_not_retained` | No stopped `old` release exists |
