@@ -956,7 +956,12 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         self.systemctl('gateway', 'restart', *APP_SERVICES)
 
 
-SYNC_STEPS = ('fetch', 'sync', 'clear')
+# The fenced Node steps every engine sync of these cases runs, once each in the journal; the reads run outside it and the Gateway
+# steps (`head`, `plan`, `imported`, `base`, `sync`) on the Gateway.
+SYNC_STEPS = ('fetch', 'move', 'clear-scratch', 'clear-staging', 'clear-guest')
+# The actions an engine sync may send: `instance.fetch_branch` and catalogue primitives, never the deleted import or cleanup actions.
+SYNC_ACTIONS = {'instance.fetch_branch', 'git.history.read', 'git.worktree.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch', 'file.ensure',
+                'account.read'}
 SYNC_FIELDS = {'default_branch', 'default_commit', 'branch', 'branch_commit', 'behind_by', 'start', 'work'}
 CREDENTIAL = ('x-access-token', 'ghs_', 'github_pat_')
 # The scan builds its patterns from pieces, so neither its own argv nor its script text holds one and matches itself. It prints only
@@ -979,6 +984,9 @@ SENTINEL = 'x-access-' + 'token:proof-sentinel@example.invalid'
 class SyncLane(CloneLane):
     """Task-copy syncs of one ready clone through the signed executor and through Swamp, read back inside the copy."""
     KINDS = ('instance.create', 'instance.destroy', 'tasks.sync')
+    # The sync composes the git family and the host family's file and account primitives beside the instance family's fetch.
+    FAMILY = 'instance\ngit\nhost'
+    ALSO = ('instance.work_read', 'git.history.read', 'git.ref.ensure', 'file.ensure', 'account.read')
 
     def counts(self):
         containers = [row['name'] for row in parsed('incus list', self.incus('list', '--project', POOL, '--format=json'))]
@@ -1242,7 +1250,8 @@ class SyncLane(CloneLane):
         statuses = {step['name']: step['status'] for step in summary['steps']}
         hits += self.credential_hits(instance, failed)
         left = self.scratch(instance)
-        require(statuses.get('fetch') == 'done' and statuses.get('sync') == 'failed' and statuses.get('clear_after_failure') == 'done'
+        rescue = [status for step, status in statuses.items() if step.startswith('clear_after_failure-')]
+        require(statuses.get('fetch') == 'done' and statuses.get('move') == 'failed' and rescue and set(rescue) <= {'done'}
                 and {field: value for field, value in after.items() if field != 'holds_tip'} == {field: value for field, value in before.items() if field != 'holds_tip'}
                 and not left and not hits, f'Sync {failed} did not fail at the import and leave the copy unchanged '
                 f'({len(left)} scratch paths, {len(hits)} credential places)')
@@ -1303,8 +1312,10 @@ class SyncLane(CloneLane):
         if via == 'engine':
             done = {step['name']: step for step in summary['steps'] if step['status'] == 'done'}
             journal = summary['journal']
-            require(set(SYNC_STEPS) <= set(done) and all(sum(item['record'] == 'open' and item['operation'] == f'{operation}:{step}' for item in journal) == 1
+            require(set(SYNC_STEPS) | {'sync'} <= set(done) and all(sum(item['record'] == 'open' and item['operation'] == f'{operation}:{step}' for item in journal) == 1
                                                          for step in SYNC_STEPS), f'Sync {operation} did not execute each step once on the Node')
+            sent = {item['action'] for item in journal}
+            require(sent <= SYNC_ACTIONS, f'Sync {operation} journaled actions outside the catalogue: {sorted(sent - SYNC_ACTIONS)}')
             if fault == 'receipt':
                 require(done['fetch']['sends'] == 2 and sum(item['record'] == 'seen' and item['operation'] == f'{operation}:fetch' for item in journal) >= 2,
                         f'Sync {operation} did not resend its fetch')
