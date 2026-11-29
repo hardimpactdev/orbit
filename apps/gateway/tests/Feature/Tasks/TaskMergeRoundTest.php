@@ -12,6 +12,7 @@ use App\Domain\Tasks\TaskAssistance;
 use App\Domain\Tasks\TaskCheckStatus;
 use App\Domain\Tasks\TaskExtensionState;
 use App\Domain\Tasks\TaskGroupDone;
+use App\Domain\Tasks\TaskHandoffType;
 use App\Domain\Tasks\TaskPrMode;
 use App\Domain\Tasks\TaskPublishProjection;
 use App\Domain\Tasks\TaskStatus;
@@ -22,6 +23,7 @@ use App\Models\InstanceRuntime;
 use App\Models\Operation;
 use App\Models\Task;
 use App\Models\TaskCheck;
+use App\Models\TaskHandoff;
 use App\Support\ValidatedData;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
@@ -530,7 +532,8 @@ it('j. runs task:merge-round every minute beside task:pr-when-done, only while t
 function mergeRoundFacts(TaskDoneFixture $world, TaskCheck $c1, string $patch): void
 {
     $world->check->update(['merge_facts' => ['wrapped' => TaskDoneFixture::Commit, 'parents' => [str_repeat('a', 40)], 'default_commit' => str_repeat('a', 40),
-        'default_parents' => [str_repeat('a', 40)], 'git_merge' => false, 'tree_changed' => false, 'merge_base' => str_repeat('a', 40), 'patch_id' => str_repeat('1', 40)]]);
+        'default_parents' => [str_repeat('a', 40)], 'git_merge' => false, 'tree_changed' => false, 'merge_base' => str_repeat('a', 40), 'patch_id' => str_repeat('1', 40)],
+        'review_receipt' => ['verdict' => 'approve', 'findings' => []], 'review_receipt_operation_id' => $world->turn->id]);
     $c1->update(['merge_facts' => ['wrapped' => str_repeat('9', 40), 'parents' => [TaskDoneFixture::Commit, MergeRoundHead], 'default_commit' => MergeRoundHead,
         'default_parents' => [MergeRoundHead], 'git_merge' => true, 'tree_changed' => false, 'merge_base' => MergeRoundHead, 'patch_id' => $patch]]);
 }
@@ -563,3 +566,22 @@ it('skips the reviewer turn and publishes C1 with C0\'s text when C0\'s approval
     mergeRoundEnd($republish);
     expect(mergeRoundTick())->toBe([]);
 })->with(['a carried approval' => [true], 'a changed task diff' => [false]]);
+
+it('publishes C1 of a gated group on a carried approval: completion and publish take the carry, after the accepted delivery of the merge', function (): void {
+    [$world, $publish] = mergeRoundWorld();
+    mergeRoundDrive($world->group, $publish, 'check');
+    $c1 = mergeRoundChecked($world->group, $publish);
+    mergeRoundFacts($world, $c1, str_repeat('1', 40));
+    $world->group->update(['handoffs_gated' => true]);
+    TaskHandoff::query()->create(['task_id' => $world->subtask->id, 'operation_id' => $world->turn->id, 'type' => TaskHandoffType::Review,
+        'receipt' => ['verdict' => 'approve', 'findings' => []], 'rejected' => false, 'rejection_reason' => '']);
+    TaskHandoff::query()->create(['task_id' => $world->subtask->id, 'operation_id' => mergeRoundStep($world->group, $publish, 'turn')->id, 'type' => TaskHandoffType::Delivery,
+        'task_check_id' => $c1->id, 'receipt' => null, 'rejected' => false, 'rejection_reason' => '']);
+
+    $results = mergeRoundTick();
+
+    $republish = mergeRoundStep($world->group, $publish, 'publish');
+    expect($results[0])->toMatchArray(['step' => 'publish', 'result' => 'admitted', 'operation' => $republish->id])
+        ->and($world->subtask->refresh()->status)->toBe(TaskStatus::Completed)
+        ->and($republish->input['check'])->toBe($c1->id);
+});

@@ -15,7 +15,6 @@ use App\Domain\GitHub\RequiredCheckState;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Project;
 use App\Models\Task;
-use App\Models\TaskCheck;
 
 /** Read-only evidence for the ready and merge steps. The Gateway reads GitHub here and changes nothing on it. */
 final readonly class TaskPullRequestEvidence
@@ -63,8 +62,12 @@ final readonly class TaskPullRequestEvidence
             throw $this->unreadable($exception);
         }
         $gate = PullRequestGate::manual($reviews, $head, self::reviewer());
-        if ($gate !== PullRequestGateState::Approved && ($source = TaskApprovalCarry::onHead($group, $head)) instanceof TaskCheck && is_string($source->commit_sha)) {
-            $gate = PullRequestGate::manual($reviews, $source->commit_sha, self::reviewer());
+        // The reviewer's newest decision may approve any commit of the head's validated chain (TaskApprovalCarry::chain).
+        foreach ($gate === PullRequestGateState::Approved ? [] : array_slice(TaskApprovalCarry::onHead($group, $head), 1) as $source) {
+            if (is_string($source->commit_sha) && PullRequestGate::manual($reviews, $source->commit_sha, self::reviewer()) === PullRequestGateState::Approved) {
+                $gate = PullRequestGateState::Approved;
+                break;
+            }
         }
         if ($gate !== PullRequestGateState::Approved) {
             throw new ResourceOperationException('tasks_pr.approval_missing', 'The reviewer has not approved this head.', 409, details: ['state' => $gate->value]);

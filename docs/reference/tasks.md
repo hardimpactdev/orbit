@@ -191,7 +191,7 @@ The check's commit phase records the merge facts of the commit it wraps in the c
 - whether Orbit's commit changes that tree;
 - the `git patch-id --stable` of the task diff `merge-base(<default head>, <commit>)..<commit>`.
 
-A check with no default head records none. [A carried approval](#a-carried-approval) reads them.
+Every read uses `git --no-replace-objects`, as the publication scanner does, so the facts describe the objects that publish pushes. A check with no default head records none. So does a repository with grafts or a shallow history, and a candidate that wraps another commit. [A carried approval](#a-carried-approval) reads the facts.
 
 ### Handoff CI
 
@@ -280,20 +280,22 @@ The reviewer's approved summary populates the pull request body when Orbit publi
 
 ### A carried approval
 
-An approved check C0 may merge main. Its new passed handoff check C1 of the same subtask then takes C0's approval without a reviewer turn only when both conditions hold. `TaskApprovalCarry` is the one rule; publish, the merge round and the merge evidence all read it.
+An approved check C0 may merge main. Its new passed handoff check C1 of the same subtask then takes C0's approval without a reviewer turn only when both conditions hold. `TaskApprovalCarry` is the one rule. Completion, publish, the merge round, the merge evidence and the work's review all read its one chain.
 
 The first condition is a clean merge. C1's commit wraps a merge with no tree change of its own. The merge's two parents are exactly C0's commit and a commit that the merged default head holds. Its tree is the tree Git's merge of the two makes on its own. A resolved conflict, an extra commit, or a merge of anything else fails it.
 
 The second condition is the same diff. C1's task diff has the patch-id of C0's. A change of main that touches the task's lines changes it, with or without a conflict.
 
-C0 is approved when the reviewer thread's newest turn approved exactly C0 and sent its pull request text. An approval that carried to C0 counts too. Nothing carries in these cases:
+C0's commit is approved when the newest reviewer turn that ended done on that commit posted an accepted `approve` review receipt. That turn may have reviewed any check of the commit, so a repeat check never hides it. Pull request text alone is no approval, and a review row rejected as `no_receipt` never carries. A commit with no review takes the carry of its own clean merge, so chains such as C0, C1, C2 carry; a guard stops only a cycle. Nothing carries in these cases:
 
-- a rejected review: a review receipt with verdict `changes` on C0 or C1, or a newer reviewer turn;
+- a rejected review: a newer reviewer turn on the approved commit, or a reviewer turn on C1, whose receipt is no accepted `approve`;
 - a check that did not pass;
 - a check that recorded no merge facts;
 - a group with a final review subtask: a carried approval is no final review, and it writes no reviewed commit (ADR 0203).
 
-The first read that finds the carry records it on C1. `approval_carried_from_check_id` names C0, and C1 takes C0's pull request text unless a reviewer sent its own. An `approval carried` Activity entry on the group names both checks and both commits. It also names the merge, its parents, the default head and both patch-ids. Any other C1 needs a reviewer turn, as before.
+The first read that finds the carry records it on C1. `approval_carried_from_check_id` names C0. Unless a reviewer sent its own text, C1 takes the text that the approving turn sent. Publication still needs that text. An `approval carried` Activity entry on the group names both checks and both commits. It also names the approving turn, the merge, its parents, the default head and both patch-ids. Any other C1 needs a reviewer turn, as before.
+
+In a gated group, the completion of the subtask and the publish of C1 accept the carry in place of an approving review row. The subtask's latest delivery row must still be accepted for C1's commit. A task with no subtask reads `work_review: approved` while a carry recorded on its newest check still holds.
 
 ## Publication, PRs, and merge
 
@@ -339,7 +341,7 @@ Projects that opt into automated review and merge allow Orbit to review incoming
 
 `POST /api/v1/tasks/{task}/pr-ready` (`tasks.pr_ready`), `POST /api/v1/tasks/{task}/pr-merge` (`tasks.pr_merge`), and `POST /api/v1/projects/{project}/pr-merge` (`project.pr_merge`) mark PRs ready and execute App-authenticated merges.
 
-`tasks.pr_merge` needs the reviewer's GitHub approval of the exact head. The approval of an approved commit also counts when it carries to the group's handoff check on that head ([A carried approval](#a-carried-approval)). Otherwise it refuses `tasks_pr.approval_missing`.
+`tasks.pr_merge` needs the reviewer's GitHub approval of the exact head. The approval of any commit of the head check's validated chain also counts ([A carried approval](#a-carried-approval)). Otherwise it refuses `tasks_pr.approval_missing`.
 
 ### No merge
 
