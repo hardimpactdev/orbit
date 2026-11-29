@@ -23,7 +23,7 @@ The agent binary also serves signed executor orders in a separate service mode. 
 - **Command mode (`orbit-agent command <name>`):** Runs one typed Node action over pinned SSH (or locally on the Gateway Node) and exits.
 - **Service entry points (`orbit-agent service <name>`):** Fixed systemd helpers such as `schedules-run <uuid>` and `schedules-complete <uuid>` ([Schedules](/reference/schedules#node-timers)).
 
-Recent agent versions changed the executor as follows.
+Recent agent versions changed the executor as follows. This tree builds agent `0.51.0` before the pin moves.
 
 - **Process restart:** Agent `0.33.0` adds `process.read_instance` and `process.restart`, the signed Process restart. ADR 0271 row 5 deletes them with `process.ensure_state` and `schedule.ensure_timer` ([the process family](/reference/executor#the-process-family)).
 - **Route update:** Agent `0.34.0` keeps the Gateway's Route update fenced until `tls.ensure_csr` and `route.publish_site` return, and `route.publish_site` reads its installed Caddyfile back ([route.update](/reference/gateway-engine#routeupdate)).
@@ -51,7 +51,7 @@ Agents 0.43.0 to 0.47.0 add more host, git and docker primitives, and 0.44.0 rem
 - **Git queries in 0.45.0:** `git.history.read` adds the `ref` and `common_paths` queries, and `git.fetch` works without `into`.
 - **Git features in 0.46.0:** `git.worktree.read` takes `renames`. The agent reports `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only` and `git.worktree.renames`.
 
-Agents 0.47.0 to 0.50.0 add restart, ACL and git primitives, and 0.50.0 removes the old copy sync actions.
+Agents 0.47.0 to 0.51.0 add restart, ACL, git and incus primitives, and 0.50.0 and 0.51.0 remove old actions.
 
 - **Restart reads in 0.47.0:** Agent `0.47.0` adds `systemd.unit.read` to the host family and `docker.container.read` to the docker family.
 - **Restart parity in 0.47.0:** `systemd.unit.restart` and `docker.container.restart` take `parity`. The agent reports `systemd.unit.restart_parity` and `docker.container.restart_parity`.
@@ -59,6 +59,9 @@ Agents 0.47.0 to 0.50.0 add restart, ACL and git primitives, and 0.50.0 removes 
 - **Journaled reads in 0.48.0:** `systemd.unit.read` and `docker.container.read` take `"replay": "first"`. The agent reports `systemd.unit.read_replay` and `docker.container.read_replay`.
 - **Worktree counts in 0.49.0:** `git.worktree.read` takes `counts_only`. The agent reports `git.worktree.counts_only`.
 - **Removed in 0.50.0:** Agent `0.50.0` deletes `instance.sync_base` and `instance.clear_base`. The `instance` family stays known, so family gates are unchanged.
+- **Incus in 0.51.0:** Agent `0.51.0` fences the incus writes, adds `incus.volume.list`, and gives `incus.instance.read` `expanded`, `incus.instance.ensure` a forced stop from Frozen and `incus.volume.ensure` `with_snapshots`.
+- **Git and discard in 0.51.0:** `git.worktree.read` takes `lossy_names`, `untracked_except`, `stashes_except` and `heads_bound`, `git.history.read` takes `count_set` and `reached`, and `discard` is fenced and takes `legacy`. Each input has its own feature.
+- **Removed in 0.51.0:** Agent `0.51.0` deletes `process.ensure_state`, `process.read_instance`, `process.restart` and `schedule.ensure_timer`. The `process` family stays known, so family gates are unchanged.
 
 Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.ensure` to the [incus family](/reference/executor#the-incus-family) on app-dev. They speak the Incus API over its socket.
 
