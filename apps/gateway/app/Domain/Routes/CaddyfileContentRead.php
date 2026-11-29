@@ -35,7 +35,10 @@ final readonly class CaddyfileContentRead
     }
 
     /**
-     * The Caddyfile's whole bytes and their digest, or `absent` and another kind as `file.read` names them.
+     * The Caddyfile's whole bytes and their digest, or `absent` when nothing is at the path. The executor answers content only of
+     * a plain file: a link, folder or any other kind in its place fails `file.read_failed`, which refuses as main's withdrawal
+     * failed to read the site (`route.withdraw_failed`), as does a refused order (`host.input_invalid`) or an answer in another
+     * shape.
      *
      * @return array{kind: string, sha256: ?string, content: ?string}
      */
@@ -59,16 +62,18 @@ final readonly class CaddyfileContentRead
             if ($line === null) {
                 continue;
             }
-            $read = ($line['status'] ?? null) === 'output' && is_string($line['stdout'] ?? null) ? json_decode($line['stdout'], true) : null;
-            if (! is_array($read) || ! in_array($read['state'] ?? null, ['absent', 'present'], true)) {
-                break;
+            if (($line['status'] ?? null) !== 'output') {
+                $code = is_string($line['code'] ?? null) ? $line['code'] : (is_string($line['reason'] ?? null) ? $line['reason'] : 'no answer');
+                throw new EngineStepRefusal('route.withdraw_failed', "The Caddyfile on Node {$node} could not be read: {$code}.");
             }
-            if ($read['state'] === 'absent' || ($read['type'] ?? null) !== 'file') {
-                return ['kind' => $read['state'] === 'absent' ? 'absent' : (($read['type'] ?? null) === 'symlink' ? 'link' : 'other'), 'sha256' => null, 'content' => null];
+            $read = is_string($line['stdout'] ?? null) ? json_decode($line['stdout'], true) : null;
+            if (is_array($read) && ($read['state'] ?? null) === 'absent') {
+                return ['kind' => 'absent', 'sha256' => null, 'content' => null];
             }
-            $range = is_array($read['content'] ?? null) ? $read['content'] : [];
+            $range = is_array($read) && is_array($read['content'] ?? null) ? $read['content'] : [];
             $bytes = is_string($range['base64'] ?? null) ? base64_decode($range['base64'], true) : false;
-            if (! is_string($read['sha256'] ?? null) || ! is_int($read['size'] ?? null) || $bytes === false || ($range['offset'] ?? null) !== $offset) {
+            if (! is_array($read) || ($read['state'] ?? null) !== 'present' || ($read['type'] ?? null) !== 'file' || ! is_string($read['sha256'] ?? null)
+                || ! is_int($read['size'] ?? null) || $bytes === false || ($range['offset'] ?? null) !== $offset || ($range['length'] ?? null) !== strlen($bytes)) {
                 break;
             }
             if ($digest !== null && $read['sha256'] !== $digest) {

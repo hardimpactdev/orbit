@@ -84,6 +84,9 @@ function groupsNode(array $features, string $file, array $swaps = []): object
         /** @var list<int> how long each signed range order lives, in ms */
         public array $lifetimes = [];
 
+        /** What is at the path: a plain `file`, `absent`, or another kind (`symlink`), whose content the executor fails to read. */
+        public string $kind = 'file';
+
         public function __construct(private array $features, public string $file, private array $swaps) {}
 
         public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array
@@ -92,11 +95,23 @@ function groupsNode(array $features, string $file, array $swaps = []): object
             $this->file = $this->swaps[count($this->ranges)] ?? $this->file;
             $this->ranges[] = $payload['input'];
             $this->lifetimes[] = $payload['expires_ms'] - (int) now()->getTimestampMs();
-            ['offset' => $offset, 'length' => $length] = $payload['input']['content'];
+            // As apps/agent/crates/host/src/read.rs answers: a range is exactly `offset` and a `length` of 1 to 32768, read by name.
+            $range = $payload['input']['content'] ?? null;
+            if (! is_array($range) || array_keys($range) !== ['offset', 'length'] || ! is_int($range['offset']) || $range['offset'] < 0
+                || ! is_int($range['length']) || $range['length'] < 1 || $range['length'] > 32_768) {
+                return ['status' => 'failed', 'action' => 'file.read', 'code' => 'host.input_invalid'];
+            }
+            if ($this->kind === 'absent') {
+                return ['status' => 'output', 'action' => 'file.read', 'stdout' => json_encode(['state' => 'absent'])];
+            }
+            if ($this->kind !== 'file') {
+                return ['status' => 'failed', 'action' => 'file.read', 'code' => 'file.read_failed'];
+            }
+            $bytes = substr($this->file, $range['offset'], $range['length']);
 
             return ['status' => 'output', 'action' => 'file.read', 'stdout' => json_encode(['state' => 'present', 'type' => 'file',
-                'sha256' => hash('sha256', $this->file), 'size' => strlen($this->file), 'uid' => 0, 'gid' => 0, 'mode' => '0640',
-                'content' => ['offset' => $offset, 'length' => strlen(substr($this->file, $offset, $length)), 'base64' => base64_encode(substr($this->file, $offset, $length))]])];
+                'sha256' => hash('sha256', $this->file), 'uid' => 0, 'gid' => 0, 'mode' => '0640',
+                'content' => ['offset' => $range['offset'], 'length' => strlen($bytes), 'base64' => base64_encode($bytes)], 'size' => strlen($this->file)])];
         }
 
         public function nodeFeatures(int $node): array
@@ -317,4 +332,28 @@ it('places a block the desired render adds after the last live block of its mark
 
     expect(CaddyfileGroups::withdraw(groupsCaddyfile(GroupsShop, GroupsOther), $after, groupsCaddyfile(GroupsOther, groupsTaskRoute(), GroupsShop), 3))
         ->toBe(groupsCaddyfile(GroupsOther, $redirect, groupsTaskRoute(), $added));
+});
+
+it('answers what the executor answers when the Caddyfile is gone or another kind took its place', function (string $kind, string $code): void {
+    $live = groupsCaddyfile(GroupsShop, GroupsOther);
+    $node = groupsNode(['file.read_content'], $live);
+    $node->kind = $kind;
+
+    expect(fn () => app(RouteDestroyEngineFlow::class)->local(groupsOperation(), 'guard-3', groupsRun($live)))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe($code))
+        ->and($node->ranges)->toHaveCount(1);
+})->with([
+    // A missing Caddyfile refuses as the digest read's absent answer does.
+    'absent' => ['absent', 'owned_revision_conflict'],
+    // Content of a link, folder or FIFO fails file.read_failed: main's withdrawal failed to read the site.
+    'a link' => ['symlink', 'route.withdraw_failed'],
+]);
+
+it('asks each range in the shape the executor admits', function (): void {
+    $live = groupsCaddyfile(GroupsShop, GroupsOther, groupsTaskRoute());
+    $node = groupsNode(['file.read_content'], $live);
+    groupsWithdraw($live);
+
+    expect(array_unique(array_map(static fn (array $input): string => json_encode(array_keys($input['content'])), $node->ranges)))->toBe(['["offset","length"]'])
+        ->and(array_unique(array_column(array_column($node->ranges, 'content'), 'length')))->toBe([32_768]);
 });
