@@ -6,6 +6,7 @@ import functools
 import hashlib
 import json
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import threading
@@ -33,10 +34,75 @@ PREDATING = frozenset(line.strip() for line in (Path(__file__).resolve().parents
                       if line.strip() and not line.startswith('#'))
 GRACE_MS = 31_000
 RECORDS = '/etc/dnsmasq.d/orbit-records.conf'
+CATALOG = '/var/lib/orbit/private-dns/catalog.json'
 CADDYFILE = '/etc/caddy/Caddyfile'
 PUBLISH_LOCK = '/etc/caddy/.orbit-publish.lock'
 HOLD_UNIT = 'orbit-proof-publish-hold'
 LEAVES = '/etc/caddy/orbit-certificates'
+# The sha256 of each site block of one scope, from the file's bytes (route_clone_destroy `kept`).
+GROUPS = r'''import hashlib, json, re, sys
+data = open(sys.argv[1], 'rb').read()
+starts = [m.start() for m in re.finditer(rb'(?m)^# orbit: ', data)] + [len(data)]
+scope = re.escape(sys.argv[2].encode())
+found = []
+for start, end in zip(starts, starts[1:]):
+    segment = data[start:end]
+    block = segment.rstrip(b'\n') + (b'\n' if segment.endswith(b'\n') else b'')
+    if re.match(rb'# orbit: \S+ ' + scope + rb'(?:-dev-bridge|-dev|-bridge)?\n', block):
+        found.append(hashlib.sha256(block).hexdigest())
+print(json.dumps(found))'''
+# One line the Gateway did not render, put after the address line of the site block that serves a domain, in place (`partial`).
+PARTIAL = r'''import re, sys
+path, domain = sys.argv[1], sys.argv[2].lower()
+data = open(path, 'rb').read()
+
+
+def hosts(line):
+    # A site address as the Gateway's guard reads it: whitespace, the scheme, a path and a port go (CaddyfileGroups::hosts).
+    return {re.sub(r':\d*$', '', re.sub(r'/.*$', '', re.sub(r'^[a-z][a-z0-9+.-]*://', '', token, flags=re.I))).lower()
+            for token in re.split(r'[\s,]+', line.strip()[:-1]) if token}
+
+
+def code(line):
+    # The line as Caddy's lexer reads it: a `#` that starts a token outside quotes or backticks starts a comment
+    # (CaddyfileGroups::code). The code, and the code without its quoted parts, whose braces open or close no block.
+    kept, bare, quote, escaped = '', '', None, False
+    for char in line:
+        if quote is not None:
+            kept += char
+            if escaped:
+                escaped = False
+            elif char == '\\' and quote == '"':
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char == '#' and (kept == '' or kept[-1].isspace()):
+            break
+        if char in '"`':
+            quote = char
+        else:
+            bare += char
+        kept += char
+    return kept.strip(), bare
+
+
+# Each address line outside any block whose host is the departing one; the HTTPS site without a port first, then any. The line goes
+# after the opener's own line, so a comment behind the opener stays where it was.
+found, depth, at = [], 0, 0
+for raw in data.decode().splitlines(keepends=True):
+    line, bare = code(raw)
+    if line:
+        if depth == 0 and line.endswith('{') and not line.startswith('(') and domain in hosts(line):
+            found.append((':' in line.split('://')[-1], at + len(raw.encode())))
+        depth = max(0, depth + bare.count('{') - bare.count('}'))
+    at += len(raw.encode())
+if not found:
+    sys.exit(f'no site block serves {sys.argv[2]}')
+end = sorted(found)[0][1]
+with open(path, 'r+b') as stream:
+    stream.write(data[:end] + b'\t# proof: a change the Gateway did not render\n' + data[end:])
+'''
 # Names no Route withdrawal may change: the Gateway's `.orbit` services and a name under each Instance suffix the VPN Node answers.
 UNAFFECTED_NAMES = ('gateway.orbit', 'reverb.orbit', 'swamp.orbit', 'review-check.nested-prod', 'review-check.nested-dev')
 DNS_QUERY = '''import json, socket, struct, sys
@@ -85,6 +151,24 @@ def removal_skips(steps):
     if not present:
         skips |= {name for name in rows if name.startswith('detach-')} | {'delete'}
     return skips
+
+
+def site_hosts(content):
+    """The host of each site block's first address, in file order: `https://owner.x.nested-dev:444 {` is `owner.x.nested-dev`."""
+    hosts = []
+    for block in re.split(r'(?m)^(?=# orbit: )', content)[1:]:
+        address = re.search(r'(?m)^(?:https?://)?([^\s#{(:,/][^\s:,/{]*)[^\n{]*\{\s*$', block)
+        hosts.append(address.group(1) if address else '')
+    return hosts
+
+
+def merged_out_of_render_order(content, domain):
+    """Whether the Caddyfile holds `domain`'s site after a site whose name sorts after it. The Gateway's whole-file render sorts the
+    development sites of each section by name (RouteCaddySiteSource), and Swamp's merge publish appends a new Route's blocks at the
+    end (`compose_publication`), so a Route merged after a later-sorting one is in a layout no Gateway render has."""
+    hosts = site_hosts(content)
+    first = hosts.index(domain) if domain in hosts else None
+    return first is not None and any(host > domain for host in hosts[:first])
 
 
 def forbidden_actions(steps, journal):
@@ -187,6 +271,13 @@ class RouteLane(CloneLane):
             and state['dns_address'] == '10.45.0.2' and state['https'] != '000'
 
     @staticmethod
+    def present_in_tld(state, address):
+        """A Route whose name lies inside the Node's TLD (a clone's own Route, `<clone>.<prefix>.nested-dev`) has no record line of
+        its own: the TLD's `address=/.nested-dev/` line answers it. Its site, its leaf and a DNS answer of the Route Node show it."""
+        return state['caddy_lines'] > 0 and state['caddy_admin'] and state['leaf_paths'] == 1 and state['dns_answers'] > 0 \
+            and state['dns_address'] == address and state['https'] != '000'
+
+    @staticmethod
     def absent(state):
         return (state['caddy_lines'], state['caddy_admin'], state['leaf_paths'], state['dns_record_lines'], state['dns_answers'], state['https']) \
             == (0, False, 0, 0, 0, '000')
@@ -223,7 +314,8 @@ class RouteLane(CloneLane):
             # answer names, trusting only the nested root, show it serves.
             state = self.state(route['domain'], route['scope'])
             page = self.app_page(route['domain'], state['dns_address'] or self.node_ip)
-            require(self.present(state) and page['code'] == '200', f'sibling Route {name} is not healthy: {state} {page["code"]}')
+            served = self.present_in_tld(state, self.node_ip) if route.get('tld') else self.present(state)
+            require(served and page['code'] == '200', f'sibling Route {name} is not healthy: {state} {page["code"]}')
             return {**state, 'page': page}
         if 'token' not in route:
             self.serve_known(route)
@@ -537,8 +629,9 @@ print("\\n".join(sorted(names)))'''
         return {'state': state, 'dns_done_ms': rows['dns-0']['done_ms'], 'withdraw_sent_ms_at_read': later['first_sent_ms']}
 
     def partial_withdrawal(self, name, path, key, sibling):
-        """A failure after part of the withdrawal applied: once the DNS step withdrew the answers, the Route Node's Caddyfile gets a
-        change the Gateway did not render, so its withdrawal refuses. The answers stay withdrawn and the site stays served; the fault
+        """A failure after part of the withdrawal applied: once the DNS step withdrew the answers, the Route's own site group in the
+        Route Node's Caddyfile gets a change the Gateway did not render, so its withdrawal refuses: the guard removes only the Route's
+        own groups, and refuses one that holds neither render. The answers stay withdrawn and the site stays served; the fault
         alone is then removed, and the same command converges forward."""
         domain, scope = self.routes_made[name]['domain'], self.routes_made[name]['scope']
         original = self.guest(self.node, 'sha256sum', CADDYFILE).split()[0]
@@ -546,11 +639,11 @@ print("\\n".join(sorted(names)))'''
         operation = int(row['id'])
         try:
             self.dns_done(operation)
-            self.guest(self.node, 'sh', '-eu', '-c', 'printf "# proof: a change the Gateway did not render\\n" >> "$1"', 'sh', CADDYFILE)
+            # The departing site's own block, inside the clone's shared `app-instance-<id>` group, gets one line in place.
+            self.guest(self.node, 'python3', '-I', '-c', PARTIAL, CADDYFILE, domain)
             terminal = self.terminal(operation, expect='failed', seconds=120)
         finally:
-            self.guest(self.node, 'sh', '-eu', '-c', 'tail -n 1 "$1" | grep -qx "# proof: a change the Gateway did not render" && sed -i "\\$d" "$1" || :',
-                       'sh', CADDYFILE)
+            self.guest(self.node, 'sh', '-eu', '-c', 'sed -i "/^\\t# proof: a change the Gateway did not render\\$/d" "$1"', 'sh', CADDYFILE)
         require(self.guest(self.node, 'sha256sum', CADDYFILE).split()[0] == original, 'the Caddyfile fault was not removed exactly')
         summary = self.operation(operation, 'engine')
         steps = {step['name']: step for step in summary['steps']}
@@ -624,7 +717,49 @@ print("\\n".join(sorted(names)))'''
             self.systemctl('gateway', 'start', 'orbit-gateway-engine.service')
 
     @traced
-    def route_clone_destroy(self, name, via, sibling, route, fault=None):
+    def groups(self, scope):
+        """The sha256 of each site block of one scope (`<scope>`, `<scope>-dev`, `<scope>-bridge`, `<scope>-dev-bridge`) in file order,
+        hashed on the Node from the file's own bytes: a block from its marker to its last line and that line's newline, trailing
+        spaces and the last block included. The blank lines after a block separate it from the next one, which a withdrawal may cut."""
+        return json.loads(self.guest(self.node, 'python3', '-I', '-c', GROUPS, CADDYFILE, scope))
+
+    def dns_files(self, domain):
+        """The VPN Node's records lines that answer `domain`, its own or its TLD's `address=/.<tld>/`, and the digests of the records and
+        catalog files."""
+        tld = domain.rsplit('.', 1)[-1]
+        lines = [line for line in self.guest('gateway', 'cat', RECORDS).splitlines() if domain in line or f'/.{tld}/' in line]
+        digests = dict(reversed(line.split()) for line in self.guest('gateway', 'sha256sum', RECORDS, CATALOG).splitlines())
+        return {'lines': lines, 'records_sha256': digests[RECORDS], 'catalog_sha256': digests[CATALOG]}
+
+    @traced
+    def route_swamp_merge(self, name):
+        """A clone created on Swamp, whose instance.create publishes the clone's own Route in merge mode (`clone-route`, `merge: true`):
+        the Route's groups go into what the Node holds, so the Caddyfile is no Gateway render (instance:destroy 2243). A create that
+        deferred its publication did not merge, and fails the step."""
+        require(getattr(self, 'project_type', 'laravel-package') == 'laravel-app', 'a Swamp merge publish needs clones with their own Route')
+        created = self.create(name, 'swamp')
+        instance, operation = created['instance'], int(created['create']['id'])
+        publication = self.db(f"SELECT json_extract(result,'$.route_publication') AS publication FROM operations WHERE id={operation}")[0]['publication']
+        rows = self.db(f"""SELECT r.id, r.domain, r.status FROM routes r JOIN route_targets t ON t.route_id=r.id
+            WHERE t.instance_id={instance} AND r.web_root IS NULL""")
+        require(len(rows) == 1 and rows[0]['status'] == 'active', f'clone {name} has no one active Route: {rows}')
+        require(publication != 'deferred', f'Swamp create {operation} deferred its Route publication: no merge publish ran')
+        scope = f'app-instance-{instance}'
+        state = self.state(rows[0]['domain'], scope)
+        require(state['caddy_lines'] > 0 and state['caddy_admin'] and self.groups(scope), f'the merged Route {rows[0]["domain"]} is not in the Caddyfile: {state}')
+        require(self.present_in_tld(state, self.node_ip), f'the merged Route {rows[0]["domain"]} does not answer at the Route Node: {state}')
+        # The 2243 state by construction: the owner's Routes are on the Node first, and this clone's name sorts before theirs, so the
+        # merge appends its blocks after sites the Gateway's render puts after it.
+        live = self.guest(self.node, 'cat', CADDYFILE)
+        layout = site_hosts(live)
+        require(merged_out_of_render_order(live, rows[0]['domain']),
+                f'setup: the Swamp merge publish of {rows[0]["domain"]} left the order a Gateway render has: {layout}')
+        self.routes_made[name] = {'domain': rows[0]['domain'], 'route': int(rows[0]['id']), 'instance': instance, 'scope': scope,
+                                  'create': operation, 'https': state['https'], 'tld': True}
+        self.record(name + '-swamp-merge', {**self.routes_made[name], 'route_publication': publication, 'state': state,
+                                            'caddyfile_sha256': self.guest(self.node, 'sha256sum', CADDYFILE).split()[0], 'site_order': layout})
+
+    def route_clone_destroy(self, name, via, sibling, route, fault=None, kept=None):
         """A clone that owns one private development Route: its withdrawal, then the signed container removal, on one engine.
         With `boundary`, the withdrawal's receipt is dropped, so the run stops between the withdrawal on the Node and the
         container removal: the fixture reads the live state there, while the clone still exists."""
@@ -635,6 +770,9 @@ print("\\n".join(sorted(names)))'''
         self.set_dns(via == 'engine')
         before = {'route': self.state(domain, scope), 'resources': self.resources(instance)}
         require(self.present(before['route']) and before['resources']['incus'] == ['Running'], f'Route-owning clone {instance} is not live')
+        kept_before = self.groups(self.routes_made[kept]['scope']) if kept else None
+        kept_dns_before = self.dns_files(self.routes_made[kept]['domain']) if kept else None
+        require(kept is None or kept_before, f'Route {kept} has no site group to keep')
         names_before = self.served_names(domain)
         started = time.monotonic()
         boundary = None
@@ -662,6 +800,24 @@ print("\\n".join(sorted(names)))'''
                   'served_names': {'before': names_before, 'after': names_after},
                   'sibling': {'before': sibling_before, 'during': sibling_during, 'after': self.healthy(sibling)}, 'request_through_terminal_ms': elapsed,
                   'cli': cli, 'boundary': boundary}
+        if kept:
+            # Another Route's groups, as Swamp's merge publish wrote them, stay byte for byte (instance:destroy 2243).
+            result['kept'] = {'route': kept, 'before': kept_before, 'after': self.groups(self.routes_made[kept]['scope']),
+                              'dns_before': kept_dns_before, 'dns_after': self.dns_files(self.routes_made[kept]['domain'])}
+            # The VPN Node answers the kept Route's name from the same lines before and after: its own, or the TLD's.
+            require(result['kept']['dns_after']['lines'] == kept_dns_before['lines'], f'Destroy {operation} changed the DNS lines that answer Route {kept}')
+            require(result['kept']['after'] == kept_before, f'Destroy {operation} changed the site groups of Route {kept}')
+            # It is 2243 evidence only when the guard read the live bytes and they were no Gateway render: not the render captured at
+            # admission, and not the desired one, which lacks the withdrawn site the read still held.
+            guard = json.loads(next(step['output'] for step in summary['steps'] if step['name'] == f'guard-{self.node_id}') or 'null')
+            captured = self.db(f"SELECT json_extract(input,'$.route_guards.\"{self.node_id}\".caddy') AS digest FROM operations WHERE id={operation}")[0]['digest']
+            require(isinstance(guard, dict) and isinstance(guard.get('content'), str) and hashlib.sha256(guard['content'].encode()).hexdigest() == guard.get('sha256'),
+                    f'Destroy {operation} did not guard the live Caddyfile bytes (file.read_content)')
+            require(guard['sha256'] != captured, f'Destroy {operation} read the Gateway render captured at its admission, not a merged Caddyfile')
+            require(domain in site_hosts(guard['content']), f'Destroy {operation} read a Caddyfile without the withdrawn site {domain}: the desired render')
+            require(merged_out_of_render_order(guard['content'], self.routes_made[kept]['domain']),
+                    f'Destroy {operation} read the sites in the order a Gateway render has')
+            result['kept'] |= {'live_sha256': guard['sha256'], 'captured_sha256': captured}
         if via == 'engine':
             # route.destroy's composition without the grace: the reads, guards, DNS and Caddyfile writes and the poll, then the release.
             steps = {step['name']: step for step in summary['steps'] if not step['on_failure']}
