@@ -1,10 +1,12 @@
 """A container that a removal deletes while a role converge walks the Node's containers (instance_container_files.py): confirmed gone,
-it is skipped as already removed; a container that still exists keeps its failure."""
+it is skipped as already removed; a container that still exists keeps its failure. Also the T3 restart's busy check of an idle task copy."""
 
 import contextlib
 import importlib.util
 import io
 import json
+import re
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -24,9 +26,11 @@ class Incus:
     after the pass listed it, as a destroy admitted beside the converge does; `stop_at` stops it there, as the destroy's stop or an idle
     sleep does: it still exists and refuses `incus exec`. `broken` containers exist but refuse every write."""
 
-    def __init__(self, names, delete_at=(), broken=(), stop_at=()):
+    def __init__(self, names, delete_at=(), broken=(), stop_at=(), runs=None):
         self.names, self.delete_at, self.broken, self.known = set(names), set(delete_at), set(broken), set(names)
         self.stop_at, self.stopped = set(stop_at), set()
+        # The open runs each container's server lists (T3_OPEN_RUNS); a container named here runs its T3.
+        self.runs = runs or {}
 
     def missing(self, name):
         return subprocess.CompletedProcess([], 1, "", f'Error: Failed to fetch instance "{name}" in project "{PROJECT}": Instance not found\n')
@@ -61,7 +65,9 @@ class Incus:
         if args[0] == "file" and args[1] == "pull":
             return subprocess.CompletedProcess(argv, 1, "", "Error: file does not exist")
         if args[0] == "exec" and "is-active" in args:
-            return subprocess.CompletedProcess(argv, 3, "inactive\n", "")
+            return subprocess.CompletedProcess(argv, 0, "active\n", "") if name in self.runs else subprocess.CompletedProcess(argv, 3, "inactive\n", "")
+        if args[0] == "exec" and "node" in args and name in self.runs:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.runs[name]), "")
         return subprocess.CompletedProcess(argv, 0, "no\n" if "NeedDaemonReload" in args else "", "")
 
 
@@ -166,6 +172,68 @@ class InstanceContainerFilesGoneTest(unittest.TestCase):
         self.assertEqual(code, 0, summary)
         self.assertEqual((summary["stopped"], summary["deferred"], summary["failed"]), (targets, [], []))
         self.assertEqual(json.loads(state.read_text()), targets)
+
+    def restart(self, runs, abandoned):
+        """One `t3_restart` pass over containers whose Conn Server lists `runs`, each copy's entry naming its `abandoned` runs."""
+        state = self.root / "t3-restart.json"
+        targets = [{"project": PROJECT, "name": name} for name in runs]
+        programs = [{"project": PROJECT, "container": name, "program": "/opt/orbit-agent/current/agent/bin/conn-server",
+                     "abandoned": abandoned.get(name, [])} for name in runs]
+        code, summary = self.run_pass(Incus(list(runs), runs=runs), lambda: FILES.t3_restart(targets, programs, str(state)))
+        self.assertEqual(code, 0, summary)
+        return summary, json.loads(state.read_text()) if state.exists() else []
+
+    def test_an_abandoned_run_matched_by_its_recorded_run_id_is_ignored_and_the_restart_happens(self):
+        # docs/reference/development-containers.md#idle-task-copies: a cancelled, failed or timed-out turn's recorded run, by identity.
+        runs = {"cancelled": [{"threadId": "t-1", "runId": "r-1", "status": "running"}],
+                "asked": [{"threadId": "t-2", "runId": "r-2", "status": "waiting"}]}
+        summary, pending = self.restart(runs, {"cancelled": [{"thread": "t-1", "run": "r-1"}], "asked": [{"thread": "t-2", "run": "r-2"}]})
+        self.assertEqual((summary["restarted"], summary["deferred"], pending), ([{"project": PROJECT, "name": name} for name in runs], [], []))
+        self.assertEqual(summary["stale"], [{"project": PROJECT, "name": "cancelled", "threads": ["t-1"]}, {"project": PROJECT, "name": "asked", "threads": ["t-2"]}])
+
+    def test_an_interactive_resend_with_the_same_text_and_new_ids_defers_whether_the_original_run_completed_or_is_still_open(self):
+        # The replay: the user sent the abandoned turn's text again on its thread. Its run and message have new IDs, so it is the user's
+        # live run, never the turn's; with the original still open, that one is ignored and the resend still holds the restart.
+        abandoned = [{"thread": "t-1", "run": "r-1"}]
+        resend = {"threadId": "t-1", "runId": "r-resend", "status": "running"}
+        runs = {"completed": [resend], "open": [{"threadId": "t-1", "runId": "r-1", "status": "running"}, resend]}
+        summary, pending = self.restart(runs, {"completed": abandoned, "open": abandoned})
+        self.assertEqual(summary, {"restarted": [], "stopped": [], "gone": [], "failed": [],
+                                   "deferred": [{"project": PROJECT, "name": name, "reason": "open turn in t-1"} for name in runs]})
+        self.assertEqual(pending, [{"project": PROJECT, "name": name} for name in runs])
+
+    def test_every_run_not_named_abandoned_still_defers_as_on_base(self):
+        # An interactive Conn turn, a side chat or child, a new run on the abandoned turn's reused thread, the same run ID on another
+        # thread, a run whose ID the store does not give, and a turn that recorded no run (it names none): each keeps today's deferral.
+        abandoned = [{"thread": "t-old", "run": "r-old"}]
+        runs = {"interactive": [{"threadId": "t-user", "runId": "r-user", "status": "running"}],
+                "reused": [{"threadId": "t-old", "runId": "r-new", "status": "running"}],
+                "other-thread": [{"threadId": "t-other", "runId": "r-old", "status": "running"}],
+                "no-id": [{"threadId": "t-old", "status": "running"}],
+                "unrecorded": [{"threadId": "t-old", "runId": "r-old", "status": "running"}]}
+        summary, pending = self.restart(runs, {"interactive": abandoned, "reused": abandoned, "other-thread": abandoned, "no-id": abandoned})
+        self.assertEqual(summary, {"restarted": [], "stopped": [], "gone": [], "failed": [],
+                                   "deferred": [{"project": PROJECT, "name": name, "reason": f"open turn in {runs[name][0]['threadId']}"} for name in runs]})
+        self.assertEqual(pending, [{"project": PROJECT, "name": name} for name in runs])
+
+    def test_a_restart_that_ignored_nothing_prints_the_base_summary(self):
+        summary, _ = self.restart({"idle": []}, {"idle": [{"thread": "t", "run": "r"}]})
+        self.assertEqual(summary, {"restarted": [{"project": PROJECT, "name": "idle"}], "deferred": [], "stopped": [], "gone": [], "failed": []})
+
+    def test_the_store_reads_name_each_open_run_by_its_thread_and_run_id_and_read_no_message(self):
+        conn = re.search(r'"(SELECT thread_id AS threadId, id AS runId[^"]+)"', FILES.T3_OPEN_RUNS).group(1)
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE entities (thread_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL)")
+        db.executemany("INSERT INTO entities VALUES (?, ?, ?, ?)", [
+            ("t1", "runs", "r1", json.dumps({"status": "running", "userMessageId": "m1"})),
+            ("t1", "runs", "r0", json.dumps({"status": "completed"})),
+            ("t1", "messages", "m1", json.dumps({"status": "running", "text": "the prompt"}))])
+        self.assertEqual(db.execute(conn, [json.dumps(FILES.T3_OPEN)]).fetchall(), [("t1", "r1", "running")])
+        t3 = re.search(r'"(SELECT thread_id AS threadId, run_id AS runId[^"]+)"', FILES.T3_OPEN_RUNS).group(1)
+        db.execute("CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, status TEXT NOT NULL)")
+        db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r2', 't2', 'running'), ('r3', 't2', 'completed')")
+        self.assertEqual(db.execute(t3, [json.dumps(FILES.T3_OPEN)]).fetchall(), [("t2", "r2", "running")])
+        self.assertNotIn("messages", FILES.T3_OPEN_RUNS)
 
     def test_a_confirmed_state_is_the_status_incus_reports(self):
         with patch.object(FILES.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"status": "Stopped"}', "")):

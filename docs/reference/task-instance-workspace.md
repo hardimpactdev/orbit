@@ -49,7 +49,7 @@ Baseline checks run with an empty setup list because the copy cloned a prepared 
 | --- | --- |
 | `base-merge` | Commits uncommitted work and merges `refs/remotes/origin/<default>` if clean; conflicts list paths without mutating state |
 | `check` | Records the handed-off tree, runs the Project check, validates command deliverables and `fails_on_base` runs, and captures the final snapshot |
-| `commit` | Stages all changes and creates a clean Orbit commit (hooks disabled) unless `HEAD` is already a clean recorded candidate |
+| `commit` | Stages all changes and creates a clean Orbit commit (hooks disabled) unless `HEAD` is already a clean recorded candidate. Records the merge facts of the wrapped commit ([A carried approval](/reference/tasks#a-carried-approval)) |
 | `commit-ref` | Pins the accepted candidate under `refs/orbit/check-operations/{operation}` |
 
 For `fails_on_base` deliverables, the base tree extracts once into guest scratch and each command receives a private copy (`cp --reflink=auto`) with `vendor` and `node_modules` copied from its directory and ancestors while rejecting symlinks outside the checkout. Command output is fetched into private worker scratch, redacted, and deleted; the typed result is capped at 512 KiB.

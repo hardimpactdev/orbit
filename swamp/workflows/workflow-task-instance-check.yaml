@@ -265,6 +265,7 @@ jobs:
             intent: '${{ inputs.intent }}'
             local: '${{ steps.local.outputs.result }}'
             steps: '${{ "committed" in steps && "outputs" in steps.committed && "commit_read" in steps.committed.outputs.evidence ? {"commit_read": {"outputs": steps.committed.outputs.evidence.commit_read} } : {} }}'
+            merge_facts: '${{ "committed" in steps && "outputs" in steps.committed && "merge_facts" in steps.committed.outputs.evidence ? steps.committed.outputs.evidence.merge_facts : null }}'
       - name: pin input
         labels: {role: swamp}
         writes: true

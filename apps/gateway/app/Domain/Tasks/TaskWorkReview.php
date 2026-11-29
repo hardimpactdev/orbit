@@ -28,7 +28,8 @@ final readonly class TaskWorkReview
     /**
      * The review of each group, by id, with the newest reviewer turn and newest handoff check of the whole page read once, and only the fields the review reads. `reviewing` while the newest
      * turn of the reviewer thread has not ended. `approved` while the work is completed, its newest handoff check passed, and the reviewer
-     * thread's newest turn reviewed exactly that check's commit and ended done (TaskGroupDone::reviewedBy). `not_approved` otherwise. Null
+     * thread's newest turn reviewed exactly that check's commit and ended done (TaskGroupDone::reviewedBy), or a carry recorded on that check
+     * still holds (TaskApprovalCarry). `not_approved` otherwise. Null
      * for a task with subtasks.
      *
      * @param  Collection<int, Task>  $groups  with their subtasks loaded
@@ -52,19 +53,27 @@ final readonly class TaskWorkReview
         $completed = array_values(array_map(static fn (Task $work): int => $work->id, array_filter($works, static fn (Task $work): bool => $work->status === TaskStatus::Completed)));
         $newest = $completed === [] ? [] : TaskCheck::query()->whereIn('task_id', $completed)->where('kind', TaskCheckKind::Handoff->value)
             ->groupBy('task_id')->selectRaw('max(id) as id')->pluck('id')->all();
-        $checks = $newest === [] ? new Collection : TaskCheck::query()->whereIn('id', $newest)->get(['id', 'task_id', 'status', 'commit_sha'])->keyBy('task_id');
+        $checks = $newest === [] ? new Collection : TaskCheck::query()->whereIn('id', $newest)->get(['id', 'task_id', 'kind', 'status', 'commit_sha', 'merge_facts', 'approval_carried_from_check_id'])->keyBy('task_id');
+        $byId = $groups->keyBy('id');
         foreach ($works as $id => $work) {
+            $group = $byId->get($id);
             $turn = $turns[$id] ?? null;
             $check = $checks->get($work->id);
             $review[$id] = match (true) {
                 $turn instanceof Operation && ! $turn->status->terminal() => self::Reviewing,
                 $work->status === TaskStatus::Completed && $check instanceof TaskCheck && $check->status === TaskCheckStatus::Passed
-                    && TaskGroupDone::reviewedBy($turn, $work, $check) => self::Approved,
+                    && (TaskGroupDone::reviewedBy($turn, $work, $check) || self::carried($group, $check)) => self::Approved,
                 default => self::NotApproved,
             };
         }
 
         return $review;
+    }
+
+    /** A carry recorded on the check that TaskApprovalCarry still validates. */
+    private static function carried(?Task $group, TaskCheck $check): bool
+    {
+        return $group instanceof Task && $check->approval_carried_from_check_id !== null && TaskApprovalCarry::chain($group, $check) !== [];
     }
 
     /**

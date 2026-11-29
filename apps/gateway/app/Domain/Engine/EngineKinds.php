@@ -27,28 +27,33 @@ use Throwable;
  */
 final readonly class EngineKinds
 {
-    /** @var array<string, class-string<EngineDefinition>> */
+    /**
+     * Each kind with its flow, as the flows register them (`EngineDefinition::Binding`). A new flow is one line here; a new kind
+     * of an existing flow edits only that flow.
+     *
+     * @var array<string, class-string<EngineDefinition>>
+     */
     public const array Definitions = [
-        'firewall.allow' => FirewallEngineFlow::class,
-        'firewall.deny' => FirewallEngineFlow::class,
-        'firewall.remove' => FirewallEngineFlow::class,
-        'route.create' => RouteEngineFlow::class,
-        'route.destroy' => RouteDestroyEngineFlow::class,
-        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::class,
-        'instance.create' => InstanceCreateEngineFlow::class,
-        InstanceDestroyEngineFlow::Kind => InstanceDestroyEngineFlow::class,
-        'instance.complete' => InstanceCompleteEngineFlow::class,
-        'instance.fleet' => InstanceFleetEngineFlow::class,
-        'instance.finalize' => InstanceFinalizeEngineFlow::class,
-        TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::class,
-        'process.start' => ProcessControlEngineFlow::class,
-        'process.stop' => ProcessControlEngineFlow::class,
-        'process.restart' => ProcessControlEngineFlow::class,
-        ScheduleEnableEngineFlow::Kind => ScheduleEnableEngineFlow::class,
+        ...FirewallEngineFlow::Binding,
+        ...RouteEngineFlow::Binding,
+        ...RouteDestroyEngineFlow::Binding,
+        ...RouteUpdateEngineFlow::Binding,
+        ...InstanceCreateEngineFlow::Binding,
+        ...InstanceDestroyEngineFlow::Binding,
+        ...InstanceCompleteEngineFlow::Binding,
+        ...InstanceFleetEngineFlow::Binding,
+        ...InstanceFinalizeEngineFlow::Binding,
+        ...TaskSyncEngineFlow::Binding,
+        ...ProcessControlEngineFlow::Binding,
+        ...ScheduleEnableEngineFlow::Binding,
     ];
 
-    /** A kind that runs only on the engine, as part of another kind's flow: it is on whenever that kind is. */
-    private const array Follows = ['instance.fleet' => 'instance.create', 'instance.complete' => 'instance.create', 'instance.finalize' => 'instance.create'];
+    /** A kind that runs only on the engine, as part of another kind's flow, as its flow registers it (`EngineDefinition::Follows`). */
+    private const array Follows = [
+        ...InstanceFleetEngineFlow::Follows,
+        ...InstanceCompleteEngineFlow::Follows,
+        ...InstanceFinalizeEngineFlow::Follows,
+    ];
 
     public function __construct(private MachineBus $bus) {}
 

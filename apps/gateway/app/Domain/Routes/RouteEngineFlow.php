@@ -41,6 +41,26 @@ use RuntimeException;
  */
 final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinition, EngineSkip, EngineWait
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        'route.create' => self::class,
+    ];
+
+    /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
+    public const array FencedSuccess = [
+        'tls.ensure_csr' => 'output',
+        // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
+        // changes and the paths its tree walk left out as output.
+        'file.ensure' => 'applied',
+        'dotenv.ensure' => 'applied',
+        'posix.acl.ensure' => 'output',
+        'ca.trust.ensure' => 'applied',
+        'systemd.unit.ensure' => 'applied',
+        'config.apply' => 'applied',
+        'file.read' => 'output',
+        'account.read' => 'output',
+    ];
+
     /** Each step prefix's chart label (NativeRouteConvergenceProjection::StepCodes). */
     private const array Labels = ['csr' => 'Make a CSR on the Node', 'sign' => 'Sign the CSR', 'site' => 'Install cert, publish site',
         'dns' => 'Publish private DNS', 'probe' => 'Probe the site over TLS'];
