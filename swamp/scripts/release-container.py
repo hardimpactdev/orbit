@@ -87,15 +87,15 @@ def cgroup_memory(group, swap=False):
 
 
 def memory_use(record):
+    limited = bool(record["expanded_config"].get("limits.memory"))
+    # Incus resolves byte and percentage limits against the Node in the state API.
+    limit = ((record.get("state") or {}).get("memory") or {}).get("total", 0) if limited else 0
     held, swap = 0, 0
     if record["status"] != "Stopped":
         # Incus's usage counts file cache and reports an unreadable counter as 0, so the cgroup is read instead.
         held, swap = cgroup_memory("lxc.payload." + PROJECT + "_" + record["name"], swap=True)
-        if held <= 0 or swap < 0:
+        if held <= 0 or swap < 0 or (limited and limit <= 0):
             raise ValueError("cannot measure " + record["name"])
-    # Incus resolves byte and percentage limits against the Node in the state API.
-    memory = (record.get("state") or {}).get("memory") or {}
-    limit = memory.get("total", 0) if record["expanded_config"].get("limits.memory") else 0
     return max(held + swap, limit), held, swap
 
 

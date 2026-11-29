@@ -140,6 +140,19 @@ class ReleaseTest(unittest.TestCase):
                 with self.subTest(status=status, case=case), node_files(read), self.assertRaisesRegex(ValueError, "cannot measure"):
                     release.memory_use(container)
 
+    def test_a_configured_limit_must_be_resolved_and_an_unlimited_container_needs_no_incus_memory_state(self):
+        gib, mib = 1024**3, 1024**2
+        group = "lxc.payload.orbit-releases_gateway-" + SHA[:12]
+        with node_files(cgroup(group, anon=18 * mib)):
+            for status in ("Running", "Frozen"):
+                limited = {"name": "gateway-" + SHA[:12], "status": status, "expanded_config": {"limits.memory": "2GiB"}}
+                for case, state in (("no state", None), ("no memory", {}), ("zero total", {"memory": {"total": 0}})):
+                    with self.subTest(status=status, case=case), self.assertRaisesRegex(ValueError, "cannot measure gateway-"):
+                        release.memory_use({**limited, "state": state})
+                self.assertEqual(release.memory_use({**limited, "state": {"memory": {"total": 2 * gib}}}), (2 * gib, 18 * mib, 0))
+                unlimited = {**limited, "expanded_config": {}, "state": None}
+                self.assertEqual(release.memory_use(unlimited), (18 * mib, 18 * mib, 0))
+
     def test_first_gateway_build_counts_host_fpm_and_gateway_processes_without_file_cache(self):
         services = [
             ("php8.5-fpm.service", "", "active", "/system.slice/php8.5-fpm.service"),
