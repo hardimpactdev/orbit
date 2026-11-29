@@ -515,7 +515,7 @@ response_gate() {
 #   4. drain HTTP and Horizon (quiesce) 8. rebuild preparation from the new live
 finish_forward() {
   local mode=${1:-retire} prev previous_sha='' exists='{}' unit service_failed=false running=false http_pid drain_failed=0 enabled
-  local verified=false known current each old='' kept='' journal_old='' journal_earlier='' record
+  local verified=false known current each old='' kept='' journal_old='' journal_earlier='' record takeover
   local -a parked_releases=()
   [[ $(field '.live') == "$sha" ]] || fail 'candidate no longer serves'
   if [[ ! -f $journal/operation ]]; then return; fi
@@ -553,11 +553,12 @@ finish_forward() {
   fi
   # old is the most recent verified former live, else empty. Newest first: the former live, then earlier ones.
   # A release from before the engine moved has no engine unit: the takeover keeps none of them as old.
-  if ! [[ -f $journal/engine && $(cat "$journal/engine") == host && $prev != host ]]; then
-    for each in "${parked_releases[@]}"; do
-      if [[ " $known " == *" $each "* ]]; then old=$each; break; fi
-    done
-  fi
+  takeover=false
+  if [[ $prev != host ]] && grep -qxF host "$journal/engine" 2>/dev/null; then takeover=true; fi
+  for each in "${parked_releases[@]}"; do
+    [[ $takeover == false ]] || break
+    if [[ " $known " == *" $each "* ]]; then old=$each; break; fi
+  done
   if [[ $prev == host ]] || [[ $running == true ]]; then
     /usr/local/libexec/orbit-gateway-release-phase scheduler-window "$sha" "$operation"
     stop_background "$prev"
