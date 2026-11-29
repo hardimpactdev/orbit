@@ -87,21 +87,17 @@ impl NodeSystem {
     /// `MAX_INSPECT` bytes keeps only those fields in memory: a container's labels or environment can make an inspect
     /// larger than [`MAX_ANSWER`]. Answers Docker's status, and `T` for a 200.
     pub(crate) fn read_fields<T: DeserializeOwned>(&self, path: &str) -> Result<(u16, Option<T>), Failure> {
+        self.read_fields_when(path, |status| status == 200)
+    }
+
+    /// [`Self::read_fields`], reading `T` from the body of every answer whose status `carries` admits.
+    pub(crate) fn read_fields_when<T: DeserializeOwned>(&self, path: &str, carries: impl Fn(u16) -> bool) -> Result<(u16, Option<T>), Failure> {
         let fail = |detail: String| Failure::new(API_FAILED, format!("GET {path}: {detail}"));
         let stream = self.send("GET", path)?;
         let mut body = std::io::BufReader::new(Within { stream, system: self }).take(MAX_INSPECT);
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            let mut byte = [0_u8; 1];
-            match body.read(&mut byte) {
-                Ok(0) => return Err(fail("an answer without headers".to_owned())),
-                Ok(_) if head.len() >= MAX_HEAD => return Err(fail("headers over the limit".to_owned())),
-                Ok(_) => head.push(byte[0]),
-                Err(error) => return Err(io_failure("GET", path, &error)),
-            }
-        }
+        let head = Self::head(&mut body, "GET", path)?;
         let status = status(&head).map_err(|detail| fail(detail.to_owned()))?;
-        if status != 200 {
+        if !carries(status) {
             return Ok((status, None));
         }
         let mut fields = serde_json::Deserializer::from_reader(&mut body);
@@ -115,6 +111,37 @@ impl NodeSystem {
             return Err(Failure::new(TIMEOUT, format!("GET {path}: past the deadline")));
         }
         Ok((status, Some(value)))
+    }
+
+    /// Sends one request and answers only Docker's status and whether the answer names a `Location`; its body is never read.
+    pub(crate) fn status(&self, method: &str, path: &str) -> Result<(u16, bool), Failure> {
+        let stream = self.send(method, path)?;
+        let mut answer = std::io::BufReader::new(Within { stream, system: self });
+        let head = Self::head(&mut answer, method, path)?;
+        let status = status(&head).map_err(|detail| Failure::new(API_FAILED, format!("{method} {path}: {detail}")))?;
+        let location = String::from_utf8_lossy(&head).lines().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(key, value)| key.trim().eq_ignore_ascii_case("location") && !value.trim().is_empty())
+        });
+        if self.remaining().is_none() {
+            return Err(Failure::new(TIMEOUT, format!("{method} {path}: past the deadline")));
+        }
+        Ok((status, location))
+    }
+
+    /// Reads an answer's headers, up to and including the blank line that ends them, within the deadline.
+    fn head(answer: &mut impl std::io::Read, method: &str, path: &str) -> Result<Vec<u8>, Failure> {
+        let fail = |detail: &str| Failure::new(API_FAILED, format!("{method} {path}: {detail}"));
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0_u8; 1];
+            match answer.read(&mut byte) {
+                Ok(0) => return Err(fail("an answer without headers")),
+                Ok(_) if head.len() >= MAX_HEAD => return Err(fail("headers over the limit")),
+                Ok(_) => head.push(byte[0]),
+                Err(error) => return Err(io_failure(method, path, &error)),
+            }
+        }
+        Ok(head)
     }
 
     /// Connects and sends one request without a body, within the deadline, and answers the open connection.
