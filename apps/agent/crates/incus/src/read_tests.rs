@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::{instance_read, InstanceRead, Snapshot};
+use super::{instance_read, Disk, InstanceRead, Origin, Snapshot};
 
 const INSTANCE: &str = "/1.0/instances/copy-1?project=throwaway";
 const SNAPSHOTS: &str = "/1.0/instances/copy-1/snapshots?project=throwaway";
@@ -107,7 +107,8 @@ fn answers_the_status_config_and_snapshots_of_one_instance_without_recursion() {
         &[("base", "2026-11-28T10:00:00Z", json!({})), ("after", "2026-11-28T11:00:00Z", json!({}))],
     );
     let read = instance_read(&fake.order()).expect("a read");
-    let InstanceRead::Present { status, config, snapshots } = read else { panic!("present: {read:?}") };
+    let InstanceRead::Present { status, config, snapshots, expanded } = read else { panic!("present: {read:?}") };
+    assert_eq!(expanded, None, "no expanded fields without the option");
     assert_eq!(status, "Stopped");
     assert_eq!(config.get("volatile.uuid").map(String::as_str), Some("0b8f"));
     assert_eq!(config.get("user.source_snapshot").map(String::as_str), Some("seeds/seed/base"));
@@ -318,6 +319,116 @@ fn refuses_an_input_outside_its_shape_before_any_request() {
     missing.as_object_mut().expect("an object").remove("name");
     cases.push(missing);
     for order in cases {
+        assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.input_invalid"), "{order}");
+    }
+    assert!(fake.targets().is_empty(), "no request before the input is valid");
+}
+
+/// A container with its own root override, an attached custom volume, and a profile's disk and NIC, as Incus answers it.
+fn expandable() -> Value {
+    json!({
+        "name": "copy-1",
+        "type": "container",
+        "status": "Running",
+        "ephemeral": false,
+        "config": {"volatile.uuid": "u"},
+        "devices": {"root": {"type": "disk", "path": "/", "pool": "orbit-instances"}, "inner-pool": {"type": "disk", "pool": "orbit-instances", "source": "inner-12", "path": "/var/lib/inner"}},
+        "expanded_devices": {
+            "root": {"type": "disk", "path": "/", "pool": "orbit-instances"},
+            "shared": {"type": "disk", "source": "/srv/shared", "path": "/mnt/shared"},
+            "inner-pool": {"type": "disk", "pool": "orbit-instances", "source": "inner-12", "path": "/var/lib/inner"},
+            "eth0": {"type": "nic", "network": "orbitinst0"}
+        },
+    })
+}
+
+fn routes(metadata: &Value) -> BTreeMap<String, (u16, Value)> {
+    BTreeMap::from([(INSTANCE.to_owned(), sync(metadata)), (SNAPSHOTS.to_owned(), sync(&json!([])))])
+}
+
+#[test]
+fn expanded_answers_the_type_ephemeral_and_every_expanded_disk_with_its_origin() {
+    let fake = Fake::new(routes(&expandable()));
+    let mut order = fake.order();
+    order["expanded"] = json!(true);
+    let read = instance_read(&order).expect("a read");
+    assert_eq!(
+        serde_json::to_value(&read).expect("JSON"),
+        json!({
+            "state": "present",
+            "status": "Running",
+            "config": {"volatile.uuid": "u"},
+            "snapshots": [],
+            "type": "container",
+            "ephemeral": false,
+            "disks": [
+                {"key": "inner-pool", "pool": "orbit-instances", "source": "inner-12", "path": "/var/lib/inner", "origin": "instance"},
+                {"key": "root", "pool": "orbit-instances", "source": null, "path": "/", "origin": "instance"},
+                {"key": "shared", "pool": null, "source": "/srv/shared", "path": "/mnt/shared", "origin": "profile"}
+            ]
+        })
+    );
+    let InstanceRead::Present { expanded: Some(expanded), .. } = read else { panic!("expanded: {read:?}") };
+    // Sorted by key, whatever order the map keeps: the same with and without serde_json's preserve_order.
+    assert_eq!(expanded.disks.iter().map(|disk| disk.key.as_str()).collect::<Vec<_>>(), ["inner-pool", "root", "shared"]);
+    assert_eq!(expanded.disks[2], Disk { key: "shared".to_owned(), pool: None, source: Some("/srv/shared".to_owned()), path: Some("/mnt/shared".to_owned()), origin: Origin::Profile });
+    assert_eq!(fake.targets(), [INSTANCE, SNAPSHOTS], "no further request");
+}
+
+#[test]
+fn expanded_answers_an_ephemeral_virtual_machine_and_one_without_disks() {
+    let mut metadata = expandable();
+    metadata["type"] = json!("virtual-machine");
+    metadata["ephemeral"] = json!(true);
+    metadata["devices"] = json!({});
+    metadata["expanded_devices"] = json!({"eth0": {"type": "nic"}});
+    let fake = Fake::new(routes(&metadata));
+    let mut order = fake.order();
+    order["expanded"] = json!(true);
+    let read = serde_json::to_value(instance_read(&order).expect("a read")).expect("JSON");
+    assert_eq!((&read["type"], &read["ephemeral"], &read["disks"]), (&json!("virtual-machine"), &json!(true), &json!([])));
+}
+
+#[test]
+fn without_expanded_the_answer_is_byte_identical() {
+    let fake = Fake::new(routes(&expandable()));
+    let plain = r#"{"state":"present","status":"Running","config":{"volatile.uuid":"u"},"snapshots":[]}"#;
+    assert_eq!(serde_json::to_string(&instance_read(&fake.order()).expect("a read")).expect("JSON"), plain);
+    let mut off = fake.order();
+    off["expanded"] = json!(false);
+    assert_eq!(serde_json::to_string(&instance_read(&off).expect("a read")).expect("JSON"), plain);
+    // And a plain read needs none of the expanded fields.
+    let fake = Fake::new(routes(&json!({"name": "copy-1", "status": "Running", "config": {"volatile.uuid": "u"}})));
+    assert_eq!(serde_json::to_string(&instance_read(&fake.order()).expect("a read")).expect("JSON"), plain);
+}
+
+#[test]
+fn expanded_fails_an_answer_without_the_fields_it_reads() {
+    let mut cases = Vec::new();
+    for field in ["type", "ephemeral", "devices", "expanded_devices"] {
+        let mut metadata = expandable();
+        metadata.as_object_mut().expect("an object").remove(field);
+        cases.push(metadata);
+    }
+    for (pointer, value) in [("/ephemeral", json!("no")), ("/type", json!(1)), ("/expanded_devices/root/pool", json!(7)), ("/expanded_devices/root/type", json!(null))] {
+        let mut metadata = expandable();
+        *metadata.pointer_mut(pointer).expect("the field") = value;
+        cases.push(metadata);
+    }
+    for metadata in cases {
+        let fake = Fake::new(routes(&metadata));
+        let mut order = fake.order();
+        order["expanded"] = json!(true);
+        assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.api_failed"), "{metadata}");
+    }
+}
+
+#[test]
+fn expanded_takes_only_a_boolean() {
+    let fake = Fake::new(BTreeMap::new());
+    for value in [json!("true"), json!(1), json!(null), json!({})] {
+        let mut order = fake.order();
+        order["expanded"] = value;
         assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.input_invalid"), "{order}");
     }
     assert!(fake.targets().is_empty(), "no request before the input is valid");
