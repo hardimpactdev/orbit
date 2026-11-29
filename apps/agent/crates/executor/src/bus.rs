@@ -263,6 +263,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitRestart) {
         features.push("systemd.unit.restart_parity");
     }
+    // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it.
+    if settings.enabled.allows(orbit_executor_core::action::Action::GitWorktreeRead) {
+        features.push("git.worktree.renames");
+    }
     // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
     if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
         features.push("docker.container.parity");
@@ -624,10 +628,15 @@ mod tests {
         assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
         assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity"]));
+        // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
+        assert_eq!(
+            capability_report(&settings("host\ngit"))["features"],
+            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+        );
     }
 
     #[test]
-    fn capability_report_lists_the_history_queries_and_objects_only_fetch_with_the_git_family() {
+    fn capability_report_lists_worktree_renames_the_history_queries_and_objects_only_fetch_with_the_git_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -640,10 +649,10 @@ mod tests {
         };
         assert_eq!(
             capability_report(&settings("git"))["features"],
-            serde_json::json!(["git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
         let without = capability_report(&settings("host\ndocker"));
-        for feature in ["git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
+        for feature in ["git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
             assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
         }
     }
