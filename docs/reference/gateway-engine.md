@@ -38,7 +38,7 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `route.update` | `current`, `site-<node>-<check>`, `lasting-<node>-<check>`, `csr-<i>`, `sign-<i>`, `site-<node>-<part>`, `probe-<i>`, `dnsread-<i>-<file>`, `dnsguard-<i>`, `dnsunlink-<i>-<file>`, `dns-<i>`, `cutover`, `grace`, `final-<node>-<part>`, `withdraw-<node>-<part>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `account.read`, `file.read`, `file.ensure`, `ca.trust.ensure`, `config.apply`, `systemd.unit.ensure`, `http.probe` |
 | `instance.create` | `clone`, `fetch`, `copy_volume`, `prepare`, `start`, `club_key`, `checkout`, `spare`, `t3`, `stop` | `instance.clone`, `instance.fetch_branch`, `instance.copy_volume`, `instance.prepare`, `instance.start`, `instance.club_key`, `instance.checkout`, `instance.spare_volume`, `instance.t3`, `instance.stop` |
 | `instance.destroy` | route.destroy's Route steps without `grace` (a clone with Routes), `release`, `remove` | `file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read`, `instance.destroy` |
-| `process.start`, `process.stop` | `converge` on the Process's Node | `systemd.unit.ensure` (strict, with `systemd.unit.strict` and `systemd.unit.strict_parity`) for a unit; `process.ensure_state` for a container |
+| `process.start`, `process.stop` | `converge` on the Process's Node | `systemd.unit.ensure` (strict, with `systemd.unit.strict` and `systemd.unit.strict_parity`) for a unit; `docker.container.ensure` (parity, with `docker.container.parity`) for a container |
 | `process.restart` | `read`, then `restart`, on the Process's Node | `process.read_instance`, `process.restart` |
 | `schedule.enable` | `timer` on the Schedule's Node | `systemd.unit.ensure` (strict, `report`, with `systemd.unit.strict` and `systemd.unit.strict_parity`) |
 | `instance.fleet` (engine-only; follows `instance.create`) | `fleet_ready` | `instance.fleet_ready` |
@@ -230,9 +230,23 @@ A terminal receipt, including the original result in a nonce replay, must match 
 
 The engine runs a start or stop of a host systemd unit or a host Docker container, of a Node Process or an app-dev Instance Process, on a non-production Node only. One step, `converge`, carries the desired state and the boot policy Swamp's `Set boot policy` applies: enabled at boot only for a running Process that is not on demand.
 
-A unit's step composes the catalogue primitive `systemd.unit.ensure` in its strict form: the Gateway sends the unit name, `enabled`, the state, a 20 s `budget_ms`, which parity strict mode applies to each `systemctl` call as the base's `timeout 20` did, and `strict: true`, and a stop also `final_stop: true`, Swamp's plain `Stop the unit`. Strict keeps the process family's unit rules: a loaded unit, exact states and a code per phase. The Node must report the action and every feature in `ProcessControlEngineFlow::UnitFeatures` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone, such as agent 0.42.0, takes the Swamp branch). A container's step still sends `process.ensure_state` to the executor's [process family](/reference/executor#the-process-family), which converges and reads the state back.
+A unit's step composes the catalogue primitive `systemd.unit.ensure` in its strict form: the Gateway sends the unit name, `enabled`, the state, a 20 s `budget_ms`, which parity strict mode applies to each `systemctl` call as the base's `timeout 20` did, and `strict: true`, and a stop also `final_stop: true`, Swamp's plain `Stop the unit`. Strict keeps the process family's unit rules: a loaded unit, exact states and a code per phase. The Node must report the action and every feature in `ProcessControlEngineFlow::UnitFeatures` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone, such as agent 0.42.0, takes the Swamp branch).
 
-The primitive's code stays on the engine step. The public failure reads as a base run's: its detail names `process.ensure_state` and the process family's code for the phase, such as `process.ensure_state process.apply_failed` for `unit.apply_failed`. A step bound with `process.ensure_state` before a release keeps that action's input until it ends; a new admission binds only `systemd.unit.ensure`.
+A container's step composes `docker.container.ensure` in its [parity form](/reference/executor#the-docker-family): the Gateway sends `parity: true`, the container name, the state, the image from the Process record and `timeout_seconds: 20`, the limit of each Docker request as the base's `timeout 20` on each `docker` command. Parity keeps the process family's container rules: one read, the change only when the status differs, and a read-back of the status and the image, with a code per phase. The Node must report the action and every feature in `ProcessControlEngineFlow::ContainerFeatures` (`docker.container.parity`; an executor with the docker family alone, such as agent 0.43.0, takes the Swamp branch).
+
+The primitive's code stays on the engine step. The public failure reads as a base run's: its detail names `process.ensure_state` and the process family's code for the phase, such as `process.ensure_state process.apply_failed` for `unit.apply_failed` or `docker.api_failed`. `ProcessControlEngineFlow::BaseCodes` holds the map:
+
+| Primitive code | Public code |
+| --- | --- |
+| `host.input_invalid`, `docker.input_invalid` | `process.input_invalid` |
+| `unit.missing` | `process.unit_missing` |
+| `docker.container_missing` | `process.container_missing` |
+| `unit.apply_failed`, `docker.api_failed` | `process.apply_failed` |
+| `unit.stop_failed` | `process.unit_stop_failed` |
+| `unit.read_failed`, `docker.readback_failed` | `process.read_failed` |
+| `unit.state_mismatch`, `docker.readback_mismatch`, `docker.image_mismatch` | `process.state_mismatch` |
+
+A step bound with `process.ensure_state` before a release keeps that action's input until it ends; a new admission binds only `systemd.unit.ensure` or `docker.container.ensure`.
 
 Eligibility comes from the Process and its placement, for both verbs, so one Process never splits its lifecycle across engines. These throw `EngineUnsupported` and run their whole Swamp workflow:
 
@@ -253,7 +267,7 @@ A collector of the AI router checks the lock before it writes or calls its Node 
 
 No budget fails a sent step and no expiry ends the Operation. A lost receipt is resent under the same step ID with a fresh nonce, and the Node's journal answers the stored result. The Process stays fenced until a terminal receipt. The step settles only on an `applied` receipt from its own Node, action and target.
 
-The end goes through `ProcessControlProjection`, so the success rows and result (`ready`, `state`) are the ones a Swamp run records. A failure records `operation.native_failed` with the Swamp step its phase stands for. That is the change (`unit.missing`, `unit.apply_failed`, `process.apply_failed` …: `Start the Process`, `Stop the container` …), `Stop the unit` (`unit.stop_failed`), the check (`Check the unit`, `Check the container`) or the assert (`Verify the state`). A cancel waits for a published order's receipt, then records no error code, as a cancelled Swamp run does.
+The end goes through `ProcessControlProjection`, so the success rows and result (`ready`, `state`) are the ones a Swamp run records. A failure records `operation.native_failed` with the Swamp step its phase stands for. That is the change (`unit.missing`, `unit.apply_failed`, `docker.container_missing`, `docker.api_failed` …: `Start the Process`, `Stop the container` …), `Stop the unit` (`unit.stop_failed`), the check (`Check the unit`, `Check the container`) or the assert (`Verify the state`). A cancel waits for a published order's receipt, then records no error code, as a cancelled Swamp run does.
 
 ### process.restart
 

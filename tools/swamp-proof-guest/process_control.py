@@ -22,10 +22,15 @@ class ProcessLane(CloneLane):
     before the case is touched."""
     KINDS = ('process.start', 'process.stop', 'schedule.enable')
     # A unit's start and stop and a Node timer compose the host family's strict systemd.unit.ensure; a container's start and stop
-    # still send the process family's action. The family lines of the executor's `enabled` file.
-    FAMILY, PRESENT, ABSENT = 'host\nprocess', 'systemd.unit.ensure', 'schedule.ensure_timer'
-    ALSO = ('process.ensure_state',)
-    UNIT_ACTION, CONTAINER_ACTION = 'systemd.unit.ensure', 'process.ensure_state'
+    # the docker family's parity docker.container.ensure. The process family stays enabled, so the Node also reports
+    # process.ensure_state and the journal shows the Gateway no longer sends it. The family lines of the executor's `enabled` file.
+    FAMILY, PRESENT, ABSENT = 'host\nprocess\ndocker', 'systemd.unit.ensure', 'schedule.ensure_timer'
+    ALSO = ('process.ensure_state', 'docker.container.ensure')
+    UNIT_ACTION, CONTAINER_ACTION = 'systemd.unit.ensure', 'docker.container.ensure'
+    # The inputs a family's acts in these lanes need, by the family line that enables them: a container's start or stop needs the
+    # docker family's parity input, without which the whole Operation would go to Swamp. A lane that enables no docker family,
+    # such as the restart and production lanes, needs none of them.
+    FAMILY_FEATURES = {'docker': ('docker.container.parity',)}
 
     def __init__(self, run, fleet_contract):
         super().__init__(run, fleet_contract)
@@ -61,11 +66,29 @@ for line in open('/var/lib/orbit/executor/journal'):
 print(json.dumps(found))'''
         return json.loads(self.guest(self.node, 'python3', '-c', code, str(operation)))
 
-    def strict_order(self, summary, expected, name):
-        """The Node ran exactly one order, the strict systemd.unit.ensure with `expected` as its input, and no process action."""
+    def strict_order(self, summary, expected, name, action=None):
+        """The Node ran exactly one order, the strict systemd.unit.ensure (or `action`) with `expected` as its input, and no process
+        action."""
+        action = action or self.UNIT_ACTION
         opened = [item for item in summary['journal'] if item['record'] == 'open']
-        require(len(opened) == 1 and opened[0]['action'] == self.UNIT_ACTION and opened[0].get('input') == expected
-                and all(item['action'] == self.UNIT_ACTION for item in summary['journal']), f'{name}: Node order {summary["journal"]}')
+        require(len(opened) == 1 and opened[0]['action'] == action and opened[0].get('input') == expected
+                and all(item['action'] == action for item in summary['journal']), f'{name}: Node order {summary["journal"]}')
+
+    def container_order(self, name, verb):
+        """The parity docker.container.ensure input the Gateway sends for a container's start or stop."""
+        return {'parity': True, 'name': self.processes[name]['unit'], 'state': 'running' if verb == 'start' else 'stopped', 'image': IMAGE,
+                'timeout_seconds': 20}
+
+    def features(self):
+        """The inputs the executor must report while this lane's families are on."""
+        return tuple(feature for family in self.FAMILY.split('\n') for feature in self.FAMILY_FEATURES.get(family, ()))
+
+    def set_capability(self, enabled):
+        live = super().set_capability(enabled)
+        if enabled:
+            missing = [feature for feature in self.features() if feature not in live.get('features', [])]
+            require(not missing, f'executor did not report {missing}: {live.get("features")}')
+        return live
 
     def cli(self, *args, timeout=150):
         return self.run.fleet.cli([str(arg) for arg in args], timeout=timeout)
@@ -244,7 +267,9 @@ print(json.dumps(found))'''
                 require(len(steps) == 1 and steps[0]['action'] == action and steps[0]['status'] == 'done'
                         and steps[0]['target'] == f'{self.node_id}:process-{fixture["id"]}', f'{name}: engine step {steps}')
                 require(sum(item['record'] == 'open' for item in summary['journal']) == 1, f'{name}: executor did not run once')
-                if fixture['runtime'] != 'docker':
+                if fixture['runtime'] == 'docker':
+                    self.strict_order(summary, self.container_order(name, verb), f'{name} {verb}', self.CONTAINER_ACTION)
+                else:
                     order = {'unit': fixture['unit'], 'enabled': verb == 'start' and not on_demand, 'budget_ms': 20000, 'strict': True,
                              'state': 'running' if verb == 'start' else 'stopped', **({'final_stop': True} if verb == 'stop' else {})}
                     self.strict_order(summary, order, f'{name} {verb}')
@@ -317,24 +342,38 @@ print(json.dumps(found))'''
                            'http_replay': {'id': replayed['id'], 'status': replayed['status']},
                            'public': {k: terminal.get(k) for k in ('status', 'error_code')}, 'request_through_terminal_ms': elapsed}
 
-    def replay(self, name, parent=None):
-        """process:stop with its receipt dropped: removal and start of the Process, and destroy of its parent Instance, are refused
-        with operation.target_busy until the replayed send ends the stop once."""
+    def replay(self, name, parent=None, verb='stop'):
+        """process:stop (or `verb`) with its receipt dropped: removal and the other verb of the Process, and destroy of its parent
+        Instance, are refused with operation.target_busy until the replayed send ends it once."""
         fixture = self.processes[name]
         path = f'processes/{fixture["id"]}'
         instance = self.instances[parent] if parent else None
+        docker = fixture['runtime'] == 'docker'
+        other = 'start' if verb == 'stop' else 'stop'
+        suffix = '' if verb == 'stop' else '-' + verb
+
+        def live():
+            # The Node acted before its receipt was dropped: the state reads as the verb left it.
+            if docker:
+                return self.container(fixture['unit'])['status'] == ('exited' if verb == 'stop' else 'running')
+            return found['node']['ActiveState'] == ('inactive' if verb == 'stop' else 'active')
 
         def probe():
-            found = {'process_destroy': self.api('DELETE', path, {}, f'replay-remove-{name}')[2],
-                     'process_start': self.api('POST', path + '/start', {}, f'replay-start-{name}')[2], 'node': self.unit(fixture['unit'])}
+            nonlocal found
+            found = {'process_destroy': self.api('DELETE', path, {}, f'replay-remove-{name}{suffix}')[2],
+                     f'process_{other}': self.api('POST', f'{path}/{other}', {}, f'replay-{other}-{name}{suffix}')[2],
+                     'node': self.container(fixture['unit']) if docker else self.unit(fixture['unit'])}
             if instance:
                 found['instance_destroy'] = self.api('DELETE', f'instances/{instance}', {'force': True}, f'replay-parent-{name}')[2]
-            require(found['process_destroy'] == found['process_start'] == 'operation.target_busy' and found['node']['ActiveState'] == 'inactive'
+            require(found['process_destroy'] == found[f'process_{other}'] == 'operation.target_busy' and live()
                     and found.get('instance_destroy', 'operation.target_busy') == 'operation.target_busy', f'{name}: fence while outstanding {found}')
             return found
 
-        operation, result = self.dropped(path + '/stop', f'replay-stop-{name}', 'converge', self.CONTAINER_ACTION if fixture['runtime'] == 'docker' else self.UNIT_ACTION,
-                                         f'{self.node_id}:process-{fixture["id"]}', probe)
+        found = {}
+        action = self.CONTAINER_ACTION if docker else self.UNIT_ACTION
+        operation, result = self.dropped(f'{path}/{verb}', f'replay-{verb}-{name}', 'converge', action, f'{self.node_id}:process-{fixture["id"]}', probe)
+        if docker:
+            self.strict_order(result['operation'], self.container_order(name, verb), f'{name} replayed {verb}', action)
         if instance:
             # After the terminal receipt the parent's destroy is no longer fenced by the Process. The proof's host Instance is a
             # fixture row, so the removal contract refuses it after the fence; the answer is recorded, not a removal.
@@ -342,8 +381,56 @@ print(json.dumps(found))'''
             require(after[2] != 'operation.target_busy', f'{name}: the parent stayed fenced after the stop ended')
             result['instance_destroy_after_terminal'] = {'status': after[0], 'code': after[2]}
         result['state'] = self.state(name)
-        self.record(f'replay-{name}', result)
-        self.timings[f'replay-stop-{name}'] = result['request_through_terminal_ms']
+        row = result['state']['row']
+        require(result['public']['status'] == 'succeeded' and (row['status'], row['desired_state'], row['error_code'])
+                == ('active', 'stopped' if verb == 'stop' else 'running', None), f'{name}: replayed {verb} projection {result["public"]} {row}')
+        self.record(f'replay-{name}{suffix}', result)
+        self.timings[f'replay-{verb}-{name}'] = result['request_through_terminal_ms']
+
+    def mismatch(self, name):
+        """A container whose image is not the Process's: the parity start starts it, then fails its image read-back, and the public
+        answer is the one Swamp records for the same container (`Verify the state`, `operation.native_failed`). The Process's own
+        container is renamed aside for the fault and put back after, untouched; a public start then converges."""
+        fixture = self.processes[name]
+        require(fixture['runtime'] == 'docker', 'the image fault needs a container Process')
+        container, aside, wrong = fixture['unit'], fixture['unit'] + '-proof-aside', f'{self.prefix}-wrong:1'
+        original = self.container(container)
+        require(original['image'] == IMAGE, f'{name}: needs its admitted image first: {original}')
+        require(not self.guest(self.node, 'docker', 'container', 'ls', '--all', '--quiet', '--filter', f'name=^/{aside}$'), f'{aside} already exists')
+        require(not self.guest(self.node, 'docker', 'image', 'ls', '--quiet', wrong), f'{wrong} already exists')
+        self.guest(self.node, 'docker', 'image', 'tag', IMAGE, wrong)
+        self.guest(self.node, 'docker', 'container', 'rename', container, aside)
+        try:
+            self.guest(self.node, 'docker', 'container', 'create', '--name', container, wrong, 'sleep', 'infinity')
+            answers = {}
+            for via in ('engine', 'swamp'):
+                operation, summary, state, answer, public = self.control(name, 'start', via, f'{name}-start-wrong-image-{via}', expect='failed')
+                failure = self.db(f"SELECT failed_step, error_code, json_extract(state, '$.native_failure') AS native FROM operations WHERE id={operation}")[0]
+                answers[via] = {'operation': operation, 'rc': answer['rc'], 'public': public, 'failed_step': failure['failed_step'],
+                                'native_failure': json.loads(failure['native']) if failure['native'] else None, 'steps': summary['steps'],
+                                'journal': summary.get('journal'), 'state': state}
+                require(answer['rc'] != 0 and public['status'] == 'failed' and public['error_code'] == 'operation.native_failed'
+                        and failure['failed_step'] == 'Verify the state' and state['node']['image'] == wrong
+                        and state['row']['error_code'] == 'operation.native_failed', f'{name}: {via} start of the wrong image {answers[via]}')
+            engine = answers['engine']
+            require(len(engine['steps']) == 1 and engine['steps'][0]['action'] == self.CONTAINER_ACTION and engine['steps'][0]['error_code'] == 'docker.image_mismatch'
+                    and engine['native_failure'] == {'failed_step': 'Verify the state', 'detail': 'process.ensure_state process.state_mismatch', 'stderr_recorded': False},
+                    f'{name}: engine wrong-image failure {engine}')
+            self.strict_order(engine, self.container_order(name, 'start'), f'{name} wrong image', self.CONTAINER_ACTION)
+            require((answers['engine']['failed_step'], answers['engine']['public']['error_code'], answers['engine']['state']['row']['failed_step'])
+                    == (answers['swamp']['failed_step'], answers['swamp']['public']['error_code'], answers['swamp']['state']['row']['failed_step']),
+                    f'{name}: engine and Swamp answers differ {answers}')
+        finally:
+            self.guest(self.node, 'docker', 'container', 'rm', '--force', container)
+            self.guest(self.node, 'docker', 'container', 'rename', aside, container)
+            self.guest(self.node, 'docker', 'image', 'rm', wrong)
+        back = self.container(container)
+        require(back == original, f'{name}: its own container changed: {original} -> {back}')
+        again, summary, state, answer, public = self.control(name, 'start', 'engine', f'{name}-start-after-wrong-image')
+        require(answer['rc'] == 0 and public == {'status': 'succeeded', 'error_code': None, 'result': {'ready': True, 'state': 'running'}}
+                and state['node'] == {**original, 'status': 'running'} and state['row']['error_code'] is None, f'{name}: start after the fault {state} {public}')
+        self.strict_order(summary, self.container_order(name, 'start'), f'{name} start after the fault', self.CONTAINER_ACTION)
+        self.record('wrong-image', {'answers': answers, 'restored': back, 'converged': again, 'state': state})
 
     def retry(self, name):
         """A start that fails half-applied: the boot policy is enabled, then the start fails on a drop-in whose ExecStartPre exits 1.
