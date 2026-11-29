@@ -1,0 +1,25 @@
+command: task:turn
+chart: task/copy-turn
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+cases:
+  - id: stale-run-holds-no-converge
+    batch: fresh-fleet
+    covers: ["path:stale-run"]
+    summary: A task copy whose group has no copy turn open, as after a cancelled, timed-out or parked turn, keeps a run open in its Conn Server. A full node:converge of its Node with the copy's T3 restart due restarts it and defers nothing. A run requested after the converge read the copy, as a new turn's, still defers the restart and keeps the copy on the Node's restart list.
+    exclusive: true
+    fails_on_base: true
+    timeout: 2400
+    setup:
+      - stale_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+    act:
+      - stale_copy: {name: idle}
+      - stale_run: {name: idle, requested: -600}
+      - stale_converge: {name: idle, expect: restarted}
+      - stale_run: {name: idle, requested: 3600}
+      - stale_converge: {name: idle, expect: deferred}
+    expect:
+      - clone_cleanup: {}
+uncovered:
+  "path:stale-run": "The copy comes from task:start of a new external group on a disposable Project, as in task/cancel.cases.yaml. Stand-in: the nested fleet has no AI router, so no provider run can start; the case writes the open run into the copy's live Conn Server store (engine.sqlite), with the fields a live run keeps, requested before the converge for the cancelled turn's run and an hour after it for a new turn's. The converge, its input, the busy check and the restart are real. The cancel, timeout and park of a copy turn, and a copy with a turn open, are covered by apps/gateway/tests/Feature/Domain/Instances/InstanceHostIntentTest.php and swamp/tests/ansible_instance_t3_restart_test.ts."
