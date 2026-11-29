@@ -12,7 +12,7 @@ PROOF = Path(__file__).resolve().parents[2]
 
 class DestroyCasesTest(unittest.TestCase):
     def test_the_merge_interleave_and_the_work_read_are_separate_cases(self):
-        cases = {case['id']: [step['name'] for step in spec.case_steps(case)]
+        cases = {case.id: [step.name for step in spec.case_steps(case)]
                  for case in spec.load(PROOF / 'instance' / 'destroy.cases.yaml', PROOF / 'batches.yaml').cases}
 
         self.assertEqual(cases['route-withdrawal-after-swamp-merge'],
