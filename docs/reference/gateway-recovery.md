@@ -104,7 +104,7 @@ The switch journal records the new serving commit before Caddy switches upstream
 3. Stop the former live container with `boot.autostart=false` and promote the most recent verified former live to `old`.
 4. Once the new live passes its public check, delete extra stopped releases and clone a fresh `preparation` container via ZFS clone and `zfs promote`. Otherwise keep the extra release as `earlier` until rollback or `--recover`.
 
-The engine consumer (`orbit-gateway-engine.service`) moves stop-then-start with the background units: it stops in the former live, or on the host when an earlier release left it there and the new live has its own unit, before it starts in the new live. Retire then fails unless exactly one consumer runs, in the new live, from a checkout whose `REVISION` is the released commit. If the new live's consumer cannot start after the host's stopped, the host consumer starts again and the release fails; deploy a corrective commit.
+The engine consumer (`orbit-gateway-engine.service`) moves stop-then-start with the background units. It stops in the former live, or on the host where an earlier release left it, before it starts in the new live. The host consumer stops only once the new live has its own unit. Retire then fails unless exactly one consumer runs, in the new live, from a checkout whose `REVISION` is the released commit. If the new live's consumer cannot start after the host's stopped, the host consumer starts again and the release fails; deploy a corrective commit.
 
 If Horizon fails to start on the selected container, Orbit keeps the outgoing workers and handover journal active so you can inspect the journal, repair the issue, and rerun `--recover`.
 
