@@ -427,6 +427,26 @@ fn restart_of_an_ended_run_answers_already_and_sends_nothing() {
 }
 
 #[test]
+fn restart_compares_any_pin_verbatim_so_a_non_hex_pin_answers_already() {
+    let script = Script::new(vec![
+        shown("loaded", "active", "enabled"),
+        shown("loaded", "active", "enabled"),
+        id(A),
+        shown("loaded", "active", "enabled"),
+        id(A),
+    ]);
+    assert_eq!(
+        restart(&script, &order("not-an-id"), Attempt::Fresh).expect("already"),
+        json!({"invocation_id": A, "restarted": "already"})
+    );
+    let mut log = first_log();
+    log.extend(read_log(1));
+    let log_seen = script.done();
+    assert_eq!(log_seen, log);
+    assert!(!log_seen.iter().any(|call| call.starts_with("note") || call.starts_with("restart")));
+}
+
+#[test]
 fn restart_of_an_inactive_unit_pins_the_empty_run() {
     let script = Script::new(vec![
         shown("loaded", "inactive", "enabled"),
@@ -639,7 +659,8 @@ fn parity_refuses_fields_outside_their_shape_before_any_call() {
         without("polls"),
         without("poll_ms"),
         with("enabled", json!(null)),
-        with("expect_invocation", json!("not-an-id")),
+        with("expect_invocation", json!(null)),
+        with("expect_invocation", json!(1)),
         with("call_ms", json!(999)),
         with("call_ms", json!(300_001)),
         with("polls", json!(0)),

@@ -189,10 +189,6 @@ pub(crate) fn admitted(parity: &Parity) -> bool {
         && parity.polls >= 1
         && parity.poll_ms >= 1
         && u64::from(parity.polls - 1).saturating_mul(parity.poll_ms) <= MAX_SETTLE_MS
-        && parity
-            .expect_invocation
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// The unit branch of `process.restart`: the first read, the boot policy where it differs, a read of the run, then a
