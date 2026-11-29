@@ -258,10 +258,15 @@ The container's removal composes catalogue primitives on the clone's Node, in ma
 
 Every list and read must be the typed answer: a missing or mistyped inventory refuses `instance.removal_incomplete` where it is read, and never counts as empty. The lists are known only at run time, so their deletions are bound slots that `needed` skips. Admission requires `incus.instance.read_expanded`, `incus.instance.stop_frozen`, `incus.device.ensure_fenced`, `incus.acl.ensure_fenced`, `ufw.ensure_rule_tuple`, `ufw.ensure_rule_fenced`, `discard.fenced` and `discard.legacy`, and for an inner volume also `incus.volume.ensure_fenced` and `incus.volume.absent_snapshots`. The public step follows the operation that failed: a failed `stop`, or the forced `delete` of a running ephemeral container that `stop` left to it, answers `Stop the container`; any other failed step answers `Delete the container`. Both answer `instance.removal_incomplete`, as main's codes did.
 
-Known differences from main:
+Known differences from main, in what the removal answers:
 
 - The removal never answers `instance.removal_dataset_taken`. Incus 7.0.2 deletes an instance or a volume whose dataset is missing, so the removal holds no dataset repair. A refused delete answers `instance.removal_incomplete`.
 - `error.detail` is diagnostic text. The primitives log their detail on the Node. A failed step usually answers the fixed sentence with `stderr_recorded: false`, and the code and the failed step are main's.
+- In legacy mode, `discard` can store `instance.restore_readers_busy` after the helper already discarded its state. That step fails. A retry discards again, because both discards are repeatable.
+- A cancel stops the removal at the next step boundary, after each published order's receipt.
+
+Known differences in what the removal refuses or leaves. Each refuses `instance.removal_incomplete` at the step named:
+
 - A rule under the Instance's prefix in a shape `ufw.ensure_rule` cannot address refuses the removal at `ruleplan`, where main deleted it by its text.
 - The custom-volume disks are detached before the delete. A delete that Incus refuses for a cause other than protection leaves them detached, where main's left them attached.
 - `guard` reads only the container's own configuration: a protection that a profile sets refuses at `delete`, after the detach.
@@ -269,8 +274,6 @@ Known differences from main:
 - A `read` answer larger than the 60 KiB reply bound refuses at `read` (`incus.output_too_large`) and changes nothing. Main read the instance without that bound. Beast's largest read was about 16 KB on 2026-11-29.
 - The deletions run in slots: more than 4 own custom-volume disks, 4 spares or 16 rules refuses before any of them.
 - A custom volume that a profile attaches refuses at `check`, before any change.
-- In legacy mode, `discard` can store `instance.restore_readers_busy` after the helper already discarded its state. That step fails. A retry discards again, because both discards are repeatable.
-- A cancel stops the removal at the next step boundary, after each published order's receipt.
 
 An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. A `remove` that was never published fails as `instance.removal_incomplete` at `Delete the container` before any deadline or retry sends it (`Engine::retire`), and the retry runs the composed steps. A published `remove` may still be deleting on its Node, so it keeps the Instance's fence: the signer refuses to sign a resend, and only its own terminal receipt decides the Operation, as on main. The same holds for the removal's published `dns-<node>` and `withdraw-<node>` steps.
 
