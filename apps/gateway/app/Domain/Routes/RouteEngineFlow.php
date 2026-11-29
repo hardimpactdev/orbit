@@ -12,6 +12,7 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
 use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
+use App\Domain\Engine\EngineWait;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\ExecutorOrderSigner;
@@ -37,7 +38,7 @@ use RuntimeException;
  * A Route that needs the Ingress edge, a LAN rule, a production `.env` or awake markers starts on Swamp
  * ([EngineUnsupported]). Step labels map onto the chart's, so a failure records the same `failed_step` and error code.
  */
-final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinition, EngineSkip
+final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinition, EngineSkip, EngineWait
 {
     /** Each step prefix's chart label (NativeRouteConvergenceProjection::StepCodes). */
     private const array Labels = ['csr' => 'Make a CSR on the Node', 'sign' => 'Sign the CSR', 'site' => 'Install cert, publish site',
@@ -61,11 +62,36 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
      */
     public const string CsrFeature = 'tls.csr_input';
 
+    /** The feature of `posix.acl.ensure` with `scope: tree` (agent 0.38.0), which Caddy's access takes. */
+    public const string TreeFeature = 'posix.acl.tree';
+
+    /**
+     * The feature of the tree options Caddy's access sends to match main's `setfacl` (`mask`, `owner`, `walk`, typed skips; #4283).
+     * An executor that reports `posix.acl.tree` alone refuses them, so a Route with access rows needs both.
+     */
+    public const string TreeOptionsFeature = 'posix.acl.tree_options';
+
+    /**
+     * The feature of `hard_links: change` on a tree order (ORB-6478), which changes a file with more than one name as main's
+     * `setfacl -R -P` does. An executor without it refuses the field.
+     */
+    public const string TreeHardLinksFeature = 'posix.acl.tree_hard_links';
+
+    /** What a Node with Caddy access rows reports beside `posix.acl.ensure`, and each access order requires. */
+    public const array TreeFeatures = [self::TreeFeature, self::TreeOptionsFeature, self::TreeHardLinksFeature];
+
     public const string Domain = '/\A(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\z/D';
 
     /** Earlier outputs as a step's shape check reads them before anything runs: a certificate, and a present file, so each order is sized with a real 64-hex guard. */
     public const array PlannedOutput = ['sign' => "-----BEGIN CERTIFICATE-----\n",
         'site' => '{"state":"present","type":"file","sha256":"0000000000000000000000000000000000000000000000000000000000000000","uid":0,"gid":0,"mode":"0644"}'];
+
+    /**
+     * The budget of an access check (`aclcheck-<k>`, `aclcheck-all`): the most a step record holds. A check waits on no Node, since
+     * its orders keep their own budgets, and decides from their recorded answers alone, so only a lost worker leaves it sent. Run
+     * again after any outage (waitUntilMs), it must decide as an uninterrupted run would, never expire.
+     */
+    public const int CheckBudgetMs = 4_294_967_295;
 
     /** Bytes a signed order adds around its input: the payload's other fields, base64 and the signature. */
     private const int OrderOverhead = 400;
@@ -109,6 +135,13 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             $after = $signed;
             foreach ($this->siteParts($plan, $node) as [$part, $action, $features, $budget]) {
                 $name = "site-{$node}-{$part}";
+                if ($action === 'acl.check') {
+                    // The Gateway reads a tree order's answer after the Node's last access order, before its next step (RouteHostSteps::refusal).
+                    $steps[] = new StepSpec($name, 0, $action, 'gateway', $after, budgetMs: $budget);
+                    $after = [$name];
+
+                    continue;
+                }
                 // Shapes the executor cannot take, or an order over its size, send the Route to Swamp now, before anything starts.
                 self::fits($this->hostInput($plan, $node, $part, static fn (string $step): string => str_contains($step, '-account-')
                     ? self::PlannedAccount : self::PlannedOutput[explode('-', $step, 2)[0]]));
@@ -173,6 +206,15 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         return $part === 'trustcheck' ? self::trustCheck($plan, $node, $run, $prefix) : self::accounts($plan, $node, $run, $prefix);
     }
 
+    /**
+     * An access check waits for nothing, but as a wait the engine runs it again once its resend time passed after a lost worker:
+     * it decides from its orders' recorded answers alone (aclCheck). Every other Gateway step runs once.
+     */
+    public function waitUntilMs(Operation $operation, string $step, EngineRun $run): ?int
+    {
+        return str_contains($step, '-aclcheck-') ? 0 : null;
+    }
+
     /** An unlink step runs only when its file's read found a link (RouteHostSteps::linked). */
     public function needed(Operation $operation, string $step, EngineRun $run): bool
     {
@@ -180,25 +222,30 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     }
 
     /**
-     * route.create runs on the engine only for a Route without Caddy access rows, whose every Node with work reports the `host`
-     * family (each host primitive the flow sends), and whose every leaf Node also reports `tls.csr_input`. The `host` family comes
-     * with agent 0.36.0 (NodeExecutorInput::FamilySince), which every build after file.ensure `source_path` carries, so it also
-     * stands for the key copy; that input has no feature of its own. Any other route.create runs on Swamp, as a whole. Caddy
-     * access waits on posix.acl.ensure with `scope: tree` (A4, RouteHostSteps::access), so a Route with access rows
-     * never reaches it on the engine.
+     * route.create runs on the engine only when every Node with work reports the `host` family (each host primitive the flow
+     * sends), every leaf Node also reports `tls.csr_input`, and every Node with Caddy access rows also reports `posix.acl.tree`
+     * `posix.acl.tree_options` and `posix.acl.tree_hard_links` (TreeFeatures, RouteHostSteps::access). The `host` family comes with agent 0.36.0 (NodeExecutorInput::FamilySince), which every build
+     * after file.ensure `source_path` carries, so it also stands for the key copy; that input has no feature of its own. Any
+     * other route.create runs on Swamp, as a whole.
      */
     public function admit(Operation $operation): void
     {
         $plan = self::plan($operation);
         $this->admitNodes($operation, $operation->input['route_lifecycle'] ?? null, ValidatedData::integer($plan['route_id']), ValidatedData::integerList($plan['site_nodes']),
             array_map(static fn (array $leaf): int => ValidatedData::integer($leaf['node_id']), RouteExecutionProof::objects($plan['leaves'])),
-            array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['dns'] ?? [])),
-            ($plan['acl'] ?? []) !== []);
+            array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['dns'] ?? [])), false);
+        foreach (array_unique(array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['acl'] ?? []))) as $node) {
+            if (! in_array('posix.acl.ensure', $this->bus->nodeActions($node), true)
+                || array_diff(self::TreeFeatures, $this->bus->nodeFeatures($node)) !== []) {
+                throw new EngineUnsupported("Node {$node} lacks posix.acl.tree with its options and hard links; the Route runs on Swamp.");
+            }
+        }
     }
 
     /**
      * The engine's gate for a Route write over the host family, shared by route.create and route.update: no production placement or
-     * control, every target a development Instance, no Caddy access rows, every Node with site work an app-dev Node and every Node
+     * control, every target a development Instance, no Caddy access rows when `$access` (route.update's; route.create admits them
+     * on a Node with the tree scope), every Node with site work an app-dev Node and every Node
      * with DNS work alone a VPN Node, each reporting the host family and `$actions`, and a leaf Node `tls.csr_input`. Anything else
      * throws EngineUnsupported, and the whole Operation runs on Swamp.
      *
@@ -219,7 +266,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             }
         }
         if ($access) {
-            throw new EngineUnsupported('A Route with Caddy access rows runs on Swamp until posix.acl.ensure takes scope tree (A4).');
+            throw new EngineUnsupported('A Route write with Caddy access rows runs on Swamp.');
         }
         $sites = array_values(array_unique([...$sites, ...$leaves]));
         foreach (array_values(array_unique([...$sites, ...$vpn])) as $node) {
@@ -252,8 +299,25 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     {
         $mine = self::mine($plan, $node);
         $parts = [];
-        foreach (array_keys(RouteHostSteps::access(array_map(self::access(...), $mine('acl')))) as $index) {
-            $parts[] = ["acl-{$index}", 'posix.acl.ensure', [], 150_000];
+        // Main runs each access kind as one command over all its paths and stops after the first that fails. So each kind's orders
+        // all run, then its tree orders' checks refuse on what main's command fails on; what main changes and goes on past (a mount,
+        // a special file of two names) refuses only after every access order ran (RouteHostSteps::refusal). Either way the access left behind is
+        // main's for the same Route.
+        $index = 0;
+        $tree = false;
+        foreach (array_map(self::access(...), $mine('acl')) as $row) {
+            $checks = [];
+            foreach (RouteHostSteps::access([$row]) as $order) {
+                $parts[] = ["acl-{$index}", 'posix.acl.ensure', self::TreeFeatures, 150_000];
+                if ($order['scope'] === 'tree') {
+                    $checks[] = ["aclcheck-{$index}", 'acl.check', [], self::CheckBudgetMs];
+                }
+                $index++;
+            }
+            [$parts, $tree] = [[...$parts, ...$checks], $tree || $checks !== []];
+        }
+        if ($tree) {
+            $parts[] = ['aclcheck-all', 'acl.check', [], self::CheckBudgetMs];
         }
         foreach (array_keys($mine('url_lines')) as $index) {
             $parts[] = ["url-{$index}", 'dotenv.ensure', [], 60_000];
@@ -320,7 +384,8 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         return match ($kind) {
             'sign' => $this->sign($operation, RouteExecutionProof::objects($plan['leaves'])[(int) $index], $run->output("csr-{$index}") ?? '', $run),
             'probe' => $this->probe(RouteExecutionProof::objects($plan['probes'])[(int) $index]),
-            'site' => self::check($plan, (int) $index, explode('-', $index, 2)[1] ?? '', $run, 'site'),
+            'site' => str_contains($index, '-aclcheck-') ? self::aclCheck($plan, (int) $index, explode('-', $index, 3)[2], $run)
+                : self::check($plan, (int) $index, explode('-', $index, 2)[1] ?? '', $run, 'site'),
             default => throw new LogicException("Step [{$step}] runs on a Node."),
         };
     }
@@ -466,6 +531,30 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     }
 
     /**
+     * The Gateway's check of Caddy's access tree orders, from their recorded answers alone, so a check run again after a lost
+     * worker decides the same. `aclcheck-<i>` refuses on a skip main's command fails on (RouteHostSteps::MainFails); `aclcheck-all`
+     * runs after every access order and refuses on a skip main's command changes and goes past (RouteHostSteps::MainChanges), in
+     * any tree order. Each refuses with main's code for a failed access command.
+     *
+     * @param  array<string, mixed>  $plan
+     */
+    private static function aclCheck(array $plan, int $node, string $which, EngineRun $run): string
+    {
+        $orders = $which === 'all'
+            ? array_keys(array_filter(RouteHostSteps::access(array_map(self::access(...), self::mine($plan, $node)('acl'))),
+                static fn (array $order): bool => $order['scope'] === 'tree'))
+            : [(int) $which];
+        foreach ($orders as $index) {
+            $refusal = RouteHostSteps::refusal($run->output("site-{$node}-acl-{$index}"), $which === 'all' ? RouteHostSteps::MainChanges : RouteHostSteps::MainFails);
+            if ($refusal !== null) {
+                throw new EngineStepRefusal('route.publish_failed', "site-{$node}-acl-{$index}: {$refusal}");
+            }
+        }
+
+        return 'site-'.$node.'-acl-'.implode(',', $orders).' left out nothing main changes';
+    }
+
+    /**
      * Checks that the trust anchor already holds the Route's root, or is absent. An Orbit root rotation is not run here: a
      * same-name replacement leaves the new root without its subject-hash link, which `ca.trust.ensure` refuses. The create
      * refuses before any request, as the Node's site step (`route.publish_failed`). After a rotation route.create stays off in
@@ -561,6 +650,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
 
                 return ['path' => $path, 'user' => $named(ValidatedData::string($row['owner'])), 'values' => [['key' => 'APP_URL', 'value' => substr($line, 8)]]];
             })($mine('url_lines')[$index]),
+            'acl' => RouteHostSteps::access(array_map(self::access(...), $mine('acl')))[$index],
             'account' => ['user' => $users[$index]],
             // A link belongs to its owner and the owner's primary group, as its account read answered them.
             'link' => RouteHostSteps::link(ValidatedData::string($mine('links')[$index]['path']), ValidatedData::string($mine('links')[$index]['target']),

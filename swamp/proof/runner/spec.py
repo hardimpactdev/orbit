@@ -58,6 +58,11 @@ STEPS = {
     'route_main_serves': (('act',), {'clone'}, set()),
     'route_clone_destroy': (('act',), {'name', 'via', 'sibling', 'route'}, {'fault'}),
     'route_compare': (('expect',), {'engine', 'swamp'}, {'kind'}),
+    'access_fixture': (('setup',), {'repository', 'branch', 'laravel_branch'}, set()),
+    'host_route': (('act',), {'name', 'via', 'sibling'}, set()),
+    'access_compare': (('expect',), {'engine', 'swamp'}, set()),
+    'host_refused_site': (('act',), {'name', 'host', 'web_root'}, set()),
+    'host_swamp_site': (('act',), {'name', 'host', 'web_root'}, set()),
     'update_fixture': (('setup',), {'repository', 'branch'}, set()),
     'route_create_tld': (('act',), {'name', 'clone'}, set()),
     'route_update': (('act',), {'name', 'to', 'via', 'sibling'}, {'fault', 'dns'}),
@@ -93,7 +98,7 @@ STEPS = {
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel'}
 CASE_KEYS = {'id', 'batch', 'covers', 'summary', 'setup', 'act', 'expect', 'stages', 'variants', 'fails_today', 'fails_on_base', 'negative', 'timeout', 'node', 'exclusive', 'read_only', 'waits'}
 DEFAULT_PARALLEL = 4
-GLOBAL_STEPS = {'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'restart_fixture', 'production_fixture'}
+GLOBAL_STEPS = {'node_down', 'agent_report', 'node_access_remove', 'ipv6_addresses', 'node_fixture', 'recorded_request', 'executor_key', 'clone_fixture', 'route_fixture', 'access_fixture', 'sync_fixture', 'process_fixture', 'cancel_fixture', 'restart_fixture', 'production_fixture'}
 READ_STEPS = {'probe', 'ufw', 'record', 'doctor', 'unchanged', 'package'}
 # Only commands with a known write target can use a scoped no-Operation audit. A read such as firewall:list has no
 # Operation kind of its own: audit it without filters so an unexpected write is still seen.

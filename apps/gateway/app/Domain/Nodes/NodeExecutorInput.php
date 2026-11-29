@@ -153,13 +153,16 @@ final readonly class NodeExecutorInput
 
     /**
      * A plain service: systemd only starts the executor at boot and restarts it after a crash. With the machine bus, each start
-     * first loads the bus guard, so the guard is in place whenever the executor can join the bus.
+     * first loads the bus guard, so the guard is in place whenever the executor can join the bus. A `posix.acl.ensure` tree order
+     * holds one descriptor per path it changes until it ends, and Caddy's deny over a checkout changes every path below it,
+     * vendor/ and node_modules/ included: the soft limit of 1,024 that systemd gives a service would refuse such a tree, so
+     * the executor may keep 1,048,576 open.
      */
     public static function unit(bool $busGuard = false): string
     {
         return "[Unit]\nDescription=Orbit executor: Gateway-signed Node actions (ADR 0266)\n\n"
             ."[Service]\n".($busGuard ? 'ExecStartPre=/usr/sbin/nft -f '.NodeBusAccess::GuardPath."\n" : '')
-            .'ExecStart='.self::Binary." serve\nRestart=always\nRestartSec=1\nStateDirectory=orbit/executor\nStateDirectoryMode=0700\n\n"
+            .'ExecStart='.self::Binary." serve\nRestart=always\nRestartSec=1\nStateDirectory=orbit/executor\nStateDirectoryMode=0700\nLimitNOFILE=1048576\n\n"
             ."[Install]\nWantedBy=multi-user.target\n";
     }
 }

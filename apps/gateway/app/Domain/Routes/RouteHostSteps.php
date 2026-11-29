@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Routes;
 
-use App\Domain\Engine\EngineUnsupported;
+use LogicException;
 
 /**
  * The inputs of the host catalogue primitives (docs/reference/executor.md#the-host-family) for a Route's files on one Node.
@@ -180,22 +180,84 @@ final readonly class RouteHostSteps
         return ['unit' => $unit, 'enabled' => true, 'state' => 'running', 'budget_ms' => 30_000];
     }
 
+    /** Each access kind's `posix.acl.ensure` entry for Caddy, after RouteWebRootCommands::access: `[perms, default, scope]`. */
     /**
-     * Caddy's access to one Route's files. PENDING A4 (`posix.acl.ensure` with `scope: tree`, whose `subject` is a user or a group
-     * and which runs no `setfacl` as another account): every admitted row is recursive over a checkout or its served roots, or
-     * passes through the folders above them (RouteWebRootCommands::access). Once A4 lands, this answers one order per row and
-     * path. Until then a Route with access rows runs on Swamp.
+     * Each access kind's `posix.acl.ensure` entry for Caddy, as main's command for it (RouteWebRootCommands::access):
+     * `[perms, default, scope, mask, as the row's account]`. `find … -exec setfacl -m d:…` recalculates the default mask, and
+     * `setfacl -R -n -m` keeps the access mask; both run as the checkout account. The passage is root's `setfacl -m`.
+     */
+    private const array AccessEntries = ['deny_defaults' => ['---', true, 'tree', 'recalculate', true], 'deny' => ['---', false, 'tree', 'keep', true],
+        'passage' => ['--x', false, 'path', 'recalculate', false], 'grant_defaults' => ['r-x', true, 'tree', 'recalculate', true],
+        'grant' => ['r-X', false, 'tree', 'keep', true]];
+
+    /**
+     * Skips of a tree order that main's command, run as the checkout account, fails on: a path of another owner, a folder it
+     * cannot read and search, and a root it cannot reach. Main stops after that command, so the Route refuses after the orders of
+     * the same kind (RouteEngineFlow::siteParts).
+     */
+    public const array MainFails = ['skipped_foreign_owner' => 'foreign_owner', 'skipped_inaccessible' => 'inaccessible', 'skipped_unreachable' => 'unreachable'];
+
+    /**
+     * Skips of a tree order that main's `setfacl -R -P` changes and goes past: paths on another mount, and a FIFO, socket or
+     * device node with more than one name. A plain file with more than one name is changed, as main changes it (`hard_links:
+     * change`), so it is no skip. Main runs every later command, so the Route refuses only after every access order. Links are never followed or changed by either, so they are accepted. Special
+     * files take the access entry here as with `setfacl -R -P` (`walk.special_files`); a default order, like `find -type d`,
+     * never applies to them.
+     */
+    public const array MainChanges = ['skipped_hard_links' => 'hard_link', 'skipped_mounts' => 'mount'];
+
+    /**
+     * Caddy's access to one Route's files, in RouteWebRootCommands::access's order: one `posix.acl.ensure` order per row and
+     * path. The deny and grant rows recurse over a checkout or its served roots (`setfacl -R`, `find -type d`), so they take
+     * `scope: tree`, guarded by the checkout account as `owner`, as main runs them under `runuser`, and change a file with more
+     * than one name (`hard_links: change`), as `setfacl -R -P` does; the passage through the
+     * folders above the roots stays on each folder alone, as root. A path outside a row's required folders is optional, as
+     * main skips it when it is missing.
      *
-     * @param  list<array<string, mixed>>  $rows
+     * @param  list<array{kind: string, user: ?string, paths: list<string>, optional_paths: list<string>}>  $rows
      * @return list<array<string, mixed>>
      */
     public static function access(array $rows): array
     {
-        if ($rows !== []) {
-            throw new EngineUnsupported('Caddy access waits on posix.acl.ensure with scope tree (A4); the Route runs on Swamp.');
+        $orders = [];
+        foreach ($rows as $row) {
+            [$perms, $default, $scope, $mask, $guarded] = self::AccessEntries[$row['kind']];
+            foreach ($row['paths'] as $path) {
+                $orders[] = ['path' => $path, 'user' => 'caddy', 'perms' => $perms, 'default' => $default,
+                    'optional' => in_array($path, $row['optional_paths'], true), 'scope' => $scope, 'mask' => $mask,
+                    ...($scope === 'tree' ? ['hard_links' => 'change'] : []),
+                    ...($guarded ? ['owner' => $row['user'] ?? throw new LogicException("Access kind [{$row['kind']}] needs its account.")] : []),
+                    ...($scope === 'tree' && ! $default ? ['walk' => ['special_files' => true]] : [])];
+            }
         }
 
-        return [];
+        return $orders;
+    }
+
+    /**
+     * Why a tree order's answer refuses the Route, or null: any skip of `$reasons` (MainFails or MainChanges), as count key to
+     * reason.
+     *
+     * @param  array<string, string>  $reasons
+     */
+    public static function refusal(?string $output, array $reasons): ?string
+    {
+        $answer = is_string($output) ? json_decode($output, true) : null;
+        if (! is_array($answer) || ! is_int($answer['changes'] ?? null)) {
+            return 'the order answered no change count';
+        }
+        $skipped = array_filter(array_map(static fn (string $key): mixed => $answer[$key] ?? null, array_combine(array_keys($reasons), array_keys($reasons))),
+            static fn (mixed $count): bool => $count !== 0);
+        if ($skipped === []) {
+            return null;
+        }
+        // The named paths of the refused reasons alone: links, which the walk also names, are main's too.
+        $named = array_slice(array_values(array_filter(array_map(static fn (mixed $skip): ?string => is_array($skip) && in_array($skip['reason'] ?? null, $reasons, true)
+            && is_string($skip['path'] ?? null) ? $skip['reason'].' '.$skip['path'] : null,
+            is_array($answer['skipped'] ?? null) ? $answer['skipped'] : []))), 0, 5);
+
+        return 'the tree left out paths main changes: '.implode(', ', array_map(static fn (string $key, mixed $count): string => $key.'='.json_encode($count),
+            array_keys($skipped), $skipped)).($named === [] ? '' : ' ('.implode('; ', $named).')');
     }
 
     /** @return array{path: string} */
@@ -214,10 +276,10 @@ final readonly class RouteHostSteps
         $answer = is_string($read) ? json_decode($read, true) : null;
 
         return match (true) {
-            ! is_array($answer) => throw new \LogicException('A file read has no recorded answer.'),
+            ! is_array($answer) => throw new LogicException('A file read has no recorded answer.'),
             ($answer['state'] ?? null) === 'absent' => null,
             ($answer['state'] ?? null) === 'present' => is_string($answer['sha256'] ?? null) && preg_match('/\A[0-9a-f]{64}\z/', $answer['sha256']) === 1 ? $answer['sha256'] : null,
-            default => throw new \LogicException('A file read answered an unknown state.'),
+            default => throw new LogicException('A file read answered an unknown state.'),
         };
     }
 }
