@@ -1066,29 +1066,38 @@ it('fences a restarting Process against every other verb until its terminal rece
     EngineTargetFence::free('process:'.$process->id);
 });
 
-it('fails a restart bound to the deleted read and restart with main\'s public failure, sending no order (Engine::retire)', function (string $runtime, string $step): void {
+it('fails a restart bound to the deleted read and restart with main\'s public failure for its runtime, sending no order (Engine::retire)', function (string $runtime, string $step, string $code, bool $sent, ?array $receipt): void {
     $process = ($this->process)(runtime: $runtime);
     $operation = ($this->operation)($process, 'process.restart');
     app(StartSwampRun::class)->start($operation);
-    processBoundBeforeRelease($operation);
-    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    processBoundBeforeRelease($operation, $sent ? ['read' => ['status' => 'sent', 'sends' => 1, 'first_sent_ms' => 1,
+        'first_order_expires_ms' => now()->addMinutes(10)->getTimestampMs(), 'resend_at_ms' => 2]] : []);
+    match (true) {
+        $receipt !== null => ($this->receipt)($operation, 'read', $receipt),
+        $sent => app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]),
+        default => app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]),
+    };
     $steps = static fn (): array => OperationEngineStep::query()->where('operation_id', $operation->id)->orderBy('id')->get()
         ->mapWithKeys(static fn (OperationEngineStep $row): array => [$row->name => [$row->status, $row->error_code]])->all();
 
-    // Both bound steps fail at once with a code their action gave; the run reads as main's failed read.
+    // Both bound steps fail with a code their action gave: the read's is the one its runtime's read failed with on main, a unit's
+    // `systemctl show` or a container's inspect. The run reads as main's failed read.
     expect($this->bus->orders)->toBe([])
-        ->and($steps())->toBe(['read' => ['failed', 'process.read_failed'], 'restart' => ['failed', 'process.apply_failed']])
+        ->and($steps())->toBe(['read' => ['failed', $code], 'restart' => ['failed', 'process.apply_failed']])
         ->and($operation->refresh()->status)->toBe(OperationStatus::Failed)->and($operation->lock_key)->toBeNull()
         ->and($operation->error_code)->toBe('operation.native_failed')
-        ->and($operation->state['native_failure'])->toBe(['failed_step' => $step, 'detail' => 'process.read_instance process.read_failed', 'stderr_recorded' => false]);
+        ->and($operation->state['native_failure'])->toBe(['failed_step' => $step, 'detail' => "process.read_instance {$code}", 'stderr_recorded' => false]);
 
     // A new admission binds only the primitives.
     $next = ($this->operation)($process->refresh(), 'process.restart');
     expect(array_map(fn (StepSpec $spec): string => $spec->action, app(ProcessControlEngineFlow::class)->steps($next)))
         ->toBe($runtime === 'docker' ? ['docker.container.read', 'docker.container.restart'] : ['systemd.unit.read', 'systemd.unit.restart']);
 })->with([
-    'unit' => ['systemd', 'Set boot policy'],
-    'container' => ['docker', 'Restart the container'],
+    'unit, pending at start' => ['systemd', 'Set boot policy', 'process.read_failed', false, null],
+    'container, pending at start' => ['docker', 'Restart the container', 'process.container_missing', false, null],
+    'container, sent read at its deadline' => ['docker', 'Restart the container', 'process.container_missing', true, null],
+    'container, sent read whose receipt arrived first' => ['docker', 'Restart the container', 'process.container_missing', true,
+        ['status' => 'failed', 'code' => 'process.container_missing']],
 ]);
 
 it('fails a sent restart order bound before the release, and ignores its late receipt (Engine::retire)', function (): void {

@@ -102,11 +102,13 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
 
     /**
      * The process family's actions, deleted with ADR 0271 row 5 (Engine::retire): a step an Operation bound to one before that
-     * release fails with a code that action gave, so its public failure reads as main's for the same phase.
+     * release fails with a code that action gave, so its public failure reads as main's for the same phase. A read failed by
+     * runtime: a unit's `systemctl show` as `process.read_failed`, a container's inspect as `process.container_missing`.
      *
-     * @var array<string, string>
+     * @var array<string, string|array<string, array<string, string>>>
      */
-    public const array RetiredActions = [self::EnsureDetail => 'process.apply_failed', self::ReadDetail => 'process.read_failed',
+    public const array RetiredActions = [self::EnsureDetail => 'process.apply_failed',
+        self::ReadDetail => ['runtime' => ['systemd' => 'process.read_failed', 'docker' => 'process.container_missing']],
         self::RestartDetail => 'process.apply_failed'];
 
     public const string ContainerAction = 'docker.container.ensure';

@@ -308,7 +308,7 @@ A failure records `operation.native_failed` and the detail the process family's 
 
 A failed `read` records the first Swamp step on the Process (`Set boot policy` for a unit, `Restart the container`). A restart's boot policy also records `Set boot policy`. A failed `restart` otherwise records the change (`Restart the Process`, `Restart the container`), including its read before the restart, its note and an attempt never resolved, the check (`Check the unit`, `Check the container`) for a read after it, or `Verify the state` for a new run in another state or no new run.
 
-A restart step bound to the deleted `process.read_instance` or `process.restart` before the release fails at `Engine::retire` while it is pending or sent: a read as `process.read_failed`, a restart as `process.apply_failed`. The failure reads as a base run's for that phase, such as `process.read_instance process.read_failed` at `Set boot policy` for a unit.
+A restart step bound to the deleted `process.read_instance` or `process.restart` before the release fails at `Engine::retire` while it is pending or sent. A read fails as its runtime's read did on main: `process.read_failed` for a unit's `systemctl show`, `process.container_missing` for a container's inspect (`ProcessControlEngineFlow::RetiredActions`, by the intent's `runtime`). A restart fails as `process.apply_failed`. The failure reads as a base run's for that phase, such as `process.read_instance process.read_failed` at `Set boot policy` for a unit, or `process.read_instance process.container_missing` at `Restart the container` for a container.
 
 ### schedule.enable
 

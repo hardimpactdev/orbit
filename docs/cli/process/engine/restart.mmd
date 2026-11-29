@@ -32,7 +32,7 @@ sequenceDiagram
     %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
     Note over GW: Bind steps, take the lock<br/>commit, publish the start
     %%> - the step rows and the Operation lock commit in one transaction before the start event; an Operation never moves between engines after this
-    %%> - a step bound before the release to the deleted `process.read_instance` or `process.restart` fails at `Engine::retire` before any order: a read as `process.read_failed`, a restart as `process.apply_failed`, and the failure reads as a base run's for that phase
+    %%> - a step bound before the release to the deleted `process.read_instance` or `process.restart` fails at `Engine::retire` before any order: a read as its runtime's read failed on main (`process.read_failed` for a unit, `process.container_missing` for a container), a restart as `process.apply_failed`, and the failure reads as a base run's for that phase
     GW-->>CLI: 202 Accepted<br/>task ID
     EN->>N: Read the run in place<br/>unit or container read
     %%> Step `read`, with `replay: first`: it changes nothing, and the executor journals its first answer, success or failure, and answers it to every send of the step. A unit's `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`budget_ms` 20000 per `systemctl show`; the unit must be loaded; the InvocationID is empty while stopped); a container's `{"id", "started_at", "status", "image"}` by its exact name (`timeout_seconds` 20)

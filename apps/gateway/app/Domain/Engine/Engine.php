@@ -164,11 +164,18 @@ final readonly class Engine
     /**
      * Retirement stops only a new use of a retired action (RetiredActions): a step bound to one that is still pending or sent fails
      * with the kind's code, before a receipt, deadline or retry settles or resends it, so no later step unlocks. A step that already
-     * ended stays as it ended, and every later step then decides its own outcome as before. Answers whether it failed the step.
+     * ended stays as it ended, and every later step then decides its own outcome as before. A code may follow one field of the
+     * Operation's intent (`[field => [value => code]]`), when the retired action failed differently by it. Answers whether it
+     * failed the step.
      */
     private static function retire(Operation $operation, OperationEngineStep $step, int $now): bool
     {
         $retired = self::RetiredActions[$operation->kind][$step->action] ?? null;
+        if (is_array($retired)) {
+            $field = (string) array_key_first($retired);
+            $value = $operation->input[$field] ?? null;
+            $retired = is_string($value) ? $retired[$field][$value] ?? null : null;
+        }
         if ($retired === null || ! in_array($step->status, ['pending', 'sent'], true)) {
             return false;
         }
