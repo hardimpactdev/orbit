@@ -5020,3 +5020,328 @@ fn with_at_renames_runs_after_the_configuration_read_with_only_the_fixed_setting
         ]
     );
 }
+
+fn counted_json(s: &Scratch, tree: &Path, renames: Option<bool>) -> serde_json::Value {
+    let mut input = json!({"worktree": tree, "counts_only": true});
+    if let Some(renames) = renames {
+        input["renames"] = json!(renames);
+    }
+    serde_json::to_value(worktree_read(&s.system, &input).expect("read")).expect("json")
+}
+
+/// What main's `tasks.sync` reads of a copy (`kept` and `work` in `instance/src/sync.rs`), with its own Git commands: the
+/// top folder, the short branch name, `HEAD`, the porcelain v1 counts and the stash reflog's length.
+fn main_sync(tree: &Path) -> serde_json::Value {
+    let (modified, untracked) = v1_counts(tree);
+    let stashes = if git(tree, &["for-each-ref", "--format=%(refname)", "refs/stash"]).is_empty() {
+        0
+    } else {
+        git(tree, &["reflog", "show", "--format=%H", "refs/stash"])
+            .split_whitespace()
+            .count()
+    };
+    let short = git_raw(tree, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    json!({
+        "toplevel": git(tree, &["rev-parse", "--show-toplevel"]),
+        "branch": String::from_utf8(short).expect("utf-8").trim(),
+        "head": git(tree, &["rev-parse", "HEAD"]),
+        "modified": modified, "untracked": untracked, "stashes": stashes,
+    })
+}
+
+/// The facts main's `tasks.sync` reads, picked from a `counts_only` answer.
+fn sync_facts(read: &serde_json::Value) -> serde_json::Value {
+    json!({
+        "toplevel": read["toplevel"], "branch": read["branch"], "head": read["head"],
+        "modified": read["modified"], "untracked": read["untracked"], "stashes": read["stashes"],
+    })
+}
+
+#[test]
+fn counts_only_reads_what_the_listing_refuses_as_main_sync_counts_it() {
+    type Setup = fn(&Path, &str);
+    let cases: [(&str, Setup); 5] = [
+        ("a non-UTF-8 untracked name", |tree, _| {
+            std::fs::write(tree.join(std::ffi::OsStr::from_bytes(b"raw-\xff")), "x").expect("name");
+        }),
+        ("a non-UTF-8 modified name", |tree, _| {
+            let name = std::ffi::OsStr::from_bytes(b"mod-\xfe");
+            std::fs::write(tree.join(name), "x").expect("name");
+            let out = Command::new(GIT)
+                .args(["-c", "user.name=T", "-c", "user.email=t@t", "-C"])
+                .arg(tree)
+                .args(["add", "--"])
+                .arg(name)
+                .output()
+                .expect("add");
+            assert!(out.status.success(), "add a name that is not UTF-8");
+        }),
+        ("a non-UTF-8 branch name", |tree, first| {
+            let out = Command::new(GIT)
+                .arg("-C")
+                .arg(tree)
+                .arg("update-ref")
+                .arg(std::ffi::OsStr::from_bytes(b"refs/heads/raw-\xff"))
+                .arg(first)
+                .output()
+                .expect("update-ref");
+            assert!(out.status.success(), "a branch name that is not UTF-8");
+        }),
+        ("an unrelated symbolic branch", |tree, _| {
+            git(
+                tree,
+                &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+            );
+        }),
+        ("700 local branches", |tree, first| {
+            use std::fmt::Write as _;
+            let refs = (0..700).fold(String::new(), |mut refs, index| {
+                let name = format!("branch-{index:04}-{}", "b".repeat(40));
+                let _ = writeln!(refs, "create refs/heads/{name} {first}");
+                refs
+            });
+            let mut child = Command::new(GIT)
+                .arg("-C")
+                .arg(tree)
+                .args(["update-ref", "--stdin"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("update-ref");
+            std::io::Write::write_all(child.stdin.as_mut().expect("stdin"), refs.as_bytes())
+                .expect("refs");
+            assert!(child.wait().expect("wait").success(), "700 branches");
+        }),
+    ];
+    for (case, setup) in cases {
+        let s = scratch();
+        let (tree, first, second) = work(&s);
+        // One untracked file, one staged change and one stash entry beside each case.
+        std::fs::write(tree.join("a.txt"), "stashed\n").expect("change");
+        git(&tree, &["stash", "--quiet"]);
+        std::fs::write(tree.join("new.txt"), "x").expect("untracked");
+        std::fs::write(tree.join("a.txt"), "three\n").expect("change");
+        git(&tree, &["add", "a.txt"]);
+        setup(&tree, &first);
+        assert!(
+            worktree_read(&s.system, &json!({"worktree": tree})).is_err(),
+            "{case}: the full read refuses"
+        );
+        let read = counted_json(&s, &tree, Some(true));
+        assert_eq!(read["state"], "present", "{case}");
+        assert_eq!(read["head"], json!(second), "{case}");
+        assert_eq!(read["branch_exists"], json!(true), "{case}");
+        assert_eq!(
+            sync_facts(&read),
+            main_sync(&tree),
+            "{case}: as main's tasks.sync reads it"
+        );
+        assert!(
+            read::embedded(&read) < 1024,
+            "{case}: bounded, nothing listed: {read}"
+        );
+        let keys: Vec<&String> = read.as_object().expect("object").keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "branch",
+                "branch_exists",
+                "head",
+                "modified",
+                "stashes",
+                "state",
+                "toplevel",
+                "untracked"
+            ],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn counts_only_gives_the_branch_as_main_abbreviates_it_beside_a_tag_of_its_name() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    git(&tree, &["checkout", "--quiet", "-b", "task-6485"]);
+    assert_eq!(counted_json(&s, &tree, Some(true))["branch"], "task-6485");
+    git(&tree, &["tag", "task-6485"]);
+    let read = counted_json(&s, &tree, Some(true));
+    // Main compares `symbolic-ref --short HEAD` with the task branch, which a tag of its name makes `heads/task-6485`.
+    assert_eq!(read["branch"], "heads/task-6485");
+    assert_eq!(read["branch_exists"], json!(true));
+    assert_eq!(read["head"], json!(second));
+    assert_eq!(sync_facts(&read), main_sync(&tree));
+}
+
+#[test]
+fn counts_only_counts_renames_as_the_renames_option_does_and_main_sync_counts_them() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    git(&tree, &["mv", "a.txt", "b.txt"]);
+    std::fs::write(tree.join("u.txt"), "x").expect("untracked");
+    let with = counted_json(&s, &tree, Some(true));
+    let full = read_json(&s, &tree, Some(true));
+    assert_eq!(
+        (with["modified"].clone(), with["untracked"].clone()),
+        (json!(1), json!(1))
+    );
+    assert_eq!(
+        with["modified"], full["modified"]["count"],
+        "the count the renames option gives"
+    );
+    assert_eq!(sync_facts(&with), main_sync(&tree));
+    let without = counted_json(&s, &tree, Some(false));
+    assert_eq!(without["modified"], json!(2), "a deleted and an added path");
+    assert_eq!(
+        without["modified"],
+        read_json(&s, &tree, None)["modified"]["count"]
+    );
+}
+
+#[test]
+fn counts_only_reads_detached_unborn_and_symbolic_heads_and_refuses_against() {
+    let s = scratch();
+    let (tree, first, _) = work(&s);
+    git(&tree, &["checkout", "--quiet", "--detach", &first]);
+    let detached = counted_json(&s, &tree, Some(false));
+    assert_eq!(
+        (
+            detached["branch"].clone(),
+            detached["branch_exists"].clone(),
+            detached["head"].clone(),
+            detached["stashes"].clone()
+        ),
+        (json!(null), json!(false), json!(first), json!(0))
+    );
+    git(&tree, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    let unborn = counted_json(&s, &tree, Some(false));
+    assert_eq!(
+        (
+            unborn["branch"].clone(),
+            unborn["branch_exists"].clone(),
+            unborn["head"].clone()
+        ),
+        (json!("unborn"), json!(false), json!(null))
+    );
+    // `HEAD` on a symbolic branch still refuses, as in the full read: no primitive acts through one.
+    git(
+        &tree,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+    );
+    git(&tree, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
+    assert_eq!(
+        code(worktree_read(
+            &s.system,
+            &json!({"worktree": tree, "counts_only": true})
+        )),
+        "git.ref_symbolic"
+    );
+    for input in [
+        json!({"worktree": tree, "counts_only": true, "against": "refs/heads/main"}),
+        json!({"worktree": tree, "counts_only": null}),
+    ] {
+        assert_eq!(
+            code(worktree_read(&s.system, &input)),
+            "git.input_invalid",
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn without_counts_only_the_answer_is_unchanged() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    std::fs::write(tree.join("a.txt"), "three\n").expect("change");
+    std::fs::write(tree.join("u.txt"), "x").expect("untracked");
+    let plain =
+        serde_json::to_string(&worktree_read(&s.system, &json!({"worktree": tree})).expect("read"))
+            .expect("json");
+    let off =
+        worktree_read(&s.system, &json!({"worktree": tree, "counts_only": false})).expect("read");
+    assert_eq!(serde_json::to_string(&off).expect("json"), plain);
+    assert!(plain.contains(r#""heads":{"refs/heads/main""#), "{plain}");
+}
+
+#[test]
+fn with_at_counts_only_reads_the_configuration_first_and_lists_no_branch() {
+    let oid = "1111111111111111111111111111111111111111";
+    let status = format!(
+        "# branch.oid {oid}\0# branch.head task-6485\0\
+         1 .M N... 100644 100644 100644 {oid} {oid} raw\0? new\0"
+    );
+    let system = recording(&[
+        ("incus query", Some(0), RUNNING, ""),
+        ("-printf %y%Y", Some(0), "dd", ""),
+        ("--show-toplevel", Some(0), "/srv/workspace\n", ""),
+        ("--absolute-git-dir", Some(0), "/srv/workspace/.git\n", ""),
+        ("-name sharedindex.*", Some(0), "", ""),
+        (
+            "symbolic-ref --quiet --no-recurse HEAD",
+            Some(0),
+            "refs/heads/task-6485\n",
+            "",
+        ),
+        (
+            "symbolic-ref --quiet -- refs/heads/task-6485",
+            Some(1),
+            "",
+            "",
+        ),
+        (
+            "show-ref --verify --hash -- refs/heads/task-6485",
+            Some(0),
+            &format!("{oid}\n"),
+            "",
+        ),
+        (
+            "symbolic-ref --quiet --short HEAD",
+            Some(0),
+            "heads/task-6485\n",
+            "",
+        ),
+        ("symbolic-ref --quiet -- refs/stash", Some(1), "", ""),
+        (
+            "show-ref --verify --hash -- refs/stash",
+            Some(0),
+            &format!("{oid}\n"),
+            "",
+        ),
+        ("--walk-reflogs", Some(0), &format!("{oid}\0{oid}\0"), ""),
+        ("status --porcelain=v2", Some(0), status.as_str(), ""),
+    ]);
+    let input = json!({"worktree": "/srv/workspace", "at": at(), "budget_ms": 2000, "counts_only": true, "renames": true});
+    let read = serde_json::to_value(worktree_read(&system, &input).expect("read")).expect("json");
+    assert_eq!(
+        read,
+        json!({"state": "present", "head": oid, "branch": "heads/task-6485", "branch_exists": true,
+            "toplevel": "/srv/workspace", "modified": 1, "untracked": 1, "stashes": 2})
+    );
+    let calls = calls(&system);
+    let gits: Vec<&Vec<String>> = calls
+        .iter()
+        .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .collect();
+    assert!(
+        gits[0].ends_with(&["--show-scope".to_owned(), "--includes".to_owned()]),
+        "the configuration is read first: {gits:?}"
+    );
+    for argv in &gits {
+        assert_eq!(
+            argv[..4],
+            ["/usr/bin/incus", "--project", "orbit-instances", "exec"]
+        );
+        assert!(
+            !argv.iter().any(|part| part == "for-each-ref"),
+            "no branch is listed: {argv:?}"
+        );
+    }
+    let status = gits
+        .iter()
+        .find(|argv| argv.iter().any(|part| part == "status"))
+        .expect("status");
+    assert_eq!(settings_of(status), fixed(&[]), "only the fixed settings");
+    assert!(
+        !status.iter().any(|part| part == "--no-renames"),
+        "renames is honoured"
+    );
+}
