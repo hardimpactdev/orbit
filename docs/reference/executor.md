@@ -164,7 +164,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
-| `ufw.ensure_rule` | One ufw rule, port or route | Built for port rules; route rules planned | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
+| `ufw.ensure_rule` | One ufw rule, port or route; with the tuple fields its full tuple, owned by its exact comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
+| `ufw.rule.list` | The ufw rules whose comment starts with one prefix, each a typed rule or unaddressable, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 
 Three notes apply to every row.
@@ -229,9 +230,73 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `proof.noop` | `proof` | No-op diagnostic targeting the Node |
 | `sleep`, `wake`, `discard` | `power` | Signed container freeze, memory restore/unfreeze, and plan cleanup |
 | `ufw.ensure_rule` | `firewall` | Idempotent UFW rule add/remove with post-change table verification |
+| `ufw.rule.list` | `firewall` | Reads the added rules under one comment prefix as typed rules; changes nothing |
 | `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
 
 The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action: a Route's files and a VPN Node's private DNS records and catalog are placed by the host family's primitives, which the Gateway composes. `route.publish_site`, `route.withdraw_site` and `dns.publish_records` were deleted; an Operation bound before that release fails a step that still names one with its chart step's code (`Engine::retire`).
+
+### The firewall family
+
+`ufw.ensure_rule` has two forms. An input that names any tuple field (`route`, `interface_in`, `interface_out` or `destination`) takes the exact form.
+
+| Input | Form |
+| --- | --- |
+| No tuple field; `comment` `orbit` or `orbit <text>` | The port rule `allow\|deny in proto <protocol> from <source> to any port <port>`, matched by its tuple in `ufw status numbered` and placed by Orbit's rule order. It refuses an inactive ufw. |
+| A tuple field | The exact form: the full tuple, owned by its exact `comment` (feature `ufw.ensure_rule_tuple`) |
+
+The exact form's `comment` and the list's `comment_prefix` come wholly from the order. The Rust code holds no owner prefix. Both follow one grammar, so that ufw reads them as plain data:
+
+| Rule | Why |
+| --- | --- |
+| 1 to 255 bytes | ufw sets no comment limit of its own; 255 is the limit of iptables' comment match |
+| Only letters, digits, `.`, `_`, `:`, `/` and `-` | One token, with no space, quote, `#` or newline |
+| No leading `-` | ufw reads `--rootdir=`, `--datadir=` and its other flags before the rule |
+| Not one of ufw 0.36.2's command words or rule keywords, in any case | ufw reads `log`, `in`, `out`, `delete` and the like as syntax even in a comment's argv element; `UFW_WORDS` in `crates/firewall/src/owned.rs` lists them from ufw's `frontend.py` and `parser.py` |
+
+Main's and the Gateway's comments, `orbit:instance-<id>-<suffix>`, follow it. The Gateway sends `orbit:instance-<id>-` as the prefix and `orbit:instance-<id>-<suffix>` as the comment.
+
+The exact form writes and deletes one shape, the one Orbit's rules take. Each new field may be left out, but never sent as `null`. So the positional inputs of six and seven values read as before.
+
+| Field | Value |
+| --- | --- |
+| `action` | `allow` |
+| `route` | `true` for a `ufw route` rule; `false` when left out |
+| `interface_in` | `in on <interface>`, an exact name |
+| `interface_out` | `out on <interface>`, on a route rule that has `interface_in` |
+| `source`, `destination` | `any` or one canonical IPv4 or IPv6 address; `destination` is `any` when left out |
+| `port`, `protocol` | One port; `tcp` or `udp` |
+
+Any other field or value refuses `firewall.input_invalid` before any read or write. That covers a network, a port range or list, another action or protocol, a log, a direction, an application and `retain`.
+
+#### Records the exact form reads
+
+The exact form reads ufw's own records: the `### tuple ###` lines of `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`. ufw keeps them whether or not the firewall is active. They hold each family apart and each comment hex-encoded, so a comment over several lines is read whole. The rule's own record matches it in traffic, action, log and comment.
+
+ufw keeps one rule per traffic tuple and family. An add that differs only in action, log or comment replaces that rule. A delete by specification removes it whatever its comment. So another record with the rule's traffic refuses `firewall.rule_foreign` before any change, for `present` and `absent` alike. A route rule and a plain rule are different traffic: the delete of one leaves the other.
+
+| Ensure | Families | Change |
+| --- | --- | --- |
+| `present` | The address's family. A rule from and to anywhere needs both where ufw uses IPv6. | Adds each needed family's missing record: `ufw [route] <spec> comment <comment>`. Refuses an inactive ufw. |
+| `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec>`, on an active or an inactive ufw. A lone half goes alone. |
+
+ufw uses IPv6 as its backend's `use_ipv6` decides: its `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw reads it, and `/proc/sys/net/ipv6` exists. Where it does not, ufw manages IPv4 alone and does not read `user6.rules`, and neither does the primitive. So after `IPV6=no`, `absent` deletes the IPv4 half and is done, as `ufw delete` is. `ufw.rule.list` then answers no entry for that rule.
+
+Addresses compare as parsed values, not as text: ufw keeps the IPv6 address `::c000:201` as `::192.0.2.1`, and both are one address to the ownership check, the read-back and the list.
+
+A rule from and to anywhere writes `any` as `0.0.0.0/0` or `::/0`, so each family's record is added and deleted on its own. Each answers one change per family and reads the records back: `firewall.verify_failed` or `firewall.remove_verify_failed`.
+
+#### Listing the rules under a prefix
+
+`ufw.rule.list` takes `comment_prefix`, in a comment's shape. In `orbit:instance-12-`, the trailing `-` keeps `orbit:instance-120-` out. It is read-only: no journal record and no target lock. It answers `{"rules": [...]}` in ufw's order, one entry for both families of a rule.
+
+| Rule under the prefix | Entry |
+| --- | --- |
+| In the exact form's shape | Its input without `ensure`; the Gateway sends it back with `ensure: absent` |
+| Another shape, or a comment that is not exact, such as one over two lines | `{"unaddressable": true, "comment": <comment>}`; the primitive never deletes it |
+
+More than 256 rules, or an answer over the reply bound, refuses `firewall.output_too_large`.
+
+`ufw.ensure_rule` is receipt-fenced (feature `ufw.ensure_rule_fenced`). An order that expires before its target lock settles nothing, and its result goes back only after its `done` record.
 
 ### The host family
 

@@ -614,7 +614,7 @@ mod tests {
         fields["target"] = match action {
             "instance.fetch_branch" => "7:fetch-12",
             // A Route or DNS action targets its Node.
-            "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.session.issue" | "conn.pairing.issue" => "7",
+            "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.session.issue" | "conn.pairing.issue" | "ufw.ensure_rule" => "7",
             _ => "12",
         }
         .into();
@@ -623,7 +623,7 @@ mod tests {
         fields["expires_ms"] = expiry.into();
         fields["input"] = serde_json::json!({});
         let keys = pinned(1);
-        let enabled = Enabled::parse("instance\nroute\ndns\nhost\n").expect("valid");
+        let enabled = Enabled::parse("instance\nroute\ndns\nhost\nfirewall\n").expect("valid");
         let node = "7".parse().expect("id");
         crate::order::check_with_target(&sign(1, &fields), &Checks { keys: &keys, enabled: &enabled, node: &node }, NOW, |_, _| true)
             .expect("valid sync order")
@@ -914,6 +914,30 @@ mod tests {
     }
 
     #[test]
+    fn a_ufw_rule_step_is_fenced_an_early_expiry_settles_nothing_and_its_result_waits_for_its_done_record() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let path = directory.path().join("journal");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+        let expired = sync_order("ufw.ensure_rule", "remove-rule-0", N1, NOW + 5000);
+        assert_eq!(executor.handle(&expired, expired.expires_ms()).expect("expires").outcome, Outcome::failed(ORDER_EXPIRED));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        drop(executor);
+
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
+        // The done record fails: the result does not go back, so the Gateway's step stays fenced and resends.
+        executor.fail_done.store(true, Ordering::SeqCst);
+        let unsettled = executor.handle(&sync_order("ufw.ensure_rule", "remove-rule-0", N2, NOW + 5000), NOW);
+        assert!(matches!(unsettled, Err(StateRefusal::JournalWrite)));
+        executor.fail_done.store(false, Ordering::SeqCst);
+        let resent = executor.handle(&sync_order("ufw.ensure_rule", "remove-rule-0", N3, NOW + 5000), NOW).expect("resend acts");
+        assert!(!resent.repeat, "a rule converges again: a repeat changes nothing");
+        let again = executor.handle(&sync_order("ufw.ensure_rule", "remove-rule-0", "00000000000000000000000000000004", NOW + 5000), NOW).expect("lost receipt");
+        assert!(again.repeat, "a lost receipt gets the recorded result");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn only_fenced_actions_keep_an_expiry_out_of_the_journal() {
         // One line per action, sorted: the Route actions and the host primitives that change a resource are fenced, and the
         // read-only probe and reads are not.
@@ -945,6 +969,7 @@ mod tests {
         assert!(fenced(Action::SystemdUnitRestart), "SystemdUnitRestart is fenced");
         assert!(fenced(Action::SystemdUnitSignal), "SystemdUnitSignal is fenced");
         assert!(fenced(Action::TlsEnsureCsr), "TlsEnsureCsr is fenced");
+        assert!(fenced(Action::UfwEnsureRule), "UfwEnsureRule is fenced");
         assert!(!Action::Sleep.receipt_fenced() && !Action::InstanceCheckout.receipt_fenced());
         assert!(reads(Action::AccountRead), "AccountRead reads only");
         assert!(reads(Action::DockerContainerRead), "DockerContainerRead reads only");
@@ -955,6 +980,7 @@ mod tests {
         assert!(reads(Action::IncusInstanceRead), "IncusInstanceRead reads only");
         assert!(reads(Action::IncusVolumeList), "IncusVolumeList reads only");
         assert!(reads(Action::InstanceWorkRead), "InstanceWorkRead reads only");
+        assert!(reads(Action::UfwRuleList), "UfwRuleList reads only");
     }
 
     /// A signed `discard` of Instance 12, as a receipt-bound removal sends it: with `legacy: true`.

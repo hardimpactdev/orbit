@@ -251,6 +251,9 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::TlsEnsureCsr) {
         features.push("tls.csr_input");
     }
+    // `ufw.ensure_rule` takes a rule's tuple, owned by its exact comment, and is receipt-fenced.
+    let ufw = settings.enabled.allows(orbit_executor_core::action::Action::UfwEnsureRule);
+    features.extend(ufw.then_some(["ufw.ensure_rule_tuple", "ufw.ensure_rule_fenced"]).into_iter().flatten());
     // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
     if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
         features.push("posix.acl.tree");
@@ -763,6 +766,24 @@ mod tests {
     }
 
     #[test]
+    fn capability_report_lists_the_ufw_rule_tuple_and_its_fence_and_the_rule_list_with_the_firewall_family() {
+        use orbit_executor_core::action::Enabled;
+        use orbit_executor_core::caller::Policy;
+        use orbit_executor_core::order::PinnedKeys;
+
+        let settings = |families: &str| Settings {
+            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
+            enabled: Enabled::parse(families).expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        let report = capability_report(&settings("firewall"));
+        assert_eq!(report["features"], serde_json::json!(["ufw.ensure_rule_tuple", "ufw.ensure_rule_fenced"]));
+        assert_eq!(report["actions"], serde_json::json!(["ufw.ensure_rule", "ufw.rule.list"]));
+        assert_eq!(capability_report(&settings("host"))["actions"].as_array().expect("actions").iter().filter(|action| action.as_str().is_some_and(|name| name.starts_with("ufw."))).count(), 0);
+    }
+
+    #[test]
     fn capability_report_lists_guarded_dns_records_with_the_dns_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
@@ -850,6 +871,8 @@ mod tests {
                 "discard.fenced",
                 "discard.legacy",
                 "tls.csr_input",
+                "ufw.ensure_rule_tuple",
+                "ufw.ensure_rule_fenced",
                 "posix.acl.tree",
                 "posix.acl.tree_options",
                 "posix.acl.tree_hard_links",
