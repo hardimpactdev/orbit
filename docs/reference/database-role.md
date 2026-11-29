@@ -21,7 +21,7 @@ Retry a failed or active assignment with `--converge`. Convergence requires a Wi
 
 ## Shared Nodes
 
-`database` shares a Node with `app-dev`, `router`, `metrics`, `websocket`, `analytics`, `ci-runner`, and `swamp` in any order. It conflicts with `gateway`, `vpn`, `ingress`, and `app-prod` (`validation.failed`). See [Role compatibility](/reference/node-provisioning#role-compatibility).
+`database` shares a Node with `app-dev`, `app-prod`, `router`, `metrics`, `websocket`, `analytics`, `ci-runner`, and `swamp` in any order. It conflicts with `gateway`, `vpn`, and `ingress` (`validation.failed`). See [Role compatibility](/reference/node-provisioning#role-compatibility).
 
 ## Remove
 
@@ -35,4 +35,12 @@ Keeping container lifecycles in Node Processes avoids giving shared databases tw
 
 ### The remaining conflicts
 
-`gateway`, `vpn`, `ingress`, and `app-prod` are dedicated control-plane, network, public-edge, or production roles where shared database hosts do not belong.
+`gateway`, `vpn`, and `ingress` are dedicated control-plane, network, or public-edge roles where shared database hosts do not belong.
+
+### Production apps beside a database
+
+`app-prod` shares a Node with `database` because the two roles own nothing in common on the host. The `database` role owns only its Docker prerequisite: it adds no database firewall rules, Caddy sites, Incus pools, or bridges, and removing it leaves Docker and every Process in place. `app-prod` already installs the same Docker package itself.
+
+Like every role, a `database` converge also applies the Node's shared firewall baseline. It keeps `orbit:wireguard-members`, which trusts WireGuard members, and removes `orbit:public-ssh-recovery` and the old `orbit:vpn-ssh` rule that no role uses any more. This closes public SSH recovery without changing database Process port publications. Removing `database` when it is the Node's last host role restores `orbit:public-ssh-recovery` (see [Public SSH](/reference/node-provisioning#public-ssh)). These rules belong to the Node, not to either role, so they are the same whichever of the two roles converges.
+
+The `app-prod` role owns the `orbit-releases` Incus pool and project, the release bridge with its egress proxy and lease rule, the memory-reclaim service, and its Caddy sites. A release container reaches the outside only through the egress proxy and reaches its databases through listeners that connect from the host, so Docker's forwarding rules do not affect it. The production converge allows DHCP and egress-proxy traffic on the release bridge; it removes the old `orbit:app-prod-http` and `orbit:app-prod-https` rules.
