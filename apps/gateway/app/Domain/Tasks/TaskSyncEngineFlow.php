@@ -55,6 +55,9 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
 
     public const string ObjectsFeature = 'git.fetch.objects_only';
 
+    /** `git.worktree.read` with `renames`: a staged rename counts once, as main's porcelain v1 status counted it. */
+    public const string RenamesFeature = 'git.worktree.renames';
+
     /** The code every failed check of the import ends with, as `instance.sync_base` answered it. */
     public const string Failed = 'instance.sync_base_failed';
 
@@ -238,7 +241,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             new StepSpec(self::Fetch, $node, 'instance.fetch_branch', "{$node}:fetch-{$instance}", budgetMs: 200_000, resendMs: 60_000, features: [self::SeedFeature]),
             $local(self::Head, [self::Fetch]),
             $step(self::ReadRef, 'git.history.read', $copy, [self::Head], [self::RefFeature]),
-            $step(self::Kept, 'git.worktree.read', $copy, [self::Head]),
+            $step(self::Kept, 'git.worktree.read', $copy, [self::Head], [self::RenamesFeature]),
             $local(self::Plan, [self::ReadRef, self::Kept]),
             $step(self::ScratchAbsent, 'file.ensure', $copy, [self::Plan]),
             $step(self::Scratch, 'file.ensure', $copy, [self::ScratchAbsent]),
@@ -253,7 +256,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             $local(self::Imported, [self::Import]),
             $step(self::Move, 'git.ref.ensure', $copy, [self::Imported]),
             $step(self::Facts, 'git.history.read', $copy, [self::Move], [self::RefFeature]),
-            $step(self::KeptAfter, 'git.worktree.read', $copy, [self::Move]),
+            $step(self::KeptAfter, 'git.worktree.read', $copy, [self::Move], [self::RenamesFeature]),
             $local(self::Base, [self::Facts]),
             $step(self::Paths, 'git.history.read', $copy, [self::Base], [self::PathsFeature]),
             $local(self::Sync, [self::Paths, self::KeptAfter]),
@@ -356,7 +359,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
                 'branch' => ValidatedData::string($workspace['default_branch']), 'protocol' => 'https',
                 'credential' => ['blob' => $this->credential($operation)], 'seed' => ValidatedData::string($copy['source_mirror'])],
             self::ReadRef => $repository([['ref' => $reference], ['holds' => [$head]]]),
-            self::Kept, self::KeptAfter => ['worktree' => self::Workspace, 'at' => $agent, 'budget_ms' => self::ReadBudgetMs],
+            self::Kept, self::KeptAfter => ['worktree' => self::Workspace, 'at' => $agent, 'budget_ms' => self::ReadBudgetMs, 'renames' => true],
             self::ScratchAbsent => ['state' => 'absent', 'path' => $scratch, 'recursive' => true],
             self::Scratch => ['state' => 'directory', 'path' => $scratch, 'owner' => $root],
             self::PinRead => ['repository' => $mirror, 'budget_ms' => self::ReadBudgetMs, 'queries' => [['ref' => $pin]]],

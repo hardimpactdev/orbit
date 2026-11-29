@@ -408,7 +408,7 @@ function syncEngineBus(array $actions, array $features = SyncEngineFeatures): Ma
 
 const SyncEngineActions = ['instance.fetch_branch', 'git.history.read', 'git.worktree.read', 'git.ref.ensure', 'git.bundle.ensure', 'git.fetch', 'file.ensure', 'account.read'];
 
-const SyncEngineFeatures = ['instance.fetch_seed', 'git.history.ref', 'git.history.common_paths', 'git.fetch.objects_only'];
+const SyncEngineFeatures = ['instance.fetch_seed', 'git.history.ref', 'git.history.common_paths', 'git.fetch.objects_only', 'git.worktree.renames'];
 
 /** @return array{Operation, Task, Instance, object} */
 function syncOnEngine(): array
@@ -522,6 +522,9 @@ it('runs a sync of a copy behind main on catalogue primitives alone: the head bu
         ->and(array_unique(array_column($bus->orders, 'target')))->toBe([0 => $copy->node_id.':fetch-'.$copy->id, 1 => (string) $copy->node_id])
         ->and(syncOrder($bus, $operation, 'read-ref')['input'])->toBe(['repository' => '/srv/workspace', 'at' => $agent, 'budget_ms' => 10_000,
             'queries' => [['ref' => 'refs/remotes/origin/main'], ['holds' => [$head]]]])
+        // A staged rename counts once in the status counts, as main's porcelain v1 status did (N2).
+        ->and(syncOrder($bus, $operation, 'kept')['input'])->toBe(['worktree' => '/srv/workspace', 'at' => $agent, 'budget_ms' => 10_000, 'renames' => true])
+        ->and(syncOrder($bus, $operation, 'kept-after')['input'])->toBe(syncOrder($bus, $operation, 'kept')['input'])
         ->and(syncOrder($bus, $operation, 'scratch')['input'])->toBe(['state' => 'directory', 'path' => '/var/tmp/orbit-task-base-'.$copy->id,
             'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0700']])
         ->and(syncOrder($bus, $operation, 'pin')['input'])->toBe(['repository' => $mirror, 'ref' => 'refs/orbit/task-base-'.$copy->id, 'state' => 'present',
@@ -777,6 +780,8 @@ it('runs on Swamp a plan the flow does not cover', function (Closure $change): v
     'no ref query' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.history.ref'])))],
     'no path set query' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.history.common_paths'])))],
     'no objects-only fetch' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.fetch.objects_only'])))],
+    // Without `renames` a staged rename would count twice in `uncommitted`.
+    'no rename-aware status' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.worktree.renames'])))],
     'no bundle action' => [fn () => syncEngineBus(array_values(array_diff(SyncEngineActions, ['git.bundle.ensure'])))],
     'no account read' => [fn () => syncEngineBus(array_values(array_diff(SyncEngineActions, ['account.read'])))],
     'a project name the executor refuses' => [fn (Operation $o) => $o->update(['input' => [...$o->input, 'copy' => [...$o->input['copy'], 'runtime' => ['project' => 'Team_A', 'name' => $o->input['copy']['runtime']['name']]]]])],

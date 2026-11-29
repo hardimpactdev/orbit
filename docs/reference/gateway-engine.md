@@ -293,13 +293,13 @@ While the run holds its lock, any admission for that Schedule, a create's reserv
 
 The engine runs `task:sync` of a [task copy](/reference/tasks#bring-main-into-a-copy) (an intent with `copy`) as the chart `docs/cli/task/engine/sync.mmd` draws it. After `instance.fetch_branch` it composes [catalogue primitives](/reference/executor#primitives) alone, on the Node or in the copy (`at`, user `agent`).
 
-The copy's Node must report these actions: `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`. It must also report the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths` and `git.fetch.objects_only`. An executor of the 0.44.0 pin lacks the three git features, so the whole sync runs on Swamp there. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
+The copy's Node must report these actions: `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`. It must also report the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only` and `git.worktree.renames`. An executor of the 0.44.0 pin lacks the four git features, so the whole sync runs on Swamp there. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
 
 | Step | After | What it does |
 | --- | --- | --- |
 | `fetch` | | `instance.fetch_branch` with the default branch into the copy's mirror, with the read token minted at routing. |
 | `head` | `fetch` | Gateway: the head the fetch receipt returned, or `tasks.default_branch_missing`. |
-| `read-ref`, `kept` | `head` | `git.history.read` of `refs/remotes/origin/<default>` and whether the copy holds the head. `git.worktree.read` of the copy's work tree. |
+| `read-ref`, `kept` | `head` | `git.history.read` of `refs/remotes/origin/<default>` and whether the copy holds the head. `git.worktree.read` of the copy's work tree, with `renames`, so a staged rename counts once. |
 | `plan` | both | Gateway: HEAD on the task branch, the origin value, `bundled` and `changed`. |
 | `scratch-absent`, `scratch`, `pin-read`, `pin`, `bundle` | `plan` | On the Node, only when `bundled`: a fresh 0700 scratch folder, the pin `refs/orbit/task-base-<instance>` set from its read value, and the bundle of the pin without the copy's origin and branch commits. |
 | `gid`, `guest-absent`, `guest`, `push`, `import` | `plan`, `bundle` | In the copy, only when `bundled`: the agent gid, a fresh `0:0 0755` bundle folder, the bundle pushed as `0:<gid> 0640`, and its objects fetched as `agent` without a ref. |
