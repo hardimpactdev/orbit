@@ -225,7 +225,13 @@ A legitimate name, such as the `orbit-agent` binary, has one line with its reaso
 
 When `/etc/orbit/executor/nats.json` is present, `orbit-executor serve` also connects to the [Gateway engine](/reference/gateway-engine) NATS JetStream bus without credentials (admitted by WireGuard IP and guarded by `orbit_bus_guard` nftables so only `root` can connect).
 
-On the bus, the executor reports `{actions, node_targets, features, version, clock_synchronized}` to `$KV.NODES.n<id>` every minute (`features` declares optional action inputs such as `instance.t3_pairing`) and pulls orders from durable consumer `node-<id>` on `ORDERS` (2 slots per CPU, clamped to 2–8). For each order, it verifies signatures and journal rules identically to the socket and fetches referenced blobs from `KV_CONTENT` into `/var/lib/orbit/executor/blobs` with SHA-256 checks. While running, it sends progress acknowledgements every 2 seconds, publishes the receipt on `orbit.receipts.<id>`, and acknowledges the order only after JetStream stores the receipt.
+On the bus, the executor reports `{actions, node_targets, features, version, clock_synchronized}` to `$KV.NODES.n<id>` every minute (`features` declares optional action inputs, [one table per family](#features)) and pulls orders from durable consumer `node-<id>` on `ORDERS` (2 slots per CPU, clamped to 2–8). For each order, it verifies signatures and journal rules identically to the socket and fetches referenced blobs from `KV_CONTENT` into `/var/lib/orbit/executor/blobs` with SHA-256 checks. While running, it sends progress acknowledgements every 2 seconds, publishes the receipt on `orbit.receipts.<id>`, and acknowledges the order only after JetStream stores the receipt.
+
+### Features
+
+A feature names an optional input that an action takes. An older executor refuses an input it does not know, so the Gateway sends one only to a Node that reports its feature. Each family's crate registers its features in one function, which the report gathers in a fixed order. Each family's section lists them in its own table: [power](#features-of-the-power-family), [route](#features-of-the-route-family), [firewall](#features-of-the-firewall-family), [host](#features-of-the-host-family), [git](#features-of-the-git-family), [incus](#features-of-the-incus-family), [docker](#features-of-the-docker-family) and [instance](#features-of-the-instance-family).
+
+A new feature is one line in its family's function, one line in its family's test in `apps/agent/crates/executor/src/bus.rs`, and one row in its family's table, so two pull requests that add features to different families touch no shared line.
 
 ### Action primitives
 
@@ -240,6 +246,31 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
 
 The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action: a Route's files and a VPN Node's private DNS records and catalog are placed by the host family's primitives, which the Gateway composes. `route.publish_site`, `route.withdraw_site` and `dns.publish_records` were deleted; an Operation bound before that release fails a step that still names one with its chart step's code (`Engine::retire`).
+
+### The power family
+
+The `power` family holds `sleep`, `wake` and `discard` ([Rust sleep and discard](#rust-sleep-and-discard), [Rust wake](#rust-wake)).
+
+#### Features of the power family
+
+An executor with the `power` family reports these features (`orbit_executor_power::features`; [Features](#features)). One row per feature, in the report's order.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
+| `discard.fenced` | `discard` | A receipt-fenced discard |
+| `discard.legacy` | `discard` | `legacy: true`: the legacy power helper's discard runs first |
+
+### The route family
+
+The `route` family holds `tls.ensure_csr` alone ([The catalogue](#the-catalogue)).
+
+#### Features of the route family
+
+An executor with the `route` family reports these features (`orbit_executor_route::features`; [Features](#features)). One row per feature, in the report's order.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
+| `tls.csr_input` | `tls.ensure_csr` | The folder, owner, modes and subject in the input |
 
 ### The firewall family
 
@@ -303,6 +334,15 @@ A rule from and to anywhere writes `any` as `0.0.0.0/0` or `::/0`, so each famil
 More than 256 rules, or an answer over the reply bound, refuses `firewall.output_too_large`.
 
 `ufw.ensure_rule` is receipt-fenced (feature `ufw.ensure_rule_fenced`). An order that expires before its target lock settles nothing, and its result goes back only after its `done` record.
+
+#### Features of the firewall family
+
+An executor with the `firewall` family reports these features (`orbit_executor_firewall::features`; [Features](#features)). One row per feature, in the report's order.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
+| `ufw.ensure_rule_tuple` | `ufw.ensure_rule` | A rule's tuple, owned by its exact comment |
+| `ufw.ensure_rule_fenced` | `ufw.ensure_rule` | A receipt-fenced rule |
 
 ### The host family
 
@@ -741,6 +781,21 @@ It keeps a key that `openssl pkey` reads as PEM or DER, and puts its owner and m
 
 Deviation from main, for safety: a file with a PEM block openssl cannot read (encrypted, a certificate only, other), or an inspection that times out or cannot start, fails the request with `app-dev.certificate_request_failed` and keeps the file. Main replaced these; Orbit never writes such keys. A missing key is made new through a file the action creates exclusively, never through a link. A Route whose leaf Node lacks the feature runs on Swamp.
 
+#### Features of the host family
+
+An executor with the `host` family reports these features (`orbit_executor_host::features`; [Features](#features)). One row per feature, in the report's order.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
+| `posix.acl.tree` | `posix.acl.ensure` | `scope: tree`, one entry over one folder tree |
+| `posix.acl.tree_options` | `posix.acl.ensure` | The tree options `mask`, `owner` and `walk` |
+| `posix.acl.tree_hard_links` | `posix.acl.ensure` | `hard_links: change` |
+| `systemd.unit.strict` | `systemd.unit.ensure` | `strict`, with `report`, `final_stop` and an absent `state` |
+| `systemd.unit.strict_parity` | `systemd.unit.ensure` | A strict order that runs the process family's calls |
+| `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |
+| `systemd.unit.read_replay` | `systemd.unit.read` | `replay: "first"` |
+| `file.read_content` | `file.read` | `content: {offset, length}` |
+
 ### The git family
 
 The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree or one ref on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` and `git.history.read` read only, outside the journal, on the signed-read path, and the four others are receipt-fenced like the actions they replace.
@@ -1003,6 +1058,24 @@ A guest path probe reads `find`'s reason alone and never parses the path, which 
 
 An executor reports the git actions from agent 0.41.0; the Gateway enables the family on app-dev Nodes from agent 0.42.0, the first pinned delivery that carries it (`NodeExecutorInput::FamilySince`).
 
+#### Features of the git family
+
+An executor with the `git` family reports these features (the git crate's `worktree_features` and `history_features`; [Features](#features)). One row per feature, in the report's order.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
+| `git.worktree.renames` | `git.worktree.read` | `renames` |
+| `git.worktree.counts_only` | `git.worktree.read` | `counts_only` |
+| `git.worktree.lossy_names` | `git.worktree.read` | `lossy_names` |
+| `git.worktree.untracked_except` | `git.worktree.read` | `untracked_except` |
+| `git.worktree.heads_bound` | `git.worktree.read` | `heads_bound` |
+| `git.worktree.stashes_except` | `git.worktree.read` | `stashes_except` |
+| `git.history.ref` | `git.history.read` | The `ref` query |
+| `git.history.common_paths` | `git.history.read` | The `common_paths` query |
+| `git.history.count_set` | `git.history.read` | The `count_set` query |
+| `git.history.reached` | `git.history.read` | The `reached` query |
+| `git.fetch.objects_only` | `git.fetch` | A bundle source without `into` |
+
 ### The incus family
 
 The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.instance.read` and `incus.volume.list` only read.
@@ -1149,6 +1222,19 @@ The answer is bounded like `incus.instance.read`'s: at most 60 KiB as a JSON str
 
 It meets the [five conditions](#what-a-primitive-may-be). It reads one Incus pool's volume list in one project and holds no Orbit name or pattern: the Gateway matches the names it owns. The project, pool and prefix come from the Gateway, it only reads, and its one request is fixed.
 
+#### Features of the incus family
+
+An executor with the `incus` family reports these features (`orbit_executor_incus::features`; [Features](#features)). One row per feature, in the report's order.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
+| `incus.acl.ensure_fenced` | `incus.acl.ensure` | A receipt-fenced write |
+| `incus.device.ensure_fenced` | `incus.device.ensure` | A receipt-fenced write |
+| `incus.volume.ensure_fenced` | `incus.volume.ensure` | A receipt-fenced write |
+| `incus.instance.read_expanded` | `incus.instance.read` | `expanded: true` |
+| `incus.instance.stop_frozen` | `incus.instance.ensure` | A forced stop of a `Frozen` instance |
+| `incus.volume.absent_snapshots` | `incus.volume.ensure` | `with_snapshots` on `absent` |
+
 ### The docker family
 
 The `docker` family (`crates/docker`) holds the Docker primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.42.0 (`NodeExecutorInput::FamilySince`), because its Processes run as host Docker containers. A Process's container start and stop send the parity `docker.container.ensure`, and its restart `docker.container.read` and the parity `docker.container.restart` ([`process.restart`](/reference/gateway-engine#processrestart)). Each primitive talks to the Docker Engine API over its unix socket, one HTTP/1.0 request per connection, and never runs the `docker` command. It targets the Node, because `absent` leaves no container. The receipts of `docker.container.ensure` and `docker.container.restart` are fenced like the host primitives that change a resource; `docker.container.read` only reads.
@@ -1264,6 +1350,16 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Dock
 
 An executor reports `docker.container.ensure` and `docker.container.restart` in its actions from agent 0.42.0, and `docker.container.read` from the next agent release, so the Gateway admits a flow that uses them only on Nodes that report them.
 
+#### Features of the docker family
+
+An executor with the `docker` family reports these features (`orbit_executor_docker::features`; [Features](#features)). One row per feature, in the report's order.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
+| `docker.container.parity` | `docker.container.ensure` | `parity` and its `image` |
+| `docker.container.restart_parity` | `docker.container.restart` | `parity` and its `image`, `expect` and `restart_seconds` |
+| `docker.container.read_replay` | `docker.container.read` | `replay: "first"` |
+
 ### The instance family
 
 The `instance` family (enabled on `app-dev`) executes clone lifecycle steps from Gateway-rendered inputs with no delivered scripts:
@@ -1282,6 +1378,15 @@ The `instance` family (enabled on `app-dev`) executes clone lifecycle steps from
 [`tasks.sync`](/reference/gateway-engine#taskssync) composes the git family, `file.ensure` and `account.read` for the import and cleanup that `instance.sync_base` and `instance.clear_base` held; both actions are deleted.
 
 When `instance.t3` receives `pairing` (`{label, scopes}`) on an executor advertising `instance.t3_pairing` in `features`, it requests `POST /api/auth/pairing-token` using the Gateway session and seals T3's reply beside the sessions. A refused or unreachable pairing link never fails the step.
+
+#### Features of the instance family
+
+An executor with the `instance` family reports these features (`orbit_executor_instance::features`; [Features](#features)). One row per feature, in the report's order.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
+| `instance.t3_pairing` | `instance.t3` | The reserved clone's pairing link in the `t3` step ([Conn](/reference/conn)) |
+| `instance.fetch_seed` | `instance.t3` | The seed fetch of a copy sync ([Gateway engine](/reference/gateway-engine)) |
 
 ### The process family
 
