@@ -236,35 +236,39 @@ Every Route must be served by the clone's own Node. The removal holds every Node
 
 A failed withdrawal step, any of the steps above but `release`, fails as `route.withdrawal_failed` at `Withdraw the Route` before the container's removal starts. Its `withdrawal_error_code` is main's code for the same work (`RouteWithdrawalSteps::mainCode`): `dns.check_failed`, `dns.restart_failed` or `dns.write_failed` for the DNS files, `route.pool_failed` for the pools, `route.withdraw_unverified` for the Caddy read-back, `caddy.publish_busy`, `route.publish_lock_invalid` or `route.publish_lock_failed` for the publication lock, and `route.withdraw_failed` for the other site steps. The journal keeps the primitive's code, and a guard conflict stays `owned_revision_conflict`. Any failed `pools-<node>` runs `caddyback`, which restores the Caddyfile captured at admission, as on main.
 
-An Operation bound before this release never sends its `dns-<node>` or `withdraw-<node>` step again. While such a step is pending or sent, the engine fails it first, before a receipt, deadline or retry can settle or resend it. It ends `route.withdrawal_failed`, and the Route stays, so the destroy runs again on the composed steps. A step that already ended keeps its outcome.
+An Operation bound before this release never sends its `dns-<node>` or `withdraw-<node>` step again. While such a step was never published, the engine fails it first, before a deadline or retry can send it. It ends `route.withdrawal_failed`, and the Route stays, so the destroy runs again on the composed steps. A published one keeps its fence until its own receipt. A step that already ended keeps its outcome.
 
-The container's removal composes catalogue primitives on the clone's Node, in main's order:
+The container's removal composes catalogue primitives on the clone's Node, in main's order. Each step waits for the one before it, so a failure leaves in place what main's left at the same failure:
 
 | Steps | Primitive | Work |
 | --- | --- | --- |
-| `read` | `incus.instance.read` with `expanded` | The container's status, type, `ephemeral` and expanded disks; a fresh read, no journal |
-| `check` | Gateway | Refuses an instance that is not a container on the admitted pool, or a custom volume that a profile attaches |
+| `read` | `incus.instance.read` with `expanded` | The container's status, configuration, type, `ephemeral` and expanded disks; a fresh read, no journal |
+| `check` | Gateway | Refuses an instance that is not a container on the admitted pool, a custom volume that a profile attaches, or an answer that is not the typed read |
 | `stop` | `incus.instance.ensure` `stopped` with `force` | Only when the container is there and not `Stopped`, a `Frozen` one included; an ephemeral one goes with the delete |
+| `guard` | Gateway | Refuses a container whose own configuration sets `security.protection.delete`, after its stop, as main's delete refused it |
 | `detach-0`…`detach-3` | `incus.device.ensure` absent | Each of the container's own custom-volume disks, such as `inner-pool` |
-| `delete` | `incus.instance.ensure` absent | The container with its snapshots; `force` for an ephemeral one |
-| `volumes`, `rules` | `incus.volume.list`, `ufw.rule.list` | The pool's volumes, and the rules under `orbit:instance-<id>-` |
-| `plan` | Gateway | Refuses a rule the list answers `unaddressable`, and a list longer than its slots |
-| `acl`, `inner`, `spare-0`…`spare-3`, `rule-0`…`rule-15` | `incus.acl.ensure`, `incus.volume.ensure` with `with_snapshots`, `ufw.ensure_rule` | The ACL in `default`; the inner volume, its builder and spares by main's names; each listed rule, sent back with `ensure: absent` |
-| `relist`, `verify` | `incus.volume.list`, Gateway | Refuses the container's volume or an owned custom volume that is still listed |
+| `delete` | `incus.instance.ensure` absent with `force` | The container with its snapshots, forced as main's `incus delete --force` |
+| `volumes`, `plan` | `incus.volume.list`, Gateway | With an inner volume: its spares, listed by the prefix `spare-inner-<id>-` alone |
+| `inner`, `build`, `spare-0`…`spare-3` | `incus.volume.ensure` absent `with_snapshots` | The inner volume, its builder and each listed spare |
+| `acl` | `incus.acl.ensure` absent | The ACL in `default` |
+| `relist`, `verify` | `incus.volume.list`, Gateway | Refuses the container's volume still listed, listed by the container's name alone |
+| `rules`, `ruleplan`, `rule-0`…`rule-15` | `ufw.rule.list`, Gateway, `ufw.ensure_rule` | The rules under `orbit:instance-<id>-`; refuses an `unaddressable` one; each listed rule sent back with `ensure: absent` |
 | `discard` | `discard` with `legacy` | Both engines' freeze state, under the Instance's own target lock |
-| `file-*` | `file.ensure` absent, `recursive` | The mail folder, the mirror and its seed staging, the task base scratch, the hibernation files, and the executor's emptied freeze-state folder |
+| `file-*` | `file.ensure` absent, `recursive` | The mail folder, the mirror and its seed staging, the task base scratch, the hibernation files, then the executor's emptied freeze-state folder |
 
-The lists are known only at run time, so their deletions are bound slots that `needed` skips. Admission requires `incus.instance.read_expanded`, `incus.instance.stop_frozen`, `incus.device.ensure_fenced`, `incus.acl.ensure_fenced`, `ufw.ensure_rule_tuple`, `ufw.ensure_rule_fenced`, `discard.fenced` and `discard.legacy`, and for an inner volume also `incus.volume.ensure_fenced` and `incus.volume.absent_snapshots`. A failed `stop` answers `Stop the container`; any other failed step answers `Delete the container`. Both answer `instance.removal_incomplete`, as main's codes did.
+Every list and read must be the typed answer: a missing or mistyped inventory refuses `instance.removal_incomplete` where it is read, and never counts as empty. The lists are known only at run time, so their deletions are bound slots that `needed` skips. Admission requires `incus.instance.read_expanded`, `incus.instance.stop_frozen`, `incus.device.ensure_fenced`, `incus.acl.ensure_fenced`, `ufw.ensure_rule_tuple`, `ufw.ensure_rule_fenced`, `discard.fenced` and `discard.legacy`, and for an inner volume also `incus.volume.ensure_fenced` and `incus.volume.absent_snapshots`. The public step follows the operation that failed: a failed `stop`, or the forced `delete` of a running ephemeral container that `stop` left to it, answers `Stop the container`; any other failed step answers `Delete the container`. Both answer `instance.removal_incomplete`, as main's codes did.
 
 Known differences from main:
 
 - The removal never answers `instance.removal_dataset_taken`. Incus 7.0.2 deletes an instance or a volume whose dataset is missing, so the removal holds no dataset repair. A refused delete answers `instance.removal_incomplete`.
 - `error.detail` is diagnostic text. The primitives log their detail on the Node. A failed step usually answers the fixed sentence with `stderr_recorded: false`, and the code and the failed step are main's.
-- A rule under the Instance's prefix in a shape `ufw.ensure_rule` cannot address refuses the removal at `plan`, where main deleted it by its text.
+- A rule under the Instance's prefix in a shape `ufw.ensure_rule` cannot address refuses the removal at `ruleplan`, where main deleted it by its text.
+- The custom-volume disks are detached before the delete, so a delete Incus refuses for another cause than protection leaves them detached; main's left them attached.
+- `guard` reads only the container's own configuration: a protection that a profile sets refuses at `delete`, after the detach.
 - In legacy mode, `discard` can store `instance.restore_readers_busy` after the helper already discarded its state. That step fails. A retry discards again, because both discards are repeatable.
 - A cancel stops the removal at the next step boundary, after each published order's receipt.
 
-An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. While it is pending or sent, the engine fails it as `instance.removal_incomplete` at `Delete the container` before any receipt, deadline or retry settles or resends it (`Engine::retire`). The Instance stays removing, and the retry runs the composed steps, which find absent what the earlier order already removed.
+An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. A `remove` that was never published fails as `instance.removal_incomplete` at `Delete the container` before any deadline or retry sends it (`Engine::retire`), and the retry runs the composed steps. A published `remove` may still be deleting on its Node, so it keeps the Instance's fence: the signer no longer signs a resend, and only its own terminal receipt decides the Operation, as on main. The same holds for the removal's published `dns-<node>` and `withdraw-<node>` steps.
 
 The Gateway binds the steps and takes the Instance's Operation lock in the same transaction, before publishing the start. The existing removal projection deletes the records only after every step succeeds.
 
