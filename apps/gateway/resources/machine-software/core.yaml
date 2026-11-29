@@ -1690,11 +1690,11 @@
                 }
             },
             "claude-code": {
-                "version": "2.1.311",
+                "version": "2.1.332",
                 "artifacts": {
                     "amd64": {
-                        "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.311.tgz",
-                        "sha512": "764d6554cb7b9fe36562e70a33b74ba7f3dfacadf6a5aff8a0a42469c7dace54a3f2b1be8641faef09c39da146f46b366a5dce8caf0f4d51e06765861d7a1652"
+                        "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.332.tgz",
+                        "sha512": "7f8256873c18bad2481d2702eff75838f5fab36f2db7b6400e1b0e8bccf0387ab97c53c4b94782861d8d31f8a74a0d06ad472463169e79b0b88740ea88accb73"
                     }
                 },
                 "bin": {
@@ -1702,11 +1702,11 @@
                 }
             },
             "codex": {
-                "version": "0.167.0",
+                "version": "0.172.0",
                 "artifacts": {
                     "amd64": {
-                        "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.167.0-linux-x64.tgz",
-                        "sha512": "14d73b75a9df52783d4a9eb0f8587b9287cd1c766903a54cc8d296b16ad2dcec07972ebd832c1359e8aec2b50f5e9252868f037f8c6a46c1df1d13f38fbcd842"
+                        "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-linux-x64.tgz",
+                        "sha512": "609aba5b3dcf1575792d9d0e41cdffa3e829337a4b990ffc9fcb8cdb317f9b43bff33103fae48f4fc2e7d4a191aea47c43a7a89fd61d5a586e780ba755367e7a"
                     }
                 },
                 "bin": {
@@ -1714,11 +1714,11 @@
                 }
             },
             "antigravity": {
-                "version": "1.5.13",
+                "version": "1.5.20",
                 "artifacts": {
                     "amd64": {
-                        "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.13/agy_cli_linux_x64.tar.gz",
-                        "sha256": "7fa9cc6df0d09562693d637c406a86c1b0f52ab3364714b1fd2d79cc6060d4b2"
+                        "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.20/agy_cli_linux_x64.tar.gz",
+                        "sha256": "7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb"
                     }
                 },
                 "bin": {
@@ -1726,15 +1726,15 @@
                 }
             },
             "conn-server": {
-                "version": "0.5.9",
+                "version": "0.6.0",
                 "artifacts": {
                     "amd64": {
-                        "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.5.9/conn-server-0.5.9-linux-x64.tar.gz",
-                        "sha256": "2a5c9ac53aa1587d614e49a9da9beea0169ba1efe035c338a9439a72be17088e"
+                        "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.6.0/conn-server-0.6.0-linux-x64.tar.gz",
+                        "sha256": "7066c0eec5adc37b60fae71b02f032a1bcf4e425466c5a04f320b250fdb420a1"
                     }
                 },
                 "bin": {
-                    "conn-server": "conn-server-0.5.9-linux-x64/conn-server"
+                    "conn-server": "conn-server-0.6.0-linux-x64/conn-server"
                 }
             },
             "chrome-headless-shell": {

@@ -197,14 +197,14 @@ class ReleaseTest(unittest.TestCase):
                   "orbit-process-4.service": cgroup(process, anon=250 * mib, kernel=50 * mib, cache=200 * mib)}
         stack, power = self.first_move(cached, prep)
         with stack:
-            # 2 x 1566 MiB working - 200 MiB preparation + 1 GiB.
-            self.assertEqual(release.main(args)["required_bytes"]["ram"], (2 * 1566 - 200 + 1024) * mib)
+            # One extra 1566 MiB working copy - 200 MiB preparation + 1 GiB: the preparer becomes the candidate.
+            self.assertEqual(release.main(args)["required_bytes"]["ram"], (1566 - 200 + 1024) * mib)
         power.assert_not_called()
-        # The same 3350 MiB as anonymous memory needs it all and is refused.
-        held = {"php8.5-fpm.service": cgroup(fpm, anon=2684 * mib, shmem=16 * mib, kernel=150 * mib),
-                "orbit-process-4.service": cgroup(process, anon=450 * mib, kernel=50 * mib)}
+        # 4316 MiB of anonymous memory counts in full and one extra copy of it does not fit.
+        held = {"php8.5-fpm.service": cgroup(fpm, anon=3400 * mib, shmem=16 * mib, kernel=150 * mib),
+                "orbit-process-4.service": cgroup(process, anon=700 * mib, kernel=50 * mib)}
         stack, power = self.first_move(held, prep)
-        with stack, self.assertRaisesRegex(ValueError, f"gateway.release_node_capacity: ram needs {(2 * 3350 - 200 + 1024) * mib} bytes"):
+        with stack, self.assertRaisesRegex(ValueError, f"gateway.release_node_capacity: ram needs {(4316 - 200 + 1024) * mib} bytes"):
             release.main(args)
         power.assert_not_called()
 
@@ -653,7 +653,7 @@ class ReleaseTest(unittest.TestCase):
         meminfo = f"MemAvailable: {6 * gib // 1024} kB\nSwapFree: 0 kB"
         pool = json.dumps({"space": {"total": 20 * gib, "used": 0}})
         with patch.object(Path, "read_text", return_value=meminfo), patch("subprocess.check_output", return_value=pool):
-            self.assertEqual(release.capacity_estimate((0, 0, 0), (2 * gib, gib, 0), "pool", gib, reclaim=False)["required_bytes"]["swap"], 0)
+            self.assertEqual(release.capacity_estimate((0, 0, 0), (2 * gib, gib, 0), "pool", gib, promoted=True)["required_bytes"]["swap"], 0)
 
     def gateway_node(self, *, pool_used, referenced="270000000\n", root="tank/releases"):
         """A swap-less Gateway Node with a 5 GiB pool, a live release, and a host that serves the Gateway itself."""
@@ -680,6 +680,41 @@ class ReleaseTest(unittest.TestCase):
         power = stack.enter_context(patch.object(release, "power"))
         query = stack.enter_context(patch("subprocess.check_output", side_effect=lambda argv, **_: outputs.get(argv[0], pool)))
         return stack, {"zfs": zfs, "query": query, "power": power}
+
+    def node_14(self, target, held):
+        """Node 14 at release 2292: 4718944256 bytes available, no swap, a stopped preparer and a live that holds held bytes."""
+        prep = {"name": "prepare-" + target, "status": "Stopped", "expanded_config": {},
+                "state": {"memory": {"usage": 0, "swap_usage": 0}}, "expanded_devices": {"root": {"pool": "releases"}}}
+        live = {"name": target + "-" + SHA[:12], "status": "Running", "expanded_config": {}, "state": {"memory": {"usage": held}}}
+        stack = __import__("contextlib").ExitStack()
+        stack.enter_context(patch.object(release, "preparer", return_value=prep))
+        stack.enter_context(patch.object(release, "release", return_value=live))
+        stack.enter_context(patch.object(release, "datasets", return_value="tank/releases"))
+        stack.enter_context(patch.object(release, "zfs", return_value="270000000\n"))
+        stack.enter_context(node_files({"/proc/meminfo": f"MemAvailable: {4718944256 // 1024} kB\nSwapFree: 0 kB",
+                                        "/proc/swaps": "Filename\tType\tSize\tUsed\tPriority\n",
+                                        **cgroup("lxc.payload.orbit-releases_" + live["name"], anon=held)}))
+        stack.enter_context(patch("subprocess.check_output", return_value=json.dumps({"space": {"total": 50 * 1024**3, "used": 0}})))
+        return stack, stack.enter_context(patch.object(release, "power"))
+
+    def test_the_gateway_needs_one_extra_copy_where_an_instance_deploy_needs_two(self):
+        gib = 1024**3
+        # Release 2292 was refused for 2 x 1978587136 bytes + 1 GiB. The promoted preparer is the only copy beside live.
+        working = 1978587136
+        stack, power = self.node_14("gateway", working)
+        with stack:
+            self.assertEqual(release.main(["capacity", "gateway", "--live", SHA[:12]])["required_bytes"]["ram"], working + gib)
+        power.assert_not_called()
+        # A Gateway whose one extra copy and 1 GiB do not fit is refused before anything wakes.
+        stack, power = self.node_14("gateway", 3700 * 1024**2)
+        with stack, self.assertRaisesRegex(ValueError, f"gateway.release_node_capacity: ram needs {3700 * 1024**2 + gib} bytes, 4718944256 available"):
+            release.main(["capacity", "gateway", "--live", SHA[:12]])
+        power.assert_not_called()
+        # An Instance deploy runs preparation and a separate hot beside live, so the same figures still need twice.
+        stack, power = self.node_14("instance-8", working)
+        with stack, self.assertRaisesRegex(ValueError, "deployment.node_capacity: ram needs 5030916096 bytes, 4718944256 available"):
+            release.main(["capacity", "instance-8", "--live", SHA[:12]])
+        power.assert_not_called()
 
     def test_gateway_admission_sizes_the_pool_by_the_referenced_live_release(self):
         gib = 1024**3

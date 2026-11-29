@@ -155,16 +155,18 @@ def capacity(target, live, host_gateway):
     preparation = memory_use(prep)
     if max(preparation[0], served[0]) <= 0:
         raise ValueError("cannot estimate candidate memory")
-    # The Gateway preparer becomes the candidate and is never frozen, so it reclaims nothing to swap.
-    return capacity_estimate(preparation, served, prep["expanded_devices"]["root"]["pool"], size, reclaim=target != "gateway")
+    # The Gateway preparer becomes the candidate: it is never frozen and no separate hot runs beside it.
+    return capacity_estimate(preparation, served, prep["expanded_devices"]["root"]["pool"], size, promoted=target == "gateway")
 
 
 def has_swap():
     return len(Path("/proc/swaps").read_text().splitlines()) > 1
 
 
-def capacity_estimate(preparation, served, pool, release, reclaim=True):
-    """Check the Node for one deploy. release is the pool space its clone and copies add."""
+def capacity_estimate(preparation, served, pool, release, promoted=False):
+    """Check the Node for one deploy. release is the pool space its clone and copies add.
+
+    promoted: the preparer itself becomes the candidate, as for the Gateway."""
     prep_need, prep_resident, prep_swap = preparation
     live_need, live_resident, _live_swap = served
     working = max(prep_need, live_need)
@@ -172,8 +174,10 @@ def capacity_estimate(preparation, served, pool, release, reclaim=True):
     # swap slots are already excluded from the Node's free counts. Only preparation is
     # reclaimed to swap; retire stops the drained live, so it needs none. A Node without
     # swap stops preparation instead, so the overlap above is all the memory it needs.
-    ram = 2 * working - prep_resident + max(0, live_need - live_resident) + 1024**3
-    swap = working - prep_swap if reclaim and has_swap() else 0
+    # A promoted preparer is the one extra copy beside live and is never reclaimed.
+    copies = 1 if promoted else 2
+    ram = copies * working - prep_resident + max(0, live_need - live_resident) + 1024**3
+    swap = working - prep_swap if not promoted and has_swap() else 0
     meminfo = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
         key, values = line.split(":", 1)
