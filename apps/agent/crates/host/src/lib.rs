@@ -15,8 +15,9 @@
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
 //! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped.
+//! - [`unit_read`] (`systemd.unit.read`): the load, active and boot state of one unit and its run's `InvocationID`, read only.
 //! - [`unit_restart`] (`systemd.unit.restart`) and [`unit_signal`] (`systemd.unit.signal`): one run of one unit, restarted
-//!   or signalled at most once per order.
+//!   or signalled at most once per order; a parity restart once per order with its journaled note.
 //! - [`config_apply`] (`config.apply`): one set of configuration files that share a lock, validated by a fixed validator,
 //!   loaded by a reload or restart, and put back on failure.
 //! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation.
@@ -42,6 +43,7 @@ mod read;
 mod trust;
 mod unit;
 mod unit_once;
+mod unit_parity;
 
 #[cfg(test)]
 mod conn_tests;
@@ -55,6 +57,8 @@ mod account_tests;
 mod at_tests;
 #[cfg(test)]
 mod unit_tests;
+#[cfg(test)]
+mod unit_parity_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -79,6 +83,7 @@ pub use read::{file_read, Read};
 pub use trust::trust_ensure;
 pub use unit::{unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
+pub use unit_parity::{unit_read, Attempt};
 
 const TIMEOUT: &str = "/usr/bin/timeout";
 /// The only variable a change command's environment holds.
