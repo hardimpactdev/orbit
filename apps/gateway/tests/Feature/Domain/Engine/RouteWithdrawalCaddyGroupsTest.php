@@ -236,3 +236,19 @@ it('sends the same write on a retry, from the bytes the guard recorded, and keep
         ->and(array_map(static fn ($step): string => $step->name, $flow->steps(groupsOperation())))
         ->toBe(['caddyread-3', 'guard-3', 'caddyunlink-3', 'withdraw-3', 'poll-3', 'sibling-3']);
 });
+
+it('guards the write by the bytes the guard read, so a publish after that read refuses and is never overwritten', function (): void {
+    $read = groupsCaddyfile(GroupsShop, GroupsOther, groupsTaskRoute());
+    groupsNode(['file.read_content'], $read);
+    [$written, $from] = groupsWithdraw($read);
+    // Swamp publishes Route 1526 between `guard-3` and `withdraw-3`.
+    $newer = groupsCaddyfile(GroupsShop, GroupsOther, groupsTaskRoute(), "# orbit: app-dev app-instance-1526\nnext.orbit {\n}\n");
+    // config.apply writes only over a file that holds `from_sha256` or already the content (config_apply_refuses_a_file_that_holds_neither_digest).
+    $applies = static fn (string $live): bool => $live === $written || hash('sha256', $live) === $from;
+
+    expect($applies($read))->toBeTrue()
+        ->and($applies($newer))->toBeFalse()
+        // The refusal keeps the guard's code, at the same chart step, as on a Node that reads no content.
+        ->and(RouteWithdrawalSteps::mainCode('withdraw-3', 'owned_revision_conflict'))->toBe('owned_revision_conflict')
+        ->and(RouteDestroyEngineFlow::chartStep('withdraw-3'))->toBe('Withdraw site, remove cert-3');
+});
