@@ -165,9 +165,10 @@ it('keeps the enabled families at agent 0.45.0, which adds docker parity and git
 });
 
 it('keeps the enabled families at agent 0.46.0, which only advertises git input features', function () use ($artifacts): void {
-    // Agent 0.46.0 reports the git.history.ref, git.history.common_paths and git.fetch.objects_only host features (#4310).
+    // Agent 0.46.0 reports the git.history.ref, git.history.common_paths and git.fetch.objects_only host features (#4310), and
+    // git.worktree.read takes `renames` with the git.worktree.renames feature (#4312).
     // Features are advertised by the executor and read by admission, never families, so FamilySince does not change.
-    foreach (['git.history.ref', 'git.history.common_paths', 'git.fetch.objects_only'] as $notFamily) {
+    foreach (['git.history.ref', 'git.history.common_paths', 'git.fetch.objects_only', 'git.worktree.renames', 'renames'] as $notFamily) {
         expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
     }
 
