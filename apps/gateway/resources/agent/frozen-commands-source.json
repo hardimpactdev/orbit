@@ -1,7 +1,7 @@
 {
-  "release": "cli-v0.11060.0",
+  "release": "cli-v0.11063.0",
   "platform": "linux-x86_64",
-  "agent_sha256": "7eaa3efd34bfc9f97127053c4fe1cfb30d8aa5be7b50cda29fe8c141ed94620e",
+  "agent_sha256": "d5a954962eb1467431fa1ca639f604045f136f3522b1a6942223056cc57df425",
   "contract_sha256": "77da006b18bb58c9a8f1c56aacc6f4662c0523c6cdba5f41749f851ed49ea9f0",
   "command": [
     "orbit-agent",
