@@ -2,7 +2,7 @@
 import json
 import time
 
-from clone_lifecycle import ENGINE_UNIT, TERMINAL, require, wait_for
+from clone_lifecycle import ENGINE_UNIT, EXECUTOR_UNIT, TERMINAL, require, wait_for
 from process_control import IMAGE, ProcessLane
 
 # The run identity of a unit: a random InvocationID per run, its main PID and its activation time.
@@ -13,9 +13,16 @@ class RestartLane(ProcessLane):
     """Disposable Processes on app-dev, restarted through the public process:restart. A restart is not a desired state, so every
     act compares the run identity before and after: it must change exactly once per order."""
     KINDS = ('process.restart',)
-    # The host family carries the strict unit start the restart's fixtures use; the restart itself is the process family's.
-    FAMILY, PRESENT, ABSENT = 'host\nprocess', 'process.restart', 'process.read_instance'
-    ALSO = ('process.read_instance',)
+    # A unit's restart composes the host family's systemd.unit.read and parity systemd.unit.restart, a container's the docker
+    # family's docker.container.read and parity docker.container.restart. The process family stays enabled, so the Node also
+    # reports process.read_instance and process.restart and the journal shows the Gateway no longer sends them.
+    FAMILY, PRESENT, ABSENT = 'host\nprocess\ndocker', 'systemd.unit.restart', 'systemd.unit.read'
+    ALSO = ('docker.container.read', 'docker.container.restart', 'process.read_instance', 'process.restart')
+    # Each runtime's read and restart, and the inputs they need (the read's replay, the restart's parity), without which the whole
+    # Operation goes to Swamp.
+    ACTIONS = {'systemd': ('systemd.unit.read', 'systemd.unit.restart'), 'docker': ('docker.container.read', 'docker.container.restart')}
+    FAMILY_FEATURES = {'host': ('systemd.unit.read_replay', 'systemd.unit.restart_parity'),
+                       'docker': ('docker.container.parity', 'docker.container.read_replay', 'docker.container.restart_parity')}
 
     def run_of(self, name):
         """The run the Node has now: a unit's InvocationID, main PID and activation time; a container's ID, start time and PID."""
@@ -37,19 +44,25 @@ class RestartLane(ProcessLane):
         return (run['ActiveState'], run['SubState'], run['UnitFileState']) == ('active', 'running', 'disabled' if on_demand else 'enabled') \
             and run['InvocationID'] != '' and int(run['MainPID']) > 0
 
-    def engine_steps(self, name, summary, restarted=('now',)):
-        """The two signed steps, each executed once on the Node, and a restart output that names the new run."""
+    def engine_steps(self, name, summary, restarted=('now',), status='done'):
+        """The two signed steps on catalogue primitives: the journal holds only the read and the restart, the read answered once
+        (`replay: first`), the restart opened once, and a restart output names the new run as `run`."""
         fixture = self.processes[name]
         target = f'{self.node_id}:process-{fixture["id"]}'
+        read, restart = self.ACTIONS[fixture['runtime']]
         steps = summary['steps']
         require([(step['name'], step['action'], step['status'], step['target']) for step in steps]
-                == [('read', self.ABSENT, 'done', target), ('restart', self.PRESENT, 'done', target)], f'{name}: engine steps {steps}')
-        for step in ('read', 'restart'):
-            opened = [item for item in summary['journal'] if item['operation'].endswith(':' + step) and item['record'] == 'open']
-            require(len(opened) == 1, f'{name}: the executor opened {step} {len(opened)} times')
+                == [('read', read, 'done', target), ('restart', restart, status, target)], f'{name}: engine steps {steps}')
+        journal = summary['journal']
+        def records(step, record):
+            return [item for item in journal if item['operation'].endswith(':' + step) and item['record'] == record]
+        require(all(item['action'] == (read if item['operation'].endswith(':read') else restart) for item in journal)
+                and len(records('read', 'done')) == 1 and len(records('restart', 'open')) == 1, f'{name}: Node journal {journal}')
+        if status != 'done':
+            return None
         output = json.loads(self.db(f"SELECT output FROM operation_engine_steps WHERE operation_id={summary['id']} AND name='restart'")[0]['output'])
         require(output['restarted'] in restarted, f'{name}: restart output {output}')
-        return output
+        return output | {'run': output['invocation_id'] if fixture['runtime'] == 'systemd' else f'{output["id"]}@{output["started_at"]}'}
 
     def restart(self, name, via, sibling=None, on_demand=False, key=None):
         """One process:restart through the public CLI: the run changes once, the Process reads back running with its boot policy,
@@ -78,7 +91,7 @@ class RestartLane(ProcessLane):
                 and public['status'] == 'succeeded' and public['error_code'] is None, f'{name}: Process projection or result {row} {public}')
         output = self.engine_steps(name, summary) if via == 'engine' else None
         if output is not None:
-            require(output['instance'] == after['run'], f'{name}: the receipt names run {output["instance"]}, the Node runs {after["run"]}')
+            require(output['run'] == after['run'], f'{name}: the receipt names run {output["run"]}, the Node runs {after["run"]}')
         seen = self.sibling(sibling) if sibling else None
         require(seen == watched, f'sibling {sibling} changed after {name} restart: {watched} -> {seen}')
         self.record(key, {'cli': {'rc': answer['rc'], 'secs': answer['secs']}, 'advertised_version': advertised['version'],
@@ -112,8 +125,9 @@ class RestartLane(ProcessLane):
                 wait_for(lambda: (rows := self.steps(operation)) and len(rows) == 2 and rows[1]['first_sent_ms'] and rows,
                          f'{operation} did not send its restart', 20, 0.05)
                 self.systemctl('gateway', 'stop', ENGINE_UNIT)
-                queued = self.helper('pending-order', self.node_id, operation, target, 'restart', self.PRESENT)
-                dropped = wait_for(lambda: self.helper('drop-receipt', self.node_id, operation, target, 'restart', self.PRESENT),
+                action = self.ACTIONS[fixture['runtime']][1]
+                queued = self.helper('pending-order', self.node_id, operation, target, 'restart', action)
+                dropped = wait_for(lambda: self.helper('drop-receipt', self.node_id, operation, target, 'restart', action),
                                    f'{operation} left no restart receipt to drop', 60)
                 require(not dropped.get('kept'), f'{operation}: the Node answered {dropped.get("status")} {dropped.get("code")}, not a success to drop')
                 replayed = self.admitted('POST', path + '/restart', {}, key)
@@ -143,13 +157,67 @@ class RestartLane(ProcessLane):
         done = [item['outcome']['status'] for item in summary['journal'] if item['operation'].endswith(':restart') and item['record'] == 'done']
         require(restart['sends'] >= 2 and len(done) == 1, f'{operation} did not replay one execution on a second send: {restart} {done}')
         # Exactly one restart: the run after the terminal receipt is the one the first send started, and the receipt names it.
-        require(after == executed and output['instance'] == after['run'], f'{name}: the run changed again on the resend: {executed} -> {after}')
+        require(after == executed and output['run'] == after['run'], f'{name}: the run changed again on the resend: {executed} -> {after}')
         seen = self.sibling(sibling) if sibling else None
         require(seen == watched, f'sibling {sibling} changed after the replay: {watched} -> {seen}')
         self.record(key, {'operation': summary, 'queued_signed_order': queued, 'dropped': dropped, 'probed_while_outstanding': probed,
                           'http_replay': {'id': replayed['id'], 'status': replayed['status']},
                           'public': {k: terminal.get(k) for k in ('status', 'error_code', 'result')}, 'run_before': before,
                           'run_after_first_send': executed, 'run_after_terminal': after, 'restart_output': output, 'sibling': seen,
+                          'request_through_terminal_ms': elapsed})
+        self.timings[key] = elapsed
+
+    def read_replay(self, name, sibling=None):
+        """process:restart with the read step's receipt dropped after the Node read run A, and a new run B started before the resend:
+        the read's `replay: first` order answers A again, so the restart finds B, answers `already` and restarts nothing, as
+        main's journaled process.read_instance did."""
+        fixture = self.processes[name]
+        path = f'processes/{fixture["id"]}'
+        target = f'{self.node_id}:process-{fixture["id"]}'
+        read, _ = self.ACTIONS[fixture['runtime']]
+        watched = self.sibling(sibling) if sibling else None
+        before = self.run_of(name)
+        require(self.running(name, before), f'{name}: the lost-read case needs a running Process: {before}')
+        self.set_capability(True)
+        key = f'lost-read-restart-{name}'
+        self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=STOP', EXECUTOR_UNIT)
+        try:
+            started = time.monotonic()
+            operation = int(self.admitted('POST', path + '/restart', {}, key)['id'])
+            wait_for(lambda: (rows := self.steps(operation)) and rows[0]['first_order_expires_ms'] and rows, f'{operation} did not send its read', 10, 0.1)
+            self.systemctl('gateway', 'stop', ENGINE_UNIT)
+            queued = self.helper('pending-order', self.node_id, operation, target, 'read', read)
+            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
+            dropped = wait_for(lambda: self.helper('drop-receipt', self.node_id, operation, target, 'read', read),
+                               f'{operation} left no read receipt to drop', 20)
+            require(not dropped.get('kept'), f'{operation}: the Node answered {dropped.get("status")} {dropped.get("code")}, not a success to drop')
+            # Run B: the Process restarts by itself between the read and the resend.
+            if fixture['runtime'] == 'docker':
+                self.guest(self.node, 'docker', 'container', 'restart', fixture['unit'])
+            else:
+                self.systemctl(self.node, 'restart', fixture['unit'])
+            replaced = wait_for(lambda: (run := self.run_of(name)) and self.running(name, run) and run['run'] != before['run'] and run,
+                                f'{name}: no new run B after the dropped read', 30)
+        finally:
+            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
+            self.systemctl('gateway', 'start', ENGINE_UNIT)
+        terminal = self.terminal(operation)
+        elapsed = round((time.monotonic() - started) * 1000)
+        summary = self.operation(operation, 'engine')
+        time.sleep(3)
+        after = self.run_of(name)
+        output = self.engine_steps(name, summary, restarted=('already',))
+        pinned = json.loads(self.db(f"SELECT output FROM operation_engine_steps WHERE operation_id={operation} AND name='read'")[0]['output'])
+        pinned_run = pinned['invocation_id'] if fixture['runtime'] == 'systemd' else f'{pinned["id"]}@{pinned["started_at"]}'
+        public = {k: terminal.get(k) for k in ('status', 'error_code', 'result')}
+        require(summary['steps'][0]['sends'] >= 2 and pinned_run == before['run'],
+                f'{name}: the resent read did not answer the first read A: {summary["steps"][0]} {pinned} {before}')
+        require(after == replaced and output['run'] == replaced['run'] and public['status'] == 'succeeded' and public['error_code'] is None,
+                f'{name}: the restart did not leave run B alone: {before} -> {replaced} -> {after} {output} {public}')
+        seen = self.sibling(sibling) if sibling else None
+        require(seen == watched, f'sibling {sibling} changed after the lost read: {watched} -> {seen}')
+        self.record(key, {'operation': summary, 'queued_signed_order': queued, 'dropped': dropped, 'public': public, 'pinned_read': pinned,
+                          'run_a': before, 'run_b': replaced, 'run_after_terminal': after, 'restart_output': output, 'sibling': seen,
                           'request_through_terminal_ms': elapsed})
         self.timings[key] = elapsed
 
@@ -169,15 +237,19 @@ class RestartLane(ProcessLane):
             operation = self.latest('process.restart', fixture['id'])
             terminal = self.terminal(operation, expect='failed')
             summary = self.operation(operation, 'engine')
-            half = {'node': self.run_of(name), 'row': self.process_row(fixture['id']),
+            state = self.db(f'SELECT state FROM operations WHERE id={operation}')[0]['state'] or '{}'
+            native = (json.loads(state) if isinstance(state, str) else state).get('native_failure')
+            half = {'node': self.run_of(name), 'row': self.process_row(fixture['id']), 'native_failure': native,
                     'operation_failed_step': self.db(f'SELECT failed_step FROM operations WHERE id={operation}')[0]['failed_step']}
             steps, failed = summary['steps'], summary
             self.record('retry-failed', {'cli_rc': answer['rc'], 'public': {k: terminal.get(k) for k in ('status', 'error_code')},
                                          'operation': summary, **half})
+            # The primitive's code stays on the step; the public answer is the one main's process.restart gave for a failed restart.
+            self.engine_steps(name, summary, status='failed')
             require(answer['rc'] != 0 and terminal['error_code'] == 'operation.native_failed'
-                    and [(step['name'], step['status']) for step in steps] == [('read', 'done'), ('restart', 'failed')]
-                    and steps[1]['error_code'] == 'process.apply_failed' and half['node']['ActiveState'] in ('failed', 'inactive')
-                    and half['row']['error_code'] == 'operation.native_failed' and half['operation_failed_step'] == 'Restart the Process',
+                    and steps[1]['error_code'] == 'unit.apply_failed' and half['node']['ActiveState'] in ('failed', 'inactive')
+                    and half['row']['error_code'] == 'operation.native_failed' and half['operation_failed_step'] == 'Restart the Process'
+                    and native == {'failed_step': 'Restart the Process', 'detail': 'process.restart process.apply_failed', 'stderr_recorded': False},
                     f'{name}: failed restart {steps} {half} {terminal.get("error_code")}')
         finally:
             self.guest(self.node, 'rm', '-f', directory + '/proof-fail.conf')
@@ -190,7 +262,7 @@ class RestartLane(ProcessLane):
         after = self.run_of(name)
         row = self.process_row(fixture['id'])
         output = self.engine_steps(name, summary)
-        require(answer['rc'] == 0 and again != operation and self.running(name, after) and after['run'] != before['run'] and output['instance'] == after['run']
+        require(answer['rc'] == 0 and again != operation and self.running(name, after) and after['run'] != before['run'] and output['run'] == after['run']
                 and (row['status'], row['desired_state'], row['failed_step'], row['error_code']) == ('active', 'running', None, None),
                 f'{name}: retry did not converge {after} {row}')
         self.record('retry', {'failed': operation, 'failed_operation': failed,

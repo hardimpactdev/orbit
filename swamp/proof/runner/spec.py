@@ -93,6 +93,7 @@ STEPS = {
     'process_restart': (('act',), {'name', 'via'}, {'sibling', 'on_demand', 'key'}),
     'restart_replay': (('act',), {'name'}, {'sibling'}),
     'restart_retry': (('act',), {'name'}, set()),
+    'restart_lost_read': (('act',), {'name'}, {'sibling'}),
     'restart_refused': (('act',), {'name'}, set()),
 }
 FILE_KEYS = {'command', 'chart', 'target', 'sources', 'baseline', 'vars', 'fixtures', 'uncovered', 'waits', 'cases', 'spread', 'parallel'}
