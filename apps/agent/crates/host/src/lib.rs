@@ -477,26 +477,27 @@ pub(crate) fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
-/// The optional inputs that this family's actions take, each under the wire name of the action that takes it: the executor's capability report
-/// (`features`) names those of the enabled actions, and the Gateway sends an input only to a Node that names it.
+/// The optional inputs that this family's actions take, each with its block of the capability report and the wire name of the action that takes
+/// it: the report (`features`) names those of the enabled actions, block by block, and the Gateway sends an input only to a
+/// Node that names it.
 #[must_use]
-pub fn features() -> &'static [(&'static str, &'static [&'static str])] {
+pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
         // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
-        ("posix.acl.ensure", &["posix.acl.tree"]),
+        (5, "posix.acl.ensure", &["posix.acl.tree"]),
         // `posix.acl.ensure` takes the tree options `mask`, `owner` and `walk` and answers the typed skip counts.
-        ("posix.acl.ensure", &["posix.acl.tree_options"]),
+        (5, "posix.acl.ensure", &["posix.acl.tree_options"]),
         // `posix.acl.ensure` takes `hard_links: change`: the tree walk changes a plain file of more than one name, as `setfacl -R`.
-        ("posix.acl.ensure", &["posix.acl.tree_hard_links"]),
+        (5, "posix.acl.ensure", &["posix.acl.tree_hard_links"]),
         // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
         // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
-        ("systemd.unit.ensure", &["systemd.unit.strict", "systemd.unit.strict_parity"]),
+        (5, "systemd.unit.ensure", &["systemd.unit.strict", "systemd.unit.strict_parity"]),
         // `systemd.unit.restart` takes `parity` and its fields `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms`: the
         // unit branch of `process.restart`, once per order with its journaled note.
-        ("systemd.unit.restart", &["systemd.unit.restart_parity"]),
+        (5, "systemd.unit.restart", &["systemd.unit.restart_parity"]),
         // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
-        ("systemd.unit.read", &["systemd.unit.read_replay"]),
+        (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
-        ("file.read", &["file.read_content"]),
+        (5, "file.read", &["file.read_content"]),
     ]
 }

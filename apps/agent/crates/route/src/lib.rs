@@ -169,12 +169,13 @@ pub(crate) fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
-/// The optional inputs that this family's actions take, each under the wire name of the action that takes it: the executor's capability report
-/// (`features`) names those of the enabled actions, and the Gateway sends an input only to a Node that names it.
+/// The optional inputs that this family's actions take, each with its block of the capability report and the wire name of the action that takes
+/// it: the report (`features`) names those of the enabled actions, block by block, and the Gateway sends an input only to a
+/// Node that names it.
 #[must_use]
-pub fn features() -> &'static [(&'static str, &'static [&'static str])] {
+pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
         // `tls.ensure_csr` takes its folder's owner and modes and the request's subject from the Gateway (ADR 0271 N3).
-        ("tls.ensure_csr", &["tls.csr_input"]),
+        (3, "tls.ensure_csr", &["tls.csr_input"]),
     ]
 }

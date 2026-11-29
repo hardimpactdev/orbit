@@ -229,7 +229,7 @@ On the bus, the executor reports `{actions, node_targets, features, version, clo
 
 ### Features
 
-A feature names an optional input that an action takes. An older executor refuses an input it does not know, so the Gateway sends one only to a Node that reports its feature. Each family's crate registers its features in one function, which the report gathers in a fixed order. Each family's section lists them in its own table: [power](#features-of-the-power-family), [route](#features-of-the-route-family), [firewall](#features-of-the-firewall-family), [host](#features-of-the-host-family), [git](#features-of-the-git-family), [incus](#features-of-the-incus-family), [docker](#features-of-the-docker-family) and [instance](#features-of-the-instance-family).
+A feature names an optional input that an action takes. An older executor refuses an input it does not know, so the Gateway sends one only to a Node that reports its feature. Each family's crate registers its features in one function, each under its block of the report; the report gathers them block by block, so its order stays fixed (`FEATURES` in `apps/agent/crates/executor/src/bus.rs`). Each family's section lists them in its own table: [proof](#features-of-the-proof-family), [dns](#features-of-the-dns-family), [power](#features-of-the-power-family), [route](#features-of-the-route-family), [firewall](#features-of-the-firewall-family), [host](#features-of-the-host-family), [git](#features-of-the-git-family), [incus](#features-of-the-incus-family), [docker](#features-of-the-docker-family), [instance](#features-of-the-instance-family) and [process](#features-of-the-process-family).
 
 A new feature is one line in its family's function, one line in its family's test in `apps/agent/crates/executor/src/bus.rs`, and one row in its family's table, so two pull requests that add features to different families touch no shared line.
 
@@ -246,6 +246,28 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
 
 The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action: a Route's files and a VPN Node's private DNS records and catalog are placed by the host family's primitives, which the Gateway composes. `route.publish_site`, `route.withdraw_site` and `dns.publish_records` were deleted; an Operation bound before that release fails a step that still names one with its chart step's code (`Engine::retire`).
+
+### The proof family
+
+The `proof` family holds `proof.noop` ([The proof Operation](#the-proof-operation)).
+
+#### Features of the proof family
+
+An executor with the `proof` family reports no feature ([Features](#features)). A feature it gains is one row of this table.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
+
+### The dns family
+
+The `dns` family holds no action: a VPN Node's private DNS records are placed by the host family's primitives ([Action primitives](#action-primitives)).
+
+#### Features of the dns family
+
+An executor with the `dns` family reports no feature ([Features](#features)). A feature it gains is one row of this table.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
 
 ### The power family
 
@@ -1100,7 +1122,7 @@ An executor reports the git actions from agent 0.41.0; the Gateway enables the f
 
 #### Features of the git family
 
-An executor with the `git` family reports these features (the git crate's `worktree_features` and `history_features`; [Features](#features)). One row per feature, in the report's order.
+An executor with the `git` family reports these features (`orbit_executor_git::features`; [Features](#features)). One row per feature, in the report's order: the work tree read's features come before the docker family's, and the history read's and the fetch's after them.
 
 | Feature | Action | Input it admits |
 | --- | --- | --- |
@@ -1429,13 +1451,20 @@ An executor with the `instance` family reports these features (`orbit_executor_i
 | Feature | Action | Input it admits |
 | --- | --- | --- |
 | `instance.t3_pairing` | `instance.t3` | The reserved clone's pairing link in the `t3` step ([Conn](/reference/conn)) |
-| `instance.fetch_seed` | `instance.t3` | The seed fetch of a copy sync ([Gateway engine](/reference/gateway-engine)) |
+| `instance.fetch_seed` | `instance.fetch_branch` | `seed`: the branch fetch of a copy sync from its seed ([Gateway engine](/reference/gateway-engine)) |
 
 ### The process family
 
 The `process` family holds no action. Its four actions, `process.ensure_state`, `process.read_instance`, `process.restart` and `schedule.ensure_timer`, predated the catalogue and are deleted (ADR 0271 row 5). A unit's start and stop and the Node timer of [`schedule.enable`](/reference/gateway-engine#scheduleenable) compose the strict `systemd.unit.ensure`, and a container's start and stop the parity `docker.container.ensure`. A [restart](/reference/gateway-engine#processrestart) composes `systemd.unit.read` and the parity `systemd.unit.restart` for a unit, and `docker.container.read` and the parity `docker.container.restart` for a container. A step an Operation bound to a deleted action fails at `Engine::retire` with a code that action gave, so its public failure reads as before.
 
 App-dev still enables the family (`NodeExecutorInput::RoleFamilies`), as vpn enables `dns`, so every executor keeps the name: one that did not would refuse to start on an enabled file that names it. The Gateway release that stops sending the four actions goes first; the agent pin that deletes them follows it.
+
+#### Features of the process family
+
+An executor with the `process` family reports no feature ([Features](#features)). A feature it gains is one row of this table.
+
+| Feature | Action | Input it admits |
+| --- | --- | --- |
 
 ### Signed reads
 

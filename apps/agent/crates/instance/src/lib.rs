@@ -821,11 +821,14 @@ impl<S: System> Incus<'_, S> {
     }
 }
 
-/// The optional inputs that this family's actions take, each under the wire name of the action that takes it: the executor's capability report
-/// (`features`) names those of the enabled actions, and the Gateway sends an input only to a Node that names it.
+/// The optional inputs that this family's actions take, each with its block of the capability report and the wire name of the action that takes
+/// it: the report (`features`) names those of the enabled actions, block by block, and the Gateway sends an input only to a
+/// Node that names it.
 #[must_use]
-pub fn features() -> &'static [(&'static str, &'static [&'static str])] {
+pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
     &[
-        ("instance.t3", &["instance.t3_pairing", "instance.fetch_seed"]),
+        // `instance.t3` takes the reserved clone's pairing link; `instance.fetch_branch` takes its `seed`.
+        (1, "instance.t3", &["instance.t3_pairing"]),
+        (1, "instance.fetch_branch", &["instance.fetch_seed"]),
     ]
 }

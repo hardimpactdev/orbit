@@ -219,21 +219,20 @@ fn clock_synchronized() -> Option<bool> {
     Some(state != libc::TIME_ERROR && timex.status & libc::STA_UNSYNC == 0)
 }
 
-/// One family's optional inputs, each under the wire name of the action that takes it.
-type Features = fn() -> &'static [(&'static str, &'static [&'static str])];
+/// One family's optional inputs, each with its block of the report and the wire name of the action that takes it.
+type Features = fn() -> &'static [(u8, &'static str, &'static [&'static str])];
 
-/// Each family's optional inputs, which its own crate registers, in the report's order. Git registers two blocks with
-/// docker's between them, so the report stays byte-identical to the one that listed them inline; a later version-bumped
-/// change may merge the git blocks.
-const FEATURES: [Features; 9] = [
+/// Each family's optional inputs, which its own crate registers. The report lists them block by block, in the order the
+/// report has always had: 1 instance, 2 power, 3 route, 4 firewall, 5 host, 6 the git work tree read, 7 docker, 8 the git
+/// history read and fetch, 9 incus. Within a block, a family's own order holds.
+const FEATURES: [Features; 8] = [
     orbit_executor_instance::features,
     orbit_executor_power::features,
     orbit_executor_route::features,
     orbit_executor_firewall::features,
     orbit_executor_host::features,
-    orbit_executor_git::worktree_features,
+    orbit_executor_git::features,
     orbit_executor_docker::features,
-    orbit_executor_git::history_features,
     orbit_executor_incus::features,
 ];
 
@@ -256,12 +255,14 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
         .map(orbit_executor_core::action::Action::name)
         .collect();
     // An older executor refuses an input it does not know, so the Gateway sends one only to a Node that names it here.
-    let features: Vec<&str> = FEATURES
+    let mut enabled: Vec<&(u8, &str, &[&str])> = FEATURES
         .iter()
         .flat_map(|family| family())
-        .filter(|(action, _)| action.parse().is_ok_and(|action| settings.enabled.allows(action)))
-        .flat_map(|(_, features)| features.iter().copied())
+        .filter(|(_, action, _)| action.parse().is_ok_and(|action| settings.enabled.allows(action)))
         .collect();
+    // A stable sort: each block keeps its family's order.
+    enabled.sort_by_key(|(block, _, _)| *block);
+    let features: Vec<&str> = enabled.iter().flat_map(|(_, _, features)| features.iter().copied()).collect();
     serde_json::json!({
         "actions": actions,
         "node_targets": node_targets,
@@ -536,7 +537,7 @@ mod tests {
 
     #[test]
     fn every_registered_feature_is_under_an_action_of_the_executor() {
-        for (action, features) in FEATURES.iter().flat_map(|family| family()) {
+        for (_, action, features) in FEATURES.iter().flat_map(|family| family()) {
             assert!(action.parse::<orbit_executor_core::action::Action>().is_ok(), "{action} is no action; its features {features:?} would never be reported");
         }
     }
@@ -686,11 +687,59 @@ mod tests {
     /// The family's own report names each feature; a report of every other family names none of them.
     fn family_reports(family: &str, features: &[&str]) {
         let on = report(family);
+        if features.is_empty() {
+            assert_eq!(on["features"], serde_json::json!([]), "{family} reports no feature");
+        }
         let off = report(&FAMILIES.iter().filter(|other| **other != family).copied().collect::<Vec<_>>().join("\n"));
         for feature in features {
             assert!(names(&on, "features", feature), "{family} reports {feature}");
             assert!(!names(&off, "features", feature), "only {family} reports {feature}");
         }
+    }
+
+    /// Whether `serde_json` keeps a map's insertion order (its `preserve_order` feature, which a build with the observer turns on)
+    /// or sorts its keys.
+    fn preserve_order() -> bool {
+        serde_json::json!({"b": 1, "a": 2}).to_string().starts_with("{\"b\"")
+    }
+
+    /// The capability report of no family, of each family alone, and of every family at once, one per line as `<families>\t<report>`,
+    /// with `version` and `clock_synchronized` set to fixed values so the text depends on the features alone.
+    fn capability_fixture() -> String {
+        use std::fmt::Write as _;
+
+        let mut sets = vec![String::new()];
+        sets.extend(FAMILIES.iter().map(|family| (*family).to_string()));
+        sets.push(FAMILIES.join("\n"));
+        let mut text = String::new();
+        for families in &sets {
+            let mut report = report(families);
+            report["version"] = serde_json::json!("<version>");
+            report["clock_synchronized"] = serde_json::json!(null);
+            writeln!(text, "{}\t{report}", families.replace('\n', "+")).expect("a String takes any text");
+        }
+        text
+    }
+
+    /// The report, byte for byte, as main d50bc693d3 wrote it in each serde mode. To regenerate both fixtures on a base commit
+    /// that has this test, from `apps/agent`: `cargo test --locked -p orbit-executor --lib write_the_capability_fixtures -- --ignored`
+    /// (sorted keys), then `cargo test --locked -p orbit-executor -p orbit-agent --lib write_the_capability_fixtures -- --ignored`
+    /// (`preserve_order`). Regenerate them on main, never on a branch: the fixture is what main reports.
+    #[test]
+    fn the_capability_report_is_byte_identical_to_mains_fixture() {
+        let expected = if preserve_order() {
+            include_str!("../tests/fixtures/capability-report-preserve-order.txt")
+        } else {
+            include_str!("../tests/fixtures/capability-report-sorted.txt")
+        };
+        assert_eq!(capability_fixture(), expected, "the capability report differs from main's");
+    }
+
+    #[test]
+    #[ignore = "writes the fixture of this commit's report; run it on main only"]
+    fn write_the_capability_fixtures() {
+        let name = if preserve_order() { "capability-report-preserve-order.txt" } else { "capability-report-sorted.txt" };
+        std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name), capability_fixture()).expect("fixture written");
     }
 
     #[test]
@@ -780,22 +829,25 @@ mod tests {
     }
 
     #[test]
-    fn the_proof_dns_and_process_families_report_no_feature() {
-        for family in ["proof", "dns", "process"] {
-            assert_eq!(report(family)["features"], serde_json::json!([]), "{family}");
-        }
+    fn the_proof_family_reports_no_feature() {
+        family_reports("proof", &[]);
     }
 
     #[test]
-    fn capability_report_lists_club_key_as_a_node_target_action() {
-        let report = report("instance");
-        assert!(names(&report, "node_targets", "instance.club_key"));
-        assert!(!names(&report, "node_targets", "instance.checkout"));
+    fn the_dns_family_reports_no_feature() {
+        family_reports("dns", &[]);
+    }
+
+    #[test]
+    fn the_process_family_reports_no_feature() {
+        family_reports("process", &[]);
     }
 
     #[test]
     fn capability_report_lists_the_ufw_rule_list_with_the_firewall_family() {
-        assert_eq!(report("firewall")["actions"], serde_json::json!(["ufw.ensure_rule", "ufw.rule.list"]));
+        let firewall = report("firewall");
+        assert!(names(&firewall, "actions", "ufw.ensure_rule"));
+        assert!(names(&firewall, "actions", "ufw.rule.list"));
         assert_eq!(report("host")["actions"].as_array().expect("actions").iter().filter(|action| action.as_str().is_some_and(|name| name.starts_with("ufw."))).count(), 0);
     }
 
