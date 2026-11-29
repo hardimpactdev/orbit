@@ -76,13 +76,14 @@ final readonly class TaskSyncProjection implements DirectOperationProjection, Di
             // A cancel before any step failed: the Swamp result of a cancelled run, with no field and no error.
             return $this->apply($operation, [...$run->times(), 'status' => 'cancelled']);
         }
-        $code = in_array($step->error_code, self::RefusalCodes, true) ? $step->error_code : 'tasks.sync_failed';
+        $refusal = TaskSyncEngineFlow::errorCode($step->name, $step->error_code);
+        $code = in_array($refusal, self::RefusalCodes, true) ? $refusal : 'tasks.sync_failed';
         $failed = TaskSyncEngineFlow::label($step->name);
         $result = ['error_code' => $code, 'failed_step' => $failed];
         $detail = $step->error_detail;
 
         return app(DirectOperation::class)->project($operation, [...$run->times(), 'status' => 'failed', 'error_code' => $code, 'result' => $result,
-            'failure' => ['failed_step' => $failed, 'detail' => $detail ?? 'The Node refused or could not complete the signed '.$step->name.' step ('.$step->error_code.').',
+            'failure' => ['failed_step' => $failed, 'detail' => $detail ?? 'The Node refused or could not complete the signed '.$step->name.' step ('.$refusal.').',
                 'stderr_recorded' => $detail !== null]], $result);
     }
 

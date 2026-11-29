@@ -62,7 +62,7 @@ final readonly class Engine
      */
     private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
         InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed'],
-        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions];
+        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions];
 
     /**
      * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
@@ -78,7 +78,9 @@ final readonly class Engine
         'file.ensure' => 'applied', 'dotenv.ensure' => 'applied', 'posix.acl.ensure' => 'output', 'ca.trust.ensure' => 'applied',
         'systemd.unit.ensure' => 'applied', 'docker.container.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output',
         // The Incus instance read (ADR 0271 N3) answers the instance or `absent` as output.
-        'incus.instance.read' => 'output'];
+        'incus.instance.read' => 'output',
+        // The git family (ADR 0271 N3) answers its JSON as output.
+        'git.bundle.ensure' => 'output', 'git.fetch' => 'output', 'git.history.read' => 'output', 'git.ref.ensure' => 'output', 'git.worktree.read' => 'output'];
 
     public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations) {}
 
