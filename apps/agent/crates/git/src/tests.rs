@@ -5345,3 +5345,85 @@ fn with_at_counts_only_reads_the_configuration_first_and_lists_no_branch() {
         "renames is honoured"
     );
 }
+
+#[test]
+fn counts_only_counts_a_work_tree_only_rename_and_copy_as_the_renames_option_does_not_as_main_sync()
+{
+    type Setup = fn(&Path);
+    // Each case with `renames` on and off: the count of `counts_only`, which is the full read's, then main's tasks.sync count.
+    // Main's counter skips a source only after a leading `R` or `C`, so it counts the source of ` R` and ` C` as an entry: the
+    // known difference of #4312 (ORB-6470), which this read does not copy.
+    /// `counts_only` with `renames`, without it, and main's count.
+    type Counts = (u32, u32, u32);
+    let cases: [(&str, Setup, &[u8], Counts); 2] = [
+        (
+            "a rename only in the work tree",
+            |tree| {
+                std::fs::rename(tree.join("a.txt"), tree.join("b.txt")).expect("move");
+                git(tree, &["add", "-N", "b.txt"]);
+            },
+            b" R b.txt\0a.txt\0",
+            (1, 2, 2),
+        ),
+        (
+            "a copy only in the work tree",
+            |tree| {
+                git(tree, &["config", "status.renames", "copies"]);
+                std::fs::copy(tree.join("a.txt"), tree.join("c.txt")).expect("copy");
+                std::fs::write(tree.join("a.txt"), "two\nmore\n").expect("change");
+                git(tree, &["add", "-N", "c.txt"]);
+            },
+            b" M a.txt\0 C c.txt\0a.txt\0",
+            (2, 2, 3),
+        ),
+    ];
+    for (case, setup, porcelain, (with, without, main)) in cases {
+        let s = scratch();
+        let (tree, _, _) = work(&s);
+        setup(&tree);
+        assert_eq!(
+            git_raw(&tree, &["status", "--porcelain=v1", "-z"]),
+            porcelain,
+            "{case}"
+        );
+        for (renames, expected) in [(true, with), (false, without)] {
+            let read = counted_json(&s, &tree, Some(renames));
+            assert_eq!(
+                read["modified"],
+                json!(expected),
+                "{case}, renames {renames}"
+            );
+            assert_eq!(
+                read["modified"],
+                read_json(&s, &tree, Some(renames))["modified"]["count"],
+                "{case}, renames {renames}: the full read's count"
+            );
+            assert_eq!(read["untracked"], json!(0), "{case}, renames {renames}");
+        }
+        assert_eq!(v1_counts(&tree).0, main, "{case}: main's tasks.sync count");
+    }
+}
+
+#[test]
+fn counts_only_gives_the_branch_raw_where_main_trims_unicode_white_space() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    let raw = "\u{2003}task-6485\u{a0}";
+    git(&tree, &["checkout", "--quiet", "-b", raw]);
+    let read = counted_json(&s, &tree, Some(true));
+    // Only Git's line terminator is dropped, and the exact, untrimmed ref is the one that exists.
+    assert_eq!(read["branch"], json!(raw));
+    assert_eq!(read["branch_exists"], json!(true));
+    assert_eq!(read["head"], json!(second));
+    assert_eq!(
+        git_raw(
+            &tree,
+            &["show-ref", "--verify", "--hash", "refs/heads/task-6485"]
+        ),
+        b"",
+        "no trimmed branch exists"
+    );
+    // Main's `Copy::text` trims Unicode white space, so its comparison sees the task branch itself.
+    assert_eq!(main_sync(&tree)["branch"], json!("task-6485"));
+    assert_eq!(read["branch"].as_str().map(str::trim), Some("task-6485"));
+}

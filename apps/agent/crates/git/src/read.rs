@@ -96,9 +96,10 @@ pub enum Worktree {
         /// The commit `HEAD` names, `None` before the first commit.
         head: Option<String>,
         /// The branch `HEAD` names, as `symbolic-ref --short` abbreviates it: `heads/<name>` where another ref, such as a
-        /// tag, holds the short name. `None` when `HEAD` is detached.
+        /// tag, holds the short name. Only Git's line terminator is dropped, so white space in the name stays. `None` when
+        /// `HEAD` is detached.
         branch: Option<String>,
-        /// Whether the exact ref `HEAD` names exists under `refs/heads/`; `false` when `HEAD` is detached or unborn.
+        /// Whether the exact, untrimmed ref `HEAD` names exists under `refs/heads/`; `false` when `HEAD` is detached or unborn.
         branch_exists: bool,
         /// The work tree's top folder as `rev-parse --show-toplevel` prints it.
         toplevel: String,
