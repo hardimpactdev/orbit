@@ -817,3 +817,332 @@ fn an_answer_in_fragments_cannot_stretch_the_deadline() {
     assert_eq!(codes(acl_ensure(&input)), Err("incus.operation_timeout"));
     assert!(started.elapsed() < Duration::from_millis(1500), "one wall-clock deadline: {:?}", started.elapsed());
 }
+
+/// A fake `zfs`: the datasets the pool lists, the names held outside that listing, the names whose write fails, and every
+/// call it saw.
+#[derive(Default)]
+struct FakeZfs {
+    listed: Vec<&'static str>,
+    held: Vec<&'static str>,
+    failing: Vec<&'static str>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl crate::zfs::Zfs for FakeZfs {
+    fn run(&self, _seconds: u64, args: &[&str]) -> Result<String, String> {
+        self.calls.lock().expect("the calls").push(args.join(" "));
+        match args {
+            ["list", "-H", "-o", "name", "-t", "all", "-r", _] => Ok(self.listed.join("\n")),
+            ["list", "-H", "-o", "name", "-t", "all", name] => {
+                if self.held.contains(name) { Ok(format!("{name}\n")) } else { Err("dataset does not exist".to_owned()) }
+            }
+            ["create", "-o", "mountpoint=legacy", "-o", "canmount=noauto", name] | ["snapshot", name] => {
+                if self.failing.contains(name) { Err("cannot create".to_owned()) } else { Ok(String::new()) }
+            }
+            other => Err(format!("an unexpected call {other:?}")),
+        }
+    }
+}
+
+impl FakeZfs {
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("the calls").clone()
+    }
+
+    fn writes(&self) -> Vec<String> {
+        self.calls().into_iter().filter(|call| !call.starts_with("list ")).collect()
+    }
+}
+
+/// A `zfs` whose name is free when first checked and held once the create has failed: another writer made it meanwhile.
+struct Racing(FakeZfs, Mutex<bool>);
+
+impl crate::zfs::Zfs for Racing {
+    fn run(&self, seconds: u64, args: &[&str]) -> Result<String, String> {
+        if args.first() == Some(&"create") {
+            *self.1.lock().expect("the flag") = true;
+        }
+        if args.len() == 7 && !*self.1.lock().expect("the flag") {
+            return Err("dataset does not exist".to_owned());
+        }
+        self.0.run(seconds, args)
+    }
+}
+
+const NONE: Vec<String> = Vec::new();
+
+/// Incus refusing a delete, as it does when a dataset went outside its view.
+fn refused() -> Reply {
+    Reply::Json(400, json!({"type": "error", "error_code": 400, "error": "Failed deleting: dataset does not exist"}))
+}
+
+fn zfs_pool(driver: &str) -> Reply {
+    ok(json!({"name": "pool1", "driver": driver, "config": {"zfs.pool_name": "tank/incus"}}))
+}
+
+fn stopped_container() -> Reply {
+    ok(json!({"name": "c1", "type": "container", "status": "Stopped", "config": {},
+        "expanded_devices": {"root": {"type": "disk", "path": "/", "pool": "pool1"}, "eth0": {"type": "nic"}}}))
+}
+
+fn removal(fake: &Fake, extra: &Value) -> Value {
+    let mut input = json!({"socket": fake.socket(), "project": "p1", "name": "c1", "state": "absent", "timeout_seconds": 5});
+    for (key, value) in extra.as_object().expect("an object") {
+        input[key] = value.clone();
+    }
+    input
+}
+
+fn instance_writes(fake: &Fake) -> Vec<String> {
+    writes(fake)
+}
+
+/// The replies up to the refused delete and the read that finds the container still there.
+fn refused_container() -> Vec<Reply> {
+    vec![stopped_container(), stopped_container(), refused(), stopped_container()]
+}
+
+#[test]
+fn instance_absent_repair_gives_back_the_missing_datasets_empty_then_deletes_again() {
+    let snapshots = ok(json!(["/1.0/instances/c1/snapshots/seed-ab12?project=p1", "/1.0/instances/c1/snapshots/snap1?project=p1"]));
+    let replies = refused_container().into_iter().chain([snapshots, zfs_pool("zfs"), queued(), finished(200), missing()]).collect();
+    let fake = Fake::new(replies);
+    // The container's dataset is gone from the pool, with its first snapshot; the second snapshot is there.
+    let zfs = FakeZfs { listed: vec!["tank/incus", "tank/incus/containers", "tank/incus/containers/p1_c1@snapshot-snap1"], ..FakeZfs::default() };
+    let input = removal(&fake, &json!({"repair_datasets": true, "pool": "pool1"}));
+    assert_eq!(codes(crate::instance::instance_ensure_with(&input, &zfs)), Ok(3));
+    assert_eq!(
+        zfs.writes(),
+        ["create -o mountpoint=legacy -o canmount=noauto tank/incus/containers/p1_c1", "snapshot tank/incus/containers/p1_c1@snapshot-seed-ab12"]
+    );
+    assert!(zfs.calls().iter().all(|call| !call.contains("destroy")));
+    assert_eq!(instance_writes(&fake), ["DELETE /1.0/instances/c1?project=p1", "DELETE /1.0/instances/c1?project=p1"]);
+    assert_eq!(fake.seen()[4].path, "/1.0/instances/c1/snapshots?project=p1");
+    assert_eq!(fake.seen()[5].path, "/1.0/storage-pools/pool1");
+}
+
+#[test]
+fn instance_absent_repair_names_a_default_project_dataset_without_a_prefix() {
+    let replies = refused_container().into_iter().chain([ok(json!([])), zfs_pool("zfs"), ok(json!({})), missing()]).collect();
+    let fake = Fake::new(replies);
+    let zfs = FakeZfs { listed: vec!["tank/incus"], ..FakeZfs::default() };
+    let mut input = removal(&fake, &json!({"repair_datasets": true, "pool": "pool1"}));
+    input["project"] = json!("default");
+    assert_eq!(codes(crate::instance::instance_ensure_with(&input, &zfs)), Ok(2));
+    assert_eq!(zfs.writes(), ["create -o mountpoint=legacy -o canmount=noauto tank/incus/containers/c1"]);
+}
+
+#[test]
+fn instance_absent_repair_refuses_a_name_another_dataset_holds_before_any_write() {
+    let replies = refused_container().into_iter().chain([ok(json!([])), zfs_pool("zfs")]).collect();
+    let fake = Fake::new(replies);
+    let zfs = FakeZfs { listed: vec!["tank/incus"], held: vec!["tank/incus/containers/p1_c1"], ..FakeZfs::default() };
+    let input = removal(&fake, &json!({"repair_datasets": true, "pool": "pool1"}));
+    assert_eq!(codes(crate::instance::instance_ensure_with(&input, &zfs)), Err("incus.dataset_taken"));
+    assert_eq!(zfs.writes(), NONE);
+    assert_eq!(instance_writes(&fake), ["DELETE /1.0/instances/c1?project=p1"]);
+
+    // A write that fails because another writer made the name meanwhile is taken too; any other failure is the repair's.
+    for (held, code) in [(vec!["tank/incus/containers/p1_c1"], "incus.dataset_taken"), (vec![], "incus.dataset_repair_failed")] {
+        let replies = refused_container().into_iter().chain([ok(json!([])), zfs_pool("zfs")]).collect();
+        let fake = Fake::new(replies);
+        let zfs = Racing(FakeZfs { listed: vec!["tank/incus"], held: held.clone(), failing: vec!["tank/incus/containers/p1_c1"], ..FakeZfs::default() }, Mutex::new(false));
+        let input = removal(&fake, &json!({"repair_datasets": true, "pool": "pool1"}));
+        assert_eq!(codes(crate::instance::instance_ensure_with(&input, &zfs)), Err(code), "{held:?}");
+    }
+}
+
+#[test]
+fn instance_absent_repair_leaves_the_refusal_where_there_is_nothing_to_repair() {
+    // Not a ZFS pool: no zfs call, and the refused delete answers as without the option.
+    let fake = Fake::new(refused_container().into_iter().chain([ok(json!([])), zfs_pool("btrfs")]).collect());
+    let zfs = FakeZfs::default();
+    let input = removal(&fake, &json!({"repair_datasets": true, "pool": "pool1"}));
+    assert_eq!(codes(crate::instance::instance_ensure_with(&input, &zfs)), Err("incus.api_failed"));
+    assert_eq!(zfs.calls(), NONE);
+
+    // Every dataset is there: nothing is made and the delete is not sent again.
+    let fake = Fake::new(refused_container().into_iter().chain([ok(json!([])), zfs_pool("zfs")]).collect());
+    let zfs = FakeZfs { listed: vec!["tank/incus/containers/p1_c1"], ..FakeZfs::default() };
+    let input = removal(&fake, &json!({"repair_datasets": true, "pool": "pool1"}));
+    assert_eq!(codes(crate::instance::instance_ensure_with(&input, &zfs)), Err("incus.api_failed"));
+    assert_eq!(zfs.writes(), NONE);
+    assert_eq!(instance_writes(&fake), ["DELETE /1.0/instances/c1?project=p1"]);
+
+    // The root disk on another pool: the order's pool does not hold its dataset.
+    let fake = Fake::new(refused_container());
+    let zfs = FakeZfs::default();
+    let input = removal(&fake, &json!({"repair_datasets": true, "pool": "pool2"}));
+    assert_eq!(codes(crate::instance::instance_ensure_with(&input, &zfs)), Err("incus.api_failed"));
+    assert_eq!(zfs.calls(), NONE);
+}
+
+#[test]
+fn instance_absent_without_repair_answers_a_refused_delete_unchanged() {
+    let fake = Fake::new(vec![stopped_container(), stopped_container(), refused()]);
+    let zfs = FakeZfs::default();
+    assert_eq!(codes(crate::instance::instance_ensure_with(&removal(&fake, &json!({})), &zfs)), Err("incus.api_failed"));
+    assert_eq!(fake.seen().len(), 3);
+    assert_eq!(zfs.calls(), NONE);
+}
+
+#[test]
+fn instance_repair_input_needs_absent_and_a_pool() {
+    for extra in [json!({"repair_datasets": true}), json!({"pool": "pool1"}), json!({"repair_datasets": true, "pool": "a/b"})] {
+        let fake = Fake::new(vec![]);
+        assert_eq!(codes(instance_ensure(&removal(&fake, &extra))), Err("incus.input_invalid"), "{extra}");
+    }
+    let fake = Fake::new(vec![]);
+    let mut stopped = removal(&fake, &json!({"repair_datasets": true, "pool": "pool1"}));
+    stopped["state"] = json!("stopped");
+    assert_eq!(codes(instance_ensure(&stopped)), Err("incus.input_invalid"));
+    assert!(fake.seen().is_empty());
+}
+
+fn custom_volume() -> Reply {
+    let mut volume = stored_volume("p1/pool1/v1/s1", json!([]));
+    volume["content_type"] = json!("filesystem");
+    ok(volume)
+}
+
+#[test]
+fn volume_absent_with_snapshots_deletes_the_volume_with_them() {
+    let fake = Fake::new(vec![project("true"), custom_volume(), queued(), finished(200), missing()]);
+    let mut input = volume(&fake, "absent");
+    input["with_snapshots"] = json!(true);
+    assert_eq!(codes(volume_ensure(&input)), Ok(1));
+    // No snapshot or backup list: Incus's DELETE takes them with the volume.
+    assert_eq!(writes(&fake), ["DELETE /1.0/storage-pools/pool1/volumes/custom/v2?project=p1"]);
+    assert_eq!(fake.seen().len(), 5);
+
+    // It still refuses a volume in use.
+    let fake = Fake::new(vec![project("true"), ok(stored_volume("p1/pool1/v1/s1", json!(["/1.0/instances/c1?project=p1"])))]);
+    let mut input = volume(&fake, "absent");
+    input["with_snapshots"] = json!(true);
+    assert_eq!(codes(volume_ensure(&input)), Err("incus.volume_in_use"));
+}
+
+#[test]
+fn volume_absent_repair_gives_back_the_datasets_deletes_each_snapshot_then_the_volume() {
+    let base = "/1.0/storage-pools/pool1/volumes/custom/v2/snapshots";
+    let fake = Fake::new(vec![
+        project("true"),
+        custom_volume(),
+        refused(),
+        custom_volume(),
+        ok(json!([format!("{base}/seed-ab12?project=p1"), format!("{base}/seed-cd34?project=p1")])),
+        zfs_pool("zfs"),
+        ok(json!({})),
+        ok(json!({})),
+        ok(json!({})),
+        missing(),
+    ]);
+    let zfs = FakeZfs { listed: vec!["tank/incus/custom/p1_v2", "tank/incus/custom/p1_v2@snapshot-seed-cd34"], ..FakeZfs::default() };
+    let mut input = volume(&fake, "absent");
+    input["with_snapshots"] = json!(true);
+    input["repair_datasets"] = json!(true);
+    assert_eq!(codes(crate::volume::volume_ensure_with(&input, &zfs)), Ok(4));
+    assert_eq!(zfs.writes(), ["snapshot tank/incus/custom/p1_v2@snapshot-seed-ab12"]);
+    assert_eq!(
+        writes(&fake),
+        [
+            "DELETE /1.0/storage-pools/pool1/volumes/custom/v2?project=p1".to_owned(),
+            format!("DELETE {base}/seed-ab12?project=p1"),
+            format!("DELETE {base}/seed-cd34?project=p1"),
+            "DELETE /1.0/storage-pools/pool1/volumes/custom/v2?project=p1".to_owned(),
+        ]
+    );
+
+    // A taken name refuses before any write, and nothing more is deleted.
+    let fake = Fake::new(vec![project("true"), custom_volume(), refused(), custom_volume(), ok(json!([])), zfs_pool("zfs")]);
+    let zfs = FakeZfs { held: vec!["tank/incus/custom/p1_v2"], ..FakeZfs::default() };
+    let mut input = volume(&fake, "absent");
+    input["with_snapshots"] = json!(true);
+    input["repair_datasets"] = json!(true);
+    assert_eq!(codes(crate::volume::volume_ensure_with(&input, &zfs)), Err("incus.dataset_taken"));
+    assert_eq!(zfs.writes(), NONE);
+    assert_eq!(writes(&fake), ["DELETE /1.0/storage-pools/pool1/volumes/custom/v2?project=p1"]);
+}
+
+#[test]
+fn volume_absent_without_the_options_answers_unchanged_and_present_refuses_them() {
+    // A refused delete without repair: the Incus refusal, and nothing more.
+    let fake = Fake::new(vec![project("true"), custom_volume(), ok(json!([])), ok(json!([])), refused()]);
+    let zfs = FakeZfs::default();
+    assert_eq!(codes(crate::volume::volume_ensure_with(&volume(&fake, "absent"), &zfs)), Err("incus.api_failed"));
+    assert_eq!(fake.seen().len(), 5);
+    assert_eq!(zfs.calls(), NONE);
+    // A volume with snapshots still refuses without with_snapshots, repair or not.
+    let fake = Fake::new(vec![project("true"), custom_volume(), ok(json!(["/1.0/storage-pools/pool1/volumes/custom/v2/snapshots/s1?project=p1"]))]);
+    let mut input = volume(&fake, "absent");
+    input["repair_datasets"] = json!(true);
+    assert_eq!(codes(volume_ensure(&input)), Err("incus.volume_has_snapshots"));
+    assert_eq!(writes(&fake), NONE);
+
+    for option in ["with_snapshots", "repair_datasets"] {
+        let fake = Fake::new(vec![]);
+        let mut input = volume(&fake, "present");
+        input[option] = json!(true);
+        assert_eq!(codes(volume_ensure(&input)), Err("incus.input_invalid"), "{option}");
+        assert!(fake.seen().is_empty());
+    }
+}
+
+fn listing(fake: &Fake, prefix: Option<&str>) -> Value {
+    let mut input = json!({"socket": fake.socket(), "project": "p1", "pool": "pool1", "timeout_ms": 2000});
+    if let Some(prefix) = prefix {
+        input["name_prefix"] = json!(prefix);
+    }
+    input
+}
+
+#[test]
+fn volume_list_answers_each_volume_type_and_name_and_filters_by_prefix() {
+    let urls = json!([
+        "/1.0/storage-pools/pool1/volumes/container/c1?project=p1",
+        "/1.0/storage-pools/pool1/volumes/custom/inner-12?project=p1",
+        "/1.0/storage-pools/pool1/volumes/custom/spare-inner-12-seed-ab12?project=p1",
+        "/1.0/storage-pools/pool1/volumes/image/0b12"
+    ]);
+    let fake = Fake::new(vec![project("true"), ok(urls.clone())]);
+    let all = volume_list(&listing(&fake, None)).expect("a list");
+    assert_eq!(
+        json!(all),
+        json!({"volumes": [
+            {"type": "container", "name": "c1"},
+            {"type": "custom", "name": "inner-12"},
+            {"type": "custom", "name": "spare-inner-12-seed-ab12"},
+            {"type": "image", "name": "0b12"}
+        ]})
+    );
+    assert_eq!(fake.seen()[1].path, "/1.0/storage-pools/pool1/volumes?project=p1");
+    assert!(fake.seen().iter().all(|seen| seen.method == "GET"));
+
+    let fake = Fake::new(vec![project("true"), ok(urls)]);
+    let some = volume_list(&listing(&fake, Some("spare-inner-12-"))).expect("a list");
+    assert_eq!(json!(some), json!({"volumes": [{"type": "custom", "name": "spare-inner-12-seed-ab12"}]}));
+
+    let fake = Fake::new(vec![project("true"), ok(Value::Null)]);
+    assert_eq!(json!(volume_list(&listing(&fake, None)).expect("a list")), json!({"volumes": []}));
+}
+
+#[test]
+fn volume_list_refuses_its_input_a_foreign_url_and_a_project_without_its_volumes() {
+    for bad in [json!({"name_prefix": "a/b"}), json!({"name_prefix": ""}), json!({"pool": "../x"}), json!({"recursion": 1})] {
+        let fake = Fake::new(vec![]);
+        let mut input = listing(&fake, None);
+        for (key, value) in bad.as_object().expect("an object") {
+            input[key] = value.clone();
+        }
+        assert_eq!(volume_list(&input).map_err(|failure| failure.code), Err("incus.input_invalid"), "{bad}");
+        assert!(fake.seen().is_empty());
+    }
+    for url in ["/1.0/storage-pools/pool2/volumes/custom/v1?project=p1", "/1.0/storage-pools/pool1/volumes/custom/v1?project=p2", "/1.0/storage-pools/pool1/volumes/custom"] {
+        let fake = Fake::new(vec![project("true"), ok(json!([url]))]);
+        assert_eq!(volume_list(&listing(&fake, None)).map_err(|failure| failure.code), Err("incus.api_failed"), "{url}");
+    }
+    let fake = Fake::new(vec![project("false")]);
+    assert_eq!(volume_list(&listing(&fake, None)).map_err(|failure| failure.code), Err("incus.project_storage_not_owned"));
+    let fake = Fake::new(vec![project("true"), missing()]);
+    assert_eq!(volume_list(&listing(&fake, None)).map_err(|failure| failure.code), Err("incus.api_failed"));
+}

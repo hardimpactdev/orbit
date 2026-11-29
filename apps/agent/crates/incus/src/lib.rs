@@ -6,6 +6,9 @@
 //! - [`acl_ensure`] (`incus.acl.ensure`): one network ACL in one project, or its absence.
 //! - [`device_ensure`] (`incus.device.ensure`): one device key of one instance, or its absence.
 //! - [`volume_ensure`] (`incus.volume.ensure`): one custom storage volume copied from a source volume or snapshot, or its absence.
+//! - [`volume_list`] (`incus.volume.list`): the type and name of each storage volume of one pool in one project, read only.
+//!
+//! The one exception to the API: `repair_datasets` gives back the ZFS datasets of a refused delete with fixed `zfs` calls.
 //!
 //! The Gateway sends every project, instance, snapshot and profile name. The socket is the Incus default unless the input
 //! names another one.
@@ -14,8 +17,10 @@ mod acl;
 mod api;
 mod device;
 mod instance;
+mod list;
 mod read;
 mod volume;
+mod zfs;
 
 #[cfg(test)]
 mod read_tests;
@@ -35,6 +40,7 @@ pub use acl::acl_ensure;
 pub use api::NodeSystem;
 pub use device::device_ensure;
 pub use instance::instance_ensure;
+pub use list::{volume_list, Volume, VolumeList};
 pub use read::{instance_read, InstanceRead, Snapshot};
 pub use volume::volume_ensure;
 

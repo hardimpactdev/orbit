@@ -119,7 +119,7 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
 /// The snapshot name in one URL of the list, exactly as Incus lists it: Incus does not escape it, so a `%` is a `%`. The URL must
 /// be `<prefix><name>` followed by exactly `?project=<project>`, which Incus adds unless the project is `default`. A name is
 /// refused only when it cannot be one path part: empty, `.`, `..`, or holding a `/`.
-fn snapshot_name(url: &str, prefix: &str, project: &str) -> Option<String> {
+pub(crate) fn snapshot_name(url: &str, prefix: &str, project: &str) -> Option<String> {
     let rest = url.strip_prefix(prefix)?;
     let name = if project == "default" { rest } else { rest.strip_suffix(format!("?project={project}").as_str())? };
     (!matches!(name, "" | "." | "..") && !name.contains('/')).then(|| name.to_owned())

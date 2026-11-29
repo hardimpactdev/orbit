@@ -97,8 +97,9 @@ impl Run for Families {
             Action::IncusAclEnsure => incus(order, orbit_executor_incus::acl_ensure),
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
-            Action::IncusInstanceRead => incus_read(order),
+            Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
+            Action::IncusVolumeList => incus_read(order, orbit_executor_incus::volume_list),
             Action::InstanceCheckout => instance(order, orbit_executor_instance::checkout, output),
             Action::InstanceClone => instance(order, orbit_executor_instance::clone, output),
             Action::InstanceClubKey => instance(order, orbit_executor_instance::club_key, output),
@@ -515,10 +516,10 @@ fn docker_failed(order: &VerifiedOrder, failure: &orbit_executor_docker::Failure
     Outcome::failed(failure.code)
 }
 
-/// `incus.instance.read` of the incus family: the instance's state, configuration and snapshots, or `absent`, as JSON in the
-/// receipt's output. It changes nothing.
-fn incus_read(order: &VerifiedOrder) -> Outcome {
-    orbit_executor_incus::instance_read(order.input()).map_or_else(
+/// A read of the incus family, `incus.instance.read` or `incus.volume.list`: what it read as JSON in the receipt's output,
+/// only when it fits one reply. It changes nothing.
+fn incus_read<T: serde::Serialize>(order: &VerifiedOrder, read: fn(&serde_json::Value) -> Result<T, orbit_executor_incus::Failure>) -> Outcome {
+    read(order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
             Outcome::failed(failure.code)
