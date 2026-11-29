@@ -27,6 +27,21 @@ struct ReadInput {
     budget_ms: u64,
 }
 
+/// The input without its `replay`, which only the named field `"replay": "first"` sets: the executor's journal reads it from
+/// the order (`Action::replay`), and the read itself is the same. Any other value is refused. A positional input keeps the
+/// read's own slots and no more, so an added slot, `"first"` included, is refused as any extra element is.
+fn without_replay(input: &Value) -> Result<Value, Failure> {
+    let mut input = input.clone();
+    match input
+        .as_object_mut()
+        .and_then(|fields| fields.remove("replay"))
+    {
+        Some(Value::String(replay)) if replay == "first" => Ok(input),
+        Some(_) => Err(invalid("replay")),
+        None => Ok(input),
+    }
+}
+
 /// The parity fields of `systemd.unit.restart`, each required with `parity`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Parity {
@@ -167,7 +182,7 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 /// `host.input_invalid` for a unit name or budget outside the admitted shape, `unit.read_failed` for a failed `show` or one
 /// that leaves a property out, and `unit.missing` for a unit systemd has not loaded.
 pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure> {
-    let input: ReadInput = parse(input)?;
+    let input: ReadInput = parse(&without_replay(input)?)?;
     if !crate::unit_once::plain(&input.unit)
         || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
     {
