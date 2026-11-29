@@ -1,0 +1,183 @@
+{
+ "_source": "Site blocks (marker, first address line) of the Caddyfile that guard-3 of Op 386 read in proof runs 37986 and 38031, and the render captured at that admission in 38031 (route_guards), recorded from the nested Gateway; bodies dropped.",
+ "37986": {
+  "merged": "merged.proof-clones-e7e75c15.nested-dev",
+  "live": [
+   [
+    "app-dev app-instance-16",
+    "https://owned-e7e75c15.proof.test {"
+   ],
+   [
+    "app-dev app-instance-16",
+    "https://owner.proof-clones-e7e75c15.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-15",
+    "https://proof-clones-e7e75c15.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-2",
+    "https://webtest.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-16-dev",
+    "https://owned-e7e75c15.proof.test:444 {"
+   ],
+   [
+    "app-dev app-instance-16-dev",
+    "https://owner.proof-clones-e7e75c15.nested-dev:444 {"
+   ],
+   [
+    "app-dev app-instance-16-bridge",
+    "https://owned-e7e75c15.proof.test {"
+   ],
+   [
+    "app-dev app-instance-16-dev-bridge",
+    "https://owned-e7e75c15.proof.test:444 {"
+   ],
+   [
+    "app-dev app-instance-16-bridge",
+    "https://owner.proof-clones-e7e75c15.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-16-dev-bridge",
+    "https://owner.proof-clones-e7e75c15.nested-dev:444 {"
+   ],
+   [
+    "app-dev app-instance-17",
+    "https://merged.proof-clones-e7e75c15.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-17-dev",
+    "https://merged.proof-clones-e7e75c15.nested-dev:444 {"
+   ],
+   [
+    "app-dev app-instance-17-bridge",
+    "https://merged.proof-clones-e7e75c15.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-17-dev-bridge",
+    "https://merged.proof-clones-e7e75c15.nested-dev:444 {"
+   ]
+  ]
+ },
+ "38031": {
+  "merged": "merged.proof-clones-95efde14.nested-dev",
+  "live": [
+   [
+    "app-dev app-instance-16",
+    "https://owned-95efde14.proof.test {"
+   ],
+   [
+    "app-dev app-instance-16",
+    "https://owner.proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-15",
+    "https://proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-2",
+    "https://webtest.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-16-dev",
+    "https://owned-95efde14.proof.test:444 {"
+   ],
+   [
+    "app-dev app-instance-16-dev",
+    "https://owner.proof-clones-95efde14.nested-dev:444 {"
+   ],
+   [
+    "app-dev app-instance-16-bridge",
+    "https://owned-95efde14.proof.test {"
+   ],
+   [
+    "app-dev app-instance-16-dev-bridge",
+    "https://owned-95efde14.proof.test:444 {"
+   ],
+   [
+    "app-dev app-instance-16-bridge",
+    "https://owner.proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-16-dev-bridge",
+    "https://owner.proof-clones-95efde14.nested-dev:444 {"
+   ],
+   [
+    "app-dev app-instance-17",
+    "https://merged.proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-17-dev",
+    "https://merged.proof-clones-95efde14.nested-dev:444 {"
+   ],
+   [
+    "app-dev app-instance-17-bridge",
+    "https://merged.proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-17-dev-bridge",
+    "https://merged.proof-clones-95efde14.nested-dev:444 {"
+   ]
+  ],
+  "captured": [
+   [
+    "app-dev app-instance-17",
+    "https://merged.proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-16",
+    "https://owned-95efde14.proof.test {"
+   ],
+   [
+    "app-dev app-instance-16",
+    "https://owner.proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-15",
+    "https://proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-2",
+    "https://webtest.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-17-dev",
+    "https://merged.proof-clones-95efde14.nested-dev:444 {"
+   ],
+   [
+    "app-dev app-instance-16-dev",
+    "https://owned-95efde14.proof.test:444 {"
+   ],
+   [
+    "app-dev app-instance-16-dev",
+    "https://owner.proof-clones-95efde14.nested-dev:444 {"
+   ],
+   [
+    "app-dev app-instance-17-bridge",
+    "https://merged.proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-17-dev-bridge",
+    "https://merged.proof-clones-95efde14.nested-dev:444 {"
+   ],
+   [
+    "app-dev app-instance-16-bridge",
+    "https://owned-95efde14.proof.test {"
+   ],
+   [
+    "app-dev app-instance-16-dev-bridge",
+    "https://owned-95efde14.proof.test:444 {"
+   ],
+   [
+    "app-dev app-instance-16-bridge",
+    "https://owner.proof-clones-95efde14.nested-dev {"
+   ],
+   [
+    "app-dev app-instance-16-dev-bridge",
+    "https://owner.proof-clones-95efde14.nested-dev:444 {"
+   ]
+  ]
+ }
+}

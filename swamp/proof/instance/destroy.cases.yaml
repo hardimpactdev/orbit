@@ -53,7 +53,7 @@ cases:
   - id: route-withdrawal-after-swamp-merge
     batch: fresh-fleet
     covers: ["path:admitted", "path:route-withdrawal", "path:succeeded"]
-    summary: Destroy a Route-owning clone on the engine, first try, after another clone's Swamp instance.create published its own Route in merge mode on the same Node, so the Caddyfile is no Gateway render (instance:destroy 2243, Op 37850 refused `owned_revision_conflict` at `guard-9`). The owner's main Route and its web-root Route share one marker. The guard reads the live bytes, which must differ from the render captured at admission and still hold the withdrawn site, and removes only the owner's blocks; the merged Route's blocks keep their sha256 and its site answers throughout.
+    summary: Destroy a Route-owning clone on the engine, first try, after another clone's Swamp instance.create published its own Route in merge mode on the same Node, so the Caddyfile is no Gateway render (instance:destroy 2243, Op 37850 refused `owned_revision_conflict` at `guard-9`). The owner's Routes are on the Node first, and `merged` sorts before `owner` and `owned`: Swamp's merge appends the merged Route's blocks after sites that the Gateway's render, sorted by name, puts after them, so the live file holds a layout no whole-file render has, by construction, and the setup refuses otherwise. The owner's main Route and its web-root Route share one marker. The guard reads the live bytes, which must differ from the render captured at admission and still hold the withdrawn site, and removes only the owner's blocks; the merged Route's blocks keep their sha256 and its site answers throughout.
     exclusive: true
     fails_on_base: true
     timeout: 1200

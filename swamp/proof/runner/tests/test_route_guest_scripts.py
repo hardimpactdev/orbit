@@ -2,6 +2,7 @@
 last newline, and `PARTIAL` edits only the departing site's block inside a clone's shared `app-instance-<id>` group."""
 import ast
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,46 @@ class RouteInTldTest(unittest.TestCase):
         self.assertTrue(RouteLane.present_in_tld(state, '10.45.0.2'))
         for broken in ({'dns_answers': 0}, {'dns_address': '10.45.0.3'}, {'caddy_admin': False}, {'leaf_paths': 0}, {'https': '000'}):
             self.assertFalse(RouteLane.present_in_tld({**state, **broken}, '10.45.0.2'), broken)
+
+
+def layout(blocks):
+    return '# Managed by Orbit: Node Caddy build\n{\n}\n' + ''.join(f'\n# orbit: {marker}\n{address}\n}}\n' for marker, address in blocks)
+
+
+class MergeLayoutTest(unittest.TestCase):
+    """route-withdrawal-after-swamp-merge's precondition: the live Caddyfile is in a layout no Gateway whole-file render has."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(GUEST))
+        from route_lifecycle import merged_out_of_render_order
+
+        cls.check = staticmethod(merged_out_of_render_order)
+        cls.runs = json.loads((Path(__file__).parent / 'fixtures' / 'route_merge_layouts.json').read_text())
+
+    def test_the_recorded_merge_layouts_pass_and_the_recorded_render_does_not(self):
+        for run in ('37986', '38031'):
+            self.assertTrue(self.check(layout(self.runs[run]['live']), self.runs[run]['merged']), run)
+        self.assertFalse(self.check(layout(self.runs['38031']['captured']), self.runs['38031']['merged']))
+
+    def test_a_merge_after_a_later_sorting_route_differs_from_every_render_by_construction(self):
+        # The Gateway's render: each section's sites sorted by name. Swamp's merge: the new Route's blocks appended at the end.
+        def render(blocks):
+            sections = {}
+            for marker, address in blocks:
+                sections.setdefault(re.sub(r'^app-dev app-instance-\d+', '', marker), []).append((marker, address))
+            return [block for section in sections.values() for block in sorted(section, key=lambda block: block[1])]
+
+        live = self.runs['38031']['live']
+        merged = self.runs['38031']['merged']
+        mine = [block for block in live if merged in block[1]]
+        before = render([block for block in live if block not in mine])
+        self.assertTrue(self.check(layout(before + mine), merged))
+        self.assertFalse(self.check(layout(render(before + mine)), merged))
+        # A merged name that sorts after every other site would be appended where a render puts it too: the case's names prevent it.
+        late = [[marker, address.replace('merged.', 'zz-merged.')] for marker, address in mine]
+        self.assertFalse(self.check(layout(before + late), merged.replace('merged.', 'zz-merged.')))
+        self.assertLess(merged.split('.')[0], min(address.split('//')[-1] for _, address in before))
 
 
 if __name__ == '__main__':

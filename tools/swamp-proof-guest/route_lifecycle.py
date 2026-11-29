@@ -89,6 +89,24 @@ def traced(method):
 FORBIDDEN_ACTIONS = ('dns.publish_records', 'route.publish_site', 'route.withdraw_site')
 
 
+def site_hosts(content):
+    """The host of each site block's first address, in file order: `https://owner.x.nested-dev:444 {` is `owner.x.nested-dev`."""
+    hosts = []
+    for block in re.split(r'(?m)^(?=# orbit: )', content)[1:]:
+        address = re.search(r'(?m)^(?:https?://)?([^\s#{(:,/][^\s:,/{]*)[^\n{]*\{\s*$', block)
+        hosts.append(address.group(1) if address else '')
+    return hosts
+
+
+def merged_out_of_render_order(content, domain):
+    """Whether the Caddyfile holds `domain`'s site after a site whose name sorts after it. The Gateway's whole-file render sorts the
+    development sites of each section by name (RouteCaddySiteSource), and Swamp's merge publish appends a new Route's blocks at the
+    end (`compose_publication`), so a Route merged after a later-sorting one is in a layout no Gateway render has."""
+    hosts = site_hosts(content)
+    first = hosts.index(domain) if domain in hosts else None
+    return first is not None and any(host > domain for host in hosts[:first])
+
+
 def forbidden_actions(steps, journal):
     """Each forbidden action an Operation declared in any step, failure-only ones included, or that a Node journaled for it."""
     return sorted({f"step {step['name']}: {step['action']}" for step in steps if step['action'] in FORBIDDEN_ACTIONS}
@@ -662,10 +680,16 @@ print("\\n".join(sorted(names)))'''
         state = self.state(rows[0]['domain'], scope)
         require(state['caddy_lines'] > 0 and state['caddy_admin'] and self.groups(scope), f'the merged Route {rows[0]["domain"]} is not in the Caddyfile: {state}')
         require(self.present_in_tld(state, self.node_ip), f'the merged Route {rows[0]["domain"]} does not answer at the Route Node: {state}')
+        # The 2243 state by construction: the owner's Routes are on the Node first, and this clone's name sorts before theirs, so the
+        # merge appends its blocks after sites the Gateway's render puts after it.
+        live = self.guest(self.node, 'cat', CADDYFILE)
+        layout = site_hosts(live)
+        require(merged_out_of_render_order(live, rows[0]['domain']),
+                f'setup: the Swamp merge publish of {rows[0]["domain"]} left the order a Gateway render has: {layout}')
         self.routes_made[name] = {'domain': rows[0]['domain'], 'route': int(rows[0]['id']), 'instance': instance, 'scope': scope,
                                   'create': operation, 'https': state['https'], 'tld': True}
         self.record(name + '-swamp-merge', {**self.routes_made[name], 'route_publication': publication, 'state': state,
-                                            'caddyfile_sha256': self.guest(self.node, 'sha256sum', CADDYFILE).split()[0]})
+                                            'caddyfile_sha256': self.guest(self.node, 'sha256sum', CADDYFILE).split()[0], 'site_order': layout})
 
     def route_clone_destroy(self, name, via, sibling, route, fault=None, kept=None):
         """A clone that owns one private development Route: its withdrawal, then the signed container removal, on one engine.
@@ -721,8 +745,10 @@ print("\\n".join(sorted(names)))'''
             captured = self.db(f"SELECT json_extract(input,'$.route_guards.\"{self.node_id}\".caddy') AS digest FROM operations WHERE id={operation}")[0]['digest']
             require(isinstance(guard, dict) and isinstance(guard.get('content'), str) and hashlib.sha256(guard['content'].encode()).hexdigest() == guard.get('sha256'),
                     f'Destroy {operation} did not guard the live Caddyfile bytes (file.read_content)')
-            require(guard['sha256'] != captured and f'\n{domain} ' in '\n' + guard['content'],
-                    f'Destroy {operation} read a Gateway whole-file render, not a merged Caddyfile')
+            require(guard['sha256'] != captured, f'Destroy {operation} read the Gateway render captured at its admission, not a merged Caddyfile')
+            require(domain in site_hosts(guard['content']), f'Destroy {operation} read a Caddyfile without the withdrawn site {domain}: the desired render')
+            require(merged_out_of_render_order(guard['content'], self.routes_made[kept]['domain']),
+                    f'Destroy {operation} read the sites in the order a Gateway render has')
             result['kept'] |= {'live_sha256': guard['sha256'], 'captured_sha256': captured}
         if via == 'engine':
             # route.destroy's composition without the grace: the reads, guards, DNS and Caddyfile writes and the poll, then the release.
