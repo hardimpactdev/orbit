@@ -285,3 +285,18 @@ it('keeps the enabled families at agent 0.53.0, which adds the ufw tuple, fence 
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.52.0')['enabled'] ?? null);
     }
 });
+
+it('keeps the enabled families at agent 0.54.0, which adds reachable paging and sets inside the git family', function () use ($artifacts): void {
+    // Agent 0.54.0 gives git.history.read's reachable query not_remotes, skip paging, tips_refs and blob lists (#4349). The
+    // inputs are advertised as the features git.history.reachable_not_remotes, git.history.reachable_skip and
+    // git.history.reachable_sets, never as families; git.history.read stays in the known git family.
+    foreach (['git.history.reachable_not_remotes', 'git.history.reachable_skip', 'git.history.reachable_sets', 'git.history'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+    expect(NodeExecutorInput::FamilySince['git'])->toBe('0.42.0');
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.54.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.53.0')['enabled'] ?? null);
+    }
+});
