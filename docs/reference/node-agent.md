@@ -19,7 +19,7 @@ The agent binary also serves signed executor orders in a separate service mode. 
 `orbit-agent` is a Rust binary installed on managed Linux Nodes. It operates in four modes:
 
 - **Observer (`orbit-agent`):** A long-running systemd service that reports presence, Process states, facts, task workspaces, and live logs, and forwards `executor-order` events.
-- **Executor (`orbit-agent execute serve` / `relay`):** Runs signed orders on the local socket and the [Gateway engine](/reference/gateway-engine) machine bus. It is pinned at `cli-v0.11040.0` / agent `0.44.0`.
+- **Executor (`orbit-agent execute serve` / `relay`):** Runs signed orders on the local socket and the [Gateway engine](/reference/gateway-engine) machine bus. It is pinned at `cli-v0.11045.0` / agent `0.45.0`.
 - **Command mode (`orbit-agent command <name>`):** Runs one typed Node action over pinned SSH (or locally on the Gateway Node) and exits.
 - **Service entry points (`orbit-agent service <name>`):** Fixed systemd helpers such as `schedules-run <uuid>` and `schedules-complete <uuid>` ([Schedules](/reference/schedules#node-timers)).
 
@@ -40,13 +40,15 @@ The Incus and Git families follow, each on app-dev Nodes only.
 - **Docker primitives:** Agent `0.42.0` turns on the [docker family](/reference/executor#the-docker-family) with `docker.container.ensure` and `docker.container.restart` on app-dev Nodes.
 - **Strict units:** Agent `0.42.0` adds `strict` to `systemd.unit.ensure` in the [host family](/reference/executor#the-host-family) and reports the `systemd.unit.strict` feature.
 
-Agents 0.43.0 and 0.44.0 add more host and git primitives, and 0.44.0 removes the old Route and DNS actions.
+Agents 0.43.0 to 0.45.0 add more host, git and docker primitives, and 0.44.0 removes the old Route and DNS actions.
 
 - **Host primitives in 0.43.0:** Agent `0.43.0` adds `json.ensure` and `file.line.ensure` to the [host family](/reference/executor#the-host-family).
 - **Inside an instance:** `file.ensure` and `account.read` can act inside an Incus instance (`at`).
 - **New features:** the agent reports `posix.acl.tree_options` and `systemd.unit.strict_parity`. No family is new, so the Gateway's family gates stay as they are.
 - **Git in 0.44.0:** Agent `0.44.0` adds `git.history.read` and `git.bundle.ensure` to the [git family](/reference/executor#the-git-family), and git actions can act inside an instance (`at`).
 - **Removed in 0.44.0:** Agent `0.44.0` deletes `route.publish_site`, `route.withdraw_site` and `dns.publish_records`. The `route` and `dns` families stay known, so family gates are unchanged.
+- **Container parity in 0.45.0:** `docker.container.ensure` takes `parity` and reports the `docker.container.parity` feature.
+- **Git queries in 0.45.0:** `git.history.read` adds the `ref` and `common_paths` queries, and `git.fetch` works without `into`.
 
 Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.ensure` to the [incus family](/reference/executor#the-incus-family) on app-dev. They speak the Incus API over its socket.
 
@@ -231,7 +233,7 @@ The subscriber also acts as the [executor result listener](/reference/executor#t
 
 ## Delivery
 
-Gateway releases pin one verified delivery manifest in `apps/gateway/resources/agent/frozen-manifest.json` (currently `cli-v0.11040.0` / agent `0.44.0`, overrideable via `ORBIT_AGENT_DELIVERY`). Its format is:
+Gateway releases pin one verified delivery manifest in `apps/gateway/resources/agent/frozen-manifest.json` (currently `cli-v0.11045.0` / agent `0.45.0`, overrideable via `ORBIT_AGENT_DELIVERY`). Its format is:
 
 ```json
 {

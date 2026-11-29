@@ -149,3 +149,17 @@ it('keeps the enabled families at agent 0.44.0, which adds git actions and drops
     expect(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.44.0')['enabled'] ?? '')
         ->toContain("dns\n");
 });
+
+it('keeps the enabled families at agent 0.45.0, which adds docker parity and git queries inside existing families', function () use ($artifacts): void {
+    // Agent 0.45.0 adds `parity` to docker.container.ensure with the docker.container.parity feature (#4303), and the `ref` and
+    // `common_paths` queries to git.history.read plus git.fetch without `into` (#4306). Modes and queries are host features or
+    // inputs, never families, so FamilySince does not change.
+    foreach (['docker.container.parity', 'parity', 'ref', 'common_paths'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.45.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.44.0')['enabled'] ?? null);
+    }
+});
