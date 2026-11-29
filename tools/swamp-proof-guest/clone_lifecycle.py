@@ -54,6 +54,15 @@ def require(condition, message):
         raise ProofFailure(message)
 
 
+def anonymous_origin(repository):
+    """The fixture's public repository with its HTTPS port written out: Git fetches the same repository anonymously, and the Gateway
+    reads no GitHub repository in it (GitHubRepository::fromOrigin), so it makes no visibility read on api.github.com. Every nested
+    fleet of a host shares one egress address and its 60 unauthenticated API reads an hour, which a few proof runs use up."""
+    prefix = 'https://github.com/'
+    require(repository.startswith(prefix), f'a fixture repository is a public https://github.com/ origin: {repository}')
+    return 'https://github.com:443/' + repository[len(prefix):]
+
+
 def git(*args):
     return subprocess.check_output(['git', *args], cwd=CHECKOUT, text=True).strip()
 
@@ -218,7 +227,7 @@ class CloneLane:
         self.identify()
         self.project_type = project_type
         code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': project_type,
-                                                             'repository_url': repository, 'default_branch': branch, 'root': root or self.ROOT})
+                                                             'repository_url': anonymous_origin(repository), 'default_branch': branch, 'root': root or self.ROOT})
         require(code == 201, f'disposable project admission: HTTP {code} {error}')
         self.project = int(project['id'])
         self.default = self.create('default', 'swamp', seed=True)['instance']
