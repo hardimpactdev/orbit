@@ -8,7 +8,6 @@ cases = [
   "test_a_candidate_that_wraps_another_commit_records_no_facts"
 ]
 inputs = [
-  "tools/tests/ci-workspace-cost-evidence.json",
   "swamp/ansible/tasks/task-instance-workspace-phase.yml"
 ]
 
