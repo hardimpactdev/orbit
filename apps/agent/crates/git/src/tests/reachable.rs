@@ -883,6 +883,60 @@ fn every_reachable_refusal_its_order_shows_comes_before_any_blob() {
 }
 
 #[test]
+fn a_bad_reachable_refuses_before_any_query_of_its_order_reads_a_blob() {
+    let s = scratch();
+    let (repository, chain, _) = graph(&s, "order", 4, 1);
+    let cold = json!({"blob": {"sha256": "0".repeat(64)}});
+    let warm = blob_of(&s, &json!([chain[0]]));
+    let over: Vec<String> = (0..5001).map(|_| chain[0].clone()).collect();
+    let bad = [
+        json!({"reachable": {"tips": [chain[3]], "not": [], "skip": 2_147_483_648_u64}}),
+        json!({"reachable": {"tips": [], "not": []}}),
+        json!({"reachable": {"tips": ["not-a-revision"], "not": []}}),
+        json!({"reachable": {"tips": over, "not": []}}),
+        json!({"reachable": {"tips": vec![chain[3].clone(); 2500], "not": vec![chain[0].clone(); 2501]}}),
+    ];
+    for blob in [&cold, &warm] {
+        let first = [
+            json!({"reachable": {"tips": blob, "not": []}}),
+            json!({"reachable": {"tips": [chain[3]], "not": blob}}),
+            json!({"common_paths": {"to": chain[3], "base": chain[0], "against": blob, "names": 0}}),
+            json!({"count_set": {"tips": blob, "not_remotes": true, "ignore_missing": true}}),
+            json!({"reached": {"commits": blob, "from": [chain[3]]}}),
+        ];
+        for (with_blob, bad) in first
+            .iter()
+            .flat_map(|with_blob| bad.iter().map(move |bad| (with_blob, bad)))
+        {
+            for queries in [json!([with_blob, bad]), json!([bad, with_blob])] {
+                assert!(
+                    history_shape_refused(&json!({"queries": queries})),
+                    "{queries}"
+                );
+                assert_eq!(
+                    code(history(&s, &repository, &queries)),
+                    "git.input_invalid",
+                    "{queries}"
+                );
+            }
+        }
+        // The blob-bearing queries alone pass both checks: a cold blob then fails as a blob that is not there.
+        for with_blob in &first {
+            assert!(
+                !history_shape_refused(&json!({"queries": [with_blob]})),
+                "{with_blob}"
+            );
+            let read = history(&s, &repository, &json!([with_blob]));
+            if blob == &cold {
+                assert_eq!(code(read), "git.read_failed", "{with_blob}");
+            } else {
+                assert!(read.is_ok(), "{with_blob}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_set_form_reachable_counts_its_budget_from_the_start_of_the_read_and_the_legacy_form_as_before()
 {
     let s = scratch();

@@ -985,7 +985,7 @@ A query with a blob list or a tip kind is in the set form, and takes `count_set`
 - Once the deadline has passed, the answer is `git.read_timeout`, whatever the read found.
 - The legacy form counts from after its checks, as before.
 
-Every refusal the order itself shows comes before any blob is fetched: a larger `skip`, an empty inline `tips` with no kind, an inline list over 5,000 entries or with an invalid entry, and two inline lists over 5,000 together. The executor then fetches no blob, so the cache never changes the refusal.
+The read checks every `reachable` of the order before any query fetches or reads a blob. These refusals come first: a larger `skip`, an empty inline `tips` with no kind, an inline list over 5,000 entries or with an invalid entry, and two inline lists over 5,000 together. The executor then fetches no blob, so neither the cache nor the order of the queries changes the refusal.
 
 The query runs `rev-list --ignore-missing --max-count=5001 [--skip=<skip>] [--not --remotes --not] --end-of-options <tips> ^<not>… --`. The tips are the listed ones in order, then with `heads` every branch's object once each, sorted by id as main's tips are, then with `stash` the stash's. Main's held step sends `tips_refs: ["heads"]` and its negatives as a blob, so no order passes 4 KiB. Each operand of `tips` and `not` takes the rules above. `--not --remotes --not` is the same code as `count_set`'s. It names no remote ref, and a symbolic `refs/remotes/origin/HEAD` excludes through its target.
 

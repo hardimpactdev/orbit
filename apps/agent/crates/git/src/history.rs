@@ -313,6 +313,9 @@ fn read(
     // from the read's start, its blob lists included, and checks it in its in-memory work; every other read is bounded from
     // after its checks, as on main.
     let timed = input.queries.iter().any(Query::timed);
+    // What any `reachable` of the order shows refuses before any query reads a blob, so neither the cache nor the order of
+    // the queries changes the refusal; the executor's prefetch check runs the same rule over every query.
+    input.queries.iter().try_for_each(reachable_shape)?;
     for query in &mut input.queries {
         check(system, query)?;
     }
@@ -1054,12 +1057,10 @@ fn merge_base(
     }
 }
 
-/// Every operand of a query, checked before anything runs. A blob of `against` is read here, from the executor's cache,
-/// into the list it holds.
+/// Every operand of a query, checked before anything runs, once every `reachable` passed [`reachable_shape`] in [`read`].
+/// A blob of `against` is read here, from the executor's cache, into the list it holds.
 fn check(system: &NodeSystem, query: &mut Query) -> Result<(), Failure> {
     let revision = |value: &String| operand(value);
-    // What a `reachable` order shows refuses before any of its blobs is read, so the cache never changes the refusal.
-    reachable_shape(query)?;
     match query {
         Query::Holds(commits) if commits.len() <= COMMITS => commits
             .iter()
