@@ -427,7 +427,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
         try {
             $resumed === null ? self::assertPlanCurrent($operation) : self::assertLastingCurrent($resumed);
         } catch (ResourceOperationException $exception) {
-            throw new EngineStepRefusal($exception->errorCode, $exception->getMessage(), $exception);
+            throw new EngineStepRefusal($exception->errorCode, "The recheck before any write refused the update ({$exception->errorCode}).", $exception->getMessage(), $exception);
         }
 
         return 'current';

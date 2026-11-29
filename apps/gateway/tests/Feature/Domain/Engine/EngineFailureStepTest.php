@@ -5,12 +5,12 @@ declare(strict_types=1);
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRun;
-use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Instances\InstanceCreateEngineFlow;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Routes\CaddyfileGroups;
 use App\Domain\Tasks\TaskLifecycle;
 use App\Models\Node;
 use App\Models\Operation;
@@ -136,7 +136,7 @@ final class FailureStepDefinition implements EngineDefinition
     }
 }
 
-/** One Gateway step that refuses, as route.destroy's guard refuses a Caddyfile changed outside the Route. */
+/** One Gateway step that refuses, as route.destroy's guard refuses a live Caddyfile whose marker holds a credential. */
 final class RefusingGuardDefinition implements EngineDefinition
 {
     public function steps(Operation $operation): array
@@ -151,7 +151,10 @@ final class RefusingGuardDefinition implements EngineDefinition
 
     public function local(Operation $operation, string $step, EngineRun $run): string
     {
-        throw new EngineStepRefusal('owned_revision_conflict', 'The Caddyfile on Node 3 changed outside this Route.');
+        $header = "# Managed by Orbit: Node Caddy build\n{\n\tadmin localhost:2019\n}\n";
+        CaddyfileGroups::withdraw($header."\n# orbit: app-dev shop\nshop.orbit {\n}\n", $header, $header."\n# orbit: app-dev token=sk_live_SYNTHETIC0123456789\nshop.orbit {\n}\n", 3);
+
+        return 'withdrawn';
     }
 
     public function finish(Operation $operation, EngineRun $run): void {}
@@ -328,7 +331,7 @@ it('runs a projection\'s network read outside any transaction, so it holds no wr
         ->and($this->operation->refresh()->status)->toBe(OperationStatus::Succeeded);
 });
 
-it('records a Gateway step\'s refusal with its code and its message, so the failure says why', function (): void {
+it('records a Gateway step\'s refusal with its code and its fixed detail, never a string it read (Codex round 1)', function (): void {
     $this->app->instance(InstanceCreateEngineFlow::class, new RefusingGuardDefinition);
     $operation = Operation::query()->forceCreate(['kind' => 'instance.create', 'status' => OperationStatus::Running, 'target_type' => 'instance',
         'target_id' => 8, 'node_id' => $this->node->id, 'input' => []]);
@@ -337,5 +340,5 @@ it('records a Gateway step\'s refusal with its code and its message, so the fail
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
 
     expect(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'guard-3')->firstOrFail()->only(['status', 'error_code', 'error_detail']))
-        ->toBe(['status' => 'failed', 'error_code' => 'owned_revision_conflict', 'error_detail' => 'The Caddyfile on Node 3 changed outside this Route.']);
+        ->toBe(['status' => 'failed', 'error_code' => 'owned_revision_conflict', 'error_detail' => 'The Caddyfile on Node 3 still serves a host of this Route outside the blocks it wrote.']);
 });

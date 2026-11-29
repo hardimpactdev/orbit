@@ -520,9 +520,10 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         return is_array($answers) && array_is_list($answers) ? $answers : throw new LogicException("The read [{$step}] answered nothing.");
     }
 
-    private static function failed(string $detail): EngineStepRefusal
+    /** `$detail` is a fixed phrase; `$message` may name what the copy holds, and stays out of the recorded detail. */
+    private static function failed(string $detail, ?string $message = null): EngineStepRefusal
     {
-        return new EngineStepRefusal(self::Failed, $detail);
+        return new EngineStepRefusal(self::Failed, $detail, $message);
     }
 
     /**
@@ -541,7 +542,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         }
         $now = self::trimmed($kept['branch'] ?? null);
         if ($now !== $branch) {
-            throw self::failed("the workspace holds {$now}");
+            throw self::failed('the workspace holds another branch', "the workspace holds {$now}");
         }
         if (! self::commit($kept['head'] ?? null)) {
             throw self::failed('git rev-parse: HEAD names no commit');

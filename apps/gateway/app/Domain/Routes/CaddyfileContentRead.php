@@ -80,7 +80,7 @@ final readonly class CaddyfileContentRead
             }
             if (($line['status'] ?? null) !== 'output') {
                 $code = is_string($line['code'] ?? null) ? $line['code'] : (is_string($line['reason'] ?? null) ? $line['reason'] : 'no answer');
-                throw new EngineStepRefusal('route.withdraw_failed', "The Caddyfile on Node {$node} could not be read: {$code}.");
+                throw new EngineStepRefusal('route.withdraw_failed', "The Caddyfile on Node {$node} could not be read.", "The Caddyfile on Node {$node} could not be read: {$code}.");
             }
             $read = is_string($line['stdout'] ?? null) ? json_decode($line['stdout'], true) : null;
             if (is_array($read) && ($read['state'] ?? null) === 'absent') {
