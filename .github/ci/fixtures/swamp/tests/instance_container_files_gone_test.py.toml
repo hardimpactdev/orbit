@@ -10,6 +10,8 @@ cases = [
   "test_the_shared_files_pass_still_fails_a_running_container_whose_exec_fails",
   "test_the_t3_pass_gives_a_container_stopped_after_the_listing_the_stopped_work",
   "test_the_t3_restart_keeps_a_stopped_container_on_the_list_without_failing_or_deferring",
+  "test_an_idle_task_copy_restarts_past_a_run_its_ended_turn_left_open_and_a_run_requested_since_or_a_turn_still_defers",
+  "test_the_conn_server_store_read_names_each_open_run_with_its_request_time",
   "test_a_confirmed_state_is_the_status_incus_reports",
   "test_only_incus_own_not_found_answer_counts_as_gone",
 ]

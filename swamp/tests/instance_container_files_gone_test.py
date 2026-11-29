@@ -1,10 +1,12 @@
 """A container that a removal deletes while a role converge walks the Node's containers (instance_container_files.py): confirmed gone,
-it is skipped as already removed; a container that still exists keeps its failure."""
+it is skipped as already removed; a container that still exists keeps its failure. Also the T3 restart's busy check of an idle task copy."""
 
 import contextlib
 import importlib.util
 import io
 import json
+import re
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -24,9 +26,11 @@ class Incus:
     after the pass listed it, as a destroy admitted beside the converge does; `stop_at` stops it there, as the destroy's stop or an idle
     sleep does: it still exists and refuses `incus exec`. `broken` containers exist but refuse every write."""
 
-    def __init__(self, names, delete_at=(), broken=(), stop_at=()):
+    def __init__(self, names, delete_at=(), broken=(), stop_at=(), runs=None):
         self.names, self.delete_at, self.broken, self.known = set(names), set(delete_at), set(broken), set(names)
         self.stop_at, self.stopped = set(stop_at), set()
+        # The open runs each container's server lists (T3_OPEN_RUNS); a container named here runs its T3.
+        self.runs = runs or {}
 
     def missing(self, name):
         return subprocess.CompletedProcess([], 1, "", f'Error: Failed to fetch instance "{name}" in project "{PROJECT}": Instance not found\n')
@@ -61,7 +65,9 @@ class Incus:
         if args[0] == "file" and args[1] == "pull":
             return subprocess.CompletedProcess(argv, 1, "", "Error: file does not exist")
         if args[0] == "exec" and "is-active" in args:
-            return subprocess.CompletedProcess(argv, 3, "inactive\n", "")
+            return subprocess.CompletedProcess(argv, 0, "active\n", "") if name in self.runs else subprocess.CompletedProcess(argv, 3, "inactive\n", "")
+        if args[0] == "exec" and "node" in args and name in self.runs:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.runs[name]), "")
         return subprocess.CompletedProcess(argv, 0, "no\n" if "NeedDaemonReload" in args else "", "")
 
 
@@ -166,6 +172,37 @@ class InstanceContainerFilesGoneTest(unittest.TestCase):
         self.assertEqual(code, 0, summary)
         self.assertEqual((summary["stopped"], summary["deferred"], summary["failed"]), (targets, [], []))
         self.assertEqual(json.loads(state.read_text()), targets)
+
+    def test_an_idle_task_copy_restarts_past_a_run_its_ended_turn_left_open_and_a_run_requested_since_or_a_turn_still_defers(self):
+        # docs/reference/node-provisioning.md: the Gateway names `idle_since` for a copy whose group has no copy turn open (cancelled,
+        # timed out or parked); a run requested before it holds nothing, one requested after it is a new turn's.
+        since = "2026-11-29T20:10:00.250Z"
+        run = lambda name, requested: [{"threadId": f"thread-{name}", "status": "running", "requestedAt": requested}]
+        runs = {"cancelled": run("cancelled", "2026-11-29T20:02:13.000Z"), "started": run("started", "2026-11-29T20:10:01.000Z"),
+                "turning": run("turning", "2026-11-29T20:02:13.000Z"), "unread": [{"threadId": "thread-unread", "status": "running"}]}
+        idle = {"cancelled": since, "started": since, "turning": None, "unread": since}
+        state = self.root / "t3-restart.json"
+        targets = [{"project": PROJECT, "name": name} for name in runs]
+        programs = [{"project": PROJECT, "container": name, "program": "/opt/orbit-agent/current/agent/bin/conn-server", "idle_since": idle[name]}
+                    for name in runs]
+        code, summary = self.run_pass(Incus(list(runs), runs=runs), lambda: FILES.t3_restart(targets, programs, str(state)))
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["restarted"], [{"project": PROJECT, "name": "cancelled"}])
+        self.assertEqual(summary["stale"], [{"project": PROJECT, "name": "cancelled", "threads": ["thread-cancelled"]}])
+        # A run with no request time counts as requested now.
+        self.assertEqual({entry["name"]: entry["reason"] for entry in summary["deferred"]},
+                         {name: f"open turn in thread-{name}" for name in ("started", "turning", "unread")})
+        self.assertEqual(json.loads(state.read_text()), [{"project": PROJECT, "name": name} for name in ("started", "turning", "unread")])
+
+    def test_the_conn_server_store_read_names_each_open_run_with_its_request_time(self):
+        query = re.search(r'"(SELECT thread_id AS threadId, json_extract\(body[^"]+)"', FILES.T3_OPEN_RUNS).group(1)
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE entities (thread_id TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL)")
+        db.executemany("INSERT INTO entities VALUES (?, ?, ?, ?)", [
+            ("t1", "runs", "r1", json.dumps({"status": "running", "requestedAt": "2026-11-29T20:02:13.000Z"})),
+            ("t1", "runs", "r0", json.dumps({"status": "completed", "requestedAt": "2026-11-29T19:00:00.000Z"})),
+            ("t1", "messages", "m", json.dumps({"status": "running"}))])
+        self.assertEqual(db.execute(query, [json.dumps(FILES.T3_OPEN)]).fetchall(), [("t1", "running", "2026-11-29T20:02:13.000Z")])
 
     def test_a_confirmed_state_is_the_status_incus_reports(self):
         with patch.object(FILES.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"status": "Stopped"}', "")):
