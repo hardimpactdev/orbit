@@ -272,6 +272,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitRead) {
         features.push("systemd.unit.read_replay");
     }
+    // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
+    if settings.enabled.allows(orbit_executor_core::action::Action::FileRead) {
+        features.push("file.read_content");
+    }
     // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it. And
     // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitWorktreeRead) {
@@ -633,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_report_lists_the_acl_tree_scope_its_options_its_hard_links_and_strict_units_with_the_host_family() {
+    fn capability_report_lists_the_acl_tree_scope_its_options_its_hard_links_strict_units_and_file_content_with_the_host_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -644,13 +648,13 @@ mod tests {
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
         };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay"]));
+        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "file.read_content"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
         assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity", "docker.container.restart_parity", "docker.container.read_replay"]));
         // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
         assert_eq!(
             capability_report(&settings("host\ngit"))["features"],
-            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "git.worktree.renames", "git.worktree.counts_only", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "file.read_content", "git.worktree.renames", "git.worktree.counts_only", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
     }
 
@@ -702,6 +706,7 @@ mod tests {
                 "systemd.unit.strict_parity",
                 "systemd.unit.restart_parity",
                 "systemd.unit.read_replay",
+                "file.read_content",
                 "git.worktree.renames",
                 "git.worktree.counts_only",
                 "docker.container.parity",

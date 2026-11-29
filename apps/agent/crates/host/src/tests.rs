@@ -1081,7 +1081,7 @@ fn file_read_answers_a_files_digest_owner_and_mode_and_a_repeat_answers_the_same
     fake.write("/etc/app.conf", b"listen = 9000\n");
     fs::set_permissions(fake.path("/etc/app.conf"), fs::Permissions::from_mode(0o4640)).expect("mode");
     let (uid, gid) = me();
-    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), uid, gid, mode: "4640".to_owned() };
+    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), uid, gid, mode: "4640".to_owned(), content: None, size: None };
     let first = file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("read");
     assert_eq!(first, expected);
     assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("repeat"), first);
@@ -1103,11 +1103,11 @@ fn file_read_reports_a_link_and_a_folder_as_themselves() {
     let (uid, gid) = me();
     for path in ["/etc/link.conf", "/etc/dangling.conf"] {
         // The link itself, never the file it names: no digest, and the link's own mode.
-        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".to_owned() }, "{path}");
+        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".to_owned(), content: None, size: None }, "{path}");
     }
     fs::create_dir_all(fake.path("/srv/site")).expect("folder");
     fs::set_permissions(fake.path("/srv/site"), fs::Permissions::from_mode(0o2750)).expect("mode");
-    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, uid, gid, mode: "2750".to_owned() });
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, uid, gid, mode: "2750".to_owned(), content: None, size: None });
 }
 
 #[test]
@@ -1143,6 +1143,152 @@ fn file_read_leaves_the_access_time_as_it_was() {
     let after = fs::symlink_metadata(fake.path("/etc/app.conf")).expect("meta");
     assert_eq!((after.atime(), after.atime_nsec()), (before.atime(), before.atime_nsec()), "the read wrote the access time");
     assert_eq!((after.mtime(), after.mtime_nsec()), (before.mtime(), before.mtime_nsec()));
+}
+
+/// A file's bytes that no text encoding reads, of `length` bytes.
+fn noise(length: usize, seed: u8) -> Vec<u8> {
+    (0..length).map(|at| u8::try_from((at * 131 + at / 251) % 256).expect("a byte") ^ seed).collect()
+}
+
+/// The bytes of a `content` answer, and the answer's digest and size.
+fn range_of(read: &Read) -> (Vec<u8>, String, u64) {
+    let Read::Present { kind: "file", sha256: Some(sha256), content: Some(content), size: Some(size), .. } = read else { panic!("a range: {read:?}") };
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &content.base64).expect("base64");
+    assert_eq!(usize::try_from(content.length).expect("length"), bytes.len(), "length counts the bytes");
+    (bytes, sha256.clone(), *size)
+}
+
+#[test]
+fn file_read_answers_a_large_file_in_ranges_that_join_to_its_one_digest() {
+    let fake = Fake::new();
+    // beast's Caddyfile is 164,319 bytes: six ranges of 32 KiB, the last 479 bytes.
+    let file = noise(164_319, 0);
+    fake.write("/etc/caddy/Caddyfile", &file);
+    let mut joined = Vec::new();
+    for at in 0..6u64 {
+        let read = file_read(&fake, &json!({"path": "/etc/caddy/Caddyfile", "content": {"offset": at * 32_768, "length": 32_768}})).expect("range");
+        let (bytes, digest, size) = range_of(&read);
+        assert_eq!((digest.as_str(), size), (sha256(&file).as_str(), 164_319), "range {at}: the whole file's digest and length");
+        let Read::Present { content: Some(content), .. } = &read else { unreachable!() };
+        assert_eq!(content.offset, at * 32_768);
+        assert_eq!(bytes.len(), if at == 5 { 479 } else { 32_768 });
+        joined.extend(bytes);
+        // The answer holds its fields alone, and a full range fits one reply with room to spare.
+        let wire = serde_json::to_value(&read).expect("json");
+        let mut keys: Vec<&str> = wire.as_object().expect("object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["content", "gid", "mode", "sha256", "size", "state", "type", "uid"]);
+        let mut range_keys: Vec<&str> = wire["content"].as_object().expect("range").keys().map(String::as_str).collect();
+        range_keys.sort_unstable();
+        assert_eq!(range_keys, ["base64", "length", "offset"]);
+        let line = wire.to_string();
+        assert!(line.len() < 48 * 1024 && orbit_executor_core::relay::output_fits(&line), "range {at}: {} bytes", line.len());
+    }
+    assert_eq!(joined, file, "the ranges join to the file");
+    assert_eq!(fake.read("/etc/caddy/Caddyfile"), file, "it changes nothing");
+    assert!(fake.ran.borrow().is_empty(), "it runs no command");
+}
+
+#[test]
+fn file_read_ranges_of_a_file_rewritten_between_them_answer_different_digests() {
+    let fake = Fake::new();
+    let before = noise(65_536, 0);
+    fake.write("/etc/caddy/Caddyfile", &before);
+    let range = |offset: u64| json!({"path": "/etc/caddy/Caddyfile", "content": {"offset": offset, "length": 32_768}});
+    let (_, first, _) = range_of(&file_read(&fake, &range(0)).expect("first range"));
+    // The same length, written in place through the same inode, as a writer that truncates and writes would.
+    let after = noise(65_536, 0x5a);
+    fs::write(fake.path("/etc/caddy/Caddyfile"), &after).expect("rewrite in place");
+    let (bytes, second, size) = range_of(&file_read(&fake, &range(32_768)).expect("second range"));
+    assert_eq!((first.as_str(), size), (sha256(&before).as_str(), 65_536));
+    assert_eq!(second, sha256(&after), "the second range carries the new file's digest");
+    assert_ne!(first, second, "a join of the two ranges fails its digest check");
+    assert_eq!(bytes, after[32_768..], "each range comes from the file its digest names");
+    // Replaced by a rename, a new inode, the next range also names the new file's digest.
+    fake.write("/etc/caddy/Caddyfile.new", &before);
+    fs::rename(fake.path("/etc/caddy/Caddyfile.new"), fake.path("/etc/caddy/Caddyfile")).expect("replace");
+    assert_eq!(range_of(&file_read(&fake, &range(32_768)).expect("third range")).1, sha256(&before));
+}
+
+#[test]
+fn file_read_answers_fewer_bytes_at_the_end_of_a_file_and_none_at_or_past_it() {
+    let fake = Fake::new();
+    fake.write("/etc/app.conf", b"listen = 9000\n");
+    fake.write("/etc/empty.conf", b"");
+    let read = |path: &str, offset: u64, length: u32| range_of(&file_read(&fake, &json!({"path": path, "content": {"offset": offset, "length": length}})).expect("range"));
+    let digest = sha256(b"listen = 9000\n");
+    assert_eq!(read("/etc/app.conf", 0, 32_768), (b"listen = 9000\n".to_vec(), digest.clone(), 14));
+    assert_eq!(read("/etc/app.conf", 9, 100), (b"9000\n".to_vec(), digest.clone(), 14), "fewer at the end");
+    assert_eq!(read("/etc/app.conf", 9, 2), (b"90".to_vec(), digest.clone(), 14), "inside the file");
+    for offset in [14, 15, u64::MAX - 1, u64::MAX] {
+        assert_eq!(read("/etc/app.conf", offset, 32_768), (Vec::new(), digest.clone(), 14), "offset {offset}");
+    }
+    assert_eq!(read("/etc/empty.conf", 0, 1), (Vec::new(), sha256(b""), 0));
+    let wire = serde_json::to_value(file_read(&fake, &json!({"path": "/etc/app.conf", "content": {"offset": 14, "length": 1}})).expect("past")).expect("json");
+    assert_eq!(wire["content"], json!({"offset": 14, "length": 0, "base64": ""}));
+    assert_eq!(wire["size"], json!(14));
+}
+
+#[test]
+fn file_read_content_of_anything_but_a_plain_file_fails_and_a_missing_file_answers_absent() {
+    let fake = Fake::new();
+    fake.write("/etc/app.conf", b"listen = 9000\n");
+    std::os::unix::fs::symlink(fake.path("/etc/app.conf"), fake.path("/etc/link.conf")).expect("link");
+    assert!(std::process::Command::new("mkfifo").arg(fake.path("/etc/pipe")).status().expect("mkfifo").success(), "mkfifo");
+    fs::create_dir_all(fake.path("/srv/site")).expect("folder");
+    let range = json!({"offset": 0, "length": 32_768});
+    for path in ["/etc/link.conf", "/etc/pipe", "/srv/site"] {
+        assert_eq!(file_read(&fake, &json!({"path": path, "content": range})).expect_err(path).code, "file.read_failed", "{path}");
+        // Without content each still answers what it is.
+        assert!(matches!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { sha256: None, content: None, size: None, .. }), "{path}");
+    }
+    assert_eq!(file_read(&fake, &json!({"path": "/etc/gone.conf", "content": range})).expect("absent"), Read::Absent);
+    assert_eq!(fake.read("/etc/app.conf"), b"listen = 9000\n");
+}
+
+#[test]
+fn file_read_refuses_a_content_length_outside_one_to_32_kib_and_any_other_shape() {
+    let fake = Fake::new();
+    fake.write("/etc/app.conf", b"listen = 9000\n");
+    for length in [1, 32_768] {
+        assert!(file_read(&fake, &json!({"path": "/etc/app.conf", "content": {"offset": 0, "length": length}})).is_ok(), "{length}");
+    }
+    let refused = [
+        json!({"offset": 0, "length": 0}),
+        json!({"offset": 0, "length": 32_769}),
+        json!({"offset": 0, "length": 4_294_967_296_u64}),
+        json!({"offset": 0, "length": -1}),
+        json!({"offset": -1, "length": 1}),
+        json!({"offset": 1.5, "length": 1}),
+        json!({"offset": 0}),
+        json!({"length": 1}),
+        json!({"offset": 0, "length": 1, "end": 1}),
+        json!({"offset": "0", "length": 1}),
+        json!([0, 1]),
+        json!(null),
+        json!(true),
+        json!("0-1"),
+    ];
+    for content in refused {
+        assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf", "content": content})).expect_err("refused").code, "host.input_invalid", "{content}");
+    }
+    // A bad range on a missing path refuses too, before any open.
+    assert_eq!(file_read(&fake, &json!({"path": "/etc/gone.conf", "content": {"offset": 0, "length": 0}})).expect_err("refused").code, "host.input_invalid");
+    // A positional order holds the path alone, as before content existed.
+    assert!(matches!(file_read(&fake, &json!(["/etc/app.conf"])).expect("positional"), Read::Present { content: None, size: None, .. }));
+    assert_eq!(file_read(&fake, &json!(["/etc/app.conf", {"offset": 0, "length": 1}])).expect_err("positional range").code, "host.input_invalid");
+}
+
+#[test]
+fn file_read_without_content_answers_the_same_bytes_as_before() {
+    let fake = Fake::new();
+    fake.write("/etc/app.conf", b"listen = 9000\n");
+    let (uid, gid) = me();
+    let answer = serde_json::json!(file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("read")).to_string();
+    // The executor's line, `json!(answer)`, as main encodes it with and without preserve_order.
+    let main = json!({"state": "present", "type": "file", "sha256": sha256(b"listen = 9000\n"), "uid": uid, "gid": gid, "mode": "0640"}).to_string();
+    assert_eq!(answer, main);
+    assert!(!answer.contains("size") && !answer.contains("content"), "{answer}");
 }
 
 const WEB: u32 = 40_001;
