@@ -309,3 +309,12 @@ it('passes a block already withdrawn, and refuses one still served under an edit
     'marker removed' => [groupsCaddyfile(GroupsOther, str_replace("# orbit: app-dev shop\n", '', GroupsShop)), true],
     'edited body' => [groupsCaddyfile(str_replace('10.44.0.7', '10.44.0.66', GroupsShop), GroupsOther), true],
 ]);
+
+it('places a block the desired render adds after the last live block of its marker, or at the end', function (): void {
+    $redirect = "# orbit: app-dev other\nwww.other.orbit {\n\tredir https://other.orbit\n}\n";
+    $added = "# orbit: app-dev added\nadded.orbit {\n}\n";
+    $after = groupsCaddyfile(GroupsOther, $redirect, $added);
+
+    expect(CaddyfileGroups::withdraw(groupsCaddyfile(GroupsShop, GroupsOther), $after, groupsCaddyfile(GroupsOther, groupsTaskRoute(), GroupsShop), 3))
+        ->toBe(groupsCaddyfile(GroupsOther, $redirect, groupsTaskRoute(), $added));
+});

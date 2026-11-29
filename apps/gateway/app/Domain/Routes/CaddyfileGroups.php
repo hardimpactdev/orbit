@@ -36,7 +36,7 @@ final readonly class CaddyfileGroups
             if (! in_array($pieces[0]['text'], [$original[0]['text'], $desired[0]['text']], true)) {
                 self::conflict($node, 'has other global options');
             }
-            $pieces[0]['raw'] = $desired[0]['text'];
+            $pieces[0] = [...$pieces[0], 'raw' => $desired[0]['text']];
         }
         $removed = self::without(array_slice($original, 1), array_slice($desired, 1));
         $added = self::without(array_slice($desired, 1), array_slice($original, 1));
@@ -44,7 +44,7 @@ final readonly class CaddyfileGroups
             foreach ($pieces as $index => $piece) {
                 if ($index > 0 && $piece['key'] === $block['key'] && $piece['text'] === $block['text']) {
                     // The block goes with the separator before it; the one after it now follows the piece before.
-                    $pieces[$index - 1]['gap'] = $piece['gap'];
+                    $pieces[$index - 1] = [...$pieces[$index - 1], 'gap' => $piece['gap']];
                     array_splice($pieces, $index, 1);
                     break;
                 }
@@ -57,8 +57,9 @@ final readonly class CaddyfileGroups
                     $at = $index;
                 }
             }
-            array_splice($pieces, $at + 1, 0, [['key' => $block['key'], 'text' => $block['text'], 'raw' => $block['text'], 'gap' => $pieces[$at]['gap']]]);
-            $pieces[$at]['gap'] = "\n";
+            $insert = ['key' => $block['key'], 'text' => $block['text'], 'raw' => $block['text'], 'gap' => $pieces[$at]['gap']];
+            $pieces[$at] = [...$pieces[$at], 'gap' => "\n"];
+            array_splice($pieces, $at + 1, 0, [$insert]);
         }
         $composed = implode('', array_map(static fn (array $piece): string => $piece['raw'].$piece['gap'], $pieces));
         // The names only the withdrawn blocks served must be served by no block that is left.
