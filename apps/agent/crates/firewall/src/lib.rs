@@ -57,8 +57,8 @@ pub trait Ufw {
     /// `firewall.read_failed` when the file cannot be read.
     fn records(&self, family: IpFamily) -> Result<String, Failure>;
 
-    /// Whether ufw keeps IPv6 rules: its `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw
-    /// reads it.
+    /// Whether ufw uses IPv6, as its backend's `use_ipv6` decides: its `IPV6` setting is `yes`, read from `/etc/default/ufw`
+    /// and `/etc/ufw/ufw.conf` as ufw reads it, and `/proc/sys/net/ipv6` exists.
     ///
     /// # Errors
     ///
@@ -122,7 +122,8 @@ impl Ufw for NodeUfw {
                 }
             }
         }
-        Ok(ipv6.as_deref() == Some("yes"))
+        // ufw's `use_ipv6`: the setting, and the kernel's IPv6.
+        Ok(ipv6.as_deref() == Some("yes") && std::path::Path::new("/proc/sys/net/ipv6").exists())
     }
 
     fn apply(&self, args: &[String]) -> Result<(), Failure> {

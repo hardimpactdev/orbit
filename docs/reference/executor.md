@@ -265,8 +265,12 @@ ufw keeps one rule per traffic tuple and family. An add that differs only in act
 
 | Ensure | Families | Change |
 | --- | --- | --- |
-| `present` | The address's family. A rule from and to anywhere needs both where ufw's `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw reads it. | Adds each needed family's missing record: `ufw [route] <spec> comment <comment>`. Refuses an inactive ufw. |
-| `absent` | Each family that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec>`, on an active or an inactive ufw. A lone half goes alone. |
+| `present` | The address's family. A rule from and to anywhere needs both where ufw uses IPv6. | Adds each needed family's missing record: `ufw [route] <spec> comment <comment>`. Refuses an inactive ufw. |
+| `absent` | Each family ufw manages that still holds the rule's record | Deletes each one: `ufw --force [route] delete <spec>`, on an active or an inactive ufw. A lone half goes alone. |
+
+ufw uses IPv6 as its backend's `use_ipv6` decides: its `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw reads it, and `/proc/sys/net/ipv6` exists. Where it does not, ufw manages IPv4 alone and does not read `user6.rules`, and neither does the primitive. So after `IPV6=no`, `absent` deletes the IPv4 half and is done, as `ufw delete` is. `ufw.rule.list` then answers no entry for that rule.
+
+Addresses compare as parsed values, not as text: ufw keeps the IPv6 address `::c000:201` as `::192.0.2.1`, and both are one address to the ownership check, the read-back and the list.
 
 A rule from and to anywhere writes `any` as `0.0.0.0/0` or `::/0`, so each family's record is added and deleted on its own. Each answers one change per family and reads the records back: `firewall.verify_failed` or `firewall.remove_verify_failed`.
 

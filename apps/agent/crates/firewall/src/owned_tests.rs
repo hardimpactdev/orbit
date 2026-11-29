@@ -327,3 +327,44 @@ fn the_positional_legacy_forms_still_read_without_the_new_fields() {
         Err(Failure::from("firewall.input_invalid"))
     );
 }
+
+#[test]
+fn addresses_compare_as_parsed_values_as_ufw_rewrites_them() {
+    // ufw keeps the IPv6 address `::c000:201` as `::192.0.2.1`.
+    let kept = "### tuple ### allow tcp 5432 ::192.0.2.1 any ::/0 in_orbitinst0";
+    let input = json!({"action": "allow", "interface_in": "orbitinst0", "source": "any", "destination": "::c000:201", "port": "5432",
+        "protocol": "tcp", "comment": "orbit:instance-12-v6", "ensure": "present"});
+    let ours = with(kept, "orbit:instance-12-v6");
+    let ufw = Records::new(&[], &[&ours]).then(&[], &[]);
+    assert_eq!(ensure_rule(&ufw, &input), Ok(0));
+    let listed = serde_json::to_value(rule_list(&ufw, &json!({"comment_prefix": "orbit:instance-12-"})).expect("list")).expect("json");
+    assert_eq!(listed["rules"][0]["destination"], json!("::c000:201"));
+    let mut absent = input.clone();
+    absent["ensure"] = json!("absent");
+    assert_eq!(ensure_rule(&ufw, &absent), Ok(1));
+    // An operator's record of the same address refuses before any write.
+    let foreign = with(kept, "operator");
+    let ufw = Records::new(&[], &[&foreign]);
+    assert_eq!(ensure_rule(&ufw, &input), Err(Failure::from("firewall.rule_foreign")));
+    assert_eq!(ensure_rule(&ufw, &absent), Err(Failure::from("firewall.rule_foreign")));
+    assert_eq!(*ufw.applied.borrow(), Vec::<String>::new());
+}
+
+#[test]
+fn without_usable_ipv6_ufw_manages_ipv4_alone_and_its_ipv6_records_are_not_read() {
+    let (four, six) = (with(SSH4, "orbit:ssh"), with(SSH6, "orbit:ssh"));
+    // A new rule from and to anywhere is the IPv4 record alone, and a repeat changes nothing.
+    let new = Records::new(&[], &[]).then(&[&four], &[]);
+    new.ipv6.set(false);
+    assert_eq!(ensure_rule(&new, &ssh("present")), Ok(1));
+    assert_eq!(*new.applied.borrow(), ["allow in on orbitinst0 from 0.0.0.0/0 to 0.0.0.0/0 port 22 proto tcp comment orbit:ssh"]);
+    assert_eq!(ensure_rule(&new, &ssh("present")), Ok(0));
+    // After a dual-family add, with IPv6 no longer usable: absent deletes the IPv4 half and is done, as `ufw delete` is.
+    let both = Records::new(&[&four], &[&six]).then(&[], &[&six]);
+    both.ipv6.set(false);
+    both.active.set(false);
+    assert_eq!(ensure_rule(&both, &ssh("absent")), Ok(1));
+    assert_eq!(*both.applied.borrow(), ["--force delete allow in on orbitinst0 from 0.0.0.0/0 to 0.0.0.0/0 port 22 proto tcp"]);
+    assert_eq!(ensure_rule(&both, &ssh("absent")), Ok(0));
+    assert_eq!(rule_list(&both, &json!({"comment_prefix": "orbit:"})).map(|listed| listed.rules.len()), Ok(0));
+}

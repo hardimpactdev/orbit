@@ -226,6 +226,12 @@ fn hex(text: &str) -> Option<String> {
     String::from_utf8(decoded?).ok()
 }
 
+/// An address as Rust writes the parsed value, so a record and an input compare as addresses: ufw keeps `::c000:201` as
+/// `::192.0.2.1`. Anything else (`0.0.0.0/0`, a network) stays as ufw wrote it.
+fn canonical(text: &str) -> String {
+    text.parse::<IpAddr>().map_or_else(|_| text.to_owned(), |address| address.to_string())
+}
+
 /// One `### tuple ###` line as ufw writes it (`_write_rules`); `None` for a record outside that form.
 fn record(line: &str, family: IpFamily) -> Option<Record> {
     let body = line.strip_prefix("### tuple ### ")?;
@@ -249,9 +255,9 @@ fn record(line: &str, family: IpFamily) -> Option<Record> {
         log: log.to_owned(),
         protocol: (*protocol).to_owned(),
         port: (*port).to_owned(),
-        destination: (*destination).to_owned(),
+        destination: canonical(destination),
         source_port: (*source_port).to_owned(),
-        source: (*source).to_owned(),
+        source: canonical(source),
         apps,
         interfaces: interfaces.to_owned(),
         comment,
@@ -280,10 +286,16 @@ fn tuple(record: &Record) -> Option<Tuple> {
     (valid(&tuple) && families(&tuple, BOTH)?.contains(&record.family) && wanted(&tuple, record.family) == *record).then_some(tuple)
 }
 
-/// Every record of both families, in ufw's order; a line that only looks like a record refuses.
-fn records(ufw: &impl Ufw) -> Result<Vec<Record>, Failure> {
+/// The families ufw manages: IPv6 too only when ufw can use it ([`Ufw::ipv6`]), as its backend decides.
+fn usable(ufw: &impl Ufw) -> Result<&'static [IpFamily], Failure> {
+    Ok(if ufw.ipv6()? { BOTH } else { &[IpFamily::Four] })
+}
+
+/// Every record of the families ufw manages, in ufw's order: like ufw, it reads `user6.rules` only when it uses IPv6. A line
+/// that only looks like a record refuses.
+fn records(ufw: &impl Ufw, families: &[IpFamily]) -> Result<Vec<Record>, Failure> {
     let mut all = Vec::new();
-    for family in [IpFamily::Four, IpFamily::Six] {
+    for family in families.iter().copied() {
         for line in ufw.records(family)?.lines().filter(|line| line.starts_with("### tuple ###")) {
             all.push(record(line, family).ok_or(Failure { code: "firewall.read_failed", detail: format!("unread record: {line}") })?);
         }
@@ -325,18 +337,20 @@ pub fn ensure(ufw: &impl Ufw, input: Input) -> Result<u32, Failure> {
     if !absent {
         super::plan::inventory(&ufw.status()?)?;
     }
-    let before = records(ufw)?;
+    let managed = usable(ufw)?;
+    let before = records(ufw, managed)?;
     let mine: Vec<Record> = [IpFamily::Four, IpFamily::Six].into_iter().map(|family| wanted(&tuple, family)).collect();
     if before.iter().any(|record| mine.iter().any(|own| same_traffic(record, own) && record != own)) {
         return Err(Failure::from("firewall.rule_foreign"));
     }
     let held = |all: &[Record], family: IpFamily| all.contains(&wanted(&tuple, family));
-    // Absent deletes each family's record that is left; present adds each needed family's record that is missing.
-    let changes: Vec<IpFamily> = if absent {
-        families(&tuple, BOTH).ok_or(Failure::from(BAD))?.into_iter().filter(|family| held(&before, *family)).collect()
-    } else {
-        families(&tuple, if ufw.ipv6()? { BOTH } else { &[IpFamily::Four] }).ok_or(Failure::from(BAD))?.into_iter().filter(|family| !held(&before, *family)).collect()
-    };
+    // Absent deletes each record left in a family ufw manages, as `ufw delete` does. Present adds each needed record that is
+    // missing; ufw refuses an IPv6 address it cannot use, so that add fails instead of passing unwritten.
+    let changes: Vec<IpFamily> = families(&tuple, managed)
+        .ok_or(Failure::from(BAD))?
+        .into_iter()
+        .filter(|family| if absent { managed.contains(family) && held(&before, *family) } else { !held(&before, *family) })
+        .collect();
     for family in &changes {
         let words = spec(&tuple, *family);
         let args = if absent {
@@ -350,7 +364,7 @@ pub fn ensure(ufw: &impl Ufw, input: Input) -> Result<u32, Failure> {
     if changes.is_empty() {
         return Ok(0);
     }
-    let after = records(ufw)?;
+    let after = records(ufw, managed)?;
     if changes.iter().any(|family| held(&after, *family) == absent) {
         return Err(Failure::from(if absent { "firewall.remove_verify_failed" } else { "firewall.verify_failed" }));
     }
@@ -371,7 +385,7 @@ pub fn list(ufw: &impl Ufw, input: &serde_json::Value) -> Result<Listed, Failure
         .ok_or(Failure::from(BAD))?
         .comment_prefix;
     let mut rules: Vec<Entry> = Vec::new();
-    for record in records(ufw)?.iter().filter(|record| record.comment.starts_with(&prefix)) {
+    for record in records(ufw, usable(ufw)?)?.iter().filter(|record| record.comment.starts_with(&prefix)) {
         let entry = tuple(record)
             .map_or_else(|| Entry::Unaddressable { unaddressable: true, comment: record.comment.clone() }, Entry::Rule);
         if !rules.contains(&entry) {
