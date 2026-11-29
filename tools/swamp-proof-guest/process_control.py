@@ -21,8 +21,11 @@ class ProcessLane(CloneLane):
     """Disposable Processes and Schedules on app-dev. Every fixture is created by this lane and removed by it; nothing that existed
     before the case is touched."""
     KINDS = ('process.start', 'process.stop', 'schedule.enable')
-    FAMILY, PRESENT, ABSENT = 'process', 'process.ensure_state', 'schedule.ensure_timer'
-    ALSO = ()
+    # A unit's start and stop and a Node timer compose the host family's strict systemd.unit.ensure; a container's start and stop
+    # still send the process family's action. The family lines of the executor's `enabled` file.
+    FAMILY, PRESENT, ABSENT = 'host\nprocess', 'systemd.unit.ensure', 'schedule.ensure_timer'
+    ALSO = ('process.ensure_state',)
+    UNIT_ACTION, CONTAINER_ACTION = 'systemd.unit.ensure', 'process.ensure_state'
 
     def __init__(self, run, fleet_contract):
         super().__init__(run, fleet_contract)
@@ -40,6 +43,29 @@ class ProcessLane(CloneLane):
         self.record('start-state', before)
 
     # Reads -------------------------------------------------------------------------------------------------------------------
+
+    def journal(self, operation):
+        """The executor journal's records of the Operation, each `open` record with the order input the Node ran, so a case can
+        show the exact primitive order."""
+        code = '''import json, sys
+found = []
+for line in open('/var/lib/orbit/executor/journal'):
+    try:
+        row = json.loads(line)
+    except ValueError:
+        continue
+    if str(row.get('operation', '')).startswith(sys.argv[1] + ':'):
+        found.append({key: row.get(key) for key in ('record', 'operation', 'action', 'target', 'at_ms')}
+                     | {'outcome': {key: row.get('outcome', {}).get(key) for key in ('status', 'code')}}
+                     | ({'input': row.get('input')} if row.get('record') == 'open' else {}))
+print(json.dumps(found))'''
+        return json.loads(self.guest(self.node, 'python3', '-c', code, str(operation)))
+
+    def strict_order(self, summary, expected, name):
+        """The Node ran exactly one order, the strict systemd.unit.ensure with `expected` as its input, and no process action."""
+        opened = [item for item in summary['journal'] if item['record'] == 'open']
+        require(len(opened) == 1 and opened[0]['action'] == self.UNIT_ACTION and opened[0].get('input') == expected
+                and all(item['action'] == self.UNIT_ACTION for item in summary['journal']), f'{name}: Node order {summary["journal"]}')
 
     def cli(self, *args, timeout=150):
         return self.run.fleet.cli([str(arg) for arg in args], timeout=timeout)
@@ -91,10 +117,12 @@ class ProcessLane(CloneLane):
     def host_instance(self, name):
         """A host (non-container) app-dev Instance with its own Git checkout: the owner a retained Node timer has. Its Project comes
         from the public API; its row is a fixture (see the guest helper), as Orbit makes no new host Instance."""
-        code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': 'laravel-package',
-                                                             'repository_url': 'https://github.com/laravel/prompts.git', 'default_branch': 'main', 'root': '.'})
-        require(code == 201, f'disposable project admission: HTTP {code} {error}')
-        self.project = int(project['id'])
+        # One disposable Project holds every host Instance of the case: a sibling Instance shares it.
+        if self.project is None:
+            code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': 'laravel-package',
+                                                                 'repository_url': 'https://github.com/laravel/prompts.git', 'default_branch': 'main', 'root': '.'})
+            require(code == 201, f'disposable project admission: HTTP {code} {error}')
+            self.project = int(project['id'])
         label = f'{self.prefix}-{name}'
         path = '/home/orbit/' + label
         self.guest(self.node, 'sh', '-c', 'test ! -e "$1"', 'sh', path)
@@ -130,7 +158,8 @@ class ProcessLane(CloneLane):
         process, operation, unit = int(reply['target_id']), int(reply['id']), reply['input']['name']
         rows = self.db(f"SELECT id FROM processes WHERE name='{self.prefix}-{name}'")
         require([int(row['id']) for row in rows] == [process], f'process:create {name} did not record exactly its own Process')
-        self.processes[name] = {'id': process, 'runtime': runtime, 'unit': unit, 'container': isinstance(instance, int), 'node': node or self.node}
+        self.processes[name] = {'id': process, 'runtime': runtime, 'unit': unit, 'container': isinstance(instance, int), 'node': node or self.node,
+                               'instance': instance}
         state = {'row': self.process_row(process)} if isinstance(instance, int) else self.state(name)
         self.record(f'fixture-{name}', {'process': process, 'unit': unit, 'create_operation': operation, **state})
         return process
@@ -146,7 +175,7 @@ class ProcessLane(CloneLane):
                 f'schedule:create {name}: exit {created["rc"]}, not a new Schedule')
         rows = self.db(f"SELECT id,trigger,swamp_workflow_id FROM schedules WHERE name='{self.prefix}-{name}'")
         require([row['id'] for row in rows] == [reply['input']['id']], f'schedule:create {name} did not record exactly its own Schedule')
-        self.schedules[name] = {'id': rows[0]['id'], 'trigger': rows[0]['trigger'], 'unit': f'orbit-schedule-{rows[0]["id"]}.timer',
+        self.schedules[name] = {'id': rows[0]['id'], 'trigger': rows[0]['trigger'], 'unit': f'orbit-schedule-{rows[0]["id"]}.timer', 'instance': instance,
                                 'workflow': rows[0]['swamp_workflow_id'], 'calendar': calendar, 'native': self.native_artifacts(rows[0]['id'], rows[0]['swamp_workflow_id'])}
         require(all(self.schedules[name]['native'][key] for key in ('workflow_file', 'command_copy')),
                 f'schedule:create {name} did not publish its own native workflow and command copy')
@@ -185,10 +214,12 @@ class ProcessLane(CloneLane):
         self.timings[key] = elapsed
         return operation, summary, state, answer, {k: terminal.get(k) for k in ('status', 'error_code', 'result')}
 
-    def start_stop(self, name, via, sibling=None, on_demand=False):
-        """Stop then start one Process and read the exact Node state back after each; a sibling stays as it was."""
+    def start_stop(self, name, via, sibling=None, on_demand=False, peer=None):
+        """Stop then start one Process and read the exact Node state back after each; a sibling Process and a sibling Instance
+        stay as they were."""
         fixture = self.processes[name]
         watched = self.sibling(sibling) if sibling else None
+        unseen = self.peer(peer) if peer else None
         results = {}
         for verb in ('stop', 'start'):
             operation, summary, state, answer, public = self.control(name, verb, via, f'{name}-{verb}-{via}')
@@ -209,15 +240,40 @@ class ProcessLane(CloneLane):
                     f'{name}: Process projection or result after {verb}: {row} {public}')
             if via == 'engine':
                 steps = summary['steps']
-                require(len(steps) == 1 and steps[0]['action'] == self.PRESENT and steps[0]['status'] == 'done'
+                action = self.CONTAINER_ACTION if fixture['runtime'] == 'docker' else self.UNIT_ACTION
+                require(len(steps) == 1 and steps[0]['action'] == action and steps[0]['status'] == 'done'
                         and steps[0]['target'] == f'{self.node_id}:process-{fixture["id"]}', f'{name}: engine step {steps}')
                 require(sum(item['record'] == 'open' for item in summary['journal']) == 1, f'{name}: executor did not run once')
+                if fixture['runtime'] != 'docker':
+                    order = {'unit': fixture['unit'], 'enabled': verb == 'start' and not on_demand, 'budget_ms': 20000, 'strict': True,
+                             'state': 'running' if verb == 'start' else 'stopped', **({'final_stop': True} if verb == 'stop' else {})}
+                    self.strict_order(summary, order, f'{name} {verb}')
             results[verb] = operation
             if sibling:
                 seen = self.sibling(sibling)
                 require(seen == watched, f'sibling {sibling} changed after {name} {verb}: {watched} -> {seen}')
                 self.record(f'{name}-{verb}-{via}-sibling', seen)
+            if peer:
+                self.unchanged_peer(peer, unseen, f'{name}-{verb}-{via}')
         return results
+
+    def peer(self, name):
+        """A distinct sibling Instance as it stands: its row, each of its Processes' rows and unit run (main PID, activation time,
+        restarts), and each of its Schedules' rows and timer state. The same snapshot after an act means nothing touched it."""
+        instance = self.instances[name]
+        row = self.db(f'SELECT id,name,node_id,status,updated_at FROM instances WHERE id={instance}')
+        processes = {key: {'row': self.process_row(fixture['id']), 'unit': self.guest(self.node, 'systemctl', 'show', '-p',
+                           'ActiveState,SubState,MainPID,ActiveEnterTimestampMonotonic,NRestarts,UnitFileState', fixture['unit'])}
+                     for key, fixture in sorted(self.processes.items()) if fixture.get('instance') == name}
+        schedules = {key: {'row': self.schedule_row(fixture['id']), 'timer': self.timer(fixture['unit'])}
+                     for key, fixture in sorted(self.schedules.items()) if fixture.get('instance') == name}
+        require(row and processes and schedules, f'sibling Instance {name} needs its own Process and Schedule: {row} {processes} {schedules}')
+        return {'instance': row[0], 'processes': processes, 'schedules': schedules}
+
+    def unchanged_peer(self, name, before, act):
+        after = self.peer(name)
+        require(after == before, f'sibling Instance {name} changed after {act}: {before} -> {after}')
+        self.record(f'peer-{name}-{act}', {'before': before, 'after': after})
 
     def sibling(self, name):
         """A running sibling unit's identity: the same main PID and activation time mean it ran on without a restart."""
@@ -277,7 +333,8 @@ class ProcessLane(CloneLane):
                     and found.get('instance_destroy', 'operation.target_busy') == 'operation.target_busy', f'{name}: fence while outstanding {found}')
             return found
 
-        operation, result = self.dropped(path + '/stop', f'replay-stop-{name}', 'converge', self.PRESENT, f'{self.node_id}:process-{fixture["id"]}', probe)
+        operation, result = self.dropped(path + '/stop', f'replay-stop-{name}', 'converge', self.CONTAINER_ACTION if fixture['runtime'] == 'docker' else self.UNIT_ACTION,
+                                         f'{self.node_id}:process-{fixture["id"]}', probe)
         if instance:
             # After the terminal receipt the parent's destroy is no longer fenced by the Process. The proof's host Instance is a
             # fixture row, so the removal contract refuses it after the fence; the answer is recorded, not a removal.
@@ -304,7 +361,7 @@ class ProcessLane(CloneLane):
             operation, summary, half, answer, public = self.control(name, 'start', 'engine', f'{name}-start-failed', expect='failed')
             step = summary['steps'][0]
             require(answer['rc'] != 0 and public['error_code'] == 'operation.native_failed' and step['status'] == 'failed'
-                    and step['error_code'] == 'process.apply_failed' and half['node']['UnitFileState'] == 'enabled'
+                    and step['error_code'] == 'unit.apply_failed' and half['node']['UnitFileState'] == 'enabled'
                     and half['node']['ActiveState'] in ('failed', 'inactive') and half['row']['error_code'] == 'operation.native_failed',
                     f'{name}: half-applied start {step} {half}')
         finally:
@@ -318,17 +375,19 @@ class ProcessLane(CloneLane):
                 and public['result'] == {'ready': True, 'state': 'active'}, f'{name}: retry did not converge {state} {public}')
         self.record('retry', {'failed': operation, 'node_and_process_after_failure': half, 'retried': again, 'state': state})
 
-    def enable(self, name, via, fault=None):
-        """schedule:enable of a retained Node timer, read back on the Node: enabled, active, a next elapse."""
+    def enable(self, name, via, fault=None, peer=None):
+        """schedule:enable of a retained Node timer, read back on the Node: enabled, active, a next elapse; a sibling Instance
+        stays as it was."""
         fixture = self.schedules[name]
         before = self.timer(fixture['unit'])
+        unseen = self.peer(peer) if peer else None
         if fault == 'receipt':
             def probe():
                 found = {'schedule_destroy': self.api('DELETE', f'schedules/{fixture["id"]}', {}, f'replay-schedule-remove-{name}')[2]}
                 require(found['schedule_destroy'] == 'operation.target_busy', f'{name}: fence while outstanding {found}')
                 return found
 
-            operation, result = self.dropped(f'schedules/{fixture["id"]}/activate', f'replay-enable-{name}', 'timer', self.ABSENT,
+            operation, result = self.dropped(f'schedules/{fixture["id"]}/activate', f'replay-enable-{name}', 'timer', self.UNIT_ACTION,
                                              f'{self.node_id}:schedule-{fixture["id"]}', probe)
             summary, answer_rc, elapsed = result['operation'], 0, result['request_through_terminal_ms']
         else:
@@ -347,8 +406,12 @@ class ProcessLane(CloneLane):
                 and after['NextElapseUSecRealtime'] not in ('', '0', 'n/a') and row['status'] == 'active' and row['desired_timer_state'] == 'enabled',
                 f'{name}: timer read back {after} {row}')
         if via == 'engine':
-            require(len(summary['steps']) == 1 and summary['steps'][0]['action'] == self.ABSENT and summary['steps'][0]['status'] == 'done'
+            require(len(summary['steps']) == 1 and summary['steps'][0]['action'] == self.UNIT_ACTION and summary['steps'][0]['status'] == 'done'
                     and sum(item['record'] == 'open' for item in summary['journal']) == 1, f'{name}: engine step {summary["steps"]}')
+            self.strict_order(summary, {'unit': fixture['unit'], 'enabled': True, 'state': 'running', 'budget_ms': 20000, 'strict': True, 'report': True},
+                              f'{name} enable')
+        if peer:
+            self.unchanged_peer(peer, unseen, f'enable-{name}-{via}' + (f'-{fault}' if fault else ''))
         self.record(f'enable-{name}-{via}' + (f'-{fault}' if fault else ''), {**result, 'before': before, 'after': after, 'row': row})
         self.timings[f'enable-{name}-{via}' + (f'-{fault}' if fault else '')] = elapsed
 
@@ -451,8 +514,8 @@ class ProductionLane(ProcessLane):
     """The non-production limit: the executor runs on app-dev and on app-prod, and both report every process action. A Process on
     app-dev runs on the engine; one on app-prod, the Node the Gateway's roles place in production, runs wholly on Swamp."""
     KINDS = ('process.start', 'process.stop', 'process.restart')
-    FAMILY, PRESENT, ABSENT = 'process', 'process.ensure_state', 'schedule.ensure_timer'
-    ALSO = ('process.read_instance', 'process.restart')
+    FAMILY, PRESENT, ABSENT = 'host\nprocess', 'process.ensure_state', 'schedule.ensure_timer'
+    ALSO = ('process.read_instance', 'process.restart', 'systemd.unit.ensure')
     PROD = 'app-prod'
     PROD_IP = '10.45.0.3'
     PROD_PATHS = ('/etc/orbit/executor', '/var/lib/orbit/executor', EXECUTOR, '/etc/systemd/system/' + EXECUTOR_UNIT)

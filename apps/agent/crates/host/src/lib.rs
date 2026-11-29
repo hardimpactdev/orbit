@@ -140,6 +140,19 @@ pub trait System {
     /// The command's standard error when it fails or cannot start.
     fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String>;
 
+    /// Runs a command as [`System::run`] does, in the executor's own environment, with a time limit in milliseconds, and
+    /// returns how `timeout` exited, so a caller tells a timeout from an answer by the exit status alone. A zero limit is the
+    /// caller's to refuse: `timeout 0` would wait forever.
+    ///
+    /// # Errors
+    ///
+    /// A message when the command cannot start.
+    fn run_for(&self, limit: Duration, argv: &[String]) -> Result<Exit, String> {
+        let millis = limit.as_millis();
+        let output = Command::new(TIMEOUT).arg(format!("{}.{:03}", millis / 1000, millis % 1000)).args(argv).output().map_err(|error| error.to_string())?;
+        Ok(Exit { code: output.status.code(), stdout: output.stdout, stderr: output.stderr })
+    }
+
     /// Runs a command with a time limit, an empty environment and `stdin` on its standard input, and returns how it exited.
     ///
     /// # Errors
