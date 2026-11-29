@@ -28,6 +28,7 @@ final readonly class ExecutorOrderSigner
         'conn.session.issue',
         'discard',
         'docker.container.ensure',
+        'docker.container.read',
         'docker.container.restart',
         'dotenv.ensure',
         'file.ensure',

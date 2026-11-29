@@ -80,6 +80,7 @@ impl Run for Families {
             Action::ConnSessionIssue => host(order, orbit_executor_host::session_issue, json),
             Action::Discard => self.discard(order),
             Action::DockerContainerEnsure => docker_ensure(order),
+            Action::DockerContainerRead => docker_read(order),
             Action::DockerContainerRestart => docker_restart(order, &|_| Err("no journal".to_owned())),
             Action::DotenvEnsure => host(order, orbit_executor_host::dotenv_ensure, applied),
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
@@ -473,6 +474,12 @@ fn incus(order: &VerifiedOrder, primitive: fn(&serde_json::Value) -> Result<u32,
 /// its name from the input. A failure's code goes to the Gateway, its detail only to the log.
 fn docker_ensure(order: &VerifiedOrder) -> Outcome {
     orbit_executor_docker::container_ensure(order.input()).map_or_else(|failure| docker_failed(order, &failure), applied)
+}
+
+/// `docker.container.read` of the docker family (ADR 0271 N3): one container's run, status and image as JSON in the receipt's
+/// output. It changes nothing.
+fn docker_read(order: &VerifiedOrder) -> Outcome {
+    orbit_executor_docker::container_read(order.input()).map_or_else(|failure| docker_failed(order, &failure), json)
 }
 
 /// `docker.container.restart` of the docker family (ADR 0271 N3): a restart journals its record through `note`, and a repeat

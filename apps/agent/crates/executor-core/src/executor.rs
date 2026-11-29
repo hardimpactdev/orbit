@@ -852,6 +852,7 @@ mod tests {
         assert!(fenced(Action::TlsEnsureCsr), "TlsEnsureCsr is fenced");
         assert!(!Action::Sleep.receipt_fenced() && !Action::InstanceCheckout.receipt_fenced());
         assert!(reads(Action::AccountRead), "AccountRead reads only");
+        assert!(reads(Action::DockerContainerRead), "DockerContainerRead reads only");
         assert!(reads(Action::FileRead), "FileRead reads only");
         assert!(reads(Action::GitHistoryRead), "GitHistoryRead reads only");
         assert!(reads(Action::GitWorktreeRead), "GitWorktreeRead reads only");

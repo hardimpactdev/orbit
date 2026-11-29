@@ -170,6 +170,9 @@ actions! {
     /// Converge one existing Docker container: running, stopped or absent, through the Docker Engine API over its unix socket
     /// (ADR 0271 N3). Its target is the Node, because `absent` leaves no container.
     DockerContainerEnsure = "docker.container.ensure", Docker, Node, fenced;
+    /// Read one Docker container's run, status and image through the Docker Engine API (ADR 0271 N3). Read-only. Its target
+    /// is the Node, because the container may not exist.
+    DockerContainerRead = "docker.container.read", Docker, Node, read_only;
     /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
     DockerContainerRestart = "docker.container.restart", Docker, Node, fenced, once_per_order;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.
@@ -445,6 +448,8 @@ mod tests {
         assert_eq!(Action::SystemdUnitRestart.replay(&serde_json::json!({"unit": "web.service", "parity": false})), Replay::AtMostOnce);
         assert_eq!(Action::SystemdUnitSignal.replay(&parity), Replay::AtMostOnce);
         assert_eq!(Action::DockerContainerRestart.replay(&serde_json::json!({})), Replay::OncePerOrder);
+        // A docker restart journals its note in both modes, so a parity one is once per order too.
+        assert_eq!(Action::DockerContainerRestart.replay(&serde_json::json!({"name": "web-1", "parity": true})), Replay::OncePerOrder);
         assert_eq!(Action::SystemdUnitEnsure.replay(&parity), Replay::Repeatable);
         assert_eq!("systemd.unit.read".parse(), Ok(Action::SystemdUnitRead));
         assert!(Action::SystemdUnitRead.read_only());
