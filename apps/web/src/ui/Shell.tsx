@@ -414,7 +414,10 @@ export function Shell() {
                         </main>
                     </div>
                     {(onDesktop || message !== "" || liveness !== "live") && (
-                        <footer className="flex gap-[2ch] whitespace-nowrap px-[1ch] pb-[calc(var(--shell-safe-bottom)+4px)] text-dim md:pb-0">
+                        <footer
+                            data-shell-footer=""
+                            className="flex gap-[2ch] whitespace-nowrap px-[1ch] pb-[calc(var(--shell-safe-bottom)+4px)] text-dim md:pb-0"
+                        >
                             <span className="min-w-0 flex-1 overflow-hidden text-ellipsis">
                                 <span className="hidden md:inline">
                                     {footerHint(

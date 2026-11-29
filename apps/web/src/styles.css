@@ -38,6 +38,43 @@
     --blue: #1971c2;
 }
 
+/* Embedded inside Conn: inherit Conn's semantic CSS tokens and keep outer chrome compact. */
+:root[data-conn-panel="true"] {
+    --bg: var(--background, #0d0f12);
+    --fg: var(--foreground, #d4d7dc);
+    --dim: var(--muted-foreground, #6b7280);
+    --line: var(--border, #3a414b);
+    --selected-line: var(--primary, var(--foreground, #fff));
+    --cyan: var(--accent, var(--primary, #56c8d8));
+    --yellow: var(--warning, #e5c07b);
+    --green: var(--success, #8bd49c);
+    --red: var(--destructive, #e06c75);
+    --blue: var(--info, var(--primary, #61afef));
+}
+
+:root[data-conn-panel="true"][data-theme="light"] {
+    --bg: var(--background, #fbfbfa);
+    --fg: var(--foreground, #24292f);
+    --dim: var(--muted-foreground, #8b929b);
+    --line: var(--border, #c9ced6);
+    --selected-line: var(--primary, var(--foreground, #000));
+    --cyan: var(--accent, var(--primary, #0b7285));
+    --yellow: var(--warning, #9a6700);
+    --green: var(--success, #2b8a3e);
+    --red: var(--destructive, #c92a2a);
+    --blue: var(--info, var(--primary, #1971c2));
+}
+
+html[data-conn-panel="true"] [data-shell-layout] {
+    padding-top: 8px;
+    padding-bottom: 4px;
+    row-gap: 8px;
+}
+
+html[data-conn-panel="true"] [data-shell-footer] {
+    display: none;
+}
+
 @theme inline {
     --font-mono:
         "JetBrains Mono Variable", "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas,

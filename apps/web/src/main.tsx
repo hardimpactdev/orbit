@@ -4,6 +4,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { queryClient } from "./api/queryClient";
 import { mountAnnotation } from "@nckrtl/annotator";
+import { installConnPanelBridge } from "./lib/connPanelBridge";
 import { createAppRouter } from "./router";
 import { blocksUnload, installBuildCheck } from "./update/build-check";
 import "./styles.css";
@@ -43,6 +44,13 @@ if (import.meta.hot) {
 }
 
 const router = createAppRouter();
+const disposeConnPanel = installConnPanelBridge({ router });
+
+if (import.meta.hot) {
+    import.meta.hot.dispose(() => {
+        disposeConnPanel();
+    });
+}
 
 // A released build moves open pages to a newer release. The dev server reloads modules itself.
 if (import.meta.env.PROD) {

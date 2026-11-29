@@ -7,6 +7,10 @@ use App\Infrastructure\GatewayReleases\GatewayReleasePromoter;
 
 $implementerEffort = env('ORBIT_TASKS_IMPLEMENTER_EFFORT');
 $reviewerEffort = env('ORBIT_TASKS_REVIEWER_EFFORT');
+$configuredConnPanels = env('ORBIT_CONN_PANELS');
+$decodedConnPanels = is_string($configuredConnPanels) && trim($configuredConnPanels) !== ''
+    ? json_decode($configuredConnPanels, associative: true)
+    : [];
 $configuredHome = env('ORBIT_HOME');
 $userHome = getenv('HOME');
 $orbitHome = base_path('.orbit');
@@ -47,6 +51,11 @@ return [
         string: env(key: 'ORBIT_GATEWAY_WEB', default: '/home/orbit/web'),
         characters: '/',
     ),
+    'web_url' => rtrim(
+        string: (string) env(key: 'ORBIT_WEB_URL', default: ''),
+        characters: '/',
+    ),
+    'conn_panels' => is_array($decodedConnPanels) ? array_values($decodedConnPanels) : [],
     'gateway_verify_origin' => rtrim(
         string: env(key: 'ORBIT_GATEWAY_VERIFY_ORIGIN', default: 'https://gateway.orbit'),
         characters: '/',

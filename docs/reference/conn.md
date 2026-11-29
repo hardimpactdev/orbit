@@ -155,6 +155,7 @@ Every endpoint is under `https://gateway.orbit/api/v1/conn` and answers `{"data"
 | `GET /environments/{environment_id}/pairings` | — | list of pairing, newest first |
 | `POST /environments/{environment_id}/pairings` | — | `{pairing, pairing_url}` (201) |
 | `POST /environments/{environment_id}/pairings/revoke` | `{"node_id": 4}`, optional | `{environment_id, node_id, revoked_sessions, pairings}` |
+| `GET /panels` | — | `{panels}`: the built-in Orbit web panel plus any entries from `orbit.conn_panels` / `ORBIT_CONN_PANELS` |
 
 The objects:
 

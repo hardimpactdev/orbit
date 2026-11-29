@@ -8,6 +8,7 @@ use Illuminate\Support\Facades\Route;
 use Orbit\Extensions\Conn\Http\Controllers\ConnEnvironmentsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnNodesController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnPairingsController;
+use Orbit\Extensions\Conn\Http\Controllers\ConnPanelsController;
 use Orbit\Extensions\Conn\Http\Controllers\ConnProfilesController;
 
 // Every active Node, phones and operator machines included, may use every endpoint; there are no grants yet.
@@ -34,4 +35,5 @@ Route::middleware([
     Route::get('environments/{environment}/pairings', [ConnPairingsController::class, 'index'])->name('conn:pairing:list');
     Route::post('environments/{environment}/pairings', [ConnPairingsController::class, 'store'])->name('conn:pairing:create');
     Route::post('environments/{environment}/pairings/revoke', [ConnPairingsController::class, 'revoke'])->name('conn:pairing:revoke');
+    Route::get('panels', [ConnPanelsController::class, 'index'])->name('conn:panel:list');
 });

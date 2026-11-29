@@ -1,0 +1,22 @@
+{
+    "id": "orbit",
+    "name": "Orbit",
+    "icon": "server",
+    "needsProject": false,
+    "tools": [
+        {
+            "name": "orbit_navigate",
+            "description": "Navigate the Orbit management panel to a route path (e.g. /, /nodes, /projects, /tasks, /instances).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Target route path inside Orbit Web (must start with /)"
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    ]
+}
