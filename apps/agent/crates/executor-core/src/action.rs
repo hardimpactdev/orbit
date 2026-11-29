@@ -154,10 +154,16 @@ actions! {
     /// Read the digest, type, owner and mode of one path without following a final link (ADR 0271 N3). Read-only. Its
     /// target is the Node.
     FileRead = "file.read", Host, Node, read_only;
+    /// Write one bundle file of one ref from one repository, renamed into place only when its bytes differ (ADR 0271 N3).
+    /// Its target is the Node.
+    GitBundleEnsure = "git.bundle.ensure", Git, Node, fenced;
     /// Put one work tree on its branch: checked out, renamed, reset or cleaned (ADR 0271 N3). Its target is the Node.
     GitCheckout = "git.checkout", Git, Node, fenced;
     /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
     GitFetch = "git.fetch", Git, Node, fenced;
+    /// Answer a closed list of questions about one repository's commit graph (ADR 0271 N3). Read-only. Its target is the
+    /// Node.
+    GitHistoryRead = "git.history.read", Git, Node, read_only;
     /// Set one ref only from its expected old value, or delete it (ADR 0271 N3). Its target is the Node.
     GitRefEnsure = "git.ref.ensure", Git, Node, fenced;
     /// Read the HEAD, branch and change counts of one work tree (ADR 0271 N3). Read-only. Its target is the Node.
@@ -312,7 +318,8 @@ pub enum Family {
     Process,
     /// Host-resource primitives: files, lines of a file, dotenv and JSON keys, access lists, trust, units and their restarts and signals, configuration sets, HTTP probes, file and account reads, accounts, Conn Server sessions, projects and pairing links (ADR 0271 N3).
     Host,
-    /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read (ADR 0271 N3).
+    /// Git primitives: one ref fetched, one work tree's branch, one ref compared and set, one work tree read, one bundle
+    /// written, one commit graph read (ADR 0271 N3).
     Git,
     /// Incus primitives through the Incus API over its unix socket: instances, network ACLs, instance devices and storage volumes
     /// (ADR 0271 N3).
