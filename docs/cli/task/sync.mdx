@@ -30,7 +30,7 @@ In a [task copy](/reference/tasks#task-copy), the sync writes only `refs/remotes
 The Gateway starts its own workflow for a copy, `operation-task-sync-copy`; a task VM's sync runs `operation-task-sync`. The whole sync runs on the [Gateway engine](/reference/gateway-engine#taskssync) instead, with the same steps and the same result, only when all of these hold at its start:
 
 - `tasks.sync` is an engine kind.
-- The copy's Node reports the actions `instance.fetch_branch`, `instance.sync_base` and `instance.clear_base`, and the feature `instance.fetch_seed`.
+- The copy's Node reports `instance.fetch_branch` and the catalogue primitives the sync composes (`git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`), with the features [the engine section](/reference/gateway-engine#taskssync) lists.
 - The Project reads with scoped GitHub App access or anonymously. A Project that reads with the Gateway's GitHub CLI login syncs on Swamp.
 
  The result names `default_commit`, the head it imported, `branch_commit`, `behind_by`, the commits of the default branch that `task-42` lacks, and `start`, the copy's start commit. To take the new main, merge or rebase in the copy yourself, then check again. [Bring main into a copy](/reference/tasks#bring-main-into-a-copy) has the details.
@@ -45,7 +45,7 @@ The sync refuses a copy while a copy turn of the group may still run. While a ch
 
 ### The executor path
 
-On the Gateway engine, a task copy's sync runs as executor primitives on the copy's Node. `fetch` reuses `instance.fetch_branch` and makes a missing mirror from the default's. `sync` (`instance.sync_base`) imports one bundle and moves only `refs/remotes/origin/<default>`, and `clear` or `clear_after_failure` (`instance.clear_base`) removes the scratch and the mirror pin. The sync holds the copy's Instance lock until each step's terminal receipt. Runtime proof on a nested fleet is still outstanding. When the Gateway engine does not admit the whole Operation, it runs the Swamp flow above.
+On the Gateway engine, a task copy's sync runs as executor primitives on the copy's Node. `fetch` reuses `instance.fetch_branch` and makes a missing mirror from the default's. After it the sync composes catalogue primitives alone: git reads of the copy and its remote ref, a pinned bundle that `git.fetch` imports into the copy, and one `git.ref.ensure` that moves only `refs/remotes/origin/<default>`. The `clear` and `clear_after_failure` steps remove the scratch, the staging folder, the copy's bundle folder and the mirror pin with `file.ensure`, and unpin with `git.ref.ensure` only after reading the pin. The sync holds the copy's Instance lock until each step's terminal receipt. Runtime proof on a nested fleet is still outstanding. When the Gateway engine does not admit the whole Operation, it runs the Swamp flow above.
 
 <div className="flow-at" data-chart="task/engine/sync"></div>
 
