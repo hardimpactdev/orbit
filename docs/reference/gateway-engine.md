@@ -279,11 +279,13 @@ Known differences in what the removal refuses or leaves. Each refuses `instance.
 
 - A rule under the Instance's prefix in a shape `ufw.ensure_rule` cannot address refuses the removal at `ruleplan`, where main deleted it by its text.
 - The custom-volume disks are detached before the delete. A delete that Incus refuses for a cause other than protection leaves them detached, where main's left them attached.
-- `guard` reads only the container's own configuration: a protection that a profile sets refuses at `delete`, after the detach.
+- A delete protection set only through a profile refuses at `delete`, after the detach. The volume stays.
 - A dependent disk that the Instance owns refuses at its `detach` (`incus.device_dependent`), and the container stays. Main's forced delete took the dependent volume with the container. Beast held none on 2026-11-29.
 - A `read` answer larger than the 60 KiB reply bound refuses at `read` (`incus.output_too_large`) and changes nothing. Main read the instance without that bound. Beast's largest read was about 16 KB on 2026-11-29.
 - The deletions run in slots: more than 4 own custom-volume disks, 4 spares or 16 rules refuses before any of them.
 - A custom volume that a profile attaches refuses at `check`, before any change.
+
+`guard` reads only the container's own configuration, as Incus reads a boolean. The expanded read answers no profile configuration. Orbit never writes the key to a profile, and on 2026-11-29 no profile in any of beast's 10 projects set it.
 
 An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. A `remove` that was never published fails as `instance.removal_incomplete` at `Delete the container` before any deadline or retry sends it (`Engine::retire`), and the retry runs the composed steps. A published `remove` may still be deleting on its Node, so it keeps the Instance's fence and is never resent. Its own terminal receipt decides the Operation, as on main.
 
