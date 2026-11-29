@@ -69,6 +69,12 @@ Before waking preparation, deploys and checkout migrations verify three host res
 - **Swap:** On swap-enabled hosts, covers `working - prep_swap` for preparation reclaim (`0` on swapless hosts or for Gateways).
 - **Pool space:** Covers release size plus `max(1 GiB, pool_total / 10)` headroom, plus shared data and SQLite copy size during a first checkout migration.
 
+The memory a release holds is its cgroup's `memory.current` less `active_file` and `inactive_file` from `memory.stat`. File cache on those lists is left out because the kernel drops it on demand and MemAvailable already counts it as free. Anonymous, shared, locked, socket and kernel memory count in full.
+
+A running or frozen container is read from its own cgroup, plus its `memory.swap.current`. For such a container, a configured `limits.memory` counts when it is larger, and Incus must resolve it to a positive limit. A stopped container counts as holding no memory, and its configured limit is not reserved. A Gateway's first move sums the cgroups of `php8.5-fpm.service` and each active `orbit-*` unit whose working directory is the Gateway app.
+
+The check refuses before anything wakes, with `deployment.node_capacity` or, for a Gateway, `gateway.release_node_capacity`, when a figure cannot be read or when the held memory of a measured active unit or running or frozen container is not positive. Container swap may be zero.
+
 The release size is the largest known size. A deploy takes it from its recorded builds, its preparation container, and the legacy checkout on a first move. A Gateway takes the ZFS referenced size of its live container, which counts the blocks a clone shares with its origin. On its first move from the host, it sums the serving tree `/home/orbit/orbit` with its Composer dependencies, the web build `/home/orbit/web/current`, and the packed Git history of `/home/orbit/shared/orbit.git`. A Gateway without a positive measurement refuses with `gateway.release_node_capacity`.
 
 ## Host paths
@@ -129,7 +135,7 @@ Production container deploys and rollbacks report these error codes:
 | Code | Cause |
 | --- | --- |
 | `deployment.host_path_unsupported` | Command or environment references an unmapped host path |
-| `deployment.node_capacity` | Insufficient RAM, swap, or storage pool headroom on the Node |
+| `deployment.node_capacity` | Insufficient RAM, swap, or storage pool headroom on the Node, or a preparation or live container whose memory cannot be measured |
 | `deployment.not_ready` | Candidate failed private readiness checks |
 | `deployment.selection_invalid` | Live link, inventory, or `after_activation` step order drifted, or the commit is already retained as `live` or `old`: a new deploy needs a distinct commit, and `instance:rollback` selects `old` |
 | `deployment.selection_unconfirmed` | Gateway has no confirmed release receipt after recovery; re-run `instance:deploy` |

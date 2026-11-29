@@ -254,3 +254,34 @@ it('keeps the enabled families at agent 0.51.0, which deletes the process action
     expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.51.0')['enabled'] ?? '')
         ->toContain("process\n")->toContain("incus\n");
 });
+
+it('keeps the enabled families at agent 0.52.0, which adds file.read content ranges as a feature', function () use ($artifacts): void {
+    // Agent 0.52.0 gives file.read a typed `content` range (#4340). It is an input of a known host action, advertised as the
+    // feature file.read_content, never a family.
+    foreach (['file.read_content', 'file.read'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.52.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.51.0')['enabled'] ?? null);
+    }
+
+    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.52.0')['enabled'] ?? '')
+        ->toContain("host\n");
+});
+
+it('keeps the enabled families at agent 0.53.0, which adds the ufw tuple, fence and rule list inside the firewall family', function () use ($artifacts): void {
+    // Agent 0.53.0 gives ufw.ensure_rule a comment-owned tuple and a fence, and adds the read-only ufw.rule.list (#4342). The
+    // inputs are advertised as the features ufw.ensure_rule_tuple and ufw.ensure_rule_fenced, never as families; the new action
+    // sits in the known firewall family.
+    foreach (['ufw.ensure_rule_tuple', 'ufw.ensure_rule_fenced', 'ufw.rule.list', 'ufw'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+    expect(NodeExecutorInput::FamilySince['firewall'])->toBe('0.16.0');
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.53.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.52.0')['enabled'] ?? null);
+    }
+});
