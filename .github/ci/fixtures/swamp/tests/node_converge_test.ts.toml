@@ -72,6 +72,8 @@ cases = [
   "an Instance that comes or goes does not move the roles digest; a changed T3 drop-in or other role input does",
   "a changed shipped Tool file that the Tool helper imports moves the tools digest",
   "a record of the other kind's phases never matches and never refuses the run",
+  "a node converge whose host lists a copy's abandoned runs skips every phase on a repeat that reads the same list",
+  "a role Operation whose runtime lists a copy's abandoned runs skips every role phase on a repeat that reads the same list",
   "a role Operation's digests skip every role phase only when its written input, kind and code did not move",
   "a node:add role run compares with the empty record its enrollment intent carries, and an intent with no record is refused",
   "each skippable role phase is guarded by the role digests; every other role step runs as before",
