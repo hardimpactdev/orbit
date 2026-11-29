@@ -186,6 +186,15 @@ Pest commands executed inside a task check inherit CI's bounded execution timeou
 
 Before running a handoff check (`phase: handoff`), `task-instance-check` runs `task-copy-base` and merges `refs/remotes/origin/<default>` if clean; merge conflicts fail the check with conflicting paths.
 
+The check's commit phase records the merge facts of the commit it wraps in the check's `merge_facts`. They are:
+
+- its parents, and which of them the merged default head holds;
+- whether its tree is Git's own clean merge of its two parents (`git merge-tree --write-tree`);
+- whether Orbit's commit changes that tree;
+- the `git patch-id --stable` of the task diff `merge-base(<default head>, <commit>)..<commit>`.
+
+Every read uses `git --no-replace-objects`, as the publication scanner does, so the facts describe the objects that publish pushes. A check with no default head records none. So does a repository with grafts or a shallow history, and a candidate that wraps another commit. [A carried approval](#a-carried-approval) reads the facts.
+
 ### Handoff CI
 
 Projects requiring hosted CI on handoff checks record CI evidence in `result.ci`; container handoffs requiring hosted CI currently refuse with `tasks.instance_hosted_check_unavailable`.
@@ -271,11 +280,38 @@ Each blocking finding gives its [category](#the-review-receipt), file and line, 
 
 The reviewer's approved summary populates the pull request body when Orbit publishes the task branch.
 
+### A carried approval
+
+An approved check C0 may merge main. Its new passed handoff check C1 of the same subtask then takes C0's approval without a reviewer turn only when both conditions hold. `TaskApprovalCarry` is the one rule. Completion, publish, the merge round, the merge evidence and the work's review all read its one chain.
+
+The first condition is a clean merge. C1's commit wraps a merge with no tree change of its own. The merge's two parents are exactly C0's commit and a commit that the merged default head holds. Its tree is the tree Git's merge of the two makes on its own. A resolved conflict, an extra commit, or a merge of anything else fails it.
+
+The second condition is the same diff. C1's task diff has the patch-id of C0's. A change of main that touches the task's lines changes it, with or without a conflict.
+
+The approval is one reviewer turn that ended done with an accepted `approve` review receipt. C0 is the check that turn reviewed, its `check` input. C0 itself must hold the merge facts, and its own patch-id is the one C1 is compared with.
+
+A repeat check of C0's commit never supplies facts or a patch-id that C0 lacks, and never hides the approval, which is found by its turn. Pull request text alone is no approval, and a review row rejected as `no_receipt` never carries.
+
+A merge commit with no approval takes the carry of its own check's clean merge, so chains such as C0, C1, C2 carry; a guard stops only a cycle.
+
+Only the subtask's newest reviewer turn can approve. The approval carries only when its turn is the subtask's most recent `tasks.copy_turn` with role reviewer, of any status or end, by Operation id. Any newer reviewer turn disqualifies it, whatever its receipt, an overwrite of a receipt, or its end. No overwritable receipt decides whether a rejection happened. The newer turn's own approval may then carry, through its own reviewed check only. Nothing carries in these cases:
+
+- a newer reviewer turn, as above;
+- a check that did not pass;
+- a check that recorded no merge facts;
+- a group with a final review subtask: a carried approval is no final review, and it writes no reviewed commit (ADR 0203).
+
+The first read that finds the carry records it on C1. `approval_carried_from_check_id` names C0. Unless a reviewer sent its own text, C1 takes the text that the approving turn sent. Publication still needs that text. An `approval carried` Activity entry on the group names both checks and both commits. It also names the approving turn, the merge, its parents, the default head and both patch-ids. Any other C1 needs a reviewer turn, as before.
+
+In a gated group, the completion of the subtask and the publish of C1 accept the carry in place of an approving review row. The subtask's latest delivery row must still be accepted for C1's commit. A task with no subtask reads `work_review: approved` while a carry recorded on its newest check still holds.
+
 ## Publication, PRs, and merge
 
 ### Publish an external group
 
 `POST /api/v1/tasks/{task}/publish` (`tasks.publish`) exports the verified candidate bundle from the task copy, scans for secrets, pushes `task-{id}` to GitHub via a short-lived App token, and opens or updates the pull request.
+
+The done check is the newest handoff check of the last completed subtask. The reviewer approved it, or [a carried approval](#a-carried-approval) reached it. Publish takes either as approved, with the check's pull request text.
 
 ### Publication state
 
@@ -313,6 +349,8 @@ Projects that opt into automated review and merge allow Orbit to review incoming
 
 `POST /api/v1/tasks/{task}/pr-ready` (`tasks.pr_ready`), `POST /api/v1/tasks/{task}/pr-merge` (`tasks.pr_merge`), and `POST /api/v1/projects/{project}/pr-merge` (`project.pr_merge`) mark PRs ready and execute App-authenticated merges.
 
+`tasks.pr_merge` needs the reviewer's GitHub approval of the exact head. The approval of any commit of the head check's validated chain also counts ([A carried approval](#a-carried-approval)). Otherwise it refuses `tasks_pr.approval_missing`.
+
 ### No merge
 
 Task copy pull requests do not auto-merge through the legacy merge endpoint (`409 tasks.copy_pr_no_merge`); merge through GitHub or the configured review-and-merge workflow.
@@ -320,6 +358,8 @@ Task copy pull requests do not auto-merge through the legacy merge endpoint (`40
 ### The merge round
 
 `task:merge-round` resolves rebase/merge conflicts when a copy publish conflicts with a newer default branch.
+
+Each tick runs the next step after the conflicted publish: sync, implementer turn, handoff check C1, reviewer turn, publish. C0's approval may carry to C1 ([A carried approval](#a-carried-approval)). Then the round skips the reviewer turn and publishes C1 with C0's pull request text. Otherwise the reviewer reviews the merge.
 
 ### Trusted GitHub feedback
 

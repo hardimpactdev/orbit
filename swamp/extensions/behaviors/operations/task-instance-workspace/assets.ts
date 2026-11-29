@@ -30,6 +30,17 @@ const Run = z.object({
     exitCode: z.number().int(),
     stdout: z.string().optional(),
 }).strict();
+// What a check's commit records to carry an approval (docs/reference/tasks.md#a-carried-approval).
+export const MergeFacts = z.object({
+    wrapped: Hash,
+    parents: z.array(Hash).max(64),
+    default_commit: Hash,
+    default_parents: z.array(Hash).max(64),
+    git_merge: z.boolean(),
+    tree_changed: z.boolean(),
+    merge_base: Hash,
+    patch_id: Hash.nullable(),
+}).strict();
 const Snapshot = z.object({
     runtime: z.object({ project: z.string(), name: z.string() }),
     snapshot_id: z.string().uuid(),
@@ -121,7 +132,11 @@ const Evidence = z.union([
         changed: z.literal(false),
     }).strict(),
     // A clean checked tree makes no commit, so the commit phase may change nothing.
-    z.object({ commit_read: Run, changed: z.boolean() }).strict(),
+    z.object({
+        commit_read: Run,
+        merge_facts: MergeFacts.nullable(),
+        changed: z.boolean(),
+    }).strict(),
     z.object({
         ref: z.string().regex(/^refs\/orbit\/check-operations\/[1-9][0-9]*$/),
         commit: Hash,
