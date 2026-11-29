@@ -1250,7 +1250,11 @@ Signed `sleep` saves every non-`max` `memory.swap.max` limit in the container cg
 
 `discard` removes the saved plan and limits record after a stop or fresh boot. Containers frozen by the kernel while Incus reports them running refuse with `instance.container_frozen_unmanaged`.
 
+### A fenced discard
+
 `discard` refuses `instance.power_discard_failed` unless Incus reports the container stopped or absent. It is fenced, as a receipt-bound removal needs: an order that expires before the Instance's target lock settles nothing, and its answer goes back only after its `done` record. An executor reports `discard.fenced` from the release that fences it.
+
+### The legacy helper's discard
 
 With `"legacy": true` (feature `discard.legacy`), `discard` first runs main's fixed call of the legacy Python helper, as `instance.destroy` does: `timeout 60 systemd-run --unit=orbit-instance-power-<id> --wait --pipe --collect --quiet /usr/local/libexec/orbit-instance-power discard --instance <id>`. The helper's own unit serializes the call with a helper still at work. While that unit is loaded, the call starts again every 250 ms, 40 starts at most.
 
