@@ -263,12 +263,12 @@ Known differences from main:
 - The removal never answers `instance.removal_dataset_taken`. Incus 7.0.2 deletes an instance or a volume whose dataset is missing, so the removal holds no dataset repair. A refused delete answers `instance.removal_incomplete`.
 - `error.detail` is diagnostic text. The primitives log their detail on the Node. A failed step usually answers the fixed sentence with `stderr_recorded: false`, and the code and the failed step are main's.
 - A rule under the Instance's prefix in a shape `ufw.ensure_rule` cannot address refuses the removal at `ruleplan`, where main deleted it by its text.
-- The custom-volume disks are detached before the delete, so a delete Incus refuses for another cause than protection leaves them detached; main's left them attached.
+- The custom-volume disks are detached before the delete. A delete that Incus refuses for a cause other than protection leaves them detached, where main's left them attached.
 - `guard` reads only the container's own configuration: a protection that a profile sets refuses at `delete`, after the detach.
 - In legacy mode, `discard` can store `instance.restore_readers_busy` after the helper already discarded its state. That step fails. A retry discards again, because both discards are repeatable.
 - A cancel stops the removal at the next step boundary, after each published order's receipt.
 
-An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. A `remove` that was never published fails as `instance.removal_incomplete` at `Delete the container` before any deadline or retry sends it (`Engine::retire`), and the retry runs the composed steps. A published `remove` may still be deleting on its Node, so it keeps the Instance's fence: the signer no longer signs a resend, and only its own terminal receipt decides the Operation, as on main. The same holds for the removal's published `dns-<node>` and `withdraw-<node>` steps.
+An Operation bound before this release still has main's one `remove` step on the deleted `instance.destroy` action. A `remove` that was never published fails as `instance.removal_incomplete` at `Delete the container` before any deadline or retry sends it (`Engine::retire`), and the retry runs the composed steps. A published `remove` may still be deleting on its Node, so it keeps the Instance's fence: the signer refuses to sign a resend, and only its own terminal receipt decides the Operation, as on main. The same holds for the removal's published `dns-<node>` and `withdraw-<node>` steps.
 
 The Gateway binds the steps and takes the Instance's Operation lock in the same transaction, before publishing the start. The existing removal projection deletes the records only after every step succeeds.
 
