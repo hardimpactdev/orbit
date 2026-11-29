@@ -11,7 +11,6 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
 use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
-use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\GitHub\GitHubRepository;
 use App\Domain\GitHub\RepositoryReadAccess;
@@ -138,7 +137,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
     /** How long the Gateway keeps the admitted credential: the executor journal's replay window, and an hour more. */
     private const int CredentialSeconds = ExecutorJournalLookup::RetentionMs / 1000 + 3600;
 
-    public function __construct(private TaskSyncProjection $projection, private RepositoryReadAccess $reads, private MachineBus $bus) {}
+    public function __construct(private TaskSyncProjection $projection, private RepositoryReadAccess $reads) {}
 
     /**
      * Decided once, when routing, after every step's action and feature (StepSpec): the intent names the group's own running copy on that
@@ -232,8 +231,8 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         $node = ValidatedData::integer($operation->node_id);
         $instance = (string) ValidatedData::integer($intent['instance_id']);
         $copy = (string) $node;
-        $step = static fn (string $name, string $action, string $target, array $after, array $features = [], int $budget = 60_000, bool $onFailure = false): StepSpec => new StepSpec($name, $node, $action, $target, $after, budgetMs: $budget, resendMs: 30_000, onFailure: $onFailure, features: $features);
-        $local = static fn (string $name, array $after): StepSpec => new StepSpec($name, 0, 'tasks.sync', 'gateway', $after);
+        $step = static fn (string $name, string $action, string $target, array $after, array $features = [], int $budget = 60_000, bool $onFailure = false): StepSpec => new StepSpec($name, $node, $action, $target, ValidatedData::stringList($after), budgetMs: $budget, resendMs: 30_000, onFailure: $onFailure, features: ValidatedData::stringList($features));
+        $local = static fn (string $name, array $after): StepSpec => new StepSpec($name, 0, 'tasks.sync', 'gateway', ValidatedData::stringList($after));
 
         return [
             new StepSpec(self::Fetch, $node, 'instance.fetch_branch', "{$node}:fetch-{$instance}", budgetMs: 200_000, resendMs: 60_000, features: [self::SeedFeature]),
@@ -349,7 +348,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
                 default => throw new LogicException("Unknown sync step [{$step}]."),
             };
         }
-        $plan = in_array($step, [self::Fetch, self::ReadRef, self::Kept], true) ? null : self::plan($run);
+        $plan = static fn (): array => self::plan($run);
         $head = $step === self::Fetch ? null : self::head($run);
 
         return match ($step) {
@@ -364,7 +363,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             // The pin names the head for this bundle; the mirror's own branch may move under a later fetch.
             self::Pin => ['repository' => $mirror, 'ref' => $pin, 'state' => 'present', 'commit' => $head, 'expect' => self::answers($run, self::PinRead)[0]],
             // Without the copy's commits the mirror also holds: the bundle drops the ones it lacks.
-            self::Bundle => ['repository' => $mirror, 'ref' => $pin, 'exclude' => array_values(array_unique(array_filter([$plan['origin'], $plan['branch_commit']]))),
+            self::Bundle => ['repository' => $mirror, 'ref' => $pin, 'exclude' => array_values(array_unique(array_filter([$plan()['origin'], $plan()['branch_commit']]))),
                 'path' => $scratch.'/base.bundle', 'mode' => '0600'],
             self::Gid => ['user' => 'agent', 'at' => $in],
             self::GuestAbsent => ['at' => $in, 'state' => 'absent', 'path' => $guest, 'recursive' => true],
@@ -376,14 +375,14 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             // Objects only: no ref moves but the one compare-and-swap below.
             self::Import => ['repository' => self::Workspace, 'at' => $agent, 'ref' => $pin, 'source' => ['bundle' => ['path' => $guest.'/base.bundle']]],
             // The compare-and-swap on the literal ref, from the value read before: null requires the ref to be absent.
-            self::Move => ['repository' => self::Workspace, 'at' => $agent, 'ref' => $reference, 'state' => 'present', 'commit' => $head, 'expect' => $plan['origin']],
+            self::Move => ['repository' => self::Workspace, 'at' => $agent, 'ref' => $reference, 'state' => 'present', 'commit' => $head, 'expect' => $plan()['origin']],
             self::Facts => $repository([['ref' => $reference], ['holds' => [ValidatedData::string($copy['start'])]],
-                ['count' => ['from' => $plan['branch_commit'], 'to' => $head]], ['merge_base' => [$plan['branch_commit'], $head]],
+                ['count' => ['from' => $plan()['branch_commit'], 'to' => $head]], ['merge_base' => [$plan()['branch_commit'], $head]],
                 ...(($copy['approved'] ?? '') === '' ? [] : [['holds' => [ValidatedData::string($copy['approved'])]]])]),
             // The publish history rides in a blob, so no history outgrows the 4 KB order.
-            self::Paths => $repository([['common_paths' => ['to' => $plan['branch_commit'], 'base' => ValidatedData::string(self::answers($run, self::Facts)[3]),
+            self::Paths => $repository([['common_paths' => ['to' => $plan()['branch_commit'], 'base' => ValidatedData::string(self::answers($run, self::Facts)[3]),
                 'against' => ['blob' => ['content' => json_encode([$head, ...ValidatedData::stringList($copy['published'] ?? [])], JSON_THROW_ON_ERROR)]], 'names' => self::Names]],
-                ...(self::approvedHeld($run) ? [['is_ancestor' => [ValidatedData::string($copy['approved']), $plan['branch_commit']]]] : [])]),
+                ...(self::approvedHeld($run) ? [['is_ancestor' => [ValidatedData::string($copy['approved']), $plan()['branch_commit']]]] : [])]),
             default => throw new LogicException("Unknown sync step [{$step}]."),
         };
     }
@@ -498,7 +497,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         }
         [$origin, $held] = self::answers($run, self::ReadRef);
 
-        return ['origin' => is_string($origin) ? $origin : null, 'branch_commit' => $kept['head'], 'branch' => $branch, 'heads' => $kept['heads'] ?? null,
+        return ['origin' => is_string($origin) ? $origin : null, 'branch_commit' => ValidatedData::string($kept['head']), 'branch' => $branch, 'heads' => $kept['heads'] ?? null,
             'bundled' => $origin !== $head && $held === [], 'changed' => $origin !== $head];
     }
 

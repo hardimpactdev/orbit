@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 use App\Actions\Instances\StartInstanceDestroyAction;
 use App\Actions\Operations\CancelOperationAction;
-use App\Actions\Operations\ExpireOperationAction;
 use App\Actions\Tasks\StartTaskSyncAction;
 use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineKinds;
