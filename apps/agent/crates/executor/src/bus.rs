@@ -119,8 +119,9 @@ fn job_for(client: &async_nats::Client, context: &jetstream::Context, node: &str
 }
 
 /// Answers signed read orders on core NATS request/reply, `orbit.node.<node>.reads` (docs/reference/executor.md#signed-reads):
-/// a read changes nothing, so it needs no stream, no receipt and no acknowledgement. Only a read-only action is answered here;
-/// any other order is refused, so a change always takes the durable order stream.
+/// a read changes nothing, so it needs no stream, no receipt and no acknowledgement. Only a read that stays outside the journal
+/// is answered here ([`orbit_executor_core::action::Action::outside_journal`]); any other order is refused, so a change, and a
+/// read that journals its first answer, always takes the durable order stream.
 async fn answer_reads<R: Run + 'static>(job: Job, settings: Arc<Settings>, executor: Arc<Executor<R>>, log: Log) {
     if !orbit_executor_core::action::Action::ALL.iter().copied().any(|action| action.read_only() && settings.enabled.allows(action)) {
         return;
@@ -253,6 +254,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
         features.push("posix.acl.tree_options");
     }
+    // `posix.acl.ensure` takes `hard_links: change`: the tree walk changes a plain file of more than one name, as `setfacl -R`.
+    if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
+        features.push("posix.acl.tree_hard_links");
+    }
     // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
     // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
@@ -263,9 +268,14 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitRestart) {
         features.push("systemd.unit.restart_parity");
     }
-    // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it.
+    // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
+    if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitRead) {
+        features.push("systemd.unit.read_replay");
+    }
+    // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it. And
+    // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitWorktreeRead) {
-        features.push("git.worktree.renames");
+        features.extend(["git.worktree.renames", "git.worktree.counts_only"]);
     }
     // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
     if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
@@ -275,6 +285,10 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     // `process.restart`.
     if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerRestart) {
         features.push("docker.container.restart_parity");
+    }
+    // `docker.container.read` takes `replay: "first"`, as `systemd.unit.read` does.
+    if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerRead) {
+        features.push("docker.container.read_replay");
     }
     // `git.history.read` takes the queries `ref` and `common_paths`.
     if settings.enabled.allows(orbit_executor_core::action::Action::GitHistoryRead) {
@@ -363,7 +377,7 @@ impl Job {
         .await
         .unwrap_or_else(|_| Err(serde_json::json!({"status": "refused", "reason": "executor.panicked", "node_clock_ms": now})));
         let verified = match checked {
-            Ok(verified) if verified.action().read_only() => verified,
+            Ok(verified) if verified.action().outside_journal(verified.input()) => verified,
             Ok(_) => return serde_json::json!({"status": "refused", "reason": "executor.not_a_read", "node_clock_ms": now}),
             Err(refused) => return with_unverified_identity(refused, &wire),
         };
@@ -619,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_report_lists_the_acl_tree_scope_its_options_and_strict_units_with_the_host_family() {
+    fn capability_report_lists_the_acl_tree_scope_its_options_its_hard_links_and_strict_units_with_the_host_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -630,18 +644,18 @@ mod tests {
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
         };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity"]));
+        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
-        assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity", "docker.container.restart_parity"]));
+        assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity", "docker.container.restart_parity", "docker.container.read_replay"]));
         // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
         assert_eq!(
             capability_report(&settings("host\ngit"))["features"],
-            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "git.worktree.renames", "git.worktree.counts_only", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
     }
 
     #[test]
-    fn capability_report_lists_worktree_renames_the_history_queries_and_objects_only_fetch_with_the_git_family() {
+    fn capability_report_lists_worktree_renames_and_counts_only_the_history_queries_and_objects_only_fetch_with_the_git_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -654,10 +668,10 @@ mod tests {
         };
         assert_eq!(
             capability_report(&settings("git"))["features"],
-            serde_json::json!(["git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
         let without = capability_report(&settings("host\ndocker"));
-        for feature in ["git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
+        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
             assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
         }
         // The docker and git families report both sets, each beside the other.
@@ -665,8 +679,10 @@ mod tests {
             capability_report(&settings("git\ndocker"))["features"],
             serde_json::json!([
                 "git.worktree.renames",
+                "git.worktree.counts_only",
                 "docker.container.parity",
                 "docker.container.restart_parity",
+                "docker.container.read_replay",
                 "git.history.ref",
                 "git.history.common_paths",
                 "git.fetch.objects_only"
@@ -681,12 +697,16 @@ mod tests {
                 "tls.csr_input",
                 "posix.acl.tree",
                 "posix.acl.tree_options",
+                "posix.acl.tree_hard_links",
                 "systemd.unit.strict",
                 "systemd.unit.strict_parity",
                 "systemd.unit.restart_parity",
+                "systemd.unit.read_replay",
                 "git.worktree.renames",
+                "git.worktree.counts_only",
                 "docker.container.parity",
                 "docker.container.restart_parity",
+                "docker.container.read_replay",
                 "git.history.ref",
                 "git.history.common_paths",
                 "git.fetch.objects_only"

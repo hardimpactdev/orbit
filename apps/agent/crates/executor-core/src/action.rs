@@ -62,10 +62,13 @@ macro_rules! actions {
 
             /// How the journal keeps one order of this action from acting twice: the table's flag, except that a
             /// `systemd.unit.restart` with `parity: true` journals its note before it restarts, so it is once per order and
-            /// its recovery reads the note (docs/reference/executor.md#the-host-family).
+            /// its recovery reads the note (docs/reference/executor.md#the-host-family), and that a `systemd.unit.read` or a
+            /// `docker.container.read` with `replay: "first"` journals its first answer (docs/reference/executor.md#journaled-reads).
             pub fn replay(self, input: &serde_json::Value) -> Replay {
                 if self == Self::SystemdUnitRestart && input.get("parity") == Some(&serde_json::Value::Bool(true)) {
                     Replay::OncePerOrder
+                } else if matches!(self, Self::SystemdUnitRead | Self::DockerContainerRead) && input.get("replay").and_then(serde_json::Value::as_str) == Some("first") {
+                    Replay::First
                 } else if self.at_most_once() {
                     Replay::AtMostOnce
                 } else if self.once_per_order() {
@@ -73,6 +76,12 @@ macro_rules! actions {
                 } else {
                     Replay::Repeatable
                 }
+            }
+
+            /// Whether an order runs outside the journal and the target lock, so a repeat is a fresh read: a read, unless it
+            /// journals its first answer ([`Replay::First`]).
+            pub fn outside_journal(self, input: &serde_json::Value) -> bool {
+                self.read_only() && self.replay(input) != Replay::First
             }
 
             /// Whether the action makes one new item per order, such as a session: crash recovery never runs it again.
@@ -131,6 +140,9 @@ pub enum Replay {
     AtMostOnce,
     /// [`Action::once_per_order`].
     OncePerOrder,
+    /// A read whose first answer, success or failure, is journaled under its order and answers every later delivery of
+    /// that order, across executor restarts. The answer goes back only once its `done` record is written.
+    First,
 }
 
 /// Whether an action's flags in the [`actions!`] table hold the one asked for. Any other word fails the build.
@@ -448,6 +460,22 @@ mod tests {
         assert_eq!(Action::SystemdUnitEnsure.replay(&parity), Replay::Repeatable);
         assert_eq!("systemd.unit.read".parse(), Ok(Action::SystemdUnitRead));
         assert!(Action::SystemdUnitRead.read_only());
+        // Only the two reads of a restart take `replay: "first"`; any other value, or another read, stays outside the journal.
+        let first = serde_json::json!({"unit": "web.service", "replay": "first"});
+        for read in [Action::SystemdUnitRead, Action::DockerContainerRead] {
+            assert_eq!(read.replay(&first), Replay::First, "{read}");
+            assert!(!read.outside_journal(&first), "{read}");
+            assert!(read.outside_journal(&serde_json::json!({"unit": "web.service"})), "{read}");
+            // Only the string "first" opts in, as the families' typed inputs read it; they refuse every other value.
+            for other in [serde_json::json!("last"), serde_json::json!("First"), serde_json::Value::Null, serde_json::json!({"first": null}), serde_json::json!(["first"]), serde_json::json!(["first", 1])] {
+                assert!(read.outside_journal(&serde_json::json!({"replay": other})), "{read} {other}");
+            }
+        }
+        // A positional input has no `replay` slot: it classifies as a plain read, and both families refuse an added slot.
+        assert!(Action::SystemdUnitRead.outside_journal(&serde_json::json!(["web.service", 2000, "first"])));
+        assert!(Action::DockerContainerRead.outside_journal(&serde_json::json!(["/run/docker.sock", "web-1", 2, "first"])));
+        assert!(Action::FileRead.outside_journal(&first));
+        assert!(!Action::ProcessReadInstance.outside_journal(&first));
         assert_eq!("incus.volume.ensure".parse(), Ok(Action::IncusVolumeEnsure));
         assert!(Enabled::parse("incus\n").expect("valid file").allows(Action::IncusAclEnsure));
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));
