@@ -1,16 +1,25 @@
 #!/usr/bin/env node
 // Keeps the executor's actions to primitives (ADR 0271 N3; docs/reference/executor.md#primitives). Every action in the
 // Rust enum has a Built row in the catalogue, or waits in docs/reference/executor-actions-predating.txt until its
-// rewrite. That list may only shrink, and no new action is named after an Orbit concept.
-const { readFileSync } = require('node:fs')
+// rewrite. That list may only shrink, and no new action is named after an Orbit concept. No executor Rust holds an Orbit
+// literal either (docs/reference/executor.md#no-orbit-literal): see the literal check below.
+const { readFileSync, readdirSync } = require('node:fs')
 const { execFileSync } = require('node:child_process')
-const { resolve } = require('node:path')
+const { resolve, dirname, basename, join, relative } = require('node:path')
 
 const root = resolve(__dirname, '..')
 const ENUM = 'apps/agent/crates/executor-core/src/action.rs'
 const PAGE = 'docs/reference/executor.md'
 const LIST = 'docs/reference/executor-actions-predating.txt'
 const SIGNER = 'apps/gateway/app/Domain/Executor/ExecutorOrderSigner.php'
+const CRATES = 'apps/agent/crates'
+const ALLOWED = 'docs/reference/executor-literals-allowed.txt'
+const LITERALS = 'docs/reference/executor-literals-predating.txt'
+// The crate of the predating actions, which the literal check skips until their rewrite deletes it.
+const PREDATING_CRATES = ['instance']
+// An Orbit word in any case and spelling (`orbit:`, `orbit-`, `/etc/orbit`, `ORBIT_`, `Orbit`), an Instance's or a Node's
+// name (`instance-{id}`, `app-instance-`, `node-{id}`), or a path of the Gateway's API (`/api/v1/`).
+const LITERAL = /(?<![a-z])orbit(?![a-z])|instance-(?:[0-9]|\{)|app-instance-|\/api\/v1\/|node-(?:[0-9]|\{)/gi
 const CONCEPTS = ['instance', 'route', 'process', 'schedule', 'task', 'project', 'node', 'orbit', 't3']
 // The first word of a name, also in the plural: `instances.rename` and `route_publish` name a concept too.
 const concept = (action) => { const word = action.split(/[._]/)[0]; return CONCEPTS.includes(word) || CONCEPTS.includes(word.replace(/s$/, '')) }
@@ -77,14 +86,253 @@ for (const action of predating) {
   if (!actions.includes(action)) fail(`${LIST}: ${action} is no action; remove the line`)
   if (built.has(action) || planned.has(action)) fail(`${LIST}: ${action} has a catalogue row; remove the line`)
 }
-if (process.env.BASE) {
-  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-  let before = null
-  try { git('cat-file', '-e', `${process.env.BASE}^{commit}`) } catch { fail(`BASE ${process.env.BASE} is no commit here, so the list cannot be compared`) }
-  // A base from before the list has no file to compare.
-  try { before = git('show', `${process.env.BASE}:${LIST}`) } catch {}
-  if (before !== null) for (const action of predating) if (!list(before).includes(action)) fail(`${LIST}: ${action} is new; the list may only shrink, so add a primitive instead`)
+// The literal check: a string literal in an executor crate's production Rust, outside its comments and its test items, holds no
+// Orbit literal (LITERAL), in its source text or its decoded value. A legitimate whole word, such as the agent's binary name, has a
+// line with its reason in ALLOWED. A literal that predates the check has a line `<path> <word> <count>` in LITERALS: the file may
+// hold that word at most that many times, and the list may only shrink.
+// The decoded value of a string literal's escapes.
+const decode = (raw) => raw.replace(/\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F_]+)\}|\n\s*|(.))/gs, (all, hex, code, simple) => {
+  if (hex) return String.fromCharCode(parseInt(hex, 16))
+  if (code) return String.fromCodePoint(parseInt(code.replace(/_/g, ''), 16))
+  if (simple === undefined) return ''
+  return { n: '\n', r: '\r', t: '\t', 0: '\0' }[simple] ?? simple
+})
+// Whether a cfg predicate holds only in a test build: `test`, an `all(...)` with such a part, or an `any(...)` of such parts.
+const testOnly = (predicate) => {
+  if (predicate === 'test') return true
+  const nested = predicate.match(/^(all|any)\((.*)\)$/s)
+  if (!nested) return false
+  const parts = []
+  let depth = 0
+  let part = ''
+  for (const char of nested[2]) {
+    if (char === ',' && depth === 0) { parts.push(part); part = ''; continue }
+    if (char === '(') depth++
+    if (char === ')') depth--
+    part += char
+  }
+  if (part !== '') parts.push(part)
+  return nested[1] === 'all' ? parts.some(testOnly) : parts.length > 0 && parts.every(testOnly)
+}
+const rust = (text) => {
+  // Tokens: strings, words, lifetimes, characters and punctuation; comments and doc comments are dropped.
+  const tokens = []
+  let line = 1
+  const at = (pattern, i) => { pattern.lastIndex = i; return pattern.exec(text) }
+  for (let i = 0, space = true; i < text.length; space = false) {
+    const start = i
+    let match
+    if (/\s/.test(text[i])) { i++; space = true }
+    else if (text.startsWith('//', i)) { const end = text.indexOf('\n', i); i = end < 0 ? text.length : end; space = true }
+    else if (text.startsWith('/*', i)) {
+      // Block comments nest.
+      for (let depth = 0; i < text.length && (depth > 0 || i === start);) {
+        if (text.startsWith('/*', i)) { depth++; i += 2 } else if (text.startsWith('*/', i)) { depth--; i += 2 } else i++
+      }
+      space = true
+    } else if ((match = at(/[bc]?r(#*)"/y, i))) {
+      const close = text.indexOf(`"${match[1]}`, i + match[0].length)
+      const end = close < 0 ? text.length : close
+      const raw = text.slice(i + match[0].length, end)
+      tokens.push({ kind: 'string', raw, value: raw, line, space })
+      i = end + 1 + match[1].length
+    } else if ((match = at(/[bc]?"/y, i))) {
+      let end = i + match[0].length
+      while (end < text.length && text[end] !== '"') end += text[end] === '\\' ? 2 : 1
+      const raw = text.slice(i + match[0].length, end)
+      tokens.push({ kind: 'string', raw, value: decode(raw), line, space })
+      i = end + 1
+    } else if ((match = at(/b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|[^])|[^\\'\n])'/yu, i)) || (match = at(/'?[A-Za-z_][A-Za-z0-9_]*|[0-9][A-Za-z0-9_]*/y, i))) {
+      tokens.push({ kind: 'word', value: match[0], line, space })
+      i += match[0].length
+    } else {
+      const punct = ['::', '->', '=>', '>=', '<='].find((symbol) => text.startsWith(symbol, i)) ?? text[i]
+      tokens.push({ kind: 'punct', value: punct, line, space })
+      i += punct.length
+    }
+    for (let k = start; k < i; k++) if (text[k] === '\n') line++
+  }
+  const is = (k, value) => tokens[k]?.kind === 'punct' && tokens[k].value === value
+  const opens = (k) => tokens[k]?.kind === 'punct' && '([{'.includes(tokens[k].value)
+  const closes = (k) => tokens[k]?.kind === 'punct' && ')]}'.includes(tokens[k].value)
+  // The index after the bracket group that opens at `from`.
+  const group = (from) => {
+    let depth = 0
+    for (let k = from; k < tokens.length; k++) {
+      if (opens(k)) depth++
+      else if (closes(k) && --depth === 0) return k + 1
+    }
+    return tokens.length
+  }
+  // The index after the item, field, arm or statement that starts at `from`: its `;` or `,` outside brackets and generics, or
+  // its closing `}`; at a bracket that closes its parent, the parent's. A `<` without a space before it opens generics, as
+  // rustfmt writes them.
+  const item = (from) => {
+    let depth = 0
+    let angle = 0
+    for (let k = from; k < tokens.length; k++) {
+      if (opens(k)) depth++
+      else if (closes(k)) { if (depth === 0) return k; if (--depth === 0 && tokens[k].value === '}') return k + 1 }
+      else if (depth > 0) continue
+      else if (is(k, '<') && (!tokens[k].space || is(k - 1, '::'))) angle++
+      else if (is(k, '>') && angle > 0) angle--
+      else if ((is(k, ';') || is(k, ',')) && angle === 0) return k + 1
+    }
+    return tokens.length
+  }
+  // An attribute's text, its strings quoted.
+  const attribute = (from, to) => tokens.slice(from, to).map((token) => token.kind === 'string' ? JSON.stringify(token.value) : token.value).join('')
+  // `#[test]`, `#[tokio::test]` with or without arguments, or a cfg that holds only in a test build.
+  const test = (text) => /^(?:[A-Za-z_][A-Za-z0-9_]*::)*test(?:\(.*\))?$/s.test(text) || (/^cfg\(.*\)$/s.test(text) && testOnly(text.slice(4, -1)))
+  const strings = []
+  // Modules: each `mod name` with the inline modules around it, its `#[path]`, and whether it is a test item.
+  const modules = []
+  let testFile = false
+  const stack = []
+  let path = null
+  let inline = null
+  for (let k = 0; k < tokens.length;) {
+    if (is(k, '#') && is(k + 1, '!') && is(k + 2, '[')) {
+      const end = group(k + 2)
+      if (test(attribute(k + 3, end - 1))) {
+        // An inner test attribute makes its whole module a test: the file, or the inline module around it.
+        if (stack.length === 0) { testFile = true; break }
+        modules.push({ name: stack.at(-1), inline: stack.slice(0, -1).filter(Boolean), path: null, test: true, block: true })
+        k = item(end)
+        continue
+      }
+      k = end
+      continue
+    }
+    if (is(k, '#') && is(k + 1, '[')) {
+      const end = group(k + 1)
+      const text = attribute(k + 2, end - 1)
+      if (test(text)) {
+        // The test item and its children only: a `mod`, its file and folder.
+        let from = end
+        let own = path
+        while (is(from, '#') && is(from + 1, '[')) {
+          const next = group(from + 1)
+          const pathed = attribute(from + 2, next - 1).match(/^path=(".*")$/s)
+          if (pathed) own = JSON.parse(pathed[1])
+          from = next
+        }
+        const words = tokens.slice(from, from + 8).map((token) => token.value)
+        const at = words[0] === 'pub' ? (words[1] === '(' ? words.indexOf(')') + 1 : 1) : 0
+        if (words[at] === 'mod') modules.push({ name: words[at + 1], inline: stack.filter(Boolean), path: own, test: true })
+        k = item(from)
+        path = null
+        continue
+      }
+      const pathed = text.match(/^path=(".*")$/s)
+      if (pathed) { path = JSON.parse(pathed[1]); k = end; continue }
+      for (let j = k + 2; j < end; j++) if (tokens[j].kind === 'string') strings.push(tokens[j])
+      k = end
+      continue
+    }
+    const token = tokens[k]
+    if (token.kind === 'word' && token.value === 'mod' && tokens[k + 1]?.kind === 'word') {
+      if (is(k + 2, ';')) modules.push({ name: tokens[k + 1].value, inline: stack.filter(Boolean), path, test: false })
+      else if (is(k + 2, '{')) inline = tokens[k + 1].value
+      path = null
+      k += 2
+      continue
+    }
+    if (is(k, '{')) { stack.push(inline); inline = null }
+    else if (is(k, '}')) stack.pop()
+    else if (is(k, ';')) path = null
+    if (token.kind === 'string') strings.push(token)
+    k++
+  }
+  return { strings, modules, testFile }
+}
+// `<first word> <the rest>`, one per line.
+const pairs = (path) => list(readFileSync(`${root}/${path}`, 'utf8')).map((line) => { const [, head, rest] = line.match(/^(\S+)\s*(.*)$/); return [head, rest] })
+const allowed = new Map(pairs(ALLOWED))
+for (const [name, reason] of allowed) if (reason === '') fail(`${ALLOWED}: ${name} gives no reason`)
+// `<path> <word> <count>`, one per file and word.
+const inventory = (lines) => new Map(lines.map((line) => { const [path, word, count] = line.split(/\s+/); return [`${path} ${word}`, Number(count)] }))
+const known = inventory(list(readFileSync(`${root}/${LITERALS}`, 'utf8')))
+for (const [key, count] of known) if (!Number.isInteger(count) || count < 1) fail(`${LITERALS}: ${key} needs a count of 1 or more`)
+const used = new Set()
+const found = new Map()
+let crates = []
+try { crates = readdirSync(`${root}/${CRATES}`, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort() } catch { fail(`${CRATES}: no crates to read`) }
+for (const crate of PREDATING_CRATES) if (!crates.includes(crate)) fail(`${CRATES}/${crate} is gone; remove it from PREDATING_CRATES in bin/check-executor-actions`)
+for (const crate of crates) {
+  if (PREDATING_CRATES.includes(crate)) continue
+  // Executor crates only; the observer's contract crate is not one.
+  if (!/^name = "orbit-executor/m.test(readFileSync(`${root}/${CRATES}/${crate}/Cargo.toml`, 'utf8'))) continue
+  // Every Rust file of the crate, build.rs included, but its integration tests, benches and examples; then every file a
+  // `#[path]` loads from elsewhere.
+  const files = []
+  const walk = (dir, top) => {
+    for (const entry of readdirSync(`${root}/${dir}`, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.isDirectory()) { if (!top || !['target', 'tests', 'benches', 'examples'].includes(entry.name)) walk(`${dir}/${entry.name}`, false) }
+      else if (entry.name.endsWith('.rs')) files.push(`${dir}/${entry.name}`)
+    }
+  }
+  walk(`${CRATES}/${crate}`, true)
+  const parsed = new Map()
+  const tests = []
+  for (let index = 0; index < files.length; index++) {
+    const file = files[index]
+    let source
+    try { source = readFileSync(`${root}/${file}`, 'utf8') } catch { fail(`${file}: a #[path] module names no file`); continue }
+    const result = rust(source)
+    parsed.set(file, result)
+    // A module's folder: a mod.rs, lib.rs, main.rs or build.rs file's own, else the folder named after the file.
+    const own = ['lib.rs', 'main.rs', 'mod.rs', 'build.rs'].includes(basename(file)) ? dirname(file) : join(dirname(file), basename(file, '.rs'))
+    if (result.testFile) tests.push(file, `${own}/`)
+    for (const module of result.modules) {
+      const base = module.path === null ? join(own, ...module.inline) : (module.inline.length === 0 ? dirname(file) : join(own, ...module.inline))
+      const target = module.path === null ? null : relative(root, resolve(root, base, module.path))
+      if (module.test) {
+        if (target !== null) tests.push(target, `${target.replace(/\.rs$/, '')}/`)
+        else if (module.block) tests.push(`${join(base, module.name)}/`)
+        else tests.push(`${join(base, module.name)}.rs`, `${join(base, module.name)}/`)
+      } else if (target !== null && !files.includes(target)) files.push(target)
+    }
+  }
+  for (const [file, { strings }] of parsed) {
+    if (tests.some((path) => file === path || (path.endsWith('/') && file.startsWith(path)))) continue
+    for (const { raw, value, line } of strings) {
+      // The whitespace-separated words that hold a match, of the decoded value, else of the source text.
+      const words = (text) => [...new Set([...text.matchAll(LITERAL)].map((match) => text.slice(0, match.index).replace(/^.*\s/s, '') + text.slice(match.index).replace(/\s.*$/s, '')))]
+      const hits = words(value).length > 0 ? words(value) : words(raw)
+      for (const word of hits) {
+        if (allowed.has(word)) { used.add(word); continue }
+        const key = `${file} ${word}`
+        found.set(key, (found.get(key) ?? 0) + 1)
+        if (found.get(key) <= (known.get(key) ?? 0)) continue
+        fail(`${file}:${line}: "${word}" is an Orbit literal; take it from the order (docs/reference/executor.md#no-orbit-literal), or give a legitimate name its reason in ${ALLOWED}`)
+      }
+    }
+  }
+}
+for (const [name] of allowed) if (!used.has(name)) fail(`${ALLOWED}: no executor literal is ${name}; remove the line`)
+for (const [key, count] of known) {
+  const now = found.get(key) ?? 0
+  if (now === 0) fail(`${LITERALS}: no executor literal is ${key}; remove the line`)
+  else if (now < count) fail(`${LITERALS}: ${key} occurs ${now} time(s), not ${count}; lower its count`)
 }
 
-console.log(bad ? `${bad} problem(s)` : `all executor actions ok; ${built.size} built primitives, ${predating.length} actions predate the rule`)
+if (process.env.BASE) {
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+  try { git('cat-file', '-e', `${process.env.BASE}^{commit}`) } catch { fail(`BASE ${process.env.BASE} is no commit here, so the lists cannot be compared`) }
+  // A base from before a list has no file to compare.
+  const before = (path) => { try { return list(git('show', `${process.env.BASE}:${path}`)) } catch { return null } }
+  const actionsBefore = before(LIST)
+  if (actionsBefore !== null) for (const action of predating) if (!actionsBefore.includes(action)) fail(`${LIST}: ${action} is new; the list may only shrink, so add a primitive instead`)
+  const literalsBefore = before(LITERALS)
+  if (literalsBefore) {
+    const base = inventory(literalsBefore)
+    for (const [key, count] of known) {
+      if (!base.has(key)) fail(`${LITERALS}: ${key} is new; the list may only shrink, so take the name from the order instead`)
+      else if (count > base.get(key)) fail(`${LITERALS}: ${key} rises from ${base.get(key)} to ${count}; the list may only shrink`)
+    }
+  }
+}
+
+console.log(bad ? `${bad} problem(s)` : `all executor actions ok; ${built.size} built primitives, ${predating.length} actions predate the rule, ${[...known.values()].reduce((sum, count) => sum + count, 0)} executor literals predate the literal check`)
 process.exitCode = bad ? 1 : 0

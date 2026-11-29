@@ -34,3 +34,19 @@ impl Failure {
         }
     }
 }
+
+/// The optional inputs that this family's actions take, each with its block of the capability report and the wire name of the action that takes
+/// it: the report (`features`) names those of the enabled actions, block by block, and the Gateway sends an input only to a
+/// Node that names it.
+#[must_use]
+pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
+    &[
+        // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
+        (7, "docker.container.ensure", &["docker.container.parity"]),
+        // `docker.container.restart` takes `parity` and its `image`, `expect` and `restart_seconds`: the container branch of
+        // `process.restart`.
+        (7, "docker.container.restart", &["docker.container.restart_parity"]),
+        // `docker.container.read` takes `replay: "first"`, as `systemd.unit.read` does.
+        (7, "docker.container.read", &["docker.container.read_replay"]),
+    ]
+}

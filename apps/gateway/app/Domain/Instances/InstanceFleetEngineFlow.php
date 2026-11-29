@@ -18,6 +18,14 @@ use LogicException;
  */
 final readonly class InstanceFleetEngineFlow implements EngineDefinition
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        'instance.fleet' => self::class,
+    ];
+
+    /** It runs only on the engine, as part of `instance.create`'s flow: it is on whenever that kind is (`EngineKinds::Follows`). */
+    public const array Follows = ['instance.fleet' => 'instance.create'];
+
     /** The bound of the fleet's readiness wait, as the Swamp fleet start's (`fleet_ready_seconds`). */
     public const int ReadySeconds = 300;
 
