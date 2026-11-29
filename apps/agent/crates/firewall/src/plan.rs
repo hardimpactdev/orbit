@@ -47,30 +47,15 @@ pub struct Input {
     /// out, which keeps the positional forms of six and seven values, but never `null`.
     #[serde(default, deserialize_with = "given")]
     pub route: Option<bool>,
-    /// `in` or `out`: the rule's direction, `in` unless only `interface_out` is set.
-    #[serde(default, deserialize_with = "given")]
-    pub direction: Option<String>,
-    /// `log` or `log-all`.
-    #[serde(default, deserialize_with = "given")]
-    pub log: Option<String>,
     /// `in on <interface>`.
     #[serde(default, deserialize_with = "given")]
     pub interface_in: Option<String>,
-    /// `out on <interface>`.
+    /// `out on <interface>`, on a route rule with `interface_in`.
     #[serde(default, deserialize_with = "given")]
     pub interface_out: Option<String>,
-    /// One source port, a range or a list.
-    #[serde(default, deserialize_with = "given")]
-    pub source_port: Option<String>,
-    /// A ufw application as the source.
-    #[serde(default, deserialize_with = "given")]
-    pub source_app: Option<String>,
-    /// `any`, an address or a network; `any` when it is left out.
+    /// `any` or one address; `any` when it is left out.
     #[serde(default, deserialize_with = "given")]
     pub destination: Option<String>,
-    /// A ufw application as the destination.
-    #[serde(default, deserialize_with = "given")]
-    pub destination_app: Option<String>,
 }
 
 /// An optional field's value when it is given: an explicit `null` is refused, not read as left out.
@@ -124,14 +109,9 @@ pub fn validated(input: Input) -> Result<Rule, Refusal> {
         || !port_shape(&input.port)
         || !comment_shape(&input.comment)
         || input.route.is_some()
-        || input.direction.is_some()
-        || input.log.is_some()
         || input.interface_in.is_some()
         || input.interface_out.is_some()
-        || input.source_port.is_some()
-        || input.source_app.is_some()
         || input.destination.is_some()
-        || input.destination_app.is_some()
     {
         return Err(bad);
     }

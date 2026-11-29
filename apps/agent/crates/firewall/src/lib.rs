@@ -21,6 +21,10 @@ use plan::{check, inventory, validated, Input, Refusal};
 const UFW: &str = "/usr/sbin/ufw";
 const TIMEOUT: &str = "/usr/bin/timeout";
 
+/// A setting line of ufw's defaults, as `_get_defaults` matches it.
+static DEFAULT: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r#"^\w+="?\w+"?"#).expect("the setting pattern is a valid regex"));
+
 /// Why `ufw.ensure_rule` failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -53,7 +57,8 @@ pub trait Ufw {
     /// `firewall.read_failed` when the file cannot be read.
     fn records(&self, family: IpFamily) -> Result<String, Failure>;
 
-    /// Whether ufw keeps IPv6 rules: `IPV6=yes` in `/etc/default/ufw`.
+    /// Whether ufw keeps IPv6 rules: its `IPV6` setting is `yes`, read from `/etc/default/ufw` and `/etc/ufw/ufw.conf` as ufw
+    /// reads it.
     ///
     /// # Errors
     ///
@@ -102,7 +107,22 @@ impl Ufw for NodeUfw {
     }
 
     fn ipv6(&self) -> Result<bool, Failure> {
-        Ok(file("/etc/default/ufw")?.lines().any(|line| line.trim() == "IPV6=yes"))
+        // As ufw's `_get_defaults` reads it: both files, the later line wins, keys and values lower-cased and unquoted.
+        let mut ipv6 = None;
+        for path in ["/etc/default/ufw", "/etc/ufw/ufw.conf"] {
+            for line in file(path)?.lines() {
+                if !DEFAULT.is_match(line) {
+                    continue;
+                }
+                let mut parts = line.trim().split('=');
+                if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
+                    if key.eq_ignore_ascii_case("ipv6") {
+                        ipv6 = Some(value.to_lowercase().trim_matches(['"', '\'']).to_owned());
+                    }
+                }
+            }
+        }
+        Ok(ipv6.as_deref() == Some("yes"))
     }
 
     fn apply(&self, args: &[String]) -> Result<(), Failure> {

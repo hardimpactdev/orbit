@@ -14,7 +14,7 @@ struct Records {
     next: RefCell<Vec<[String; 2]>>,
     active: Cell<bool>,
     ipv6: Cell<bool>,
-    applied: RefCell<Vec<Vec<String>>>,
+    applied: RefCell<Vec<String>>,
 }
 
 impl Records {
@@ -40,7 +40,8 @@ fn file(records: &[&str]) -> String {
 }
 
 fn hex(text: &str) -> String {
-    text.bytes().map(|b| ["0123456789abcdef".as_bytes()[usize::from(b >> 4)], "0123456789abcdef".as_bytes()[usize::from(b & 15)]]).map(|pair| String::from_utf8_lossy(&pair).into_owned()).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    String::from_utf8(text.bytes().flat_map(|b| [DIGITS[usize::from(b >> 4)], DIGITS[usize::from(b & 15)]]).collect()).expect("hex")
 }
 
 fn with(record: &str, comment: &str) -> String {
@@ -61,7 +62,7 @@ impl Ufw for Records {
     }
 
     fn apply(&self, args: &[String]) -> Result<(), Failure> {
-        self.applied.borrow_mut().push(args.to_vec());
+        self.applied.borrow_mut().push(args.join(" "));
         let mut next = self.next.borrow_mut();
         if !next.is_empty() {
             *self.files.borrow_mut() = next.remove(0);
@@ -72,14 +73,17 @@ impl Ufw for Records {
 
 const T3: &str = "### tuple ### route:allow tcp 3773 10.253.0.12 any 0.0.0.0/0 in_wg0!out_orbitinst0";
 const DATABASE: &str = "### tuple ### allow tcp 5432 10.44.0.1 any 10.253.0.12 in_orbitinst0";
+const SSH4: &str = "### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in_orbitinst0";
+const SSH6: &str = "### tuple ### allow tcp 22 ::/0 any ::/0 in_orbitinst0";
 
 fn t3(ensure: &str) -> Value {
     json!({"action": "allow", "route": true, "interface_in": "wg0", "interface_out": "orbitinst0", "source": "any",
         "destination": "10.253.0.12", "port": "3773", "protocol": "tcp", "comment": "orbit:instance-12-t3", "ensure": ensure})
 }
 
-fn words(text: &str) -> Vec<String> {
-    text.split(' ').map(str::to_owned).collect()
+fn ssh(ensure: &str) -> Value {
+    json!({"action": "allow", "interface_in": "orbitinst0", "source": "any", "port": "22", "protocol": "tcp",
+        "comment": "orbit:ssh", "ensure": ensure})
 }
 
 #[test]
@@ -89,15 +93,16 @@ fn the_t3_route_rule_is_added_with_its_exact_comment_and_a_repeat_changes_nothin
     assert_eq!(ensure_rule(&ufw, &t3("present")), Ok(1));
     assert_eq!(
         *ufw.applied.borrow(),
-        [words("route allow in on wg0 out on orbitinst0 to 10.253.0.12 port 3773 proto tcp comment orbit:instance-12-t3")]
+        ["route allow in on wg0 out on orbitinst0 from any to 10.253.0.12 port 3773 proto tcp comment orbit:instance-12-t3"]
     );
     assert_eq!(ensure_rule(&ufw, &t3("present")), Ok(0));
     // A delete that leaves the record fails the read-back.
     assert_eq!(ensure_rule(&ufw, &t3("absent")), Err(Failure::from("firewall.remove_verify_failed")));
+    assert_eq!(ufw.applied.borrow().last().map(String::as_str), Some("--force route delete allow in on wg0 out on orbitinst0 from any to 10.253.0.12 port 3773 proto tcp"));
 }
 
 #[test]
-fn a_foreign_rule_with_the_same_traffic_refuses_before_any_write_whatever_its_action_log_or_comment() {
+fn a_foreign_record_with_the_same_traffic_refuses_before_any_write_whatever_its_action_log_or_comment() {
     for foreign in [
         with("### tuple ### route:deny tcp 3773 10.253.0.12 any 0.0.0.0/0 in_wg0!out_orbitinst0", "operator"),
         with("### tuple ### route:allow_log tcp 3773 10.253.0.12 any 0.0.0.0/0 in_wg0!out_orbitinst0", "orbit:instance-12-t3"),
@@ -109,12 +114,26 @@ fn a_foreign_rule_with_the_same_traffic_refuses_before_any_write_whatever_its_ac
         for ensure in ["present", "absent"] {
             assert_eq!(ensure_rule(&ufw, &t3(ensure)), Err(Failure::from("firewall.rule_foreign")), "{foreign} {ensure}");
         }
-        assert_eq!(*ufw.applied.borrow(), Vec::<Vec<String>>::new());
+        assert_eq!(*ufw.applied.borrow(), Vec::<String>::new());
     }
 }
 
 #[test]
-fn absent_deletes_its_own_rule_on_an_inactive_firewall_and_present_refuses_there() {
+fn a_route_rule_and_an_input_rule_are_different_traffic() {
+    let route = with("### tuple ### route:allow tcp 80 10.44.0.1 any 10.253.0.12 in_orbitinst0", "orbit:instance-12-web");
+    let input = with("### tuple ### allow tcp 80 10.44.0.1 any 10.253.0.12 in_orbitinst0", "operator");
+    let ufw = Records::new(&[&route, &input], &[]).then(&[&input], &[]);
+    let mut absent = json!({"action": "allow", "route": true, "interface_in": "orbitinst0", "source": "10.253.0.12",
+        "destination": "10.44.0.1", "port": "80", "protocol": "tcp", "comment": "orbit:instance-12-web", "ensure": "absent"});
+    assert_eq!(ensure_rule(&ufw, &absent), Ok(1));
+    assert_eq!(*ufw.applied.borrow(), ["--force route delete allow in on orbitinst0 from 10.253.0.12 to 10.44.0.1 port 80 proto tcp"]);
+    absent["route"] = json!(false);
+    absent["comment"] = json!("orbit:instance-12-input");
+    assert_eq!(ensure_rule(&ufw, &absent), Err(Failure::from("firewall.rule_foreign")));
+}
+
+#[test]
+fn absent_deletes_its_own_record_on_an_inactive_firewall_and_present_refuses_there() {
     let owned = with(DATABASE, "orbit:instance-12-database");
     let ufw = Records::new(&[&owned], &[]).then(&[], &[]);
     ufw.active.set(false);
@@ -124,91 +143,85 @@ fn absent_deletes_its_own_rule_on_an_inactive_firewall_and_present_refuses_there
     present["ensure"] = json!("present");
     assert_eq!(ensure_rule(&ufw, &present), Err(Failure::from("firewall.backend_inactive")));
     assert_eq!(ensure_rule(&ufw, &input), Ok(1));
-    assert_eq!(
-        *ufw.applied.borrow(),
-        [words("--force delete allow in on orbitinst0 from 10.253.0.12 to 10.44.0.1 port 5432 proto tcp")]
-    );
+    assert_eq!(*ufw.applied.borrow(), ["--force delete allow in on orbitinst0 from 10.253.0.12 to 10.44.0.1 port 5432 proto tcp"]);
     assert_eq!(ensure_rule(&ufw, &input), Ok(0));
 }
 
 #[test]
-fn a_rule_from_and_to_anywhere_needs_each_family_and_repairs_a_missing_half() {
-    let four = with("### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in_orbitinst0", "orbit:ssh");
-    let six = with("### tuple ### allow tcp 22 ::/0 any ::/0 in_orbitinst0", "orbit:ssh");
-    let input = json!({"action": "allow", "interface_in": "orbitinst0", "source": "any", "port": "22", "protocol": "tcp",
-        "comment": "orbit:ssh", "ensure": "present"});
+fn a_rule_from_and_to_anywhere_adds_and_deletes_each_family_on_its_own() {
+    let (four, six) = (with(SSH4, "orbit:ssh"), with(SSH6, "orbit:ssh"));
+    // A lost IPv6 half is added alone.
     let ufw = Records::new(&[&four], &[]).then(&[&four], &[&six]);
-    assert_eq!(ensure_rule(&ufw, &input), Ok(1));
-    assert_eq!(*ufw.applied.borrow(), [words("allow in on orbitinst0 to any port 22 proto tcp comment orbit:ssh")]);
-    assert_eq!(ensure_rule(&ufw, &input), Ok(0));
-    // A half that ufw does not repair fails the read-back.
+    assert_eq!(ensure_rule(&ufw, &ssh("present")), Ok(1));
+    assert_eq!(*ufw.applied.borrow(), ["allow in on orbitinst0 from ::/0 to ::/0 port 22 proto tcp comment orbit:ssh"]);
+    assert_eq!(ensure_rule(&ufw, &ssh("present")), Ok(0));
+    // A new rule adds both families, each on its own.
+    let both = Records::new(&[], &[]).then(&[&four], &[]).then(&[&four], &[&six]);
+    assert_eq!(ensure_rule(&both, &ssh("present")), Ok(2));
+    assert_eq!(
+        *both.applied.borrow(),
+        [
+            "allow in on orbitinst0 from 0.0.0.0/0 to 0.0.0.0/0 port 22 proto tcp comment orbit:ssh",
+            "allow in on orbitinst0 from ::/0 to ::/0 port 22 proto tcp comment orbit:ssh"
+        ]
+    );
+    // A half that is not added fails the read-back.
     let stuck = Records::new(&[&four], &[]).then(&[&four], &[]);
-    assert_eq!(ensure_rule(&stuck, &input), Err(Failure::from("firewall.verify_failed")));
+    assert_eq!(ensure_rule(&stuck, &ssh("present")), Err(Failure::from("firewall.verify_failed")));
     // Without IPv6 in ufw, the IPv4 record is the whole rule.
     let four_only = Records::new(&[&four], &[]);
     four_only.ipv6.set(false);
-    assert_eq!(ensure_rule(&four_only, &input), Ok(0));
-    // Absent deletes while either half is left.
-    let mut absent = input;
-    absent["ensure"] = json!("absent");
+    assert_eq!(ensure_rule(&four_only, &ssh("present")), Ok(0));
+    // Absent deletes the half that is left alone, on an inactive firewall too.
     let half = Records::new(&[], &[&six]).then(&[], &[]);
-    assert_eq!(ensure_rule(&half, &absent), Ok(1));
+    half.active.set(false);
+    assert_eq!(ensure_rule(&half, &ssh("absent")), Ok(1));
+    assert_eq!(*half.applied.borrow(), ["--force delete allow in on orbitinst0 from ::/0 to ::/0 port 22 proto tcp"]);
 }
 
 #[test]
-fn the_list_answers_every_shape_main_removes_once_per_rule_and_keeps_instance_120_out() {
+fn the_list_answers_tuples_and_marks_every_other_shape_unaddressable_without_failing() {
     let records = [
         with(T3, "orbit:instance-12-t3"),
         with("### tuple ### route:allow tcp 3773 10.253.0.120 any 0.0.0.0/0 in_wg0!out_orbitinst0", "orbit:instance-120-t3"),
-        with("### tuple ### allow_log any 80 10.44.0.1 any 10.253.0.12 in_orbitinst0", "orbit:instance-12-web"),
-        with("### tuple ### reject udp 53 0.0.0.0/0 1000:2000 0.0.0.0/0 out_wg0", "orbit:instance-12-dns"),
-        with("### tuple ### limit tcp 22 0.0.0.0/0 any 0.0.0.0/0 out", "orbit:instance-12-out"),
+        with(DATABASE, "orbit:instance-12-database"),
+        with(SSH4, "orbit:instance-12-ssh"),
         with("### tuple ### allow tcp 22 0.0.0.0/0 any 10.0.0.0/8 OpenSSH - in", "orbit:instance-12-app"),
-        with("### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in", "orbit:instance-12-ssh\nsecond line"),
+        with("### tuple ### allow tcp 80,443 0.0.0.0/0 any 0.0.0.0/0 in", "orbit:instance-12-ports"),
+        with("### tuple ### allow vrrp any 0.0.0.0/0 any 0.0.0.0/0 in", "orbit:instance-12-vrrp"),
+        with("### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in_wg+", "orbit:instance-12-wildcard"),
+        with("### tuple ### reject tcp 25 0.0.0.0/0 any 0.0.0.0/0 in", "orbit:instance-12-reject"),
+        with("### tuple ### allow_log tcp 81 0.0.0.0/0 any 0.0.0.0/0 in", "orbit:instance-12-log"),
+        with("### tuple ### allow tcp 82 0.0.0.0/0 any 0.0.0.0/0 in", "orbit:instance-12-x\nsecond line"),
         with("### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in", "operator"),
     ];
     let four: Vec<&str> = records.iter().map(String::as_str).collect();
-    let six = with("### tuple ### limit tcp 22 ::/0 any ::/0 out", "orbit:instance-12-out");
-    let ufw = Records::new(&four, &[&six]);
+    let six = [with(SSH6, "orbit:instance-12-ssh"), with("### tuple ### allow tcp 8080 ::/0 any 2001:db8::/64 in", "orbit:instance-12-net6")];
+    let six: Vec<&str> = six.iter().map(String::as_str).collect();
+    let ufw = Records::new(&four, &six);
     ufw.active.set(false);
-    let listed = rule_list(&ufw, &json!({"comment_prefix": "orbit:instance-12-"}));
-    // A matching comment that is not exact is not one this primitive can own.
-    assert_eq!(listed.map(|listed| listed.rules.len()), Err(Failure::from("firewall.rule_unaddressable")));
-    let four: Vec<&str> = four.into_iter().filter(|record| !record.contains(&hex("second line"))).collect();
-    let ufw = Records::new(&four, &[&six]);
     let listed = serde_json::to_value(rule_list(&ufw, &json!({"comment_prefix": "orbit:instance-12-"})).expect("list")).expect("json");
+    let unaddressable = |comment: &str| json!({"unaddressable": true, "comment": comment});
     assert_eq!(
         listed,
         json!({"rules": [
-            {"route": true, "action": "allow", "direction": "in", "interface_in": "wg0", "interface_out": "orbitinst0",
-                "source": "any", "destination": "10.253.0.12", "port": "3773", "protocol": "tcp", "comment": "orbit:instance-12-t3"},
-            {"route": false, "action": "allow", "direction": "in", "log": "log", "interface_in": "orbitinst0",
-                "source": "10.253.0.12", "destination": "10.44.0.1", "port": "80", "protocol": "any", "comment": "orbit:instance-12-web"},
-            {"route": false, "action": "reject", "direction": "out", "interface_out": "wg0", "source": "any",
-                "source_port": "1000:2000", "destination": "any", "port": "53", "protocol": "udp", "comment": "orbit:instance-12-dns"},
-            {"route": false, "action": "limit", "direction": "out", "source": "any", "destination": "any", "port": "22",
-                "protocol": "tcp", "comment": "orbit:instance-12-out"},
-            {"route": false, "action": "allow", "direction": "in", "source": "10.0.0.0/8", "destination": "any", "port": "any",
-                "destination_app": "OpenSSH", "protocol": "any", "comment": "orbit:instance-12-app"},
+            {"route": true, "action": "allow", "interface_in": "wg0", "interface_out": "orbitinst0", "source": "any",
+                "destination": "10.253.0.12", "port": "3773", "protocol": "tcp", "comment": "orbit:instance-12-t3"},
+            {"route": false, "action": "allow", "interface_in": "orbitinst0", "source": "10.253.0.12", "destination": "10.44.0.1",
+                "port": "5432", "protocol": "tcp", "comment": "orbit:instance-12-database"},
+            {"route": false, "action": "allow", "interface_in": "orbitinst0", "source": "any", "destination": "any",
+                "port": "22", "protocol": "tcp", "comment": "orbit:instance-12-ssh"},
+            unaddressable("orbit:instance-12-app"),
+            unaddressable("orbit:instance-12-ports"),
+            unaddressable("orbit:instance-12-vrrp"),
+            unaddressable("orbit:instance-12-wildcard"),
+            unaddressable("orbit:instance-12-reject"),
+            unaddressable("orbit:instance-12-log"),
+            unaddressable("orbit:instance-12-x\nsecond line"),
+            unaddressable("orbit:instance-12-net6"),
         ]})
     );
-    // Each listed rule, sent back with `ensure: absent`, renders main's delete words.
-    let expected = [
-        "--force route delete allow in on wg0 out on orbitinst0 to 10.253.0.12 port 3773 proto tcp",
-        "--force delete allow in on orbitinst0 log from 10.253.0.12 to 10.44.0.1 port 80",
-        "--force delete reject out on wg0 from any port 1000:2000 to any port 53 proto udp",
-        "--force delete limit out 22/tcp",
-        "--force delete allow from 10.0.0.0/8 to any app OpenSSH",
-    ];
-    for (rule, words_expected) in listed["rules"].as_array().expect("rules").iter().zip(expected) {
-        let mut input = rule.clone();
-        input["ensure"] = json!("absent");
-        let ufw = Records::new(&four, &[&six]).then(&[], &[]);
-        assert_eq!(ensure_rule(&ufw, &input), Ok(1), "{rule}");
-        let applied = ufw.applied.borrow();
-        let last = applied.last().expect("delete");
-        assert_eq!(last.join(" "), words_expected, "{rule}");
-    }
+    assert_eq!(*ufw.applied.borrow(), Vec::<String>::new(), "the list changes nothing");
 }
 
 #[test]
@@ -227,49 +240,73 @@ fn the_list_refuses_a_bad_prefix_and_too_many_rules() {
 }
 
 #[test]
-fn the_tuple_inputs_are_typed_go_with_an_exact_comment_and_null_is_never_left_out() {
-    let ufw = Records::new(&[], &[]);
-    let refused = |change: Value| {
-        let mut input = t3("present");
-        for (key, value) in change.as_object().expect("object") {
-            input[key] = value.clone();
+fn out_of_scope_and_null_inputs_refuse_before_any_read_or_write() {
+    struct Untouched;
+    impl Ufw for Untouched {
+        fn status(&self) -> Result<String, Failure> {
+            Err(Failure::from("test.read"))
         }
-        ensure_rule(&ufw, &input)
-    };
+        fn records(&self, _: IpFamily) -> Result<String, Failure> {
+            Err(Failure::from("test.read"))
+        }
+        fn ipv6(&self) -> Result<bool, Failure> {
+            Err(Failure::from("test.read"))
+        }
+        fn apply(&self, _: &[String]) -> Result<(), Failure> {
+            Err(Failure::from("test.write"))
+        }
+    }
     for change in [
         json!({"comment": "orbit instance-12-t3"}),
         json!({"comment": "orbit:"}),
         json!({"comment": "orbit:instance 12"}),
         json!({"comment": format!("orbit:{}", "a".repeat(59))}),
-        json!({"destination": null}),
-        json!({"route": null}),
+        json!({"action": "deny"}),
+        json!({"action": "reject"}),
+        json!({"action": "limit"}),
+        json!({"log": "log"}),
+        json!({"direction": "out"}),
+        json!({"source_port": "1000"}),
+        json!({"destination_app": "OpenSSH"}),
+        json!({"port": "1000:2000"}),
+        json!({"port": "80,443"}),
+        json!({"port": "any"}),
+        json!({"port": "03773"}),
+        json!({"protocol": "any"}),
+        json!({"protocol": "vrrp"}),
+        json!({"interface_in": "wg+"}),
+        json!({"interface_in": "-wg0"}),
         json!({"interface_in": null}),
         json!({"interface_out": null}),
+        json!({"route": null}),
         json!({"route": "yes"}),
-        json!({"route": false, "interface_in": "wg0", "interface_out": "orbitinst0"}),
-        json!({"direction": "out"}),
-        json!({"interface_in": "-wg0"}),
-        json!({"destination": "10.253.0.12/32"}),
-        json!({"destination": "10.253.0.12/24"}),
+        json!({"route": false}),
+        json!({"interface_in": null, "interface_out": "orbitinst0"}),
+        json!({"destination": null}),
+        json!({"destination": "10.253.0.0/24"}),
+        json!({"source": "2001:db8::/64", "destination": "any"}),
         json!({"destination": "2001:DB8::1"}),
         json!({"destination": "2001:db8::1", "source": "10.0.0.1"}),
-        json!({"log": "debug"}),
-        json!({"destination_app": "Open'SSH"}),
         json!({"retain": true, "ensure": "absent"}),
-        json!({"protocol": "icmp"}),
         json!({"argv": ["--force"]}),
     ] {
-        assert_eq!(refused(change.clone()), Err(Failure::from("firewall.input_invalid")), "{change}");
+        let mut input = t3("present");
+        for (key, value) in change.as_object().expect("object") {
+            input[key] = value.clone();
+        }
+        if change.get("interface_in").is_some_and(Value::is_null) && change.get("interface_out").is_some() {
+            input.as_object_mut().expect("object").remove("interface_in");
+        }
+        assert_eq!(ensure_rule(&Untouched, &input), Err(Failure::from("firewall.input_invalid")), "{change}");
     }
-    assert_eq!(*ufw.applied.borrow(), Vec::<Vec<String>>::new());
 }
 
 #[test]
 fn the_positional_legacy_forms_still_read_without_the_new_fields() {
-    struct Table(&'static str);
+    struct Table;
     impl Ufw for Table {
         fn status(&self) -> Result<String, Failure> {
-            Ok(self.0.to_owned())
+            Ok("Status: active\n\n     To                         Action      From\n     --                         ------      ----\n".to_owned())
         }
         fn records(&self, _: IpFamily) -> Result<String, Failure> {
             Err(Failure::from("test.records_unexpected"))
@@ -281,10 +318,12 @@ fn the_positional_legacy_forms_still_read_without_the_new_fields() {
             Ok(())
         }
     }
-    let table = Table("Status: active\n\n     To                         Action      From\n     --                         ------      ----\n");
-    assert_eq!(ensure_rule(&table, &json!(["allow", "22", "tcp", "any", "orbit", "absent"])), Ok(0));
-    assert_eq!(ensure_rule(&table, &json!(["allow", "22", "tcp", "any", "orbit", "absent", true])), Ok(0));
-    assert_eq!(ensure_rule(&table, &json!(["allow", "22", "tcp", "any", "orbit", "absent", false])), Ok(0));
-    assert_eq!(ensure_rule(&table, &json!({"action": "allow", "port": "22", "protocol": "tcp", "source": "any",
-        "comment": "orbit", "ensure": "absent", "destination": "any"})), Err(Failure::from("firewall.input_invalid")));
+    assert_eq!(ensure_rule(&Table, &json!(["allow", "22", "tcp", "any", "orbit", "absent"])), Ok(0));
+    assert_eq!(ensure_rule(&Table, &json!(["allow", "22", "tcp", "any", "orbit", "absent", true])), Ok(0));
+    assert_eq!(ensure_rule(&Table, &json!(["allow", "22", "tcp", "any", "orbit", "absent", false])), Ok(0));
+    assert_eq!(
+        ensure_rule(&Table, &json!({"action": "allow", "port": "22", "protocol": "tcp", "source": "any", "comment": "orbit",
+            "ensure": "absent", "destination": "any"})),
+        Err(Failure::from("firewall.input_invalid"))
+    );
 }
