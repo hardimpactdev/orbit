@@ -2,7 +2,7 @@
 import json
 import time
 
-from clone_lifecycle import ENGINE_UNIT, TERMINAL, require, wait_for
+from clone_lifecycle import ENGINE_UNIT, EXECUTOR_UNIT, TERMINAL, require, wait_for
 from process_control import IMAGE, ProcessLane
 
 # The run identity of a unit: a random InvocationID per run, its main PID and its activation time.
@@ -18,9 +18,11 @@ class RestartLane(ProcessLane):
     # reports process.read_instance and process.restart and the journal shows the Gateway no longer sends them.
     FAMILY, PRESENT, ABSENT = 'host\nprocess\ndocker', 'systemd.unit.restart', 'systemd.unit.read'
     ALSO = ('docker.container.read', 'docker.container.restart', 'process.read_instance', 'process.restart')
-    # Each runtime's read and restart, and the parity input its restart needs, without which the whole Operation goes to Swamp.
+    # Each runtime's read and restart, and the inputs they need (the read's replay, the restart's parity), without which the whole
+    # Operation goes to Swamp.
     ACTIONS = {'systemd': ('systemd.unit.read', 'systemd.unit.restart'), 'docker': ('docker.container.read', 'docker.container.restart')}
-    FAMILY_FEATURES = {'host': ('systemd.unit.restart_parity',), 'docker': ('docker.container.parity', 'docker.container.restart_parity')}
+    FAMILY_FEATURES = {'host': ('systemd.unit.read_replay', 'systemd.unit.restart_parity'),
+                       'docker': ('docker.container.parity', 'docker.container.read_replay', 'docker.container.restart_parity')}
 
     def run_of(self, name):
         """The run the Node has now: a unit's InvocationID, main PID and activation time; a container's ID, start time and PID."""
@@ -43,17 +45,18 @@ class RestartLane(ProcessLane):
             and run['InvocationID'] != '' and int(run['MainPID']) > 0
 
     def engine_steps(self, name, summary, restarted=('now',), status='done'):
-        """The two signed steps on catalogue primitives: the read runs outside the journal, the restart is opened once, the journal
-        holds no other action, and a restart output names the new run as `run`."""
+        """The two signed steps on catalogue primitives: the journal holds only the read and the restart, the read answered once
+        (`replay: first`), the restart opened once, and a restart output names the new run as `run`."""
         fixture = self.processes[name]
         target = f'{self.node_id}:process-{fixture["id"]}'
         read, restart = self.ACTIONS[fixture['runtime']]
         steps = summary['steps']
         require([(step['name'], step['action'], step['status'], step['target']) for step in steps]
                 == [('read', read, 'done', target), ('restart', restart, status, target)], f'{name}: engine steps {steps}')
-        opened = [item for item in summary['journal'] if item['record'] == 'open']
-        require(len(opened) == 1 and opened[0]['operation'].endswith(':restart') and all(item['action'] == restart for item in summary['journal']),
-                f'{name}: Node journal {summary["journal"]}')
+        journal = summary['journal']
+        records = lambda step, record: [item for item in journal if item['operation'].endswith(':' + step) and item['record'] == record]
+        require(all(item['action'] == (read if item['operation'].endswith(':read') else restart) for item in journal)
+                and len(records('read', 'done')) == 1 and len(records('restart', 'open')) == 1, f'{name}: Node journal {journal}')
         if status != 'done':
             return None
         output = json.loads(self.db(f"SELECT output FROM operation_engine_steps WHERE operation_id={summary['id']} AND name='restart'")[0]['output'])
@@ -160,6 +163,60 @@ class RestartLane(ProcessLane):
                           'http_replay': {'id': replayed['id'], 'status': replayed['status']},
                           'public': {k: terminal.get(k) for k in ('status', 'error_code', 'result')}, 'run_before': before,
                           'run_after_first_send': executed, 'run_after_terminal': after, 'restart_output': output, 'sibling': seen,
+                          'request_through_terminal_ms': elapsed})
+        self.timings[key] = elapsed
+
+    def read_replay(self, name, sibling=None):
+        """process:restart with the read step's receipt dropped after the Node read run A, and a new run B started before the resend:
+        the read's `replay: first` order answers A again, so the restart finds B, answers `already` and restarts nothing, as
+        main's journaled process.read_instance did."""
+        fixture = self.processes[name]
+        path = f'processes/{fixture["id"]}'
+        target = f'{self.node_id}:process-{fixture["id"]}'
+        read, _ = self.ACTIONS[fixture['runtime']]
+        watched = self.sibling(sibling) if sibling else None
+        before = self.run_of(name)
+        require(self.running(name, before), f'{name}: the lost-read case needs a running Process: {before}')
+        self.set_capability(True)
+        key = f'lost-read-restart-{name}'
+        self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=STOP', EXECUTOR_UNIT)
+        try:
+            started = time.monotonic()
+            operation = int(self.admitted('POST', path + '/restart', {}, key)['id'])
+            wait_for(lambda: (rows := self.steps(operation)) and rows[0]['first_order_expires_ms'] and rows, f'{operation} did not send its read', 10, 0.1)
+            self.systemctl('gateway', 'stop', ENGINE_UNIT)
+            queued = self.helper('pending-order', self.node_id, operation, target, 'read', read)
+            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
+            dropped = wait_for(lambda: self.helper('drop-receipt', self.node_id, operation, target, 'read', read),
+                               f'{operation} left no read receipt to drop', 20)
+            require(not dropped.get('kept'), f'{operation}: the Node answered {dropped.get("status")} {dropped.get("code")}, not a success to drop')
+            # Run B: the Process restarts by itself between the read and the resend.
+            if fixture['runtime'] == 'docker':
+                self.guest(self.node, 'docker', 'container', 'restart', fixture['unit'])
+            else:
+                self.systemctl(self.node, 'restart', fixture['unit'])
+            replaced = wait_for(lambda: (run := self.run_of(name)) and self.running(name, run) and run['run'] != before['run'] and run,
+                                f'{name}: no new run B after the dropped read', 30)
+        finally:
+            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
+            self.systemctl('gateway', 'start', ENGINE_UNIT)
+        terminal = self.terminal(operation)
+        elapsed = round((time.monotonic() - started) * 1000)
+        summary = self.operation(operation, 'engine')
+        time.sleep(3)
+        after = self.run_of(name)
+        output = self.engine_steps(name, summary, restarted=('already',))
+        pinned = json.loads(self.db(f"SELECT output FROM operation_engine_steps WHERE operation_id={operation} AND name='read'")[0]['output'])
+        pinned_run = pinned['invocation_id'] if fixture['runtime'] == 'systemd' else f'{pinned["id"]}@{pinned["started_at"]}'
+        public = {k: terminal.get(k) for k in ('status', 'error_code', 'result')}
+        require(summary['steps'][0]['sends'] >= 2 and pinned_run == before['run'],
+                f'{name}: the resent read did not answer the first read A: {summary["steps"][0]} {pinned} {before}')
+        require(after == replaced and output['run'] == replaced['run'] and public['status'] == 'succeeded' and public['error_code'] is None,
+                f'{name}: the restart did not leave run B alone: {before} -> {replaced} -> {after} {output} {public}')
+        seen = self.sibling(sibling) if sibling else None
+        require(seen == watched, f'sibling {sibling} changed after the lost read: {watched} -> {seen}')
+        self.record(key, {'operation': summary, 'queued_signed_order': queued, 'dropped': dropped, 'public': public, 'pinned_read': pinned,
+                          'run_a': before, 'run_b': replaced, 'run_after_terminal': after, 'restart_output': output, 'sibling': seen,
                           'request_through_terminal_ms': elapsed})
         self.timings[key] = elapsed
 

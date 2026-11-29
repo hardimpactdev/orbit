@@ -26,8 +26,8 @@ sequenceDiagram
   alt the engine admits the whole Operation
     %%> Admission, one decision per Operation (EngineKinds::routes):
     %%> - `process.restart` is in `ORBIT_ENGINE_KINDS`
-    %%> - a unit: the Node reports `systemd.unit.read` and `systemd.unit.restart` in `$KV.NODES`, and the feature `systemd.unit.restart_parity`
-    %%> - a container: the Node reports `docker.container.read` and `docker.container.restart`, and the feature `docker.container.restart_parity`
+    %%> - a unit: the Node reports `systemd.unit.read` and `systemd.unit.restart` in `$KV.NODES`, and the features `systemd.unit.read_replay` and `systemd.unit.restart_parity`
+    %%> - a container: the Node reports `docker.container.read` and `docker.container.restart`, and the features `docker.container.read_replay` and `docker.container.restart_parity`
     %%> - a Node that lacks any of them takes the Swamp branch; no restart is admitted on the process family's own actions
     %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
     Note over GW: Bind steps, take the lock<br/>commit, publish the start
@@ -35,8 +35,9 @@ sequenceDiagram
     %%> - a step bound with `process.read_instance` or `process.restart` before the release keeps that action, its input and its evidence until it ends
     GW-->>CLI: 202 Accepted<br/>task ID
     EN->>N: Read the run in place<br/>unit or container read
-    %%> Step `read`, read-only: a unit's `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`budget_ms` 20000 per `systemctl show`; the unit must be loaded; the InvocationID is empty while stopped); a container's `{"id", "started_at", "status", "image"}` by its exact name (`timeout_seconds` 20)
+    %%> Step `read`, with `replay: first`: it changes nothing, and the executor journals its first answer, success or failure, and answers it to every send of the step. A unit's `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`budget_ms` 20000 per `systemctl show`; the unit must be loaded; the InvocationID is empty while stopped); a container's `{"id", "started_at", "status", "image"}` by its exact name (`timeout_seconds` 20)
     %%> Its receipt output is the step's evidence; the restart step's input is built from that recorded output on every send, so a resend carries the same pinned run
+    %%> A lost read receipt: the resend answers the journaled first read, never a run that started after it; the restart then finds another run and answers `already`, as main's journaled `process.read_instance` did
     N-->>EN: Evidence<br/>output: the run
     EN->>N: Restart if unchanged<br/>parity restart, once
     %%> Step `restart`, `parity: true`, under the Process's target lock

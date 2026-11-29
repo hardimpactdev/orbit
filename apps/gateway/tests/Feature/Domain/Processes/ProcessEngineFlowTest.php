@@ -63,8 +63,8 @@ final class ProcessEngineBus implements MachineBus
         'docker.container.restart', 'process.ensure_state', 'process.read_instance', 'process.restart'];
 
     /** @var list<string> */
-    public array $features = ['systemd.unit.strict', 'systemd.unit.strict_parity', 'systemd.unit.restart_parity', 'docker.container.parity',
-        'docker.container.restart_parity'];
+    public array $features = ['systemd.unit.strict', 'systemd.unit.strict_parity', 'systemd.unit.read_replay', 'systemd.unit.restart_parity',
+        'docker.container.parity', 'docker.container.read_replay', 'docker.container.restart_parity'];
 
     /** @var array<string, string> */
     public array $contents = [];
@@ -858,9 +858,19 @@ it('restarts a host unit with systemd.unit.read and a parity systemd.unit.restar
     $name = "orbit-process-{$process->id}-web.service";
     expect($this->bus->orders)->toHaveCount(1)
         ->and($this->bus->payload(0))->toMatchArray(['action' => 'systemd.unit.read', 'target' => "{$this->node->id}:process-{$process->id}",
-            'operation' => "{$operation->id}:read", 'input' => ['unit' => $name, 'budget_ms' => 20_000]]);
-    ($this->receipt)($operation, 'read', ['status' => 'output',
+            'operation' => "{$operation->id}:read", 'input' => ['unit' => $name, 'budget_ms' => 20_000, 'replay' => 'first']]);
+
+    // A lost read receipt: the read goes again under the same step ID, and its `replay: first` order answers the first read, so a
+    // run that started after it is never the one pinned.
+    $this->travel(16)->seconds();
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id, 'step' => 'read']);
+    expect($this->bus->orders)->toHaveCount(2)
+        ->and($this->bus->payload(1))->toMatchArray(['action' => 'systemd.unit.read', 'operation' => "{$operation->id}:read",
+            'input' => $this->bus->payload(0)['input']])
+        ->and($this->bus->payload(1)['nonce'])->not->toBe($this->bus->payload(0)['nonce']);
+    ($this->receipt)($operation, 'read', ['status' => 'output', 'repeat' => true,
         'stdout' => '{"load_state":"loaded","active_state":"active","unit_file_state":"disabled","invocation_id":"aaa"}']);
+    array_splice($this->bus->orders, 0, 1);
 
     // The base restart's limits: 20 s for each read and the boot policy, 60 s for the restart, 30 settle reads 1 s apart.
     $restart = $this->bus->payload(1);
@@ -903,7 +913,7 @@ it('restarts a container with docker.container.read and a parity docker.containe
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
     $name = "orbit-process-{$process->id}-web";
     expect($this->bus->payload(0))->toMatchArray(['action' => 'docker.container.read', 'target' => "{$this->node->id}:process-{$process->id}",
-        'input' => ['name' => $name, 'timeout_seconds' => 20]]);
+        'input' => ['name' => $name, 'timeout_seconds' => 20, 'replay' => 'first']]);
     ($this->receipt)($operation, 'read', ['status' => 'output', 'stdout' => '{"id":"c1","started_at":"T1","status":"running","image":"redis:7"}']);
     expect($this->bus->payload(1))->toMatchArray(['action' => 'docker.container.restart', 'input' => ['parity' => true, 'name' => $name,
         'image' => 'redis:7', 'expect' => ['id' => 'c1', 'started_at' => 'T1'], 'timeout_seconds' => 20, 'restart_seconds' => 60]]);
@@ -1016,15 +1026,19 @@ it('takes the whole Swamp path for a restart the engine does not cover or a Node
     'unit in an Instance container' => [['container' => ['instance_id' => 12, 'project' => 'orbit-instances', 'name' => 'instance-12']]],
 ]);
 
-it('routes a restart only when the kind is on and the Node reports the read, the restart and its parity input', function (string $runtime, array $actions, string $feature): void {
+it('routes a restart only when the kind is on and the Node reports the read, the restart and their inputs', function (string $runtime, array $actions, array $features): void {
     $operation = ($this->operation)(($this->process)(runtime: $runtime), 'process.restart');
     $this->bus->actions = $actions;
     expect(app(EngineKinds::class)->routes($operation))->toBeTrue();
 
-    // An executor without the parity input, or without either action, keeps the whole restart on Swamp: no base path remains.
-    $this->bus->features = array_values(array_diff($this->bus->features, [$feature]));
-    expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
-    $this->bus->features[] = $feature;
+    // An executor without the read's replay or the restart's parity input, or without either action, keeps the whole restart on
+    // Swamp: no base path remains.
+    foreach ($features as $feature) {
+        $all = $this->bus->features;
+        $this->bus->features = array_values(array_diff($all, [$feature]));
+        expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
+        $this->bus->features = $all;
+    }
     foreach ($actions as $action) {
         $this->bus->actions = [...array_values(array_diff($actions, [$action])), 'process.read_instance', 'process.restart'];
         expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
@@ -1033,8 +1047,8 @@ it('routes a restart only when the kind is on and the Node reports the read, the
     config(['orbit.engine.kinds' => ['process.start', 'process.stop']]);
     expect(app(EngineKinds::class)->routes($operation))->toBeFalse();
 })->with([
-    'unit' => ['systemd', ['systemd.unit.read', 'systemd.unit.restart'], 'systemd.unit.restart_parity'],
-    'container' => ['docker', ['docker.container.read', 'docker.container.restart'], 'docker.container.restart_parity'],
+    'unit' => ['systemd', ['systemd.unit.read', 'systemd.unit.restart'], ['systemd.unit.read_replay', 'systemd.unit.restart_parity']],
+    'container' => ['docker', ['docker.container.read', 'docker.container.restart'], ['docker.container.read_replay', 'docker.container.restart_parity']],
 ]);
 
 it('fences a restarting Process against every other verb until its terminal receipt', function (): void {

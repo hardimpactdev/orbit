@@ -1,5 +1,5 @@
 """Each process proof lane accepts the executor advertisement its enabled families give: the start/stop lane needs
-`docker.container.parity`, and the restart lane the restart parity inputs of its unit and container primitives."""
+`docker.container.parity`, and the restart lane the read replay and restart parity inputs of its unit and container primitives."""
 import sys
 import unittest
 from pathlib import Path
@@ -18,9 +18,10 @@ HOST_PROCESS = {'version': '0.1.0', 'actions': [
     'features': ['posix.acl.tree', 'posix.acl.tree_options', 'systemd.unit.strict', 'systemd.unit.strict_parity']}
 WITH_DOCKER = {**HOST_PROCESS, 'actions': sorted([*HOST_PROCESS['actions'], 'docker.container.ensure', 'docker.container.restart']),
                'features': [*HOST_PROCESS['features'], 'docker.container.parity']}
-# Agent 0.47.0 with `host`, `process` and `docker` on: the restart reads and the restart parity inputs (ORB-6474, ORB-6476).
+# With `host`, `process` and `docker` on: the restart reads, their replay (ORB-6483) and the restart parity inputs (ORB-6474, ORB-6476).
 RESTART = {**WITH_DOCKER, 'actions': sorted([*WITH_DOCKER['actions'], 'docker.container.read', 'systemd.unit.read']),
-           'features': [*WITH_DOCKER['features'], 'docker.container.restart_parity', 'systemd.unit.restart_parity']}
+           'features': [*WITH_DOCKER['features'], 'docker.container.read_replay', 'docker.container.restart_parity', 'systemd.unit.read_replay',
+                        'systemd.unit.restart_parity']}
 
 
 def lane(kind, advertisement):
@@ -49,11 +50,11 @@ class ProcessLaneFeaturesTest(unittest.TestCase):
         self.assertNotIn('docker', found.writes[0].split('\n'))
         self.assertEqual(found.features(), ())
 
-    def test_the_restart_lane_enables_host_and_docker_and_demands_both_restart_parity_inputs(self):
+    def test_the_restart_lane_enables_host_and_docker_and_demands_the_read_replay_and_restart_parity_inputs(self):
         found = lane(RestartLane, RESTART)
         self.assertEqual(found.set_capability(True), RESTART)
         self.assertTrue({'host', 'docker'} <= set(found.writes[0].split('\n')))
-        for feature in ('systemd.unit.restart_parity', 'docker.container.restart_parity'):
+        for feature in ('systemd.unit.read_replay', 'systemd.unit.restart_parity', 'docker.container.read_replay', 'docker.container.restart_parity'):
             with self.subTest(missing=feature), self.assertRaisesRegex(clone_lifecycle.ProofFailure, feature):
                 lane(RestartLane, {**RESTART, 'features': [item for item in RESTART['features'] if item != feature]}).set_capability(True)
         with self.assertRaisesRegex(clone_lifecycle.ProofFailure, 'expected capability'):

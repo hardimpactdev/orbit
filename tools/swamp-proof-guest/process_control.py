@@ -605,6 +605,11 @@ class ProductionLane(ProcessLane):
     ALSO = ('process.read_instance', 'process.restart', 'systemd.unit.ensure')
     PROD = 'app-prod'
     PROD_IP = '10.45.0.3'
+    # What the engine composes each verb of a unit from (ProcessControlEngineFlow): app-prod reports all of it at the verb, so only
+    # the Gateway's placement keeps the verb on Swamp, never a missing action or feature.
+    VERB_NEEDS = {'process.stop': (('systemd.unit.ensure',), ('systemd.unit.strict', 'systemd.unit.strict_parity')),
+                  'process.start': (('systemd.unit.ensure',), ('systemd.unit.strict', 'systemd.unit.strict_parity')),
+                  'process.restart': (('systemd.unit.read', 'systemd.unit.restart'), ('systemd.unit.read_replay', 'systemd.unit.restart_parity'))}
     PROD_PATHS = ('/etc/orbit/executor', '/var/lib/orbit/executor', EXECUTOR, '/etc/systemd/system/' + EXECUTOR_UNIT)
 
     def __init__(self, run, fleet_contract):
@@ -653,8 +658,12 @@ class ProductionLane(ProcessLane):
         prod_id = int(self.run.fleet.nodes[self.PROD]['node_id'])
         found = {}
         for kind, live in (('process.stop', 'inactive'), ('process.start', 'active'), ('process.restart', 'active')):
-            actions = self.helper('capabilities', prod_id)['actions']
+            report = self.helper('capabilities', prod_id)
+            actions, features = report['actions'], report.get('features', [])
             require(all(action in actions for action in (self.PRESENT, *self.ALSO)), f'{self.PROD} stopped reporting the process actions: {actions}')
+            needed, inputs = self.VERB_NEEDS[kind]
+            require(all(action in actions for action in needed) and all(feature in features for feature in inputs),
+                    f'{self.PROD} does not report what the engine needs for {kind}: {needed} {inputs} in {report}')
             before = self.unit(fixture['unit'], self.PROD) | {'InvocationID': self.guest(self.PROD, 'systemctl', 'show', '-p', 'InvocationID', '--value', fixture['unit'])}
             self.refused(name, kind)
             operation = self.latest(kind, fixture['id'])
@@ -663,7 +672,8 @@ class ProductionLane(ProcessLane):
             require(row['status'] == 'succeeded' and row['run'] and not row['run'].startswith('engine-') and after['ActiveState'] == live
                     and (kind != 'process.restart' or after['InvocationID'] != before['InvocationID']), f'{name}: {kind} on Swamp {row} {before} -> {after}')
             found[kind] = {'operation': operation, 'swamp_run': row['run'], 'engine_steps': len(self.steps(operation)), 'before': before, 'after': after,
-                           'advertised_actions': sorted(a for a in actions if a.startswith('process.'))}
+                           'advertised_actions': sorted(a for a in actions if a.startswith('process.')),
+                           'engine_actions': list(needed), 'engine_features': list(inputs)}
         self.record(f'prod-refused-{name}', found)
 
     def cleanup(self):

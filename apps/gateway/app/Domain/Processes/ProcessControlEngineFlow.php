@@ -26,14 +26,15 @@ use LogicException;
  * per phase, and a stop's final plain stop), with the unit name, boot policy and budget the Gateway sends. A container's start
  * or stop is one desired-state step on `docker.container.ensure` in its parity form (one read, the change only when the status
  * differs, a read-back of status and image), with the container name, image and request limit the Gateway sends. A restart is
- * not a desired state, so it is two: a read (`systemd.unit.read`, `docker.container.read`) pins the run it replaces, and the
- * restart primitive in its parity form (`systemd.unit.restart`, `docker.container.restart`) carries that run in its order, acts
- * only while the Process still runs it, and journals its note before it calls the runtime, so a lost receipt or a resend never
- * restarts twice. The end records through the Process's own projection, as a Swamp run's end did.
+ * not a desired state, so it is two: a read (`systemd.unit.read`, `docker.container.read`) pins the run it replaces and, with
+ * `replay: first`, answers that first read to every send, and the restart primitive in its parity form (`systemd.unit.restart`,
+ * `docker.container.restart`) carries that run in its order, acts only while the Process still runs it, and journals its note
+ * before it calls the runtime, so a lost receipt or a resend never restarts twice. The end records through the Process's own projection, as a Swamp run's end did.
  *
  * A Node that does not report a step's action, or its input (for a unit `systemd.unit.strict` and `systemd.unit.strict_parity`,
- * or `systemd.unit.restart_parity` for a restart; for a container `docker.container.parity`, or `docker.container.restart_parity`
- * for a restart), keeps the whole Operation on Swamp (EngineKinds::routes).
+ * or `systemd.unit.read_replay` and `systemd.unit.restart_parity` for a restart; for a container `docker.container.parity`, or
+ * `docker.container.read_replay` and `docker.container.restart_parity` for a restart), keeps the whole Operation on Swamp
+ * (EngineKinds::routes).
  *
  * Eligibility comes from the Process and its placement, for both verbs, so one Process never splits its lifecycle across
  * engines. These stay on Swamp (EngineUnsupported): a dev-server Process (`vp-dev`, `vite`: dev route, listener, awake marker),
@@ -105,6 +106,15 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
     /** A restart's read of a unit: its load state and its run's InvocationID, read only. */
     public const string UnitReadAction = 'systemd.unit.read';
 
+    /**
+     * The `replay: first` input of systemd.unit.read (ORB-6483): the executor journals the read's first answer, success or
+     * failure, and answers it again to every send of the order, as the journaled `process.read_instance` did. A lost read
+     * receipt then never pins a run that started after it. An executor without it goes to Swamp.
+     *
+     * @var list<string>
+     */
+    public const array UnitReadFeatures = ['systemd.unit.read_replay'];
+
     public const string UnitRestartAction = 'systemd.unit.restart';
 
     /**
@@ -117,6 +127,9 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
 
     /** A restart's read of a container: its run, status and image by its exact name, read only. */
     public const string ContainerReadAction = 'docker.container.read';
+
+    /** The `replay: first` input of docker.container.read (ORB-6483), as for a unit's read. */
+    public const array ContainerReadFeatures = ['docker.container.read_replay'];
 
     public const string ContainerRestartAction = 'docker.container.restart';
 
@@ -165,10 +178,11 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
         // The target is the Node's part for this Process: two orders for one Process run one after the other.
         $target = "{$node}:process-{$operation->target_id}";
         if ($operation->kind === 'process.restart') {
-            [$read, $restart, $features] = self::unit($operation) ? [self::UnitReadAction, self::UnitRestartAction, self::UnitRestartFeatures]
-                : [self::ContainerReadAction, self::ContainerRestartAction, self::ContainerRestartFeatures];
+            [$read, $readFeatures, $restart, $features] = self::unit($operation)
+                ? [self::UnitReadAction, self::UnitReadFeatures, self::UnitRestartAction, self::UnitRestartFeatures]
+                : [self::ContainerReadAction, self::ContainerReadFeatures, self::ContainerRestartAction, self::ContainerRestartFeatures];
 
-            return [new StepSpec(self::ReadStep, $node, $read, $target, budgetMs: 60_000, resendMs: 15_000),
+            return [new StepSpec(self::ReadStep, $node, $read, $target, budgetMs: 60_000, resendMs: 15_000, features: $readFeatures),
                 new StepSpec(self::RestartStep, $node, $restart, $target, after: [self::ReadStep], budgetMs: 120_000, resendMs: 15_000, features: $features)];
         }
 
@@ -199,11 +213,12 @@ final readonly class ProcessControlEngineFlow implements EngineDefinition, Engin
             return ['parity' => true, 'name' => ValidatedData::string($input['name']), 'state' => $running ? 'running' : 'stopped',
                 'image' => ValidatedData::string($input['image']), 'timeout_seconds' => self::RequestSeconds];
         }
+        // A read answers its first execution to every send, so a resend pins the run the first send read.
         if ($action === self::UnitReadAction) {
-            return ['unit' => ValidatedData::string($input['name']), 'budget_ms' => self::CallMs];
+            return ['unit' => ValidatedData::string($input['name']), 'budget_ms' => self::CallMs, 'replay' => 'first'];
         }
         if ($action === self::ContainerReadAction) {
-            return ['name' => ValidatedData::string($input['name']), 'timeout_seconds' => self::RequestSeconds];
+            return ['name' => ValidatedData::string($input['name']), 'timeout_seconds' => self::RequestSeconds, 'replay' => 'first'];
         }
         // A restart's order carries the run its read answered; every send of the step reads the same recorded output.
         $pinned = fn (): array => self::answer((string) $run->output(self::ReadStep));
