@@ -2,10 +2,11 @@ order = 75
 cases = [
   "a T3 with an open turn gets its drop-in and reload but no restart, stays on the Node's list as deferred, and restarts once when idle",
   "an idle root with a running subagent child (T3) or side chat (Conn Server) defers the restart, read from the server's own store, or the other server's when a switched unit still runs the old one; once they settle it restarts once, and a container with no store restarts at once",
+  "a task copy the Gateway found with no turn open restarts past a run a cancelled, cut or parked turn left open; a run requested since, or a copy with a turn, still defers",
 ]
 file = "swamp/tests/ansible_instance_t3_restart_test.ts"
 self_hosted = true
-cost = 175
+cost = 205
 slices = 2
 inputs = [
   "apps/gateway/app/Domain/Instances/InstanceImage.php",
@@ -46,3 +47,4 @@ inputs = [
 [case_costs]
 "a T3 with an open turn gets its drop-in and reload but no restart, stays on the Node's list as deferred, and restarts once when idle" = 127
 "an idle root with a running subagent child (T3) or side chat (Conn Server) defers the restart, read from the server's own store, or the other server's when a switched unit still runs the old one; once they settle it restarts once, and a container with no store restarts at once" = 48
+"a task copy the Gateway found with no turn open restarts past a run a cancelled, cut or parked turn left open; a run requested since, or a copy with a turn, still defers" = 30
