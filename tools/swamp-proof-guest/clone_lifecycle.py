@@ -1257,15 +1257,69 @@ class SyncLane(CloneLane):
                 f'({len(left)} scratch paths, {len(hits)} credential places)')
         self.record(name + '-failed-import', {'operation': summary, 'state': after, 'scratch': left, 'credential_hits': hits})
 
+    def arrange(self, instance, work):
+        """Adds one work state to the copy, once, as agent and outside any sync: a staged rename of a tracked file that has no other
+        change (`rename`), or an unmerged entry written into the index at stages 1 to 3 (`unmerged`). HEAD and every branch stay."""
+        status = self.work(instance, 'status', '--porcelain=v1')
+        if work == 'rename' and not any(line.startswith('R') for line in status.splitlines()):
+            changed = {line[3:] for line in status.splitlines()}
+            tracked = next(path for path in self.work(instance, 'ls-files').splitlines() if path not in changed and '/' not in path and ' ' not in path)
+            self.work(instance, 'mv', '--', tracked, tracked + '.proof-renamed')
+        if work == 'unmerged' and not self.work(instance, 'ls-files', '-u'):
+            blobs = [self.container(instance, 'sh', '-c', 'printf "%s\\n" "$1" | git hash-object -w --stdin', 'sh', side) for side in ('base', 'ours', 'theirs')]
+            self.container(instance, 'git', 'update-index', '--index-info',
+                           stdin=''.join(f'100644 {blob} {stage}\tproof-conflict.txt\n' for stage, blob in enumerate(blobs, 1)))
+        self.record(f'arranged-{work}', {'instance': instance, 'status': self.work(instance, 'status', '--porcelain=v1').splitlines(),
+                                         'unmerged': self.work(instance, 'ls-files', '-u').splitlines()})
+
+    def mismatch(self, name, instance, group, other, key):
+        """Another writer moves origin/<default> after the sync read it and before its move: the executor is stopped once `read-ref`
+        is done, the ref is set to another commit, and the executor goes on. The sync fails as tasks.base_ref_mismatch, keeps the
+        other writer's value and clears its scratch; the copy's work and the sibling stay as they were."""
+        ref = f'refs/remotes/origin/{self.branch}'
+        self.set_capability(True)
+        self.strip(instance)
+        before, other_before = self.state(instance), (self.state(other), self.resources(other))
+        moved = self.work(instance, 'rev-parse', 'HEAD~1')
+        operation = int(self.admitted('POST', f'tasks/{group}/sync', {}, key)['id'])
+        try:
+            wait_for(lambda: any(step['name'] == 'read-ref' and step['status'] == 'done' for step in self.steps(operation)),
+                     f'Sync {operation} did not read the remote ref', 60, 0.05)
+            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=STOP', EXECUTOR_UNIT)
+            statuses = {step['name']: step['status'] for step in self.steps(operation)}
+            require(statuses.get('move') != 'done', f'Sync {operation} moved the ref before the other writer could')
+            self.work(instance, 'update-ref', ref, moved)
+        finally:
+            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
+        row = self.terminal(operation, expect='failed', seconds=400)
+        summary, after = self.operation(operation, 'engine'), self.state(instance)
+        steps = {step['name']: step for step in summary['steps']}
+        rescue = [step['status'] for step_name, step in steps.items() if step_name.startswith('clear_after_failure-')]
+        sent = {item['action'] for item in summary['journal']}
+        require(row.get('error_code') == 'tasks.base_ref_mismatch' and (row.get('result') or {}).get('failed_step') == 'Bring in the base'
+                and steps['move']['status'] == 'failed' and steps['move']['error_code'] == 'git.ref_conflict'
+                and after['origin'] == moved and rescue and set(rescue) <= {'done'} and not self.scratch(instance) and sent <= SYNC_ACTIONS
+                and {field: value for field, value in after.items() if field not in ('origin', 'holds_tip')}
+                == {field: value for field, value in before.items() if field not in ('origin', 'holds_tip')},
+                f'Sync {operation} did not fail as the base ref mismatch and leave the other writer\'s ref')
+        require(self.reachable(other) and (self.state(other), self.resources(other)) == other_before, f'Sync {operation} changed the sibling')
+        self.record(key + '-mismatch', {'operation': summary, 'result': row.get('result'), 'error_code': row.get('error_code'), 'moved_to': moved,
+                                        'before': before, 'after': after})
+
     def held_sync(self, group, key):
         failed = int(self.admitted('POST', f'tasks/{group}/sync', {}, key + '-held')['id'])
         self.terminal(failed, expect='failed', seconds=400)
         return failed
 
-    def sync(self, name, via, sibling, fault=None, key=None):
-        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-ref'))), 'invalid sync case')
+    def sync(self, name, via, sibling, fault=None, key=None, work=None):
+        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-ref', 'mismatch')))
+                and work in (None, 'rename', 'unmerged'), 'invalid sync case')
         key = key or name
         instance, group, other = self.clones[name]['instance'], self.groups[name], self.clones[sibling]['instance']
+        if fault == 'mismatch':
+            return self.mismatch(name, instance, group, other, key)
+        if work is not None:
+            self.arrange(instance, work)
         advertised = self.set_capability(via == 'engine')
         self.strip(instance)
         if not self.syncs and fault is None:
@@ -1314,6 +1368,8 @@ class SyncLane(CloneLane):
             journal = summary['journal']
             require(set(SYNC_STEPS) | {'sync'} <= set(done) and all(sum(item['record'] == 'open' and item['operation'] == f'{operation}:{step}' for item in journal) == 1
                                                          for step in SYNC_STEPS), f'Sync {operation} did not execute each step once on the Node')
+            cleared = {step: summary_step['status'] for summary_step in summary['steps'] for step in [summary_step['name']] if step.startswith('clear-')}
+            require(set(cleared.values()) == {'done'}, f'Sync {operation} did not clear its scratch: {cleared}')
             sent = {item['action'] for item in journal}
             require(sent <= SYNC_ACTIONS, f'Sync {operation} journaled actions outside the catalogue: {sorted(sent - SYNC_ACTIONS)}')
             if fault == 'receipt':

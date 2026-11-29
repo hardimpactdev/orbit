@@ -7,7 +7,7 @@ cases:
   - id: signed-and-swamp-copy-sync
     batch: fresh-fleet
     covers: ["path:engine", "path:receipt-lost", "path:step-failed", "path:swamp"]
-    summary: Sync one task copy with work in every state through the signed executor, after a dropped fetch receipt, after a failed import, and through Swamp with the capability absent; only origin/<default> moves, the credential never enters the copy, and a sibling clone stays as it was.
+    summary: Sync one task copy with work in every state through the signed executor, after a dropped fetch receipt, after a failed ref move, and through Swamp with the capability absent; then with a staged rename and with an unmerged entry added, each on both paths with the same result; then with another writer moving origin/<default> after the read, which fails as tasks.base_ref_mismatch. Only origin/<default> moves, every sync clears its scratch, the credential never enters the copy, and a sibling clone stays as it was.
     exclusive: true
     fails_on_base: true
     timeout: 1800
@@ -19,11 +19,18 @@ cases:
       - task_sync: {name: copy, via: engine, sibling: sibling, fault: receipt, key: dropped}
       - task_sync: {name: copy, via: engine, sibling: sibling, fault: held-ref, key: retried}
       - task_sync: {name: copy, via: swamp, sibling: sibling, key: fallback}
+      - task_sync: {name: copy, via: engine, sibling: sibling, work: rename, key: rename-engine}
+      - task_sync: {name: copy, via: swamp, sibling: sibling, work: rename, key: rename-swamp}
+      - task_sync: {name: copy, via: engine, sibling: sibling, work: unmerged, key: unmerged-engine}
+      - task_sync: {name: copy, via: swamp, sibling: sibling, work: unmerged, key: unmerged-swamp}
+      - task_sync: {name: copy, via: engine, sibling: sibling, fault: mismatch, key: mismatch}
     expect:
       - sync_compare: {engine: signed, swamp: fallback}
+      - sync_compare: {engine: rename-engine, swamp: rename-swamp}
+      - sync_compare: {engine: unmerged-engine, swamp: unmerged-swamp}
       - clone_cleanup: {}
 uncovered:
   "path:engine": "The copy comes from task:start of a new external group on the fixture Project, then goes back three commits and loses every object only the mirror head reaches, before every sync but the retry, so each of those imports a missing head. The retry runs on the copy as the failed import left it, with only the injected ref lock released: the head is already there, so it moves origin/<default> with no bundle. A copy turn beside the sync is not run. Fixture only: the nested fleet has no AI router (Valkey and CLIProxyAPI), so the fixture sets the tasks extension's stored state directly, past the dependency check of extension:enable, and restores what it read; model routing is not under test. Not covered: a nonempty minted credential. TaskSyncEngineFlow::mint asks the Project's source access for a GitHub token and writes it as an https://x-access-token line for github.com; a source the nested fleet can serve (no GitHub) mints none, and the product has no credentialed non-GitHub source without new product code. The run records its credential digest (the empty line), and the scan, checked first against a worktree sentinel, finds no credential form in the copy's processes, files, Git configuration or the Operation record during and after every sync, the failed import included; Gateway and executor tests cover the minted token."
   "path:receipt-lost": "The fault drops the fetch receipt. Lost import and clear receipts, and an order that expires before the target lock, are covered only by Gateway and executor tests."
-  "path:step-failed": "The failure holds the copy's remote ref lock, so the objects-only import succeeds and the ref move (`move`, git.ref.ensure) fails after the fetch moved the mirror; the failure steps clear the scratch. A failed fetch, a cancel, a missing default branch, tasks.base_ref_mismatch (a compare-and-swap conflict, or a move that found the ref moved to the head), a refused repository key and a step bound to the deleted instance.sync_base (Engine::retire) are covered only by Gateway tests."
+  "path:step-failed": "The failure holds the copy's remote ref lock, so the objects-only import succeeds and the ref move (`move`, git.ref.ensure) fails after the fetch moved the mirror; the failure steps clear the scratch. A failed fetch, a cancel, a missing default branch, a move that found the ref already moved to the head (the other half of tasks.base_ref_mismatch), a refused repository key and a step bound to the deleted instance.sync_base (Engine::retire) are covered only by Gateway tests."
   "path:swamp": "Fallback runs with the Node's instance, git and host families absent; a Node that reports the actions without one of the features instance.fetch_seed, git.history.ref, git.history.common_paths, git.fetch.objects_only or git.worktree.renames, and a Project read through the Gateway's GitHub CLI login, are covered only by Gateway tests."
