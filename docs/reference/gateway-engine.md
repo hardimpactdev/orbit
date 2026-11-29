@@ -406,7 +406,25 @@ For a [reserved clone](/reference/conn#reserve-a-clone), `instance.finalize` run
 
 ### The workspace read
 
-The workspace unsaved-work read (`ContainerWorkspaceRead`, which Conn's Remove and the unacknowledged destroy call) is no kind: it is a synchronous [signed read](/reference/executor#signed-reads) of `instance.work_read`, decided on each read by the Node's report. A Node that reports the action answers it; any other Node, or a Gateway without a bus, is read over SSH exactly as before. Both paths give the same answer (`instance/container/work-read-engine.mmd`).
+The workspace unsaved-work read (`ContainerWorkspaceRead`, which Conn's Remove, the unacknowledged destroy and the task start, work and end call) is no kind: it is a synchronous chain of [signed reads](/reference/executor#signed-reads) inside one 4 s request, decided on each read by the Node's report (`instance/container/work-read-engine.mmd`). It has no step, so a cutover has no bound step to retire: the next read takes the path the Node reports.
+
+| The Node reports | The read |
+| --- | --- |
+| `incus.instance.read`, `file.read`, `git.worktree.read` and `git.history.read`, with features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.stashes_except`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes` and `git.history.reachable_skip` | Composed in Gateway PHP from those catalogue reads |
+| `instance.work_read` without all of the above | The predating signed read |
+| Neither, or a Gateway without a bus | The SSH reader, exactly as before |
+
+The composed read keeps main's answer, field for field, and its reasons:
+
+1. `incus.instance.read` of the copy: absent or failed is `unreachable`. A copy that does not run is `asleep` when `file.read` finds its asleep marker, else `stopped`, and is never woken.
+2. `git.worktree.read` of `/srv/workspace` as `agent`, with `lossy_names`, `untracked_except` (the baseline's untracked set and the root `.env` and `.env.testing`) and `stashes_except` (the baseline's stashes). Absent or failed is `not_a_repository`. It never sends `renames`, which does not go with `lossy_names`.
+3. A copy that recorded no baseline reads the default's container the same way, as main's `default_now`; a default that does not run or cannot be read leaves `baseline: none`.
+4. `git.history.read` `count_set`, with `tips_refs: ["heads"]`, `not` (the baseline heads and the published commits), `not_remotes` and `ignore_missing`, counts the commits beyond them and each branch's own commits. A branch counts when its own count is above 0, exactly when main's set holds its commit.
+5. For `default_now` with 1 to 5,000 such commits, `reachable` with `not_remotes` lists them page by page (`skip`), and `reached` on the default answers main's held step, which `count_set` then subtracts (`minus`). Above 5,000 nothing is inherited, as on main.
+
+Every page and query batch is its own signed read inside the request's budget; a list too long for the 4 KiB order goes as content named by its hash. `git.read_timeout`, `incus.operation_timeout`, an expired order or a missing reply is `timeout`.
+
+The git family's rules give these accepted differences from `instance.work_read`, named by the gap map of the change: a repository whose configuration sets a refused key, a global ignore or attributes file, `safe.directory`, a split index (G5), a symbolic ref under `refs/heads/` or at `refs/stash` (G7), and an `incus.instance.read` that fails on a snapshot read (G9). Two known limits stay: `head` for branch names that decode alike or share a tag's short name, and the 200-character cut of a shown name. A copy with so many branches or stash labels that the full `git.worktree.read` passes its 48 KiB bound reads `not_a_repository`.
 
 ### Capability reporting
 

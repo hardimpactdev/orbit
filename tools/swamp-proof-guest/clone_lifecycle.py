@@ -908,6 +908,91 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                                   'sleep': {'operation': sleep_row['id'], 'status': sleep_row['status'], 'answer': asleep, 'container': slept_container},
                                   'removals': removals})
 
+    # The catalogue reads of the composed workspace read and the families that hold them (docs/reference/gateway-engine.md#the-workspace-read).
+    COMPOSED = ('file.read', 'git.history.read', 'git.worktree.read', 'incus.instance.read')
+    COMPOSED_FAMILIES = 'git\nhost\nincus\n'
+
+    def set_composed(self, enabled):
+        """The Node reports the composition (its families on) or only the predating `instance.work_read`; waits for the report."""
+        self.put(self.node, '/etc/orbit/executor/enabled', self.FAMILY + '\n' + (self.COMPOSED_FAMILIES if enabled else '') + self.FAMILIES)
+        self.guest(self.node, 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
+        self.systemctl(self.node, 'restart', EXECUTOR_UNIT)
+        self.capability = None
+
+        def advertised():
+            found = self.helper('capabilities', self.node_id)
+            actions = found['actions']
+            return found if ('instance.work_read' in actions and all((action in actions) is enabled for action in self.COMPOSED)) else None
+
+        return wait_for(advertised, f'executor did not advertise the composed read ({enabled})', 15)
+
+    def work_compose(self, name, sibling):
+        """The composed workspace read against the predating `instance.work_read` on the same copy, through Conn's GET .../work: clean,
+        behind main, with local work and with names that are not UTF-8. Both answers must be equal, the composed read must send only
+        catalogue reads and the old one only `instance.work_read` (the bus watcher sees every order), and a sibling reads as before."""
+        instance, other = self.clones[name]['instance'], self.clones[sibling]['instance']
+        code, extensions, error = self.api('GET', 'extensions')
+        require(code == 200 and isinstance(extensions.get('conn'), bool), f'could not read the extension switches: HTTP {code} {error}')
+        if not extensions['conn']:
+            self.conn_before = False
+            code, row, error = self.api('POST', 'extensions/conn/enable', {})
+            require(code == 200 and row['enabled'], f'could not enable the Conn extension: HTTP {code} {error}')
+        self.watch_reads()
+        targets = {str(instance), str(other), str(self.node_id)}
+
+        def read(target):
+            started = int(time.time() * 1000)
+            code, answer, error = self.conn('GET', f'instances/{target}/work')
+            ended = int(time.time() * 1000)
+            require(code == 200 and answer['instance_id'] == target, f'work read of {target}: HTTP {code} {error.get("code")}')
+            time.sleep(WORK_REPLY_GRACE)
+            with self.bus_lock:
+                orders = [event for event in self.bus if event['event'] == 'order' and event['target'] in targets and started <= event['at_ms'] <= ended]
+            return {key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')}, sorted({order['action'] for order in orders}), len(orders)
+
+        self.set_composed(True)
+        neighbour, _actions, _count = read(other)
+        rows = []
+
+        def compare(label, expect):
+            row = {'state': label}
+            for via in ('composed', 'work_read'):
+                self.set_composed(via == 'composed')
+                answer, actions, count = read(instance)
+                row[via] = {'answer': answer, 'actions': actions, 'orders': count}
+            composed, old = row['composed'], row['work_read']
+            if composed['answer'] != old['answer']:
+                self.record('work-read-composed-disagreement', row)
+            require(composed['answer'] == old['answer'], f'{label}: the composed and old reads disagree on '
+                    f'{sorted(key for key in old["answer"] if old["answer"][key] != composed["answer"].get(key))}')
+            require(composed['actions'] and set(composed['actions']) <= set(self.COMPOSED),
+                    f'{label}: the composed read sent {composed["actions"]}, not only catalogue reads')
+            require(old['actions'] == ['instance.work_read'], f'{label}: the old read sent {old["actions"]}')
+            require(old['answer']['state'] == expect, f'{label}: read {old["answer"]["state"]}/{old["answer"]["reason"]}, expected {expect}')
+            self.set_composed(True)
+            again, _actions, _count = read(other)
+            require(again == neighbour, f'{label}: the sibling read changed ({neighbour} -> {again})')
+            rows.append(row)
+            return old['answer']
+
+        compare('clean', 'clean')
+        self.workspace(instance, 'git checkout --quiet -b orbit-proof-behind "$(git rev-list --max-count=1 --skip=3 HEAD)"')
+        behind = compare('behind main', 'clean')
+        require(behind['head'] == 'orbit-proof-behind', f'the copy behind main read head {behind["head"]}')
+        self.workspace(instance, 'git checkout --quiet -; git branch -D --quiet orbit-proof-behind')
+        self.workspace(instance, 'f=$(git ls-files | head -n 1); printf "proof\\n" >> "$f"; git stash push --quiet; printf "proof\\n" >> "$f";'
+                                 ' printf "proof\\n" > orbit-proof-untracked.txt; git checkout --quiet -b orbit-proof-work;'
+                                 ' git -c user.name=proof -c user.email=proof@invalid commit --quiet --allow-empty -m proof')
+        work = compare('local work', 'dirty')
+        require(work['unpushed'] == 1 and work['stashes']['count'] == 1 and work['untracked']['count'] == 1 and work['modified']['count'] == 1,
+                f'local work read as {work}')
+        self.workspace(instance, "printf 'proof\\n' > \"$(printf 'orbit-proof-\\377.txt')\"; git checkout --quiet -b \"$(printf 'orbit-proof-\\377')\"")
+        lossy = compare('names that are not UTF-8', 'dirty')
+        require(lossy['head'] == 'orbit-proof-\ufffd' and 'orbit-proof-\ufffd.txt' in lossy['untracked']['names'],
+                f'names that are not UTF-8 read as head {lossy["head"]}, untracked {lossy["untracked"]["names"]}')
+        self.stop_watch()
+        self.record('work-read-composed', {'instance': instance, 'sibling': other, 'sibling_answer': neighbour, 'states': rows})
+
     def cleanup(self):
         if not self.installed or self.closed:
             return

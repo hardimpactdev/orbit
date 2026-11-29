@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% The workspace unsaved-work read that Conn's Remove opens (GET /api/v1/conn/instances/{instance}/work, ContainerWorkspaceRead) as a signed executor read (ADR 0267, ADR 0271): the executor action `instance.work_read`, sent as a core NATS request to `orbit.node.<node>.reads` (docs/reference/executor.md#signed-reads). Built; runtime proof pending.
+  %% The workspace unsaved-work read that Conn's Remove opens (GET /api/v1/conn/instances/{instance}/work, ContainerWorkspaceRead) as signed executor reads (ADR 0267, ADR 0271): catalogue reads composed in Gateway PHP (docs/reference/gateway-engine.md#the-workspace-read), or the predating `instance.work_read` on a Node that does not report them, each a core NATS request to `orbit.node.<node>.reads` (docs/reference/executor.md#signed-reads). Built; runtime proof pending.
   %% Documented exception: this is a synchronous read and no Operation, so it has no kind of its own. It carries `instance.destroy`, the Operation whose Remove it gates, so instance/destroy.mdx can place it beside instance/container/destroy-engine.mmd.
   %% Answer contract unchanged (docs/reference/development-containers.md#workspace-work-state): state clean, dirty or unknown; unknown carries a reason from stopped, asleep, timeout, not_a_repository, unreachable.
   %% status: built
@@ -20,32 +20,48 @@ sequenceDiagram
   %%> Conn reads afresh on every Remove click; no answer is cached or reused
   Note over GW: Resolve the runtime<br/>Node · container · baseline
   %%> The recorded baseline, or the default's container for an Instance without one; the published commits (a task copy's publish)
-  alt the Node reports the read action
-    %%> The 4 s budget counts from the read's start: the capability lookup (at most 1 s), the content publication and every send end by it, each on a connection of its own whose connect, greeting, handshake and request all end by it (DeadlineRequest), and no reply is taken after it
-    %%> No Operation, no lock and no engine decision: the Gateway signs one read order and waits for its reply within the request's 4 s budget
-    GW->>EN: Signed read order<br/>machine bus · request
-    EN->>N: Read the workspace<br/>read-only · 2 s budget
-    %%> Target: Instance 42; the order changes nothing, so the executor writes no journal record, takes no target lock and stores no result; its nonce map still refuses the same order twice
-    %%> A recorded baseline and the published commits travel as content the order names by its hash (KV_CONTENT): a baseline may name 2,000 untracked files, beyond the order's 4 KB
-    alt Incus reports Running
-      N->>C: Git read in /srv/workspace<br/>as agent · no repository code
-      %%> The fixed reader of workspace-git-read.py: status, untracked set, stashes, commits beyond the baseline and the published commits; no hooks, no fsmonitor, no write to the index
-      %%> The SSH reader's exact Git calls, environment and overrides, so both readers answer alike, submodules and filters included. As over SSH, Git applies the workspace's own configuration: configured clean, smudge and process filters run as agent during the read exactly as they do on today's SSH path (pre-existing, not introduced here). Git itself writes no index, lock or ref (GIT_OPTIONAL_LOCKS=0, --no-optional-locks, no refresh). The Node stops each command at the deadline to the millisecond, and the read ends by the order's expiry less 0.5 s; a command still running at the deadline is killed with its whole process group
-      %%> A running copy is always read, also when an asleep marker is present: the marker never hides a dirty workspace
-      C-->>N: Status, stashes, commits
-      N-->>EN: clean or dirty<br/>counts · names · head
-    else not running, asleep marker present
-      N-->>EN: unknown · asleep
+  alt the Node reports every composed read and feature
+    %%> incus.instance.read, file.read, git.worktree.read and git.history.read with lossy_names, untracked_except, stashes_except, count_set, reached, reachable not_remotes and skip; decided afresh on every read, so no step is bound and none is retired
+    %%> The 4 s budget counts from the read's start: the capability lookup (at most 1 s), every content publication and every read end by it, each on a connection of its own (DeadlineRequest); a lost reply is sent again with a fresh nonce while the budget allows
+    GW->>EN: Copy state<br/>incus.instance.read
+    EN->>N: Read the instance<br/>never starts it
+    N-->>GW: Running or not
+    alt not running
+      GW->>EN: Asleep marker<br/>file.read
+      N-->>GW: unknown · asleep or stopped
       %%> As today: the marker only tells asleep from stopped for a copy that is not running; it is not woken to read it
-    else not running, no marker
-      N-->>EN: unknown · stopped
+    else running
+      GW->>EN: Work tree<br/>git.worktree.read
+      EN->>N: Read /srv/workspace<br/>as agent · lossy names
+      N->>C: Git status, heads, stashes<br/>fixed argv · no write
+      %%> untracked_except carries the baseline's untracked set and the root .env files, stashes_except the baseline's stashes; a list past the 4 KiB order goes as content named by its hash (KV_CONTENT). Absent or failed is not_a_repository
+      C-->>N: Paths, heads, stashes
+      N-->>GW: Work tree state
+      opt no recorded baseline
+        GW->>EN: The default now<br/>incus.instance.read · git.worktree.read
+        N-->>GW: Default heads and stashes
+        %%> main's default_now; a default that does not run or cannot be read leaves baseline none
+      end
+      GW->>EN: Commit counts<br/>git.history.read count_set
+      EN->>N: Beyond baseline, published<br/>and remote-tracking refs
+      N-->>GW: Total and each branch's own
+      %%> tips_refs heads, not_remotes and ignore_missing: main's rev-list <tips> --not --remotes <negative>, exact and unbounded; batches stay inside one order
+      opt default_now with 1 to 5,000 such commits
+        GW->>EN: The lost commits<br/>reachable · page by page
+        GW->>EN: Held by the default<br/>reached
+        N-->>GW: Mask of inherited commits
+        %%> main's held step; count_set then subtracts the inherited set (minus). Above 5,000 nothing is inherited, as on main
+      end
+      Note over GW: Main's answer<br/>clean or dirty · counts · names
     end
-    EN-->>GW: Reply
-    opt the reply is lost
-      GW->>EN: Read again<br/>fresh nonce · rest of the budget
-      %%> A read has no effect, so a second send is harmless. The first send waits 2.5 s (the Node's 2 s and 0.5 s for the reply); the one re-read gets what is left of the 4 s with a Node budget 0.5 s shorter. A connection that closed after the order went out whole is a lost reply too, and so is a content publication whose acknowledgement is missing; a publication the bus did not take whole or refused (-ERR) is `unreachable`. A reply that completes after the deadline is dropped. A reply still missing then is `unknown` `timeout`; an order the Node found expired, on arrival or before it ran, is `timeout` too; two sends that both failed to reach the bus are `unreachable`
-    end
-  else the Node lacks the action
+  else the Node reports only instance.work_read
+    %%> The predating signed read (docs/reference/executor.md#signed-reads): one order, the fixed reader of workspace-git-read.py in Rust, a 2 s Node budget, one resend with a fresh nonce
+    GW->>EN: Signed read order<br/>instance.work_read
+    EN->>N: Read the workspace<br/>read-only · 2 s budget
+    N->>C: Git read in /srv/workspace<br/>as agent · no repository code
+    C-->>N: Status, stashes, commits
+    N-->>GW: clean, dirty or unknown
+  else the Node reports neither
     Note over GW: Read over pinned SSH<br/>ContainerWorkspaceRead
     %%> Today's path, with the same answer shape; nothing else differs
   end

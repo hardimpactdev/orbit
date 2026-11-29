@@ -70,6 +70,25 @@ cases:
       - clone_work: {name: worked, quiet: quiet}
     expect:
       - clone_cleanup: {}
+  - id: work-read-composed
+    batch: fresh-fleet
+    covers: ["path:admitted"]
+    summary: >-
+      Read one disposable clone's unsaved work through Conn's GET .../work by the composed read (catalogue reads only) and by the
+      predating instance.work_read, switched by the Node's report: clean, behind main, with local work (commit, stash, tracked
+      edit, untracked file) and with names that are not UTF-8. Both answer alike, the bus shows only catalogue reads for the composed
+      read, and a sibling clone reads as before.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    setup:
+      - clone_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+    act:
+      - clone_create: {name: sibling, via: engine}
+      - clone_create: {name: composed, via: engine}
+      - clone_work_compose: {name: composed, sibling: sibling}
+    expect:
+      - clone_cleanup: {}
 uncovered:
   "path:route-withdrawal": "One private development Route on the clone's own Node. Several Routes, a Route on another Node, and a failure or lost receipt inside the clone's withdrawal are not covered here (route:destroy covers the lost withdrawal receipt)."
   "path:main": "Need a container clone fixture with an owned database, Processes and a paired T3 client. Force destroy one clone; verify its Route, Processes, database, container, ZFS volume/snapshots, default-project ACL, firewall rules, mirror, Conn records and execution copies are absent. The client loses access; the default and sibling remain healthy; another clone can reuse its T3 port."

@@ -16,11 +16,12 @@ use RuntimeException;
 interface NodeReadBus
 {
     /**
-     * The actions the Node's executor last reported; empty when none is fresh or the bus does not answer by `$deadline`.
+     * The actions and features the Node's executor last reported; both empty when none is fresh or the bus does not answer by
+     * `$deadline`.
      *
-     * @return list<string>
+     * @return array{actions: list<string>, features: list<string>}
      */
-    public function actions(int $node, float $deadline): array;
+    public function capabilities(int $node, float $deadline): array;
 
     /**
      * Content for one read's order, kept under `n<node>.<sha256>` as `MachineBus::putContent` keeps it; null when it went out and

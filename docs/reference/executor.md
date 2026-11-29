@@ -920,7 +920,7 @@ The refused configuration keys apply inside an instance exactly as on the Node (
 
 Every Git call, on the Node and inside an instance, has `protocol.allow=never`. Only a fetch adds the one transport its order names, after `transfer.bundleURI=false` and an empty `fetch.bundleURI`. Git 2.53, tested here, downloads a configured `fetch.bundleURI` before it asks the remote, whatever the protocol settings say, and only the empty value turns that off. The fetch's transport is `https` for a URL source, and `file` for a bundle source, whose path is the order's validated plain file. So no other call reaches any transport, such as a checkout that would fetch a promisor's missing objects from a `file://` path the order never named.
 
-This differs from today's `instance.work_read`, which honours such configuration. The `tasks.sync` and work read moves must account for it.
+This differs from `instance.work_read`, which honours such configuration. `tasks.sync` and [the composed workspace read](/reference/gateway-engine#the-workspace-read) accept it as a known difference.
 
 `git.worktree.read` and `git.history.read` take `budget_ms`, 1 to 10,000 (optional on `git.worktree.read`). On the Node each call runs under `timeout --signal=KILL` with what is left of the budget, to the millisecond, in a process group of its own. That group is killed at the deadline, as `instance.work_read` does.
 
@@ -1206,7 +1206,7 @@ The `instance` family (enabled on `app-dev`) executes clone lifecycle steps from
 | `instance.checkout` | Checks out the branch inside the copy, merges `.env` from the seed and Gateway render, and excludes `.env` in `info/exclude` |
 | `instance.t3` | Starts T3, waits up to 30 seconds for readiness, registers the project, and returns sessions (plus optional reserved-clone pairing) sealed to `seal_to` |
 | `instance.destroy` | Force-stops the saved clone, removes its owned Incus storage, ACL and firewall rules, and discards both engines' freeze state before returning `done` |
-| `instance.work_read` | Read-only [signed read](#signed-reads) of the copy's workspace Git state beyond its baseline, as `agent` inside the container; answers the reader's JSON (`output`) |
+| `instance.work_read` | Read-only [signed read](#signed-reads) of the copy's workspace Git state beyond its baseline, as `agent` inside the container; answers the reader's JSON (`output`). The Gateway sends it only to a Node that does not report [the composed read](/reference/gateway-engine#the-workspace-read) |
 
 [`tasks.sync`](/reference/gateway-engine#taskssync) composes the git family, `file.ensure` and `account.read` for the import and cleanup that `instance.sync_base` and `instance.clear_base` held; both actions are deleted.
 

@@ -1,0 +1,486 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Domain\Engine\NodeReadBus;
+use App\Domain\Executor\SignedExecutorOrder;
+use App\Domain\Hibernation\RuntimeHibernation;
+use App\Domain\Instances\InstanceContainer;
+use App\Domain\Instances\InstanceState;
+use App\Infrastructure\Instances\ContainerWorkspaceRead;
+use App\Infrastructure\Processes\CommandResult;
+use App\Infrastructure\Ssh\KnownHostsStore;
+use App\Infrastructure\Ssh\RemoteCommand;
+use App\Infrastructure\Ssh\SshConnection;
+use App\Infrastructure\Ssh\SshExecutor;
+use App\Infrastructure\Ssh\SshKeyProvider;
+use App\Models\Instance;
+use App\Models\Node;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Queue;
+use Symfony\Component\Process\Process as LocalProcess;
+
+/*
+ * The composed workspace read (docs/reference/gateway-engine.md#the-workspace-read) against main's reader on the same real Git
+ * repositories. Main's answer is the fixed reader `workspace-git-read.py`, which `instance.work_read` (work.rs) builds call for
+ * call, run over the SSH path with the local Incus stand-in. The composed answer comes from a stand-in executor that answers each
+ * catalogue read by its contract (docs/reference/executor.md#the-git-family) with real Git on the same repository, including
+ * ORB-6536's `reachable` `not_remotes` and `skip`. No container or Node is contacted.
+ */
+
+uses(LazilyRefreshDatabase::class);
+
+require_once __DIR__.'/../../Domain/Instances/ContainerInstanceHelpers.php';
+
+beforeEach(function (): void {
+    $this->folder = sys_get_temp_dir().'/composed-read-'.bin2hex(random_bytes(6));
+    mkdir($this->folder, 0700);
+    copy(base_path('tests/Fixtures/workspace-git-incus.py'), $this->folder.'/incus');
+    chmod($this->folder.'/incus', 0700);
+    composedGit($this->folder, 'init', '-q', '--bare', '-b', 'main', $this->folder.'/origin.git');
+    composedGit($this->folder, 'clone', '-q', $this->folder.'/origin.git', $this->folder.'/default');
+    $default = $this->folder.'/default';
+    composedCommit($default, 'README.md', "readme\n");
+    composedGit($default, 'push', '-q', 'origin', 'main');
+    // A clone's origin/HEAD is a symbolic ref: --remotes reads through it.
+    composedGit($default, 'remote', 'set-head', 'origin', 'main');
+    composedGit($default, 'checkout', '-q', '-b', 'feature-a');
+    composedCommit($default, 'a.txt', "a1\n");
+    composedCommit($default, 'a.txt', "a2\n");
+    composedGit($default, 'checkout', '-q', 'main');
+    file_put_contents($default.'/README.md', "stashed\n");
+    composedGit($default, 'stash', 'push', '-q', '-m', 'kept');
+    file_put_contents($default.'/notes.txt', "untracked\n");
+    file_put_contents($default.'/.env', "APP_KEY=x\n");
+    new LocalProcess(['cp', '-a', $default, $this->folder.'/clone'])->mustRun();
+
+    Queue::fake();
+    $control = Node::withoutEvents(fn (): Node => Node::query()->create([
+        'name' => 'control', 'status' => 'active', 'platform' => 'linux', 'wireguard_ip' => '10.44.0.209', 'public_ssh_host' => '10.44.0.209', 'user' => 'orbit',
+    ]));
+    $control->roles()->create(['role' => 'swamp', 'status' => 'active']);
+    config(['swamp.address' => 'swamp.test', 'swamp.ca_path' => '/tmp/fixture-ca', 'swamp.run_token' => 'fixture-token']);
+    $node = containerDefaultNode();
+    $create = containerCreate(containerDefaultProject(), $node);
+    $create->forceFill(['status' => 'succeeded', 'finished_at' => now()])->save();
+    $this->default = Instance::query()->findOrFail($create->target_id);
+    $this->default->update(['status' => InstanceState::Active, 'first_setup_pending' => false]);
+    $clone = Instance::query()->create(['project_id' => $this->default->project_id, 'node_id' => $node->id, 'name' => 'feature',
+        'status' => InstanceState::Active, 'branch' => 'feature', 'starting_commit' => str_repeat('c', 40),
+        'checkout_path' => '/fixture/reservation', 'source_layout' => 'checkout', 'first_setup_pending' => false]);
+    app(InstanceContainer::class)->reserve($clone, $node, $this->default);
+    $this->clone = $clone->refresh();
+    $this->project = $this->clone->runtime()->firstOrFail()->incus_project;
+    $this->containers = [
+        InstanceContainer::name($this->default) => ['status' => 'Running', 'repo' => $default],
+        InstanceContainer::name($this->clone) => ['status' => 'Running', 'repo' => $this->folder.'/clone'],
+    ];
+    composedSsh();
+});
+
+afterEach(function (): void {
+    new LocalProcess(['rm', '-rf', '--', $this->folder])->run();
+});
+
+function composedGit(string $directory, string ...$arguments): string
+{
+    $process = new LocalProcess(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', '-c', 'init.defaultBranch=main', ...$arguments],
+        is_dir($directory) ? $directory : null, ['HOME' => sys_get_temp_dir(), 'GIT_CONFIG_NOSYSTEM' => '1']);
+    $process->setTimeout(120);
+    $process->mustRun();
+
+    return $process->getOutput();
+}
+
+function composedCommit(string $repository, string $file, string $content): void
+{
+    file_put_contents($repository.'/'.$file, $content);
+    composedGit($repository, 'add', '--', $file);
+    composedGit($repository, 'commit', '-q', '-m', 'change '.$file);
+}
+
+/** `$count` commits on the checked-out branch in one fast-import, each its own tree. */
+function composedCommits(string $repository, int $count): void
+{
+    $branch = trim(composedGit($repository, 'symbolic-ref', 'HEAD'));
+    $stream = '';
+    for ($index = 1; $index <= $count; $index++) {
+        $body = "bulk {$index}\n";
+        $stream .= "commit {$branch}\ncommitter Fixture <fixture@example.test> ".(1_700_000_000 + $index)." +0000\ndata 5\nbulk\n"
+            .($index === 1 ? "from {$branch}^0\n" : '')."M 100644 inline bulk.txt\ndata ".strlen($body)."\n{$body}\n";
+    }
+    $process = new LocalProcess(['git', 'fast-import', '--quiet'], $repository);
+    $process->setInput($stream);
+    $process->setTimeout(120);
+    $process->mustRun();
+    composedGit($repository, 'reset', '-q', '--hard');
+}
+
+/** The SSH path: the Node's fixed reader, run here with the Incus stand-in on the same repositories. */
+function composedSsh(): void
+{
+    $folder = test()->folder;
+    app()->instance(SshExecutor::class, new class($folder) implements SshExecutor
+    {
+        public function __construct(private string $folder) {}
+
+        public function execute(SshConnection $connection, RemoteCommand $command): CommandResult
+        {
+            file_put_contents($this->folder.'/containers.json', json_encode(test()->containers, JSON_THROW_ON_ERROR));
+            $arguments = $command->arguments;
+            // The asleep marker the Gateway names is a Node path; here it is one of the fixture's.
+            if ($arguments[4] === 'read') {
+                $arguments[7] = $this->folder.'/'.basename($arguments[7]);
+            }
+            $read = new LocalProcess($arguments, env: ['PATH' => $this->folder.':/usr/bin:/bin', 'WORKSPACE_READ_FIXTURE' => $this->folder]);
+            $read->setInput($command->input);
+            $read->run();
+
+            return new CommandResult((int) $read->getExitCode(), $read->getOutput(), $read->getErrorOutput(), 5, false);
+        }
+    });
+    $keys = Mockery::mock(SshKeyProvider::class);
+    $keys->shouldReceive('privateKeyPath')->andReturn('/fixture/key');
+    app()->instance(SshKeyProvider::class, $keys);
+    $hosts = Mockery::mock(KnownHostsStore::class);
+    $hosts->shouldReceive('path')->andReturn('/fixture/known_hosts');
+    app()->instance(KnownHostsStore::class, $hosts);
+}
+
+/**
+ * A Node whose executor reports `$actions` and `$features` and answers each signed catalogue read by its contract with real Git on
+ * the container's repository. `reachable` pages `$page` commits at a time.
+ *
+ * @param  list<string>  $actions
+ * @param  list<string>  $features
+ */
+function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActions, array $features = ContainerWorkspaceRead::ComposedFeatures, int $page = 1000): object
+{
+    $pair = sodium_crypto_sign_keypair();
+    config(['orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey($pair))]);
+    $executor = new class($actions, $features, $page) implements NodeReadBus
+    {
+        /** @var list<array{action: string, input: array<string, mixed>}> */
+        public array $orders = [];
+
+        /** @var array<string, string> */
+        public array $blobs = [];
+
+        /** @var list<string> paths that hold an asleep marker */
+        public array $markers = [];
+
+        public function __construct(public array $actions, public array $features, public int $page) {}
+
+        public function capabilities(int $node, float $deadline): array
+        {
+            return ['actions' => $this->actions, 'features' => $this->features];
+        }
+
+        public function content(int $node, string $content, float $deadline): ?array
+        {
+            $this->blobs[hash('sha256', $content)] = $content;
+
+            return ['sha256' => hash('sha256', $content)];
+        }
+
+        public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array
+        {
+            $payload = json_decode((string) base64_decode(explode('.', $order->wire)[0], true), true, flags: JSON_THROW_ON_ERROR);
+            $this->orders[] = ['action' => $payload['action'], 'input' => $payload['input']];
+            $line = ['operation' => $order->operation, 'action' => $payload['action'], 'target' => $payload['target']];
+            try {
+                $output = match ($payload['action']) {
+                    'incus.instance.read' => $this->instance($payload['input']),
+                    'file.read' => ['state' => in_array($payload['input']['path'], $this->markers, true) ? 'present' : 'absent'],
+                    'git.worktree.read' => $this->worktree($payload['input']),
+                    'git.history.read' => $this->history($payload['input']),
+                    'instance.work_read' => throw new RuntimeException('executor.unexpected'),
+                };
+            } catch (RuntimeException $failure) {
+                return [...$line, 'status' => 'failed', 'code' => $failure->getMessage()];
+            }
+
+            return [...$line, 'status' => 'output', 'stdout' => json_encode($output, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)];
+        }
+
+        /** @return array<string, mixed> */
+        private function instance(array $input): array
+        {
+            $container = test()->containers[$input['name']] ?? null;
+
+            return $container === null ? ['state' => 'absent'] : ['state' => 'present', 'status' => $container['status'], 'config' => [], 'snapshots' => []];
+        }
+
+        private function repository(array $input): string
+        {
+            $container = test()->containers[$input['at']['instance']['name']] ?? null;
+            if ($container === null || $container['status'] !== 'Running') {
+                throw new RuntimeException('git.instance_unavailable');
+            }
+
+            return $container['repo'];
+        }
+
+        /** @return array{int, string} */
+        private function git(string $repository, string ...$arguments): array
+        {
+            $process = new LocalProcess(['git', '-c', 'core.hooksPath=/dev/null', '--no-optional-locks', '-C', $repository, ...$arguments],
+                env: ['PATH' => '/usr/bin:/bin', 'HOME' => '/nonexistent', 'LC_ALL' => 'C', 'GIT_CONFIG_NOSYSTEM' => '1', 'GIT_CONFIG_GLOBAL' => '/dev/null']);
+            $process->setTimeout(120);
+            $process->run();
+
+            return [(int) $process->getExitCode(), $process->getOutput()];
+        }
+
+        private static function lossy(string $raw): string
+        {
+            $previous = mb_substitute_character();
+            mb_substitute_character(0xFFFD);
+            $text = mb_scrub($raw, 'UTF-8');
+            mb_substitute_character($previous);
+
+            return $text;
+        }
+
+        /** @return list<string> */
+        private function list(mixed $list): array
+        {
+            return is_array($list) && isset($list['blob']) ? json_decode($this->blobs[$list['blob']['sha256']], true, flags: JSON_THROW_ON_ERROR) : ($list ?? []);
+        }
+
+        /** @return array<string, mixed> */
+        private function worktree(array $input): array
+        {
+            expect($input['lossy_names'] ?? false)->toBeTrue()->and($input)->not->toHaveKey('renames');
+            $repository = $this->repository($input);
+            [$code] = $this->git($repository, 'rev-parse', '--show-toplevel');
+            if ($code !== 0) {
+                throw new RuntimeException('git.read_failed');
+            }
+            [, $listed] = $this->git($repository, 'for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads/');
+            $heads = [];
+            foreach (array_filter(explode("\n", $listed)) as $line) {
+                [$commit, $ref] = explode(' ', $line, 2);
+                $heads[] = ['ref' => self::lossy($ref), 'commit' => $commit];
+            }
+            [$code, $named] = $this->git($repository, 'symbolic-ref', '--quiet', '--no-recurse', 'HEAD');
+            $branch = $code === 0 ? self::lossy(substr(rtrim($named, "\n"), strlen('refs/heads/'))) : null;
+            [, $status] = $this->git($repository, 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames');
+            $except = $this->list($input['untracked_except'] ?? []);
+            [$modified, $untracked] = [[], []];
+            foreach (array_filter(explode("\0", $status), static fn (string $entry): bool => $entry !== '') as $entry) {
+                $path = self::lossy(substr($entry, 3));
+                if (! str_starts_with($entry, '??')) {
+                    $modified[] = $path;
+                } elseif (! in_array($path, $except, true)) {
+                    $untracked[] = $path;
+                }
+            }
+            $stashes = [];
+            [$code] = $this->git($repository, 'rev-parse', '--verify', '--quiet', 'refs/stash');
+            if ($code === 0) {
+                [, $log] = $this->git($repository, 'log', '--walk-reflogs', '-z', '--format=%H %gd: %gs', 'refs/stash', '--');
+                $skip = $this->list($input['stashes_except'] ?? []);
+                foreach (array_filter(explode("\0", $log), static fn (string $entry): bool => $entry !== '') as $entry) {
+                    [$commit, $label] = explode(' ', $entry, 2);
+                    if (! in_array($commit, $skip, true)) {
+                        $stashes[] = ['commit' => $commit, 'label' => self::lossy($label)];
+                    }
+                }
+            }
+            [, $head] = $this->git($repository, 'rev-parse', '--verify', '--quiet', 'HEAD');
+
+            return ['state' => 'present', 'head' => trim($head) ?: null, 'branch' => $branch, 'staged' => 0, 'unstaged' => 0, 'unmerged' => 0,
+                'modified' => ['count' => count($modified), 'paths' => $modified, 'truncated' => false],
+                'untracked' => ['count' => count($untracked), 'paths' => $untracked, 'truncated' => false],
+                'stashes' => $stashes, 'heads' => $heads];
+        }
+
+        /** @return array{answers: list<mixed>} */
+        private function history(array $input): array
+        {
+            $repository = $this->repository($input);
+            $answers = [];
+            foreach ($input['queries'] as $query) {
+                $answers[] = match (array_key_first($query)) {
+                    'count_set' => $this->countSet($repository, $query['count_set']),
+                    'reachable' => $this->reachable($repository, $query['reachable']),
+                    'reached' => $this->reached($repository, $query['reached']),
+                };
+            }
+
+            return ['answers' => $answers];
+        }
+
+        private function countSet(string $repository, array $set): int
+        {
+            expect($set['not_remotes'])->toBeTrue()->and($set['ignore_missing'])->toBeTrue();
+            $arguments = ['rev-list', '--ignore-missing', ...(in_array('heads', $set['tips_refs'] ?? [], true) ? ['--branches'] : []),
+                '--not', '--remotes', '--not', '--end-of-options', ...$this->list($set['tips'] ?? []),
+                ...array_map(static fn (string $not): string => '^'.$not, $this->list($set['not'] ?? [])), '--'];
+            [$code, $listed] = $this->git($repository, ...$arguments);
+            if ($code !== 0) {
+                throw new RuntimeException('git.read_failed');
+            }
+
+            return count(array_diff(array_filter(explode("\n", $listed)), $this->list($set['minus'] ?? [])));
+        }
+
+        /** @return array{commits: list<string>, truncated: bool, next_skip: int} */
+        private function reachable(string $repository, array $reachable): array
+        {
+            expect($reachable['not_remotes'])->toBeTrue();
+            [, $listed] = $this->git($repository, ...['rev-list', '--ignore-missing', ...$reachable['tips'], '--not', '--remotes', ...$reachable['not']]);
+            $all = array_values(array_filter(explode("\n", $listed)));
+            $commits = array_slice($all, $reachable['skip'], $this->page);
+
+            return ['commits' => $commits, 'truncated' => count($all) > $reachable['skip'] + count($commits), 'next_skip' => $reachable['skip'] + count($commits)];
+        }
+
+        /** @return array{count: int, mask: string} */
+        private function reached(string $repository, array $reached): array
+        {
+            $commits = $this->list($reached['commits']);
+            [, $held] = $this->git($repository, ...['rev-list', '--no-walk=unsorted', '--ignore-missing', ...$commits]);
+            $held = array_filter(explode("\n", $held));
+            [, $beyond] = $held === [] ? [0, ''] : $this->git($repository, ...['rev-list', '--ignore-missing', ...$held, '--not', ...$this->list($reached['from'])]);
+            $in = array_diff($held, array_filter(explode("\n", $beyond)));
+            $bits = array_map(static fn (string $commit): int => in_array($commit, $in, true) ? 1 : 0, $commits);
+            $mask = '';
+            foreach (array_chunk($bits, 4) as $nibble) {
+                $mask .= dechex(($nibble[0] << 3) | (($nibble[1] ?? 0) << 2) | (($nibble[2] ?? 0) << 1) | ($nibble[3] ?? 0));
+            }
+
+            return ['count' => array_sum($bits), 'mask' => $mask];
+        }
+    };
+    app()->instance(NodeReadBus::class, $executor);
+
+    return $executor;
+}
+
+/** Main's answer, over the SSH path, and the composed answer, on the same repositories. */
+function composedBoth(Instance $instance, array $published = [], int $page = 1000): array
+{
+    app()->instance(NodeReadBus::class, composedExecutor([], []));
+    $main = app(ContainerWorkspaceRead::class)->read($instance, $published);
+    $executor = composedExecutor(page: $page);
+    $composed = app(ContainerWorkspaceRead::class)->read($instance, $published);
+    expect(array_unique(array_column($executor->orders, 'action')))->each->toBeIn(ContainerWorkspaceRead::ComposedActions);
+
+    return [Arr::except($main, ['read_at', 'duration_ms']), Arr::except($composed, ['read_at', 'duration_ms']), $executor];
+}
+
+function composedRecord(Instance $instance): void
+{
+    $baseline = app(ContainerWorkspaceRead::class)->baseline($instance);
+    expect($baseline)->not->toBeNull();
+    $instance->runtime()->update(['workspace_baseline' => $baseline, 'workspace_baseline_at' => now()]);
+}
+
+it('reads a clean clone against its recorded baseline as main reads it, the stash and untracked baseline left out', function (): void {
+    composedRecord($this->clone);
+    [$main, $composed, $executor] = composedBoth($this->clone);
+    expect($main['state'])->toBe('clean')->and($main['baseline'])->toBe('recorded')->and($composed)->toBe($main);
+    $tree = collect($executor->orders)->firstWhere('action', 'git.worktree.read')['input'];
+    expect($tree['untracked_except'])->toBe(['notes.txt', '.env', '.env.testing'])->and($tree['stashes_except'])->toHaveCount(1);
+});
+
+it('counts local work as main counts it: commits, a branch, a tracked change, an untracked file and a new stash', function (): void {
+    composedRecord($this->clone);
+    $clone = $this->folder.'/clone';
+    composedCommit($clone, 'a.txt', "on main\n");
+    composedGit($clone, 'checkout', '-q', '-b', 'topic');
+    composedCommit($clone, 't.txt', "t1\n");
+    composedCommit($clone, 't.txt', "t2\n");
+    file_put_contents($clone.'/README.md', "again\n");
+    composedGit($clone, 'stash', 'push', '-q', '-m', 'second');
+    file_put_contents($clone.'/README.md', "changed\n");
+    file_put_contents($clone.'/fresh.txt', "new\n");
+    [$main, $composed] = composedBoth($this->clone);
+    expect($main['state'])->toBe('dirty')->and($main['unpushed'])->toBe(3)->and($main['commits']['branch_count'])->toBe(2)
+        ->and($main['commits']['head'])->toBe(3)->and($main['stashes']['count'])->toBe(1)->and($composed)->toBe($main);
+});
+
+it('reads names that are not UTF-8 with U+FFFD as main does, a branch, a modified and an untracked path', function (): void {
+    composedRecord($this->clone);
+    $clone = $this->folder.'/clone';
+    composedGit($clone, 'checkout', '-q', '-b', "t\xffopic");
+    composedCommit($clone, "r\xfe.txt", "raw\n");
+    file_put_contents($clone."/r\xfe.txt", "changed\n");
+    file_put_contents($clone."/u\xff.txt", "new\n");
+    [$main, $composed] = composedBoth($this->clone);
+    expect($main['head'])->toBe("t\u{FFFD}opic")->and($main['modified']['names'])->toBe(["r\u{FFFD}.txt"])
+        ->and($main['untracked']['names'])->toBe(["u\u{FFFD}.txt"])->and($composed)->toBe($main);
+});
+
+it('reads a copy behind main as clean, with every remote-tracking ref and a symbolic origin/HEAD excluded, and a published commit not counted', function (): void {
+    composedRecord($this->clone);
+    composedCommit($this->folder.'/default', 'later.txt', "later\n");
+    composedGit($this->folder.'/default', 'push', '-q', 'origin', 'main');
+    $clone = $this->folder.'/clone';
+    expect(trim(composedGit($clone, 'symbolic-ref', 'refs/remotes/origin/HEAD')))->toBe('refs/remotes/origin/main');
+    [$main, $composed] = composedBoth($this->clone);
+    expect($main['state'])->toBe('clean')->and($composed)->toBe($main);
+
+    composedCommit($clone, 'pushed.txt', "pushed\n");
+    $pushed = trim(composedGit($clone, 'rev-parse', 'HEAD'));
+    [$main, $composed] = composedBoth($this->clone, [$pushed]);
+    expect($main['unpushed'])->toBe(0)->and($composed)->toBe($main);
+});
+
+it('reads a copy without a baseline against the default now, with the held step paged over the lost commits', function (): void {
+    $clone = $this->folder.'/clone';
+    composedCommit($clone, 'own.txt', "own\n");
+    // The default moves on past the commits the clone inherited and never pushed: main's held step drops them.
+    composedGit($this->folder.'/default', 'checkout', '-q', 'feature-a');
+    composedCommit($this->folder.'/default', 'a.txt', "a3\n");
+    [$main, $composed, $executor] = composedBoth($this->clone, page: 1);
+    expect($main['baseline'])->toBe('default_now')->and($main['unpushed'])->toBe(1)->and($composed)->toBe($main)
+        ->and(collect($executor->orders)->filter(fn (array $order): bool => isset($order['input']['queries'][0]['reachable']))->count())->toBe(3);
+});
+
+it('inherits nothing above 5,000 lost commits, as main, and counts them all exactly', function (): void {
+    $clone = $this->folder.'/clone';
+    composedCommits($clone, 5001);
+    composedGit($this->folder.'/default', 'checkout', '-q', 'feature-a');
+    composedCommit($this->folder.'/default', 'a.txt', "a3\n");
+    [$main, $composed, $executor] = composedBoth($this->clone);
+    expect($main['unpushed'])->toBe(5003)->and($composed)->toBe($main)
+        ->and(collect($executor->orders)->filter(fn (array $order): bool => isset($order['input']['queries'][0]['reachable'])))->toBeEmpty();
+});
+
+it('answers stopped and asleep without reading Git, and not_a_repository for a folder that is no work tree', function (): void {
+    $runtime = $this->clone->runtime()->firstOrFail();
+    $this->containers[$runtime->container_name]['status'] = 'Stopped';
+    [$main, $composed] = composedBoth($this->clone);
+    expect($main['reason'])->toBe('stopped')->and($composed)->toBe($main);
+    $executor = composedExecutor();
+    $executor->markers = [RuntimeHibernation::asleepPath(RuntimeHibernation::key($this->clone->id))];
+    expect(app(ContainerWorkspaceRead::class)->read($this->clone)['reason'])->toBe('asleep')
+        ->and(array_column($executor->orders, 'action'))->toBe(['incus.instance.read', 'file.read']);
+
+    $this->containers[$runtime->container_name] = ['status' => 'Running', 'repo' => $this->folder];
+    [$main, $composed] = composedBoth($this->clone);
+    expect($main['reason'])->toBe('not_a_repository')->and($composed)->toBe($main);
+});
+
+it('composes only on a Node that reports every catalogue read and feature, else sends instance.work_read, decided on each read', function (): void {
+    composedRecord($this->clone);
+    $all = [...ContainerWorkspaceRead::ComposedActions, ContainerWorkspaceRead::ReadAction];
+    foreach (ContainerWorkspaceRead::ComposedFeatures as $missing) {
+        $executor = composedExecutor($all, array_values(array_diff(ContainerWorkspaceRead::ComposedFeatures, [$missing])));
+        app(ContainerWorkspaceRead::class)->read($this->clone);
+        expect(array_column($executor->orders, 'action'))->toBe([ContainerWorkspaceRead::ReadAction]);
+    }
+    foreach (ContainerWorkspaceRead::ComposedActions as $missing) {
+        $executor = composedExecutor(array_values(array_diff($all, [$missing])));
+        app(ContainerWorkspaceRead::class)->read($this->clone);
+        expect(array_column($executor->orders, 'action'))->toBe([ContainerWorkspaceRead::ReadAction]);
+    }
+    // The next read on the same copy, once the Node reports the composition, sends catalogue reads only.
+    $executor = composedExecutor($all);
+    expect(app(ContainerWorkspaceRead::class)->read($this->clone)['state'])->toBe('clean')
+        ->and(array_column($executor->orders, 'action'))->not->toContain(ContainerWorkspaceRead::ReadAction)->toContain('git.history.read');
+});

@@ -384,11 +384,11 @@ function connSignedReads(array $actions, array $replies = []): object
 
         public function __construct(public array $replies, public array $reported) {}
 
-        public function actions(int $node, float $deadline): array
+        public function capabilities(int $node, float $deadline): array
         {
             $this->lookups[] = $deadline - hrtime(true) / 1e9;
 
-            return $this->reported;
+            return ['actions' => $this->reported, 'features' => []];
         }
 
         public bool $acknowledged = true;

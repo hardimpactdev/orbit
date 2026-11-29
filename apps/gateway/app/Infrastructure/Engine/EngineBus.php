@@ -172,16 +172,18 @@ final class EngineBus implements MachineBus, NodeReadBus
         return is_array($line) ? ValidatedData::object($line) : [];
     }
 
-    public function actions(int $node, float $deadline): array
+    public function capabilities(int $node, float $deadline): array
     {
         try {
             $body = $this->deadlineRequest("\$JS.API.DIRECT.GET.KV_NODES.\$KV.NODES.n{$node}", '', $deadline);
         } catch (Throwable) {
-            return [];
+            return ['actions' => [], 'features' => []];
         }
         $report = json_decode($body ?? '', true);
+        $listed = static fn (string $key): array => is_array($report) && is_array($report[$key] ?? null)
+            ? array_values(array_filter($report[$key], is_string(...))) : [];
 
-        return is_array($report) && is_array($report['actions'] ?? null) ? array_values(array_filter($report['actions'], is_string(...))) : [];
+        return ['actions' => $listed('actions'), 'features' => $listed('features')];
     }
 
     public function content(int $node, string $content, float $deadline): ?array
