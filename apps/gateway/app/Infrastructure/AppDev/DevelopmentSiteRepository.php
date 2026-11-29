@@ -598,6 +598,7 @@ final readonly class DevelopmentSiteRepository
             productionInstanceId: $instance->placedOnAppProd() ? $instance->id : null,
             projectSlug: $instance->project->slug,
             certificateScope: $certificateScope,
+            undeployed: $instance->awaitsFirstProductionRelease(),
             productionPhpSocket: $instance->production_php_socket,
             vitePort: $instance->vite_port,
             poolSuffix: $route->hasWebRoot() ? RouteWebRoot::poolSuffix($instance, $webRoot) : null,

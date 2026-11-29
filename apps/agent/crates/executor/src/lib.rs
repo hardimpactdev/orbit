@@ -67,7 +67,6 @@ impl Run for Families {
             _ => self.run(order),
         }
     }
-    #[expect(clippy::match_same_arms, reason = "one line per action, so an added action is one inserted line")]
     fn run(&self, order: &VerifiedOrder) -> Outcome {
         // One line per action in wire-name order, each to its own primitive (docs/reference/executor.md#where-a-new-action-goes).
         match order.action() {
@@ -97,8 +96,9 @@ impl Run for Families {
             Action::IncusAclEnsure => incus(order, orbit_executor_incus::acl_ensure),
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
-            Action::IncusInstanceRead => incus_read(order),
+            Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
+            Action::IncusVolumeList => incus_read(order, orbit_executor_incus::volume_list),
             Action::InstanceCheckout => instance(order, orbit_executor_instance::checkout, output),
             Action::InstanceClone => instance(order, orbit_executor_instance::clone, output),
             Action::InstanceClubKey => instance(order, orbit_executor_instance::club_key, output),
@@ -115,11 +115,7 @@ impl Run for Families {
             Action::InstanceWorkRead => work_read(order),
             Action::JsonEnsure => host(order, orbit_executor_host::json_ensure, applied),
             Action::PosixAclEnsure => host(order, orbit_executor_host::acl_ensure, json),
-            Action::ProcessEnsureState => process(order),
-            Action::ProcessReadInstance => process(order),
-            Action::ProcessRestart => process(order),
             Action::ProofNoop => Outcome::Done,
-            Action::ScheduleEnsureTimer => process(order),
             Action::Sleep => self.sleep(order),
             Action::SystemdUnitEnsure => host(order, orbit_executor_host::unit_ensure_answer, ensured),
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
@@ -127,6 +123,7 @@ impl Run for Families {
             Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),
+            Action::UfwRuleList => ufw_list(order),
             Action::Wake => self.wake(order),
         }
     }
@@ -210,15 +207,27 @@ impl Families {
         }
     }
 
-    /// Drops a stopped or replaced container's prepared state.
+    /// Drops a stopped or replaced container's prepared state. With `legacy: true` (feature `discard.legacy`) it runs the
+    /// legacy power helper's discard first; an order without it, as every order before the feature, does not.
     fn discard(&self, order: &VerifiedOrder) -> Outcome {
-        match self.0.discard_stopped(order.target().as_str()) {
+        let Some(legacy) = discard_legacy(order.input()) else {
+            return Outcome::failed(orbit_executor_power::DISCARD_FAILED);
+        };
+        let discarded = if legacy { self.0.discard_stopped_legacy(order.target().as_str()) } else { self.0.discard_stopped(order.target().as_str()) };
+        match discarded {
             Ok(()) => Outcome::Done,
-            Err(error) => Outcome::failed(if error.to_string() == orbit_executor_power::READERS_BUSY {
-                orbit_executor_power::READERS_BUSY
-            } else {
-                "instance.power_discard_failed"
-            }),
+            Err(error) if error.to_string() == orbit_executor_power::READERS_BUSY => Outcome::failed(orbit_executor_power::READERS_BUSY),
+            Err(error) => {
+                if legacy {
+                    log(&format!(
+                        "{} {} failed: {}",
+                        order.action(),
+                        order.operation(),
+                        orbit_agent_contract::redact::redact_text(&error.to_string())
+                    ));
+                }
+                Outcome::failed(orbit_executor_power::DISCARD_FAILED)
+            }
         }
     }
 
@@ -243,6 +252,15 @@ impl Families {
                 )
             }
         }
+    }
+}
+
+/// The discard input's `legacy`: absent is `false`, as in every order before the feature; a value other than a boolean is none.
+fn discard_legacy(input: &serde_json::Value) -> Option<bool> {
+    match input.get("legacy") {
+        None => Some(false),
+        Some(serde_json::Value::Bool(legacy)) => Some(*legacy),
+        Some(_) => None,
     }
 }
 
@@ -360,7 +378,7 @@ fn serve() -> Result<(), String> {
     let (held, locked) = std::sync::mpsc::channel();
     let repeating = Arc::clone(&executor);
     std::thread::spawn(move || {
-        match recover_then_prune(&repeating, pending, &orbit_executor_process::Attempts::node(), || {
+        match repeating.recover(pending, || {
             let _ = held.send(());
         }) {
             Ok(recovered) => {
@@ -399,6 +417,22 @@ fn ufw(order: &VerifiedOrder) -> Outcome {
                 Outcome::failed(failure.code)
             }
         }
+}
+
+/// `ufw.rule.list`: the added rules under one comment prefix as JSON in the receipt's output. It changes nothing.
+fn ufw_list(order: &VerifiedOrder) -> Outcome {
+    orbit_executor_firewall::rule_list(&orbit_executor_firewall::NodeUfw, order.input()).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        |listed| {
+            bounded_output(serde_json::json!(listed).to_string()).unwrap_or_else(|bytes| {
+                log(&format!("{} {} failed: firewall.output_too_large {bytes} bytes", order.action(), order.operation()));
+                Outcome::failed("firewall.output_too_large")
+            })
+        },
+    )
 }
 
 /// A primitive's count of changes as its answer.
@@ -515,10 +549,10 @@ fn docker_failed(order: &VerifiedOrder, failure: &orbit_executor_docker::Failure
     Outcome::failed(failure.code)
 }
 
-/// `incus.instance.read` of the incus family: the instance's state, configuration and snapshots, or `absent`, as JSON in the
-/// receipt's output. It changes nothing.
-fn incus_read(order: &VerifiedOrder) -> Outcome {
-    orbit_executor_incus::instance_read(order.input()).map_or_else(
+/// A read of the incus family, `incus.instance.read` or `incus.volume.list`: what it read as JSON in the receipt's output,
+/// only when it fits one reply. It changes nothing.
+fn incus_read<T: serde::Serialize>(order: &VerifiedOrder, read: fn(&serde_json::Value) -> Result<T, orbit_executor_incus::Failure>) -> Outcome {
+    read(order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
             Outcome::failed(failure.code)
@@ -561,57 +595,6 @@ fn git<T: serde::Serialize>(
     )
 }
 
-/// Recovers every open order, then prunes the old restart attempts: only once no order is open does each old attempt belong
-/// to an order whose `done` record answers its every resend, so an outage of any length never frees a recoverable order to
-/// restart again.
-fn recover_then_prune<R: Run>(
-    executor: &Executor<R>,
-    pending: orbit_executor_core::executor::Pending,
-    attempts: &orbit_executor_process::Attempts,
-    held: impl FnOnce(),
-) -> Result<Vec<orbit_executor_core::executor::Recovered>, orbit_executor_core::journal::JournalError> {
-    let recovered = executor.recover(pending, held)?;
-    attempts.prune_recovered();
-    Ok(recovered)
-}
-
-/// The process family (ADR 0271): a Process's run state and a Schedule's Node timer. A failure's code goes to the Gateway,
-/// its detail only to the log.
-fn process(order: &VerifiedOrder) -> Outcome {
-    process_on(&orbit_executor_process::NodeSystem, order)
-}
-
-/// The process family on a given system: the Node's own, or a test double.
-fn process_on(system: &impl orbit_executor_process::System, order: &VerifiedOrder) -> Outcome {
-    if !process_slot(order.action(), order.target().as_str(), order.input()) {
-        log(&format!("{} {} failed: its target is not the slot of the resource it names", order.action(), order.operation()));
-        return Outcome::failed(if order.action() == Action::ScheduleEnsureTimer { "schedule.input_invalid" } else { "process.input_invalid" });
-    }
-    // The order's Operation step keys a restart's attempt, so a replay of this order finds it and a new Operation does not.
-    let attempt = order.operation().as_str().replace(':', "-");
-    let result = match order.action() {
-        Action::ProcessEnsureState => orbit_executor_process::ensure_state(system, order.input()).map(applied),
-        Action::ProcessReadInstance => orbit_executor_process::read_instance(system, order.input()).map(json),
-        Action::ProcessRestart => orbit_executor_process::restart(system, &attempt, order.input()).map(json),
-        Action::ScheduleEnsureTimer => orbit_executor_process::ensure_timer(system, order.input()).map(json),
-        action => unreachable!("{action} is no process action"),
-    };
-    result.unwrap_or_else(|failure| {
-        log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
-        Outcome::failed(failure.code)
-    })
-}
-
-/// Whether the signed target's slot (`<node>:process-<id>`, `<node>:schedule-<uuid>`) names the resource the input acts on,
-/// so the target lock serializes the orders of that resource and no other.
-fn process_slot(action: Action, target: &str, input: &serde_json::Value) -> bool {
-    let slot = target.split_once(':').map_or("", |(_, slot)| slot);
-    match action {
-        Action::ScheduleEnsureTimer => input["schedule_id"].as_str().is_some_and(|id| slot == format!("schedule-{id}")),
-        _ => input["process_id"].as_u64().is_some_and(|id| slot == format!("process-{id}")),
-    }
-}
-
 /// `instance.work_read`: a copy's workspace read, answered as the reader's JSON. A refused input goes to the Gateway as its
 /// code, which the Gateway reads as `unknown` `unreachable`.
 fn work_read(order: &VerifiedOrder) -> Outcome {
@@ -647,6 +630,18 @@ fn instance<T>(
 mod tests {
 
     #[test]
+    fn a_discard_runs_the_legacy_helper_only_for_legacy_true_and_refuses_another_value() {
+        // Every order before the feature: no input slot, an empty map or the empty list the Gateway's PHP encodes.
+        for input in [serde_json::json!({}), serde_json::json!([]), serde_json::Value::Null, serde_json::json!({"legacy": false})] {
+            assert_eq!(discard_legacy(&input), Some(false), "{input}");
+        }
+        assert_eq!(discard_legacy(&serde_json::json!({"legacy": true})), Some(true));
+        for input in [serde_json::json!({"legacy": "true"}), serde_json::json!({"legacy": 1}), serde_json::json!({"legacy": null})] {
+            assert_eq!(discard_legacy(&input), None, "{input}");
+        }
+    }
+
+    #[test]
     fn an_output_over_the_reply_bound_is_refused_whole_never_cut() {
         use orbit_executor_core::relay::MAX_OUTPUT_BYTES;
         let fits = "a".repeat(MAX_OUTPUT_BYTES - 2);
@@ -656,105 +651,6 @@ mod tests {
         assert_eq!(super::bounded_output(escaped), Err(MAX_OUTPUT_BYTES / 2));
     }
 
-    /// A Node's on-demand units after a reboot, behind the process family's real code: each restart starts a new run.
-    struct Rebooted {
-        runs: std::sync::Mutex<std::collections::HashMap<String, String>>,
-        restarts: std::sync::atomic::AtomicUsize,
-        attempts: orbit_executor_process::Attempts,
-    }
-
-    impl orbit_executor_process::System for Rebooted {
-        fn run(&self, _seconds: u32, argv: &[&str]) -> Result<String, String> {
-            let name = argv.last().copied().unwrap_or_default().to_owned();
-            let mut runs = self.runs.lock().expect("runs");
-            let run = runs.entry(name).or_default();
-            match argv.get(1).copied() {
-                Some("restart") => {
-                    let count = self.restarts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    *run = format!("run-{count}");
-                    Ok(String::new())
-                }
-                Some("show") if argv.contains(&"--property=InvocationID") => Ok(run.clone()),
-                Some("show") => Ok(format!(
-                    "LoadState=loaded\nActiveState={}\nSubState=dead\nUnitFileState=disabled\nNextElapseUSecRealtime=\n",
-                    if run.is_empty() { "inactive" } else { "active" }
-                )),
-                _ => Ok(String::new()),
-            }
-        }
-
-        fn begin_attempt(&self, key: &str) -> Result<(), String> {
-            self.attempts.begin(key)
-        }
-
-        fn attempted(&self, key: &str) -> bool {
-            self.attempts.attempted(key)
-        }
-    }
-
-    struct Restarts(Arc<Rebooted>);
-
-    impl Run for Restarts {
-        fn run(&self, order: &VerifiedOrder) -> Outcome {
-            process_on(&*self.0, order)
-        }
-    }
-
-    #[test]
-    fn a_long_outage_with_two_open_restarts_never_restarts_either_again() {
-        let dir = std::env::temp_dir().join(format!("orbit-restart-outage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        let attempts = orbit_executor_process::Attempts::at(dir.join("attempts"));
-        let three_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
-        let mut journal = String::new();
-        for (nonce, process) in [(1_u8, 417), (2, 418)] {
-            let key = orbit_executor_core::journal::DoneKey {
-                operation: format!("{process}:restart").parse().expect("operation"),
-                action: Action::ProcessRestart,
-                target: format!("7:process-{process}").parse().expect("target"),
-            };
-            // Process 418's order recorded its attempt and restarted its stopped on-demand unit; 417's went down before its
-            // attempt, so its recovery is its first execution and records a new attempt. Then the Node stayed down.
-            if process == 418 {
-                attempts.begin("418-restart").expect("attempt");
-                std::fs::File::options()
-                    .write(true)
-                    .open(dir.join("attempts").join("418-restart"))
-                    .and_then(|file| file.set_modified(three_days_ago))
-                    .expect("age");
-            }
-            let record = orbit_executor_core::journal::Record::Open {
-                nonce: format!("{nonce:032x}").parse().expect("nonce"),
-                key,
-                expires_ms: 1,
-                power_check: PowerCheck::Default,
-                input: serde_json::json!({"process_id": process, "runtime": "systemd", "name": format!("orbit-process-{process}-web.service"),
-                    "instance": "", "boot": "disabled"}),
-            };
-            journal.push_str(&serde_json::to_string(&record).expect("record"));
-            journal.push('\n');
-        }
-        let path = dir.join("journal");
-        std::fs::write(&path, journal).expect("journal");
-
-        // Three days later the Node is back: both units are inactive with an empty InvocationID, the pinned run.
-        let node = Arc::new(Rebooted { runs: std::sync::Mutex::default(), restarts: std::sync::atomic::AtomicUsize::new(0), attempts: attempts.clone() });
-        let (executor, pending) = Executor::open(&path, Restarts(Arc::clone(&node)), || 1_800_000_000_000, |_| {}).expect("open");
-        let recovered = recover_then_prune(&executor, pending, &attempts, || {}).expect("recover");
-
-        assert_eq!(recovered.len(), 2);
-        assert!(matches!(&recovered[0].outcome, Outcome::Output { stdout } if stdout.contains("\"now\"")), "{:?}", recovered[0].outcome);
-        assert!(matches!(&recovered[1].outcome, Outcome::Failed { code, .. } if code == "process.restart_unresolved"), "{:?}", recovered[1].outcome);
-        assert_eq!(node.restarts.load(std::sync::atomic::Ordering::SeqCst), 1, "417 restarts once; 418 never again");
-        // Only now, with both results durable, does the old attempt go; the new one stays.
-        assert!(attempts.attempted("417-restart") && !attempts.attempted("418-restart"));
-        let (_, again) = Executor::open(&path, Restarts(Arc::clone(&node)), || 1_800_000_000_000, |_| {}).expect("reopen");
-        let again = recover_then_prune(&executor, again, &attempts, || {}).expect("nothing open");
-        assert_eq!(again.len(), 0);
-        assert_eq!(node.restarts.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     use super::*;
 
     #[test]
@@ -812,17 +708,63 @@ mod tests {
         assert_eq!(ready_bound(&input("30".into())), None);
     }
 
+    /// A signed `file.read` order for `input`, as the Gateway's `signRead` makes it.
+    fn read_order(key: &ed25519_dalek::SigningKey, nonce: u32, input: &serde_json::Value) -> Vec<u8> {
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        let payload = serde_json::json!({"action": "file.read", "node": "7", "target": "7", "operation": "read:7",
+            "nonce": format!("{nonce:032x}"), "expires_ms": server::now_ms() + 4_000, "input": input});
+        let bytes = serde_json::to_vec(&payload).expect("json");
+        let engine = base64::engine::general_purpose::STANDARD;
+        format!("{}.{}", engine.encode(&bytes), engine.encode(key.sign(&bytes).to_bytes())).into_bytes()
+    }
+
     #[test]
-    fn a_process_order_acts_only_on_the_resource_its_target_slot_names() {
-        let state = serde_json::json!({"process_id": 417});
-        assert!(process_slot(Action::ProcessEnsureState, "7:process-417", &state));
-        assert!(!process_slot(Action::ProcessEnsureState, "7:process-418", &state));
-        assert!(!process_slot(Action::ProcessEnsureState, "7", &state));
-        assert!(process_slot(Action::ProcessRestart, "7:process-417", &state));
-        assert!(!process_slot(Action::ProcessReadInstance, "7:process-418", &state));
-        let timer = serde_json::json!({"schedule_id": "7f3c0a5e-1b2c-4d3e-8f90-0123456789ab"});
-        assert!(process_slot(Action::ScheduleEnsureTimer, "7:schedule-7f3c0a5e-1b2c-4d3e-8f90-0123456789ab", &timer));
-        assert!(!process_slot(Action::ScheduleEnsureTimer, "7:process-417", &timer));
+    fn a_signed_file_read_answers_its_content_ranges_through_the_read_dispatch_within_the_reply_bound() {
+        use base64::Engine as _;
+        use orbit_executor_core::server::Settings;
+        // The steps of the NATS read handler (`bus::Job::read`) with the executor's own families: the order is checked as
+        // every order is, must stay outside the journal, and its result line is the reply. A range names no blob to fetch.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Caddyfile");
+        let file: Vec<u8> = (0..164_319_u32).map(|at| u8::try_from(at % 251).expect("a byte")).collect();
+        std::fs::write(&path, &file).expect("write");
+        let path = path.to_str().expect("utf-8").to_owned();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let settings = Settings {
+            policy: orbit_executor_core::caller::Policy::production(None, std::path::PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: orbit_executor_core::order::PinnedKeys::parse(&base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes()))
+                .expect("key"),
+            enabled: orbit_executor_core::action::Enabled::parse("host").expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        let families = Families(orbit_executor_power::Power::new(orbit_executor_power::MIN_THREADS).expect("power"));
+        let (executor, _) = Executor::start(&dir.path().join("journal"), families, server::now_ms, |_| {}).expect("start");
+        let read = |nonce: u32, input: serde_json::Value| {
+            let wire = read_order(&key, nonce, &input);
+            let verified = server::verify(&wire, &settings, &executor, server::now_ms(), |_| {}, "test").expect("verified");
+            assert!(verified.action().outside_journal(verified.input()), "the read path answers it");
+            let line = server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test").to_string();
+            assert!(line.len() < 48 * 1024, "the reply is {} bytes", line.len());
+            let line: serde_json::Value = serde_json::from_str(&line).expect("line");
+            assert_eq!(line["status"], "output", "{line}");
+            serde_json::from_str::<serde_json::Value>(line["stdout"].as_str().expect("stdout")).expect("answer")
+        };
+        let mut joined = Vec::new();
+        for at in 0..6_u32 {
+            let answer = read(at + 1, serde_json::json!({"path": path, "content": {"offset": at * 32_768, "length": 32_768}}));
+            assert_eq!(answer["sha256"], super::bus::hex_digest(&file));
+            assert_eq!(answer["size"], 164_319);
+            joined.extend(base64::engine::general_purpose::STANDARD.decode(answer["content"]["base64"].as_str().expect("base64")).expect("bytes"));
+        }
+        assert_eq!(joined, file);
+        // Without content the answer holds no range, and a bad range is refused with the host family's code.
+        let plain = read(7, serde_json::json!({"path": path}));
+        assert!(plain.get("content").is_none() && plain.get("size").is_none(), "{plain}");
+        let wire = read_order(&key, 8, &serde_json::json!({"path": path, "content": {"offset": 0, "length": 32_769}}));
+        let verified = server::verify(&wire, &settings, &executor, server::now_ms(), |_| {}, "test").expect("verified");
+        let line = server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test");
+        assert_eq!((line["status"].as_str(), line["code"].as_str()), (Some("failed"), Some("host.input_invalid")));
     }
 
     #[test]

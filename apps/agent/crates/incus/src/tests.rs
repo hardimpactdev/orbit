@@ -646,3 +646,36 @@ fn a_slow_fragmented_absence_read_fails_at_the_deadline() {
     assert_eq!(failed.code, "incus.operation_timeout");
     assert!(started.elapsed().as_millis() < 1400, "the whole order ends at its deadline: {:?}", started.elapsed());
 }
+
+#[test]
+fn a_forced_stop_stops_a_frozen_instance_and_nothing_else_leaves_frozen() {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Frozen", None);
+    // Without force, and for `running`, a frozen instance stays refused as before, and nothing changes.
+    for order in [json!({"state": "stopped"}), json!({"state": "running"}), json!({"state": "running", "force": true})] {
+        let refused = instance_ensure(&fake.order(&order)).expect_err("frozen");
+        assert_eq!(refused.code, "incus.instance_state_unsupported", "{order}");
+    }
+    assert!(fake.changing().is_empty(), "a refusal changes nothing: {:?}", fake.changing());
+    assert_eq!(instance_ensure(&fake.order(&json!({"state": "stopped", "force": true}))), Ok(1));
+    assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Stopped"));
+    assert_eq!(
+        fake.changing(),
+        vec![r#"PUT /1.0/instances/copy-1/state?project=throwaway {"action":"stop","force":true}"#.to_owned()]
+    );
+    assert_eq!(instance_ensure(&fake.order(&json!({"state": "stopped", "force": true}))), Ok(0));
+}
+
+#[test]
+fn refuses_a_forced_stop_of_a_frozen_ephemeral_instance() {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Frozen", None);
+    fake.state.lock().expect("state").ephemeral.insert("copy-1".to_owned());
+    let refused = instance_ensure(&fake.order(&json!({"state": "stopped", "force": true}))).expect_err("ephemeral");
+    assert_eq!(refused.code, "incus.instance_ephemeral");
+    // Without force it stays the refusal it was.
+    let refused = instance_ensure(&fake.order(&json!({"state": "stopped"}))).expect_err("frozen");
+    assert_eq!(refused.code, "incus.instance_state_unsupported");
+    assert!(fake.changing().is_empty(), "no stop runs: {:?}", fake.changing());
+    assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Frozen"));
+}

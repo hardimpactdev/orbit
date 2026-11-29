@@ -218,3 +218,55 @@ it('keeps the enabled families at agent 0.49.0, which adds worktree counts as a 
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.48.0')['enabled'] ?? null);
     }
 });
+
+it('keeps the enabled families at agent 0.50.0, which deletes instance.sync_base and instance.clear_base', function () use ($artifacts): void {
+    // Agent 0.50.0 deletes instance.sync_base and instance.clear_base (#4328); tasks.sync composes git, file.ensure and
+    // account.read instead. The instance family keeps its other actions and stays known to the executor (Family::parse), so a
+    // Node's `instance` line still parses; no family is new or gone, and an action is never a family.
+    foreach (['instance.sync_base', 'instance.clear_base', 'sync_base', 'clear_base'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.50.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.49.0')['enabled'] ?? null);
+    }
+
+    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.50.0')['enabled'] ?? '')
+        ->toContain("instance\n");
+});
+
+it('keeps the enabled families at agent 0.51.0, which deletes the process actions and adds incus, git and discard inputs', function () use ($artifacts): void {
+    // Agent 0.51.0 deletes process.ensure_state, process.read_instance, process.restart and schedule.ensure_timer (#4336); the
+    // process family stays known and empty (Family::parse), so app-dev's `process` line still parses. incus.volume.list is a new
+    // action in the known incus family, and every new input is an advertised feature, never a family.
+    foreach (['process.ensure_state', 'process.read_instance', 'process.restart', 'schedule.ensure_timer', 'incus.volume.list',
+        'incus.volume.absent_snapshots', 'incus.instance.read_expanded', 'git.history.count_set', 'git.worktree.heads_bound',
+        'discard.fenced', 'discard.legacy'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.51.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.50.0')['enabled'] ?? null);
+    }
+
+    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.51.0')['enabled'] ?? '')
+        ->toContain("process\n")->toContain("incus\n");
+});
+
+it('keeps the enabled families at agent 0.52.0, which adds file.read content ranges as a feature', function () use ($artifacts): void {
+    // Agent 0.52.0 gives file.read a typed `content` range (#4340). It is an input of a known host action, advertised as the
+    // feature file.read_content, never a family.
+    foreach (['file.read_content', 'file.read'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.52.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.51.0')['enabled'] ?? null);
+    }
+
+    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.52.0')['enabled'] ?? '')
+        ->toContain("host\n");
+});

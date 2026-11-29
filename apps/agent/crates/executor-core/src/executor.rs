@@ -614,7 +614,7 @@ mod tests {
         fields["target"] = match action {
             "instance.fetch_branch" => "7:fetch-12",
             // A Route or DNS action targets its Node.
-            "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.session.issue" | "conn.pairing.issue" => "7",
+            "tls.ensure_csr" | "config.apply" | "file.ensure" | "conn.session.issue" | "conn.pairing.issue" | "ufw.ensure_rule" => "7",
             _ => "12",
         }
         .into();
@@ -623,7 +623,7 @@ mod tests {
         fields["expires_ms"] = expiry.into();
         fields["input"] = serde_json::json!({});
         let keys = pinned(1);
-        let enabled = Enabled::parse("instance\nroute\ndns\nhost\n").expect("valid");
+        let enabled = Enabled::parse("instance\nroute\ndns\nhost\nfirewall\n").expect("valid");
         let node = "7".parse().expect("id");
         crate::order::check_with_target(&sign(1, &fields), &Checks { keys: &keys, enabled: &enabled, node: &node }, NOW, |_, _| true)
             .expect("valid sync order")
@@ -684,37 +684,103 @@ mod tests {
     }
 
 
+    /// Counts runs and answers one applied change, as an incus write does.
+    struct Applying(Arc<AtomicUsize>);
+
+    impl Run for Applying {
+        fn run(&self, _order: &VerifiedOrder) -> Outcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Outcome::Applied { changes: 1 }
+        }
+    }
+
+    /// The incus writes a receipt-bound removal composes (ADR 0271 row 3, G1).
+    const INCUS_WRITES: [&str; 3] = ["incus.acl.ensure", "incus.device.ensure", "incus.volume.ensure"];
+
+    /// A signed incus order for the Node.
+    fn incus_order(action: &str, nonce: &str) -> VerifiedOrder {
+        let mut fields = payload();
+        fields["action"] = action.into();
+        fields["target"] = "7".into();
+        fields["operation"] = "42:remove".into();
+        fields["nonce"] = nonce.into();
+        fields["expires_ms"] = (NOW + 5000).into();
+        fields["input"] = serde_json::json!({});
+        let keys = pinned(1);
+        let enabled = Enabled::parse("incus").expect("valid");
+        let node = "7".parse().expect("id");
+        check(&sign(1, &fields), &Checks { keys: &keys, enabled: &enabled, node: &node }, NOW).expect("valid incus order")
+    }
+
     #[test]
-    fn a_process_step_that_expired_before_its_lock_runs_on_a_fresh_nonce_and_repeats_after_a_lost_receipt() {
-        for (action, target, step) in [("process.ensure_state", "7:process-417", "converge"), ("process.read_instance", "7:process-417", "read"),
-            ("process.restart", "7:process-417", "restart"),
-            ("schedule.ensure_timer", "7:schedule-7f3c0a5e-1b2c-4d3e-8f90-0123456789ab", "timer")] {
-            let order = |nonce: &str| {
-                let mut fields = payload();
-                fields["action"] = action.into();
-                fields["target"] = target.into();
-                fields["operation"] = format!("42:{step}").into();
-                fields["nonce"] = nonce.into();
-                fields["expires_ms"] = (NOW + 5000).into();
-                fields["input"] = serde_json::json!({});
-                let keys = pinned(1);
-                let enabled = Enabled::parse("process").expect("valid");
-                let node = "7".parse().expect("id");
-                crate::order::check_with_target(&sign(1, &fields), &Checks { keys: &keys, enabled: &enabled, node: &node }, NOW, |_, _| true)
-                    .expect("valid process order")
-            };
+    fn an_incus_write_that_expired_before_its_lock_settles_nothing_and_a_resend_acts_live_and_after_restart() {
+        for action in INCUS_WRITES {
             let directory = tempfile::tempdir().expect("scratch");
             let path = directory.path().join("journal");
             let runs = Arc::new(AtomicUsize::new(0));
-            let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
-            let expired = order(N1);
-            assert_eq!(executor.handle(&expired, expired.expires_ms()).expect("expires").outcome, Outcome::failed(ORDER_EXPIRED));
+            let (executor, _) = Executor::start(&path, Applying(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+            let expired = incus_order(action, N1);
+            assert_eq!(executor.handle(&expired, expired.expires_ms()).expect("expires").outcome, Outcome::failed(ORDER_EXPIRED), "{action}");
+            assert_eq!(runs.load(Ordering::SeqCst), 0, "{action}: the expired order never acted");
+            // A resend under the same step with a fresh nonce acts: the expiry is not the step's result.
+            let fresh = executor.handle(&incus_order(action, N2), NOW).expect("fresh order acts");
+            assert!(!fresh.repeat && fresh.outcome == Outcome::Applied { changes: 1 }, "{action}");
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "{action}");
             drop(executor);
 
-            let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
-            assert!(!executor.handle(&order(N2), NOW).expect("fresh order acts").repeat, "{action}");
-            assert!(executor.handle(&order(N3), NOW).expect("lost receipt").repeat, "{action}: two sends, one execution");
+            // The same after a restart: the journaled expiry settles nothing.
+            let directory = tempfile::tempdir().expect("scratch");
+            let path = directory.path().join("journal");
+            let runs = Arc::new(AtomicUsize::new(0));
+            let (executor, _) = Executor::start(&path, Applying(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+            assert_eq!(executor.handle(&expired, expired.expires_ms()).expect("expires").outcome, Outcome::failed(ORDER_EXPIRED), "{action}");
+            drop(executor);
+            let (executor, _) = Executor::start(&path, Applying(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
+            assert!(!executor.handle(&incus_order(action, N2), NOW).expect("fresh order acts").repeat, "{action}");
             assert_eq!(runs.load(Ordering::SeqCst), 1, "{action}");
+        }
+    }
+
+    #[test]
+    fn an_incus_write_whose_receipt_was_dropped_replays_its_first_answer_live_and_after_restart() {
+        for action in INCUS_WRITES {
+            let directory = tempfile::tempdir().expect("scratch");
+            let path = directory.path().join("journal");
+            let runs = Arc::new(AtomicUsize::new(0));
+            let (executor, _) = Executor::start(&path, Applying(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+            assert!(!executor.handle(&incus_order(action, N1), NOW).expect("acts").repeat, "{action}");
+            // The receipt is lost: the resend of the same step, a fresh nonce, gets the first answer and acts no more.
+            let resend = executor.handle(&incus_order(action, N2), NOW).expect("resend");
+            assert!(resend.repeat && resend.outcome == Outcome::Applied { changes: 1 }, "{action}");
+            drop(executor);
+            let (executor, _) = Executor::start(&path, Applying(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
+            let resend = executor.handle(&incus_order(action, N3), NOW).expect("resend after restart");
+            assert!(resend.repeat && resend.outcome == Outcome::Applied { changes: 1 }, "{action}");
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "{action}: one execution");
+        }
+    }
+
+    #[test]
+    fn an_incus_write_answers_only_after_its_done_record_is_written() {
+        for action in INCUS_WRITES {
+            let directory = tempfile::tempdir().expect("scratch");
+            let path = directory.path().join("journal");
+            let runs = Arc::new(AtomicUsize::new(0));
+            let (executor, _) = Executor::start(&path, Applying(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+            // Only the done append fails: the action ran, and no answer goes back without its record.
+            executor.fail_done.store(true, Ordering::SeqCst);
+            assert_eq!(executor.handle(&incus_order(action, N1), NOW), Err(StateRefusal::JournalWrite), "{action}");
+            assert_eq!(runs.load(Ordering::SeqCst), 1, "{action}");
+            executor.fail_done.store(false, Ordering::SeqCst);
+            // An answer that goes back has its done record on file already.
+            let answered = executor.handle(&incus_order(action, N2), NOW).expect("answers");
+            assert_eq!(answered.outcome, Outcome::Applied { changes: 1 }, "{action}");
+            let operation: OperationId = "42:remove".parse().expect("id");
+            let done = journal_records(&path).into_iter().any(|record| {
+                matches!(record, Record::Done { nonce, key, outcome: Outcome::Applied { changes: 1 }, .. }
+                    if nonce.to_string() == N2 && key.operation == operation && key.action.name() == action)
+            });
+            assert!(done, "{action}: the done record precedes the answer");
         }
     }
 
@@ -848,6 +914,30 @@ mod tests {
     }
 
     #[test]
+    fn a_ufw_rule_step_is_fenced_an_early_expiry_settles_nothing_and_its_result_waits_for_its_done_record() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let path = directory.path().join("journal");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+        let expired = sync_order("ufw.ensure_rule", "remove-rule-0", N1, NOW + 5000);
+        assert_eq!(executor.handle(&expired, expired.expires_ms()).expect("expires").outcome, Outcome::failed(ORDER_EXPIRED));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        drop(executor);
+
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
+        // The done record fails: the result does not go back, so the Gateway's step stays fenced and resends.
+        executor.fail_done.store(true, Ordering::SeqCst);
+        let unsettled = executor.handle(&sync_order("ufw.ensure_rule", "remove-rule-0", N2, NOW + 5000), NOW);
+        assert!(matches!(unsettled, Err(StateRefusal::JournalWrite)));
+        executor.fail_done.store(false, Ordering::SeqCst);
+        let resent = executor.handle(&sync_order("ufw.ensure_rule", "remove-rule-0", N3, NOW + 5000), NOW).expect("resend acts");
+        assert!(!resent.repeat, "a rule converges again: a repeat changes nothing");
+        let again = executor.handle(&sync_order("ufw.ensure_rule", "remove-rule-0", "00000000000000000000000000000004", NOW + 5000), NOW).expect("lost receipt");
+        assert!(again.repeat, "a lost receipt gets the recorded result");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn only_fenced_actions_keep_an_expiry_out_of_the_journal() {
         // One line per action, sorted: the Route actions and the host primitives that change a resource are fenced, and the
         // read-only probe and reads are not.
@@ -856,6 +946,7 @@ mod tests {
         assert!(fenced(Action::AccountEnsure), "AccountEnsure is fenced");
         assert!(fenced(Action::CaTrustEnsure), "CaTrustEnsure is fenced");
         assert!(fenced(Action::ConfigApply), "ConfigApply is fenced");
+        assert!(fenced(Action::Discard), "Discard is fenced");
         assert!(fenced(Action::DockerContainerEnsure), "DockerContainerEnsure is fenced");
         assert!(fenced(Action::DockerContainerRestart), "DockerContainerRestart is fenced");
         assert!(fenced(Action::DotenvEnsure), "DotenvEnsure is fenced");
@@ -866,19 +957,19 @@ mod tests {
         assert!(fenced(Action::GitFetch), "GitFetch is fenced");
         assert!(fenced(Action::GitRefEnsure), "GitRefEnsure is fenced");
         assert!(fenced(Action::HostnameEnsure), "HostnameEnsure is fenced");
+        assert!(fenced(Action::IncusAclEnsure), "IncusAclEnsure is fenced");
+        assert!(fenced(Action::IncusDeviceEnsure), "IncusDeviceEnsure is fenced");
         assert!(fenced(Action::IncusInstanceEnsure), "IncusInstanceEnsure is fenced");
+        assert!(fenced(Action::IncusVolumeEnsure), "IncusVolumeEnsure is fenced");
         assert!(fenced(Action::InstanceDestroy), "InstanceDestroy is fenced");
         assert!(fenced(Action::InstanceFetchBranch), "InstanceFetchBranch is fenced");
         assert!(fenced(Action::JsonEnsure), "JsonEnsure is fenced");
         assert!(fenced(Action::PosixAclEnsure), "PosixAclEnsure is fenced");
-        assert!(fenced(Action::ProcessEnsureState), "ProcessEnsureState is fenced");
-        assert!(fenced(Action::ProcessReadInstance), "ProcessReadInstance is fenced");
-        assert!(fenced(Action::ProcessRestart), "ProcessRestart is fenced");
-        assert!(fenced(Action::ScheduleEnsureTimer), "ScheduleEnsureTimer is fenced");
         assert!(fenced(Action::SystemdUnitEnsure), "SystemdUnitEnsure is fenced");
         assert!(fenced(Action::SystemdUnitRestart), "SystemdUnitRestart is fenced");
         assert!(fenced(Action::SystemdUnitSignal), "SystemdUnitSignal is fenced");
         assert!(fenced(Action::TlsEnsureCsr), "TlsEnsureCsr is fenced");
+        assert!(fenced(Action::UfwEnsureRule), "UfwEnsureRule is fenced");
         assert!(!Action::Sleep.receipt_fenced() && !Action::InstanceCheckout.receipt_fenced());
         assert!(reads(Action::AccountRead), "AccountRead reads only");
         assert!(reads(Action::DockerContainerRead), "DockerContainerRead reads only");
@@ -887,7 +978,70 @@ mod tests {
         assert!(reads(Action::GitWorktreeRead), "GitWorktreeRead reads only");
         assert!(reads(Action::HttpProbe), "HttpProbe reads only");
         assert!(reads(Action::IncusInstanceRead), "IncusInstanceRead reads only");
+        assert!(reads(Action::IncusVolumeList), "IncusVolumeList reads only");
         assert!(reads(Action::InstanceWorkRead), "InstanceWorkRead reads only");
+        assert!(reads(Action::UfwRuleList), "UfwRuleList reads only");
+    }
+
+    /// A signed `discard` of Instance 12, as a receipt-bound removal sends it: with `legacy: true`.
+    fn discard_order(nonce: &str, expiry: u64) -> VerifiedOrder {
+        let mut fields = payload();
+        fields["action"] = "discard".into();
+        fields["target"] = "12".into();
+        fields["operation"] = "42:discard".into();
+        fields["nonce"] = nonce.into();
+        fields["expires_ms"] = expiry.into();
+        fields["input"] = serde_json::json!({"legacy": true});
+        let keys = pinned(1);
+        let enabled = Enabled::parse("power").expect("valid");
+        let node = "7".parse().expect("id");
+        crate::order::check_with_target(&sign(1, &fields), &Checks { keys: &keys, enabled: &enabled, node: &node }, NOW, |action, target| {
+            action == Action::Discard && target.as_str() == "12"
+        })
+        .expect("valid discard")
+    }
+
+    #[test]
+    fn a_discard_that_expired_before_its_lock_runs_on_a_fresh_nonce_after_restart_and_repeats_after_a_lost_receipt() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let path = directory.path().join("journal");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+        let expired = discard_order(N1, NOW + 5000);
+        assert_eq!(executor.handle(&expired, expired.expires_ms()).expect("expires").outcome, Outcome::failed(ORDER_EXPIRED));
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "an expired discard never acts");
+        // The expiry settles nothing: a fresh nonce of the same step acts, before and after a restart.
+        drop(executor);
+        let (executor, recovered) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
+        assert_eq!(recovered, vec![]);
+        let fresh = executor.handle(&discard_order(N2, NOW + 5000), NOW).expect("fresh order acts");
+        assert!(!fresh.repeat && fresh.outcome == Outcome::Done);
+        // A resend after a lost receipt answers the stored result and never discards again, also after a restart.
+        let again = executor.handle(&discard_order(N3, NOW + 5000), NOW).expect("lost receipt");
+        assert!(again.repeat && again.outcome == Outcome::Done, "two sends, one execution");
+        drop(executor);
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
+        let stored = executor.handle(&discard_order("00000000000000000000000000000004", NOW + 5000), NOW).expect("stored result");
+        assert!(stored.repeat && stored.outcome == Outcome::Done);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_discard_answers_only_after_its_done_record_so_a_dropped_receipt_is_never_a_stored_result() {
+        let directory = tempfile::tempdir().expect("scratch");
+        let path = directory.path().join("journal");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
+        // The done record cannot be written: no answer goes back, and nothing settles the step.
+        executor.fail_done.store(true, Ordering::SeqCst);
+        assert_eq!(executor.handle(&discard_order(N1, NOW + 5000), NOW), Err(StateRefusal::JournalWrite));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        executor.fail_done.store(false, Ordering::SeqCst);
+        // A resend runs the discard again, which a discard allows, and its answer goes back after its done record.
+        let resend = executor.handle(&discard_order(N2, NOW + 5000), NOW).expect("resend");
+        assert!(!resend.repeat && resend.outcome == Outcome::Done);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(records(&path).iter().any(|record| matches!(record, Record::Done { nonce, .. } if nonce.to_string() == N2)));
     }
 
     #[test]

@@ -47,6 +47,7 @@ final readonly class ExecutorOrderSigner
         'incus.instance.ensure',
         'incus.instance.read',
         'incus.volume.ensure',
+        'incus.volume.list',
         'instance.checkout',
         'instance.clone',
         'instance.club_key',
@@ -63,11 +64,7 @@ final readonly class ExecutorOrderSigner
         'instance.work_read',
         'json.ensure',
         'posix.acl.ensure',
-        'process.ensure_state',
-        'process.read_instance',
-        'process.restart',
         'proof.noop',
-        'schedule.ensure_timer',
         'sleep',
         'systemd.unit.ensure',
         'systemd.unit.read',
@@ -75,6 +72,7 @@ final readonly class ExecutorOrderSigner
         'systemd.unit.signal',
         'tls.ensure_csr',
         'ufw.ensure_rule',
+        'ufw.rule.list',
         'wake',
     ];
 

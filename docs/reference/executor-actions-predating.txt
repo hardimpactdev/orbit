@@ -15,7 +15,3 @@ instance.spare_volume
 instance.fleet_ready
 instance.names
 instance.work_read
-process.ensure_state
-process.read_instance
-process.restart
-schedule.ensure_timer

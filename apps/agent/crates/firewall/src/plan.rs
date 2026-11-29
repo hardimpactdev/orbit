@@ -36,13 +36,31 @@ pub struct Input {
     pub protocol: String,
     /// `any`, an address or a CIDR, IPv4 or IPv6.
     pub source: String,
-    /// `orbit` or `orbit <text>`.
+    /// `orbit` or `orbit <text>`; with the tuple fields, the exact comment that owns the rule's lines ([`crate::owned`]).
     pub comment: String,
     /// `present` or `absent`.
     pub ensure: String,
     /// An absent rule keeps its lines: the Node still needs them for another reason.
     #[serde(default)]
     pub retain: bool,
+    /// A `ufw route` rule. This and the fields below go with an exact comment only ([`crate::owned`]); each may be left
+    /// out, which keeps the positional forms of six and seven values, but never `null`.
+    #[serde(default, deserialize_with = "given")]
+    pub route: Option<bool>,
+    /// `in on <interface>`.
+    #[serde(default, deserialize_with = "given")]
+    pub interface_in: Option<String>,
+    /// `out on <interface>`, on a route rule with `interface_in`.
+    #[serde(default, deserialize_with = "given")]
+    pub interface_out: Option<String>,
+    /// `any` or one address; `any` when it is left out.
+    #[serde(default, deserialize_with = "given")]
+    pub destination: Option<String>,
+}
+
+/// An optional field's value when it is given: an explicit `null` is refused, not read as left out.
+fn given<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// A checked rule.
@@ -90,6 +108,10 @@ pub fn validated(input: Input) -> Result<Rule, Refusal> {
         || !matches!(input.ensure.as_str(), "present" | "absent")
         || !port_shape(&input.port)
         || !comment_shape(&input.comment)
+        || input.route.is_some()
+        || input.interface_in.is_some()
+        || input.interface_out.is_some()
+        || input.destination.is_some()
     {
         return Err(bad);
     }
@@ -355,7 +377,7 @@ pub fn check(rule: &Rule, rows: &[Row]) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn port_shape(text: &str) -> bool {
+pub(crate) fn port_shape(text: &str) -> bool {
     let number = |digits: &str| {
         (!digits.is_empty() && digits.len() <= 5 && digits.bytes().all(|b| b.is_ascii_digit()))
             .then(|| digits.parse::<u32>().ok())

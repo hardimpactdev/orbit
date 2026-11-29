@@ -78,7 +78,7 @@ class ProductionReleaseTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(phase.Refusal, "admitted identity"):
                 self.r.parse_plan({**self.plan, key: changed})
         with self.assertRaisesRegex(phase.Refusal, "first move"):
-            self.r.parse_plan({**self.plan, "legacy": {"project_id": 2, "home": "/home/orbit-app-2", "units": [], "commit": CURRENT}})
+            self.r.parse_plan({**self.plan, "legacy": {"project_id": 2, "home": "/home/orbit-app-2", "checkout": "/home/orbit-app-2/releases/initial", "units": [], "commit": CURRENT}})
 
     def test_only_the_owned_host_resource_can_take_a_checked_shared_or_exclusive_lock(self):
         if not shutil.which("flock"):
@@ -631,6 +631,23 @@ class ProductionReleaseTest(unittest.TestCase):
             with patch.object(other, "identity"):
                 other.reserve(self.plan)
 
+    def test_an_unmeasurable_preparer_or_live_refuses_as_node_capacity_but_a_foreign_one_stays_a_mismatch(self):
+        # The real measure, on a host where no release container cgroup exists.
+        running = {"status": "Running", "expanded_config": {}, "state": {"memory": {"usage": 1024**3, "swap_usage": 0}}}
+        prep = {**running, "name": "prepare-instance-21",
+                "config": {self.r.ctl["PREFIX"] + "target": "instance-21", self.r.ctl["PREFIX"] + "role": "prepare"}}
+        self.r.ctl["instance"] = MagicMock(return_value=prep)
+        with self.assertRaisesRegex(phase.Refusal, "^deployment.node_capacity: cannot measure lxc.payload.orbit-releases_prepare-instance-21$"):
+            self.r.reserve(self.plan)
+        self.r.ctl["instance"] = MagicMock(return_value=None)
+        with patch.object(self.r, "identity", return_value={**running, "name": "instance-21-" + CURRENT[:12]}), \
+                self.assertRaisesRegex(phase.Refusal, "^deployment.node_capacity: cannot measure lxc.payload.orbit-releases_instance-21-"):
+            self.r.reserve(self.plan)
+        self.r.ctl["instance"] = MagicMock(return_value={**prep, "config": {}})
+        with self.assertRaisesRegex(ValueError, "release.container_identity_mismatch") as raised:
+            self.r.reserve(self.plan)
+        self.assertNotIsInstance(raised.exception, phase.Refusal)
+
     def first_move(self, prep=None):
         self.r.ctl["instance"] = MagicMock(return_value=prep)
         self.r.ctl["owned"] = MagicMock()
@@ -645,7 +662,7 @@ class ProductionReleaseTest(unittest.TestCase):
         self.stack.enter_context(patch.object(phase, "run", side_effect=du))
         self.stack.enter_context(patch("os.path.isdir", return_value=True))
         self.stack.enter_context(patch("os.path.isfile", return_value=True))
-        return {**self.plan, "legacy": {"project_id": 2, "home": home, "units": [], "commit": NEXT}}
+        return {**self.plan, "legacy": {"project_id": 2, "home": home, "checkout": home + "/releases/initial", "units": [], "commit": NEXT}}
 
     def test_the_first_move_reserves_the_checkout_and_the_storage_and_sqlite_copy(self):
         plan = self.first_move()
@@ -859,7 +876,7 @@ class ProductionReleaseTest(unittest.TestCase):
         phase.save(self.r.record(NEXT), {"artifact": "sha256:" + "a" * 64, "units": units, "build_bytes": 9})
         step = {"name": "warm", "phase": "after_activation", "command": "true", "timeout_seconds": 60}
         return {**self.plan, "expected_live": None, "steps": [step],
-                "legacy": {"project_id": 7, "home": "/home/orbit-app-7", "commit": NEXT, "units": []}}
+                "legacy": {"project_id": 7, "home": "/home/orbit-app-7", "checkout": "/home/orbit-app-7/releases/initial", "commit": NEXT, "units": []}}
 
     def test_a_deploy_after_forward_recovery_adopts_the_recovered_release_and_reports_it(self):
         plan = self.recovered_first_move()
@@ -943,6 +960,7 @@ class ProductionReleaseTest(unittest.TestCase):
                 if "marker" in change:
                     (phase.BASE / "legacy-schedules/7/adopted").write_text(change["marker"])
                 with patch.object(self.r, "legacy_commit", return_value=NEXT), \
+                        patch.object(self.r, "classify_legacy", side_effect=lambda legacy: {**legacy, "undeployed": False}), \
                         self.assertRaisesRegex(phase.Refusal, "legacy checkout differs"):
                     self.r.build(plan)
                 self.assertFalse(self.r.operation_file.exists())

@@ -29,6 +29,9 @@ struct Input {
     source: Option<Source>,
     #[serde(default)]
     config: BTreeMap<String, String>,
+    /// With `absent`: delete the volume with its snapshots and backups, as Incus's `DELETE` does.
+    #[serde(default)]
+    with_snapshots: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,8 +49,8 @@ struct Source {
 ///
 /// Present: copies the volume, without its snapshots, from the source volume or snapshot, recording that source in
 /// `user.source`, and sets each given configuration key that differs. A volume of that name from another source, or with no
-/// record, refuses and is never overwritten. Absent: deletes exactly that volume only when nothing uses it. Answers the
-/// number of changes, 0 on a repeat.
+/// record, refuses and is never overwritten. Absent: deletes exactly that volume only when nothing uses it, and only when it
+/// holds no snapshot or backup unless `with_snapshots`. Answers the number of changes, 0 on a repeat.
 ///
 /// # Errors
 ///
@@ -72,10 +75,10 @@ pub fn volume_ensure(raw: &Value) -> Result<u32, Failure> {
     );
     match (input.state, &input.source) {
         (State::Absent, None) if input.config.is_empty() => absent(&input, &path),
-        (State::Present, Some(source)) => present(&input, source, &path),
+        (State::Present, Some(source)) if !input.with_snapshots => present(&input, source, &path),
         _ => Err(Failure::new(
             "incus.input_invalid",
-            "present takes a source; absent takes no source and no config",
+            "present takes a source; absent takes no source and no config; only absent takes with_snapshots",
         )),
     }
 }
@@ -91,14 +94,19 @@ fn absent(input: &Input, path: &str) -> Result<u32, Failure> {
     if volume["used_by"].as_array().is_none_or(|used| !used.is_empty()) {
         return Err(Failure::new("incus.volume_in_use", format!("{} is used by {}", input.name, volume["used_by"])));
     }
-    // A DELETE also removes the volume's snapshots and backups, which are resources of their own.
-    for (kind, code) in [("snapshots", "incus.volume_has_snapshots"), ("backups", "incus.volume_has_backups")] {
-        let list = format!("/1.0/storage-pools/{}/volumes/custom/{}/{kind}?project={}", input.pool, input.name, input.project);
-        let (names, _) = client.get(&list)?.ok_or_else(|| not_converged(&input.name))?;
-        if names.as_array().is_none_or(|names| !names.is_empty()) {
-            return Err(Failure::new(code, format!("{} has {kind} {names}", input.name)));
+    // A DELETE also removes the volume's snapshots and backups, which are resources of their own: only `with_snapshots`
+    // orders them gone with it.
+    if !input.with_snapshots {
+        for (kind, code) in [("snapshots", "incus.volume_has_snapshots"), ("backups", "incus.volume_has_backups")] {
+            let list = format!("/1.0/storage-pools/{}/volumes/custom/{}/{kind}?project={}", input.pool, input.name, input.project);
+            let (names, _) = client.get(&list)?.ok_or_else(|| not_converged(&input.name))?;
+            if names.as_array().is_none_or(|names| !names.is_empty()) {
+                return Err(Failure::new(code, format!("{} has {kind} {names}", input.name)));
+            }
         }
     }
+    // The one DELETE follows the fresh read: Incus deletes no snapshot of a volume it refuses, and an attached volume refuses
+    // above, so `with_snapshots` removes only what that read found free.
     client.change("DELETE", path, None, None)?;
     match client.get(path)? {
         None => Ok(1),

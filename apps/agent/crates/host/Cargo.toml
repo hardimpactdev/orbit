@@ -6,6 +6,7 @@ rust-version = "1.89"
 description = "Host-resource primitives of the Orbit executor: files, dotenv and JSON keys, access lists, trust, units, configuration sets, HTTP probes, the host name and Conn Server sessions, projects and pairing links (ADR 0271 N3)"
 
 [dependencies]
+base64 = "0.22"
 orbit-executor-core = { path = "../executor-core" }
 regex = "1"
 rustix = { version = "1", features = ["fs", "system"] }
@@ -14,7 +15,6 @@ serde_json = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
-base64 = "0.22"
 # Opens a sealed answer in the tests.
 crypto_box = { version = "0.9", default-features = false, features = ["seal", "salsa20", "getrandom", "std"] }
 # Signs a Gateway-shaped order for the json.ensure wire test.

@@ -59,10 +59,6 @@ it('builds the same payload bytes as the shared fixture that the executor verifi
     'proof' => ['executor-order.json', ExecutorOrderSigner::ExpiresAfterMs],
     'clone removal' => ['executor-instance-destroy.json', ExecutorOrderSigner::StepExpiresAfterMs],
     'workspace read' => ['executor-instance-work-read.json', ExecutorOrderSigner::ReadExpiresAfterMs],
-    'Process state' => ['executor-process-ensure-state.json', ExecutorOrderSigner::StepExpiresAfterMs],
-    'Schedule timer' => ['executor-schedule-ensure-timer.json', ExecutorOrderSigner::StepExpiresAfterMs],
-    'Process run read' => ['executor-process-read-instance.json', ExecutorOrderSigner::StepExpiresAfterMs],
-    'Process restart' => ['executor-process-restart.json', ExecutorOrderSigner::StepExpiresAfterMs],
 ]);
 
 it('signs a read with no Operation, for its target, expiring with the request that waits for it', function (): void {
@@ -87,6 +83,15 @@ it('signs an Incus instance read for the Node, its project and name from the Gat
 
     expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
         ->and($payload)->toMatchArray(['action' => 'incus.instance.read', 'node' => '7', 'target' => '7', 'operation' => 'read:7']);
+});
+
+it('signs an Incus volume list for the Node, its project, pool and name prefix from the Gateway (ADR 0271 N3)', function (): void {
+    [$secret, $public] = executor_test_keypair();
+    $order = (new ExecutorOrderSigner($secret))->signRead(7, 'incus.volume.list', '7', ['project' => 'orbit-instances', 'pool' => 'orbit-instances', 'name_prefix' => 'spare-inner-12-', 'timeout_ms' => 3000]);
+    [$payload, $bytes, $signature] = executor_split($order->wire);
+
+    expect(sodium_crypto_sign_verify_detached($signature, $bytes, $public))->toBeTrue()
+        ->and($payload)->toMatchArray(['action' => 'incus.volume.list', 'node' => '7', 'target' => '7', 'operation' => 'read:7']);
 });
 
 it('gives every order a new nonce', function (): void {

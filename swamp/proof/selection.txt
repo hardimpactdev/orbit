@@ -361,7 +361,6 @@ swamp/workflows/workflow-operation-process-start.yaml  instance:create process:s
 swamp/workflows/workflow-operation-process-stop.yaml   process:start
 apps/gateway/app/Domain/Processes/ProcessControl*.php  process:start process:restart
 apps/gateway/app/Domain/Schedules/ScheduleEnableEngineFlow.php  process:start
-apps/agent/crates/process/**                     process:start process:restart
 # process:restart's cases prove the signed restart and its Swamp fallback.
 swamp/proof/process/restart.cases.yaml           process:restart
 swamp/workflows/workflow-operation-process-control.yaml  process:restart
