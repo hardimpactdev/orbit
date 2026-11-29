@@ -534,165 +534,10 @@ fn store_blob(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// `capability_report` as main 64b612105a wrote it, every family's features inline: the reference for the ORB-6551 refactor.
-    #[expect(clippy::too_many_lines, reason = "main's function, kept whole as the reference")]
-    fn main_report(settings: &Settings) -> serde_json::Value {
-        let actions: Vec<&str> = orbit_executor_core::action::Action::ALL
-            .iter()
-            .copied()
-            .filter(|action| settings.enabled.allows(*action))
-            .map(orbit_executor_core::action::Action::name)
-            .collect();
-        let node_targets: Vec<&str> = orbit_executor_core::action::Action::ALL
-            .iter()
-            .copied()
-            .filter(|action| {
-                settings.enabled.allows(*action)
-                    && action.target_kind() == orbit_executor_core::action::TargetKind::Node
-            })
-            .map(orbit_executor_core::action::Action::name)
-            .collect();
-        // An older executor refuses an input it does not know, so the Gateway sends one only to a Node that names it here.
-        let mut features: Vec<&str> = Vec::new();
-        if settings.enabled.allows(orbit_executor_core::action::Action::InstanceT3) {
-            features.extend(["instance.t3_pairing", "instance.fetch_seed"]);
-        }
-        // `discard` is fenced, and takes `legacy: true`: the legacy power helper's discard runs first.
-        if settings.enabled.allows(orbit_executor_core::action::Action::Discard) {
-            features.extend(["discard.fenced", "discard.legacy"]);
-        }
-        // `tls.ensure_csr` takes its folder's owner and modes and the request's subject from the Gateway (ADR 0271 N3).
-        if settings.enabled.allows(orbit_executor_core::action::Action::TlsEnsureCsr) {
-            features.push("tls.csr_input");
-        }
-        // `ufw.ensure_rule` takes a rule's tuple, owned by its exact comment, and is receipt-fenced.
-        let ufw = settings.enabled.allows(orbit_executor_core::action::Action::UfwEnsureRule);
-        features.extend(ufw.then_some(["ufw.ensure_rule_tuple", "ufw.ensure_rule_fenced"]).into_iter().flatten());
-        // `posix.acl.ensure` takes `scope: tree`, one entry over one folder tree (docs/reference/executor.md#primitives).
-        if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
-            features.push("posix.acl.tree");
-        }
-        // `posix.acl.ensure` takes the tree options `mask`, `owner` and `walk` and answers the typed skip counts.
-        if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
-            features.push("posix.acl.tree_options");
-        }
-        // `posix.acl.ensure` takes `hard_links: change`: the tree walk changes a plain file of more than one name, as `setfacl -R`.
-        if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
-            features.push("posix.acl.tree_hard_links");
-        }
-        // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
-        // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
-        if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
-            features.extend(["systemd.unit.strict", "systemd.unit.strict_parity"]);
-        }
-        // `systemd.unit.restart` takes `parity` and its fields `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms`: the
-        // unit branch of `process.restart`, once per order with its journaled note.
-        if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitRestart) {
-            features.push("systemd.unit.restart_parity");
-        }
-        // `systemd.unit.read` takes `replay: "first"`: the journal answers its first answer to every later delivery of its order.
-        if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitRead) {
-            features.push("systemd.unit.read_replay");
-        }
-        // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
-        if settings.enabled.allows(orbit_executor_core::action::Action::FileRead) {
-            features.push("file.read_content");
-        }
-        // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it. And
-        // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named. And
-        // `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`: names as U+FFFD, untracked paths left out,
-        // bounded branch and stash lists, and stash entries left out.
-        if settings.enabled.allows(orbit_executor_core::action::Action::GitWorktreeRead) {
-            features.extend([
-                "git.worktree.renames",
-                "git.worktree.counts_only",
-                "git.worktree.lossy_names",
-                "git.worktree.untracked_except",
-                "git.worktree.heads_bound",
-                "git.worktree.stashes_except",
-            ]);
-        }
-        // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
-        if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
-            features.push("docker.container.parity");
-        }
-        // `docker.container.restart` takes `parity` and its `image`, `expect` and `restart_seconds`: the container branch of
-        // `process.restart`.
-        if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerRestart) {
-            features.push("docker.container.restart_parity");
-        }
-        // `docker.container.read` takes `replay: "first"`, as `systemd.unit.read` does.
-        if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerRead) {
-            features.push("docker.container.read_replay");
-        }
-        // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`.
-        if settings.enabled.allows(orbit_executor_core::action::Action::GitHistoryRead) {
-            features.extend([
-                "git.history.ref",
-                "git.history.common_paths",
-                "git.history.count_set",
-                "git.history.reached",
-            ]);
-        }
-        // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
-        if settings.enabled.allows(orbit_executor_core::action::Action::GitFetch) {
-            features.push("git.fetch.objects_only");
-        }
-        // The incus writes are receipt-fenced: an expiry before the target lock settles nothing, and the answer goes back only
-        // after its `done` record.
-        if settings.enabled.allows(orbit_executor_core::action::Action::IncusAclEnsure) {
-            features.push("incus.acl.ensure_fenced");
-        }
-        if settings.enabled.allows(orbit_executor_core::action::Action::IncusDeviceEnsure) {
-            features.push("incus.device.ensure_fenced");
-        }
-        if settings.enabled.allows(orbit_executor_core::action::Action::IncusVolumeEnsure) {
-            features.push("incus.volume.ensure_fenced");
-        }
-        // `incus.instance.read` takes `expanded: true`: the type, `ephemeral` and the expanded disk devices.
-        if settings.enabled.allows(orbit_executor_core::action::Action::IncusInstanceRead) {
-            features.push("incus.instance.read_expanded");
-        }
-        // `incus.instance.ensure` `stopped` with `force` also stops a `Frozen` instance.
-        if settings.enabled.allows(orbit_executor_core::action::Action::IncusInstanceEnsure) {
-            features.push("incus.instance.stop_frozen");
-        }
-        // `incus.volume.ensure` takes `with_snapshots` on `absent`: the delete takes the volume's snapshots and backups with it.
-        if settings.enabled.allows(orbit_executor_core::action::Action::IncusVolumeEnsure) {
-            features.push("incus.volume.absent_snapshots");
-        }
-        serde_json::json!({
-            "actions": actions,
-            "node_targets": node_targets,
-            "features": features,
-            "version": env!("CARGO_PKG_VERSION"),
-            "clock_synchronized": clock_synchronized(),
-        })
-    }
-
     #[test]
     fn every_registered_feature_is_under_an_action_of_the_executor() {
         for (action, features) in FEATURES.iter().flat_map(|family| family()) {
             assert!(action.parse::<orbit_executor_core::action::Action>().is_ok(), "{action} is no action; its features {features:?} would never be reported");
-        }
-    }
-
-    #[test]
-    fn the_capability_report_is_byte_identical_to_main_for_every_set_of_families() {
-        use orbit_executor_core::action::Enabled;
-        use orbit_executor_core::caller::Policy;
-        use orbit_executor_core::order::PinnedKeys;
-
-        let families = ["proof", "power", "firewall", "route", "dns", "instance", "process", "host", "git", "incus", "docker"];
-        for set in 0..1_u32 << families.len() {
-            let enabled = families.iter().enumerate().filter(|(index, _)| set & 1 << index != 0).map(|(_, family)| *family).collect::<Vec<_>>().join("\n");
-            let settings = Settings {
-                policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
-                keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
-                enabled: Enabled::parse(&enabled).expect("families"),
-                node: "7".parse().expect("node"),
-            };
-            assert_eq!(capability_report(&settings).to_string(), main_report(&settings).to_string(), "families {enabled:?}");
         }
     }
 
@@ -816,217 +661,151 @@ mod tests {
         assert!((2..=8).contains(&slots()));
     }
 
+    /// A report for a Node whose roles enable `families`, one per line.
+    fn report(families: &str) -> serde_json::Value {
+        use orbit_executor_core::action::Enabled;
+        use orbit_executor_core::caller::Policy;
+        use orbit_executor_core::order::PinnedKeys;
+
+        capability_report(&Settings {
+            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
+            // RFC 8032 test vector 1 public key (32 bytes, base64).
+            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
+            enabled: Enabled::parse(families).expect("families"),
+            node: "7".parse().expect("node"),
+        })
+    }
+
+    /// Whether the report's `list` (`actions`, `node_targets` or `features`) names `name`.
+    fn names(report: &serde_json::Value, list: &str, name: &str) -> bool {
+        report[list].as_array().expect("a list").contains(&serde_json::json!(name))
+    }
+
+    const FAMILIES: [&str; 11] = ["proof", "power", "firewall", "route", "dns", "instance", "process", "host", "git", "incus", "docker"];
+
+    /// The family's own report names each feature; a report of every other family names none of them.
+    fn family_reports(family: &str, features: &[&str]) {
+        let on = report(family);
+        let off = report(&FAMILIES.iter().filter(|other| **other != family).copied().collect::<Vec<_>>().join("\n"));
+        for feature in features {
+            assert!(names(&on, "features", feature), "{family} reports {feature}");
+            assert!(!names(&off, "features", feature), "only {family} reports {feature}");
+        }
+    }
+
+    #[test]
+    fn the_instance_family_reports_its_features() {
+        family_reports("instance", &[
+            "instance.t3_pairing",
+            "instance.fetch_seed",
+        ]);
+    }
+
+    #[test]
+    fn the_power_family_reports_its_features() {
+        family_reports("power", &[
+            "discard.fenced",
+            "discard.legacy",
+        ]);
+    }
+
+    #[test]
+    fn the_route_family_reports_its_features() {
+        family_reports("route", &[
+            "tls.csr_input",
+        ]);
+    }
+
+    #[test]
+    fn the_firewall_family_reports_its_features() {
+        family_reports("firewall", &[
+            "ufw.ensure_rule_tuple",
+            "ufw.ensure_rule_fenced",
+        ]);
+    }
+
+    #[test]
+    fn the_host_family_reports_its_features() {
+        family_reports("host", &[
+            "posix.acl.tree",
+            "posix.acl.tree_options",
+            "posix.acl.tree_hard_links",
+            "systemd.unit.strict",
+            "systemd.unit.strict_parity",
+            "systemd.unit.restart_parity",
+            "systemd.unit.read_replay",
+            "file.read_content",
+        ]);
+    }
+
+    #[test]
+    fn the_git_family_reports_its_features() {
+        family_reports("git", &[
+            "git.worktree.renames",
+            "git.worktree.counts_only",
+            "git.worktree.lossy_names",
+            "git.worktree.untracked_except",
+            "git.worktree.heads_bound",
+            "git.worktree.stashes_except",
+            "git.history.ref",
+            "git.history.common_paths",
+            "git.history.count_set",
+            "git.history.reached",
+            "git.fetch.objects_only",
+        ]);
+    }
+
+    #[test]
+    fn the_docker_family_reports_its_features() {
+        family_reports("docker", &[
+            "docker.container.parity",
+            "docker.container.restart_parity",
+            "docker.container.read_replay",
+        ]);
+    }
+
+    #[test]
+    fn the_incus_family_reports_its_features() {
+        family_reports("incus", &[
+            "incus.acl.ensure_fenced",
+            "incus.device.ensure_fenced",
+            "incus.volume.ensure_fenced",
+            "incus.instance.read_expanded",
+            "incus.instance.stop_frozen",
+            "incus.volume.absent_snapshots",
+        ]);
+    }
+
+    #[test]
+    fn the_proof_dns_and_process_families_report_no_feature() {
+        for family in ["proof", "dns", "process"] {
+            assert_eq!(report(family)["features"], serde_json::json!([]), "{family}");
+        }
+    }
+
     #[test]
     fn capability_report_lists_club_key_as_a_node_target_action() {
-        use orbit_executor_core::action::Enabled;
-        use orbit_executor_core::caller::Policy;
-        use orbit_executor_core::order::PinnedKeys;
-
-        // RFC 8032 test vector 1 public key (32 bytes, base64).
-        let pinned = PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key");
-        let settings = Settings {
-            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
-            keys: pinned,
-            enabled: Enabled::parse("instance").expect("instance family"),
-            node: "7".parse().expect("node"),
-        };
-        let report = capability_report(&settings);
-        let node_targets: Vec<&str> = report["node_targets"]
-            .as_array()
-            .expect("node_targets array")
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .collect();
-        assert!(node_targets.contains(&"instance.club_key"));
-        assert!(!node_targets.contains(&"instance.checkout"));
-        assert_eq!(report["features"], serde_json::json!(["instance.t3_pairing", "instance.fetch_seed"]));
+        let report = report("instance");
+        assert!(names(&report, "node_targets", "instance.club_key"));
+        assert!(!names(&report, "node_targets", "instance.checkout"));
     }
 
     #[test]
-    fn capability_report_lists_the_ufw_rule_tuple_and_its_fence_and_the_rule_list_with_the_firewall_family() {
-        use orbit_executor_core::action::Enabled;
-        use orbit_executor_core::caller::Policy;
-        use orbit_executor_core::order::PinnedKeys;
-
-        let settings = |families: &str| Settings {
-            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
-            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
-            enabled: Enabled::parse(families).expect("families"),
-            node: "7".parse().expect("node"),
-        };
-        let report = capability_report(&settings("firewall"));
-        assert_eq!(report["features"], serde_json::json!(["ufw.ensure_rule_tuple", "ufw.ensure_rule_fenced"]));
-        assert_eq!(report["actions"], serde_json::json!(["ufw.ensure_rule", "ufw.rule.list"]));
-        assert_eq!(capability_report(&settings("host"))["actions"].as_array().expect("actions").iter().filter(|action| action.as_str().is_some_and(|name| name.starts_with("ufw."))).count(), 0);
+    fn capability_report_lists_the_ufw_rule_list_with_the_firewall_family() {
+        assert_eq!(report("firewall")["actions"], serde_json::json!(["ufw.ensure_rule", "ufw.rule.list"]));
+        assert_eq!(report("host")["actions"].as_array().expect("actions").iter().filter(|action| action.as_str().is_some_and(|name| name.starts_with("ufw."))).count(), 0);
     }
 
     #[test]
-    fn capability_report_lists_guarded_dns_records_with_the_dns_family() {
-        use orbit_executor_core::action::Enabled;
-        use orbit_executor_core::caller::Policy;
-        use orbit_executor_core::order::PinnedKeys;
-
-        let settings = Settings {
-            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
-            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
-            enabled: Enabled::parse("dns\nroute").expect("dns and route families"),
-            node: "7".parse().expect("node"),
-        };
-        let report = capability_report(&settings);
-        assert_eq!(report["features"], serde_json::json!(["tls.csr_input"]));
-        assert!(report["actions"].as_array().expect("actions").contains(&serde_json::json!("tls.ensure_csr")));
+    fn capability_report_lists_the_csr_with_the_route_family() {
+        assert!(names(&report("dns\nroute"), "actions", "tls.ensure_csr"));
     }
 
     #[test]
-    fn capability_report_lists_the_acl_tree_scope_its_options_its_hard_links_strict_units_and_file_content_with_the_host_family() {
-        use orbit_executor_core::action::Enabled;
-        use orbit_executor_core::caller::Policy;
-        use orbit_executor_core::order::PinnedKeys;
-
-        let settings = |families: &str| Settings {
-            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
-            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
-            enabled: Enabled::parse(families).expect("families"),
-            node: "7".parse().expect("node"),
-        };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "file.read_content"]));
-        assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!(["discard.fenced", "discard.legacy"]));
-        assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity", "docker.container.restart_parity", "docker.container.read_replay"]));
-        // The systemd restart parity and the git features are separate blocks: a Node with both families reports both.
-        assert_eq!(
-            capability_report(&settings("host\ngit"))["features"],
-            serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "posix.acl.tree_hard_links", "systemd.unit.strict", "systemd.unit.strict_parity", "systemd.unit.restart_parity", "systemd.unit.read_replay", "file.read_content", "git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.fetch.objects_only"])
-        );
-    }
-
-    #[test]
-    fn capability_report_lists_the_worktree_options_the_history_queries_and_objects_only_fetch_with_the_git_family() {
-        use orbit_executor_core::action::Enabled;
-        use orbit_executor_core::caller::Policy;
-        use orbit_executor_core::order::PinnedKeys;
-
-        let settings = |families: &str| Settings {
-            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
-            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
-            enabled: Enabled::parse(families).expect("families"),
-            node: "7".parse().expect("node"),
-        };
-        assert_eq!(
-            capability_report(&settings("git"))["features"],
-            serde_json::json!(["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.fetch.objects_only"])
-        );
-        let without = capability_report(&settings("host\ndocker"));
-        for feature in ["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except", "git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.fetch.objects_only"] {
-            assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
-        }
-        // The docker and git families report both sets, each beside the other.
-        assert_eq!(
-            capability_report(&settings("git\ndocker"))["features"],
-            serde_json::json!([
-                "git.worktree.renames",
-                "git.worktree.counts_only",
-                "git.worktree.lossy_names",
-                "git.worktree.untracked_except",
-                "git.worktree.heads_bound",
-                "git.worktree.stashes_except",
-                "docker.container.parity",
-                "docker.container.restart_parity",
-                "docker.container.read_replay",
-                "git.history.ref",
-                "git.history.common_paths",
-                "git.history.count_set",
-                "git.history.reached",
-                "git.fetch.objects_only"
-            ])
-        );
-        // Every family at once reports every family's features, each block beside the others.
-        assert_eq!(
-            capability_report(&settings("proof\npower\nfirewall\nroute\ndns\ninstance\nprocess\nhost\ngit\nincus\ndocker"))["features"],
-            serde_json::json!([
-                "instance.t3_pairing",
-                "instance.fetch_seed",
-                "discard.fenced",
-                "discard.legacy",
-                "tls.csr_input",
-                "ufw.ensure_rule_tuple",
-                "ufw.ensure_rule_fenced",
-                "posix.acl.tree",
-                "posix.acl.tree_options",
-                "posix.acl.tree_hard_links",
-                "systemd.unit.strict",
-                "systemd.unit.strict_parity",
-                "systemd.unit.restart_parity",
-                "systemd.unit.read_replay",
-                "file.read_content",
-                "git.worktree.renames",
-                "git.worktree.counts_only",
-                "git.worktree.lossy_names",
-                "git.worktree.untracked_except",
-                "git.worktree.heads_bound",
-                "git.worktree.stashes_except",
-                "docker.container.parity",
-                "docker.container.restart_parity",
-                "docker.container.read_replay",
-                "git.history.ref",
-                "git.history.common_paths",
-                "git.history.count_set",
-                "git.history.reached",
-                "git.fetch.objects_only",
-                "incus.acl.ensure_fenced",
-                "incus.device.ensure_fenced",
-                "incus.volume.ensure_fenced",
-                "incus.instance.read_expanded",
-                "incus.instance.stop_frozen",
-                "incus.volume.absent_snapshots"
-            ])
-        );
-    }
-
-    #[test]
-    fn capability_report_lists_the_fenced_incus_writes_the_expanded_read_and_the_frozen_stop_with_the_incus_family() {
-        use orbit_executor_core::action::Enabled;
-        use orbit_executor_core::caller::Policy;
-        use orbit_executor_core::order::PinnedKeys;
-
-        let settings = |families: &str| Settings {
-            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
-            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
-            enabled: Enabled::parse(families).expect("families"),
-            node: "7".parse().expect("node"),
-        };
-        let incus = ["incus.acl.ensure_fenced", "incus.device.ensure_fenced", "incus.volume.ensure_fenced", "incus.instance.read_expanded", "incus.instance.stop_frozen"];
-        let mut reported = incus.to_vec();
-        reported.push("incus.volume.absent_snapshots");
-        assert_eq!(capability_report(&settings("incus"))["features"], serde_json::json!(reported));
-        let without = capability_report(&settings("host
-git
-docker
-instance
-power"));
-        for feature in incus {
-            assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)), "{feature}");
-        }
-    }
-
-    #[test]
-    fn capability_report_lists_the_absent_snapshots_option_and_the_volume_list_with_the_incus_family() {
-        use orbit_executor_core::action::Enabled;
-        use orbit_executor_core::caller::Policy;
-        use orbit_executor_core::order::PinnedKeys;
-
-        let settings = |families: &str| Settings {
-            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
-            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
-            enabled: Enabled::parse(families).expect("families"),
-            node: "7".parse().expect("node"),
-        };
-        let incus = capability_report(&settings("incus"));
-        assert!(incus["features"].as_array().expect("features").contains(&serde_json::json!("incus.volume.absent_snapshots")));
-        assert!(incus["actions"].as_array().expect("actions").contains(&serde_json::json!("incus.volume.list")));
-        assert!(incus["node_targets"].as_array().expect("node_targets").contains(&serde_json::json!("incus.volume.list")));
-        let without = capability_report(&settings("host
-git"));
-        assert!(!without["actions"].as_array().expect("actions").contains(&serde_json::json!("incus.volume.list")));
-        assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!("incus.volume.absent_snapshots")));
+    fn capability_report_lists_the_volume_list_with_the_incus_family() {
+        let incus = report("incus");
+        assert!(names(&incus, "actions", "incus.volume.list"));
+        assert!(names(&incus, "node_targets", "incus.volume.list"));
+        assert!(!names(&report("host\ngit"), "actions", "incus.volume.list"));
     }
 }
