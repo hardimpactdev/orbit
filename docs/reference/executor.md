@@ -881,14 +881,14 @@ The `docker` family (`crates/docker`) holds the Docker primitives of the [catalo
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). |
+| `docker.container.ensure` | `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `stop_seconds`, `force` and `socket`; with `parity` (feature `docker.container.parity`) also `image` | Converges one existing container to the state, reads it back, and answers its changes (`applied`). See below for `parity`. |
 | `docker.container.restart` | `name`, `timeout_seconds` (1 to 600), and optionally `stop_seconds` and `socket` | Restarts the container at most once per order and answers `{"restarted", "started_at"}` (`output`). |
 
-The input refuses an unknown field, so it carries no command, image or argument list. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
+The input refuses an unknown field, so it carries no command or argument list. Its only image is the `parity` read-back's, which is compared and never sent to Docker. `name` is one Docker container name, `[A-Za-z0-9][A-Za-z0-9_.-]{0,127}`, with no wildcard or separator. `stop_seconds` is Docker's clean-stop wait before a kill, 10 without it, and must be under `timeout_seconds`. `socket` is an absolute path, and the Docker default `/var/run/docker.sock` without it. Anything else fails `docker.input_invalid` before any request.
 
 Each read is `GET /containers/<name>/json`; a 404 is a missing container. Docker also resolves an ID prefix, so an answer whose `Name` is not `/<name>` fails `docker.api_failed` before any change. So does an answer without `HostConfig.AutoRemove`. Every change addresses the container by the `Id` that read answered.
 
-Docker deletes a container with `HostConfig.AutoRemove` once it stops, so a start, a stop or a restart of it would be a deletion, and a delete would race Docker's own removal. Before any of them, `absent` included, for every status and with or without `force`, the primitive refuses such a container with `docker.container_auto_remove`.
+Docker deletes a container with `HostConfig.AutoRemove` once it stops, so a start, a stop or a restart of it would be a deletion, and a delete would race Docker's own removal. Before any of them, `absent` included, for every status and with or without `force`, the primitive refuses such a container with `docker.container_auto_remove`. A `parity` order is the exception, below.
 
 | Found | Ordered | Change |
 | --- | --- | --- |
@@ -902,6 +902,24 @@ Docker deletes a container with `HostConfig.AutoRemove` once it stops, so a star
 | Missing | `absent` | Nothing: 0 changes |
 
 The read-back requires the same `Id` at `running` or `exited` exactly; `absent` succeeds only when the final read finds no container. Otherwise it fails `docker.readback_mismatch`.
+
+`"parity": true` keeps the container rules of `process.ensure_state` for a start or a stop. An executor with the docker family reports the `docker.container.parity` feature; agent `0.43.0` does not, and refuses the field, so a flow that replaces that action sends a parity order only to a Node that reports it.
+
+An order with a `parity` field, whatever its value, is a parity order, and needs `parity: true`. It takes `state` `running` or `stopped`, `timeout_seconds` (1 to 600), and optionally `image` and `socket`. It has no `stop_seconds` or `force` field: either one present fails `docker.input_invalid`, whatever its value, `false` and `null` included. An explicit `null` for any field fails `docker.input_invalid` too.
+
+`image` is one string without whitespace, at most 512 bytes, and is only compared, never sent to Docker. An order without `parity` keeps the fields and answers above, so its `image`, `null` included, is an unknown field and fails `docker.input_invalid` before any request.
+
+A parity order reads the container once, changes it only when its status is not exactly `running` or `exited` as ordered, and reads it once more. Each request has its own limit of `timeout_seconds`, as each `docker` command of the old action had `timeout 20`. No deadline spans the order, so the Gateway sends `timeout_seconds: 20` to keep the old limits.
+
+A parity read parses the inspect as it arrives and keeps only the fields below. The 4 MiB limit of a whole answer does not apply to it. A container with large labels or environment is read as `docker container inspect` reads it, up to 256 MiB. Every other request keeps the 4 MiB limit.
+
+| Step | Request | Failure |
+| --- | --- | --- |
+| First read | `GET /containers/<name>/json`, of which it keeps only `Id`, `Name`, `State.Status` and `Config.Image` | `docker.container_missing` for a 404, a failed request, another `Name`, or an answer without `Id`, `Name` or `State.Status` |
+| Change | `POST /containers/<id>/start` or `POST /containers/<id>/stop`, with no `t`, so Docker waits the container's own stop timeout as `docker container stop` does; a 204 or a 304 counts 1 change, as the old action counted every command that exited 0 | `docker.api_failed` for any other answer or a failed request, a timeout included |
+| Read-back | the first read's request | `docker.readback_failed` as the first read; then `docker.readback_mismatch` unless `State.Status` is exactly `running` or `exited`, then `docker.image_mismatch` when `image` is named and `Config.Image` is another string |
+
+Any status other than the ordered one runs the change, as before. A `created` container starts; its stop gets a 304 and fails `docker.readback_mismatch`. A `paused` container stops; Docker refuses its start, which fails `docker.api_failed`. A `restarting` container stops; its start gets a 304 and fails `docker.readback_mismatch`. The image is checked only by the read-back, so a container of another image is still started or stopped first. The auto-remove refusal does not apply: a parity stop stops such a container, as the old action did, and its read-back fails when Docker has removed it or reads `removing`.
 
 A restart is bound to its order. Its `open` record is synced to disk before it runs (`Journal::append_synced`). Before it calls Docker, `docker.container.restart` writes a `note` record to the executor's [journal](#journal-and-recovery) and syncs it; when the sync is not confirmed, it fails `docker.record_failed` and sends no restart. The note holds the container's `Id` and `State.StartedAt`, under the order's nonce and its `operation`, `action` and `target`. Each order has its own note, whatever its Operation reference holds. Then it sends `POST /containers/<id>/restart?t=<stop_seconds>`. The journal keeps the note while the order is open, through compaction, and hands it to the order's repeat after a crash. The `done` record ends it.
 
@@ -918,7 +936,7 @@ Either way it reads the container every 250 ms until the same `Id` is `running` 
 
 The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it; past it the order fails `docker.timeout`. A Docker error, an unreachable socket or an answer that is not JSON fails `docker.api_failed`.
 
-They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name. `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows. The input is typed and carries no command; the Rust code fixes every request.
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Docker container. They hold no Orbit name or path: the only fixed path is the Docker default socket, and the restart's record is in the executor's journal. The order sends the container name, and a parity order its image and the budget of each request. `docker.container.ensure` reads back the desired state and answers 0 changes on a repeat; the restart is bound to its order, as the rule allows. The input is typed and carries no command; the Rust code fixes every request.
 
 An executor reports them in its actions from agent 0.42.0, so the Gateway admits a flow that uses them only on Nodes that report them.
 
