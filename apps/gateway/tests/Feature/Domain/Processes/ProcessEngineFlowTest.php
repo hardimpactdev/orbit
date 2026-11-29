@@ -903,6 +903,34 @@ it('restarts a host unit with systemd.unit.read and a parity systemd.unit.restar
         ->and($this->bus->orders)->toHaveCount(3);
 });
 
+it('pins the first read run when the journal replays a lost read, and replays a failed first read as that failure', function (string $runtime, array $first, string|array|null $pinned): void {
+    $process = ($this->process)(runtime: $runtime);
+    $operation = ($this->operation)($process, 'process.restart');
+    app(StartSwampRun::class)->start($operation);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $read = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->sole();
+
+    // The read's receipt was lost and run B started since; the journaled `replay: first` read answers the resend with run A.
+    ($this->receipt)($operation, 'read', ['status' => 'refused', 'reason' => 'replayed_nonce',
+        'first' => ['operation' => "{$operation->id}:read", 'action' => $read->action, 'target' => $read->target, ...$first]]);
+
+    if ($pinned === null) {
+        expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
+            ->and($operation->state['native_failure'])->toBe(['failed_step' => $runtime === 'docker' ? 'Restart the container' : 'Set boot policy',
+                'detail' => 'process.read_instance '.($runtime === 'docker' ? 'process.container_missing' : 'process.unit_missing'), 'stderr_recorded' => false])
+            ->and($this->bus->orders)->toHaveCount(1);
+
+        return;
+    }
+    $input = $this->bus->payload(1)['input'];
+    expect($runtime === 'docker' ? $input['expect'] : $input['expect_invocation'])->toBe($pinned);
+})->with([
+    'unit run A' => ['systemd', ['status' => 'output', 'stdout' => '{"load_state":"loaded","active_state":"active","unit_file_state":"enabled","invocation_id":"aaa"}'], 'aaa'],
+    'container run A' => ['docker', ['status' => 'output', 'stdout' => '{"id":"c1","started_at":"T1","status":"running","image":"redis:7"}'], ['id' => 'c1', 'started_at' => 'T1']],
+    'unit missing at the first read' => ['systemd', ['status' => 'failed', 'code' => 'unit.missing'], null],
+    'container missing at the first read' => ['docker', ['status' => 'failed', 'code' => 'docker.container_missing'], null],
+]);
+
 it('restarts a container with docker.container.read and a parity docker.container.restart that expects the read run', function (): void {
     $process = ($this->process)(runtime: 'docker');
     $operation = ($this->operation)($process, 'process.restart');
