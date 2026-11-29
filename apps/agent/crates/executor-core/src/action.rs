@@ -298,7 +298,10 @@ actions! {
     TlsEnsureCsr = "tls.ensure_csr", Route, Node, fenced;
     /// Converge one ufw rule to its desired state (ADR 0271). Its target is the Node itself, so the Node's firewall
     /// changes run one at a time.
-    UfwEnsureRule = "ufw.ensure_rule", Firewall, Node;
+    UfwEnsureRule = "ufw.ensure_rule", Firewall, Node, fenced;
+    /// Read the added ufw rules whose comment starts with one prefix, as typed rules (ADR 0271 N3). Read-only. Its target is
+    /// the Node.
+    UfwRuleList = "ufw.rule.list", Firewall, Node, read_only;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
 }
@@ -481,6 +484,9 @@ mod tests {
         assert!(!Enabled::parse("host\n").expect("valid file").allows(Action::IncusDeviceEnsure));
         assert_eq!("hostname.ensure".parse(), Ok(Action::HostnameEnsure));
         assert!(Enabled::parse("host\n").expect("valid file").allows(Action::HostnameEnsure));
+        assert_eq!("ufw.rule.list".parse(), Ok(Action::UfwRuleList));
+        assert!(Enabled::parse("firewall\n").expect("valid file").allows(Action::UfwRuleList));
+        assert!(Action::UfwEnsureRule.receipt_fenced() && Action::UfwRuleList.read_only());
         assert_eq!("PROOF.NOOP".parse::<Action>(), Err(UnknownActionError));
         // The proof's `unknown_action` order (tools/swamp-proof-guest/executor-order.php) relies on this name staying unknown.
         assert_eq!("proof.unknown".parse::<Action>(), Err(UnknownActionError));

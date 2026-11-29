@@ -75,6 +75,7 @@ final readonly class ExecutorOrderSigner
         'systemd.unit.signal',
         'tls.ensure_csr',
         'ufw.ensure_rule',
+        'ufw.rule.list',
         'wake',
     ];
 

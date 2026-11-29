@@ -36,13 +36,21 @@ pub struct Input {
     pub protocol: String,
     /// `any`, an address or a CIDR, IPv4 or IPv6.
     pub source: String,
-    /// `orbit` or `orbit <text>`.
+    /// `orbit` or `orbit <text>`; or an exact comment `orbit:<name>`, which owns the rule's lines ([`crate::owned`]).
     pub comment: String,
     /// `present` or `absent`.
     pub ensure: String,
     /// An absent rule keeps its lines: the Node still needs them for another reason.
     #[serde(default)]
     pub retain: bool,
+    /// A `ufw route` rule; with an exact comment only.
+    pub route: Option<bool>,
+    /// `in on <interface>`; with an exact comment only.
+    pub interface_in: Option<String>,
+    /// `out on <interface>` of a route rule; with an exact comment only.
+    pub interface_out: Option<String>,
+    /// `any`, an address or a network, which `any` is when it is left out; with an exact comment only.
+    pub destination: Option<String>,
 }
 
 /// A checked rule.
@@ -90,6 +98,10 @@ pub fn validated(input: Input) -> Result<Rule, Refusal> {
         || !matches!(input.ensure.as_str(), "present" | "absent")
         || !port_shape(&input.port)
         || !comment_shape(&input.comment)
+        || input.route.is_some()
+        || input.interface_in.is_some()
+        || input.interface_out.is_some()
+        || input.destination.is_some()
     {
         return Err(bad);
     }
@@ -355,7 +367,7 @@ pub fn check(rule: &Rule, rows: &[Row]) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn port_shape(text: &str) -> bool {
+pub(crate) fn port_shape(text: &str) -> bool {
     let number = |digits: &str| {
         (!digits.is_empty() && digits.len() <= 5 && digits.bytes().all(|b| b.is_ascii_digit()))
             .then(|| digits.parse::<u32>().ok())

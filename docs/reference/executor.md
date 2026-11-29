@@ -163,7 +163,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `tls.ensure_csr` | One private key and its signing request | Built; its folder, owner, modes and certificate subject arrive in the input (feature `tls.csr_input`) | |
-| `ufw.ensure_rule` | One ufw rule, port or route | Built for port rules; route rules planned | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
+| `ufw.ensure_rule` | One ufw rule, port or route; with an exact comment its full tuple, owned by that comment (feature `ufw.ensure_rule_tuple`); receipt-fenced (feature `ufw.ensure_rule_fenced`) | Built; [its contract](#the-firewall-family) | The `ufw route allow` call inside `instance.clone`; the rule removals of `instance.destroy` |
+| `ufw.rule.list` | The added ufw rules whose comment starts with one prefix, as typed rules, read only | Built; [its contract](#the-firewall-family) | The rule list of `instance.destroy` |
 | `wake` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 
 Three notes apply to every row.
@@ -228,6 +229,7 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `proof.noop` | `proof` | No-op diagnostic targeting the Node |
 | `sleep`, `wake`, `discard` | `power` | Signed container freeze, memory restore/unfreeze, and plan cleanup |
 | `ufw.ensure_rule` | `firewall` | Idempotent UFW rule add/remove with post-change table verification |
+| `ufw.rule.list` | `firewall` | Reads the added rules under one comment prefix as typed rules; changes nothing |
 | `tls.ensure_csr` | `route` | Creates the RSA 2048 key once and returns a CSR (`output`) for a domain; folder, owner, modes and subject come from the input |
 | `process.ensure_state` | `process` | Converges one Process to running or stopped and its boot policy, then reads it back (see [the process family](#the-process-family)) |
 | `process.read_instance` | `process` | Reads the run a restart replaces: a unit's `InvocationID` or a container's ID and `State.StartedAt`; changes nothing |
@@ -235,6 +237,42 @@ The executor implements these action families today. Only `proof.noop` meets the
 | `schedule.ensure_timer` | `process` | Enables and starts a Schedule's own Node timer, then reads back `UnitFileState`, `ActiveState` and the next elapse |
 
 The `route` family holds `tls.ensure_csr` alone, and the `dns` family no action: a Route's files and a VPN Node's private DNS records and catalog are placed by the host family's primitives, which the Gateway composes. `route.publish_site`, `route.withdraw_site` and `dns.publish_records` were deleted; an Operation bound before that release fails a step that still names one with its chart step's code (`Engine::retire`).
+
+### The firewall family
+
+`ufw.ensure_rule` has two forms, chosen by its `comment`.
+
+| Comment | Form |
+| --- | --- |
+| `orbit` or `orbit <text>` | The port rule `allow\|deny in proto <protocol> from <source> to any port <port>`, matched by its tuple in `ufw status numbered` and placed by Orbit's rule order. It refuses an inactive ufw and the tuple fields below. |
+| `orbit:<name>`, up to 58 letters, digits, `.`, `_`, `:` or `-` | The exact form: the full tuple, owned by this comment (feature `ufw.ensure_rule_tuple`). |
+
+The exact form's tuple:
+
+- `route: true` makes a `ufw route` rule.
+- `interface_in` gives `in on <interface>`; `interface_out` gives `out on <interface>`, on a route rule only.
+- `source` and `destination` are `any` or one address or network. `destination` is `any` when it is left out.
+- An address is written as ufw writes it back: canonical and without host bits. A prefix of 0 or of the whole address is refused.
+- `protocol` `any` is one line each for `tcp` and `udp`. `retain` is refused.
+
+The exact form reads `ufw show added` and renders each line as ufw writes it there. A line belongs to the rule only when it carries the exact comment:
+
+- A line with the same specification and another comment, or none, refuses `firewall.rule_foreign` before any change. This holds for `present` and `absent` alike.
+- ufw keeps one line per specification, so adding over a foreign line would only rewrite its comment.
+- `present` appends the missing line with `ufw [route] <spec> comment <comment>`, as ufw places it. It still refuses an inactive ufw.
+- `absent` deletes its own line with `ufw --force [route] delete <spec>`, on an active or an inactive ufw.
+- Each reads its lines back: `firewall.verify_failed` or `firewall.remove_verify_failed`.
+
+`ufw.rule.list` takes `comment_prefix`: `orbit:` and the characters of a name. In `orbit:instance-12-`, the trailing `-` keeps `orbit:instance-120-` out. It reads `ufw show added` on an active or an inactive ufw, and it is read-only: no journal record and no target lock.
+
+- It answers `{"rules": [...]}`, in ufw's order. Each rule is in the exact form's input without `ensure`, so the Gateway sends it back with `ensure: absent`.
+- A rule's fields are `route`, `action`, `source`, `destination`, `port`, `protocol` and `comment`.
+- `interface_in` and `interface_out` appear only when set.
+- A matching line outside that form refuses `firewall.rule_unaddressable`.
+- Such a line lacks a protocol, or holds a source port, a log option or an application.
+- More than 256 rules, or an answer over the reply bound, refuses `firewall.output_too_large`.
+
+`ufw.ensure_rule` is receipt-fenced (feature `ufw.ensure_rule_fenced`). An order that expires before its target lock settles nothing, and its result goes back only after its `done` record.
 
 ### The host family
 

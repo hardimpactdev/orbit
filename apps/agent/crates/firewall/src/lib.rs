@@ -1,11 +1,16 @@
-//! The firewall family of the executor (ADR 0271): `ufw.ensure_rule`, a desired-state primitive on one ufw rule.
+//! The firewall family of the executor (ADR 0271): `ufw.ensure_rule`, a desired-state primitive on one ufw rule, and
+//! `ufw.rule.list`, a read of the added rules under one comment prefix.
 //!
 //! The Gateway sends one typed rule. The primitive reads the Node's own table, places the rule by Orbit's order
 //! ([`plan`]), applies each change as an argument list it builds itself, reads the table again and checks it. It
-//! answers how many changes it made.
+//! answers how many changes it made. A rule with an exact comment `orbit:<name>` is addressed by its full tuple and owned by
+//! that comment ([`owned`]).
 
+pub mod owned;
 pub mod plan;
 
+#[cfg(test)]
+mod owned_tests;
 #[cfg(test)]
 mod tests;
 
@@ -40,6 +45,13 @@ pub trait Ufw {
     /// `firewall.read_failed` when ufw cannot be read.
     fn status(&self) -> Result<String, Failure>;
 
+    /// The output of `ufw show added`, which ufw answers whether or not the firewall is active.
+    ///
+    /// # Errors
+    ///
+    /// `firewall.read_failed` when ufw cannot be read.
+    fn added(&self) -> Result<String, Failure>;
+
     /// Runs `ufw` with these arguments.
     ///
     /// # Errors
@@ -54,14 +66,11 @@ pub struct NodeUfw;
 
 impl Ufw for NodeUfw {
     fn status(&self) -> Result<String, Failure> {
-        match Command::new(TIMEOUT).args(["30", UFW, "status", "numbered"]).output() {
-            Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
-            Ok(output) => Err(Failure {
-                code: "firewall.read_failed",
-                detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            }),
-            Err(error) => Err(Failure { code: "firewall.read_failed", detail: error.to_string() }),
-        }
+        read(&["status", "numbered"])
+    }
+
+    fn added(&self) -> Result<String, Failure> {
+        read(&["show", "added"])
     }
 
     fn apply(&self, args: &[String]) -> Result<(), Failure> {
@@ -76,6 +85,18 @@ impl Ufw for NodeUfw {
     }
 }
 
+/// One fixed read of ufw, bounded by `timeout`.
+fn read(args: &[&str]) -> Result<String, Failure> {
+        match Command::new(TIMEOUT).arg("30").arg(UFW).args(args).output() {
+            Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+            Ok(output) => Err(Failure {
+                code: "firewall.read_failed",
+                detail: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            }),
+            Err(error) => Err(Failure { code: "firewall.read_failed", detail: error.to_string() }),
+        }
+}
+
 /// Converges one rule and returns how many ufw changes it made; 0 means the rule was already right.
 ///
 /// A partial apply is not rolled back: a repeat of the same order reads the table again and repairs only the missing
@@ -84,11 +105,14 @@ impl Ufw for NodeUfw {
 /// # Errors
 ///
 /// A [`Failure`] with `firewall.input_invalid`, `firewall.backend_inactive`, `firewall.read_failed`,
-/// `firewall.apply_failed`, `firewall.verify_failed` or `firewall.remove_verify_failed`.
+/// `firewall.apply_failed`, `firewall.verify_failed` or `firewall.remove_verify_failed`; with an exact comment also
+/// `firewall.rule_foreign` ([`owned::ensure`]).
 pub fn ensure_rule(ufw: &impl Ufw, input: &serde_json::Value) -> Result<u32, Failure> {
-    let rule = serde_json::from_value::<Input>(input.clone())
-        .map_err(|_| Failure::from("firewall.input_invalid"))
-        .and_then(|input| validated(input).map_err(Failure::from))?;
+    let input = serde_json::from_value::<Input>(input.clone()).map_err(|_| Failure::from("firewall.input_invalid"))?;
+    if owned::exact_comment(&input.comment) {
+        return owned::ensure(ufw, input);
+    }
+    let rule = validated(input).map_err(Failure::from)?;
     let before = ufw.status()?;
     let commands = plan::plan(&rule, inventory(&before)?);
     for args in &commands {
@@ -97,4 +121,13 @@ pub fn ensure_rule(ufw: &impl Ufw, input: &serde_json::Value) -> Result<u32, Fai
     let after = if commands.is_empty() { before } else { ufw.status()? };
     check(&rule, &inventory(&after)?)?;
     Ok(u32::try_from(commands.len()).unwrap_or(u32::MAX))
+}
+
+/// `ufw.rule.list`: the added rules whose comment starts with the input's `comment_prefix`, as typed tuples.
+///
+/// # Errors
+///
+/// See [`owned::list`].
+pub fn rule_list(ufw: &impl Ufw, input: &serde_json::Value) -> Result<owned::Listed, Failure> {
+    owned::list(ufw, input)
 }

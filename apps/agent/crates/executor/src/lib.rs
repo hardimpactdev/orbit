@@ -127,6 +127,7 @@ impl Run for Families {
             Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),
+            Action::UfwRuleList => ufw_list(order),
             Action::Wake => self.wake(order),
         }
     }
@@ -399,6 +400,22 @@ fn ufw(order: &VerifiedOrder) -> Outcome {
                 Outcome::failed(failure.code)
             }
         }
+}
+
+/// `ufw.rule.list`: the added rules under one comment prefix as JSON in the receipt's output. It changes nothing.
+fn ufw_list(order: &VerifiedOrder) -> Outcome {
+    orbit_executor_firewall::rule_list(&orbit_executor_firewall::NodeUfw, order.input()).map_or_else(
+        |failure| {
+            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
+            Outcome::failed(failure.code)
+        },
+        |listed| {
+            bounded_output(serde_json::json!(listed).to_string()).unwrap_or_else(|bytes| {
+                log(&format!("{} {} failed: firewall.output_too_large {bytes} bytes", order.action(), order.operation()));
+                Outcome::failed("firewall.output_too_large")
+            })
+        },
+    )
 }
 
 /// A primitive's count of changes as its answer.
