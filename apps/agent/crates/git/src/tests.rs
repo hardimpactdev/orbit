@@ -2493,6 +2493,13 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
         "extensions.partialclone",
         "remote.origin.promisor",
         "remote.origin.partialclonefilter",
+        "fetch.bundleuri",
+        "bundle.version",
+        "bundle.mode",
+        "bundle.heuristic",
+        "bundle.one.uri",
+        "promisor.acceptfromserver",
+        "core.alternaterefscommand",
     ];
     for key in keys {
         let listing = format!("local\0{key}\nvalue\0");
@@ -2975,8 +2982,9 @@ fn only_a_fetch_reaches_a_transport_and_only_the_one_its_order_names() {
                 .iter()
                 .any(|part| part == "list-heads" || part == "ls-remote")
                 || argv.windows(2).any(|pair| pair == ["fetch", "--quiet"]);
+            // A fetch's calls also turn every bundle URI off.
             let expected = if remote {
-                fixed(&[transport])
+                fixed(&["transfer.bundleURI=false", "fetch.bundleURI=", transport])
             } else {
                 fixed(&[])
             };
@@ -3117,4 +3125,105 @@ fn keys_that_only_look_like_a_partial_clone_read_as_on_main() {
             "{key}"
         );
     }
+}
+
+#[test]
+fn every_bundle_uri_key_refuses_on_the_node_and_a_configured_bundle_uri_never_reaches_a_fetch() {
+    for (key, value) in [
+        ("fetch.bundleURI", "file:///nowhere/evil.bundle"),
+        ("bundle.version", "1"),
+        ("bundle.mode", "all"),
+        ("bundle.heuristic", "creationToken"),
+        ("bundle.one.uri", "file:///nowhere/evil.bundle"),
+        ("promisor.acceptFromServer", "all"),
+        ("core.alternateRefsCommand", "/bin/true"),
+    ] {
+        let s = scratch();
+        let (tree, _, _) = work(&s);
+        git(&tree, &["config", key, value]);
+        let name = tree.display().to_string();
+        assert_eq!(
+            code(worktree_read(&s.system, &json!({"worktree": name}))),
+            "git.repository_refused",
+            "{key}"
+        );
+        assert_eq!(
+            code(ref_ensure(
+                &s.system,
+                &json!({"repository": name, "ref": "refs/heads/x", "state": "absent", "expect": null})
+            )),
+            "git.repository_refused",
+            "{key}"
+        );
+    }
+    // The gate's case: a repository with only `fetch.bundleURI` and an https fetch order is refused before any fetch, so
+    // the bundle's refs never arrive.
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let evil = s.at("evil.bundle");
+    git(
+        &tree,
+        &[
+            "bundle",
+            "create",
+            "--quiet",
+            evil.to_str().expect("path"),
+            "main",
+        ],
+    );
+    let target = s.at("target.git");
+    git(
+        s.dir.path(),
+        &["init", "--quiet", "--bare", target.to_str().expect("path")],
+    );
+    git(
+        &target,
+        &[
+            "config",
+            "fetch.bundleURI",
+            &format!("file://{}", evil.display()),
+        ],
+    );
+    assert_eq!(
+        code(fetch(
+            &s.system,
+            &json!({"repository": target.display().to_string(), "ref": "refs/heads/main", "into": "refs/heads/got",
+            "source": {"url": {"url": "https://127.0.0.1:9/none.git"}}})
+        )),
+        "git.repository_refused"
+    );
+    assert_eq!(
+        git(&target, &["for-each-ref"]),
+        "",
+        "no bundle ref was imported"
+    );
+    // Even past the scan, the fetch's own settings turn the bundle URI off: Git itself, with them, imports nothing.
+    let out = Command::new(GIT)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "transfer.bundleURI=false",
+            "-c",
+            "fetch.bundleURI=",
+            "-c",
+            "protocol.https.allow=always",
+            "-C",
+        ])
+        .arg(&target)
+        .args([
+            "fetch",
+            "--quiet",
+            "https://127.0.0.1:9/none.git",
+            "+refs/heads/main:refs/heads/got",
+        ])
+        .output()
+        .expect("git");
+    assert!(!out.status.success());
+    assert_eq!(
+        git(&target, &["for-each-ref"]),
+        "",
+        "the fetch's settings import no bundle"
+    );
 }

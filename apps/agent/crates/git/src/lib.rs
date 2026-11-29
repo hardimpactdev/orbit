@@ -992,7 +992,7 @@ pub(crate) enum Kind {
 /// Configuration a repository may not hold, by lowercase key prefix and suffix: each can redirect a transport, start a
 /// program, or make a read write. Git applies the repository's own value where no fixed `-c` covers every name (a
 /// `protocol.<name>.allow`, a `url.<base>.insteadOf`, a filter or merge driver), so such a repository is refused instead.
-const REFUSED: [(&str, &str); 21] = [
+const REFUSED: [(&str, &str); 22] = [
     ("url.", ".insteadof"),
     ("url.", ".pushinsteadof"),
     ("protocol.", ""),
@@ -1014,6 +1014,17 @@ const REFUSED: [(&str, &str); 21] = [
     ("core.worktree", ""),
     ("include", ""),
     ("uploadpack.", ""),
+    // A bundle list, which a fetch downloads before it asks the remote and which no protocol setting covers.
+    ("bundle.", ""),
+];
+
+/// Keys a repository may not hold, matched exactly once lowercased: a fetch downloads `fetch.bundleuri` whatever the
+/// protocol settings say, `promisor.acceptfromserver` lets a server add promisor remotes, and
+/// `core.alternaterefscommand` runs a program.
+const REFUSED_EXACT: [&str; 3] = [
+    "fetch.bundleuri",
+    "promisor.acceptfromserver",
+    "core.alternaterefscommand",
 ];
 
 /// The repository's own top folder: the named path must be the work tree (or the bare repository) itself, and its own
@@ -1124,6 +1135,7 @@ fn refuse_configuration(system: &NodeSystem, code: &'static str, at: &Path) -> R
         if REFUSED
             .iter()
             .any(|(prefix, suffix)| key.starts_with(prefix) && key.ends_with(suffix))
+            || REFUSED_EXACT.contains(&key.as_ref())
             || partial_clone(&key)
         {
             return Err(Failure::new(

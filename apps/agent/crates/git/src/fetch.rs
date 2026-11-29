@@ -270,14 +270,24 @@ use std::os::unix::fs::DirBuilderExt as _;
 fn transport<'a>(source: &'a Checked<'_>) -> (Vec<String>, &'a [(String, String)]) {
     match source {
         Checked::Url(_, credential) => (
-            vec!["protocol.https.allow=always".to_owned()],
+            fetching("protocol.https.allow=always"),
             credential
                 .as_ref()
                 .map_or(&[][..], |credential| &credential.env),
         ),
         // A bundle is read through Git's file transport, and the file was checked to be a plain file.
-        Checked::Bundle(_) => (vec!["protocol.file.allow=always".to_owned()], &[]),
+        Checked::Bundle(_) => (fetching("protocol.file.allow=always"), &[]),
     }
+}
+
+/// The settings of a source's calls: no bundle URI, then the source's one transport. Git 2.53 downloads a configured
+/// `fetch.bundleURI` before it asks the remote, whatever `protocol.allow` and `transfer.bundleURI` say, so the empty value
+/// is what turns it off; `transfer.bundleURI=false` keeps a server from advertising one.
+fn fetching(transport: &str) -> Vec<String> {
+    ["transfer.bundleURI=false", "fetch.bundleURI=", transport]
+        .iter()
+        .map(|setting| (*setting).to_owned())
+        .collect()
 }
 
 /// A failure of one transport call: Git's own message only when no credential took part.
