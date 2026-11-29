@@ -8,6 +8,7 @@ the paths a tree order keeps open."""
 import difflib
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 import threading
@@ -20,6 +21,9 @@ from route_lifecycle import RouteLane, traced
 TREE = STAGED.parent / 'proof-access'
 LARAVEL = 'https://github.com/laravel/laravel.git'
 ACL_OUTPUT = {'changes', 'skipped_mounts', 'skipped_hard_links'}
+# A Node's site steps that run before a refused access check: the account and trust checks, the access orders and their checks.
+# Every other site step (APP_URL, links, pool reads, pools, units, reload, leaf and copies, trust, Caddyfile) must not start.
+PRE_CHECK_PARTS = r'\A(acl-\d+|aclcheck-(\d+|all)|account-\d+|accounts|read-trust|trustcheck)\Z'
 
 
 class AccessLane(RouteLane):
@@ -154,7 +158,7 @@ class AccessLane(RouteLane):
             watcher.join(10)
             self.guest(self.node, 'rm', '-f', '--', link)
         summary = self.operation(operation, 'engine')
-        failure = self.db(f"SELECT error_code, json_extract(result,'$.failure.failed_step') AS failed_step FROM operations WHERE id={operation}")[0]
+        failure = self.db(f"SELECT error_code, failed_step FROM operations WHERE id={operation}")[0]
         steps = {step['name']: step for step in summary['steps']}
         refused = [step for step in summary['steps'] if step['action'] == 'acl.check' and step['status'] == 'failed']
         orders = [step for step in summary['steps'] if step['action'] == 'posix.acl.ensure']
@@ -163,11 +167,13 @@ class AccessLane(RouteLane):
                   'refused': [step['name'] for step in refused], 'orders_done': sum(step['status'] == 'done' for step in orders), 'orders': len(orders),
                   'samples': {code: samples.count(code) for code in sorted(set(samples))}, 'before_page': before['page'], 'after_page': after['page'],
                   'sibling_acl_unchanged': after['acl'] == before['acl'], 'site_steps_after_checks': [name for name in steps
-                  if name.startswith(f'site-{self.node_id}-') and any(part in name for part in ('-url-', '-link-', '-caddy', '-cert-')) and steps[name]['first_sent_ms']]}
+                  if name.startswith(f'site-{self.node_id}-') and steps[name]['first_sent_ms'] and not re.match(PRE_CHECK_PARTS, name.split('-', 2)[2])]}
         self.record(name + '-refused-site', result)
         require(failure['error_code'] == 'route.publish_failed' and failure['failed_step'] == f'Install cert, publish site-{self.node_id}',
                 f'the refused create recorded {failure}')
-        require(refused and refused[0]['error_code'] == 'route.publish_failed', f'no access check refused: {result}')
+        # A file of two names is a skip main's `setfacl -R -P` changes and goes past: the refusal comes after every access order.
+        require([step['name'] for step in refused] == [f'site-{self.node_id}-aclcheck-all'] and refused[0]['error_code'] == 'route.publish_failed',
+                f'not the last access check refused: {result}')
         require(result['orders_done'] == result['orders'], f'a refusal stopped before every access order ran: {result}')
         require(not result['site_steps_after_checks'], f'site steps after the checks ran: {result}')
         require(samples and set(samples) == {'200'} and after['page'] == '200', f'the sibling web root did not answer 200 throughout: {result}')

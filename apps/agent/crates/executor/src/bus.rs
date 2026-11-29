@@ -241,9 +241,6 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::InstanceT3) {
         features.extend(["instance.t3_pairing", "instance.fetch_seed"]);
     }
-    if settings.enabled.allows(orbit_executor_core::action::Action::DnsPublishRecords) {
-        features.push("dns.guarded_records");
-    }
     // `tls.ensure_csr` takes its folder's owner and modes and the request's subject from the Gateway (ADR 0271 N3).
     if settings.enabled.allows(orbit_executor_core::action::Action::TlsEnsureCsr) {
         features.push("tls.csr_input");
@@ -252,9 +249,18 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
         features.push("posix.acl.tree");
     }
-    // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it.
+    // `posix.acl.ensure` takes the tree options `mask`, `owner` and `walk` and answers the typed skip counts.
+    if settings.enabled.allows(orbit_executor_core::action::Action::PosixAclEnsure) {
+        features.push("posix.acl.tree_options");
+    }
+    // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
+    // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
     if settings.enabled.allows(orbit_executor_core::action::Action::SystemdUnitEnsure) {
-        features.push("systemd.unit.strict");
+        features.extend(["systemd.unit.strict", "systemd.unit.strict_parity"]);
+    }
+    // `docker.container.ensure` takes `parity` and its `image`: the container branch of `process.ensure_state`.
+    if settings.enabled.allows(orbit_executor_core::action::Action::DockerContainerEnsure) {
+        features.push("docker.container.parity");
     }
     serde_json::json!({
         "actions": actions,
@@ -586,12 +592,12 @@ mod tests {
             node: "7".parse().expect("node"),
         };
         let report = capability_report(&settings);
-        assert_eq!(report["features"], serde_json::json!(["dns.guarded_records", "tls.csr_input"]));
-        assert!(report["actions"].as_array().expect("actions").contains(&serde_json::json!("route.withdraw_site")));
+        assert_eq!(report["features"], serde_json::json!(["tls.csr_input"]));
+        assert!(report["actions"].as_array().expect("actions").contains(&serde_json::json!("tls.ensure_csr")));
     }
 
     #[test]
-    fn capability_report_lists_the_acl_tree_scope_and_strict_units_with_the_host_family() {
+    fn capability_report_lists_the_acl_tree_scope_its_options_and_strict_units_with_the_host_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -602,7 +608,8 @@ mod tests {
             enabled: Enabled::parse(families).expect("families"),
             node: "7".parse().expect("node"),
         };
-        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "systemd.unit.strict"]));
+        assert_eq!(capability_report(&settings("host"))["features"], serde_json::json!(["posix.acl.tree", "posix.acl.tree_options", "systemd.unit.strict", "systemd.unit.strict_parity"]));
         assert_eq!(capability_report(&settings("power"))["features"], serde_json::json!([]));
+        assert_eq!(capability_report(&settings("docker"))["features"], serde_json::json!(["docker.container.parity"]));
     }
 }

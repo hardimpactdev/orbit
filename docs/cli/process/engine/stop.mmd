@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% process.stop on the Gateway engine: one `process` family on the Process's Node, one desired-state primitive, `process.ensure_state`, for a host systemd unit and a host Docker container (ADR 0267, ADR 0271; ProcessControlEngineFlow). Runtime proof on a nested fleet is pending.
+  %% process.stop on the Gateway engine: one desired-state catalogue primitive on the Process's Node: `systemd.unit.ensure` in its strict form for a host systemd unit, and `docker.container.ensure` in its parity form for a host Docker container (ADR 0267, ADR 0271; ProcessControlEngineFlow). Proved on a nested fleet by swamp/proof/process/start.cases.yaml.
   %% Covered: host systemd units and host Docker containers. A unit in an Instance container stays on Swamp: Swamp first moves the container's app account with a script, which no fixed argv reproduces, so the engine refuses it at admission (EngineUnsupported).
   %% status: built
   %% command: process:stop
@@ -27,7 +27,8 @@ sequenceDiagram
   alt the engine admits the whole Operation
     %%> Admission, one decision per Operation (EngineKinds::routes):
     %%> - `process.stop` is in `ORBIT_ENGINE_KINDS`
-    %%> - every Node a step touches reports its action in `$KV.NODES`: the `process` family's desired-state action (one name for start and stop)
+    %%> - every Node a step touches reports its action in `$KV.NODES`: `systemd.unit.ensure` with every feature of `ProcessControlEngineFlow::UnitFeatures` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone, such as agent 0.42.0, takes the Swamp branch) for a unit, `docker.container.ensure` with every feature of `ProcessControlEngineFlow::ContainerFeatures` (`docker.container.parity`; an executor with the docker family alone, such as agent 0.43.0, takes the Swamp branch) for a container; a Node without them takes the Swamp branch
+    %%> - the Gateway validates the intent and sends, for a unit, the unit name, the boot policy and `budget_ms` 20000, the limit parity strict mode applies to each `systemctl` call, as the base's `timeout 20`; for a container, the container name, the image from the Process record and `timeout_seconds` 20, the limit of each Docker request, as the base's `timeout 20` on each `docker` command; Rust holds no Process name or path
     %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
     %%> - eligible plans: a host systemd unit or a host Docker container of a Node Process or an app-dev Instance Process
     Note over GW: Bind steps, take the lock<br/>commit, publish the start
@@ -35,23 +36,28 @@ sequenceDiagram
     %%> - binding refuses `operation.target_busy` while another open Operation, on either engine, acts on the Process; while the lock is held, admission of any other Process verb refuses `operation.target_busy`
     GW-->>CLI: 202 Accepted<br/>task ID
     alt host systemd unit
-      EN->>N: Converge the unit<br/>stopped · boot policy
-      %%> Desired state: the unit is stopped and disabled at boot, as Swamp's `Set boot policy` / `Stop the Process` applies it; the admitted boot policy is an input of the step; an already-stopped unit only gets its boot policy
+      EN->>N: Ensure the unit<br/>stopped · boot policy
+      %%> Step `converge` (`systemd.unit.ensure`, strict): Desired state: the unit is stopped and disabled at boot, as Swamp's `Set boot policy` / `Stop the Process` applies it: `{unit, enabled: false, state: stopped, budget_ms, strict: true, final_stop: true}`; an already-stopped unit only gets its boot policy, then the final plain `systemctl stop` (Swamp's `Stop the unit`) runs on every stop
+      %%> The Node verifies, in strict mode: the unit must be loaded (`unit.missing` before any change), states compare exactly, and each phase has its own code
       %%> Target: the Process (`process-<id>`), so two orders for one Process run one after the other
+      %%> A step bound before the release with `process.ensure_state` keeps that action's input (`{process_id, runtime, name, state, boot}`) until it ends; a new admission binds only `systemd.unit.ensure`
     else Docker container
-      EN->>N: Converge the container<br/>docker stop · stopped
-      %%> `docker container stop` only when the state differs; an already-stopped container changes nothing
+      EN->>N: Ensure the container<br/>stopped · parity
+      %%> Step `converge` (`docker.container.ensure`, parity): Desired state: the container is stopped, as Swamp's `Stop the container` applies it: `{parity: true, name, state: stopped, image, timeout_seconds: 20}`; one read, then `POST /containers/<id>/stop` only when State.Status is not exactly `exited`; an already-stopped container changes nothing
+      %%> The Node verifies, in parity mode: the first read answers that exact name (`docker.container_missing` otherwise), and each phase has its own code
+      %%> A step bound before the release with `process.ensure_state` keeps that action's input (`{process_id, runtime, name, state, image}`) until it ends; a new admission binds only `docker.container.ensure`
     end
     alt host systemd unit
-      N-->>EN: Observed state<br/>loaded · inactive · disabled
-      %%> Read-back: LoadState=loaded, ActiveState=inactive exactly (`failed` or any other state fails the step), UnitFileState=disabled
+      N-->>EN: Observed state<br/>loaded · inactive · boot policy
+      %%> The Node verifies the read-back inside the primitive: LoadState=loaded, ActiveState=inactive exactly (`failed` or any other state fails the step), UnitFileState exactly as admitted
     else Docker container
       N-->>EN: Observed state<br/>State.Status exited
-      %%> Read-back: `docker container inspect` of the exact saved name answers that name, State.Status `exited` (`created` or any other status fails the step) and the admitted image
+      %%> The Node verifies the read-back inside the primitive: a second inspect of the exact name answers that name, State.Status `exited` exactly, then `Config.Image` exactly as admitted
     end
-    %%> A read that systemd answers without one of LoadState, ActiveState, SubState or UnitFileState never counts as that value: the step fails
-    %%> The step fails with a code for its phase: the change (`process.input_invalid`, `process.unit_missing`, `process.container_missing`, `process.apply_failed`), a stop's plain `systemctl stop` after it (`process.unit_stop_failed`), the read-back read (`process.read_failed`), or a read that answered another state (`process.state_mismatch`); success is projected only from this read-back
-    %%> The Operation records what Swamp's failed native check records: `operation.native_failed`, with the Swamp step the phase stands for as its failed step: `Start the Process` / `Stop the Process` or `Start the container` / `Stop the container` for the change, `Stop the unit`, `Check the unit` or `Check the container` for the read, `Verify the state` for the assert; a cancel records no error code, as a cancelled Swamp run does; the step's own code stays on the engine step and in the failure's detail
+    %%> The Node verifies, inside the primitive: a property systemd leaves out never counts as that value, and the step fails
+    %%> The Node answers a code for the failed phase: the input it refuses (`host.input_invalid`, `docker.input_invalid`), the change (`unit.missing`, `unit.apply_failed`; `docker.container_missing`, `docker.api_failed`), the final plain stop (`unit.stop_failed`), the read-back read (`unit.read_failed`, `docker.readback_failed`), or a read of another state (`unit.state_mismatch`; `docker.readback_mismatch`, then `docker.image_mismatch` for another image); success is projected only from this read-back
+    %%> The Gateway validates the answer and records what a base run records: `operation.native_failed`, with the Swamp step the phase stands for as its failed step: `Stop the Process` or `Stop the container` for the change, `Stop the unit` for the final stop, `Check the unit` or `Check the container` for the read, `Verify the state` for the assert
+    %%> The public detail names the base action and code: a unit or container step's code reads as the process family's (`ProcessControlEngineFlow::BaseCodes`: `unit.apply_failed` and `docker.api_failed` as `process.ensure_state process.apply_failed`, `unit.missing` as `process.unit_missing`, `docker.container_missing` as `process.container_missing`, `host.input_invalid` and `docker.input_invalid` as `process.input_invalid`, `docker.readback_failed` as `process.read_failed`, `docker.readback_mismatch` and `docker.image_mismatch` as `process.state_mismatch`); the primitive's own code stays on the engine step; a cancel records no error code, as a cancelled Swamp run does
     %%> `applied` is 0 when nothing changed, so a repeat after a crash reports the same end state
     opt the receipt is lost
       EN->>N: Resend the same step<br/>fresh nonce · same step ID

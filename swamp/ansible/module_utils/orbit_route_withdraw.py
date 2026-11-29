@@ -204,7 +204,10 @@ def _catalog(before, after, current, alternatives, top=False):
                 continue
             value = _catalog(maps[0].get(key, MISSING), maps[1].get(key, MISSING), maps[2].get(key, MISSING),
                              [row.get(key, MISSING) for row in maps[3:]])
-            if value is not MISSING:
+            # A nested map the merge leaves empty, such as a requester's overrides after its last answer goes, is dropped as the
+            # Gateway's render omits it: an empty map answers nothing, so DNS answers are unchanged and only the bytes normalise.
+            # A top-level section stays, empty or not.
+            if value is not MISSING and (top or value != {}):
                 result[key] = value
         return result
     def leaf(value):
@@ -213,13 +216,49 @@ def _catalog(before, after, current, alternatives, top=False):
     return merge_sections(leaf(before), leaf(after), leaf(current), "dns", [leaf(value) for value in alternatives]).get("value", MISSING)
 
 
+def canonical_catalog(catalog):
+    """The catalog as the Gateway's canonical render (RouteFileGuards::catalogDigest): every object's keys in byte order, an empty
+    array as an empty map, compact, unescaped, and one newline. The bytes no longer depend on the order of the file merged into, so
+    the engine's guard finds the admitted state; the content, and so every DNS answer, is unchanged."""
+    def canonical(value):
+        if isinstance(value, dict):
+            return {key: canonical(value[key]) for key in sorted(value)}
+        if isinstance(value, list):
+            return {} if not value else [canonical(item) for item in value]
+        return value
+
+    return json.dumps(canonical(catalog), separators=(",", ":"), ensure_ascii=False) + "\n"
+
+
+def _withdraw_retired(merged, desired, retired):
+    """Removes each retired requester answer the live catalog still holds at its retired address, unless the desired state wants it,
+    as mergeDns's withdrawRetired does (docs/reference/private-dns.md#public-process-names). A requester map left empty goes: it
+    answers nothing, so DNS answers do not change."""
+    if not isinstance(merged, dict) or not isinstance(retired, dict) or not isinstance(merged.get("overrides"), dict):
+        return merged
+    wanted = desired.get("overrides") if isinstance(desired, dict) and isinstance(desired.get("overrides"), dict) else {}
+    result = dict(merged["overrides"])
+    for key, names in retired.items():
+        live = result.get(key)
+        if not isinstance(names, dict) or not isinstance(live, dict):
+            continue
+        keep = wanted.get(key) if isinstance(wanted.get(key), dict) else {}
+        left = {name: address for name, address in live.items() if name in keep or names.get(name, MISSING) != address}
+        if left:
+            result[key] = left
+        else:
+            result.pop(key, None)
+    return {**merged, "overrides": result}
+
+
 def merge_dns(before, after, current, alternatives=()):
     values = merge_sections(dns_records(before["records"]), dns_records(after["records"]), dns_records(current["records"]), "dns",
                             [dns_records(state["records"]) for state in alternatives])
-    catalog = _catalog(json.loads(before["catalog"]), json.loads(after["catalog"]), json.loads(current["catalog"]),
-                       [json.loads(state["catalog"]) for state in alternatives], True)
+    desired = json.loads(after["catalog"])
+    catalog = _withdraw_retired(_catalog(json.loads(before["catalog"]), desired, json.loads(current["catalog"]),
+                                         [json.loads(state["catalog"]) for state in alternatives], True), desired, after.get("retired"))
     return {"records": "# Managed by Orbit.\n" + "\n".join(sorted(values.values())) + "\n",
-            "catalog": json.dumps(catalog, separators=(",", ":"), ensure_ascii=False) + "\n"}
+            "catalog": canonical_catalog(catalog)}
 
 
 def _resolve(text, account, group=None):
@@ -277,20 +316,39 @@ def _owned(states):
             and any(not _same(state.get(key, MISSING), states[0].get(key, MISSING)) for state in states)}
 
 
-def _deep(value):
+def _deep(value, top=True):
+    """A catalog as the answers it gives: keys in order (the canonical writers sort them), an empty array as an empty map, and below
+    the top level no answerless map (a requester whose overrides are all gone answers nothing)."""
     if isinstance(value, dict):
-        return {key: _deep(child) for key, child in value.items()}
+        children = {key: _deep(value[key], False) for key in sorted(value)}
+        return {key: child for key, child in children.items() if top or child != {}}
     if isinstance(value, list):
-        return {} if not value else [_deep(child) for child in value]
+        return {} if not value else [_deep(child, False) for child in value]
     return value
 
 
-def _untouched_catalog(states, read, result):
+def _untouched_catalog(states, read, result, retired=None):
+    """Refuses a change to an answer outside the withdrawal's own. Key order and an answerless map are not answers. A retired answer
+    the plan names (`retired`: requester -> name -> address) may go, only while the live catalog still holds it at that address and
+    the withdrawal's last state does not want it."""
     states, read, result = [_deep(s) for s in states], _deep(read), _deep(result)
+    retired = retired if isinstance(retired, dict) else {}
 
-    def walk(chain, before, after):
+    def authorised(path, before, after):
+        if len(path) != 3 or path[0] != "overrides" or after is not MISSING:
+            return False
+        names = retired.get(path[1])
+        return isinstance(names, dict) and path[2] in names and before == names[path[2]]
+
+    def walk(chain, before, after, path=()):
         if chain[-1] is not MISSING and not isinstance(chain[-1], dict) or all(_same(value, chain[0]) for value in chain):
-            if not _same(before, after):
+            if not _same(before, after) and not authorised(path, before, after):
+                # Within a map, each answer counts on its own: an authorised retired answer may go while every other stays.
+                if isinstance(before, dict) and (isinstance(after, dict) or after is MISSING) and len(path) < 3:
+                    after = after if isinstance(after, dict) else {}
+                    for key in dict.fromkeys([*before, *after]):
+                        walk([before.get(key, MISSING)], before.get(key, MISSING), after.get(key, MISSING), (*path, key))
+                    return
                 raise WithdrawFailure("route.withdraw_foreign_change", "private DNS catalog")
             return
         if all(value is MISSING or isinstance(value, dict) for value in [*chain, before, after]):
@@ -298,7 +356,7 @@ def _untouched_catalog(states, read, result):
             for key in dict.fromkeys([*(k for m in maps for k in m), *(before if isinstance(before, dict) else {}),
                                       *(after if isinstance(after, dict) else {})]):
                 walk([m.get(key, MISSING) for m in maps], before.get(key, MISSING) if isinstance(before, dict) else MISSING,
-                     after.get(key, MISSING) if isinstance(after, dict) else MISSING)
+                     after.get(key, MISSING) if isinstance(after, dict) else MISSING, (*path, key))
 
     walk(states, read, result)
 
@@ -331,8 +389,12 @@ def check_untouched(plan, live, composed, account=None):
         for key in set(read) | set(result):
             if key not in owned and read.get(key) != result.get(key):
                 raise WithdrawFailure("route.withdraw_foreign_change", "DNS record " + key)
+        retired = {}
+        for state in chain:
+            for key, names in (state.get("retired") or {}).items():
+                retired.setdefault(key, {}).update(names if isinstance(names, dict) else {})
         _untouched_catalog([json.loads(state["catalog"]) for state in chain], json.loads(live["dns"]["catalog"]),
-                           json.loads(composed["dns"]["catalog"]))
+                           json.loads(composed["dns"]["catalog"]), retired)
 
 
 # The transaction.

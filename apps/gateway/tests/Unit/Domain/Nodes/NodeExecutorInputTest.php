@@ -118,3 +118,34 @@ it('enables only families the agent executor knows, so strict systemd.unit.ensur
         ->and(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.42.0')['enabled'] ?? '')
         ->toContain("host\n")->not->toContain('strict');
 });
+
+it('keeps the enabled families at agent 0.43.0, whose new primitives are host actions and reported features', function () use ($artifacts): void {
+    // Agent 0.43.0 adds json.ensure (#4286), file.line.ensure (#4290) and file.ensure/account.read inside an instance (#4295) to
+    // the host family, and the posix.acl.tree_options (#4291) and systemd.unit.strict_parity (#4298) features. Admission gates
+    // them per Node on its reported actions and features; none is a family, so none may appear in FamilySince.
+    foreach (['posix.acl.tree_options', 'systemd.unit.strict_parity', 'json', 'file', 'account'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.43.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.42.0')['enabled'] ?? null);
+    }
+});
+
+it('keeps the enabled families at agent 0.44.0, which adds git actions and drops the old Route and DNS actions', function () use ($artifacts): void {
+    // Agent 0.44.0 adds git.history.read and git.bundle.ensure and the `at` input to the git family (#4297), and deletes
+    // route.publish_site, route.withdraw_site and dns.publish_records (#4278). The route and dns families stay known to the
+    // executor (Family::parse), so a VPN Node's `dns` line still parses; no family is new or gone.
+    foreach (['git.history', 'git.bundle', 'history', 'bundle', 'at'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.44.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.43.0')['enabled'] ?? null);
+    }
+
+    expect(NodeExecutorInput::intent('1', 'orbit', 'executor-linux-x86_64', [RoleName::Vpn], $artifacts, ['k'], '0.44.0')['enabled'] ?? '')
+        ->toContain("dns\n");
+});

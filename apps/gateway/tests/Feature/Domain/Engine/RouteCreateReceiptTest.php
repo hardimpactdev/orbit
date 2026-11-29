@@ -6,6 +6,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
+use App\Domain\Engine\EngineWait;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\SignedExecutorOrder;
@@ -84,7 +85,7 @@ final class RouteCreateReceiptDefinition implements EngineDefinition, EngineSkip
     public function steps(Operation $operation): array
     {
         return [new StepSpec('csr-0', $this->node, 'tls.ensure_csr', (string) $this->node, resendMs: 15_000),
-            new StepSpec('site-'.$this->node, $this->node, 'route.publish_site', (string) $this->node, ['csr-0'], resendMs: 30_000)];
+            new StepSpec('site-'.$this->node, $this->node, 'config.apply', (string) $this->node, ['csr-0'], resendMs: 30_000)];
     }
 
     public function input(Operation $operation, string $step, EngineRun $run): array
@@ -181,4 +182,66 @@ it('records an account.read receipt in the executor\'s shape as the answer the n
     $read = OperationEngineStep::query()->where('operation_id', $this->operation->id)->where('name', 'csr-0')->firstOrFail();
     expect($read->output)->toBe($stdout)
         ->and(RouteEngineFlow::owner($read->output))->toBe(['staff', '/srv/orbit', 2000, 'orbit']);
+});
+
+it('runs an access check again after its worker was lost and decides from the order\'s recorded answer alone', function (): void {
+    // route.create's real check (RouteEngineFlow::aclCheck), after one tree order: not a receipt-bound kind.
+    $flow = app()->build(RouteEngineFlow::class);
+    $node = $this->node->id;
+    $definition = new class($flow, $node) implements EngineDefinition, EngineWait
+    {
+        public int $checks = 0;
+
+        public ?string $finished = null;
+
+        public function __construct(private RouteEngineFlow $flow, private int $node) {}
+
+        public function steps(Operation $operation): array
+        {
+            return [new StepSpec("site-{$this->node}-acl-1", $this->node, 'posix.acl.ensure', (string) $this->node, resendMs: 15_000),
+                new StepSpec("site-{$this->node}-aclcheck-1", 0, 'acl.check', 'gateway', ["site-{$this->node}-acl-1"], budgetMs: 10_000)];
+        }
+
+        public function input(Operation $operation, string $step, EngineRun $run): array
+        {
+            return ['step' => $step];
+        }
+
+        public function local(Operation $operation, string $step, EngineRun $run): string
+        {
+            $this->checks++;
+
+            return $this->flow->local($operation, $step, $run);
+        }
+
+        public function waitUntilMs(Operation $operation, string $step, EngineRun $run): ?int
+        {
+            return $this->flow->waitUntilMs($operation, $step, $run);
+        }
+
+        public function finish(Operation $operation, EngineRun $run): void
+        {
+            $this->finished = $run->failed()?->name ?? ($run->succeeded() ? 'succeeded' : 'cancelled');
+            $operation->forceFill(['status' => $this->finished === 'succeeded' ? OperationStatus::Succeeded : OperationStatus::Failed])->save();
+        }
+    };
+    $this->app->instance(RouteEngineFlow::class, $definition);
+    $operation = Operation::query()->forceCreate(['kind' => 'route.create', 'status' => OperationStatus::Running, 'target_type' => 'route',
+        'target_id' => 10, 'node_id' => null, 'input' => ['route_create' => []]]);
+    $operation->forceFill(['state' => ['swamp_run_id' => 'engine-'.$operation->id]])->save();
+    app(Engine::class)->start($operation);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $step = static fn (string $name): OperationEngineStep => OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->firstOrFail();
+    // The tree order's zero-skip receipt is recorded; the worker that marked the check sent died before it ran.
+    $step("site-{$node}-acl-1")->update(['status' => 'done', 'output' => json_encode(['changes' => 14131, 'skipped_mounts' => 0, 'skipped_hard_links' => 0,
+        'skipped_links' => 2, 'skipped_special_files' => 0, 'skipped_foreign_owner' => 0, 'skipped_inaccessible' => 0, 'skipped_unreachable' => 0, 'skipped' => []])]);
+    $step("site-{$node}-aclcheck-1")->update(['status' => 'sent', 'sends' => 1, 'first_sent_ms' => Engine::nowMs(), 'resend_at_ms' => Engine::nowMs() + 5_000]);
+
+    Carbon::setTestNow(now()->addSeconds(6));
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+
+    expect($definition->checks)->toBe(1)
+        ->and($step("site-{$node}-aclcheck-1")->status)->toBe('done')
+        ->and($step("site-{$node}-aclcheck-1")->output)->toBe("site-{$node}-acl-1 left out nothing main changes")
+        ->and($definition->finished)->toBe('succeeded');
 });

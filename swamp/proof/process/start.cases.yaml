@@ -7,7 +7,7 @@ cases:
   - id: signed-and-swamp-process-control
     batch: fresh-fleet
     covers: ["path:engine", "path:receipt-lost", "path:step-failed", "path:swamp", "path:refused"]
-    summary: Stop and start a host systemd, a host Docker and an on-demand host-Instance Process, and enable two retained Node timers, through the signed executor; replay a dropped stop receipt (also with the parent Instance's destroy fenced) and a dropped enable receipt; retry a start that failed half-applied (boot policy enabled, start refused); run the same shapes on Swamp with the family absent; keep a Horizon-shaped stop on Swamp, and a native cron enable on Swamp that sets its serve trigger; a sibling Process keeps its main PID and activation time after every verb.
+    summary: Stop and start a host systemd, a host Docker and an on-demand host-Instance Process, and enable two retained Node timers, through the signed executor; replay a dropped stop receipt (also with the parent Instance's destroy fenced), a container's dropped stop and start receipts, and a dropped enable receipt; start a container of another image (public `Verify the state`, as Swamp records it); retry a start that failed half-applied (boot policy enabled, start refused); run the same shapes on Swamp with the family absent; keep a Horizon-shaped stop on Swamp, and a native cron enable on Swamp that sets its serve trigger; a sibling Process keeps its main PID and activation time after every verb, and a distinct sibling host Instance keeps its row, its running Process's run and its disabled timer through every engine start, stop and enable.
     exclusive: true
     fails_on_base: true
     timeout: 1800
@@ -15,6 +15,8 @@ cases:
       - process_fixture: {}
     act:
       - host_instance: {name: host}
+      - host_instance: {name: peer}
+      - process_create: {name: peerunit, start: true, instance: peer}
       - process_create: {name: sibling, start: true}
       - process_create: {name: unit, start: true}
       - process_create: {name: box, runtime: docker, start: true}
@@ -25,13 +27,17 @@ cases:
       - schedule_create: {name: dropped, calendar: "*-*-* 05:00:00", retained: true, instance: host}
       - schedule_create: {name: legacytimer, calendar: "*-*-* 04:00:00", retained: true, instance: host}
       - schedule_create: {name: cron, calendar: "0 3 * * *"}
-      - process_control: {name: unit, via: engine, sibling: sibling}
-      - process_control: {name: box, via: engine, sibling: sibling}
-      - process_control: {name: hosted, via: engine, sibling: sibling, on_demand: true}
-      - schedule_enable: {name: timer, via: engine}
-      - schedule_enable: {name: dropped, via: engine, fault: receipt}
+      - schedule_create: {name: peertimer, calendar: "*-*-* 02:00:00", retained: true, instance: peer}
+      - process_control: {name: unit, via: engine, sibling: sibling, peer: peer}
+      - process_control: {name: box, via: engine, sibling: sibling, peer: peer}
+      - process_control: {name: hosted, via: engine, sibling: sibling, on_demand: true, peer: peer}
+      - schedule_enable: {name: timer, via: engine, peer: peer}
+      - schedule_enable: {name: dropped, via: engine, fault: receipt, peer: peer}
       - process_replay: {name: unit}
       - process_replay: {name: hosted, parent: host}
+      - process_replay: {name: box}
+      - process_replay: {name: box, verb: start}
+      - process_mismatch: {name: box}
       - process_retry: {name: unit}
       - process_control: {name: legacy, via: swamp, sibling: sibling}
       - schedule_enable: {name: legacytimer, via: swamp}
@@ -62,5 +68,5 @@ uncovered:
   "path:engine": "Host systemd, host Docker and an on-demand host-Instance Process (boot policy disabled while running) on app-dev, and a retained Node timer of a host Instance. Fixture only: Orbit makes no new host (non-container) Instance, so its row comes from the guest helper, with its own Project from the API and its own Git checkout; the public schedule:create makes a native cron Schedule, so the lane sets trigger=node on its own new row and writes the disabled timer pair on the Node."
   "path:refused": "A Horizon-shaped Node Process (`/usr/bin/php artisan horizon`, the shape GatewayHorizon::runs recognises, not a real Horizon) and a native cron Schedule stay on Swamp here. An Instance-container (Incus) Process has no fleet case: its Processes come only from Project definitions and a deploy (direct process:create is operation.kind_unavailable), and the nested default has no running container. A Gateway release container and a production_control timer need a production release layout the nested fleet does not have. Gateway tests cover those refusals. The non-production limit has its own case: a Node Process on app-prod stays on Swamp for stop, start and restart while app-prod reports every process action. A production-placed Instance Process and a production_control Process have no fleet case: Orbit makes no host Instance on the nested app-prod, and the nested fleet has no production release; Gateway tests cover both (ProcessEngineFlowTest)."
   "path:parent-fence": "instance:destroy of the host Instance is refused with operation.target_busy while its Process's engine stop is outstanding, and is no longer fenced after the terminal receipt. The destroy itself does not run: the removal contract rejects the fixture host row (HTTP 500 gateway.unhandled from its member trigger), so the proof records that answer, not a removal."
-  "path:receipt-lost": "The fault drops a stop receipt and an enable receipt; a lost start receipt is covered by Gateway and executor tests."
-  "path:step-failed": "The failure is a start that applies the boot policy (enable) and then fails to start on a fixture drop-in whose ExecStartPre exits 1 (process.apply_failed). Read-back failures are covered by executor tests."
+  "path:receipt-lost": "The fault drops a unit's stop receipt, a container's stop and start receipts, and an enable receipt; a unit's lost start receipt is covered by Gateway and executor tests."
+  "path:step-failed": "The failure is a start that applies the boot policy (enable) and then fails to start on a fixture drop-in whose ExecStartPre exits 1 (unit.apply_failed, the strict systemd.unit.ensure). A container of another image fails its parity read-back (docker.image_mismatch) with the public answer Swamp records for the same container. Other read-back failures are covered by executor tests."

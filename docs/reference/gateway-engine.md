@@ -35,12 +35,12 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `firewall.allow`, `firewall.deny`, `firewall.remove` | `ensure-0` on the rule's Node | `ufw.ensure_rule` |
 | `route.create` | `csr-<i>`, `sign-<i>`, `site-<node>-<part>`, `dns-<i>-read-<file>`, `dns-<i>`, `probe-<i>` | `tls.ensure_csr` (with `tls.csr_input`), `file.read`, `dotenv.ensure`, `file.ensure`, `config.apply`, `systemd.unit.ensure`, `ca.trust.ensure` |
 | `route.destroy` | `dnsread-<i>-<file>`, `dnsunlink-<i>-<file>`, `dns-<i>`, `grace`, `caddyread-<node>`, `account-<node>`, `poolread-<node>-<k>`, `guard-<node>`, `caddyunlink-<node>`, `withdraw-<node>`, `poll-<node>`, `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`, `sibling-<node>` | `file.read`, `account.read`, `file.ensure`, `config.apply`, `http.probe` |
-| `route.update` | `current`, `csr-<i>`, `sign-<i>`, `site-<node>`, `probe-<i>`, `dns-<i>`, `cutover`, `grace`, `final-<node>`, `withdraw-<node>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `route.publish_site`, `dns.publish_records` (with `dns.guarded_records`), `route.withdraw_site` |
+| `route.update` | `current`, `site-<node>-<check>`, `lasting-<node>-<check>`, `csr-<i>`, `sign-<i>`, `site-<node>-<part>`, `probe-<i>`, `dnsread-<i>-<file>`, `dnsguard-<i>`, `dnsunlink-<i>-<file>`, `dns-<i>`, `cutover`, `grace`, `final-<node>-<part>`, `withdraw-<node>-<part>`, `sibling-<node>` | `tls.ensure_csr` (with `tls.csr_input`), `account.read`, `file.read`, `file.ensure`, `ca.trust.ensure`, `config.apply`, `systemd.unit.ensure`, `http.probe` |
 | `instance.create` | `clone`, `fetch`, `copy_volume`, `prepare`, `start`, `club_key`, `checkout`, `spare`, `t3`, `stop` | `instance.clone`, `instance.fetch_branch`, `instance.copy_volume`, `instance.prepare`, `instance.start`, `instance.club_key`, `instance.checkout`, `instance.spare_volume`, `instance.t3`, `instance.stop` |
-| `instance.destroy` | `dns-<node>`, `withdraw-<node>`, `sibling-<node>`, `release` (a clone with Routes), `remove` | `dns.publish_records`, `route.withdraw_site`, `instance.destroy` |
-| `process.start`, `process.stop` | `converge` on the Process's Node | `process.ensure_state` |
+| `instance.destroy` | route.destroy's Route steps without `grace` (a clone with Routes), `release`, `remove` | `file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read`, `instance.destroy` |
+| `process.start`, `process.stop` | `converge` on the Process's Node | `systemd.unit.ensure` (strict, with `systemd.unit.strict` and `systemd.unit.strict_parity`) for a unit; `docker.container.ensure` (parity, with `docker.container.parity`) for a container |
 | `process.restart` | `read`, then `restart`, on the Process's Node | `process.read_instance`, `process.restart` |
-| `schedule.enable` | `timer` on the Schedule's Node | `schedule.ensure_timer` |
+| `schedule.enable` | `timer` on the Schedule's Node | `systemd.unit.ensure` (strict, `report`, with `systemd.unit.strict` and `systemd.unit.strict_parity`) |
 | `instance.fleet` (engine-only; follows `instance.create`) | `fleet_ready` | `instance.fleet_ready` |
 | `instance.complete` (follows `instance.create`) | zero steps (when nothing remains on the Node) | none |
 | `instance.finalize` (engine-only; follows `instance.create`) | `fetch` (on branch switch), `names` | `instance.fetch_branch`, `instance.names` |
@@ -84,10 +84,12 @@ Caddy's access is each site Node's first step after the signatures: one `posix.a
 
 Each order matches main's command for its row. A default order is `find -type d -exec setfacl -m d:…`, so it sets `mask: recalculate`. A tree access order is `setfacl -P -R -n -m`, so it sets `mask: keep` and `walk.special_files`. Both run as the checkout account under `runuser`, so they name it as `owner`. The passage is root's `setfacl -m`, so it sets `mask: recalculate` and no owner. The executor runs no `setfacl`; it opens each path through its parent's descriptor and never follows a link ([`posix.acl.ensure`](/reference/executor#the-host-family)).
 
-After the Node's last access order, the Gateway step `site-<node>-aclcheck-<k>` reads each tree order's answer, in order, before the Node's next step. Every deny and grant has run by then. The grants cover every served root on the checkout, a sibling Route's included, so a refusal never leaves a root denied without its grant. A crash between two orders resumes the run at the next unsent order. A skip that main's command would have treated refuses with `route.publish_failed`, main's code for a failed access command:
+Main runs each access kind as one command over all its paths and stops after the first command that fails. The Gateway checks each tree order's answer so that a refusal leaves the access main leaves for the same Route. Both checks refuse with `route.publish_failed`, main's code for a failed access command:
 
-- `hard_link` and `mount`: `setfacl -R -P` changes a file with more than one name and crosses into another mount.
-- `foreign_owner`, `inaccessible` and `unreachable`: `setfacl` or `find` run as the account fails on such a path.
+- `site-<node>-aclcheck-<k>` runs after the last order of tree order `k`'s kind, before the next kind. It refuses on `foreign_owner`, `inaccessible` and `unreachable`: `setfacl` or `find` run as the account fails on such a path, so main stops after that command, with every earlier command run and no later one.
+- `site-<node>-aclcheck-all` runs after every access order, before the Node's next step. It refuses on `hard_link` and `mount` in any tree order: `setfacl -R -P` changes a file with more than one name and crosses into another mount, and main runs every later command.
+
+A check decides from its orders' recorded answers alone. A worker lost after it marked a check sent runs it again once its resend time has passed, so the decision after a restart is the same. A failed order puts back each path it changed, and nothing after it runs; a cancel stops between two orders. Either way the access left is within main's for a command that failed at the same kind. A crash between two orders resumes the run at the next unsent order.
 
 It accepts `link`, which neither command follows or changes, and `special_file` on a default order, which `find -type d` never reaches. A missing optional root answers no change. An answer without a change count refuses too.
 
@@ -107,7 +109,7 @@ Admission runs `route.create` on the engine only when all of these hold:
 
 The owner names the Gateway records are the Route's account and each other link owner, so a name such as `Orbit` or `Dev.Team` keeps the Route on Swamp. A name NSS answers outside the pattern refuses at `site-<node>-accounts`, before any request.
 
-An executor that reports the tree scope alone refuses `mask`, `owner` and `walk`. No executor reports `posix.acl.tree_options` yet, so a Route with access rows runs on Swamp until one does.
+An executor that reports the tree scope alone refuses `mask`, `owner` and `walk`. Agent 0.43.0 and later report `posix.acl.tree_options`.
 
 Any other `route.create` runs on Swamp as a whole. Routes that need an Ingress edge, Cluster Router LAN rules, a production `.env` or awake markers stay on Swamp in any case, as do Routes with other PHP-FPM pools.
 
@@ -146,24 +148,29 @@ These removals stay on Swamp: `--offline`, a replacement Route, a public Route, 
 
 ### route.update
 
-`RouteUpdateEngineFlow` runs a `--domain` change of a private Route from the admitted `route_update` plan (docs/cli/route/engine/update.mmd). Its steps run in this order:
+`RouteUpdateEngineFlow` runs a `--domain` change of a private Route from the admitted `route_update` plan (docs/cli/route/engine/update.mmd). It composes host catalogue primitives and reuses `route.create`'s checks, site parts and file rules ([route.create](#routecreate)). Its steps run in this order:
 
 | Step | Work |
 | --- | --- |
 | `current` | Under the Node hold, before any other step: the stored Caddyfiles still equal what the catalog renders now |
+| `site-<node>-<check>`, `lasting-<node>-<check>` | `route.create`'s account and trust checks for each phase, before the first request; a root rotation refuses `route.trust_rotation` |
 | `csr-<i>`, `sign-<i>` | The leaves, as for `route.create` |
-| `site-<node>` | `route.publish_site` with the early leaves and a Caddyfile that serves the old and the new name side by side |
+| `site-<node>-<part>` | `route.create`'s site parts with the early leaves, and a Caddyfile that serves the old and the new name side by side |
 | `probe-<i>` | The TLS handshake with each serving Node under the new name |
-| `dns-<i>` | The guarded `dns.publish_records` on each VPN Node |
+| `dnsread-<i>-<file>`, `dnsguard-<i>`, `dnsunlink-<i>-<file>`, `dns-<i>` | `route.destroy`'s composition on each VPN Node: both files read, both guarded by the Gateway before either changes, a link removed, one `config.apply` |
 | `cutover` | A Gateway transaction that marks the replacement `active` and the old Route `retiring`; its `done` row is the acknowledgement |
 | `grace` | A [wait](#waits) that ends 31 s after the latest stored DNS receipt; a resend or retry never shortens it |
-| `final-<node>` | `route.publish_site` with the lasting Caddyfile and the late leaves, validated and read back |
-| `withdraw-<node>` | `route.withdraw_site` for the old name and its staging leaves, over the lasting Caddyfile |
+| `final-<node>-<part>` | The same site parts with the lasting Caddyfile and the late leaves |
+| `withdraw-<node>-<part>` | The lasting Caddyfile through `config.apply` under its own digest, each old leaf's folders removed with `file.ensure`, and `http.probe` on Caddy's admin API until the old name is gone |
 | `sibling-<node>` | Another site the Node serves, of any Route kind, still answers over TLS; a Node that serves none passes, one without an address fails |
 
-The lasting Caddyfile is both the rendered-from and the desired file of `withdraw-<node>`, so a sibling change since then refuses `owned_revision_conflict`. The action reloads Caddy and reads back that the old name is gone.
+The lasting Caddyfile is both the rendered-from and the desired file of `withdraw-<node>-caddy`, so a sibling change since then refuses `owned_revision_conflict`; otherwise it writes nothing and reloads Caddy. The leaf folders go after that reload, in the home the `lasting` account check read, and `withdraw-<node>-check` reads the admin API for 5 s at most.
 
-A failure after the committed cutover is labelled `Withdraw the old site` or `Wait the DNS grace`, so `NativeRouteUpdateProjection` keeps the replacement authoritative and the old Route `retiring`; it never demotes it. A retry of the same Route and replacement is forward only: when the chain's earlier engine Operation committed the cutover, the retry runs only `current`, `grace`, `final-<node>`, `withdraw-<node>` and `sibling-<node>`, from that Operation's stored plan, signed leaves and DNS receipt times.
+The DNS steps come from the withdrawal composition route.destroy and instance.destroy share (`RouteWithdrawalSteps`, over a DNS-only `RouteWithdrawal`), with route.update's guard of both files before either changes (`RouteWithdrawalSteps::dnsGuard`). Each file's guard is what admission captured (`route_update.dns_guards`, RouteFileGuards): the records' bytes, and the catalog as rendered, in the canonical serialization, or as Swamp's withdrawal writes the render (`{}` for an empty map). A file that already holds the desired bytes passes too, and a catalog in the desired state's canonical bytes, which Swamp's catalog writers now produce, is kept as it is.
+
+The `dnsguard-<i>` step checks both reads before either file changes: a changed answer, or anything but a plain file or a link at either path, refuses `owned_revision_conflict` and leaves both files as they were. A link is removed without following it, and its file is written without a guard. Every failure records main's code for its chart step (`NativeRouteUpdateProjection`), a guard refusal included.
+
+A failure after the committed cutover is labelled `Withdraw the old site` or `Wait the DNS grace`, so `NativeRouteUpdateProjection` keeps the replacement authoritative and the old Route `retiring`; it never demotes it. A retry of the same Route and replacement is forward only: when the chain's earlier engine Operation committed the cutover, the retry runs only `current`, the `lasting` checks, `grace`, `final-<node>-<part>`, `withdraw-<node>-<part>` and `sibling-<node>`, from that Operation's stored plan, signed leaves and DNS receipt times.
 
 One chain never mixes engines: a retry of an update that was bound to Swamp, or whose Swamp start was uncertain or timed out unbound, stays on Swamp, and `StartSwampRun` refuses a Swamp start of an engine-started chain with `route.update_engine_chain`. A retry resumes from the attempt that committed the cutover, past any later attempt. Under the Node hold, it refuses with `route.publication_stale` when the Caddyfile the catalog renders for that Node differs from the stored lasting one, because a sibling Route changed there.
 
@@ -173,15 +180,21 @@ Both checks are the `current` step, which every other step waits for. It renders
 
 The Operation then fails with that code and frees its lock and Nodes, on a first attempt and on a retry after the cutover alike. No Route projection runs, so neither Route changes.
 
+An update bound before route.update composed host primitives may still hold `site-<node>`, `dns-<i>`, `final-<node>` or `withdraw-<node>` steps on `route.publish_site`, `dns.publish_records` or `route.withdraw_site`, actions this release deletes from the executor. While such a step is pending or sent, the engine fails it with its chart step's code (`route.publish_failed`, `private_dns.publication_failed`, `route.withdraw_failed`) before it is signed or sent, as instance.destroy fails its old-shape steps (`Engine::retire`); a step that already ended keeps its outcome.
+
 The update is receipt-bound, as `instance.destroy` is. In one transaction the Gateway binds the steps and takes the Route's Operation lock. Neither a failure nor a cancel ends the run while an order it may have published has no terminal receipt; it sends no new order meanwhile. A Gateway step whose worker was lost after it was marked sent runs again at its next deadline or nudge.
 
 An engine-run `route.update` and any other Route write never queue behind each other: whichever is second is refused with `route.publication_held` when both write one Node (a serving or edge Node, a Node the old site leaves, or a VPN Node; `RouteWriteNodes`). The engine start checks in its bind transaction; any other Route write checks right after its record exists, before it holds or dispatches. Swamp writes among themselves keep their publication holds and queue as before.
+
+The bind reads each write's Nodes from its `write_nodes` column, which every save fills from the input, and filters kind and state in SQL, so it reads no Operation input while it holds the write lock. An update that resumes a committed cutover writes, fences and holds the cutover owner's Nodes alone (`write_nodes` and `RoutePublicationHolds`), so a Node only on its own plan blocks no other write.
 
 A timed-out write whose run is not proven stopped counts as writing until it settles. The Route writers whose Nodes are known only at their step (`node.role_relocate`, `instance.register`, `cluster.router_set`, `cluster.router_unset`) and an engine-run update refuse each other fleet-wide.
 
 The Operation lock names the old Route, so `route:destroy` of the replacement refuses with `operation.target_busy` while the update is open.
 
-A public Route, a publication or web root change, the Ingress edge, a LAN rule and every URL write (`APP_URL` lines and whole `.env` files) stay on Swamp. An update that moves private DNS records the VPN Node's records and catalog digests at admission and needs `dns.guarded_records` there; a VPN Node without that feature, or a Node that does not report `route.withdraw_site`, keeps the whole update on Swamp.
+A public Route, a publication or web root change, the Ingress edge, a LAN rule and every URL write (`APP_URL` lines and whole `.env` files) stay on Swamp. An update that moves private DNS records the VPN Node's records and catalog digests at admission; a VPN Node without them keeps the whole update on Swamp.
+
+The engine admits an update only through `route.create`'s gate (`RouteEngineFlow::admitNodes`), over every Node it reads or writes; those Nodes also need `http.probe`. Caddy access rows, a Node that is not an app-dev Node, a DNS Node without the vpn role, a target outside development, a production placement or `production_control` keep it on Swamp. The publication hold covers the same Nodes.
 
 ### instance.create
 
@@ -206,13 +219,19 @@ The Gateway unseals the sessions without using a vault and records `route_public
 
 The engine accepts `--force` for one container clone in development. The clone cannot be the default and must have a saved Incus identity. The plan cannot require database or Valkey cleanup, Process or Schedule teardown, custom teardown, a CI hold release, or waiting for a create or completion. The Node must advertise `instance.destroy`, independently of `instance.create`. Other removals keep their full Swamp workflow.
 
-A clone that owns private Routes withdraws them first, when the admission rendered each Node's whole state without them (`route_engine`). LAN rules, the Ingress edge, and a PHP version whose shared pool empties stay on Swamp. The withdrawal reuses `route.destroy`'s steps without the DNS grace:
+A clone that owns private Routes withdraws them first, when the admission rendered each Node's whole state without them (`route_engine`) and captured the files it replaces (`route_guards`, as `route.destroy`'s admission does). LAN rules, the Ingress edge, and a PHP version whose shared pool empties stay on Swamp, as does a Node that lacks one of the host primitives. The withdrawal runs [route.destroy](#routedestroy)'s steps and guards, composed by the same `RouteWithdrawalSteps`, without the DNS grace (a destroyed name has no new target):
 
-1. `dns-<node>`: The guarded `dns.publish_records` removes the Routes' answers.
-2. `withdraw-<node>`, `sibling-<node>`: `route.withdraw_site` removes the sites, pools and leaves, then another Route on the Node must still answer.
-3. `release`: The Gateway records `route_withdrawn_at` on the removal and frees the Route Nodes, as the Swamp run's release step does.
+1. `account-<node>`, `identity-<node>`: the account is read for a pool or a leaf to change on the clone's Node.
+2. `dnsread-<i>-<file>`, `dnsunlink-<i>-<file>`, `dns-<i>`: `config.apply` writes each VPN Node's DNS files without the Routes' answers.
+   Its guard is `route.destroy`'s. The read digest passes only as the admitted catalog in the Gateway's, main's Swamp or the canonical bytes, or as the desired one. Swamp's writers write the canonical bytes, and a file already in the desired state is written unchanged.
+3. `caddyread-<node>`, `poolread-<node>-<k>`, `guard-<node>`, `caddyunlink-<node>`, `withdraw-<node>`, `poll-<node>`, `pools-<node>`, `leaf-<node>-<k>`, `leafhome-<node>-<k>`, `sibling-<node>`: the sites, pools and leaves leave the clone's Node, then another Route on the Node must still answer.
+4. `release`: The Gateway records `route_withdrawn_at` on the removal and frees the Route Nodes, as the Swamp run's release step does.
 
-Every Route must be served by the clone's own Node. The removal holds every Node whose files it replaces alone, DNS Nodes included, until `release` frees them. A removal promoted after waiting runs on Swamp. A failed withdrawal fails as `route.withdrawal_failed` at `Withdraw the Route` before `remove` runs. A retry of a removal that already withdrew its Routes runs `remove` alone.
+Every Route must be served by the clone's own Node. The removal holds every Node whose files it replaces alone, DNS Nodes included, until `release` frees them. A removal promoted after waiting runs on Swamp. Only a serving Node with an active `app-dev` role and DNS Nodes with an active `vpn` role run here. A retry of a removal that already withdrew its Routes runs `remove` alone.
+
+A failed withdrawal step, any of the steps above but `release`, fails as `route.withdrawal_failed` at `Withdraw the Route` before `remove` runs. Its `withdrawal_error_code` is main's code for the same work (`RouteWithdrawalSteps::mainCode`): `dns.check_failed`, `dns.restart_failed` or `dns.write_failed` for the DNS files, `route.pool_failed` for the pools, `route.withdraw_unverified` for the Caddy read-back, `caddy.publish_busy`, `route.publish_lock_invalid` or `route.publish_lock_failed` for the publication lock, and `route.withdraw_failed` for the other site steps. The journal keeps the primitive's code, and a guard conflict stays `owned_revision_conflict`. Any failed `pools-<node>` runs `caddyback`, which restores the Caddyfile captured at admission, as on main.
+
+An Operation bound before this release never sends its `dns-<node>` or `withdraw-<node>` step again. While such a step is pending or sent, the engine fails it first, before a receipt, deadline or retry can settle or resend it. It ends `route.withdrawal_failed`, `remove` never unlocks, and the Route stays, so the destroy runs again on the composed steps. A step that already ended keeps its outcome, and a published `remove` decides the Operation as on main.
 
 The Gateway binds the `remove` step and takes the Instance's Operation lock in the same transaction, before publishing the start. The executor takes the same target lock it uses for sleep and wake, force-stops and removes the saved clone, and discards both engines' freeze artifacts. The existing removal projection deletes the records only after the Node confirms the removal.
 
@@ -224,7 +243,25 @@ A terminal receipt, including the original result in a nonce replay, must match 
 
 ### process.start and process.stop
 
-The engine runs a start or stop of a host systemd unit or a host Docker container, of a Node Process or an app-dev Instance Process, on a non-production Node only. One step, `converge`, sends `process.ensure_state` with the desired state and the boot policy Swamp's `Set boot policy` applies: enabled at boot only for a running Process that is not on demand. The executor's [process family](/reference/executor#the-process-family) converges and reads the state back.
+The engine runs a start or stop of a host systemd unit or a host Docker container, of a Node Process or an app-dev Instance Process, on a non-production Node only. One step, `converge`, carries the desired state and the boot policy Swamp's `Set boot policy` applies: enabled at boot only for a running Process that is not on demand.
+
+A unit's step composes the catalogue primitive `systemd.unit.ensure` in its strict form: the Gateway sends the unit name, `enabled`, the state, a 20 s `budget_ms`, which parity strict mode applies to each `systemctl` call as the base's `timeout 20` did, and `strict: true`, and a stop also `final_stop: true`, Swamp's plain `Stop the unit`. Strict keeps the process family's unit rules: a loaded unit, exact states and a code per phase. The Node must report the action and every feature in `ProcessControlEngineFlow::UnitFeatures` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone, such as agent 0.42.0, takes the Swamp branch).
+
+A container's step composes `docker.container.ensure` in its [parity form](/reference/executor#the-docker-family): the Gateway sends `parity: true`, the container name, the state, the image from the Process record and `timeout_seconds: 20`, the limit of each Docker request as the base's `timeout 20` on each `docker` command. Parity keeps the process family's container rules: one read, the change only when the status differs, and a read-back of the status and the image, with a code per phase. The Node must report the action and every feature in `ProcessControlEngineFlow::ContainerFeatures` (`docker.container.parity`; an executor with the docker family alone, such as agent 0.43.0, takes the Swamp branch).
+
+The primitive's code stays on the engine step. The public failure reads as a base run's: its detail names `process.ensure_state` and the process family's code for the phase, such as `process.ensure_state process.apply_failed` for `unit.apply_failed` or `docker.api_failed`. `ProcessControlEngineFlow::BaseCodes` holds the map:
+
+| Primitive code | Public code |
+| --- | --- |
+| `host.input_invalid`, `docker.input_invalid` | `process.input_invalid` |
+| `unit.missing` | `process.unit_missing` |
+| `docker.container_missing` | `process.container_missing` |
+| `unit.apply_failed`, `docker.api_failed` | `process.apply_failed` |
+| `unit.stop_failed` | `process.unit_stop_failed` |
+| `unit.read_failed`, `docker.readback_failed` | `process.read_failed` |
+| `unit.state_mismatch`, `docker.readback_mismatch`, `docker.image_mismatch` | `process.state_mismatch` |
+
+A step bound with `process.ensure_state` before a release keeps that action's input until it ends; a new admission binds only `systemd.unit.ensure` or `docker.container.ensure`.
 
 Eligibility comes from the Process and its placement, for both verbs, so one Process never splits its lifecycle across engines. These throw `EngineUnsupported` and run their whole Swamp workflow:
 
@@ -245,7 +282,7 @@ A collector of the AI router checks the lock before it writes or calls its Node 
 
 No budget fails a sent step and no expiry ends the Operation. A lost receipt is resent under the same step ID with a fresh nonce, and the Node's journal answers the stored result. The Process stays fenced until a terminal receipt. The step settles only on an `applied` receipt from its own Node, action and target.
 
-The end goes through `ProcessControlProjection`, so the success rows and result (`ready`, `state`) are the ones a Swamp run records. A failure records `operation.native_failed` with the Swamp step its phase stands for. That is the change (`Start the Process`, `Stop the container` …), `Stop the unit`, the check (`Check the unit`, `Check the container`) or the assert (`Verify the state`). A cancel waits for a published order's receipt, then records no error code, as a cancelled Swamp run does.
+The end goes through `ProcessControlProjection`, so the success rows and result (`ready`, `state`) are the ones a Swamp run records. A failure records `operation.native_failed` with the Swamp step its phase stands for. That is the change (`unit.missing`, `unit.apply_failed`, `docker.container_missing`, `docker.api_failed` …: `Start the Process`, `Stop the container` …), `Stop the unit` (`unit.stop_failed`), the check (`Check the unit`, `Check the container`) or the assert (`Verify the state`). A cancel waits for a published order's receipt, then records no error code, as a cancelled Swamp run does.
 
 ### process.restart
 
@@ -259,7 +296,9 @@ The end records through `ProcessControlProjection`, as a Swamp restart's does: `
 
 ### schedule.enable
 
-The engine enables a retained host Node timer (`trigger: node`). One step, `timer`, sends `schedule.ensure_timer` for the Schedule's own `orbit-schedule-<uuid>.timer`; the end goes through `ScheduleControlProjection` (`ready: true`).
+The engine enables a retained host Node timer (`trigger: node`). One step, `timer`, sends `systemd.unit.ensure` with `strict` and `report` for the Schedule's own `orbit-schedule-<uuid>.timer`, which the Gateway names, and settles only on its reported read-back (`StepSpec::success` `output`). A failed `unit.read_failed` records `check_timer`, `unit.state_mismatch` `Check the timer`, and any other code `timer`; the public detail names `schedule.ensure_timer` and the process family's code, such as `schedule.ensure_timer schedule.timer_missing` for `unit.missing`.
+
+A step bound with `schedule.ensure_timer` before a release keeps that action's input and its `output` success rule until it ends. The Node must report the action and every feature in `ScheduleEnableEngineFlow::Features` (`systemd.unit.strict` and `systemd.unit.strict_parity`; an executor with strict mode alone takes the whole Swamp path). Production stays on Swamp by placement: the Schedule's Node must be an app-dev Node placed in development, and an Instance's timer needs an Instance placed on app-dev, whatever the intent carries; the end goes through `ScheduleControlProjection` (`ready: true`).
 
 The kind is receipt-bound like a Process start. The run holds the Schedule's own lock (`schedule:<uuid>`), so the owner's other Schedules stay free. Its step settles only on an `output` receipt whose read-back shows the timer enabled and active with an answered next elapse (`EngineEvidence`); other output fails it as `engine.receipt_invalid`.
 

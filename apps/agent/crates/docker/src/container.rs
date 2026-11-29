@@ -39,6 +39,54 @@ struct EnsureInput {
     timeout_seconds: u64,
 }
 
+/// A `parity` order (feature `docker.container.parity`): it has no field for a removal, a stop wait or `force`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParityInput {
+    parity: bool,
+    #[serde(default)]
+    socket: Option<String>,
+    name: String,
+    state: Converge,
+    /// The image the read-back requires as `Config.Image`.
+    #[serde(default)]
+    image: Option<String>,
+    /// Each request's own limit.
+    timeout_seconds: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Converge {
+    Running,
+    Stopped,
+}
+
+/// The fields a parity read takes from a container's inspect; it skips every other field, however large.
+#[derive(Debug, Deserialize)]
+struct Inspected {
+    #[serde(rename = "Id")]
+    id: String,
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "State")]
+    state: InspectedState,
+    #[serde(rename = "Config", default)]
+    config: InspectedConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct InspectedState {
+    #[serde(rename = "Status")]
+    status: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct InspectedConfig {
+    #[serde(rename = "Image", default)]
+    image: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestartInput {
@@ -99,8 +147,12 @@ pub struct Restart {
 /// Docker deletes when it stops; `docker.container_running` for a running container to remove without `force`;
 /// `docker.container_state_unsupported` for a container neither running nor exited; `docker.api_failed` for a request
 /// Docker refuses or answers unexpectedly; `docker.timeout` past the budget; `docker.readback_mismatch` when the container
-/// does not read back as ordered.
+/// does not read back as ordered. An order with a `parity` field, whatever its value, is a parity order: see
+/// [`ensure_parity`].
 pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
+    if input.get("parity").is_some() {
+        return ensure_parity(input);
+    }
     let input: EnsureInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     check(input.socket.as_deref(), &input.name, input.timeout_seconds, input.stop_seconds)?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
@@ -149,6 +201,63 @@ pub fn container_ensure(input: &Value) -> Result<u32, Failure> {
         Some(after) if after.id == container.id && after.status == want => Ok(changes),
         other => Err(Failure::new("docker.readback_mismatch", format!("{} reads {other:?}, not {want}", input.name))),
     }
+}
+
+/// `parity`: the container branch of `process.ensure_state`, for its start and stop. One read, the start or stop only when
+/// the status is not `running` or `exited` as ordered, whatever it is, and one read-back of the status and, with `image`,
+/// of `Config.Image`. Each request has `timeout_seconds` of its own, as each `docker` command of that branch had
+/// `timeout 20`, and the stop sends no `t`, so Docker waits the container's own stop timeout, as `docker container stop`.
+///
+/// # Errors
+///
+/// Each code names one phase: `docker.input_invalid` for the input, which needs `parity: true`, refuses a field the parity
+/// input lacks (`stop_seconds`, `force`) by its presence, whatever its value, and refuses an explicit `null` for any field; `docker.container_missing` for any failure of the
+/// first read, `docker.api_failed` for any failure of the start or stop, `docker.readback_failed` for any failure of the
+/// read-back, then `docker.readback_mismatch` for another status and `docker.image_mismatch` for another image. As the base,
+/// it stops a container that Docker deletes when it stops, and its read-back then fails `docker.readback_failed`.
+fn ensure_parity(input: &Value) -> Result<u32, Failure> {
+    // A `null` is a present field, not an omitted one.
+    if input.as_object().is_some_and(|fields| fields.values().any(Value::is_null)) {
+        return Err(invalid("an explicit null"));
+    }
+    let input: ParityInput = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
+    if !input.parity {
+        return Err(invalid("parity must be true"));
+    }
+    let want = match input.state {
+        Converge::Running => "running",
+        Converge::Stopped => "exited",
+    };
+    if input.image.as_deref().is_some_and(|image| image.is_empty() || image.len() > 512 || image.chars().any(|c| c.is_whitespace() || c.is_control())) {
+        return Err(invalid("image"));
+    }
+    target(input.socket.as_deref(), &input.name, input.timeout_seconds)?;
+    // A new deadline for each request.
+    let docker = || system(input.socket.as_deref(), input.timeout_seconds);
+    let phase = |code: &'static str| move |failure: Failure| Failure::new(code, failure.detail);
+    let container = inspect(&docker(), &input.name)
+        .map_err(phase("docker.container_missing"))?
+        .ok_or_else(|| Failure::new("docker.container_missing", format!("{} is missing", input.name)))?;
+    let mut changes = 0;
+    if container.state.status != want {
+        let verb = if input.state == Converge::Running { "start" } else { "stop" };
+        let url = format!("/containers/{}/{verb}", container.id);
+        // `docker container start` and `stop` exit 0 on a 304 too, and the base counted every command that exited 0.
+        match docker().request("POST", &url).map_err(phase(API_FAILED))? {
+            Answer { status: 204 | 304, .. } => changes = 1,
+            other => return Err(Failure::new(API_FAILED, unexpected(&url, &other).detail)),
+        }
+    }
+    let after = inspect(&docker(), &input.name)
+        .map_err(phase("docker.readback_failed"))?
+        .ok_or_else(|| Failure::new("docker.readback_failed", format!("{} is missing", input.name)))?;
+    if after.state.status != want {
+        return Err(Failure::new("docker.readback_mismatch", format!("{}: State.Status={}, not {want}", input.name, after.state.status)));
+    }
+    if let Some(image) = input.image.as_deref().filter(|image| after.config.image != *image) {
+        return Err(Failure::new("docker.image_mismatch", format!("{}: Config.Image={}, not {image}", input.name, after.config.image)));
+    }
+    Ok(changes)
 }
 
 /// Restarts one container at most once per order and answers its new run.
@@ -229,6 +338,15 @@ fn invalid(detail: &str) -> Failure {
 }
 
 fn check(socket: Option<&str>, name: &str, timeout: u64, stop: Option<u64>) -> Result<(), Failure> {
+    target(socket, name, timeout)?;
+    if stop.unwrap_or(10) >= timeout {
+        return Err(invalid("stop_seconds must be under timeout_seconds"));
+    }
+    Ok(())
+}
+
+/// The socket, the container name and the budget of an order.
+fn target(socket: Option<&str>, name: &str, timeout: u64) -> Result<(), Failure> {
     if let Some(socket) = socket {
         if !socket.starts_with('/') || socket.split('/').any(|part| part == "..") {
             return Err(invalid("socket"));
@@ -239,9 +357,6 @@ fn check(socket: Option<&str>, name: &str, timeout: u64, stop: Option<u64>) -> R
     }
     if timeout == 0 || timeout > MAX_SECONDS {
         return Err(invalid("timeout_seconds"));
-    }
-    if stop.unwrap_or(10) >= timeout {
-        return Err(invalid("stop_seconds must be under timeout_seconds"));
     }
     Ok(())
 }
@@ -271,6 +386,21 @@ fn read(docker: &NodeSystem, name: &str) -> Result<Option<Found>, Failure> {
         }
         _ => Err(Failure::new(API_FAILED, format!("{url}: no Id, State or HostConfig.AutoRemove"))),
     }
+}
+
+/// A parity read: the container of exactly that name, or `None` for a 404. It reads only the fields of [`Inspected`], so an
+/// inspect of any size is read, as `docker container inspect` reads it. An answer for another name is refused.
+fn inspect(docker: &NodeSystem, name: &str) -> Result<Option<Inspected>, Failure> {
+    let url = format!("/containers/{name}/json");
+    let found = match docker.read_fields::<Inspected>(&url)? {
+        (200, Some(found)) => found,
+        (404, _) => return Ok(None),
+        (status, _) => return Err(Failure::new(API_FAILED, format!("{url}: HTTP {status}"))),
+    };
+    if found.name != format!("/{name}") || found.id.is_empty() {
+        return Err(Failure::new(API_FAILED, format!("{url}: an answer for {:?} with Id {:?}", found.name, found.id)));
+    }
+    Ok(Some(found))
 }
 
 fn unexpected(url: &str, answer: &Answer) -> Failure {

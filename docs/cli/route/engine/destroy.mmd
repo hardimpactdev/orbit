@@ -1,6 +1,6 @@
 sequenceDiagram
   %% route.destroy on the Gateway engine: the steps of route/destroy.mmd (workflow operation-route-removal) composed in the Gateway from host primitives (`file.read`, `config.apply`, `http.probe`). Built for ADR 0271 (RouteDestroyEngineFlow, Routes rewrite PR C).
-  %% Every path, lock, owner, validator and unit arrives in the order; the Gateway renders each whole file. instance/container/destroy-engine.mmd still withdraws its Routes with `dns.publish_records` and `route.withdraw_site` until its own rewrite.
+  %% Every path, lock, owner, validator and unit arrives in the order; the Gateway renders each whole file. instance/container/destroy-engine.mmd withdraws a clone's Routes with the same steps (RouteWithdrawalSteps), without the grace.
   %% status: built
   %% command: route:destroy
   %% kind: route.destroy

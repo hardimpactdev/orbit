@@ -29,6 +29,9 @@ struct RefInput {
     commit: Option<String>,
     /// The object the ref must name before the change, `null` for a ref that must not exist yet. Required.
     expect: Option<String>,
+    /// The instance and user Git runs as, instead of the Node.
+    #[serde(default, deserialize_with = "crate::given")]
+    at: Option<crate::At>,
 }
 
 /// What a ref ensure answers: the object the ref names afterwards (`None` when absent) and the changes made.
@@ -64,6 +67,7 @@ pub fn ref_ensure(system: &NodeSystem, input: &Value) -> Result<RefEnsured, Fail
         (State::Absent, None) => None,
         (State::Absent, Some(_)) => return Err(invalid("absent takes no commit")),
     };
+    let system = &system.targeted(input.at.as_ref(), None)?;
     require_repository(system, CODE, &repository, crate::Kind::Repository)?;
     let current = resolve(system, CODE, &repository, reference)?;
     if current.as_deref() == desired {

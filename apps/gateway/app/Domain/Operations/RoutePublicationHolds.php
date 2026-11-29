@@ -9,6 +9,7 @@ use App\Actions\Operations\ExpireOperationAction;
 use App\Domain\Instances\ClonePublication;
 use App\Domain\Instances\InstanceDestroyKind;
 use App\Domain\Routes\NativeRouteCreatePlan;
+use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AppDev\DevelopmentSite;
 use App\Infrastructure\AppDev\DevelopmentSiteRepository;
@@ -20,6 +21,7 @@ use App\Models\Operation;
 use App\Models\Route;
 use App\Support\ValidatedData;
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Support\Facades\DB;
@@ -140,7 +142,30 @@ final class RoutePublicationHolds
     /** Whether the terminal state of the kind has holds to free. */
     public static function tracks(string $kind): bool
     {
-        return self::applies($kind) || self::holdsPerStep($kind) || in_array($kind, self::RunKinds, true);
+        return in_array($kind, self::trackedKinds(), true);
+    }
+
+    /**
+     * Every kind `tracks` names, for a query that filters by kind in SQL.
+     *
+     * @return list<string>
+     */
+    public static function trackedKinds(): array
+    {
+        return [...self::Kinds, ...self::StepKinds, ...self::RunKinds];
+    }
+
+    /**
+     * Narrows an Operation query in SQL to rows that may still keep their Nodes once terminal (`keepsNodes`): a timed-out run that
+     * still holds its target lock, or one that ended in the last `UnconfirmedMinutes`. The caller applies `keepsNodes` to the rows.
+     *
+     * @param  Builder<Operation>  $query
+     * @return Builder<Operation>
+     */
+    public static function mayKeepNodes(Builder $query): Builder
+    {
+        return $query->where('status', OperationStatus::Failed->value)->where('error_code', 'operation.timed_out')
+            ->where(static fn (Builder $kept) => $kept->whereNotNull('lock_key')->orWhere('finished_at', '>', now()->subMinutes(self::UnconfirmedMinutes)));
     }
 
     /**
@@ -181,7 +206,8 @@ final class RoutePublicationHolds
 
     /**
      * The Nodes that serve the sites of the write: every `publications` entry of its Route mutations with `serves_routes`.
-     * The entries sit at another path in each kind, so the input is walked. A create also holds every Node of its plan.
+     * The entries sit at another path in each kind, so the input is walked. A create also holds every Node of its plan, and an
+     * update every Node of the plan it runs: its own, or after a committed cutover the cutover owner's.
      *
      * @return list<int>
      */
@@ -194,12 +220,31 @@ final class RoutePublicationHolds
         if (self::releasesAfterWithdraw($operation->kind) && ($operation->input['route_withdrawn'] ?? false) === true) {
             return [];
         }
+        // An update that resumes a committed cutover runs the cutover owner's plan alone (RouteUpdateEngineFlow::cutoverOwner): it
+        // holds the owner's Nodes, as RouteWriteNodes::written fences them; before the cutover it holds its own.
+        $owner = $operation->kind === RouteUpdateEngineFlow::Kind ? RouteUpdateEngineFlow::cutoverOwner($operation) : null;
+        if ($owner !== null) {
+            return self::nodes($owner);
+        }
         $nodes = [];
         self::collect($operation->input, $nodes);
         // route.create's engine flow reads and writes on every Node of its plan, a VPN Node with DNS work alone included: all of them are held.
         if ($operation->kind === 'route.create' && is_array($operation->input['route_create'] ?? null)) {
             $plan = $operation->input['route_create'];
             foreach ([...(array) ($plan['site_nodes'] ?? []), ...array_column((array) ($plan['leaves'] ?? []), 'node_id'), ...array_column((array) ($plan['dns'] ?? []), 'node_id')] as $node) {
+                if (is_int($node)) {
+                    $nodes[] = $node;
+                }
+            }
+        }
+        // route.update's engine flow reads and writes on every Node of its plan: each phase's site Nodes, the leaf, VPN and retired Nodes.
+        $update = $operation->kind === 'route.update' && is_array($operation->input['route_update'] ?? null) ? $operation->input['route_update'] : [];
+        if (is_array($update['plan'] ?? null)) {
+            $plan = $update['plan'];
+            $phase = static fn (string $name): array => is_array($plan[$name] ?? null) ? (array) ($plan[$name]['site_nodes'] ?? []) : [];
+            foreach ([...$phase('publish'), ...$phase('retire'), ...(array) ($plan['retire_nodes'] ?? []),
+                ...array_column((array) ($plan['leaves'] ?? []), 'node_id'), ...array_column((array) ($plan['dns'] ?? []), 'node_id'),
+                ...array_column((array) ($plan['cleanup'] ?? []), 'node_id')] as $node) {
                 if (is_int($node)) {
                     $nodes[] = $node;
                 }

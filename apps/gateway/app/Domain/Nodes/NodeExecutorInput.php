@@ -33,7 +33,7 @@ final readonly class NodeExecutorInput
      * primitives (files, dotenv and JSON keys, access lists, trust, units, configuration sets, HTTP probes, the host name) that the Route flows compose
      * (ADR 0271, Actions that predate the rule), so it goes where Route steps run: app-dev and vpn. `incus` holds the Incus primitives (instances, network
      * ACLs, instance devices, storage volumes) and goes where Incus holds the instances: app-dev.
-     * `git` holds the Git primitives (one ref fetched, one work tree's branch, one ref compared and set, one work tree read) that
+     * `git` holds the Git primitives (one ref fetched, one work tree's branch, one ref compared and set, one work tree read, one bundle written, one commit graph read) that
      * replace the Instance checkout and task sync actions, which run on app-dev only. `docker` holds the Docker primitives (one container) and goes where Processes run as host
      * Docker containers: app-dev.
      *

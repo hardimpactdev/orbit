@@ -265,49 +265,78 @@ it('sends Caddy access as one posix.acl.ensure order per row and path, each with
         ]);
 });
 
-it('checks each tree order on the Gateway after the Node\'s last access order, and no passage order', function (): void {
+it('checks each kind\'s tree orders on the Gateway after its last order, every tree order again after the last, and no passage order', function (): void {
     $steps = array_values(array_filter(app(RouteEngineFlow::class)->steps(routeOperation(routePlan(['acl' => routeAccess()]))),
         static fn ($step): bool => str_starts_with($step->name, 'site-3-acl')));
     $chain = array_map(static fn ($step): array => [$step->name, $step->node, $step->action, $step->after], $steps);
 
-    expect(array_column($chain, 0))->toBe(['site-3-acl-0', 'site-3-acl-1', 'site-3-acl-2', 'site-3-acl-3', 'site-3-acl-4', 'site-3-acl-5', 'site-3-acl-6',
-        'site-3-acl-7', 'site-3-acl-8', 'site-3-acl-9', 'site-3-acl-10', 'site-3-acl-11',
-        'site-3-aclcheck-0', 'site-3-aclcheck-1', 'site-3-aclcheck-8', 'site-3-aclcheck-9', 'site-3-aclcheck-10', 'site-3-aclcheck-11'])
-        ->and($chain[12])->toBe(['site-3-aclcheck-0', 0, 'acl.check', ['site-3-acl-11']])
-        ->and($chain[13][3])->toBe(['site-3-aclcheck-0'])
-        ->and(RouteEngineFlow::chartStep('site-3-aclcheck-0'))->toBe('Install cert, publish site-3');
+    expect(array_column($chain, 0))->toBe(['site-3-acl-0', 'site-3-aclcheck-0', 'site-3-acl-1', 'site-3-aclcheck-1',
+        'site-3-acl-2', 'site-3-acl-3', 'site-3-acl-4', 'site-3-acl-5', 'site-3-acl-6', 'site-3-acl-7',
+        'site-3-acl-8', 'site-3-acl-9', 'site-3-aclcheck-8', 'site-3-aclcheck-9',
+        'site-3-acl-10', 'site-3-acl-11', 'site-3-aclcheck-10', 'site-3-aclcheck-11', 'site-3-aclcheck-all'])
+        ->and($chain[1])->toBe(['site-3-aclcheck-0', 0, 'acl.check', ['site-3-acl-0']])
+        ->and($chain[12])->toBe(['site-3-aclcheck-8', 0, 'acl.check', ['site-3-acl-9']])
+        ->and($chain[18])->toBe(['site-3-aclcheck-all', 0, 'acl.check', ['site-3-aclcheck-11']])
+        ->and(RouteEngineFlow::chartStep('site-3-aclcheck-all'))->toBe('Install cert, publish site-3');
 });
 
-it('refuses at any tree order only after every deny and grant has run, with main\'s code at the same step', function (int $index): void {
-    $operation = routeOperation(routePlan(['acl' => routeAccess()]));
-    $flow = app(RouteEngineFlow::class);
+/**
+ * The steps that ran before `$check` refused (its transitive `after`), and the steps that wait on it.
+ *
+ * @return array{list<string>, list<string>}
+ */
+function routeAroundCheck(string $check): array
+{
     $steps = [];
-    foreach ($flow->steps($operation) as $step) {
+    foreach (app(RouteEngineFlow::class)->steps(routeOperation(routePlan(['acl' => routeAccess()]))) as $step) {
         $steps[$step->name] = $step;
     }
-    // Every step that runs before the refusing check: the transitive `after` of `site-3-aclcheck-<index>`.
-    $before = [];
-    $walk = static function (string $name) use (&$walk, &$before, $steps): void {
+    $before = static function (string $name) use (&$before, $steps): array {
+        $all = [];
         foreach ($steps[$name]->after as $after) {
-            if (! isset($before[$after])) {
-                $before[$after] = true;
-                $walk($after);
-            }
+            $all = [...$all, $after, ...$before($after)];
         }
-    };
-    $walk("site-3-aclcheck-{$index}");
-    $orders = array_filter(array_keys($steps), static fn (string $name): bool => preg_match('/\Asite-3-acl-\d+\z/', $name) === 1);
 
-    try {
-        $flow->local($operation, "site-3-aclcheck-{$index}", routeRun(["site-3-acl-{$index}" => aclAnswer(['skipped_hard_links' => 1, 'changes' => 10])]));
-        test()->fail('The check passed.');
-    } catch (EngineStepRefusal $refusal) {
-        // The deny (acl-0, acl-1) never stays without the grants of every served root (acl-8 … acl-11): all ran before the refusal,
-        // and nothing after the checks (APP_URL, links, pools, the Caddyfile) has run.
-        expect(array_diff($orders, array_keys($before)))->toBe([])
-            ->and(array_filter(array_keys($before), static fn (string $name): bool => preg_match('/\Asite-3-(url|link|pools|caddy|cert)/', $name) === 1))->toBe([])
-            ->and($refusal->errorCode)->toBe('route.publish_failed')
-            ->and(RouteEngineFlow::chartStep("site-3-aclcheck-{$index}"))->toBe('Install cert, publish site-3');
+        return array_values(array_unique($all));
+    };
+
+    return [$before($check), array_values(array_filter(array_keys($steps), static fn (string $name): bool => in_array($check, $before($name), true)))];
+}
+
+it('leaves main\'s access after a refusal on a skip main\'s command fails on: its kind and every kind before, none after', function (int $index, int $kinds): void {
+    // Main's commands, one per kind (RouteWebRootCommands::access): its orders here. Main stops after the command that fails.
+    $commands = [[0], [1], [2, 3, 4, 5, 6, 7], [8, 9], [10, 11]];
+    [$before, $later] = routeAroundCheck("site-3-aclcheck-{$index}");
+    $ran = array_values(array_filter($before, static fn (string $name): bool => preg_match('/\Asite-3-acl-\d+\z/', $name) === 1));
+    $main = array_map(static fn (int $order): string => "site-3-acl-{$order}", array_merge(...array_slice($commands, 0, $kinds)));
+    $flow = app(RouteEngineFlow::class);
+    $operation = routeOperation(routePlan(['acl' => routeAccess()]));
+
+    expect($ran)->toEqualCanonicalizing($main)
+        // Every later access order, and nothing past the access (APP_URL, links, pools, the Caddyfile), runs only after this check.
+        ->and(array_diff(array_map(static fn (int $order): string => "site-3-acl-{$order}", array_merge(...array_slice($commands, $kinds))), $later))->toBe([])
+        ->and(array_filter($before, static fn (string $name): bool => preg_match('/\Asite-3-(url|link|pools|caddy|cert)/', $name) === 1))->toBe([]);
+    foreach (array_keys(RouteHostSteps::MainFails) as $count) {
+        expect(fn () => $flow->local($operation, "site-3-aclcheck-{$index}", routeRun(["site-3-acl-{$index}" => aclAnswer([$count => 1])])))
+            ->toThrow(EngineStepRefusal::class, $count);
+    }
+    // What main changes and goes past refuses only at the last check.
+    expect($flow->local($operation, "site-3-aclcheck-{$index}", routeRun(["site-3-acl-{$index}" => aclAnswer(['skipped_hard_links' => 1, 'skipped_mounts' => 1])])))
+        ->toBe("site-3-acl-{$index} left out nothing main changes");
+})->with(['the deny defaults' => [0, 1], 'the deny' => [1, 2], 'the grant defaults' => [8, 4], 'the storage grant defaults' => [9, 4],
+    'the grant' => [10, 5], 'the storage grant' => [11, 5]]);
+
+it('leaves main\'s access after a refusal on a skip main\'s command changes and goes past: every access order ran', function (int $index): void {
+    [$before] = routeAroundCheck('site-3-aclcheck-all');
+    $orders = array_map(static fn (int $order): string => "site-3-acl-{$order}", range(0, 11));
+
+    expect(array_diff($orders, $before))->toBe([])
+        ->and(array_filter($before, static fn (string $name): bool => preg_match('/\Asite-3-(url|link|pools|caddy|cert)/', $name) === 1))->toBe([]);
+    foreach (array_keys(RouteHostSteps::MainChanges) as $count) {
+        expect(fn () => app(RouteEngineFlow::class)->local(routeOperation(routePlan(['acl' => routeAccess()])), 'site-3-aclcheck-all',
+            routeRun([...array_fill_keys(array_map(static fn (int $order): string => "site-3-acl-{$order}", [0, 1, 8, 9, 10, 11]), aclAnswer()),
+                "site-3-acl-{$index}" => aclAnswer([$count => 1])])))
+            ->toThrow(EngineStepRefusal::class, "site-3-acl-{$index}: the tree left out paths main changes: {$count}=1");
     }
 })->with(['the deny defaults' => 0, 'the deny' => 1, 'the grant defaults' => 8, 'the storage grant defaults' => 9, 'the grant' => 10, 'the storage grant' => 11]);
 
@@ -318,13 +347,13 @@ function aclAnswer(array $counts = [], array $named = []): string
         'skipped_foreign_owner' => 0, 'skipped_inaccessible' => 0, 'skipped_unreachable' => 0, 'skipped' => $named], ...$counts], JSON_THROW_ON_ERROR);
 }
 
-it('refuses the Route with main\'s code when a tree order left out a path main\'s command treats', function (string $count, string $reason): void {
+it('refuses the Route with main\'s code when a tree order left out a path main\'s command treats', function (string $count, string $reason, string $check): void {
     $operation = routeOperation(routePlan(['acl' => routeAccess()]));
-    $run = routeRun(['site-3-acl-1' => aclAnswer([$count => 2, 'skipped_links' => 1], [['path' => '/home/orbit/apps/shop/node_modules/.bin/x', 'reason' => 'link'],
+    $run = routeRun([...array_fill_keys(['site-3-acl-0', 'site-3-acl-8', 'site-3-acl-9', 'site-3-acl-10', 'site-3-acl-11'], aclAnswer()), 'site-3-acl-1' => aclAnswer([$count => 2, 'skipped_links' => 1], [['path' => '/home/orbit/apps/shop/node_modules/.bin/x', 'reason' => 'link'],
         ['path' => '/home/orbit/apps/shop/vendor/x', 'reason' => $reason]])]);
 
     try {
-        app(RouteEngineFlow::class)->local($operation, 'site-3-aclcheck-1', $run);
+        app(RouteEngineFlow::class)->local($operation, $check, $run);
         test()->fail('The check passed.');
     } catch (EngineStepRefusal $refusal) {
         expect($refusal->errorCode)->toBe('route.publish_failed')
@@ -334,15 +363,15 @@ it('refuses the Route with main\'s code when a tree order left out a path main\'
     }
 })->with([
     // setfacl -R -P changes a file with more than one name.
-    'a hard link' => ['skipped_hard_links', 'hard_link'],
+    'a hard link' => ['skipped_hard_links', 'hard_link', 'site-3-aclcheck-all'],
     // setfacl -R and find cross into another mount.
-    'another mount' => ['skipped_mounts', 'mount'],
+    'another mount' => ['skipped_mounts', 'mount', 'site-3-aclcheck-all'],
     // setfacl as the account fails on a path of another owner.
-    'a foreign owner' => ['skipped_foreign_owner', 'foreign_owner'],
+    'a foreign owner' => ['skipped_foreign_owner', 'foreign_owner', 'site-3-aclcheck-1'],
     // find and setfacl as the account fail on a folder they cannot read and search.
-    'an inaccessible folder' => ['skipped_inaccessible', 'inaccessible'],
+    'an inaccessible folder' => ['skipped_inaccessible', 'inaccessible', 'site-3-aclcheck-1'],
     // ... and on a root the account cannot reach.
-    'an unreachable root' => ['skipped_unreachable', 'unreachable'],
+    'an unreachable root' => ['skipped_unreachable', 'unreachable', 'site-3-aclcheck-1'],
 ]);
 
 it('accepts a tree order that left out only what main\'s command never changes', function (array $counts): void {
@@ -375,18 +404,6 @@ it('leaves a Route that needs a part the engine does not run to Swamp', function
     'awake markers' => ['awake', ['node_id' => 3]],
     'an access command of another shape' => ['acl', ['node_id' => 3, 'argv' => ['/usr/bin/chmod', '777', '/home/orbit']]],
 ]);
-
-it('sends route.update\'s Node typed access kinds that rebuild the admitted commands, and its content as blobs', function (): void {
-    $input = app(RouteEngineFlow::class)->siteInput(routePlan(['acl' => routeAccess(), 'links' => []]), 3, static fn (): string => routeRun()->output('sign-0') ?? '');
-
-    expect($input['account'])->toBe('orbit')
-        ->and(array_column($input['acl'], 'kind'))->toBe(['deny_defaults', 'deny', 'passage', 'grant_defaults', 'grant'])
-        ->and($input['acl'][2])->toMatchArray(['user' => null])
-        ->and($input['acl'][4]['optional_paths'])->toBe(['/home/orbit/apps/shop/storage/app/public'])
-        ->and($input['url_lines'])->toBe([['path' => '/home/orbit/apps/shop/.env', 'url' => 'https://shop.orbit', 'owner' => 'orbit']])
-        ->and($input['leaves'])->toBe([['scope' => 'app-instance-7', 'version' => '0123456789abcdef',
-            'certificate' => ['blob' => ['content' => "-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----\n"]]]]);
-});
 
 it('puts step content into the Node\'s content keys and leaves only its hash in the order', function (): void {
     $bus = new class implements MachineBus
@@ -644,3 +661,17 @@ it('joins an account\'s home into one spelling', function (string $user, string 
 it('passes the check when every account resolves', function (): void {
     expect(app(RouteEngineFlow::class)->local(routeOperation(routePlan()), 'site-3-accounts', routeRun()))->toBe('accounts resolved on node 3');
 });
+
+it('leaves no more access than main\'s break_when after one failed or cancelled access order: no later order runs', function (int $order): void {
+    // Main's commands, one per kind; a failed one stops the run with its own changes partly made, a cancel between two commands.
+    $commands = [[0], [1], [2, 3, 4, 5, 6, 7], [8, 9], [10, 11]];
+    $kind = array_key_first(array_filter($commands, static fn (array $orders): bool => in_array($order, $orders, true)));
+    [$before, $later] = routeAroundCheck("site-3-acl-{$order}");
+    $ran = array_values(array_filter($before, static fn (string $name): bool => preg_match('/\Asite-3-acl-\d+\z/', $name) === 1));
+    // The failed order puts back each path it changed (acl.ensure_failed), so what stays is what ran before it: all of it inside
+    // main's commands up to the one that failed, and nothing after it runs.
+    $main = array_map(static fn (int $index): string => "site-3-acl-{$index}", array_merge(...array_slice($commands, 0, $kind + 1)));
+
+    expect(array_diff($ran, $main))->toBe([])
+        ->and(array_values(array_diff(array_map(static fn (int $index): string => "site-3-acl-{$index}", ($order < 11 ? range($order + 1, 11) : [])), $later)))->toBe([]);
+})->with(['the deny defaults' => 0, 'the deny' => 1, 'a passage' => 4, 'the grant defaults' => 8, 'the grant' => 10, 'the storage grant' => 11]);

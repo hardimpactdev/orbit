@@ -191,14 +191,19 @@ final readonly class RouteHostSteps
         'grant' => ['r-X', false, 'tree', 'keep', true]];
 
     /**
-     * Skips of a tree order that main's command would have treated, so the Route refuses on them (RouteHostSteps::refusal):
-     * `setfacl -R -P` changes files with more than one name and paths on another mount, and `setfacl` or `find` run as the
-     * checkout account fails on a path of another owner, a folder it cannot read and search, and a root it cannot reach.
-     * Links are never followed or changed by either, so they are accepted. Special files take the access entry here as with
-     * `setfacl -R -P` (`walk.special_files`); a default order, like `find -type d`, never applies to them.
+     * Skips of a tree order that main's command, run as the checkout account, fails on: a path of another owner, a folder it
+     * cannot read and search, and a root it cannot reach. Main stops after that command, so the Route refuses after the orders of
+     * the same kind (RouteEngineFlow::siteParts).
      */
-    private const array RefusedSkips = ['skipped_hard_links' => 'hard_link', 'skipped_mounts' => 'mount', 'skipped_foreign_owner' => 'foreign_owner',
-        'skipped_inaccessible' => 'inaccessible', 'skipped_unreachable' => 'unreachable'];
+    public const array MainFails = ['skipped_foreign_owner' => 'foreign_owner', 'skipped_inaccessible' => 'inaccessible', 'skipped_unreachable' => 'unreachable'];
+
+    /**
+     * Skips of a tree order that main's `setfacl -R -P` changes and goes past: files with more than one name and paths on another
+     * mount. Main runs every later command, so the Route refuses only after every access order. Links are never followed or
+     * changed by either, so they are accepted. Special files take the access entry here as with `setfacl -R -P`
+     * (`walk.special_files`); a default order, like `find -type d`, never applies to them.
+     */
+    public const array MainChanges = ['skipped_hard_links' => 'hard_link', 'skipped_mounts' => 'mount'];
 
     /**
      * Caddy's access to one Route's files, in RouteWebRootCommands::access's order: one `posix.acl.ensure` order per row and
@@ -227,21 +232,24 @@ final readonly class RouteHostSteps
     }
 
     /**
-     * Why a tree order's answer refuses the Route, or null: any skip main's command would have treated (RefusedSkips).
+     * Why a tree order's answer refuses the Route, or null: any skip of `$reasons` (MainFails or MainChanges), as count key to
+     * reason.
+     *
+     * @param  array<string, string>  $reasons
      */
-    public static function refusal(?string $output): ?string
+    public static function refusal(?string $output, array $reasons): ?string
     {
         $answer = is_string($output) ? json_decode($output, true) : null;
         if (! is_array($answer) || ! is_int($answer['changes'] ?? null)) {
             return 'the order answered no change count';
         }
-        $skipped = array_filter(array_map(static fn (string $key): mixed => $answer[$key] ?? null, array_combine(array_keys(self::RefusedSkips), array_keys(self::RefusedSkips))),
+        $skipped = array_filter(array_map(static fn (string $key): mixed => $answer[$key] ?? null, array_combine(array_keys($reasons), array_keys($reasons))),
             static fn (mixed $count): bool => $count !== 0);
         if ($skipped === []) {
             return null;
         }
         // The named paths of the refused reasons alone: links, which the walk also names, are main's too.
-        $named = array_slice(array_values(array_filter(array_map(static fn (mixed $skip): ?string => is_array($skip) && in_array($skip['reason'] ?? null, self::RefusedSkips, true)
+        $named = array_slice(array_values(array_filter(array_map(static fn (mixed $skip): ?string => is_array($skip) && in_array($skip['reason'] ?? null, $reasons, true)
             && is_string($skip['path'] ?? null) ? $skip['reason'].' '.$skip['path'] : null,
             is_array($answer['skipped'] ?? null) ? $answer['skipped'] : []))), 0, 5);
 

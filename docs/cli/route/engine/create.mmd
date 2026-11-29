@@ -45,8 +45,11 @@ sequenceDiagram
     %%> - passage on each folder above the served roots: access `--x`, the folder alone, `mask: recalculate`, no owner, as root's setfacl -m
     %%> - the grant over each served root: default `r-x`, then access `r-X`, with the deny's options; a path main skips when missing is `optional`
     %%> Each tree order holds one descriptor per changed path until it ends; the executor unit allows 1,048,576 (`LimitNOFILE`), so a checkout with vendor/ and node_modules/ fits
-    Note over EN: Check the tree's skips<br/>Gateway step · aclcheck-k
-    %%> After the Node's last access order and before its next step, one check per tree order, in order: every deny and every grant has run, so a refusal never leaves a served root, a sibling's included, denied without its grant; a skip main's command treats refuses with `route.publish_failed`, main's code for a failed access command: `hard_link` and `mount` (setfacl -R -P changes them), `foreign_owner`, `inaccessible` and `unreachable` (setfacl or find as the account fails there)
+    Note over EN: Check the kind's skips<br/>Gateway step · aclcheck-k
+    %%> After the last order of each access kind (main's one command for it), one check per tree order of that kind, before the next kind: `foreign_owner`, `inaccessible` and `unreachable` refuse with `route.publish_failed`, main's code for a failed access command, because setfacl or find as the account fails there and main stops after that command; the access left is main's, every earlier kind run and no later one
+    Note over EN: Check every tree's skips<br/>Gateway step · aclcheck-all
+    %%> After every access order and before the Node's next step: `hard_link` and `mount` in any tree order refuse with `route.publish_failed`, because setfacl -R -P changes them and main runs every later command, so the access left is main's
+    %%> Each check decides from its orders' recorded answers alone; a worker lost after it marked a check sent runs it again (EngineWait), with the same decision. A failed order puts back what it changed and nothing after it runs; a cancel stops between orders, within main's access for the same kind
     %%> Accepted: `link` (neither follows or changes one), `special_file` on a default order (find -type d never reaches one), and a missing optional root (`changes` 0); an answer without a change count refuses too
     EN->>N: Set APP_URL and links<br/>dotenv.ensure · file.ensure
     %%> `site-node-url-k`: the last `APP_URL=` line of an existing `.env` that the account owns, replaced or appended; `site-node-link-k`: a release link owned by its account

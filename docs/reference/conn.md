@@ -26,14 +26,14 @@ Every caller is authenticated by its active WireGuard Node IP (`403 peer.identit
 
 | Endpoints | Required access |
 | --- | --- |
-| Server list, pairing endpoints, held session, thread record (`POST /environments/{id}/threads`), attention (`POST /environments/{id}/attention`) | Node access to the Node that registered the server |
+| Server list, pairing endpoints, held session, thread record (`POST /environments/{id}/threads`), attention (`POST /environments/{id}/attention`) | The Node that registered the server, or node access to it |
 | `GET /me`, `PUT /me/profile`, `PUT/GET/DELETE /me/push-device`, profiles/settings, Conn Operations, `GET /projects`, `GET /threads` | Node access to at least one Node (results filter to accessible Nodes) |
 | `POST /projects/{id}/instances`, `GET /projects/{id}/branches`, `GET /projects/{id}/instances/check` | Node access to the Node hosting the Project's default Instance |
 | `POST /launches` | Active peer; `expected_node_id`, `expected_profile_id`, and target Node access enforced inside the admission transaction (`withoutMiddleware(RequireNodeAccess::class)`) |
 | `GET /launches`, `GET /launches/{id}`, cancel, retry | Active peer bound to the recorded profile with access to the target Node |
 | `POST /environments` (registration) | Active WireGuard peer (no node access edge required) |
 
-Gateway Nodes and peers with Gateway access reach every server.
+A Node reaches the servers it registered and the server of each Instance it hosts, with no access edge to itself, while it has node access to at least one Node. When it loses its last access edge, it loses its own servers too, and its [held sessions](#held-sessions) on them are withdrawn and revoked like any other. Gateway Nodes and peers with Gateway access reach every server.
 
 ## Profiles
 

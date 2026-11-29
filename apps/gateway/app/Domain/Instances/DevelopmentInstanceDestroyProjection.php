@@ -12,6 +12,7 @@ use App\Domain\Hibernation\RuntimeHibernation;
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
 use App\Domain\Operations\DirectOperationStartRefusal;
+use App\Domain\Routes\RouteWithdrawalSteps;
 use App\Domain\Tasks\TaskLifecycle;
 use App\Infrastructure\Swamp\NativeRunResult;
 use App\Infrastructure\Swamp\NativeStepFailure;
@@ -131,7 +132,7 @@ final readonly class DevelopmentInstanceDestroyProjection implements DirectOpera
         $detail = $step?->error_detail;
         $removed = $run->succeeded();
         // A Route withdrawal step fails as the Swamp run's "Withdraw the Route" does; the release never fails, and its line is in the result.
-        $withdrawal = $step !== null && preg_match('/\A(dns|withdraw|sibling)-/', $step->name) === 1;
+        $withdrawal = $step !== null && in_array(explode('-', $step->name)[0], RouteWithdrawalSteps::Kinds, true);
         $release = self::holdRelease($run->output('release'));
         $label = match (true) {
             $withdrawal => 'Withdraw the Route',
@@ -148,7 +149,7 @@ final readonly class DevelopmentInstanceDestroyProjection implements DirectOpera
                 'detail' => $detail ?? 'The Node refused or could not complete the signed removal.', 'stderr_recorded' => $detail !== null]])];
         $result = match (true) {
             $removed => ['removed' => true, ...Arr::only($operation->input, ['retained_git_path', 'retained_git_at']), ...$release],
-            $failure !== null => ['removed' => false, 'failed_step' => $label, 'error_code' => $code, ...($withdrawal ? ['withdrawal_error_code' => $failure] : []), ...$release],
+            $failure !== null => ['removed' => false, 'failed_step' => $label, 'error_code' => $code, ...($withdrawal ? ['withdrawal_error_code' => RouteWithdrawalSteps::mainCode($step->name, $failure)] : []), ...$release],
             default => [],
         };
         if ($removed && ! $operation->status->terminal()) {

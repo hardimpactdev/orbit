@@ -33,9 +33,8 @@ cases:
     summary: >-
       Two web roots on one host checkout. The checkout's own Route (public) is made on Swamp and answers 200. A second Route
       (resources) holds a file with two names in its tree, so the engine create refuses with route.publish_failed at the Node's
-      site step, after every deny and grant order ran and before any other site step. The sibling web root answers 200 before,
+      site step at the last access check (aclcheck-all), after every deny and grant order ran and before any other site step. The sibling web root answers 200 before,
       during and after the refused create, and getfacl -R of its tree is unchanged.
-    fails_today: "Needs posix.acl.tree_options; it runs with the pin that ships ORB-6426. Until then admission keeps the create on Swamp."
     exclusive: true
     timeout: 1700
     setup:

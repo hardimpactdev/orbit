@@ -12,6 +12,7 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
 use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
+use App\Domain\Engine\EngineWait;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\ExecutorOrderSigner;
@@ -29,14 +30,15 @@ use RuntimeException;
  *
  * - `csr-<i>`: `tls.ensure_csr` on the leaf's Node, which answers a request for a key that never leaves it;
  * - `sign-<i>`: the Gateway signs the request against the admitted leaf, as `operation:direct:certificate-sign` does;
- * - `site-<node>`: `route.publish_site` on each Node with Route work;
- * - `dns-<i>`: `dns.publish_records` on each VPN Node whose private DNS records change;
+ * - `site-<node>-<part>`: the host primitives of each Node with Route work, in route.publish_site's order ([hostParts]);
+ * - `dns-<i>-read-<file>`, `dns-<i>-unlink-<file>`, `dns-<i>`: on each VPN Node whose private DNS records change, `file.read` of
+ *   the records and catalog, `file.ensure` absent of a link found in a file's place, then `config.apply` of both files;
  * - `probe-<i>`: the Gateway's TLS handshake with each serving Node, by its WireGuard address and the Route's name.
  *
  * A Route that needs the Ingress edge, a LAN rule, a production `.env` or awake markers starts on Swamp
  * ([EngineUnsupported]). Step labels map onto the chart's, so a failure records the same `failed_step` and error code.
  */
-final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinition, EngineSkip
+final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinition, EngineSkip, EngineWait
 {
     /** Each step prefix's chart label (NativeRouteConvergenceProjection::StepCodes). */
     private const array Labels = ['csr' => 'Make a CSR on the Node', 'sign' => 'Sign the CSR', 'site' => 'Install cert, publish site',
@@ -72,14 +74,14 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     public const string Domain = '/\A(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\z/D';
 
     /** Earlier outputs as a step's shape check reads them before anything runs: a certificate, and a present file, so each order is sized with a real 64-hex guard. */
-    private const array PlannedOutput = ['sign' => "-----BEGIN CERTIFICATE-----\n",
+    public const array PlannedOutput = ['sign' => "-----BEGIN CERTIFICATE-----\n",
         'site' => '{"state":"present","type":"file","sha256":"0000000000000000000000000000000000000000000000000000000000000000","uid":0,"gid":0,"mode":"0644"}'];
 
     /** Bytes a signed order adds around its input: the payload's other fields, base64 and the signature. */
     private const int OrderOverhead = 400;
 
     /** An account answer as the shape check reads it: the longest names, so each order is sized as at run time. */
-    private const string PlannedAccount = '{"state":"present","user":"abcdefghijklmnopqrstuvwxyzabcdef","uid":4294967294,"gid":4294967294,"group":"abcdefghijklmnopqrstuvwxyzabcdef","home":"/home/abcdefghijklmnopqrstuvwxyzabcdef"}';
+    public const string PlannedAccount = '{"state":"present","user":"abcdefghijklmnopqrstuvwxyzabcdef","uid":4294967294,"gid":4294967294,"group":"abcdefghijklmnopqrstuvwxyzabcdef","home":"/home/abcdefghijklmnopqrstuvwxyzabcdef"}';
 
     /** The host primitives route.create sends: a Node reports the `host` family (agent 0.36.0) when it lists each. */
     private const array HostFamily = ['account.read', 'config.apply', 'file.read', 'file.ensure', 'dotenv.ensure', 'systemd.unit.ensure', 'ca.trust.ensure'];
@@ -100,17 +102,8 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         // first request, before any step has changed anything.
         $checks = [];
         foreach (ValidatedData::integerList($plan['site_nodes']) as $node) {
-            $reads = [];
-            foreach (array_keys(self::users($plan, $node)) as $index) {
-                $steps[] = new StepSpec($reads[] = "site-{$node}-account-{$index}", $node, 'account.read', (string) $node, budgetMs: 30_000, resendMs: 10_000);
-            }
-            // The Gateway checks the answers as the Node's site step: an absent account fails it with main's code, `route.publish_failed`.
-            $steps[] = new StepSpec($checks[] = "site-{$node}-accounts", 0, 'account.check', 'gateway', $reads, budgetMs: 10_000);
-            if (in_array($node, ValidatedData::integerList($plan['trust']), true)) {
-                // The trust anchor must already hold this root, or be absent: a rotation refuses here, before any request.
-                $steps[] = new StepSpec("site-{$node}-read-trust", $node, 'file.read', (string) $node, budgetMs: 30_000, resendMs: 10_000);
-                $steps[] = new StepSpec($checks[] = "site-{$node}-trustcheck", 0, 'trust.check', 'gateway', ["site-{$node}-read-trust"], budgetMs: 10_000);
-            }
+            [$read, $checked] = self::checkSteps($plan, $node, 'site');
+            [$steps, $checks] = [[...$steps, ...$read], [...$checks, ...$checked]];
         }
         foreach (RouteExecutionProof::objects($plan['leaves']) as $index => $leaf) {
             $node = ValidatedData::integer($leaf['node_id']);
@@ -124,7 +117,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             // One Node's part in route.publish_site's order, each step after the one before it: Caddy access, APP_URL, links,
             // pools (written and tested, units enabled and running, then reloaded), leaves and the account's copies, trust, Caddyfile.
             $after = $signed;
-            foreach ($this->site($plan, $node) as [$part, $action, $features, $budget]) {
+            foreach ($this->siteParts($plan, $node) as [$part, $action, $features, $budget]) {
                 $name = "site-{$node}-{$part}";
                 if ($action === 'acl.check') {
                     // The Gateway reads a tree order's answer after the Node's last access order, before its next step (RouteHostSteps::refusal).
@@ -161,6 +154,51 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         return $steps;
     }
 
+    /**
+     * The checks a Node's site parts need before any step changes anything, named `<prefix>-<node>-…`: each account they write for
+     * read on the Node and checked by the Gateway, and the trust anchor read and checked against the plan's root. route.update runs
+     * them for each of its phases ahead of its first request.
+     *
+     * @param  array<string, mixed>  $plan
+     * @param  list<string>  $after
+     * @return array{list<StepSpec>, list<string>} The steps, and the checks the first request waits for.
+     */
+    public static function checkSteps(array $plan, int $node, string $prefix, array $after = []): array
+    {
+        $steps = $reads = $checks = [];
+        foreach (array_keys(self::users($plan, $node)) as $index) {
+            $steps[] = new StepSpec($reads[] = "{$prefix}-{$node}-account-{$index}", $node, 'account.read', (string) $node, $after, budgetMs: 30_000, resendMs: 10_000);
+        }
+        // The Gateway checks the answers as the Node's site step: an absent account fails it with main's code, `route.publish_failed`.
+        $steps[] = new StepSpec($checks[] = "{$prefix}-{$node}-accounts", 0, 'account.check', 'gateway', $reads, budgetMs: 10_000);
+        if (in_array($node, ValidatedData::integerList($plan['trust']), true)) {
+            // The trust anchor must already hold this root, or be absent: a rotation refuses here, before any request.
+            $steps[] = new StepSpec("{$prefix}-{$node}-read-trust", $node, 'file.read', (string) $node, $after, budgetMs: 30_000, resendMs: 10_000);
+            $steps[] = new StepSpec($checks[] = "{$prefix}-{$node}-trustcheck", 0, 'trust.check', 'gateway', ["{$prefix}-{$node}-read-trust"], budgetMs: 10_000);
+        }
+
+        return [$steps, $checks];
+    }
+
+    /**
+     * One check step of [self::checkSteps] (`<prefix>-<node>-accounts` or `-trustcheck`), run by the Gateway.
+     *
+     * @param  array<string, mixed>  $plan
+     */
+    public static function check(array $plan, int $node, string $part, EngineRun $run, string $prefix): string
+    {
+        return $part === 'trustcheck' ? self::trustCheck($plan, $node, $run, $prefix) : self::accounts($plan, $node, $run, $prefix);
+    }
+
+    /**
+     * An access check waits for nothing, but as a wait the engine runs it again once its resend time passed after a lost worker:
+     * it decides from its orders' recorded answers alone (aclCheck). Every other Gateway step runs once.
+     */
+    public function waitUntilMs(Operation $operation, string $step, EngineRun $run): ?int
+    {
+        return str_contains($step, '-aclcheck-') ? 0 : null;
+    }
+
     /** An unlink step runs only when its file's read found a link (RouteHostSteps::linked). */
     public function needed(Operation $operation, string $step, EngineRun $run): bool
     {
@@ -170,29 +208,52 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     /**
      * route.create runs on the engine only when every Node with work reports the `host` family (each host primitive the flow
      * sends), every leaf Node also reports `tls.csr_input`, and every Node with Caddy access rows also reports `posix.acl.tree`
-     * (RouteHostSteps::access). The `host` family comes with agent 0.36.0 (NodeExecutorInput::FamilySince), which every build
+     * and `posix.acl.tree_options` (RouteHostSteps::access). The `host` family comes with agent 0.36.0 (NodeExecutorInput::FamilySince), which every build
      * after file.ensure `source_path` carries, so it also stands for the key copy; that input has no feature of its own. Any
      * other route.create runs on Swamp, as a whole.
      */
     public function admit(Operation $operation): void
     {
         $plan = self::plan($operation);
+        $this->admitNodes($operation, $operation->input['route_lifecycle'] ?? null, ValidatedData::integer($plan['route_id']), ValidatedData::integerList($plan['site_nodes']),
+            array_map(static fn (array $leaf): int => ValidatedData::integer($leaf['node_id']), RouteExecutionProof::objects($plan['leaves'])),
+            array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['dns'] ?? [])), false);
+        foreach (array_unique(array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['acl'] ?? []))) as $node) {
+            if (! in_array('posix.acl.ensure', $this->bus->nodeActions($node), true)
+                || array_diff([self::TreeFeature, self::TreeOptionsFeature], $this->bus->nodeFeatures($node)) !== []) {
+                throw new EngineUnsupported("Node {$node} lacks posix.acl.tree with its options; the Route runs on Swamp.");
+            }
+        }
+    }
+
+    /**
+     * The engine's gate for a Route write over the host family, shared by route.create and route.update: no production placement or
+     * control, every target a development Instance, no Caddy access rows when `$access` (route.update's; route.create admits them
+     * on a Node with the tree scope), every Node with site work an app-dev Node and every Node
+     * with DNS work alone a VPN Node, each reporting the host family and `$actions`, and a leaf Node `tls.csr_input`. Anything else
+     * throws EngineUnsupported, and the whole Operation runs on Swamp.
+     *
+     * @param  list<int>  $sites
+     * @param  list<int>  $leaves
+     * @param  list<int>  $vpn
+     * @param  list<string>  $actions
+     */
+    public function admitNodes(Operation $operation, mixed $intent, int $routeId, array $sites, array $leaves, array $vpn, bool $access, array $actions = []): void
+    {
         // Production never moves (as ORB-6337's Process gate): a production placement or release keeps the whole Operation on Swamp.
-        if (isset($operation->input['production_control']) || self::production($operation->input['route_lifecycle'] ?? null)) {
+        if (isset($operation->input['production_control']) || self::production($intent)) {
             throw new EngineUnsupported('A Route with a production placement stays on Swamp.');
         }
-        foreach (Route::query()->find(ValidatedData::integer($plan['route_id']))?->targets()->with('instance')->get() ?? [] as $target) {
+        foreach (Route::query()->find($routeId)?->targets()->with('instance')->get() ?? [] as $target) {
             if (! $target->instance->placedOnAppDev()) {
                 throw new EngineUnsupported('A Route to an Instance outside development stays on Swamp.');
             }
         }
-        $leaves = array_map(static fn (array $leaf): int => ValidatedData::integer($leaf['node_id']), RouteExecutionProof::objects($plan['leaves']));
-        $nodes = array_values(array_unique([...ValidatedData::integerList($plan['site_nodes']), ...$leaves,
-            ...array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['dns'] ?? []))]));
-        $vpn = array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['dns'] ?? []));
-        $sites = array_values(array_unique([...ValidatedData::integerList($plan['site_nodes']), ...$leaves]));
-        $access = array_map(static fn (array $row): int => ValidatedData::integer($row['node_id']), RouteExecutionProof::objects($plan['acl'] ?? []));
-        foreach ($nodes as $node) {
+        if ($access) {
+            throw new EngineUnsupported('A Route write with Caddy access rows runs on Swamp.');
+        }
+        $sites = array_values(array_unique([...$sites, ...$leaves]));
+        foreach (array_values(array_unique([...$sites, ...$vpn])) as $node) {
             $host = Node::query()->find($node);
             // A Node with site work is an app-dev Node; a Node with DNS work alone is a VPN Node. Any other Node stays on Swamp.
             $allowed = in_array($node, $sites, true)
@@ -201,39 +262,47 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             if (! $allowed) {
                 throw new EngineUnsupported("Node {$node} is not an app-dev Node; the Route runs on Swamp.");
             }
-            if (array_diff(self::HostFamily, $this->bus->nodeActions($node)) !== []) {
+            if (array_diff([...self::HostFamily, ...$actions], $this->bus->nodeActions($node)) !== []) {
                 throw new EngineUnsupported("Node {$node} lacks the host family; the Route runs on Swamp.");
             }
             if (in_array($node, $leaves, true) && ! in_array(self::CsrFeature, $this->bus->nodeFeatures($node), true)) {
                 throw new EngineUnsupported("Node {$node} lacks tls.csr_input; the Route runs on Swamp.");
             }
-            if (in_array($node, $access, true) && (! in_array('posix.acl.ensure', $this->bus->nodeActions($node), true)
-                || array_diff([self::TreeFeature, self::TreeOptionsFeature], $this->bus->nodeFeatures($node)) !== [])) {
-                throw new EngineUnsupported("Node {$node} lacks posix.acl.tree with its options; the Route runs on Swamp.");
-            }
         }
     }
 
     /**
-     * One Node's steps as `[part, action, features, budget]`, in route.publish_site's order.
+     * One Node's steps as `[part, action, features, budget]`, in route.publish_site's order. route.update runs the same parts for
+     * each of its phases (RouteUpdateEngineFlow), with only the phase's leaves.
      *
      * @param  array<string, mixed>  $plan
+     * @param  list<int>|null  $indexes  The leaves this publication installs; null for every leaf of the plan.
      * @return list<array{string, string, list<string>, int}>
      */
-    private function site(array $plan, int $node): array
+    public function siteParts(array $plan, int $node, ?array $indexes = null): array
     {
         $mine = self::mine($plan, $node);
         $parts = [];
-        // Every access order runs before any check: a refusal that stopped after the deny would leave the checkout's served roots,
-        // a sibling's included, denied without their grants. The checks then refuse in order, before the Node's next step.
-        $checks = [];
-        foreach (RouteHostSteps::access(array_map(self::access(...), $mine('acl'))) as $index => $order) {
-            $parts[] = ["acl-{$index}", 'posix.acl.ensure', [self::TreeFeature, self::TreeOptionsFeature], 150_000];
-            if ($order['scope'] === 'tree') {
-                $checks[] = ["aclcheck-{$index}", 'acl.check', [], 10_000];
+        // Main runs each access kind as one command over all its paths and stops after the first that fails. So each kind's orders
+        // all run, then its tree orders' checks refuse on what main's command fails on; what main changes and goes on past (hard
+        // links, mounts) refuses only after every access order ran (RouteHostSteps::refusal). Either way the access left behind is
+        // main's for the same Route.
+        $index = 0;
+        $tree = false;
+        foreach (array_map(self::access(...), $mine('acl')) as $row) {
+            $checks = [];
+            foreach (RouteHostSteps::access([$row]) as $order) {
+                $parts[] = ["acl-{$index}", 'posix.acl.ensure', [self::TreeFeature, self::TreeOptionsFeature], 150_000];
+                if ($order['scope'] === 'tree') {
+                    $checks[] = ["aclcheck-{$index}", 'acl.check', [], 10_000];
+                }
+                $index++;
             }
+            [$parts, $tree] = [[...$parts, ...$checks], $tree || $checks !== []];
         }
-        $parts = [...$parts, ...$checks];
+        if ($tree) {
+            $parts[] = ['aclcheck-all', 'acl.check', [], 10_000];
+        }
         foreach (array_keys($mine('url_lines')) as $index) {
             $parts[] = ["url-{$index}", 'dotenv.ensure', [], 60_000];
         }
@@ -253,7 +322,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             $parts[] = ['reload', 'config.apply', [], 180_000];
         }
         foreach (RouteExecutionProof::objects($plan['leaves']) as $index => $leaf) {
-            if (ValidatedData::integer($leaf['node_id']) === $node) {
+            if (ValidatedData::integer($leaf['node_id']) === $node && ($indexes === null || in_array($index, $indexes, true))) {
                 $parts = [...$parts, ["cert-{$index}", 'file.ensure', [], 60_000], ["current-{$index}", 'file.ensure', [], 60_000],
                     ["folder-{$index}", 'file.ensure', [], 60_000], ["key-{$index}", 'file.ensure', [], 60_000],
                     ["copy-{$index}", 'file.ensure', [], 60_000], ["copylink-{$index}", 'file.ensure', [], 60_000]];
@@ -299,11 +368,8 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         return match ($kind) {
             'sign' => $this->sign($operation, RouteExecutionProof::objects($plan['leaves'])[(int) $index], $run->output("csr-{$index}") ?? '', $run),
             'probe' => $this->probe(RouteExecutionProof::objects($plan['probes'])[(int) $index]),
-            'site' => match (true) {
-                str_ends_with($index, '-trustcheck') => self::trustCheck($plan, (int) $index, $run),
-                str_contains($index, '-aclcheck-') => self::aclCheck($index, $run),
-                default => self::accounts($plan, (int) $index, $run),
-            },
+            'site' => str_contains($index, '-aclcheck-') ? self::aclCheck($plan, (int) $index, explode('-', $index, 3)[2], $run)
+                : self::check($plan, (int) $index, explode('-', $index, 2)[1] ?? '', $run, 'site'),
             default => throw new LogicException("Step [{$step}] runs on a Node."),
         };
     }
@@ -431,11 +497,11 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
      *
      * @param  array<string, mixed>  $plan
      */
-    private static function accounts(array $plan, int $node, EngineRun $run): string
+    private static function accounts(array $plan, int $node, EngineRun $run, string $prefix): string
     {
         foreach (self::users($plan, $node) as $index => $user) {
             try {
-                [$group, , , $canonical] = self::owner($run->output("site-{$node}-account-{$index}"));
+                [$group, , , $canonical] = self::owner($run->output("{$prefix}-{$node}-account-{$index}"));
             } catch (RuntimeException $failure) {
                 throw new EngineStepRefusal($failure->getMessage(), "Account {$user} on Node {$node} is not resolvable.", $failure);
             }
@@ -449,18 +515,27 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     }
 
     /**
-     * A tree order of Caddy's access must have changed every path main's command changes: any skip that command would have
-     * treated refuses the Route with main's code for a failed access command, before the Node's next step.
+     * The Gateway's check of Caddy's access tree orders, from their recorded answers alone, so a check run again after a lost
+     * worker decides the same. `aclcheck-<i>` refuses on a skip main's command fails on (RouteHostSteps::MainFails); `aclcheck-all`
+     * runs after every access order and refuses on a skip main's command changes and goes past (RouteHostSteps::MainChanges), in
+     * any tree order. Each refuses with main's code for a failed access command.
+     *
+     * @param  array<string, mixed>  $plan
      */
-    private static function aclCheck(string $index, EngineRun $run): string
+    private static function aclCheck(array $plan, int $node, string $which, EngineRun $run): string
     {
-        $order = 'site-'.str_replace('-aclcheck-', '-acl-', $index);
-        $refusal = RouteHostSteps::refusal($run->output($order));
-        if ($refusal !== null) {
-            throw new EngineStepRefusal('route.publish_failed', "{$order}: {$refusal}");
+        $orders = $which === 'all'
+            ? array_keys(array_filter(RouteHostSteps::access(array_map(self::access(...), self::mine($plan, $node)('acl'))),
+                static fn (array $order): bool => $order['scope'] === 'tree'))
+            : [(int) $which];
+        foreach ($orders as $index) {
+            $refusal = RouteHostSteps::refusal($run->output("site-{$node}-acl-{$index}"), $which === 'all' ? RouteHostSteps::MainChanges : RouteHostSteps::MainFails);
+            if ($refusal !== null) {
+                throw new EngineStepRefusal('route.publish_failed', "site-{$node}-acl-{$index}: {$refusal}");
+            }
         }
 
-        return "{$order} left out nothing main changes";
+        return 'site-'.$node.'-acl-'.implode(',', $orders).' left out nothing main changes';
     }
 
     /**
@@ -471,9 +546,9 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
      *
      * @param  array<string, mixed>  $plan
      */
-    private static function trustCheck(array $plan, int $node, EngineRun $run): string
+    private static function trustCheck(array $plan, int $node, EngineRun $run, string $prefix): string
     {
-        $read = $run->output("site-{$node}-read-trust");
+        $read = $run->output("{$prefix}-{$node}-read-trust");
         $answer = is_string($read) ? json_decode($read, true) : null;
         if (is_array($answer) && ($answer['state'] ?? null) === 'absent') {
             return "no trust anchor on node {$node} yet";
@@ -515,20 +590,22 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
 
     /**
      * One site step's primitive input. `$output` gives an earlier step's recorded output: a leaf's signed certificate
-     * (`sign-<i>`) or a file's read (`site-<node>-read-…`); content travels as blobs.
+     * (`sign-<i>`), a file's read (`<prefix>-<node>-read-…`) or an account's (`<checks>-<node>-account-…`, [self::checkSteps]);
+     * content travels as blobs. route.update names each phase's steps and checks with its own prefixes.
      *
      * @param  array<string, mixed>  $plan
      * @param  callable(string): ?string  $output
      * @return array<string, mixed>
      */
-    private function hostInput(array $plan, int $node, string $part, callable $output): array
+    public function hostInput(array $plan, int $node, string $part, callable $output, string $prefix = 'site', ?string $checks = null): array
     {
+        $checks ??= $prefix;
         $signed = static fn (int $leaf): string => $output("sign-{$leaf}") ?? throw new LogicException("Leaf {$leaf} has no signed certificate.");
-        $read = static fn (string $file): ?string => RouteHostSteps::digest($output("site-{$node}-read-{$file}"));
+        $read = static fn (string $file): ?string => RouteHostSteps::digest($output("{$prefix}-{$node}-read-{$file}"));
         $mine = self::mine($plan, $node);
         $users = self::users($plan, $node);
         $account = $users[0];
-        $who = static fn (string $user): array => self::owner($output("site-{$node}-account-".array_search($user, $users, true)));
+        $who = static fn (string $user): array => self::owner($output("{$checks}-{$node}-account-".array_search($user, $users, true)));
         [$kind, $index] = explode('-', $part, 2) + [1 => '0'];
         $index = (int) $index;
         $caddy = $mine('caddy');
@@ -577,7 +654,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             'copylink' => RouteHostSteps::link($copies().$leaf()[0].'/current', $leaf()[1], $who($account)[3], $who($account)[0]),
             'trust' => ['state' => 'present', 'name' => RouteHostSteps::TrustName, 'certificate' => ['blob' => ['content' => ValidatedData::string($plan['root_certificate'])]],
                 'owner' => ['user' => 'root', 'group' => 'root', 'mode' => '0644']],
-            'unlink' => RouteHostSteps::absent(ValidatedData::string($this->hostInput($plan, $node, 'read-'.substr($part, strlen('unlink-')), $output)['path'])),
+            'unlink' => RouteHostSteps::absent(ValidatedData::string($this->hostInput($plan, $node, 'read-'.substr($part, strlen('unlink-')), $output, $prefix, $checks)['path'])),
             // A read names the file its write replaces: the Caddyfile, or the pool at an index.
             'read' => RouteHostSteps::read($part === 'read-caddy' ? RouteHostSteps::Caddyfile : ($part === 'read-trust' ? RouteHostSteps::TrustFile : ValidatedData::string(RouteHostSteps::pools(
                 self::pools($mine('php_files'), $mine('php_tests'), $mine('php_reloads')), '', '', static fn (): ?string => null)['files'][(int) substr($part, strlen('read-pool-'))]['path'] ?? null))),
@@ -612,59 +689,6 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     private static function plan(Operation $operation): array
     {
         return ValidatedData::object($operation->input['route_create'] ?? []);
-    }
-
-    /**
-     * One Node's `route.publish_site` input. `$signed` gives a leaf's signed certificate by its index; content travels as
-     * blobs. Each access row must be one of the shapes RouteWebRootCommands renders, and each pool one of the two pool kinds.
-     *
-     * @param  array<string, mixed>  $plan
-     * @param  callable(int): string  $signed
-     * @param  list<int>|null  $indexes  The leaves this publication installs; null for every leaf of the plan.
-     * @return array<string, mixed>
-     */
-    public function siteInput(array $plan, int $node, callable $signed, ?array $indexes = null): array
-    {
-        $mine = static fn (string $list): array => array_values(array_filter(RouteExecutionProof::objects($plan[$list] ?? []),
-            static fn (array $row): bool => ValidatedData::integer($row['node_id']) === $node));
-        // JSON keys such as "3" are integer keys in a PHP array.
-        $nodes = is_array($plan['nodes'] ?? null) ? $plan['nodes'] : [];
-        $connection = $nodes[$node] ?? null;
-        if (! is_array($connection) || ! is_string($connection['account'] ?? null)) {
-            throw new EngineUnsupported("Node {$node} has no connection.");
-        }
-        $account = $connection['account'];
-        $named = static fn (string $name): string => preg_match(self::Name, $name) === 1 ? $name : throw new EngineUnsupported('An account outside the executor\'s shape runs on Swamp.');
-        $named($account);
-        $leaves = [];
-        foreach (RouteExecutionProof::objects($plan['leaves']) as $index => $leaf) {
-            if (ValidatedData::integer($leaf['node_id']) !== $node || ($indexes !== null && ! in_array($index, $indexes, true))) {
-                continue;
-            }
-            if (ValidatedData::string($leaf['user']) !== $account || preg_match('#\Aversions/([0-9a-f]{16})\z#', ValidatedData::string($leaf['target']), $version) !== 1
-                || preg_match(self::Scope, ValidatedData::string($leaf['scope'])) !== 1) {
-                throw new EngineUnsupported('A leaf outside the account or version shape runs on Swamp.');
-            }
-            $leaves[] = ['scope' => ValidatedData::string($leaf['scope']), 'version' => $version[1], 'certificate' => ['blob' => ['content' => self::leafPem($signed($index))]]];
-        }
-        $caddy = $mine('caddy');
-        $trusted = in_array($node, ValidatedData::integerList($plan['trust']), true);
-
-        return [
-            'account' => $account,
-            'acl' => array_map(self::access(...), $mine('acl')),
-            'url_lines' => array_map(static fn (array $row): array => ['path' => str_ends_with(ValidatedData::string($row['path']), '/.env') ? ValidatedData::string($row['path'])
-                : throw new EngineUnsupported('A URL line outside a .env runs on Swamp.'),
-                'url' => str_starts_with(ValidatedData::string($row['line']), 'APP_URL=') ? substr(ValidatedData::string($row['line']), 8)
-                    : throw new EngineUnsupported('A URL line outside APP_URL runs on Swamp.'),
-                'owner' => $named(ValidatedData::string($row['owner']))], $mine('url_lines')),
-            'links' => array_map(static fn (array $row): array => ['path' => ValidatedData::string($row['path']), 'target' => ValidatedData::string($row['target']),
-                'owner' => $named(ValidatedData::string($row['owner']))], $mine('links')),
-            'php' => self::pools($mine('php_files'), $mine('php_tests'), $mine('php_reloads')),
-            'leaves' => $leaves,
-            'root_certificate' => $trusted ? ['blob' => ['content' => ValidatedData::string($plan['root_certificate'])]] : null,
-            'caddy' => $caddy === [] ? null : ['blob' => ['content' => ValidatedData::string(end($caddy)['content'])]],
-        ];
     }
 
     /**
