@@ -14,8 +14,6 @@ instance.destroy
 instance.spare_volume
 instance.fleet_ready
 instance.names
-instance.sync_base
-instance.clear_base
 instance.work_read
 process.ensure_state
 process.read_instance

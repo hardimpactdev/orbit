@@ -44,7 +44,7 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `instance.fleet` (engine-only; follows `instance.create`) | `fleet_ready` | `instance.fleet_ready` |
 | `instance.complete` (follows `instance.create`) | zero steps (when nothing remains on the Node) | none |
 | `instance.finalize` (engine-only; follows `instance.create`) | `fetch` (on branch switch), `names` | `instance.fetch_branch`, `instance.names` |
-| `tasks.sync` (task copies) | `fetch`, `sync`, `clear`, `clear_after_failure` | `instance.fetch_branch`, `instance.sync_base`, `instance.clear_base` |
+| `tasks.sync` (task copies) | `fetch`, the import and work reads, `move`, `clear-*`, `clear_after_failure-*` | `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure`, `account.read` |
 
 ### route.create
 
