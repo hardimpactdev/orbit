@@ -64,9 +64,6 @@ struct Input {
     /// What else the tree walk changes; only with the tree scope.
     #[serde(default)]
     walk: Option<Walk>,
-    /// Whether the tree walk changes a plain file with more than one name; only with the tree scope.
-    #[serde(default)]
-    hard_links: Option<HardLinks>,
     /// The user every changed path must belong to: a path of another owner is left as it is and reported, as `setfacl`
     /// run as that user fails on it. Without it, every path changes.
     #[serde(default)]
@@ -84,12 +81,11 @@ struct Walk {
     special_files: bool,
 }
 
-/// What a tree walk does with a plain file of more than one name, whose other names may lie outside the tree.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// What a tree walk does with a plain file of more than one name, whose other names may lie outside the tree. The order's
+/// `hard_links` is read by name alone, never by position, so an order without it decodes as before it existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HardLinks {
-    /// Left as it is and reported.
-    #[default]
+    /// Left as it is and reported; also when the order has no `hard_links`.
     Skip,
     /// Changed as `setfacl -R -m` changes it: the list belongs to the file, so every name of it shows the entry, also one
     /// outside the tree. A file met under two names changes once; the second name reads the entry as held.
@@ -370,7 +366,15 @@ struct Changed {
 /// folder, and `acl.ensure_failed` for a missing path, a link among the ancestors, or a failed read, walk, change or
 /// read-back anywhere in the tree.
 pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl, Failure> {
-    let input: Input = parse(input)?;
+    let (input, hard_links) = match input {
+        serde_json::Value::Object(fields) if fields.contains_key("hard_links") => {
+            let mut fields = fields.clone();
+            let hard_links = fields.remove("hard_links");
+            (serde_json::Value::Object(fields), hard_links)
+        }
+        _ => (input.clone(), None),
+    };
+    let input: Input = parse(&input)?;
     let ((Some(name), None) | (None, Some(name))) = (&input.user, &input.group) else {
         return Err(invalid("acl subject"));
     };
@@ -380,9 +384,13 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     if input.scope == Scope::Path && (input.walk.is_some() || input.owner.is_some() || input.mask == MaskRule::Keep) {
         return Err(invalid("acl walk, owner or kept mask without the tree scope"));
     }
-    if input.scope == Scope::Path && input.hard_links.is_some() {
-        return Err(invalid("acl hard links without the tree scope"));
-    }
+    // Present at all, `null` included, it takes the tree scope and exactly `skip` or `change`.
+    let hard_links = match (input.scope, hard_links.as_ref().map(|value| value.as_str())) {
+        (_, None) | (Scope::Tree, Some(Some("skip"))) => HardLinks::Skip,
+        (Scope::Path, Some(_)) => return Err(invalid("acl hard links without the tree scope")),
+        (Scope::Tree, Some(Some("change"))) => HardLinks::Change,
+        (Scope::Tree, Some(_)) => return Err(invalid("acl hard links: skip or change")),
+    };
     let failed = |detail: String| Failure::new("acl.ensure_failed", detail);
     let tree = input.scope == Scope::Tree;
     // A guarded order acts as the account would: a root below an ancestor it may not search is reported and nothing changes,
@@ -431,7 +439,7 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
         tree,
         mask: input.mask,
         walk: input.walk.unwrap_or_default(),
-        hard_links: input.hard_links.unwrap_or_default(),
+        hard_links,
         owner,
         device: stat.st_dev,
         mount,

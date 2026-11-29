@@ -1,6 +1,8 @@
 //! `posix.acl.ensure` with `hard_links: change`: the tree walk changes a plain file of more than one name as `setfacl -R -m`
 //! does, also where another name lies outside the tree.
 
+use std::fmt::Write as _;
+
 use super::*;
 
 /// `app_tree` with `/srv/app/a/twin`, a second name of `top.txt` in the tree, `/srv/app/shared`, a name of
@@ -67,8 +69,8 @@ fn acl_ensure_tree_changes_an_inode_met_under_two_names_once_by_every_mask_rule(
         put(&fake, "/srv/app/top.txt", acl::ACCESS, &[(1, NONE, 6), (2, OTHER_USER, 6), (4, NONE, 4), (0x10, NONE, 4), (0x20, NONE, 4)]);
         let input = order(&json!({"hard_links": "change", "mask": mask}));
         assert_eq!(changes(acl_ensure(&fake, &input)), 8, "{mask}");
-        // `a/twin` comes first in the walk and changes the inode; `top.txt` reads the entry as held and writes nothing,
-        // where `setfacl -R -m` sets the same list a second time.
+        // `a/twin` comes first in the walk and changes the inode; `top.txt` reads the entry as held and writes nothing, as
+        // `setfacl -R -m` reads both names and writes once.
         assert_eq!(fake.sets.get(), 8, "{mask}: the second name writes nothing");
         assert_eq!(listed(&fake, "/srv/app/top.txt", acl::ACCESS), listed(&fake, "/srv/app/a/twin", acl::ACCESS), "{mask}");
         assert_eq!(listed(&fake, "/srv/app/top.txt", acl::ACCESS).expect("acl")[1], (2, WEB, 4), "{mask}");
@@ -100,15 +102,47 @@ fn acl_ensure_tree_still_leaves_hard_linked_fifos_and_foreign_files() {
 #[test]
 fn acl_ensure_refuses_hard_links_outside_the_tree_scope_and_unknown_values() {
     let fake = Fake::new();
-    linked_tree(&fake);
-    for hard_links in ["change", "skip"] {
+    let paths = linked_tree(&fake);
+    let before = snapshot(&fake, &paths);
+    // On one path any `hard_links` refuses, `null` included.
+    for hard_links in [json!("change"), json!("skip"), json!(null), json!({"change": null})] {
         let input = json!({"path": "/srv/app", "user": "web", "perms": "r-X", "hard_links": hard_links});
         assert_eq!(acl_ensure(&fake, &input).expect_err("tree only").code, "host.input_invalid", "{hard_links}");
     }
-    for bad in [json!("follow"), json!(true), json!("Change"), json!({"change": true})] {
+    // A tree takes exactly the strings `skip` and `change`: no `null`, no tagged object, no other spelling.
+    for bad in [json!(null), json!({"change": null}), json!({"change": true}), json!({"skip": null}), json!("follow"), json!("Change"), json!(""), json!(true), json!(1), json!(["change"])] {
         assert_eq!(acl_ensure(&fake, &order(&json!({"hard_links": bad}))).expect_err("unknown").code, "host.input_invalid", "{bad}");
     }
-    assert!(listed(&fake, "/srv/app", acl::ACCESS).is_none(), "nothing changes before the input is admitted");
+    assert_eq!(fake.sets.get(), 0, "nothing is written before the input is admitted");
+    assert_eq!(snapshot(&fake, &paths), before, "the tree and the name outside it are as they were");
+}
+
+#[test]
+fn acl_ensure_positional_order_decodes_as_before_hard_links() {
+    // The fields by position: path, user, group, perms, default, optional, scope, mask, walk, owner.
+    let positional = |owner: &str| json!(["/srv/app", "web", null, "r-X", false, false, "tree", "widen", null, owner]);
+    for owner in ["agent", "change", "skip", "other"] {
+        let named = Fake::new();
+        linked_tree(&named);
+        reachable_root(&named);
+        let by_name = acl_ensure(&named, &order(&json!({"owner": owner}))).expect("named");
+        let fake = Fake::new();
+        let paths = linked_tree(&fake);
+        reachable_root(&fake);
+        let outside = snapshot(&fake, &["/outside/shared"]);
+        // The tenth value is the owner guard, as before: never `hard_links`, which is read by name alone.
+        assert_eq!(acl_ensure(&fake, &positional(owner)), Ok(by_name.clone()), "{owner}");
+        assert_eq!(by_name.skipped_hard_links, 3, "{owner}: hard links stay skipped");
+        assert_eq!(snapshot(&fake, &["/outside/shared"]), outside, "{owner}");
+        assert_eq!(snapshot(&fake, &paths), snapshot(&named, &paths), "{owner}");
+    }
+    let fake = Fake::new();
+    linked_tree(&fake);
+    reachable_root(&fake);
+    assert_eq!(acl_ensure(&fake, &positional("other")).expect("guarded").skipped_foreign_owner, 6, "the guard applies");
+    let mut longer = positional("agent");
+    longer.as_array_mut().expect("array").push(json!("change"));
+    assert_eq!(acl_ensure(&fake, &longer).expect_err("an eleventh value").code, "host.input_invalid");
 }
 
 #[test]
@@ -132,19 +166,26 @@ fn acl_ensure_tree_puts_a_changed_hard_linked_file_back_when_the_walk_fails() {
     assert_eq!(changes(acl_ensure(&fake, &input)), 8);
 }
 
-/// Runs [`mounts_in_a_namespace`] as root of a new user and mount namespace, where a bind mount needs no privilege.
+/// Runs [`mounts_in_a_namespace`] in a new mount namespace, where it makes bind mounts that never reach the host. It
+/// first asks for a user namespace too, where a bind mount needs no privilege; where the kernel refuses that one, as
+/// the CI's Ubuntu runner does, it runs as root through `sudo -n`, which that runner grants. A host with neither
+/// fails the test: the mount proof is never skipped.
 #[test]
 fn acl_ensure_tree_changing_hard_links_still_leaves_mounts() {
-    let held = std::process::Command::new("unshare")
-        .args(["--user", "--map-root-user", "--mount", "--"])
-        .arg(std::env::current_exe().expect("the test binary"))
-        .args(["--exact", "tests::acl_hard_links::mounts_in_a_namespace", "--ignored", "--nocapture", "--test-threads=1"])
-        .output()
-        .expect("unshare");
-    let (out, err) = (String::from_utf8_lossy(&held.stdout), String::from_utf8_lossy(&held.stderr));
-    assert!(held.status.success(), "{out}{err}");
-    assert!(out.contains("1 passed"), "{out}{err}");
-    assert!(out.contains("bind mounts made"), "the namespace could make no bind mount: {out}{err}");
+    let test = std::env::current_exe().expect("the test binary");
+    let inner = ["--exact", "tests::acl_hard_links::mounts_in_a_namespace", "--ignored", "--nocapture", "--test-threads=1"];
+    let mut tried = String::new();
+    for launcher in [&["unshare", "--user", "--map-root-user", "--mount", "--"][..], &["sudo", "-n", "unshare", "--mount", "--propagation", "private", "--"][..]] {
+        let held = std::process::Command::new(launcher[0]).args(&launcher[1..]).arg(&test).args(inner).output().expect("a launcher");
+        let (out, err) = (String::from_utf8_lossy(&held.stdout), String::from_utf8_lossy(&held.stderr));
+        // Once the mounts are made, this run is the answer, pass or fail.
+        if out.contains("bind mounts made") {
+            assert!(held.status.success() && out.contains("1 passed"), "{launcher:?}: {out}{err}");
+            return;
+        }
+        let _ = writeln!(tried, "{launcher:?}: {out}{err}");
+    }
+    panic!("no launcher could make the bind mounts:\n{tried}");
 }
 
 /// A folder and a hard-linked file bind-mounted into the tree are left as mounts, with and without `hard_links: change`.
