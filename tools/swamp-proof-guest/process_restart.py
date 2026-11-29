@@ -13,7 +13,8 @@ class RestartLane(ProcessLane):
     """Disposable Processes on app-dev, restarted through the public process:restart. A restart is not a desired state, so every
     act compares the run identity before and after: it must change exactly once per order."""
     KINDS = ('process.restart',)
-    FAMILY, PRESENT, ABSENT = 'process', 'process.restart', 'process.read_instance'
+    # The host family carries the strict unit start the restart's fixtures use; the restart itself is the process family's.
+    FAMILY, PRESENT, ABSENT = 'host\nprocess', 'process.restart', 'process.read_instance'
     ALSO = ('process.read_instance',)
 
     def run_of(self, name):
