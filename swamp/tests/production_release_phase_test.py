@@ -631,6 +631,23 @@ class ProductionReleaseTest(unittest.TestCase):
             with patch.object(other, "identity"):
                 other.reserve(self.plan)
 
+    def test_an_unmeasurable_preparer_or_live_refuses_as_node_capacity_but_a_foreign_one_stays_a_mismatch(self):
+        # The real measure, on a host where no release container cgroup exists.
+        running = {"status": "Running", "expanded_config": {}, "state": {"memory": {"usage": 1024**3, "swap_usage": 0}}}
+        prep = {**running, "name": "prepare-instance-21",
+                "config": {self.r.ctl["PREFIX"] + "target": "instance-21", self.r.ctl["PREFIX"] + "role": "prepare"}}
+        self.r.ctl["instance"] = MagicMock(return_value=prep)
+        with self.assertRaisesRegex(phase.Refusal, "^deployment.node_capacity: cannot measure lxc.payload.orbit-releases_prepare-instance-21$"):
+            self.r.reserve(self.plan)
+        self.r.ctl["instance"] = MagicMock(return_value=None)
+        with patch.object(self.r, "identity", return_value={**running, "name": "instance-21-" + CURRENT[:12]}), \
+                self.assertRaisesRegex(phase.Refusal, "^deployment.node_capacity: cannot measure lxc.payload.orbit-releases_instance-21-"):
+            self.r.reserve(self.plan)
+        self.r.ctl["instance"] = MagicMock(return_value={**prep, "config": {}})
+        with self.assertRaisesRegex(ValueError, "release.container_identity_mismatch") as raised:
+            self.r.reserve(self.plan)
+        self.assertNotIsInstance(raised.exception, phase.Refusal)
+
     def first_move(self, prep=None):
         self.r.ctl["instance"] = MagicMock(return_value=prep)
         self.r.ctl["owned"] = MagicMock()
