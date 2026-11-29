@@ -179,7 +179,8 @@ final readonly class ProductionContainerRelease
             if (! is_string($commit) || preg_match('/\A[0-9a-f]{40}\z/D', $commit) !== 1) {
                 throw new ResourceOperationException('deployment.migration_source_unconfirmed', 'The current checkout has no confirmed serving commit for migration.', 409);
             }
-            $legacy = ['home' => $home, 'project_id' => $instance->project_id, 'commit' => $commit,
+            // The recorded checkout serves the commit; a clone's releases/initial has no current yet.
+            $legacy = ['home' => $home, 'checkout' => $instance->checkout_path, 'project_id' => $instance->project_id, 'commit' => $commit,
                 'units' => array_values(array_filter([...$members['host_units'], $instance->production_php_service]))];
         }
 
