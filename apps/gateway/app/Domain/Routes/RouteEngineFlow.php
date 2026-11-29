@@ -86,6 +86,13 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
     public const array PlannedOutput = ['sign' => "-----BEGIN CERTIFICATE-----\n",
         'site' => '{"state":"present","type":"file","sha256":"0000000000000000000000000000000000000000000000000000000000000000","uid":0,"gid":0,"mode":"0644"}'];
 
+    /**
+     * The budget of an access check (`aclcheck-<k>`, `aclcheck-all`): the most a step record holds. A check waits on no Node, since
+     * its orders keep their own budgets, and decides from their recorded answers alone, so only a lost worker leaves it sent. Run
+     * again after any outage (waitUntilMs), it must decide as an uninterrupted run would, never expire.
+     */
+    public const int CheckBudgetMs = 4_294_967_295;
+
     /** Bytes a signed order adds around its input: the payload's other fields, base64 and the signature. */
     private const int OrderOverhead = 400;
 
@@ -303,14 +310,14 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             foreach (RouteHostSteps::access([$row]) as $order) {
                 $parts[] = ["acl-{$index}", 'posix.acl.ensure', self::TreeFeatures, 150_000];
                 if ($order['scope'] === 'tree') {
-                    $checks[] = ["aclcheck-{$index}", 'acl.check', [], 10_000];
+                    $checks[] = ["aclcheck-{$index}", 'acl.check', [], self::CheckBudgetMs];
                 }
                 $index++;
             }
             [$parts, $tree] = [[...$parts, ...$checks], $tree || $checks !== []];
         }
         if ($tree) {
-            $parts[] = ['aclcheck-all', 'acl.check', [], 10_000];
+            $parts[] = ['aclcheck-all', 'acl.check', [], self::CheckBudgetMs];
         }
         foreach (array_keys($mine('url_lines')) as $index) {
             $parts[] = ["url-{$index}", 'dotenv.ensure', [], 60_000];
