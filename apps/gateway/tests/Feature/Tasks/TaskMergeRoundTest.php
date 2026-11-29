@@ -525,3 +525,41 @@ it('j. runs task:merge-round every minute beside task:pr-when-done, only while t
     Artisan::call('task:merge-round');
     expect(data_get(json_decode(Artisan::output(), true), 'groups.0.step'))->toBe('sync');
 });
+
+/** C0 and C1 with the merge facts of their commits: C1 wraps Git's clean merge of C0's commit with the default head, and with PATCH as its task diff. */
+function mergeRoundFacts(TaskDoneFixture $world, TaskCheck $c1, string $patch): void
+{
+    $world->check->update(['merge_facts' => ['wrapped' => TaskDoneFixture::Commit, 'parents' => [str_repeat('a', 40)], 'default_commit' => str_repeat('a', 40),
+        'default_parents' => [str_repeat('a', 40)], 'git_merge' => false, 'tree_changed' => false, 'merge_base' => str_repeat('a', 40), 'patch_id' => str_repeat('1', 40)]]);
+    $c1->update(['merge_facts' => ['wrapped' => str_repeat('9', 40), 'parents' => [TaskDoneFixture::Commit, MergeRoundHead], 'default_commit' => MergeRoundHead,
+        'default_parents' => [MergeRoundHead], 'git_merge' => true, 'tree_changed' => false, 'merge_base' => MergeRoundHead, 'patch_id' => $patch]]);
+}
+
+it('skips the reviewer turn and publishes C1 with C0\'s text when C0\'s approval carries to it, and reviews C1 when it does not', function (bool $carries): void {
+    [$world, $publish] = mergeRoundWorld();
+    mergeRoundDrive($world->group, $publish, 'check');
+    $c1 = mergeRoundChecked($world->group, $publish);
+    mergeRoundFacts($world, $c1, $carries ? str_repeat('1', 40) : str_repeat('2', 40));
+
+    $results = mergeRoundTick();
+
+    $reviews = Operation::query()->where('idempotency_key', "merge-round:{$world->group->id}:{$publish->id}:review")->count();
+    if (! $carries) {
+        expect($results[0])->toMatchArray(['step' => 'review', 'result' => 'admitted'])
+            ->and($reviews)->toBe(1)
+            ->and($c1->refresh()->approval_carried_from_check_id)->toBeNull();
+
+        return;
+    }
+    $republish = mergeRoundStep($world->group, $publish, 'publish');
+    expect($results[0])->toMatchArray(['step' => 'publish', 'result' => 'admitted', 'operation' => $republish->id])
+        ->and($reviews)->toBe(0)
+        ->and($c1->refresh()->approval_carried_from_check_id)->toBe($world->check->id)
+        ->and(Activity::query()->where('description', 'approval carried')->where('properties->check_id', $c1->id)->count())->toBe(1)
+        ->and($world->subtask->refresh()->status)->toBe(TaskStatus::Completed)
+        ->and($republish->input['check'])->toBe($c1->id)
+        ->and(data_get($republish->input, 'pull_request.title'))->toBe(TaskDoneFixture::Title);
+
+    mergeRoundEnd($republish);
+    expect(mergeRoundTick())->toBe([]);
+})->with(['a carried approval' => [true], 'a changed task diff' => [false]]);

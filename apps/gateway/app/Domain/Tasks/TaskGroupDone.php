@@ -44,7 +44,8 @@ final readonly class TaskGroupDone
             return null;
         }
 
-        return self::reviewed($group, $last, $newest) && $this->idle($group) ? $newest : null;
+        // A reviewer turn on exactly the check approves it, or an approval carried to it (TaskApprovalCarry).
+        return (self::reviewed($group, $last, $newest) || TaskApprovalCarry::source($group, $newest) instanceof TaskCheck) && $this->idle($group) ? $newest : null;
     }
 
     /**

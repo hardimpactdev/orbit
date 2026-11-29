@@ -15,6 +15,7 @@ use App\Domain\GitHub\RequiredCheckState;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Project;
 use App\Models\Task;
+use App\Models\TaskCheck;
 
 /** Read-only evidence for the ready and merge steps. The Gateway reads GitHub here and changes nothing on it. */
 final readonly class TaskPullRequestEvidence
@@ -48,12 +49,13 @@ final readonly class TaskPullRequestEvidence
         if ($target->pull->draft) {
             throw new ResourceOperationException('tasks_pr.draft', 'The pull request is still a draft; take it out of draft first.', 409);
         }
-        $this->requireApproval($target, $head);
+        $this->requireApproval($group, $target, $head);
 
         return $target;
     }
 
-    private function requireApproval(TaskPullRequestTarget $target, string $head): void
+    /** The reviewer approved the head, or the approved commit whose approval carries to the head's check (docs/reference/tasks.md#a-carried-approval). */
+    private function requireApproval(Task $group, TaskPullRequestTarget $target, string $head): void
     {
         try {
             $reviews = $this->github->reviews($this->access->reviewsToken($target->repository), $target->repository, $target->number);
@@ -61,6 +63,9 @@ final readonly class TaskPullRequestEvidence
             throw $this->unreadable($exception);
         }
         $gate = PullRequestGate::manual($reviews, $head, self::reviewer());
+        if ($gate !== PullRequestGateState::Approved && ($source = TaskApprovalCarry::onHead($group, $head)) instanceof TaskCheck && is_string($source->commit_sha)) {
+            $gate = PullRequestGate::manual($reviews, $source->commit_sha, self::reviewer());
+        }
         if ($gate !== PullRequestGateState::Approved) {
             throw new ResourceOperationException('tasks_pr.approval_missing', 'The reviewer has not approved this head.', 409, details: ['state' => $gate->value]);
         }

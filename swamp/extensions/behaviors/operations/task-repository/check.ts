@@ -406,6 +406,7 @@ export function candidateResult(
     input: Input,
     local: Record<string, unknown>,
     read: Run,
+    merge: unknown = null,
 ) {
     if (
         typeof local.error_code === "string" || local.outcome !== "passed" ||
@@ -422,7 +423,8 @@ export function candidateResult(
     ) {
         return restated(local, "changed");
     }
-    return { ...local, commit };
+    // The merge facts of the commit (docs/reference/tasks.md#a-carried-approval): null when the commit phase recorded none.
+    return { ...local, commit, merge: merge ?? null };
 }
 export function ciResult(
     pending: Record<string, unknown>,
@@ -819,6 +821,7 @@ export const behavior = {
                     input,
                     ObjectValue.parse(args.local),
                     run(ObjectValue.parse(args.steps), "commit_read"),
+                    args.merge_facts ?? null,
                 );
                 return output(ctx, {
                     result,

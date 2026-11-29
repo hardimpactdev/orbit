@@ -1,0 +1,196 @@
+<?php
+
+declare(strict_types=1);
+
+use App\Actions\Tasks\StartTaskPublishAction;
+use App\Data\Tasks\StartTaskPublishData;
+use App\Domain\GitHub\GitHubApi;
+use App\Domain\GitHub\GitHubAppCredentials;
+use App\Domain\GitHub\GitHubAppStore;
+use App\Domain\GitHub\GitHubCheckRun;
+use App\Domain\GitHub\GitHubPullRequest;
+use App\Domain\GitHub\GitHubPullRequestState;
+use App\Domain\GitHub\GitHubReview;
+use App\Domain\GitHub\GitHubReviewState;
+use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Tasks\TaskApprovalCarry;
+use App\Domain\Tasks\TaskCheckStatus;
+use App\Domain\Tasks\TaskExtensionState;
+use App\Domain\Tasks\TaskGroupDone;
+use App\Domain\Tasks\TaskPullRequestEvidence;
+use App\Domain\Tasks\TaskStatus;
+use App\Domain\Tasks\TaskType;
+use App\Jobs\Operations\StartAdmittedSwampRun;
+use App\Models\Activity;
+use App\Models\Task;
+use App\Models\TaskCheck;
+use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Support\Facades\Queue;
+use Mockery\MockInterface;
+use Tests\Support\SwampNodeFixture;
+use Tests\Support\TaskDoneFixture;
+
+uses(LazilyRefreshDatabase::class);
+
+const CarryCommit = 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+const CarryMerge = '9999999999999999999999999999999999999999';
+const CarryMain = 'ffffffffffffffffffffffffffffffffffffffff';
+const CarryPatch = '1234567890123456789012345678901234567890';
+
+beforeEach(function (): void {
+    SwampNodeFixture::ensure();
+    Queue::fake([StartAdmittedSwampRun::class]);
+    app(TaskExtensionState::class)->enable();
+});
+
+/**
+ * What a check's commit records (docs/reference/tasks.md#a-carried-approval): by default the empty wrapper of Git's clean merge of the
+ * approved commit with a main commit, with the approved check's task diff.
+ *
+ * @param  array<string, mixed>  $overrides
+ * @return array<string, mixed>
+ */
+function carryFacts(array $overrides = []): array
+{
+    return [...['wrapped' => CarryMerge, 'parents' => [TaskDoneFixture::Commit, CarryMain], 'default_commit' => CarryMain, 'default_parents' => [CarryMain],
+        'git_merge' => true, 'tree_changed' => false, 'merge_base' => CarryMain, 'patch_id' => CarryPatch], ...$overrides];
+}
+
+/**
+ * A done task copy whose approved check C0 recorded its facts, and a newer passed handoff check C1 of its subtask with FACTS.
+ *
+ * @param  array<string, mixed>|null  $facts
+ * @return array{TaskDoneFixture, TaskCheck}
+ */
+function carryWorld(?array $facts = []): array
+{
+    $world = TaskDoneFixture::make();
+    $world->check->update(['merge_facts' => ['wrapped' => TaskDoneFixture::Commit, 'parents' => [str_repeat('a', 40)], 'default_commit' => str_repeat('a', 40),
+        'default_parents' => [str_repeat('a', 40)], 'git_merge' => false, 'tree_changed' => false, 'merge_base' => str_repeat('a', 40), 'patch_id' => CarryPatch]]);
+    $c1 = TaskDoneFixture::check($world->group, $world->subtask, CarryCommit);
+    $c1->update(['merge_facts' => $facts === null ? null : carryFacts($facts)]);
+
+    return [$world, $c1->refresh()];
+}
+
+it('carries the approval of C0 to a clean merge with main that keeps the task diff, records it once, and publish takes C1 as the done check', function (): void {
+    [$world, $c1] = carryWorld();
+
+    expect(TaskApprovalCarry::source($world->group, $c1)?->id)->toBe($world->check->id)
+        ->and(TaskApprovalCarry::source($world->group, $c1->refresh())?->id)->toBe($world->check->id);
+
+    $c1->refresh();
+    $activity = Activity::query()->where('description', TaskApprovalCarry::Activity)->sole();
+    expect($c1->approval_carried_from_check_id)->toBe($world->check->id)
+        ->and($c1->pr_title)->toBe(TaskDoneFixture::Title)
+        ->and($c1->pr_text_operation_id)->toBe($world->turn->id)
+        ->and($activity->subject_id)->toBe($world->group->id)
+        ->and($activity->properties?->only(['check_id', 'commit', 'source_check_id', 'source_commit', 'merge', 'parents', 'default_commit', 'patch_id', 'source_patch_id'])->all())->toBe([
+            'check_id' => $c1->id, 'commit' => CarryCommit, 'source_check_id' => $world->check->id, 'source_commit' => TaskDoneFixture::Commit, 'merge' => CarryMerge,
+            'parents' => [TaskDoneFixture::Commit, CarryMain], 'default_commit' => CarryMain, 'patch_id' => CarryPatch, 'source_patch_id' => CarryPatch,
+        ])
+        ->and(app(TaskGroupDone::class)->check($world->group->refresh())?->id)->toBe($c1->id);
+
+    $publish = app(StartTaskPublishAction::class)->execute($world->group->refresh(), new StartTaskPublishData, 'person', null);
+    expect($publish->input['check'])->toBe($c1->id)
+        ->and(data_get($publish->input, 'pull_request.title'))->toBe(TaskDoneFixture::Title);
+});
+
+it('needs a reviewer turn for a merge that Git did not make alone, a changed task diff, an extra commit or a wrapper that changes the tree', function (array $facts): void {
+    [$world, $c1] = carryWorld($facts);
+
+    expect(TaskApprovalCarry::source($world->group, $c1))->toBeNull()
+        ->and($c1->refresh()->approval_carried_from_check_id)->toBeNull()
+        ->and(Activity::query()->where('description', TaskApprovalCarry::Activity)->exists())->toBeFalse()
+        ->and(app(TaskGroupDone::class)->check($world->group->refresh()))->toBeNull();
+})->with([
+    'a conflict-resolved merge' => [['git_merge' => false]],
+    'a task diff that main changed without a conflict' => [['patch_id' => str_repeat('7', 40)]],
+    'an extra commit on the merge' => [['parents' => [CarryMerge], 'default_parents' => [], 'git_merge' => false]],
+    'a merge of an extra commit with main' => [['parents' => [str_repeat('8', 40), CarryMain]]],
+    'a merge with a commit that is not on main' => [['default_parents' => []]],
+    'a wrapper that changes the tree' => [['tree_changed' => true]],
+    'no task diff' => [['patch_id' => null]],
+]);
+
+it('carries nothing to or from a check that recorded no facts', function (bool $source): void {
+    [$world, $c1] = carryWorld($source ? [] : null);
+    if ($source) {
+        $world->check->update(['merge_facts' => null]);
+    }
+
+    expect(TaskApprovalCarry::source($world->group, $c1))->toBeNull();
+})->with(['the approved check' => [true], 'the new check' => [false]]);
+
+it('never carries across a rejected review, to a failed check, or in a group that requires a final review', function (Closure $change): void {
+    [$world, $c1] = carryWorld();
+    $change($world, $c1);
+
+    expect(TaskApprovalCarry::source($world->group->refresh(), $c1->refresh()))->toBeNull();
+})->with([
+    'a rejected C0' => [fn (TaskDoneFixture $world) => $world->check->update(['review_receipt' => ['verdict' => 'changes', 'findings' => ['correctness']]])],
+    'a rejected C1' => [fn (TaskDoneFixture $world, TaskCheck $c1) => $c1->update(['review_receipt' => ['verdict' => 'changes', 'findings' => ['correctness']]])],
+    'a newer reviewer turn on C1' => [fn (TaskDoneFixture $world) => TaskDoneFixture::reviewerTurn($world->group, $world->subtask, $world->reviewer, CarryCommit, now())],
+    'a failed C1' => [fn (TaskDoneFixture $world, TaskCheck $c1) => $c1->update(['status' => TaskCheckStatus::Failed])],
+    'a final review' => [fn (TaskDoneFixture $world) => Task::query()->create(['parent_id' => $world->group->id, 'position' => 2, 'title' => 'Final review', 'brief' => 'Review it.',
+        'status' => TaskStatus::Completed, 'type' => TaskType::FinalReview])],
+]);
+
+it('carries along a chain of clean merges', function (): void {
+    [$world, $c1] = carryWorld();
+    $c2 = TaskDoneFixture::check($world->group, $world->subtask, str_repeat('6', 40));
+    $c2->update(['merge_facts' => carryFacts(['parents' => [CarryCommit, str_repeat('5', 40)], 'default_parents' => [str_repeat('5', 40)]])]);
+
+    expect(TaskApprovalCarry::source($world->group, $c2->refresh()))->toBeNull();
+    TaskApprovalCarry::source($world->group, $c1);
+
+    expect(TaskApprovalCarry::source($world->group, $c2->refresh())?->id)->toBe($c1->id);
+});
+
+/** The world's group as a group with a pull request that Orbit may merge, and a GitHub whose reviewer's newest review approved APPROVED. */
+function carryMergeWorld(string $approved): TaskDoneFixture
+{
+    [$world, $c1] = carryWorld();
+    $world->group->project->update(['merge_check' => 'Required checks', 'source_access' => 'github_app']);
+    // Only a group that is no task copy reaches the approval: a copy's pull request is never Orbit's to merge (TaskPullRequest::refuseGroup).
+    $world->group->update(['taskable_type' => null, 'taskable_id' => null, 'pr_url' => 'https://github.com/example/trial/pull/7',
+        'watched_pr_url' => 'https://github.com/example/trial/pull/7', 'watched_pr_number' => 7, 'watched_pr_state' => 'open']);
+    $world->instance->update(['task_workspace_owner_id' => null]);
+    config(['task_pull_requests.reviewer' => 'nick']);
+    app(GitHubAppStore::class)->put(new GitHubAppCredentials(4242, 'gate', 'gate', 'example', 'organization', 'https://github.com/apps/gate', 'unused'));
+    app()->instance(GitHubApi::class, Mockery::mock(GitHubApi::class, function (MockInterface $github) use ($approved): void {
+        $github->shouldReceive('repositoryInstallation')->andReturn(7);
+        $github->shouldReceive('repositoryReviewsToken')->andReturn('reviews-token');
+        $github->shouldReceive('repositoryChecksToken')->andReturn('checks-token');
+        $github->shouldReceive('pullRequest')->andReturn(new GitHubPullRequest(GitHubPullRequestState::Open, true, 'clean', CarryCommit, 'main', draft: false, authorLogin: 'someone', fromFork: false));
+        $github->shouldReceive('checkRuns')->andReturn([new GitHubCheckRun('Required checks', 'success', null, status: 'completed', headSha: CarryCommit, appSlug: 'github-actions')]);
+        $github->shouldReceive('reviews')->andReturn([new GitHubReview(1, 2, 'nick', GitHubReviewState::Approved, $approved, new DateTimeImmutable('2026-11-29T10:00:00Z'), 'https://github.com/example/trial/pull/7#review-1', '')]);
+    }));
+
+    return $world;
+}
+
+function carryMergeCode(TaskDoneFixture $world): ?string
+{
+    try {
+        app(TaskPullRequestEvidence::class)->merge($world->group->refresh(), CarryCommit);
+
+        return null;
+    } catch (ResourceOperationException $exception) {
+        return $exception->errorCode;
+    }
+}
+
+it('accepts the reviewer\'s approval of C0 as the merge evidence of the head that it carries to', function (): void {
+    expect(carryMergeCode(carryMergeWorld(TaskDoneFixture::Commit)))->toBeNull();
+});
+
+it('refuses the approval of C0 for a head that it does not carry to, and an approval of another commit', function (Closure $change, string $approved): void {
+    $world = carryMergeWorld($approved);
+    $change($world);
+
+    expect(carryMergeCode($world))->toBe('tasks_pr.approval_missing');
+})->with([
+    'a changed task diff' => [fn (TaskDoneFixture $world) => TaskCheck::query()->where('commit_sha', CarryCommit)->update(['merge_facts' => json_encode(carryFacts(['patch_id' => str_repeat('7', 40)]))]), TaskDoneFixture::Commit],
+    'an approval of another commit' => [fn () => null, str_repeat('3', 40)],
+]);

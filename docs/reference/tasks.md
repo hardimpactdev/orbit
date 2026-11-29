@@ -184,6 +184,15 @@ Pest commands executed inside a task check inherit CI's bounded execution timeou
 
 Before running a handoff check (`phase: handoff`), `task-instance-check` runs `task-copy-base` and merges `refs/remotes/origin/<default>` if clean; merge conflicts fail the check with conflicting paths.
 
+The check's commit phase records the merge facts of the commit it wraps in the check's `merge_facts`. They are:
+
+- its parents, and which of them the merged default head holds;
+- whether its tree is Git's own clean merge of its two parents (`git merge-tree --write-tree`);
+- whether Orbit's commit changes that tree;
+- the `git patch-id --stable` of the task diff `merge-base(<default head>, <commit>)..<commit>`.
+
+A check with no default head records none. [A carried approval](#a-carried-approval) reads them.
+
 ### Handoff CI
 
 Projects requiring hosted CI on handoff checks record CI evidence in `result.ci`; container handoffs requiring hosted CI currently refuse with `tasks.instance_hosted_check_unavailable`.
@@ -269,11 +278,30 @@ Each blocking finding gives its [category](#the-review-receipt), file and line, 
 
 The reviewer's approved summary populates the pull request body when Orbit publishes the task branch.
 
+### A carried approval
+
+An approved check C0 may merge main. Its new passed handoff check C1 of the same subtask then takes C0's approval without a reviewer turn only when both conditions hold. `TaskApprovalCarry` is the one rule; publish, the merge round and the merge evidence all read it.
+
+The first condition is a clean merge. C1's commit wraps a merge with no tree change of its own. The merge's two parents are exactly C0's commit and a commit that the merged default head holds. Its tree is the tree Git's merge of the two makes on its own. A resolved conflict, an extra commit, or a merge of anything else fails it.
+
+The second condition is the same diff. C1's task diff has the patch-id of C0's. A change of main that touches the task's lines changes it, with or without a conflict.
+
+C0 is approved when the reviewer thread's newest turn approved exactly C0 and sent its pull request text. An approval that carried to C0 counts too. Nothing carries in these cases:
+
+- a rejected review: a review receipt with verdict `changes` on C0 or C1, or a newer reviewer turn;
+- a check that did not pass;
+- a check that recorded no merge facts;
+- a group with a final review subtask: a carried approval is no final review, and it writes no reviewed commit (ADR 0203).
+
+The first read that finds the carry records it on C1. `approval_carried_from_check_id` names C0, and C1 takes C0's pull request text unless a reviewer sent its own. An `approval carried` Activity entry on the group names both checks and both commits. It also names the merge, its parents, the default head and both patch-ids. Any other C1 needs a reviewer turn, as before.
+
 ## Publication, PRs, and merge
 
 ### Publish an external group
 
 `POST /api/v1/tasks/{task}/publish` (`tasks.publish`) exports the verified candidate bundle from the task copy, scans for secrets, pushes `task-{id}` to GitHub via a short-lived App token, and opens or updates the pull request.
+
+The done check is the newest handoff check of the last completed subtask. The reviewer approved it, or [a carried approval](#a-carried-approval) reached it. Publish takes either as approved, with the check's pull request text.
 
 ### Publication state
 
@@ -311,6 +339,8 @@ Projects that opt into automated review and merge allow Orbit to review incoming
 
 `POST /api/v1/tasks/{task}/pr-ready` (`tasks.pr_ready`), `POST /api/v1/tasks/{task}/pr-merge` (`tasks.pr_merge`), and `POST /api/v1/projects/{project}/pr-merge` (`project.pr_merge`) mark PRs ready and execute App-authenticated merges.
 
+`tasks.pr_merge` needs the reviewer's GitHub approval of the exact head. The approval of an approved commit also counts when it carries to the group's handoff check on that head ([A carried approval](#a-carried-approval)). Otherwise it refuses `tasks_pr.approval_missing`.
+
 ### No merge
 
 Task copy pull requests do not auto-merge through the legacy merge endpoint (`409 tasks.copy_pr_no_merge`); merge through GitHub or the configured review-and-merge workflow.
@@ -318,6 +348,8 @@ Task copy pull requests do not auto-merge through the legacy merge endpoint (`40
 ### The merge round
 
 `task:merge-round` resolves rebase/merge conflicts when a copy publish conflicts with a newer default branch.
+
+Each tick runs the next step after the conflicted publish: sync, implementer turn, handoff check C1, reviewer turn, publish. C0's approval may carry to C1 ([A carried approval](#a-carried-approval)). Then the round skips the reviewer turn and publishes C1 with C0's pull request text. Otherwise the reviewer reviews the merge.
 
 ### Trusted GitHub feedback
 
