@@ -1,26 +1,32 @@
 # Orbit literals in executor Rust that predate the literal check (docs/reference/executor.md#no-orbit-literal;
-# bin/check-executor-actions). One line each: the file, then the literal's word. A line leaves this list when its rewrite
-# takes the name from the order. No line joins it: bin/check-executor-actions fails a new line.
-apps/agent/crates/executor-core/src/server.rs .orbit-executor-bind.{}
-apps/agent/crates/executor/src/bus.rs /etc/orbit/executor/nats.json
-apps/agent/crates/executor/src/bus.rs orbit.node.{}.reads
-apps/agent/crates/executor/src/bus.rs orbit.receipts.{}
-apps/agent/crates/executor/src/bus.rs /var/lib/orbit/executor/blobs
-apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/enabled
-apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/gateway.pub
-apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/node
-apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/restore-threads
-apps/agent/crates/executor/src/lib.rs orbit-executor-relay
-apps/agent/crates/executor/src/lib.rs /var/lib/orbit/executor/journal
-apps/agent/crates/firewall/src/plan.rs orbit
-apps/agent/crates/firewall/src/plan.rs orbit:
-apps/agent/crates/power/src/incus.rs instance-{id}
-apps/agent/crates/power/src/incus.rs orbit-instances
-apps/agent/crates/power/src/incus.rs orbit-instances-nested
-apps/agent/crates/power/src/lib.rs app-instance-{id}.asleep
-apps/agent/crates/power/src/lib.rs /data/caddy/orbit/hibernation
-apps/agent/crates/power/src/lib.rs orbit-instances-nested
-apps/agent/crates/power/src/lib.rs --unit=orbit-instance-power-{id}
-apps/agent/crates/power/src/lib.rs /usr/local/libexec/orbit-instance-power
-apps/agent/crates/power/src/lib.rs /var/lib/orbit/executor/power
-apps/agent/crates/power/src/wake.rs app-instance-{id}.asleep
+# bin/check-executor-actions). One line each: the file, the literal's word, and how often the file holds it. A count falls, and
+# a line leaves, when a rewrite takes the name from the order. No line joins and no count rises: bin/check-executor-actions fails it.
+apps/agent/crates/executor-core/src/server.rs .orbit-executor-bind.{} 1
+apps/agent/crates/executor-core/src/server.rs /run/orbit-executor.sock 1
+apps/agent/crates/executor/src/bus.rs /etc/orbit/executor/nats.json 1
+apps/agent/crates/executor/src/bus.rs _INBOX.node-{node} 1
+apps/agent/crates/executor/src/bus.rs node-{node} 2
+apps/agent/crates/executor/src/bus.rs node-{node}: 1
+apps/agent/crates/executor/src/bus.rs orbit.node.{}.reads 1
+apps/agent/crates/executor/src/bus.rs orbit.receipts.{} 1
+apps/agent/crates/executor/src/bus.rs /var/lib/orbit/executor/blobs 1
+apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/enabled 1
+apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/gateway.pub 1
+apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/node 1
+apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/restore-threads 1
+apps/agent/crates/executor/src/lib.rs orbit-executor-relay 1
+apps/agent/crates/executor/src/lib.rs /var/lib/orbit/executor/journal 1
+apps/agent/crates/firewall/src/plan.rs orbit 1
+apps/agent/crates/firewall/src/plan.rs orbit: 1
+apps/agent/crates/power/src/incus.rs instance-{id} 1
+apps/agent/crates/power/src/incus.rs orbit-instances 1
+apps/agent/crates/power/src/incus.rs orbit-instances-nested 1
+apps/agent/crates/power/src/lib.rs /api/v1/runtime-activations/app-instance/{id} 1
+apps/agent/crates/power/src/lib.rs app-instance- 1
+apps/agent/crates/power/src/lib.rs app-instance-{id}.asleep 1
+apps/agent/crates/power/src/lib.rs /data/caddy/orbit/hibernation 1
+apps/agent/crates/power/src/lib.rs orbit-instances-nested 1
+apps/agent/crates/power/src/lib.rs --unit=orbit-instance-power-{id} 1
+apps/agent/crates/power/src/lib.rs /usr/local/libexec/orbit-instance-power 1
+apps/agent/crates/power/src/lib.rs /var/lib/orbit/executor/power 1
+apps/agent/crates/power/src/wake.rs app-instance-{id}.asleep 1
