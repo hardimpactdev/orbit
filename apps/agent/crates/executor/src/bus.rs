@@ -541,9 +541,11 @@ fn with_unverified_identity(mut line: serde_json::Value, wire: &[u8]) -> serde_j
 
 /// Whether the executor fetches an order's blobs before it runs. A `git.history.read` whose `count_set` or `reached` query
 /// has a shape the read refuses fetches none, so the read refuses it `git.input_invalid` whatever the cache or the store
-/// holds. Every other order fetches as before.
+/// holds. A `file.read` takes no blob, so it fetches none and its `content` refuses `host.input_invalid` alike. Every other
+/// order fetches as before.
 fn prefetched(action: orbit_executor_core::action::Action, input: &serde_json::Value) -> bool {
-    action != orbit_executor_core::action::Action::GitHistoryRead || !orbit_executor_git::history_shape_refused(input)
+    use orbit_executor_core::action::Action;
+    action != Action::FileRead && (action != Action::GitHistoryRead || !orbit_executor_git::history_shape_refused(input))
 }
 
 fn collect_blobs(value: &serde_json::Value, digests: &mut Vec<String>) {
@@ -660,6 +662,56 @@ mod tests {
             {"reached": {"commits": valid, "from": valid, "not": valid}},
         ]});
         assert!(prefetched(Action::GitHistoryRead, &input));
+    }
+
+    #[tokio::test]
+    async fn a_signed_file_read_with_a_blob_in_its_content_refuses_host_input_invalid_and_fetches_nothing() {
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        use orbit_executor_core::action::{Action, Enabled};
+        use orbit_executor_core::caller::Policy;
+        use orbit_executor_core::order::PinnedKeys;
+        // The real read handler, `Job::read`, on a client whose server never answers: a blob fetch could only fail or time
+        // out, never answer `host.input_invalid`, and an uncached digest stays uncached.
+        let client = async_nats::ConnectOptions::new().retry_on_initial_connect().connect("nats://127.0.0.1:1").await.expect("client");
+        let job = job_for(&client, &jetstream::new(client.clone()), "7");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Caddyfile");
+        std::fs::write(&path, b"example.test {\n}\n").expect("write");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let settings = Arc::new(Settings {
+            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: PinnedKeys::parse(&base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes())).expect("key"),
+            enabled: Enabled::parse("host").expect("families"),
+            node: "7".parse().expect("node"),
+        });
+        let families = crate::Families(orbit_executor_power::Power::new(orbit_executor_power::MIN_THREADS).expect("power"));
+        let executor = Arc::new(Executor::start(&dir.path().join("journal"), families, server::now_ms, |_| {}).expect("start").0);
+        let uncached = hex_digest(b"file.read content: a digest no Node has cached");
+        assert!(!blob_path(&uncached).exists(), "the digest starts uncached");
+        let shapes = [
+            serde_json::json!([{"blob": {"sha256": "bad"}}, 1]),
+            serde_json::json!([{"blob": {"sha256": uncached}}, 1]),
+            serde_json::json!({"blob": {"sha256": "bad"}}),
+            serde_json::json!({"blob": {"sha256": uncached}}),
+            serde_json::json!({"offset": 0, "length": 32_769, "blob": {"sha256": "bad"}}),
+            serde_json::json!({"offset": 0, "length": 32_769, "blob": {"sha256": uncached}}),
+            serde_json::json!({"offset": 0, "length": 1, "blob": {"sha256": uncached}}),
+        ];
+        for (nonce, content) in shapes.iter().enumerate() {
+            let input = serde_json::json!({"path": path.to_str().expect("utf-8"), "content": content});
+            assert!(!prefetched(Action::FileRead, &input), "{input}");
+            let payload = serde_json::json!({"action": "file.read", "node": "7", "target": "7", "operation": "read:7",
+                "nonce": format!("{:032x}", nonce + 1), "expires_ms": server::now_ms() + 4_000, "input": input});
+            let bytes = serde_json::to_vec(&payload).expect("json");
+            let engine = base64::engine::general_purpose::STANDARD;
+            let wire = format!("{}.{}", engine.encode(&bytes), engine.encode(key.sign(&bytes).to_bytes()));
+            let line = job.read(wire.as_bytes(), &settings, &executor, |_| {}).await;
+            assert_eq!((line["status"].as_str(), line["code"].as_str()), (Some("failed"), Some("host.input_invalid")), "{content}: {line}");
+            assert!(!blob_path(&uncached).exists(), "{content}: nothing is written to the cache");
+        }
+        // Another read that names blobs still fetches them.
+        assert!(prefetched(Action::InstanceWorkRead, &serde_json::json!({"state": {"blob": {"sha256": uncached}}})));
     }
 
     #[test]
