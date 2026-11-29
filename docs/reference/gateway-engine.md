@@ -414,7 +414,7 @@ The workspace unsaved-work read (`ContainerWorkspaceRead`) is no kind. Conn's Re
 | `instance.work_read` without all of the above | The predating signed read |
 | Neither, or a Gateway without a bus | The SSH reader, exactly as before |
 
-The features are `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.stashes_except`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes` and `git.history.reachable_skip`. The composed read keeps main's answer, field for field, and its reasons:
+The features are `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.stashes_except`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_sets` and `git.history.reachable_skip`. The composed read keeps main's answer, field for field, and its reasons:
 
 | Step | Read | Failure |
 | --- | --- | --- |
@@ -423,7 +423,7 @@ The features are `git.worktree.lossy_names`, `git.worktree.untracked_except`, `g
 | The work tree | `git.worktree.read` of `/srv/workspace` as `agent`, with `lossy_names`, `untracked_except` and `stashes_except`; never `renames` | Absent or failed is `not_a_repository` |
 | No recorded baseline | The default's container read the same way, as main's `default_now` | A default that cannot be read leaves `baseline: none` |
 | The commit counts | `git.history.read` `count_set`: `tips_refs` `heads`, `not_remotes`, `ignore_missing` | Failed is `not_a_repository` |
-| The held step | `reachable` pages with `not_remotes` and `skip`, then `reached` on the default | A default that cannot answer inherits nothing |
+| The held step | `reachable` pages with `tips_refs` `heads`, `count_set`'s `not`, `not_remotes` and `skip`, then `reached` on the default | A default that cannot answer inherits nothing |
 
 `untracked_except` carries the baseline's untracked set and the root `.env` and `.env.testing`. `stashes_except` carries the baseline's stashes. `count_set`'s `not` holds the baseline heads and the published commits. A branch counts when its own count is above 0, exactly when main's set holds its commit. The held step runs only for `default_now` with 1 to 5,000 such commits, as on main, and `count_set` then subtracts what it finds (`minus`).
 

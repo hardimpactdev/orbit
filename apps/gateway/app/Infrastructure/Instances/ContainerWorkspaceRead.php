@@ -70,8 +70,8 @@ final readonly class ContainerWorkspaceRead
     public const array ComposedActions = ['file.read', 'git.history.read', 'git.worktree.read', 'incus.instance.read'];
 
     /** The options of those reads it uses, each behind its own feature. */
-    public const array ComposedFeatures = ['git.history.count_set', 'git.history.reachable_not_remotes', 'git.history.reachable_skip',
-        'git.history.reached', 'git.worktree.lossy_names', 'git.worktree.stashes_except', 'git.worktree.untracked_except'];
+    public const array ComposedFeatures = ['git.history.count_set', 'git.history.reachable_not_remotes', 'git.history.reachable_sets',
+        'git.history.reachable_skip', 'git.history.reached', 'git.worktree.lossy_names', 'git.worktree.stashes_except', 'git.worktree.untracked_except'];
 
     /** Main's bound on the commits handed to the default's held step: above it nothing is inherited. */
     public const int HeldCommits = 5000;
@@ -456,7 +456,7 @@ final readonly class ContainerWorkspaceRead
         if ($defaultHeads !== null && $defaultHeads !== [] && $default !== null) {
             $lost = self::number($this->history($instance, $copy, [$set(['tips_refs' => ['heads']], [])], $deadline)[0]);
             if ($lost > 0 && $lost <= self::HeldCommits) {
-                $inherited = $this->held($instance, $default, $this->lost($instance, $copy, $tips, $negative, $deadline), $defaultHeads, $deadline);
+                $inherited = $this->held($instance, $default, $this->lost($instance, $copy, $not, $deadline), $defaultHeads, $deadline);
             }
         }
         $minus = $this->carry($instance, $inherited, $deadline);
@@ -475,19 +475,19 @@ final readonly class ContainerWorkspaceRead
 
     /**
      * The commits main hands the default's held step, `rev-list <tips> --not --remotes <negative>`, page by page, at most
-     * `HeldCommits`.
+     * `HeldCommits`. The tips are every ref under refs/heads/ (`tips_refs`) and `$not` is carried as `count_set` takes it, so no
+     * number of branches or baseline heads passes the order's 4 KiB.
      *
      * @param  array{project: string, name: string}  $copy
-     * @param  list<string>  $tips
-     * @param  list<string>  $negative
+     * @param  list<string>|array{blob: array{sha256: string}}  $not
      * @return list<string>
      */
-    private function lost(Instance $instance, array $copy, array $tips, array $negative, float $deadline): array
+    private function lost(Instance $instance, array $copy, array $not, float $deadline): array
     {
         $lost = [];
         $skip = 0;
         do {
-            $page = $this->history($instance, $copy, [['reachable' => ['tips' => $tips, 'not' => $negative, 'not_remotes' => true, 'skip' => $skip]]], $deadline)[0];
+            $page = $this->history($instance, $copy, [['reachable' => ['tips_refs' => ['heads'], 'not' => $not, 'not_remotes' => true, 'skip' => $skip]]], $deadline)[0];
             $commits = is_array($page) ? self::oids($page['commits'] ?? []) : [];
             array_push($lost, ...$commits);
             $more = is_array($page) && ($page['truncated'] ?? false) === true && is_int($page['next_skip'] ?? null) && $page['next_skip'] > $skip;

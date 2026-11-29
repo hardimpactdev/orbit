@@ -331,7 +331,9 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
         private function reachable(string $repository, array $reachable): array
         {
             expect($reachable['not_remotes'])->toBeTrue();
-            [, $listed] = $this->git($repository, ...['rev-list', '--ignore-missing', ...$reachable['tips'], '--not', '--remotes', ...$reachable['not']]);
+            $arguments = ['rev-list', '--ignore-missing', ...(in_array('heads', $reachable['tips_refs'] ?? [], true) ? ['--branches'] : []),
+                ...$this->list($reachable['tips'] ?? []), '--not', '--remotes', ...$this->list($reachable['not'] ?? [])];
+            [, $listed] = $this->git($repository, ...$arguments);
             $all = array_values(array_filter(explode("\n", $listed)));
             $commits = array_slice($all, $reachable['skip'], $this->page);
 
@@ -436,9 +438,13 @@ it('reads a copy without a baseline against the default now, with the held step 
     // The default moves on past the commits the clone inherited and never pushed: main's held step drops them.
     composedGit($this->folder.'/default', 'checkout', '-q', 'feature-a');
     composedCommit($this->folder.'/default', 'a.txt', "a3\n");
-    [$main, $composed, $executor] = composedBoth($this->clone, page: 1);
+    // Published commits the copy does not hold make `not` long enough to travel as a blob.
+    $published = array_map(static fn (int $index): string => hash('sha1', "published {$index}"), range(1, 8));
+    [$main, $composed, $executor] = composedBoth($this->clone, $published, page: 1);
+    $pages = collect($executor->orders)->map(fn (array $order): ?array => $order['input']['queries'][0]['reachable'] ?? null)->filter()->values();
     expect($main['baseline'])->toBe('default_now')->and($main['unpushed'])->toBe(1)->and($composed)->toBe($main)
-        ->and(collect($executor->orders)->filter(fn (array $order): bool => isset($order['input']['queries'][0]['reachable']))->count())->toBe(3);
+        ->and($pages)->toHaveCount(3)->and($pages[0]['tips_refs'])->toBe(['heads'])->and($pages[0])->not->toHaveKey('tips')
+        ->and(array_keys($pages[0]['not']))->toBe(['blob'])->and($pages->pluck('skip')->all())->toBe([0, 1, 2]);
 });
 
 it('inherits nothing above 5,000 lost commits, as main, and counts them all exactly', function (): void {
@@ -468,6 +474,7 @@ it('answers stopped and asleep without reading Git, and not_a_repository for a f
 
 it('composes only on a Node that reports every catalogue read and feature, else sends instance.work_read, decided on each read', function (): void {
     composedRecord($this->clone);
+    expect(ContainerWorkspaceRead::ComposedFeatures)->toContain('git.history.reachable_sets');
     $all = [...ContainerWorkspaceRead::ComposedActions, ContainerWorkspaceRead::ReadAction];
     foreach (ContainerWorkspaceRead::ComposedFeatures as $missing) {
         $executor = composedExecutor($all, array_values(array_diff(ContainerWorkspaceRead::ComposedFeatures, [$missing])));
