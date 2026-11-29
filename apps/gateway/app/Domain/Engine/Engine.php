@@ -77,8 +77,8 @@ final readonly class Engine
         // changes and the paths its tree walk left out as output.
         'file.ensure' => 'applied', 'dotenv.ensure' => 'applied', 'posix.acl.ensure' => 'output', 'ca.trust.ensure' => 'applied',
         'systemd.unit.ensure' => 'applied', 'docker.container.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output',
-        // The Incus instance read (ADR 0271 N3) answers the instance or `absent` as output.
-        'incus.instance.read' => 'output',
+        // The Incus reads (ADR 0271 N3) answer the instance or `absent`, and a pool's volumes, as output.
+        'incus.instance.read' => 'output', 'incus.volume.list' => 'output',
         // A Process restart's unit and container reads answer the run they pin, and its restarts how they restarted, as output.
         ProcessControlEngineFlow::UnitReadAction => 'output', ProcessControlEngineFlow::ContainerReadAction => 'output',
         ProcessControlEngineFlow::UnitRestartAction => 'output', ProcessControlEngineFlow::ContainerRestartAction => 'output',

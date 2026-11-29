@@ -7,6 +7,7 @@
 //! - [`acl_ensure`] (`incus.acl.ensure`): one network ACL in one project, or its absence.
 //! - [`device_ensure`] (`incus.device.ensure`): one device key of one instance, or its absence.
 //! - [`volume_ensure`] (`incus.volume.ensure`): one custom storage volume copied from a source volume or snapshot, or its absence.
+//! - [`volume_list`] (`incus.volume.list`): the type and name of each storage volume of one pool in one project, read only.
 //!
 //! The Gateway sends every project, instance, snapshot and profile name. The socket is the Incus default unless the input
 //! names another one.
@@ -15,6 +16,7 @@ mod acl;
 mod api;
 mod device;
 mod instance;
+mod list;
 mod read;
 mod volume;
 
@@ -36,6 +38,7 @@ pub use acl::acl_ensure;
 pub use api::NodeSystem;
 pub use device::device_ensure;
 pub use instance::instance_ensure;
+pub use list::{volume_list, Volume, VolumeList};
 pub use read::{instance_read, Disk, Expanded, InstanceRead, Origin, Snapshot};
 pub use volume::volume_ensure;
 

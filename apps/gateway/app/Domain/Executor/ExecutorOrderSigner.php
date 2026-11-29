@@ -47,6 +47,7 @@ final readonly class ExecutorOrderSigner
         'incus.instance.ensure',
         'incus.instance.read',
         'incus.volume.ensure',
+        'incus.volume.list',
         'instance.checkout',
         'instance.clone',
         'instance.club_key',
