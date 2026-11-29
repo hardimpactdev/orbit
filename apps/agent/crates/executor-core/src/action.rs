@@ -102,7 +102,8 @@ macro_rules! actions {
             /// expiry before the target lock is not journaled as one, and a result goes back only once its `done` record is durable.
             /// A Route withdrawal's DNS and site steps are fenced too: they run inside a receipt-bound removal. The Route actions are
             /// fenced for an engine-run Route update (route.update), whose target stays fenced until each receipt. The host primitives
-            /// that change a resource replace them in the Route flows (ADR 0271, Actions that predate the rule), so they are fenced too.
+            /// that change a resource replace them in the Route flows (ADR 0271, Actions that predate the rule), so they are fenced too. The
+            /// incus writes are fenced because they replace `instance.destroy`'s steps in its receipt-bound removal.
             pub fn receipt_fenced(self) -> bool {
                 match self {
                     $(Self::$variant => flag!(fenced; $($flag)*),)*
@@ -217,9 +218,9 @@ actions! {
     /// Read one HTTP answer with a bounded wait and a typed expectation (ADR 0271 N3). Read-only. Its target is the Node.
     HttpProbe = "http.probe", Host, Node, read_only;
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
-    IncusAclEnsure = "incus.acl.ensure", Incus, Node;
+    IncusAclEnsure = "incus.acl.ensure", Incus, Node, fenced;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
-    IncusDeviceEnsure = "incus.device.ensure", Incus, Node;
+    IncusDeviceEnsure = "incus.device.ensure", Incus, Node, fenced;
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
     /// socket (ADR 0271 N3). Its target is the Node, because the instance may not exist yet.
     IncusInstanceEnsure = "incus.instance.ensure", Incus, Node, fenced;
@@ -228,7 +229,7 @@ actions! {
     IncusInstanceRead = "incus.instance.read", Incus, Node, read_only;
     /// One custom Incus storage volume copied from a source volume or snapshot, or absent, through the Incus API (ADR 0271 N3).
     /// Its target is the Node.
-    IncusVolumeEnsure = "incus.volume.ensure", Incus, Node;
+    IncusVolumeEnsure = "incus.volume.ensure", Incus, Node, fenced;
     /// Check the copy's workspace out on its branch and merge its `.env` (ADR 0271). Its target is the copy.
     InstanceCheckout = "instance.checkout", Instance, Instance;
     /// Make an Instance container from its default's seed: its ACL, the seed copy and the T3 proxy (ADR 0271). Its target
