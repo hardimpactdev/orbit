@@ -609,26 +609,6 @@ mod tests {
     }
 
     #[test]
-    fn capability_report_lists_worktree_renames_with_the_git_family() {
-        use orbit_executor_core::action::Enabled;
-        use orbit_executor_core::caller::Policy;
-        use orbit_executor_core::order::PinnedKeys;
-
-        let settings = |families: &str| Settings {
-            policy: Policy::production(None, PathBuf::from("/usr/local/bin/orbit-agent")),
-            keys: PinnedKeys::parse("11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=").expect("valid key"),
-            enabled: Enabled::parse(families).expect("families"),
-            node: "7".parse().expect("node"),
-        };
-        let renames = serde_json::json!("git.worktree.renames");
-        assert!(capability_report(&settings("git"))["features"].as_array().expect("features").contains(&renames));
-        for other in ["host", "docker", "power"] {
-            let features = capability_report(&settings(other))["features"].clone();
-            assert!(!features.as_array().expect("features").contains(&renames), "{other}: {features}");
-        }
-    }
-
-    #[test]
     fn capability_report_lists_the_acl_tree_scope_its_options_and_strict_units_with_the_host_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
@@ -646,7 +626,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_report_lists_the_history_queries_and_objects_only_fetch_with_the_git_family() {
+    fn capability_report_lists_worktree_renames_the_history_queries_and_objects_only_fetch_with_the_git_family() {
         use orbit_executor_core::action::Enabled;
         use orbit_executor_core::caller::Policy;
         use orbit_executor_core::order::PinnedKeys;
@@ -659,10 +639,10 @@ mod tests {
         };
         assert_eq!(
             capability_report(&settings("git"))["features"],
-            serde_json::json!(["git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
+            serde_json::json!(["git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"])
         );
         let without = capability_report(&settings("host\ndocker"));
-        for feature in ["git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
+        for feature in ["git.worktree.renames", "git.history.ref", "git.history.common_paths", "git.fetch.objects_only"] {
             assert!(!without["features"].as_array().expect("features").contains(&serde_json::json!(feature)));
         }
     }

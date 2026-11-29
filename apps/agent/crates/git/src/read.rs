@@ -25,7 +25,7 @@ struct ReadInput {
     /// The read's budget, 1 ms to 10 s: every call is killed at it.
     #[serde(default, deserialize_with = "crate::given")]
     budget_ms: Option<u64>,
-    /// Detect renames as `git status --porcelain=v1` does by default, renames and no copies, so a rename is one path.
+    /// Detect renames, and copies where the repository asks, as `git status --porcelain=v1` does, so each is one path.
     #[serde(default)]
     renames: bool,
 }
@@ -74,7 +74,7 @@ pub enum Worktree {
         unmerged: u32,
         /// Tracked paths that differ from `HEAD`, in the index or the work tree.
         modified: Listed,
-        /// Only with `renames`: each path of `modified` that Git found renamed, and the path it was renamed from.
+        /// Only with `renames`: each path of `modified` that Git found renamed or copied, and the path it came from.
         #[serde(skip_serializing_if = "Option::is_none")]
         renamed_from: Option<BTreeMap<String, String>>,
         /// Untracked files that are not ignored.
@@ -116,24 +116,19 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
         ));
     }
     let branch = head_branch(system, CODE, &tree)?;
-    // `--renames` turns rename detection on whatever `status.renames` or `diff.renames` say, and never copy detection.
-    let renames = if input.renames {
-        "--renames"
-    } else {
-        "--no-renames"
-    };
-    let status = system.bytes(
-        CODE,
-        &tree,
-        &[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "-z",
-            "--untracked-files=all",
-            renames,
-        ],
-    )?;
+    // With `renames`, the status read takes no rename flag, so Git applies the repository's own `status.renames`, then
+    // `diff.renames`, then its default (renames, no copies), exactly as `git status --porcelain=v1` does.
+    let mut args = vec![
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--untracked-files=all",
+    ];
+    if !input.renames {
+        args.push("--no-renames");
+    }
+    let status = system.bytes(CODE, &tree, &args)?;
     let Status {
         head,
         staged,
@@ -245,7 +240,7 @@ fn listed(status: &[u8]) -> Result<Status<'_>, Failure> {
             listed.modified.push((field(rest, 7), None));
         } else if let Some(rest) = record.strip_prefix(b"2 ") {
             listed.count_xy(rest);
-            // `2 XY sub mH mI mW hH hI Xscore path`, only with `--renames`; the original path is the next field.
+            // `2 XY sub mH mI mW hH hI Xscore path`, a rename or a copy; the original path is the next field.
             let from = records
                 .next()
                 .ok_or_else(|| Failure::new(CODE, "status answered a rename without its source"))?;
