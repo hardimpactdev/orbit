@@ -820,3 +820,12 @@ impl<S: System> Incus<'_, S> {
         self.system.run(30, &full, None)
     }
 }
+
+/// The optional inputs that this family's actions take, each under the wire name of the action that takes it: the executor's capability report
+/// (`features`) names those of the enabled actions, and the Gateway sends an input only to a Node that names it.
+#[must_use]
+pub fn features() -> &'static [(&'static str, &'static [&'static str])] {
+    &[
+        ("instance.t3", &["instance.t3_pairing", "instance.fetch_seed"]),
+    ]
+}

@@ -186,3 +186,13 @@ pub fn ensure_rule(ufw: &impl Ufw, input: &serde_json::Value) -> Result<u32, Fai
 pub fn rule_list(ufw: &impl Ufw, input: &serde_json::Value) -> Result<owned::Listed, Failure> {
     owned::list(ufw, input)
 }
+
+/// The optional inputs that this family's actions take, each under the wire name of the action that takes it: the executor's capability report
+/// (`features`) names those of the enabled actions, and the Gateway sends an input only to a Node that names it.
+#[must_use]
+pub fn features() -> &'static [(&'static str, &'static [&'static str])] {
+    &[
+        // `ufw.ensure_rule` takes a rule's tuple, owned by its exact comment, and is receipt-fenced.
+        ("ufw.ensure_rule", &["ufw.ensure_rule_tuple", "ufw.ensure_rule_fenced"]),
+    ]
+}

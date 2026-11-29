@@ -126,3 +126,22 @@ pub(crate) fn not_converged(what: &str) -> Failure {
         format!("{what} reads back other than asked"),
     )
 }
+
+/// The optional inputs that this family's actions take, each under the wire name of the action that takes it: the executor's capability report
+/// (`features`) names those of the enabled actions, and the Gateway sends an input only to a Node that names it.
+#[must_use]
+pub fn features() -> &'static [(&'static str, &'static [&'static str])] {
+    &[
+        // The incus writes are receipt-fenced: an expiry before the target lock settles nothing, and the answer goes back only
+        // after its `done` record.
+        ("incus.acl.ensure", &["incus.acl.ensure_fenced"]),
+        ("incus.device.ensure", &["incus.device.ensure_fenced"]),
+        ("incus.volume.ensure", &["incus.volume.ensure_fenced"]),
+        // `incus.instance.read` takes `expanded: true`: the type, `ephemeral` and the expanded disk devices.
+        ("incus.instance.read", &["incus.instance.read_expanded"]),
+        // `incus.instance.ensure` `stopped` with `force` also stops a `Frozen` instance.
+        ("incus.instance.ensure", &["incus.instance.stop_frozen"]),
+        // `incus.volume.ensure` takes `with_snapshots` on `absent`: the delete takes the volume's snapshots and backups with it.
+        ("incus.volume.ensure", &["incus.volume.absent_snapshots"]),
+    ]
+}

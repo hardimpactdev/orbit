@@ -1319,3 +1319,28 @@ pub(crate) fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub(crate) fn below(folder: &Path, relative: &[u8]) -> PathBuf {
     folder.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(relative))
 }
+
+/// The optional inputs of `git.worktree.read`, each under the wire name of the action that takes it: the executor's capability report
+/// (`features`) names those of the enabled actions, and the Gateway sends an input only to a Node that names it.
+#[must_use]
+pub fn worktree_features() -> &'static [(&'static str, &'static [&'static str])] {
+    &[
+        // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it. And
+        // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named. And
+        // `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`: names as U+FFFD, untracked paths left out,
+        // bounded branch and stash lists, and stash entries left out.
+        ("git.worktree.read", &["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except"]),
+    ]
+}
+
+/// The optional inputs of `git.history.read` and `git.fetch`, each under the wire name of the action that takes it: the executor's capability report
+/// (`features`) names those of the enabled actions, and the Gateway sends an input only to a Node that names it.
+#[must_use]
+pub fn history_features() -> &'static [(&'static str, &'static [&'static str])] {
+    &[
+        // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`.
+        ("git.history.read", &["git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached"]),
+        // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
+        ("git.fetch", &["git.fetch.objects_only"]),
+    ]
+}
