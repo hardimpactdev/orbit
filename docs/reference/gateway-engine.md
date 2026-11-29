@@ -326,7 +326,7 @@ The same errors keep main's codes:
 
 `plan` trims the top folder and the branch of Unicode white space, as main's `str::trim` did. They must be `/srv/workspace` and the task branch. A tag of the branch's name makes Git answer `heads/<branch>`, which fails as on main. HEAD must name a commit.
 
-Main compared every local branch before and after the import. No counted read lists `refs/heads/`, and the full read refuses names main took, so only HEAD's branch is compared. A concurrent writer that moves another local branch during the sync is not detected: a known gap, whose smallest fix is a digest of the raw `refs/heads/` listing in the counted read.
+Main also compared every local branch before and after the import, only for its failure `HEAD or a local branch moved during the import`. The counted read lists no `refs/heads/`, and the full read refuses names main took. So the sync compares HEAD, its branch, the branch's existence and the head commit before and after, and no other branch. This is an accepted limit: a concurrent writer that moves another local branch during the sync is not detected, and no sync output depends on another branch.
 
 A Gateway check that refuses records main's public detail and `stderr_recorded`, such as `the origin has no default branch`. A Git or host primitive's failure carries its code and no diagnostic, so its detail is the generic sentence.
 

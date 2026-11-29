@@ -631,8 +631,8 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         $head = self::head($run);
         $plan = self::plan($run);
         $after = self::output($run, self::KeptAfter);
-        // HEAD's branch, its commit and the branch's existence as before. The other local branches are not read: no counted read
-        // lists them, a known gap (docs/reference/gateway-engine.md#taskssync).
+        // HEAD's branch, its commit and the branch's existence as before. No counted read lists the other local branches, and no
+        // output depends on them: an accepted limit (docs/reference/gateway-engine.md#taskssync).
         if (($after['state'] ?? null) !== 'present' || self::trimmed($after['branch'] ?? null) !== $plan['branch'] || ($after['head'] ?? null) !== $plan['branch_commit']
             || ($after['branch_exists'] ?? null) !== $plan['branch_exists']) {
             throw self::failed('HEAD or a local branch moved during the import');
