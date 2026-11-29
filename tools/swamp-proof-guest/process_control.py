@@ -22,10 +22,12 @@ class ProcessLane(CloneLane):
     before the case is touched."""
     KINDS = ('process.start', 'process.stop', 'schedule.enable')
     # A unit's start and stop and a Node timer compose the host family's strict systemd.unit.ensure; a container's start and stop
-    # the docker family's parity docker.container.ensure. The process family stays enabled, so the Node also reports
-    # process.ensure_state and the journal shows the Gateway no longer sends it. The family lines of the executor's `enabled` file.
-    FAMILY, PRESENT, ABSENT = 'host\nprocess\ndocker', 'systemd.unit.ensure', 'schedule.ensure_timer'
-    ALSO = ('process.ensure_state', 'docker.container.ensure')
+    # the docker family's parity docker.container.ensure. The process family stays enabled, as app-dev's enabled file names it,
+    # and holds no action. The family lines of the executor's `enabled` file.
+    FAMILY, PRESENT, ABSENT = 'host\nprocess\ndocker', 'systemd.unit.ensure', 'systemd.unit.read'
+    ALSO = ('docker.container.ensure',)
+    # The process family's actions, deleted with ADR 0271 row 5: an executor with the family enabled reports none of them.
+    DELETED = ('process.ensure_state', 'process.read_instance', 'process.restart', 'schedule.ensure_timer')
     UNIT_ACTION, CONTAINER_ACTION = 'systemd.unit.ensure', 'docker.container.ensure'
     # The inputs a family's acts in these lanes need, by the family line that enables them: a container's start or stop needs the
     # docker family's parity input, without which the whole Operation would go to Swamp. A lane that enables no docker family,
@@ -88,6 +90,8 @@ print(json.dumps(found))'''
         if enabled:
             missing = [feature for feature in self.features() if feature not in live.get('features', [])]
             require(not missing, f'executor did not report {missing}: {live.get("features")}')
+            kept = [action for action in self.DELETED if action in live['actions']]
+            require(not kept, f'executor still reports the deleted {kept}')
         return live
 
     def cli(self, *args, timeout=150):
@@ -598,11 +602,12 @@ print(json.dumps(found))'''
 
 
 class ProductionLane(ProcessLane):
-    """The non-production limit: the executor runs on app-dev and on app-prod, and both report every process action. A Process on
-    app-dev runs on the engine; one on app-prod, the Node the Gateway's roles place in production, runs wholly on Swamp."""
+    """The non-production limit: the executor runs on app-dev and on app-prod, and both report every unit primitive a Process verb
+    composes. A Process on app-dev runs on the engine; one on app-prod, the Node the Gateway's roles place in production, runs
+    wholly on Swamp."""
     KINDS = ('process.start', 'process.stop', 'process.restart')
-    FAMILY, PRESENT, ABSENT = 'host\nprocess', 'process.ensure_state', 'schedule.ensure_timer'
-    ALSO = ('process.read_instance', 'process.restart', 'systemd.unit.ensure')
+    FAMILY, PRESENT, ABSENT = 'host\nprocess', 'systemd.unit.ensure', 'systemd.unit.read'
+    ALSO = ('systemd.unit.read', 'systemd.unit.restart')
     PROD = 'app-prod'
     PROD_IP = '10.45.0.3'
     # What the engine composes each verb of a unit from (ProcessControlEngineFlow): app-prod reports all of it at the verb, so only
@@ -645,9 +650,10 @@ class ProductionLane(ProcessLane):
 
         def advertised():
             found = self.helper('capabilities', prod_id)
-            return found if all(action in found['actions'] for action in (self.PRESENT, *self.ALSO)) else None
+            actions = found['actions']
+            return found if all(action in actions for action in (self.PRESENT, *self.ALSO)) and not any(action in actions for action in self.DELETED) else None
 
-        report = wait_for(advertised, f'{node}: the executor did not report the process actions', 30)
+        report = wait_for(advertised, f'{node}: the executor did not report the unit primitives without the deleted process actions', 30)
         self.record('prod-executor', {'node': prod_id, 'roles': roles, 'advertisement': report})
 
     def prod_refused(self, name):
@@ -660,7 +666,7 @@ class ProductionLane(ProcessLane):
         for kind, live in (('process.stop', 'inactive'), ('process.start', 'active'), ('process.restart', 'active')):
             report = self.helper('capabilities', prod_id)
             actions, features = report['actions'], report.get('features', [])
-            require(all(action in actions for action in (self.PRESENT, *self.ALSO)), f'{self.PROD} stopped reporting the process actions: {actions}')
+            require(all(action in actions for action in (self.PRESENT, *self.ALSO)), f'{self.PROD} stopped reporting the unit primitives: {actions}')
             needed, inputs = self.VERB_NEEDS[kind]
             require(all(action in actions for action in needed) and all(feature in features for feature in inputs),
                     f'{self.PROD} does not report what the engine needs for {kind}: {needed} {inputs} in {report}')
@@ -672,7 +678,7 @@ class ProductionLane(ProcessLane):
             require(row['status'] == 'succeeded' and row['run'] and not row['run'].startswith('engine-') and after['ActiveState'] == live
                     and (kind != 'process.restart' or after['InvocationID'] != before['InvocationID']), f'{name}: {kind} on Swamp {row} {before} -> {after}')
             found[kind] = {'operation': operation, 'swamp_run': row['run'], 'engine_steps': len(self.steps(operation)), 'before': before, 'after': after,
-                           'advertised_actions': sorted(a for a in actions if a.startswith('process.')),
+                           'advertised_actions': sorted(a for a in actions if a.startswith('systemd.unit.')),
                            'engine_actions': list(needed), 'engine_features': list(inputs)}
         self.record(f'prod-refused-{name}', found)
 

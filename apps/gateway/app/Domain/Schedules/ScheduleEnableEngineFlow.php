@@ -24,9 +24,6 @@ use LogicException;
  * timer` did. The end records through the Schedule's own projection. A Node that does not report the primitive with
  * `systemd.unit.strict` keeps the whole Operation on Swamp (EngineKinds::routes).
  *
- * A step bound with the process family's `schedule.ensure_timer` before a release keeps that action's input, success rule and
- * failed steps until it ends; a new admission binds only `systemd.unit.ensure`.
- *
  * A native cron Schedule never reaches here (NativeSchedules sets its Swamp trigger and records the Operation); a timer in a
  * production release (`production_control`) or one that requests a run inside an Instance container (`container`) stays on
  * Swamp (EngineUnsupported).
@@ -37,8 +34,16 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
 
     public const string Action = 'systemd.unit.ensure';
 
-    /** The process family's timer action, which a step bound before the release still carries. */
-    public const string LegacyAction = 'schedule.ensure_timer';
+    /** The deleted process family's timer action, which the public detail of a failed step still reads as. */
+    private const string DetailAction = 'schedule.ensure_timer';
+
+    /**
+     * The timer action, deleted with ADR 0271 row 5 (Engine::retire): a step an Operation bound to it before that release fails
+     * with a code it gave, so its public failure reads as main's for the same phase.
+     *
+     * @var array<string, string>
+     */
+    public const array RetiredActions = [self::DetailAction => 'schedule.apply_failed'];
 
     /** The strict input of systemd.unit.ensure, which carries `report`. */
     public const string StrictFeature = 'systemd.unit.strict';
@@ -79,9 +84,10 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
         }
         self::admitted($operation);
         $id = ValidatedData::string($operation->input['id']);
-        // The input follows the action the step was bound with, so a step bound before a release keeps its own contract.
-        if (($run->steps[$step] ?? throw new LogicException('The Schedule step is not bound.'))->action === self::LegacyAction) {
-            return ['schedule_id' => $id, 'unit' => "orbit-schedule-{$id}.timer"];
+        // A step bound to the deleted timer action fails at Engine::retire before any order is signed.
+        $action = ($run->steps[$step] ?? throw new LogicException('The Schedule step is not bound.'))->action;
+        if ($action !== self::Action) {
+            throw new LogicException("The Schedule step is bound to [{$action}], which no primitive answers.");
         }
 
         // As Swamp's `enabled: true, ensure: running`, with the read-back the timer answers (`report`).
@@ -113,7 +119,8 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
     public function finish(Operation $operation, EngineRun $run): void
     {
         $failed = $run->failed();
-        // A strict unit step reads as the `schedule.ensure_timer` step it replaces, with the process family's code.
+        // A strict unit step reads as the `schedule.ensure_timer` step it replaces, with the process family's code; a retired
+        // step carries that code already.
         $code = (string) $failed?->error_code;
         $code = $failed?->action === self::Action ? self::BaseCodes[$code] ?? $code : $code;
         $data = match (true) {
@@ -122,7 +129,7 @@ final readonly class ScheduleEnableEngineFlow implements EngineDefinition, Engin
                     'schedule.state_mismatch' => 'Check the timer',
                     'schedule.read_failed' => 'check_timer',
                     default => 'timer',
-                }, 'detail' => self::LegacyAction.' '.$code, 'stderr_recorded' => false]],
+                }, 'detail' => self::DetailAction.' '.$code, 'stderr_recorded' => false]],
             $run->succeeded() => ['status' => 'succeeded', 'error_code' => null],
             default => ['status' => 'cancelled', 'error_code' => null],
         };

@@ -62,24 +62,23 @@ final readonly class Engine
      */
     private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
         InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed'],
-        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions];
+        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions,
+        'process.start' => ProcessControlEngineFlow::RetiredActions, 'process.stop' => ProcessControlEngineFlow::RetiredActions,
+        'process.restart' => ProcessControlEngineFlow::RetiredActions,
+        ScheduleEnableEngineFlow::Kind => ScheduleEnableEngineFlow::RetiredActions];
 
     /**
      * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
      * other success status is not its result.
      */
     private const array FencedSuccess = ['instance.destroy' => 'done', 'instance.fetch_branch' => 'output',
-        'tls.ensure_csr' => 'output', ProcessControlEngineFlow::Action => 'applied', ProcessControlEngineFlow::ReadAction => 'output',
-        // A restart step bound with the process family's actions before the release settles on their output until it ends.
-        ProcessControlEngineFlow::RestartAction => 'output',
-        // A Schedule step bound with the process family's timer action before the release settles on its read-back.
-        ScheduleEnableEngineFlow::LegacyAction => 'output',
+        'tls.ensure_csr' => 'output',
         // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
         // changes and the paths its tree walk left out as output.
         'file.ensure' => 'applied', 'dotenv.ensure' => 'applied', 'posix.acl.ensure' => 'output', 'ca.trust.ensure' => 'applied',
         'systemd.unit.ensure' => 'applied', 'docker.container.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output',
-        // The Incus instance read (ADR 0271 N3) answers the instance or `absent` as output.
-        'incus.instance.read' => 'output',
+        // The Incus reads (ADR 0271 N3) answer the instance or `absent`, and a pool's volumes, as output.
+        'incus.instance.read' => 'output', 'incus.volume.list' => 'output',
         // A Process restart's unit and container reads answer the run they pin, and its restarts how they restarted, as output.
         ProcessControlEngineFlow::UnitReadAction => 'output', ProcessControlEngineFlow::ContainerReadAction => 'output',
         ProcessControlEngineFlow::UnitRestartAction => 'output', ProcessControlEngineFlow::ContainerRestartAction => 'output',
@@ -165,11 +164,18 @@ final readonly class Engine
     /**
      * Retirement stops only a new use of a retired action (RetiredActions): a step bound to one that is still pending or sent fails
      * with the kind's code, before a receipt, deadline or retry settles or resends it, so no later step unlocks. A step that already
-     * ended stays as it ended, and every later step then decides its own outcome as before. Answers whether it failed the step.
+     * ended stays as it ended, and every later step then decides its own outcome as before. A code may follow one field of the
+     * Operation's intent (`[field => [value => code]]`), when the retired action failed differently by it. Answers whether it
+     * failed the step.
      */
     private static function retire(Operation $operation, OperationEngineStep $step, int $now): bool
     {
         $retired = self::RetiredActions[$operation->kind][$step->action] ?? null;
+        if (is_array($retired)) {
+            $field = (string) array_key_first($retired);
+            $value = $operation->input[$field] ?? null;
+            $retired = is_string($value) ? $retired[$field][$value] ?? null : null;
+        }
         if ($retired === null || ! in_array($step->status, ['pending', 'sent'], true)) {
             return false;
         }

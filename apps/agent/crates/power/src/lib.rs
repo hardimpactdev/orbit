@@ -1,7 +1,8 @@
 //! In-process whole-container sleep, wake and discard (ADR 0266 slices 4 and 5).
 //!
 //! The executor core supplies the per-target lock, Operation idempotency and recovery journal.
-//! State here is private to Rust until the production cutover; no Python helper is called.
+//! State here is private to Rust until the production cutover. The one call to the legacy Python helper is a discard with
+//! `legacy` ([`Power::discard_stopped`]), which clears the helper's own freeze state of a destroyed Instance.
 mod incus;
 mod plan;
 mod pool;
@@ -30,6 +31,21 @@ pub const SLEEP_INCOMPLETE: &str = "instance.container_sleep_incomplete";
 const READER_BOUND: Duration = Duration::from_secs(10);
 /// The refusal when a stalled restore reader of the target outlives [`READER_BOUND`].
 pub const READERS_BUSY: &str = "instance.restore_readers_busy";
+/// The refusal of a discard whose target is not stopped, or whose legacy helper did not answer `discarded`.
+pub const DISCARD_FAILED: &str = "instance.power_discard_failed";
+/// The legacy helper's discard, as main's `instance.destroy` runs it: under the helper's own unit for the Instance, which
+/// serializes with a helper still at work, bounded by `timeout`.
+const TIMEOUT: &str = "/usr/bin/timeout";
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
+const LEGACY_HELPER: &str = "/usr/local/libexec/orbit-instance-power";
+/// How often the legacy discard starts while the helper's unit is still loaded, and how long it waits between starts.
+const LEGACY_ATTEMPTS: u32 = 40;
+const LEGACY_RETRY: Duration = Duration::from_millis(250);
+/// `systemd-run`'s refusal while a unit of that name is loaded.
+const UNIT_LOADED: &str = "already loaded or has a fragment file";
+
+/// Runs one fixed command and returns its standard output, or its standard error when it fails.
+type Command = fn(&[String]) -> Result<String, String>;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::other(message)
@@ -164,6 +180,10 @@ pub struct Power {
     /// How long a sleep or discard waits for a target's stalled restore readers.
     reader_bound: Duration,
     reader: wake::Reader,
+    /// Runs the legacy helper's discard.
+    command: Command,
+    /// How long the legacy discard waits before it starts again while the helper's unit is loaded.
+    legacy_retry: Duration,
 }
 impl Power {
     /// The Node's power family with its one restore pool of `threads` threads, which the role sizes.
@@ -187,6 +207,8 @@ impl Power {
             readers: std::sync::Mutex::default(),
             reader_bound: READER_BOUND,
             reader: wake::restore,
+            command: run,
+            legacy_retry: LEGACY_RETRY,
         })
     }
 
@@ -279,6 +301,16 @@ impl Power {
         self.discard_stopped_with(&self.incus, id)
     }
 
+    /// [`Self::discard_stopped`] with `legacy`: after the same check, the legacy helper's discard runs first and must answer
+    /// `discarded`.
+    ///
+    /// # Errors
+    /// Returns [`DISCARD_FAILED`] with the helper's error, or what [`Self::discard_stopped`] returns. On refusal this engine's
+    /// saved limits and plan stay intact.
+    pub fn discard_stopped_legacy(&self, id: &str) -> io::Result<()> {
+        self.discard_stopped_legacy_with(&self.incus, id)
+    }
+
     /// Removes all executor freeze artifacts after signed destruction proved the admitted container absent.
     /// The caller holds the Instance's executor lock.
     ///
@@ -296,14 +328,57 @@ impl Power {
     }
 
     fn discard_stopped_with(&self, api: &dyn Api, id: &str) -> io::Result<()> {
+        Self::require_stopped(api, id)?;
+        self.discard(id)
+    }
+
+    fn discard_stopped_legacy_with(&self, api: &dyn Api, id: &str) -> io::Result<()> {
+        Self::require_stopped(api, id)?;
+        self.discard_legacy(id)?;
+        self.discard(id)
+    }
+
+    fn require_stopped(api: &dyn Api, id: &str) -> io::Result<()> {
         if !valid_id(id)
             || api
                 .instance(id)?
                 .is_some_and(|instance| instance.status != "stopped")
         {
-            return Err(invalid("instance.power_discard_failed"));
+            return Err(invalid(DISCARD_FAILED));
         }
-        self.discard(id)
+        Ok(())
+    }
+
+    /// Main's fixed call of the legacy helper's discard (`instance.destroy`): it removes the helper's freeze state of the
+    /// Instance. Only the id, a checked number, comes from the order. While the helper's unit is loaded, the call starts
+    /// again up to [`LEGACY_ATTEMPTS`] times.
+    fn discard_legacy(&self, id: &str) -> io::Result<()> {
+        let id = id.parse::<u64>().map_err(|_| invalid(DISCARD_FAILED))?.to_string();
+        let argv = [
+            TIMEOUT.to_owned(),
+            "60".to_owned(),
+            SYSTEMD_RUN.to_owned(),
+            format!("--unit=orbit-instance-power-{id}"),
+            "--wait".to_owned(),
+            "--pipe".to_owned(),
+            "--collect".to_owned(),
+            "--quiet".to_owned(),
+            LEGACY_HELPER.to_owned(),
+            "discard".to_owned(),
+            "--instance".to_owned(),
+            id,
+        ];
+        for attempt in 1..=LEGACY_ATTEMPTS {
+            match (self.command)(&argv) {
+                Ok(text) if serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|receipt| receipt["outcome"] == "discarded") => {
+                    return Ok(())
+                }
+                Ok(_) => return Err(io::Error::other(format!("{DISCARD_FAILED}: legacy discard did not report a terminal result"))),
+                Err(detail) if attempt < LEGACY_ATTEMPTS && detail.contains(UNIT_LOADED) => std::thread::sleep(self.legacy_retry),
+                Err(detail) => return Err(io::Error::other(format!("{DISCARD_FAILED}: {detail}"))),
+            }
+        }
+        unreachable!("the last attempt returns")
     }
 
     fn readers(&self, id: &str) -> std::sync::Arc<pool::Readers> {
@@ -845,6 +920,21 @@ fn marker_handlers<'a>(
 /// Whether a marked visit enters this route: it has no matcher or the exact marker matcher.
 fn reached(route: &serde_json::Value, root: &str, file: &str) -> bool {
     route.get("match").is_none() || marked(route, root, file)
+}
+
+/// Runs one fixed command, as main's `instance.destroy` runs its commands.
+fn run(argv: &[String]) -> Result<String, String> {
+    let (program, arguments) = argv.split_first().ok_or_else(|| "no command".to_owned())?;
+    let output = std::process::Command::new(program)
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
 }
 
 fn valid_id(id: &str) -> bool {

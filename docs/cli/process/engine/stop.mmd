@@ -40,12 +40,12 @@ sequenceDiagram
       %%> Step `converge` (`systemd.unit.ensure`, strict): Desired state: the unit is stopped and disabled at boot, as Swamp's `Set boot policy` / `Stop the Process` applies it: `{unit, enabled: false, state: stopped, budget_ms, strict: true, final_stop: true}`; an already-stopped unit only gets its boot policy, then the final plain `systemctl stop` (Swamp's `Stop the unit`) runs on every stop
       %%> The Node verifies, in strict mode: the unit must be loaded (`unit.missing` before any change), states compare exactly, and each phase has its own code
       %%> Target: the Process (`process-<id>`), so two orders for one Process run one after the other
-      %%> A step bound before the release with `process.ensure_state` keeps that action's input (`{process_id, runtime, name, state, boot}`) until it ends; a new admission binds only `systemd.unit.ensure`
+      %%> A step bound before the release to the deleted `process.ensure_state` fails at `Engine::retire` as `process.apply_failed` before any order (detail `process.ensure_state process.apply_failed`); a new admission binds only `systemd.unit.ensure`
     else Docker container
       EN->>N: Ensure the container<br/>stopped · parity
       %%> Step `converge` (`docker.container.ensure`, parity): Desired state: the container is stopped, as Swamp's `Stop the container` applies it: `{parity: true, name, state: stopped, image, timeout_seconds: 20}`; one read, then `POST /containers/<id>/stop` only when State.Status is not exactly `exited`; an already-stopped container changes nothing
       %%> The Node verifies, in parity mode: the first read answers that exact name (`docker.container_missing` otherwise), and each phase has its own code
-      %%> A step bound before the release with `process.ensure_state` keeps that action's input (`{process_id, runtime, name, state, image}`) until it ends; a new admission binds only `docker.container.ensure`
+      %%> A step bound before the release to the deleted `process.ensure_state` fails at `Engine::retire` as `process.apply_failed` before any order (detail `process.ensure_state process.apply_failed`); a new admission binds only `docker.container.ensure`
     end
     alt host systemd unit
       N-->>EN: Observed state<br/>loaded · inactive · boot policy
