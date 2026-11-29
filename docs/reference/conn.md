@@ -49,7 +49,7 @@ Devices bind to a shared profile (`GET /me`, `PUT /me/profile`) storing settings
 
 ### Panels
 
-`panels` stores Orbit-hosted web panel descriptors (`{"schema": 1, "items": [{"id", "name", "url", "icon"?, "needsProject"?, "platforms"?, "tools"?}]}`) up to 32 panels / 128 KB. Any agent or client on any active Node can patch `panels` via `PATCH /api/v1/conn/profiles/{profile}/settings` (or the `conn-profile-settings-patch` MCP tool), broadcasting `conn.profile.updated` to every desktop and mobile device bound to that profile.
+`panels` stores Orbit-hosted web panel descriptors (`{"schema": 1, "items": [{"id", "name", "url", "previewUrl"?, "orbitProject"?, "icon"?, "needsProject"?, "platforms"?, "tools"?}]}`) up to 32 panels / 128 KB. `url` is the panel's canonical default route (typically the `default` Instance), while optional `previewUrl` temporarily points clients at an alternate route (such as a feature Instance route) without overwriting `url`, and optional `orbitProject` names the owning Orbit Project slug so clients and agents can discover or spin up feature Instances instead of modifying `default`. Any agent or client on any active Node can patch `panels` via `PATCH /api/v1/conn/profiles/{profile}/settings` (or the `conn-profile-settings-patch` MCP tool), broadcasting `conn.profile.updated` to every Conn device bound to that profile.
 
 ### Profile events
 

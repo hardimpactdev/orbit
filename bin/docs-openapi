@@ -1884,15 +1884,17 @@ def conn_settings_body(name):
         }}},
     }}
     sidebar_hidden_threads = {**attached_threads, 'description': 'Serialized at most 64 KB. The whole list of threads the sidebar hides: each thread once. Only the form is checked; it attaches nothing and opens no access. Null stores an empty list. See /reference/conn#sidebar-hidden-threads.'}
-    panels = {'type': 'object', 'additionalProperties': False, 'required': ['schema', 'items'], 'description': 'Serialized at most 128 KB. Synced Orbit-hosted web panels shared across desktop and mobile devices bound to this profile. Null removes the section. See /reference/conn#panels.', 'properties': {
+    panels = {'type': 'object', 'additionalProperties': False, 'required': ['schema', 'items'], 'description': 'Serialized at most 128 KB. Synced Orbit-hosted web panels shared across Conn clients bound to this profile. Null removes the section. See /reference/conn#panels.', 'properties': {
         'schema': {'type': 'integer', 'minimum': 1, 'maximum': 1000},
         'items': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['id', 'name', 'url'], 'properties': {
             'id': {'type': 'string', 'minLength': 1, 'maxLength': 48, 'pattern': '^[a-z0-9][a-z0-9-]{0,47}$(?![\\s\\S])', 'description': 'Unique panel slug in the list.'},
             'name': {'type': 'string', 'minLength': 1, 'maxLength': 100},
-            'url': {'type': 'string', 'minLength': 1, 'maxLength': 1024, 'description': 'HTTPS URL (or loopback http://127.0.0.1 / localhost / [::1]) without embedded credentials.'},
+            'url': {'type': 'string', 'minLength': 1, 'maxLength': 1024, 'description': 'Canonical default HTTPS URL (or loopback http://127.0.0.1 / localhost / [::1]) without embedded credentials.'},
+            'previewUrl': {'type': ['string', 'null'], 'maxLength': 1024, 'description': 'Optional active preview/feature-instance route URL overriding `url` without losing the canonical default route. Send null to reset back to `url`.'},
+            'orbitProject': {'type': ['string', 'null'], 'maxLength': 100, 'pattern': '^[a-z0-9][a-z0-9-]{0,99}$(?![\\s\\S])', 'description': 'Optional Orbit Project slug backing this panel so clients and agents can discover or create feature Instances instead of editing `default`.'},
             'icon': {'type': ['string', 'null'], 'maxLength': 64},
             'needsProject': {'type': 'boolean'},
-            'platforms': {'type': 'array', 'maxItems': 4, 'items': {'type': 'string', 'enum': ['desktop', 'mobile']}, 'description': 'Optional target platforms. Omit or leave empty to enable on both desktop and mobile.'},
+            'platforms': {'type': 'array', 'maxItems': 4, 'items': {'type': 'string', 'enum': ['desktop', 'mobile']}, 'description': 'Optional target platforms. Omit or leave empty for all platforms.'},
             'tools': {'type': 'array', 'maxItems': 32, 'items': {'type': 'object', 'additionalProperties': False, 'required': ['name'], 'properties': {
                 'name': {'type': 'string', 'minLength': 1, 'maxLength': 100, 'pattern': '^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}$(?![\\s\\S])'},
                 'description': {'type': 'string', 'maxLength': 500},

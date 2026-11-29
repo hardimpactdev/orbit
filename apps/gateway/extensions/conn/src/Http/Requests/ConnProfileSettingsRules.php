@@ -43,6 +43,8 @@ final class ConnProfileSettingsRules
 
     private const string PanelId = '/\A[a-z0-9][a-z0-9-]{0,47}\z/';
 
+    private const string OrbitProjectSlug = '/\A[a-z0-9][a-z0-9-]{0,99}\z/';
+
     private const string PanelToolName = '/\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}\z/';
 
     private const int MaxPanelUrlChars = 1024;
@@ -144,8 +146,8 @@ final class ConnProfileSettingsRules
     }
 
     /**
-     * Synced Orbit-hosted web panels shared across desktop and mobile clients bound to this profile:
-     * `{"schema": 1, "items": [{"id": "orbit", "name": "Orbit", "url": "https://orbit-panel.orbit", ...}]}`.
+     * Synced Orbit-hosted web panels shared across Conn clients bound to this profile:
+     * `{"schema": 1, "items": [{"id": "orbit", "name": "Orbit", "url": "https://orbit-panel.orbit", "previewUrl": null, "orbitProject": "orbit-panel", ...}]}`.
      *
      * @return array<string, list<mixed>>
      */
@@ -155,10 +157,12 @@ final class ConnProfileSettingsRules
             $path => ['array:schema,items'],
             "{$path}.schema" => ['required', 'integer:strict', 'min:1', 'max:1000'],
             "{$path}.items" => ['present', 'list', 'max:'.ConnProfileSections::MaxPanels],
-            "{$path}.items.*" => ['array:id,name,url,icon,needsProject,platforms,tools'],
+            "{$path}.items.*" => ['array:id,name,url,previewUrl,orbitProject,icon,needsProject,platforms,tools'],
             "{$path}.items.*.id" => ['required', 'string', 'regex:'.self::PanelId, 'distinct'],
             "{$path}.items.*.name" => ['required', 'string', 'min:1', 'max:100'],
             "{$path}.items.*.url" => ['required', 'string', 'max:'.self::MaxPanelUrlChars, self::panelUrl(...)],
+            "{$path}.items.*.previewUrl" => ['sometimes', 'nullable', 'string', 'max:'.self::MaxPanelUrlChars, self::panelUrl(...)],
+            "{$path}.items.*.orbitProject" => ['sometimes', 'nullable', 'string', 'regex:'.self::OrbitProjectSlug],
             "{$path}.items.*.icon" => ['sometimes', 'nullable', 'string', 'max:64'],
             "{$path}.items.*.needsProject" => ['sometimes', 'boolean'],
             "{$path}.items.*.platforms" => ['sometimes', 'list', 'max:4', self::distinctStrings(...)],

@@ -103,6 +103,8 @@ describe('ConnProfile panels section', function (): void {
                 'id' => 'orbit',
                 'name' => 'Orbit',
                 'url' => 'https://orbit-panel.orbit',
+                'previewUrl' => 'https://feat-metrics.orbit-panel.test',
+                'orbitProject' => 'orbit-panel',
                 'icon' => 'orbit',
                 'needsProject' => false,
                 'platforms' => ['desktop', 'mobile'],
@@ -229,6 +231,19 @@ describe('ConnProfile panels section', function (): void {
                 ['id' => 'bad', 'name' => 'Bad', 'url' => $badUrl],
             ]))->assertStatus(422)
                 ->assertJsonStructure(['error' => ['details' => ['sections.panels.value.items.0.url']]]);
+
+            panels_patch($this->desktop, 0, panels_value([
+                ['id' => 'bad', 'name' => 'Bad', 'url' => 'https://orbit-panel.orbit', 'previewUrl' => $badUrl],
+            ]))->assertStatus(422)
+                ->assertJsonStructure(['error' => ['details' => ['sections.panels.value.items.0.previewUrl']]]);
+        }
+
+        // Invalid orbitProject slugs
+        foreach (['OrbitPanel', '-leading', 'has space', 'a/b'] as $badSlug) {
+            panels_patch($this->desktop, 0, panels_value([
+                ['id' => 'orbit', 'name' => 'Orbit', 'url' => 'https://orbit-panel.orbit', 'orbitProject' => $badSlug],
+            ]))->assertStatus(422)
+                ->assertJsonStructure(['error' => ['details' => ['sections.panels.value.items.0.orbitProject']]]);
         }
 
         // Duplicate panel ids
@@ -282,6 +297,46 @@ describe('ConnProfile panels section', function (): void {
             ->assertJsonPath('error.details', ['sections.panels.value' => ['The section is larger than 128 KB.']]);
     });
 
+    it('lets an agent switch previewUrl to a feature instance and reset it to null while preserving url and orbitProject', function (): void {
+        $initial = panels_value([
+            [
+                'id' => 'orbit',
+                'name' => 'Orbit',
+                'url' => 'https://orbit-panel.orbit',
+                'orbitProject' => 'orbit-panel',
+            ],
+        ]);
+        panels_patch($this->desktop, 0, $initial)->assertOk();
+
+        $switched = panels_value([
+            [
+                'id' => 'orbit',
+                'name' => 'Orbit',
+                'url' => 'https://orbit-panel.orbit',
+                'previewUrl' => 'https://feat-metrics.orbit-panel.test',
+                'orbitProject' => 'orbit-panel',
+            ],
+        ]);
+        panels_patch($this->beast, 1, $switched)->assertOk()
+            ->assertJsonPath('data.settings.panels.items.0.url', 'https://orbit-panel.orbit')
+            ->assertJsonPath('data.settings.panels.items.0.previewUrl', 'https://feat-metrics.orbit-panel.test')
+            ->assertJsonPath('data.settings.panels.items.0.orbitProject', 'orbit-panel');
+
+        $reset = panels_value([
+            [
+                'id' => 'orbit',
+                'name' => 'Orbit',
+                'url' => 'https://orbit-panel.orbit',
+                'previewUrl' => null,
+                'orbitProject' => 'orbit-panel',
+            ],
+        ]);
+        panels_patch($this->beast, 2, $reset)->assertOk()
+            ->assertJsonPath('data.settings.panels.items.0.url', 'https://orbit-panel.orbit')
+            ->assertJsonPath('data.settings.panels.items.0.previewUrl', null)
+            ->assertJsonPath('data.settings.panels.items.0.orbitProject', 'orbit-panel');
+    });
+
     it('publishes panels in the OpenAPI schema and conn-profile-settings-patch MCP tool', function (): void {
         $spec = json_decode((string) file_get_contents(base_path('../../docs/openapi.json')), true, flags: JSON_THROW_ON_ERROR);
         $tool = collect(ToolManifest::default()->definitions())->firstWhere('name', 'conn-profile-settings-patch');
@@ -295,7 +350,8 @@ describe('ConnProfile panels section', function (): void {
             [$value, $null] = $sections['properties'][ConnProfileSections::Panels]['properties']['value']['oneOf'];
             expect($null)->toBe(['type' => 'null'], $source)
                 ->and($value['required'])->toBe(['schema', 'items'], $source)
-                ->and($value['properties']['items']['maxItems'])->toBe(ConnProfileSections::MaxPanels, $source);
+                ->and($value['properties']['items']['maxItems'])->toBe(ConnProfileSections::MaxPanels, $source)
+                ->and(array_keys($value['properties']['items']['items']['properties']))->toContain('previewUrl', 'orbitProject');
         }
     });
 });
