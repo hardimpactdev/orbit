@@ -484,7 +484,9 @@ So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one a
 
 No Node file order acts on the executor's own configuration folder, where the link policy lives, or on anything under it. The folder is the one that holds the executor's `enabled` file, `/etc/orbit/executor` on a Node; the executor names it to the host family itself, so the Rust host code holds no path for it.
 
-`file.ensure` in every state, `file.line.ensure`, `json.ensure`, `dotenv.ensure`, `config.apply` (each file, the lock and `recovery_dir`) and `posix.acl.ensure` refuse a path that is the folder or under it, as spelled or resolved through every link on the way and a final link, a dangling one included. A recursive removal and a `scope: tree` access list also refuse a path that holds the folder. The executor applies the same rule (`orbit_executor_host::own_config_outside`) before it hands an order of another family that writes a Node path to that family: `git.bundle.ensure` (`path`), `git.checkout` (`worktree`, which also refuses a worktree that holds the folder) and `tls.ensure_csr` (`directory` and `key`). The refusal is `host.own_config`, before any lookup, command or change. An order with `at` acts inside the instance and is not affected.
+`file.ensure` in every state, `file.line.ensure`, `json.ensure`, `dotenv.ensure`, `config.apply` (each file, the lock and `recovery_dir`) and `posix.acl.ensure` refuse a path that is the folder or under it, as spelled or resolved through every link on the way and a final link, a dangling one included. A recursive removal and a `scope: tree` access list also refuse a path that holds the folder.
+
+The executor applies the same rule (`orbit_executor_host::own_config_outside`) before it hands an order of another family that writes a Node path to that family: `git.bundle.ensure` (`path`), `git.checkout` (`worktree`, which also refuses a worktree that holds the folder) and `tls.ensure_csr` (`directory` and `key`). The refusal is `host.own_config`, before any lookup, command or change. An order with `at` acts inside the instance and is not affected.
 
 #### Inside an instance
 
