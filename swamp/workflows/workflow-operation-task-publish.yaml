@@ -491,7 +491,7 @@ jobs:
           # unless this pass ends cleanly: a reference with a NUL byte, an error of a command, or a result that is not the list less
           # exactly the exempt words it holds leaves it whole.
           : >"$work/exempt"
-          if tr -d '\000' <"$ORBIT_FILE" | cmp -s - "$ORBIT_FILE" && tr -d '\000' <"$work/rendered" | cmp -s - "$work/rendered"; then
+          if [ "$(cat "$ORBIT_FILE" "$work/rendered" | tr -d -c '\000' | wc -c)" -eq 0 ]; then
             awk -v quote="'" '
               function mode(name, list, all, count, i) { count = split(list, all, " "); for (i = 1; i <= count; i++) { public[name, all[i]] = 1; word[all[i]] = 1 } }
               BEGIN {
