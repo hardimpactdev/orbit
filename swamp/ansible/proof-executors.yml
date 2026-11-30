@@ -1,0 +1,16 @@
+---
+# Runs on the task VM or copy through the proof's Ansible controller (swamp/proof/runner/fleet.py install_executors). The Incus connection
+# reaches only the disposable nested guests. Each batch's setup installs and configures the executor of the proof's agent delivery with
+# the converge's own tasks, from the intent that the nested Gateway's converge plans (NodeExecutorInput), before any case starts.
+- name: Install the delivery executor on the proof fleet
+  hosts: all
+  connection: community.general.incus
+  remote_user: root
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    intent:
+      executor: "{{ proof_executor_intents[inventory_hostname] }}"
+  tasks:
+    - name: Install and configure the executor as a converge does
+      ansible.builtin.import_tasks: tasks/node-executor.yml

@@ -1,12 +1,12 @@
 """Process start/stop and Node-timer Schedule enable through the signed executor and through Swamp, read back on the Node."""
 import json
 import time
+from pathlib import Path
 
 from clone_lifecycle import (
     ENGINE_UNIT,
     EXECUTOR,
     EXECUTOR_UNIT,
-    STAGED,
     TERMINAL,
     CloneLane,
     require,
@@ -637,7 +637,8 @@ class ProductionLane(ProcessLane):
         settings = self.helper('configuration')
         self.prod_installed = True
         self.guest(node, 'useradd', '--system', '--home-dir=/nonexistent', '--shell=/usr/sbin/nologin', 'orbit-executor-relay')
-        self.push(node, STAGED / 'orbit-executor', EXECUTOR)
+        # app-prod's roles enable no family, so the batch setup installed no executor there: the fixture installs the same delivery's.
+        self.push(node, Path(self.run.fleet.executor['file']), EXECUTOR)
         self.guest(node, 'install', '-d', '/etc/orbit/executor')
         self.put(node, '/etc/systemd/system/' + EXECUTOR_UNIT, settings['executor_unit'])
         for name, content in {'gateway.pub': settings['executor_keys'], 'node': str(prod_id) + '\n', 'nats.json': settings['executor_bus'],
@@ -649,6 +650,7 @@ class ProductionLane(ProcessLane):
         require(self.prod_firewall, 'the proof Gateway NATS rule for app-prod was already present')
         self.systemctl(node, 'daemon-reload')
         self.systemctl(node, 'start', EXECUTOR_UNIT)
+        self.executor_digests(node)
 
         def advertised():
             found = self.helper('capabilities', prod_id)

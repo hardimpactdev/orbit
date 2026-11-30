@@ -9,7 +9,7 @@ use Illuminate\Validation\ValidationException;
 /**
  * The sections of a profile's settings document. Each section has its own version, so two devices that
  * change different sections never conflict. A section is `workspaces`, `appearance`, `attachedThreads`,
- * `sidebarHiddenThreads`, or `devices.<type>`, where `<type>` names a kind of device such as `desktop` or `iphone`.
+ * `sidebarHiddenThreads`, `panels`, or `devices.<type>`, where `<type>` names a kind of device such as `desktop` or `iphone`.
  */
 final readonly class ConnProfileSections
 {
@@ -26,8 +26,11 @@ final readonly class ConnProfileSections
      */
     public const string SidebarHiddenThreads = 'sidebarHiddenThreads';
 
+    /** Synced Orbit-hosted web panels shared across desktop and mobile devices bound to this profile. */
+    public const string Panels = 'panels';
+
     /** The sections that are one name each; the device sections are `devices.<type>`. */
-    public const array Named = [self::Workspaces, self::Appearance, self::AttachedThreads, self::SidebarHiddenThreads];
+    public const array Named = [self::Workspaces, self::Appearance, self::AttachedThreads, self::SidebarHiddenThreads, self::Panels];
 
     private const string DevicePrefix = 'devices.';
 
@@ -43,6 +46,12 @@ final readonly class ConnProfileSections
     public const int MaxAttachedThreads = 500;
 
     public const int MaxAttachedThreadsBytes = 64 * 1024;
+
+    public const int MaxPanels = 32;
+
+    public const int MaxPanelTools = 32;
+
+    public const int MaxPanelsBytes = 128 * 1024;
 
     public const int MaxDocumentBytes = 4 * 1024 * 1024;
 

@@ -570,3 +570,21 @@ fn mounts_in_a_namespace() {
         assert!(std::process::Command::new("umount").arg(&point).status().expect("umount").success(), "{}", point.display());
     }
 }
+
+#[test]
+fn config_then_the_unshift_each_change_the_copy_under_the_etag_they_read() {
+    let pool = Pool::new();
+    let fake = fake(&pool);
+    let mut order = existing(&fake);
+    order["source"] = json!({"project": "seeds", "instance": "seed", "snapshot": "base"});
+    order["profiles"] = json!(["default"]);
+    order["config"] = json!({"limits.cpu": "2"});
+
+    assert_eq!(instance_ensure(&order), Ok(3), "the config, the shift and the start");
+
+    assert_eq!(named(&pool.file()), (5, 6));
+    let patches: Vec<_> = requests(&fake).into_iter().filter(|(method, _, _)| method == "PATCH").map(|(_, _, body)| body).collect();
+    assert_eq!(patches, [json!({"config": {"limits.cpu": "2"}}), json!({"config": {UNSHIFT_KEY: UUID}})]);
+    assert_eq!(fake.config_of("copy-1")["limits.cpu"], "2");
+    assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Running"));
+}

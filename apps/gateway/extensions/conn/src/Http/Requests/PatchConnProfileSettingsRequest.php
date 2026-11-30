@@ -47,6 +47,10 @@ final class PatchConnProfileSettingsRequest extends FormRequest
                 $value["{$path}.value.threads"][] = self::refuseObject(...);
             }
 
+            if ($section === ConnProfileSections::Panels && $raw instanceof stdClass && ($raw->value ?? null) instanceof stdClass && ($raw->value->items ?? null) instanceof stdClass) {
+                $value["{$path}.value.items"][] = self::refuseObject(...);
+            }
+
             $rules += [
                 $path => ['array:version,value'],
                 "{$path}.version" => ['required', 'integer:strict', 'min:0'],
@@ -193,7 +197,7 @@ final class PatchConnProfileSettingsRequest extends FormRequest
         }
 
         if ($unknown !== []) {
-            $fail('Unknown section: '.implode(', ', $unknown).'. A section is workspaces, appearance, attachedThreads, sidebarHiddenThreads, or devices.<type>.');
+            $fail('Unknown section: '.implode(', ', $unknown).'. A section is workspaces, appearance, attachedThreads, sidebarHiddenThreads, panels, or devices.<type>.');
         }
     }
 }

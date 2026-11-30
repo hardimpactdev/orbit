@@ -18,6 +18,8 @@ struct Fake {
     socket: String,
     /// Every request target the fake received, with its size of answer.
     requests: Arc<Mutex<Vec<(String, usize)>>>,
+    /// How long the fake waits before each answer.
+    pause: Arc<Mutex<std::time::Duration>>,
     /// The raw answers to `GET /internal/ready`.
     ready: Arc<Mutex<Ready>>,
 }
@@ -68,6 +70,8 @@ impl Fake {
         let listener = UnixListener::bind(&socket).expect("the fake socket");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
+        let pause = Arc::new(Mutex::new(std::time::Duration::ZERO));
+        let wait = Arc::clone(&pause);
         let ready = Arc::new(Mutex::new(Ready {
             first: std::collections::VecDeque::new(),
             then: is_ready(),
@@ -98,6 +102,8 @@ impl Fake {
                     reply(code, &envelope.to_string())
                 };
                 seen.lock().expect("requests").push((target, reply.len()));
+                let delay = *wait.lock().expect("pause");
+                std::thread::sleep(delay);
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
@@ -106,6 +112,7 @@ impl Fake {
             socket: socket.display().to_string(),
             requests,
             ready,
+            pause,
         }
     }
 
@@ -151,7 +158,7 @@ fn answers_the_status_config_and_snapshots_of_one_instance_without_recursion() {
         &[("base", "2026-11-28T10:00:00Z", json!({})), ("after", "2026-11-28T11:00:00Z", json!({}))],
     );
     let read = instance_read(&fake.order()).expect("a read");
-    let InstanceRead::Present { status, config, snapshots, expanded } = read else { panic!("present: {read:?}") };
+    let InstanceRead::Present { status, config, snapshots, expanded, devices: None } = read else { panic!("present: {read:?}") };
     assert_eq!(expanded, None, "no expanded fields without the option");
     assert_eq!(status, "Stopped");
     assert_eq!(config.get("volatile.uuid").map(String::as_str), Some("0b8f"));
@@ -881,4 +888,108 @@ fn a_null_socket_without_socket_root_is_still_the_default_socket() {
         (failure.code, failure.detail.as_str()),
         ("incus.input_invalid", "timeout_seconds")
     );
+}
+
+/// A copy as real ones are: profile keys under its own, a NIC with a legacy egress filter, a proxy, a unix-char and a disk.
+fn devised() -> Value {
+    let mut metadata = expandable();
+    metadata["expanded_config"] = json!({"volatile.uuid": "u", "security.nesting": "true", "limits.memory": "4GiB", "raw.idmap": "both 1000 1000"});
+    metadata["expanded_devices"] = json!({
+        "root": {"type": "disk", "path": "/", "pool": "pool-a", "size": "20GiB"},
+        "eth0": {"type": "nic", "network": "net0", "name": "eth0", "security.acls": "net0-egress", "ipv4.address": "10.1.2.3"},
+        "web": {"type": "proxy", "listen": "tcp:0.0.0.0:8080", "connect": "tcp:127.0.0.1:80"},
+        "kvm": {"type": "unix-char", "source": "/dev/kvm"},
+    });
+    metadata
+}
+
+#[test]
+fn devices_answers_the_expanded_config_and_every_expanded_device_of_any_type() {
+    let fake = Fake::new(routes(&devised()));
+    let mut order = fake.order();
+    order["devices"] = json!(true);
+    let read = instance_read(&order).expect("a read");
+    assert_eq!(
+        serde_json::to_value(&read).expect("JSON"),
+        json!({
+            "state": "present",
+            "status": "Running",
+            "config": {"volatile.uuid": "u"},
+            "snapshots": [],
+            "expanded_config": {"limits.memory": "4GiB", "raw.idmap": "both 1000 1000", "security.nesting": "true", "volatile.uuid": "u"},
+            "expanded_devices": {
+                "eth0": {"ipv4.address": "10.1.2.3", "name": "eth0", "network": "net0", "security.acls": "net0-egress", "type": "nic"},
+                "kvm": {"source": "/dev/kvm", "type": "unix-char"},
+                "root": {"path": "/", "pool": "pool-a", "size": "20GiB", "type": "disk"},
+                "web": {"connect": "tcp:127.0.0.1:80", "listen": "tcp:0.0.0.0:8080", "type": "proxy"},
+            },
+        })
+    );
+    assert_eq!(fake.targets(), [INSTANCE, SNAPSHOTS], "no further request");
+    // Sorted by key whatever order the JSON map keeps, so the answer is the same with and without preserve_order.
+    let text = serde_json::to_string(&read).expect("JSON");
+    assert!(text.find("\"eth0\"") < text.find("\"kvm\"") && text.find("\"kvm\"") < text.find("\"root\""), "{text}");
+    // With `expanded` too, both sets of fields come.
+    order["expanded"] = json!(true);
+    let both = serde_json::to_value(instance_read(&order).expect("a read")).expect("JSON");
+    assert!(both.get("disks").is_some() && both.get("expanded_devices").is_some(), "{both}");
+}
+
+#[test]
+fn without_devices_the_answer_is_byte_identical() {
+    let fake = Fake::new(routes(&devised()));
+    let plain = r#"{"state":"present","status":"Running","config":{"volatile.uuid":"u"},"snapshots":[]}"#;
+    assert_eq!(serde_json::to_string(&instance_read(&fake.order()).expect("a read")).expect("JSON"), plain);
+    let mut off = fake.order();
+    off["devices"] = json!(false);
+    assert_eq!(serde_json::to_string(&instance_read(&off).expect("a read")).expect("JSON"), plain);
+    assert_eq!(fake.targets(), [INSTANCE, SNAPSHOTS, INSTANCE, SNAPSHOTS]);
+}
+
+#[test]
+fn devices_fails_an_answer_without_string_maps() {
+    let mut cases = Vec::new();
+    for field in ["expanded_config", "expanded_devices"] {
+        let mut metadata = devised();
+        metadata.as_object_mut().expect("an object").remove(field);
+        cases.push(metadata);
+    }
+    for (pointer, value) in [("/expanded_config/limits.memory", json!(4)), ("/expanded_devices/eth0/name", json!(null)), ("/expanded_devices/kvm", json!("unix-char")), ("/expanded_config", json!([]))] {
+        let mut metadata = devised();
+        *metadata.pointer_mut(pointer).expect("the field") = value;
+        cases.push(metadata);
+    }
+    for metadata in cases {
+        let fake = Fake::new(routes(&metadata));
+        let mut order = fake.order();
+        order["devices"] = json!(true);
+        assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.api_failed"), "{metadata}");
+    }
+}
+
+#[test]
+fn devices_takes_only_a_boolean() {
+    let fake = Fake::new(BTreeMap::new());
+    for value in [json!("true"), json!(1), json!(null), json!({})] {
+        let mut order = fake.order();
+        order["devices"] = value;
+        assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.input_invalid"), "{order}");
+    }
+    assert!(fake.targets().is_empty(), "no request before the input is valid");
+}
+
+#[test]
+fn devices_reads_within_one_deadline_of_at_most_60_seconds() {
+    assert_eq!(crate::read::devices_budget(600), 60);
+    assert_eq!(crate::read::devices_budget(30), 30);
+    // Each answer comes within the deadline, but the read's three answers together outlast it: one deadline spans the read.
+    let fake = Fake::instance(&devised(), &[("s1", "2026-11-30T09:00:00Z", json!({}))]);
+    *fake.pause.lock().expect("pause") = std::time::Duration::from_millis(450);
+    let mut order = fake.order();
+    order["timeout_seconds"] = json!(1);
+    order["devices"] = json!(true);
+    let started = std::time::Instant::now();
+    assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.operation_timeout"));
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_400), "it ends at the deadline: {:?}", started.elapsed());
+    assert_eq!(fake.targets().len(), 3, "the deadline ends the read at its third answer");
 }

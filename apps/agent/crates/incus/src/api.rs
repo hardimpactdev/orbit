@@ -103,7 +103,7 @@ impl NodeSystem {
         self.deadline
     }
 
-    fn remaining(&self) -> Option<Duration> {
+    pub(crate) fn remaining(&self) -> Option<Duration> {
         self.deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
