@@ -1301,7 +1301,16 @@ It does not hold the id-map shift of the root filesystem yet. That joins it in t
 
 #### Instance configuration
 
-`incus.instance.ensure` takes `config` with `source` (feature `incus.instance.ensure_config`): a map of instance keys to string values, such as `limits.memory` or a `user.` key, from the Gateway.
+`incus.instance.ensure` takes `config` with `source` (feature `incus.instance.ensure_config`): a map of instance keys to string values from the Gateway. The keys form a closed list, each with its value grammar:
+
+| Key | Value |
+| --- | --- |
+| `limits.cpu`, `limits.processes` | A positive whole number of at most nine digits, without a leading zero |
+| `limits.memory`, `limits.memory.swap` | Such a number and `KiB`, `MiB`, `GiB` or `TiB`, such as `8GiB` |
+| `boot.autostart` | `true` or `false` |
+| `environment.NO_PROXY`, `environment.no_proxy` | Names, addresses and CIDRs separated by commas, none empty: letters, digits and `.:/-_*` only |
+
+Every other key fails `incus.input_invalid` before any request. That covers every `security.*` key, among them `security.privileged`, `security.nesting`, `security.syscalls.*` and `security.idmap.*`. It also covers every `raw.*` key, `linux.kernel_modules`, `user.*`, `volatile.*` and any key outside the list. A privilege, an ID map, a raw LXC line such as an `lxc.hook` or a kernel module would reach the host, so no order sets one.
 
 A missing instance gets the keys in the copy's `POST /1.0/instances`, beside `user.source_snapshot`.
 
@@ -1311,11 +1320,11 @@ Then, when a key differs, one `PATCH /1.0/instances/<name>` with `{"config": <th
 
 The final read-back after a start or stop checks the keys too, so a start that loses one fails `incus.readback_mismatch`. A repeat reads them back equal and answers 0.
 
-Incus stores any key and string value as given, so the order may send a padded value, one that ends in a newline, a long `user.` key or a key with a `/`. Each must read back exactly. Some inputs fail `incus.input_invalid` before any request:
+Each key must read back exactly. Some inputs fail `incus.input_invalid` before any request:
 
 - `config` without `source`, or `null`;
-- a value that is not a string, or an empty key or value: Incus reads an empty value as unset;
-- `user.source_snapshot` and every `volatile.` key.
+- a value that is not a string, or that does not match its key's grammar;
+- a key outside the list.
 
 `absent` takes no `source`, so it takes no `config` either.
 

@@ -917,14 +917,14 @@ fn without_config_a_copy_sends_the_same_requests_as_before() {
 #[test]
 fn config_is_set_in_the_copys_create_and_a_repeat_changes_nothing() {
     let fake = Fake::new();
-    let config = json!({"user.seed_take": "spare-3", "limits.memory": "4GiB", "security.nesting": "true"});
+    let config = json!({"limits.cpu": "2", "limits.memory": "4GiB", "boot.autostart": "false"});
     assert_eq!(instance_ensure(&config_order(&fake, "running", &config)), Ok(2));
     let changing = fake.changing();
     assert_eq!(changing.len(), 2, "the copy and the start, no PATCH: {changing:?}");
     let post: Value = serde_json::from_str(changing[0].splitn(3, ' ').nth(2).expect("a body")).expect("JSON");
     assert_eq!(
         post["config"],
-        json!({SOURCE_KEY: "seeds/seed/base", "user.seed_take": "spare-3", "limits.memory": "4GiB", "security.nesting": "true"})
+        json!({SOURCE_KEY: "seeds/seed/base", "limits.cpu": "2", "limits.memory": "4GiB", "boot.autostart": "false"})
     );
     assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Running"));
     let before = fake.changing().len();
@@ -941,7 +941,7 @@ fn config_converges_an_existing_copy_with_one_patch_under_the_etag_it_read() {
         "copy-1".to_owned(),
         BTreeMap::from([("limits.memory".to_owned(), "2GiB".to_owned()), ("volatile.uuid".to_owned(), "u".to_owned()), ("raw.idmap".to_owned(), "both 1000 1000".to_owned())]),
     );
-    let config = json!({"limits.memory": "4GiB", "user.seed_take": "spare-3"});
+    let config = json!({"limits.memory": "4GiB", "limits.processes": "4096"});
     assert_eq!(instance_ensure(&config_order(&fake, "running", &config)), Ok(2), "the PATCH and the start");
     let changing = fake.changing();
     assert_eq!(changing[0], format!("PATCH /1.0/instances/copy-1?project=throwaway {}", json!({"config": config})));
@@ -951,8 +951,8 @@ fn config_converges_an_existing_copy_with_one_patch_under_the_etag_it_read() {
         fake.state.lock().expect("state").config["copy-1"],
         BTreeMap::from([
             ("limits.memory".to_owned(), "4GiB".to_owned()),
+            ("limits.processes".to_owned(), "4096".to_owned()),
             ("raw.idmap".to_owned(), "both 1000 1000".to_owned()),
-            ("user.seed_take".to_owned(), "spare-3".to_owned()),
             ("volatile.uuid".to_owned(), "u".to_owned()),
         ])
     );
@@ -966,7 +966,7 @@ fn config_that_does_not_read_back_fails_readback_mismatch() {
     fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/base"));
     fake.state.lock().expect("state").patch_ignored = true;
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &json!({"user.seed_take": "spare-3"}))).map_err(|failure| failure.code),
+        instance_ensure(&config_order(&fake, "stopped", &json!({"limits.cpu": "2"}))).map_err(|failure| failure.code),
         Err("incus.readback_mismatch")
     );
 }
@@ -976,7 +976,7 @@ fn config_on_a_copy_from_another_source_refuses_before_any_write() {
     let fake = Fake::new();
     fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/other"));
     assert_eq!(
-        instance_ensure(&config_order(&fake, "stopped", &json!({"user.seed_take": "spare-3"}))).map_err(|failure| failure.code),
+        instance_ensure(&config_order(&fake, "stopped", &json!({"limits.cpu": "2"}))).map_err(|failure| failure.code),
         Err("incus.source_conflict")
     );
     assert!(fake.changing().is_empty(), "a refusal changes nothing");
@@ -994,6 +994,18 @@ fn config_refuses_its_input_before_any_request() {
         json!({"limits.memory": 4}),
         json!(null),
         json!(["limits.memory"]),
+        // Each admitted key takes only its grammar.
+        json!({"limits.cpu": "0"}),
+        json!({"limits.cpu": "4 "}),
+        json!({"limits.cpu": "1-2"}),
+        json!({"limits.memory": "8GB"}),
+        json!({"limits.memory": "50%"}),
+        json!({"limits.memory.swap": "true"}),
+        json!({"limits.processes": "-1"}),
+        json!({"boot.autostart": "yes"}),
+        json!({"environment.NO_PROXY": "a, b"}),
+        json!({"environment.NO_PROXY": "a,,b"}),
+        json!({"environment.no_proxy": "a\nb"}),
     ] {
         assert_eq!(
             instance_ensure(&config_order(&fake, "running", &config)).map_err(|failure| failure.code),
@@ -1003,7 +1015,7 @@ fn config_refuses_its_input_before_any_request() {
     }
     // `config` only comes with `source`: not alone, and never with `absent`, which takes no source.
     for state in ["running", "stopped", "absent"] {
-        let order = fake.order(&json!({"state": state, "config": {"user.seed_take": "spare-3"}}));
+        let order = fake.order(&json!({"state": state, "config": {"limits.cpu": "2"}}));
         assert_eq!(instance_ensure(&order).map_err(|failure| failure.code), Err("incus.input_invalid"), "{state}");
     }
     assert!(requests(&fake).is_empty(), "no request before the input is valid");
@@ -1032,9 +1044,11 @@ fn config_changes_nothing_when_the_order_refuses_its_state() {
 }
 
 #[test]
-fn config_takes_every_entry_incus_stores_exactly_and_reads_it_back() {
-    let long = format!("user.{}", "k".repeat(250));
-    let config = json!({"user.padded": "  spaced  ", "raw.lxc": "lxc.apparmor.profile=unconfined\n", "user.a/b": "c", long.as_str(): "v", "user.é": "ü"});
+fn config_takes_each_admitted_key_with_its_grammar_and_reads_it_back() {
+    let config = json!({
+        "limits.cpu": "4", "limits.memory": "8GiB", "limits.memory.swap": "12GiB", "limits.processes": "4096", "boot.autostart": "false",
+        "environment.NO_PROXY": "localhost,127.0.0.1,::1,.example,10.45.0.0/24", "environment.no_proxy": "localhost,127.0.0.1,::1,.example,10.45.0.0/24",
+    });
     let fake = Fake::new();
     assert_eq!(instance_ensure(&config_order(&fake, "stopped", &config)), Ok(1));
     let post: Value = serde_json::from_str(fake.changing()[0].splitn(3, ' ').nth(2).expect("a body")).expect("JSON");
@@ -1050,12 +1064,88 @@ fn config_takes_every_entry_incus_stores_exactly_and_reads_it_back() {
     assert_eq!(instance_ensure(&config_order(&fake, "stopped", &config)), Ok(0));
 }
 
+/// One key that grants a privilege, reaches the host or is not on the list, refused before any request.
+fn refuses_key(key: &str, value: &str) {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/base"));
+    let mut config = serde_json::Map::new();
+    config.insert(key.to_owned(), json!(value));
+    assert_eq!(
+        instance_ensure(&config_order(&fake, "stopped", &Value::Object(config))).map_err(|failure| failure.code),
+        Err("incus.input_invalid"),
+        "{key}={value}"
+    );
+    assert!(requests(&fake).is_empty(), "{key}: no request before the input is valid");
+}
+
+#[test]
+fn config_refuses_security_privileged() {
+    refuses_key("security.privileged", "true");
+}
+
+#[test]
+fn config_refuses_security_nesting() {
+    refuses_key("security.nesting", "true");
+}
+
+#[test]
+fn config_refuses_raw_idmap() {
+    refuses_key("raw.idmap", "both 1000 1000");
+}
+
+#[test]
+fn config_refuses_raw_lxc_with_any_value() {
+    for value in ["lxc.hook.pre-start = /bin/sh -c id", "lxc.apparmor.profile=unconfined", "x"] {
+        refuses_key("raw.lxc", value);
+    }
+}
+
+#[test]
+fn config_refuses_raw_apparmor() {
+    refuses_key("raw.apparmor", "capability,");
+}
+
+#[test]
+fn config_refuses_raw_seccomp() {
+    refuses_key("raw.seccomp", "2\nallowlist");
+}
+
+#[test]
+fn config_refuses_raw_qemu() {
+    refuses_key("raw.qemu", "-device x");
+}
+
+#[test]
+fn config_refuses_linux_kernel_modules() {
+    refuses_key("linux.kernel_modules", "overlay");
+}
+
+#[test]
+fn config_refuses_security_syscalls() {
+    for key in ["security.syscalls.intercept.mknod", "security.syscalls.intercept.setxattr", "security.syscalls.deny_default"] {
+        refuses_key(key, "true");
+    }
+}
+
+#[test]
+fn config_refuses_security_idmap() {
+    refuses_key("security.idmap.isolated", "true");
+    refuses_key("security.idmap.size", "65536");
+}
+
+#[test]
+fn config_refuses_an_unknown_key() {
+    for key in ["user.seed_take", "environment.PATH", "limits.cpu.allowance", "cloud-init.user-data", "Limits.cpu"] {
+        refuses_key(key, "1");
+    }
+}
+
 #[test]
 fn config_lost_by_the_start_fails_the_final_read_back() {
     let fake = Fake::new();
     fake.state.lock().expect("state").start_drops_config = true;
     assert_eq!(
-        instance_ensure(&config_order(&fake, "running", &json!({"user.seed_take": "spare-3"}))).map_err(|failure| failure.code),
+        instance_ensure(&config_order(&fake, "running", &json!({"limits.cpu": "2"}))).map_err(|failure| failure.code),
         Err("incus.readback_mismatch")
     );
     // Without config the same start reads back as ordered.

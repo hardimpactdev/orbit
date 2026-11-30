@@ -220,6 +220,37 @@ fn configure(incus: &NodeSystem, url: &str, instance: &Found, config: &BTreeMap<
     }
 }
 
+/// Whether `config` may set this instance key to this value. The keys form a closed list of resource limits, the boot flag
+/// and the proxy environment, each with its value grammar. Every other key refuses: no `security.*`, `raw.*`, `linux.*`,
+/// `user.*` or `volatile.*` key, since a privilege, an ID map, a raw LXC line or a kernel module would reach the host.
+fn admitted(key: &str, value: &str) -> bool {
+    match key {
+        "limits.cpu" | "limits.processes" => count(value),
+        "limits.memory" | "limits.memory.swap" => size(value),
+        "boot.autostart" => matches!(value, "true" | "false"),
+        "environment.NO_PROXY" | "environment.no_proxy" => no_proxy(value),
+        _ => false,
+    }
+}
+
+/// A positive whole number without a leading zero, at most nine digits.
+fn count(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 9 && !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A size: a positive whole number and a binary unit, such as `8GiB`.
+fn size(value: &str) -> bool {
+    ["KiB", "MiB", "GiB", "TiB"].iter().any(|unit| value.strip_suffix(unit).is_some_and(count))
+}
+
+/// A proxy exclusion list: names, addresses and CIDRs separated by commas, none empty, without white space or control bytes.
+fn no_proxy(value: &str) -> bool {
+    value.len() <= 4096
+        && value.split(',').all(|part| {
+            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".:/-_*".contains(&byte))
+        })
+}
+
 /// Whether the instance's own configuration holds every given key with its value.
 fn holds(instance: &Found, config: &BTreeMap<String, String>) -> bool {
     config.iter().all(|(key, value)| instance.config.get(key) == Some(value))
@@ -348,11 +379,11 @@ fn validate(input: &Input) -> Result<(), Failure> {
         input.timeout_seconds,
     )?;
     if let Some(config) = &input.config {
-        if input.source.is_none()
-            || config.iter().any(|(key, value)| key.is_empty() || value.is_empty() || key == SOURCE_KEY || key.starts_with("volatile."))
-        {
-            // Incus stores any other key and value as given; an empty value would unset the key, so it never reads back.
-            return Err(invalid("config needs source, a key and a value that are not empty, and no user.source_snapshot or volatile. key"));
+        if input.source.is_none() {
+            return Err(invalid("config needs source"));
+        }
+        if let Some((key, _)) = config.iter().find(|(key, value)| !admitted(key, value)) {
+            return Err(invalid(&format!("config key {key:?} is not admitted, or its value does not match the key's grammar")));
         }
     }
     match (&input.source, &input.profiles) {
