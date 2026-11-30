@@ -272,6 +272,11 @@ fn capability_report(settings: &Settings) -> serde_json::Value {
     })
 }
 
+/// The bytes of a capability report as the executor publishes it to KV `NODES`.
+fn report_body(report: &serde_json::Value) -> String {
+    report.to_string()
+}
+
 /// Tells the Gateway which primitives this Node runs: every action whose family the Node's roles enable, in KV `NODES` under
 /// `n<node>`, with its clock's state. The Gateway starts a kind on the state machine only when every Node it touches reported
 /// its primitives.
@@ -280,7 +285,7 @@ async fn report_actions(
     settings: &Settings,
     node: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let body = capability_report(settings).to_string();
+    let body = report_body(&capability_report(settings));
     context.publish(format!("$KV.NODES.n{node}"), body.into()).await?.await?;
     Ok(())
 }
@@ -685,8 +690,10 @@ mod tests {
     const FAMILIES: [&str; 11] = ["proof", "power", "firewall", "route", "dns", "instance", "process", "host", "git", "incus", "docker"];
 
     /// Every feature the report can list, block by block in the report's order (`FEATURES`), each block with the family that
-    /// enables it, and each family's features in its own order. The git family has two blocks. A new feature is one line here.
-    const BLOCKS: [(&str, &[&str]); 9] = [
+    /// enables it, and each family's features in its own order. The git family has two blocks. Every family has a block, empty
+    /// while it has no feature, so a new feature is one line here, the first one of a family too. The proof, dns and process
+    /// families have no block of the report yet; their blocks come after incus, in this order.
+    const BLOCKS: &[(&str, &[&str])] = &[
         ("instance", &[
             "instance.t3_pairing",
             "instance.fetch_seed",
@@ -754,6 +761,12 @@ mod tests {
             "incus.instance.read_ready",
             "incus.socket_root",
         ]),
+        ("proof", &[
+        ]),
+        ("dns", &[
+        ]),
+        ("process", &[
+        ]),
     ];
 
     /// The features of the families named one per line in `families`, in the report's order.
@@ -781,13 +794,17 @@ mod tests {
         serde_json::json!({"b": 1, "a": 2}).to_string().starts_with("{\"b\"")
     }
 
-    /// The report of `families` as the executor writes it, with `version` and `clock_synchronized` set to fixed values so the
-    /// text depends on the families alone.
+    /// The report of `families` as the executor publishes it (`report_body`), with `version` and `clock_synchronized` set to
+    /// fixed values so the text depends on the families alone. Each of the two must first be there with its type: `version` a
+    /// string, `clock_synchronized` a bool, or null when the kernel cannot say.
     fn written_report(families: &str) -> String {
         let mut report = report(families);
+        assert!(report["version"].is_string(), "the report's version is a string: {report}");
+        let clock = report.get("clock_synchronized").expect("the report has clock_synchronized");
+        assert!(clock.is_boolean() || clock.is_null(), "the report's clock_synchronized is a bool or null: {report}");
         report["version"] = serde_json::json!("<version>");
         report["clock_synchronized"] = serde_json::json!(null);
-        report.to_string()
+        report_body(&report)
     }
 
     /// The text `written_report` must give, generated without `serde_json` from the sources of truth: the action table, whose
