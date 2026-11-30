@@ -1,0 +1,82 @@
+# instance.fleet on catalogue primitives (ADR 0271 row 2), declared ahead of its fixture. Each case creates a clone of a
+# nested-fleet default, whose seed holds the operator tunnel unit, beside a sibling copy. The step `clone_fleet` is not built:
+# the proof fleet holds no nested-fleet default yet. The cases sit in their own deferred batch, apart from instance:destroy's
+# runnable `fresh-fleet` cases, and carry `fails_today`, so no plan counts them as proof. Until the fixture group builds the step,
+# the driver proves them on a live create (docs/reference/gateway-engine.md#instancefleet).
+command: instance:fleet
+chart: instance/fleet
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+cases:
+  - id: fleet-ready
+    batch: fleet-deferred
+    fails_today: the step clone_fleet is not built; the proof fleet holds no nested-fleet default
+    covers: []
+    summary: >-
+      A clone's fleet wait on the engine composes only catalogue primitives (incus.instance.read and ensure, file.read,
+      systemd.unit.read and restart, http.probe) and answers {"fleet": "ready", "started": []}; the bus shows no instance.fleet_ready
+      order, and the sibling copy gets no order.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: ready, sibling: sibling, answer: ready}
+    expect:
+      - clone_cleanup: {}
+  - id: fleet-stopped-guest
+    batch: fleet-deferred
+    fails_today: the step clone_fleet is not built; the proof fleet holds no nested-fleet default
+    covers: []
+    summary: >-
+      A nested guest that did not start by itself is started by one incus.instance.ensure through the copy's inner socket inside
+      its root, and the answer names it in started.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: stopped, sibling: sibling, answer: ready, stopped: nested-app-prod, started: [nested-app-prod]}
+    expect:
+      - clone_cleanup: {}
+  - id: fleet-seed-without-tunnel
+    batch: fleet-deferred
+    fails_today: the step clone_fleet is not built; the proof fleet holds no nested-fleet default
+    covers: []
+    summary: >-
+      A copy whose seed lacks the tunnel unit's wants link reads the unit files again for 30 s, then answers seed_without_tunnel;
+      the wait fails with instance.fleet_tunnel_failed and its fallback, instance.start, starts the fleet.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: unseeded, sibling: sibling, answer: seed_without_tunnel, tunnel: absent}
+    expect:
+      - clone_cleanup: {}
+  - id: fleet-failed-tunnel-restart
+    batch: fleet-deferred
+    fails_today: the step clone_fleet is not built; the proof fleet holds no nested-fleet default
+    covers: []
+    summary: >-
+      A tunnel unit that failed at boot gets one systemd.unit.restart with reset_failed inside the copy, recovers, and the fleet
+      answers ready.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: restarted, sibling: sibling, answer: ready, tunnel: failed-once}
+    expect:
+      - clone_cleanup: {}
+  - id: fleet-sibling-unaffected
+    batch: fleet-deferred
+    fails_today: the step clone_fleet is not built; the proof fleet holds no nested-fleet default
+    covers: []
+    summary: >-
+      While a clone's fleet wait polls, a sibling copy's inner Incus, tunnel unit and nested Gateway get no order and keep their
+      state; every journal record of the wait is a catalogue primitive.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: polled, sibling: sibling, answer: ready}
+    expect:
+      - clone_cleanup: {}

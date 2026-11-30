@@ -22,11 +22,12 @@ use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 use Throwable;
 
 /**
  * `instance.fleet`: the wait for a nested-fleet clone's inner fleet, after its create (docs/reference/development-containers.md#a-clone-starts-its-fleet).
- * The create ends as soon as the clone's Conn Server answers; this Operation runs `instance.fleet_ready` on the engine beside the
+ * The create ends as soon as the clone's Conn Server answers; this Operation waits for it on the engine, in catalogue primitives ({@see InstanceFleetEngineFlow}), beside the
  * completion and records the fleet's ready time, or its failure, on the Instance's runtime. It holds no lock, so the completion, a
  * destroy and a sleep never wait for it. A destroy or a sleep of the Instance cancels it, and its end writes nothing to an Instance
  * that a removal owns or that is gone.
@@ -57,7 +58,7 @@ final readonly class InstanceFleetOperation implements OperationRecordCoordinato
 
     public function __construct(private OperationStore $operations) {}
 
-    /** Whether a clone's fleet can wait on the engine: the engine runs this kind and its Node reports `instance.fleet_ready`. */
+    /** Whether a clone's fleet can wait on the engine: the engine runs this kind, and its Node reports the composed wait's primitives and features, or `instance.fleet_ready`. */
     public static function runs(Operation $create): bool
     {
         return app(EngineKinds::class)->routes(self::draft($create));
@@ -86,9 +87,15 @@ final readonly class InstanceFleetOperation implements OperationRecordCoordinato
     {
         try {
             // An admission the request did not ask for: it takes no idempotency key of the request.
-            $operation = DB::transaction(function () use ($create): Operation {
+            // The plan the Node's report allows is stored with the wait and checked once more, so its start binds what admission checked.
+            $draft = self::draft($create);
+            $draft->input = [...$draft->input, 'plan' => app(InstanceFleetEngineFlow::class)->plan($draft)];
+            if (! app(EngineKinds::class)->routes($draft)) {
+                throw new RuntimeException('The fleet wait\'s plan is no longer admitted on its Node.');
+            }
+            $operation = DB::transaction(function () use ($create, $draft): Operation {
                 $operation = app(OperationIdempotency::class)->suspended(fn (): Operation => $this->operations->create(
-                    self::Kind, 'instance', (int) $create->target_id, $create->node_id, self::draft($create)->input, $create->triggered_by, $create->request_id));
+                    self::Kind, 'instance', (int) $create->target_id, $create->node_id, $draft->input, $create->triggered_by, $create->request_id));
                 // The fleet is owed until a start proves it ready: a sleep before then makes the next wake start it.
                 InstanceRuntime::query()->where('instance_id', $create->target_id)->update(['fleet_start_pending' => true]);
 
