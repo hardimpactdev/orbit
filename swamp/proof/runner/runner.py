@@ -223,6 +223,9 @@ def command_plan(args):
     if args.lines:
         print('\n'.join(plan_lines(spec)))
         return 0
+    if args.budgets:
+        print('\n'.join(f"{batch['batch']} {batch['budget_seconds'] - spec_module.BATCH_START_SECONDS}" for batch in spec_module.plan(spec)))
+        return 0
     print(f'{spec.command}  {len(spec.cases)} cases')
     for batch in spec_module.plan(spec):
         print(f"batch {batch['batch']}: {batch['summary']}")
@@ -423,6 +426,7 @@ def main(argv=None):
     plan.add_argument('--json', action='store_true', help='print canonical expanded case definitions; no fleet')
     plan.add_argument('--steps', action='store_true', help='also print the resolved steps')
     plan.add_argument('--lines', action='store_true', help='print one line a batch, `BATCH SETUP CASE...`, for the workflow')
+    plan.add_argument('--budgets', action='store_true', help='print one line a batch, `BATCH SECONDS`: what its own deadline leaves its runner step after the reset and setup bounds')
     replay = commands.add_parser('replay', help='list added or changed fails_on_base cases; no fleet')
     replay.add_argument('--base-file', required=True)
     replay.add_argument('--base-batches', required=True)

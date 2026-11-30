@@ -1,15 +1,21 @@
 # The batches of the proof cases, in run order. Admission and the runner read this file.
 # A batch is a group of cases that run one after another after one restore of the task's base snapshot.
 # Cases undo nothing; a case that changes state all cases share gets its own batch.
+# `budget_seconds` is the batch's own deadline, counted from its start: its fleet reset (600 s at most), its setup (480 s at most) and
+# its cases. The runner step gets what the reset and setup may leave. Without it a batch gets 4680 s, so its cases get 3600 s.
 # Format: docs/reference/verification-cases.
 
 batches:
   fresh-fleet:
     summary: The healthy nested fleet from the ready copies. Only Orbit's own rules and the proof-network allowance exist.
+    # The instance:destroy cases took 32 minutes; x 1.5 plus the reset and setup bounds, rounded up to five minutes.
+    budget_seconds: 4200
   real-copy-shapes:
     summary: >-
       As fresh-fleet. The cases whose clones take the shapes of real copies (a foreign-owned `.git`, Vite+ hooks, the legacy
       task-VM deny rule, an owned database), apart from fresh-fleet so each run keeps within its budget.
+    # The instance:destroy cases took 19 minutes; x 1.5 plus the reset and setup bounds, rounded up to five minutes.
+    budget_seconds: 3000
   fleet-deferred:
     summary: Declared cases whose step is not built yet (instance:fleet's clone_fleet). No run selects them until the step is built.
   dual-stack:

@@ -105,6 +105,22 @@ Deno.test("a copy resets its fleet before every batch, the first included; a VM 
     assertEquals([0, 1].map((i) => batchInputs(ciIntent, i)), [{ restore: false, reset: {} }, { restore: true, reset: {} }]);
 });
 
+Deno.test("each batch's runner step takes what the batch's own deadline leaves it; an older head without budgets keeps 3600 s", () => {
+    const inputs = step(parent, "batch-${{ self._index }}").task.inputs!;
+    const seconds = (stdout: string | undefined, batch: string) =>
+        cel(inputs.runner_seconds, { inputs: parentInputs(copyIntent), self: { _index: 0n, batch: { batch } }, steps: stdout === undefined ? {} : { budgets: { outputs: { stdout } } } });
+    const budgets = "fresh-fleet 3120\nreal-copy-shapes 1920";
+    assertEquals([seconds(budgets, "fresh-fleet"), seconds(budgets, "real-copy-shapes")], [3120n, 1920n]);
+    assertEquals([seconds(undefined, "fresh-fleet"), seconds("", "real-copy-shapes")], [3600n, 3600n]);
+    // The budgets come from the copy's own runner, as agent in the copy, and a runner without the option fails only that step.
+    const budgetStep = step(parent, "budgets") as Step & { allowFailure?: boolean };
+    assert(budgetStep.allowFailure);
+    assertEquals(sshOf(budgetStep, { inputs: parentInputs(copyIntent) }).argv,
+        [...prefix, "python3", "/srv/workspace/swamp/proof/runner/runner.py", "plan", "--budgets", "--file", "/srv/workspace/" + String(copyIntent.file)]);
+    assertEquals(cel(step(child, "batch").task.inputs!.timeoutSec, { inputs: { ...childInputs(prefix, true, reset), runner_seconds: 1920n } }), 1920n);
+    assert(child.inputs.required.includes("runner_seconds"));
+});
+
 Deno.test("a copy run that an older Gateway admitted reads no key of the reset, and its later batches do not start", () => {
     assertEquals([0, 1].map((i) => batchInputs(olderCopyIntent, i)), [{ restore: false, reset: {} }, { restore: true, reset: {} }]);
     const later = { ...childInputs(prefix, true), reset: {} };
@@ -142,6 +158,7 @@ Deno.test("in a copy the steps that run there lock on the copy; on a task VM the
 const childInputs = (runnerPrefix: string[], restore: boolean, resetOf: Record<string, unknown> = {}) => ({
     ssh_execution: copyIntent.ssh_execution, checkout_path: "/srv/workspace", group_id: 4993n, file: "swamp/proof/firewall/allow.cases.yaml",
     runner_prefix: runnerPrefix, ssh_name: runnerPrefix.length > 0 ? "proof-verify-ssh-9-2747" : "proof-verify-ssh-9", batch: "fresh-fleet", setup: false, restore, reset: resetOf, cases: ["new-restricted-allow", "already-applied"],
+    runner_seconds: 3120n,
 });
 const guard = (name: string, inputs: Record<string, unknown>, steps: Record<string, unknown> = {}) => cel(step(child, name).guard, { inputs, steps });
 

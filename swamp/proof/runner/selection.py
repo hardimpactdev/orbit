@@ -42,7 +42,7 @@ def definitions(cases_text, batches_text):
     result = {}
     for case in loaded.cases:
         batch = loaded.batches[case.batch]
-        if set(batch) - {'summary', 'setup'}:
+        if set(batch) - {'summary', 'setup', 'budget_seconds'}:
             raise spec.SpecError('Unknown batch construct')
         setup = spec.expand_steps(batch.get('setup') or [], 'setup', 'batch setup', {}, {}, {})
         result[case.id] = {'case': canonical(case), 'settings': settings, 'setup': canonical(setup)}

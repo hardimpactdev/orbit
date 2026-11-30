@@ -42,7 +42,7 @@ A run that you cancel with Ctrl-C leaves the fleet as it is. The next proof rese
 
 Swamp locks each step's SSH behavior while the step runs, and a second run that needs the same lock waits 60 seconds and then fails. The steps act only inside the copy, so the steps that run there lock on the copy's Instance id, and proofs in two copies on one Node run side by side.
 
-While the run holds the task group, another operation on the group is refused with `operation.target_busy`. An open copy turn of the group holds it too, so a proof starts after the turn ended. The operation has a budget of 50 minutes.
+While the run holds the task group, another operation on the group is refused with `operation.target_busy`. An open copy turn of the group holds it too, so a proof starts after the turn ended. Each batch has its own deadline, counted from its start and covering its fleet reset and setup: `budget_seconds` in `swamp/proof/batches.yaml`, 4,680 seconds when a batch declares none. Its runner step gets what the deadline leaves after the reset (600 s at most) and the setup (480 s at most). The operation has a budget of 125 minutes, which holds the batches of instance:destroy.
 
 ## Verdicts
 

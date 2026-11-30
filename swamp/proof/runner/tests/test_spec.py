@@ -219,7 +219,7 @@ class WaitsTest(unittest.TestCase):
         self.assertEqual([case.id for case in loaded.cases], ['one'])
         self.assertEqual({key: case.waits for key, case in loaded.waiting.items()}, {'two': 'The owner schedules the window.'})
         self.assertIsNone(loaded.cases[0].waits)
-        self.assertEqual(spec.plan(loaded), [{'batch': 'fresh-fleet', 'summary': spec.plan(loaded)[0]['summary'], 'cases': ['one']}])
+        self.assertEqual(spec.plan(loaded), [{'batch': 'fresh-fleet', 'summary': spec.plan(loaded)[0]['summary'], 'budget_seconds': 4200, 'cases': ['one']}])
 
     def test_a_wait_without_a_named_reason_is_refused(self):
         with self.assertRaisesRegex(spec.SpecError, 'waits names no reason'):

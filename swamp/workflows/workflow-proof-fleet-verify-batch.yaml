@@ -42,6 +42,10 @@ inputs:
       items:
         type: string
       minItems: 1
+    # The seconds the runner step may take: the batch's own deadline, counted from its start, less the bounds of its reset and setup.
+    runner_seconds:
+      type: integer
+      minimum: 1
   required:
   - ssh_execution
   - checkout_path
@@ -53,6 +57,7 @@ inputs:
   - setup
   - reset
   - cases
+  - runner_seconds
   additionalProperties: false
 jobs:
 - name: start
@@ -150,7 +155,7 @@ jobs:
       inputs:
         hosts: name:target
         okExitCodes: any
-        timeoutSec: 3600
+        timeoutSec: ${{ inputs.runner_seconds }}
         sudo: '${{ size(inputs.runner_prefix) > 0 }}'
         argv: '${{ inputs.runner_prefix + ["python3", inputs.checkout_path + "/swamp/proof/runner/runner.py", "batch", inputs.batch, "--file", inputs.checkout_path + "/" + inputs.file, "--evidence", inputs.checkout_path + "/.orbit-artifacts/" + string(inputs.group_id) + "/verify", "--only", inputs.cases.join(" ")] }}'
 - name: report
