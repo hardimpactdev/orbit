@@ -7,8 +7,9 @@ route on the Node's forwarder, with the container's GitHub key from the model en
 never in a Git checkout, and never through a link that leaves the home.
 
 It never overrides a credential of `agent`'s own. Composer ranks `auth.json` above `config.json`, so before every rotation, and again
-right before the write, a GitHub credential in global `config.json` or `COMPOSER_AUTH` stands Orbit down: it removes only its own
-entry from `auth.json`, records the stand-down in its state and writes no token while that credential is set. Otherwise Composer
+right before the write, a GitHub credential in global `config.json` (in the home Composer names) or `COMPOSER_AUTH` stands Orbit down:
+it removes only its own entry from `auth.json`, records the stand-down and its reason in its state and writes no token while that
+credential is set. A global `auth.json` that is a link stands Orbit down as well, and then it removes nothing. Otherwise Composer
 itself reports the credential it would use, and the refresher writes only when there is none or it is one of Orbit's. Its state file holds only the SHA-256
 hashes and expiries of the tokens it wrote, so a token whose hash is in it is Orbit's. The state is written before the credential, and
 nothing is written when the state cannot be. Right before it writes, it asks Composer again, so an update made during the fetch wins.
@@ -92,12 +93,17 @@ def composer(*arguments):
         raise Refused(f"composer failed: {type(exception).__name__}") from exception
 
 
-def destination():
-    """`agent`'s global `auth.json` that Composer names, resolved, or Refused when it is not inside `agent`'s own home."""
+def composer_home():
+    """The global Composer home that Composer itself names."""
     found = composer("config", "--global", "home")
     folder = found.stdout.strip()
     if found.returncode != 0 or not folder.startswith("/"):
         raise Refused("no global Composer home")
+    return folder
+
+
+def destination(folder):
+    """`agent`'s global `auth.json` in `folder`, resolved, or Refused when it is not inside `agent`'s own home."""
     home = os.path.realpath(HOME)
     path = os.path.realpath(os.path.join(folder, "auth.json"))
     inside = lambda root: path.startswith(root.rstrip("/") + "/")  # noqa: E731
@@ -117,10 +123,11 @@ def held_in(value):
     return token if isinstance(token, str) and token else None
 
 
-def user_credential(path):
-    """True when `agent` set a GitHub credential in global `config.json` or `COMPOSER_AUTH`. Composer ranks `COMPOSER_AUTH` above
-    `auth.json`, and `auth.json` above `config.json`, so Orbit's entry in `auth.json` would hide the one in `config.json`."""
-    config = read_json(os.path.join(os.path.dirname(path), "config.json"))
+def user_credential(folder):
+    """True when `agent` set a GitHub credential in the global `config.json` of `folder` or in `COMPOSER_AUTH`. Composer ranks
+    `COMPOSER_AUTH` above `auth.json`, and `auth.json` above `config.json`, so Orbit's entry in `auth.json` would hide the one in
+    `config.json`."""
+    config = read_json(os.path.join(folder, "config.json"))
     try:
         environment = json.loads(os.environ.get("COMPOSER_AUTH") or "{}")
     except ValueError:
@@ -128,26 +135,32 @@ def user_credential(path):
     return held_in(config.get("config") if isinstance(config, dict) else None) is not None or held_in(environment) is not None
 
 
-def record(entries, stood_down=None):
+def record(entries, reason=None):
     state = {"tokens": entries[:HISTORY]}
-    if stood_down is not None:
-        state["stood_down"] = stood_down
+    if reason is not None:
+        state["stood_down"] = {"at": now().strftime("%Y-%m-%dT%H:%M:%SZ"), "reason": reason}
     write_private(STATE, json.dumps(state))
 
 
-def stand_down(path, entries):
-    """When `agent` has a credential of their own in a source above or below `auth.json`, removes only Orbit's entry, whose hash
-    is on record, records that Orbit stood down, and answers True: no token is written while that credential is set."""
-    if not user_credential(path):
+def stand_down(folder, entries):
+    """Answers True, records why, and writes no token while `agent`'s global `auth.json` in `folder` is a link, or while `agent`
+    has a credential of their own in a source above or below `auth.json`. A link is `agent`'s own arrangement, so nothing is removed
+    through it; otherwise only Orbit's entry, whose hash is on record, is removed."""
+    if os.path.islink(os.path.join(folder, "auth.json")):
+        reason = "agent's global auth.json is a link"
+    elif user_credential(folder):
+        reason = "agent's own GitHub credential is set in config.json or COMPOSER_AUTH"
+        path = destination(folder)
+        held = held_in(read_json(path)) if os.path.exists(path) else None
+        if ours(held, entries) is not None:
+            put(path, None, held)
+    else:
         return False
-    held = held_in(read_json(path)) if os.path.exists(path) else None
-    if ours(held, entries) is not None:
-        put(path, None, held)
     try:
-        record(entries, now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+        record(entries, reason)
     except OSError as exception:
         print(f"stand-down not recorded ({type(exception).__name__})", file=sys.stderr)
-    print("agent's own GitHub credential is set in config.json or COMPOSER_AUTH; Orbit stood down and wrote no token")
+    print(reason + "; Orbit stood down and wrote no token")
     return True
 
 
@@ -218,10 +231,11 @@ def fetch():
 
 
 def refresh():
-    path = destination()
+    folder = composer_home()
     entries = history()
-    if stand_down(path, entries):
+    if stand_down(folder, entries):
         return
+    path = destination(folder)
     held = in_use()
     mine = ours(held, entries)
     if held is not None and mine is None:
@@ -244,7 +258,7 @@ def refresh():
         print(f"state not written ({type(exception).__name__}); nothing is written", file=sys.stderr)
         return
     # Compare and swap: an update made during the fetch wins, and a credential of agent's own set meanwhile stands Orbit down.
-    if stand_down(path, entries):
+    if stand_down(folder, entries):
         return
     if in_use() != held:
         print("agent's GitHub credential changed during the refresh; Orbit's token is not written")

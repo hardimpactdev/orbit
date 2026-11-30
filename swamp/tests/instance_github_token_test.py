@@ -163,6 +163,36 @@ class RefresherTest(unittest.TestCase):
         self.refresh({"token": "ghs_three", "expires_at": stamp(60)})
         self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghp_in_auth"}})
 
+    def link_auth(self, value):
+        target = self.home / "dotfiles" / "composer-auth.json"
+        target.parent.mkdir()
+        target.write_text(json.dumps(value))
+        self.composer.mkdir(parents=True, exist_ok=True)
+        (self.composer / "auth.json").symlink_to(target)
+        return target
+
+    def test_a_linked_auth_json_with_a_user_credential_in_the_global_home_stands_orbit_down(self):
+        target = self.link_auth({"github-oauth": {"github.com": "ghs_left"}, "http-basic": {"r": {"username": "u", "password": "p"}}})
+        self.write("config.json", {"config": {"github-oauth": {"github.com": "ghp_user"}}})
+        # The user's config.json is read from the home Composer names, not from beside the link's target.
+        self.assertTrue(self.module["user_credential"](str(self.composer)))
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text(json.dumps({"tokens": [{"sha256": hashlib.sha256(b"ghs_left").hexdigest(), "expires_at": stamp(-1)}]}))
+        self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+        # Nothing is written or removed through the link, not even Orbit's own expired entry.
+        self.assertTrue((self.composer / "auth.json").is_symlink())
+        self.assertEqual(json.loads(target.read_text())["github-oauth"], {"github.com": "ghs_left"})
+        self.assertEqual(json.loads(self.state.read_text())["stood_down"]["reason"], "agent's global auth.json is a link")
+
+    def test_a_linked_auth_json_alone_stands_orbit_down_and_writes_no_token(self):
+        target = self.link_auth({"bitbucket-oauth": {"x": "y"}})
+        self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+        self.assertTrue((self.composer / "auth.json").is_symlink())
+        self.assertEqual(json.loads(target.read_text()), {"bitbucket-oauth": {"x": "y"}})
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["stood_down"]["reason"], "agent's global auth.json is a link")
+        self.assertEqual(state["tokens"], [])
+
     def test_never_overrides_agents_own_credential_from_auth_or_config(self):
         self.write("config.json", {"config": {"github-oauth": {"github.com": "ghp_in_config"}}})
         self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
