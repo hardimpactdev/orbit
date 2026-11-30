@@ -388,17 +388,19 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks` | Reads the URL with `curl` until an answer meets the expectation, within the budget. Reads only, outside the journal. |
-| `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}` and `at` (feature `file.read_at`) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal, and runs no command. |
+| `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}` and `at` (feature `file.read_at`) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal. |
 | `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
 | `hostname.ensure` | `{"hostname": name}`, an RFC 1123 host name | Sets the kernel's host name and `/etc/hostname` where each differs, reads both back, and answers its changes. Runs no command. |
 | `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
 | `conn.session.issue`, `conn.project.ensure`, `conn.pairing.issue` | A Conn Server's binary, home and account, and the session, project or link | See [The Conn Server primitives](#the-conn-server-primitives). |
 
+On the Node, `file.read` runs no command. With `at`, the Node runs `incus file pull` ([file.read inside an instance](#fileread-inside-an-instance)).
+
 `file.read` answers `{"state": "absent"}` only when nothing is at the path. Otherwise it answers `{"state": "present", "type", "sha256", "uid", "gid", "mode"}`: `type` is `file`, `directory`, `symlink`, `fifo`, `socket`, `char_device` or `block_device`, `mode` the octal permission bits such as `0644`, and `sha256` the digest of a plain file's bytes, absent for any other type.
 
 It opens the path with `O_PATH | O_NOFOLLOW` and reads owner, group, mode and type from that descriptor, so a link answers `symlink` with the link's own owner, never the file it names.
 
-A plain file opens again for its bytes with `O_NOATIME`, so the read leaves the access time as it was, and must still be the same file by device and inode. The kernel grants `O_NOATIME` to the file's owner or a holder of `CAP_FOWNER`, which the executor has as root. Any other caller fails `file.read_failed`, never a plain open, so a read never writes. It answers content only when asked, by range. A read that fails, such as a folder it cannot enter or a file it cannot open, answers `file.read_failed`, never absent.
+On the Node, a plain file opens again for its bytes with `O_NOATIME`, so the read leaves the access time as it was, and must still be the same file by device and inode. The kernel grants `O_NOATIME` to the file's owner or a holder of `CAP_FOWNER`, which the executor has as root. Any other caller fails `file.read_failed`, never a plain open, so a read never writes. It answers content only when asked, by range. A read that fails, such as a folder it cannot enter or a file it cannot open, answers `file.read_failed`, never absent.
 
 `file.read` takes an optional `content: {"offset", "length"}`: `offset` a byte position from 0, `length` from 1 to 32768 bytes. An executor with the host family reports the `file.read_content` feature, and the Gateway sends `content` only to a Node that reports it; an older executor refuses it with `host.input_invalid`. It is read by name only, so a positional order holds the path alone as before. A `length` of 0 or above 32768, a missing or extra field, `null`, a list or any other value refuses `host.input_invalid` before the path opens.
 
@@ -529,11 +531,21 @@ The entry is read in one call and changed in the next, so an entry swapped in be
 
 ##### file.read inside an instance
 
-`file.read` with `at` (feature `file.read_at`) reads what the entry at the path is, itself, as [above](#how-the-entry-is-read), and changes nothing in the instance. It answers `{"state": "absent"}` for a missing path, or `{"state": "present", "type"}` with `type` `file`, `directory` or `symlink`. A final link is never followed. A plain file is copied once with `incus file pull --archive` into a private folder under the Node's `/tmp`, which is removed again. That copy gives `sha256`, `uid`, `gid` and `mode`, the file's numeric owner and permission bits inside the instance, and the asked `content` range and `size` under the rules of `content` above. A folder or a link answers its type alone, because no `incus file` subcommand reads its own owner or mode.
+`file.read` with `at` (feature `file.read_at`) reads what the entry at the path is, itself, as [above](#how-the-entry-is-read). The Node runs `incus file pull`, and nothing runs in the instance.
 
-`content` on a folder or a link fails `file.read_failed`, and so does a failed `incus file` call, such as for an instance that is not there. A refused `at` or path fails `host.input_invalid` before any call. Without `at`, the answer is byte for byte the Node's read above.
+Its content stays as it was, but the Incus daemon opens a plain file in the instance plainly, so that entry's access time advances on the read. A final link's target is never opened, so its access time stays.
 
-Named limits, beside those of `incus file` above: a device or a pipe reads as a file, and a folder or a link has no owner or mode in the answer. A link at the path answers `symlink`. A reader that follows the link, such as `grep` on the path, would read its target instead. Driver decision, 2026-11-30: this divergence is accepted, because only a hand-made link of that name meets it. A Gateway flow that looks for a marker in the file reads `symlink` as no marker.
+It answers `{"state": "absent"}` for a missing path, or `{"state": "present", "type"}` with `type` `file`, `directory` or `symlink`. A final link is never followed. A plain file is copied once with `incus file pull --archive` into a private folder under the Node's `/tmp`, which is removed again. That copy gives `sha256`, `uid`, `gid` and `mode`, the file's numeric owner and permission bits inside the instance, and the asked `content` range and `size` under the rules of `content` above. A folder or a link answers its type alone, because no `incus file` subcommand reads its own owner or mode.
+
+Every pull of the read, the probe of the entry's type included, runs as `prlimit --fsize=1048577:1048577 -- incus …`, so the kernel stops the client's write on the Node at 1 MiB and one byte.
+
+A copy that reaches that bound fails `file.read_failed` as larger than the read bound, with or without `content`, and its partial copy goes with the private folder. So a file read with `at` holds at most 1 MiB, and a device that keeps producing bytes, such as `/dev/zero`, never fills the Node's `/tmp`.
+
+`content` on a folder or a link fails `file.read_failed`, and so does a failed `incus file` call, such as for an instance that is not there. Only a path that is gone answers `absent`, also when it goes between the probe and the copy. A refused or broken transport at either call, a folder in the file's place at the copy, or a staged copy whose owner or bytes cannot be read fails `file.read_failed`. A refused `at` or path fails `host.input_invalid` before any call. Without `at`, the answer is byte for byte the Node's read above.
+
+Named limits, beside those of `incus file` above: a device within the bound reads as a file, and a folder or a link has no owner or mode in the answer. A FIFO reads as a file at the probe, and its copy fails `file.read_failed`: Incus answers `illegal seek`, or, with no writer, the pull waits until its 300 s limit.
+
+A link at the path answers `symlink`. A reader that follows the link, such as `grep` on the path, would read its target instead. Driver decision, 2026-11-30: this divergence is accepted, because only a hand-made link of that name meets it. A Gateway flow that looks for a marker in the file reads `symlink` as no marker.
 
 `account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node. It takes the line of the user's name, then the group line whose gid, read as a number, is the primary gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` with `at`.
 

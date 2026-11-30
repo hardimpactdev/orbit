@@ -39,7 +39,15 @@ struct Guest {
     reset_fails: bool,
     /// Every call as it ran, with its limit.
     calls: RefCell<Vec<(Duration, Vec<String>)>>,
-    clock: Instant,
+    /// The test's clock: each call moves it by its verb's cost, and each read of it by `tick`.
+    clock: RefCell<Instant>,
+    /// How long a call takes, by `query`, `show`, `reset-failed` or `restart`.
+    costs: RefCell<Vec<(&'static str, Duration)>>,
+    tick: Duration,
+    /// What `incus query` answers instead of the state, byte for byte.
+    body: RefCell<Option<&'static str>>,
+    /// Whether `incus query` cannot start.
+    unlaunchable: bool,
 }
 
 impl Guest {
@@ -52,7 +60,11 @@ impl Guest {
             entered: RefCell::new(100),
             reset_fails: false,
             calls: RefCell::default(),
-            clock: Instant::now(),
+            clock: RefCell::new(Instant::now()),
+            costs: RefCell::default(),
+            tick: Duration::ZERO,
+            body: RefCell::default(),
+            unlaunchable: false,
         }
     }
 
@@ -67,6 +79,21 @@ impl Guest {
     /// Answers one call: `incus query` of the state, `systemctl` inside the instance through `incus exec`, or on the Node.
     fn answer(&self, limit: Duration, argv: &[String]) -> Exit {
         self.calls.borrow_mut().push((limit, argv.to_vec()));
+        let verb = if argv.get(1).map(String::as_str) == Some("query") {
+            "query"
+        } else {
+            ["reset-failed", "restart", "show"]
+                .into_iter()
+                .find(|verb| argv.iter().any(|part| part == verb))
+                .unwrap_or_default()
+        };
+        let cost = self
+            .costs
+            .borrow()
+            .iter()
+            .find(|(named, _)| *named == verb)
+            .map_or(Duration::ZERO, |(_, cost)| *cost);
+        *self.clock.borrow_mut() += cost;
         let done = |stdout: String| Exit {
             code: Some(0),
             stdout: stdout.into_bytes(),
@@ -78,6 +105,9 @@ impl Guest {
             stderr: message.as_bytes().to_vec(),
         };
         if argv == strings(&["/usr/bin/incus", "query", QUERY]) {
+            if let Some(body) = *self.body.borrow() {
+                return done(body.to_owned());
+            }
             return match *self.status.borrow() {
                 Some(status) => done(json!({"status": status, "status_code": 103}).to_string()),
                 None => error(1, "Error: Failed to fetch instance \"copy-1\" in project \"copies\": Instance not found"),
@@ -158,6 +188,10 @@ impl System for Guest {
     }
 
     fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
+        if self.unlaunchable && argv.get(1).map(String::as_str) == Some("query") {
+            self.calls.borrow_mut().push((limit, argv.to_vec()));
+            return Err("No such file or directory (os error 2)".to_owned());
+        }
         let exit = self.answer(limit, argv);
         if exit.code == Some(0) {
             Ok(String::from_utf8_lossy(&exit.stdout).into_owned())
@@ -167,6 +201,10 @@ impl System for Guest {
     }
 
     fn run_for(&self, limit: Duration, argv: &[String]) -> Result<Exit, String> {
+        if self.unlaunchable && argv.get(1).map(String::as_str) == Some("query") {
+            self.calls.borrow_mut().push((limit, argv.to_vec()));
+            return Err("No such file or directory (os error 2)".to_owned());
+        }
         Ok(self.answer(limit, argv))
     }
 
@@ -179,7 +217,9 @@ impl System for Guest {
     }
 
     fn now(&self) -> Instant {
-        self.clock
+        let now = *self.clock.borrow();
+        *self.clock.borrow_mut() += self.tick;
+        now
     }
 
     fn sleep(&self, _duration: Duration) {}
@@ -529,4 +569,154 @@ fn the_instance_state_is_queried_with_the_project_in_the_request_percent_encoded
             "/1.0/instances/copy-1/state?project=a%3Ab%40c"
         ])]
     );
+}
+
+fn limits(guest: &Guest) -> Vec<Duration> {
+    guest
+        .calls
+        .borrow()
+        .iter()
+        .map(|(limit, _)| *limit)
+        .collect()
+}
+
+#[test]
+fn restart_at_with_its_budget_spent_before_the_query_times_out_and_runs_nothing() {
+    // Every read of the clock moves it by the whole budget: nothing is left once the deadline is set.
+    let guest = Guest {
+        tick: Duration::from_millis(5000),
+        ..Guest::new()
+    };
+    assert_eq!(
+        restart(
+            &guest,
+            &json!({"unit": UNIT, "budget_ms": 5000, "at": at()})
+        ),
+        Err("unit.restart_timeout")
+    );
+    assert_eq!(guest.argvs(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn restart_at_counts_a_query_or_a_reset_that_answers_at_the_deadline_as_late_and_never_restarts() {
+    let guest = Guest::new();
+    guest
+        .costs
+        .borrow_mut()
+        .push(("query", Duration::from_millis(5000)));
+    assert_eq!(
+        restart(
+            &guest,
+            &json!({"unit": UNIT, "budget_ms": 5000, "at": at()})
+        ),
+        Err("unit.restart_timeout")
+    );
+    assert_eq!(guest.argvs(), [query()]);
+
+    let guest = Guest::new();
+    *guest.active.borrow_mut() = "failed";
+    guest.costs.borrow_mut().extend([
+        ("query", Duration::from_millis(1000)),
+        ("show", Duration::from_millis(1000)),
+        ("reset-failed", Duration::from_millis(3000)),
+    ]);
+    assert_eq!(
+        restart(
+            &guest,
+            &json!({"unit": UNIT, "budget_ms": 5000, "at": at(), "reset_failed": true})
+        ),
+        Err("unit.restart_timeout")
+    );
+    assert_eq!(
+        guest.argvs(),
+        [
+            query(),
+            inside("4.000", RESTART_SHOW),
+            inside("3.000", &["reset-failed"])
+        ],
+        "no restart after the deadline"
+    );
+}
+
+#[test]
+fn restart_at_gives_each_call_what_is_left_of_the_budget_inside_and_out() {
+    let guest = Guest::new();
+    *guest.active.borrow_mut() = "failed";
+    guest.costs.borrow_mut().extend([
+        ("query", Duration::from_millis(300)),
+        ("show", Duration::from_millis(300)),
+        ("reset-failed", Duration::from_millis(300)),
+        ("restart", Duration::from_millis(300)),
+    ]);
+    assert!(restart(
+        &guest,
+        &json!({"unit": UNIT, "budget_ms": 5000, "at": at(), "reset_failed": true})
+    )
+    .is_ok());
+    assert_eq!(
+        guest.argvs(),
+        [
+            query(),
+            inside("4.700", RESTART_SHOW),
+            inside("4.400", &["reset-failed"]),
+            inside("4.100", &["restart", "--no-block"]),
+            inside("3.800", RESTART_SHOW)
+        ]
+    );
+    assert_eq!(
+        limits(&guest),
+        [5000, 4700, 4400, 4100, 3800].map(Duration::from_millis),
+        "the outer limit is the same as the bound inside"
+    );
+}
+
+#[test]
+fn both_unit_actions_fail_a_state_query_they_cannot_use_before_any_command_in_the_guest() {
+    for body in [
+        "",
+        "not json",
+        "{\"status_code\": 103}",
+        "{\"status\": 103}",
+        "{\"status\": null}",
+        "[\"Running\"]",
+    ] {
+        let guest = Guest::new();
+        *guest.body.borrow_mut() = Some(body);
+        assert_eq!(
+            read(
+                &guest,
+                &json!({"unit": UNIT, "budget_ms": 5000, "at": at()})
+            ),
+            Err("unit.read_failed"),
+            "{body}"
+        );
+        assert_eq!(
+            restart(
+                &guest,
+                &json!({"unit": UNIT, "budget_ms": 5000, "at": at()})
+            ),
+            Err("unit.restart_failed"),
+            "{body}"
+        );
+        assert_eq!(guest.argvs(), [query(), query()], "{body}");
+    }
+    let guest = Guest {
+        unlaunchable: true,
+        ..Guest::new()
+    };
+    assert_eq!(
+        read(
+            &guest,
+            &json!({"unit": UNIT, "budget_ms": 5000, "at": at()})
+        ),
+        Err("unit.read_failed")
+    );
+    assert_eq!(
+        restart(
+            &guest,
+            &json!({"unit": UNIT, "budget_ms": 5000, "at": at()})
+        ),
+        Err("unit.restart_failed")
+    );
+    assert_eq!(guest.argvs(), [query(), query()]);
 }

@@ -23,6 +23,8 @@ const NONBLOCK: i32 = 0o4000;
 const NOATIME: i32 = 0o1_000_000;
 /// The most bytes one range holds: its base64 (about 43.7 KiB) and the rest of the answer fit one reply.
 const MOST: u32 = 32 * 1024;
+/// With `at`, the most bytes one `incus file pull` may write on the Node: 1 MiB, and one byte more that marks a larger entry.
+const STAGED: u64 = 1024 * 1024 + 1;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,14 +187,15 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
 /// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or
 /// `present` with `type` `file`, `directory` or `symlink`. A final link is never followed. A plain file is copied once with
 /// `incus file pull --archive` into a private folder on the Node, and its digest, numeric owner, mode and asked range come
-/// from that one copy; a folder or a link answers its type alone.
+/// from that one copy; a folder or a link answers its type alone. Each pull writes at most [`STAGED`] bytes on the Node.
 ///
 /// # Errors
 ///
-/// `file.read_failed` for a failed `incus file` call, a copy that is not a plain file, and `content` on a folder or a link.
+/// `file.read_failed` for a failed `incus file` call, a copy that is not a plain file or that reaches [`STAGED`] bytes, a
+/// staged copy whose owner or bytes cannot be read, and `content` on a folder or a link.
 fn read_in(system: &impl System, at: &At, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
     let failed = |detail: String| Failure::new("file.read_failed", format!("{shown}: {detail}"));
-    let kind = match at.kind(system, shown).map_err(failed)? {
+    let kind = match at.kind_within(system, shown, Some(STAGED)).map_err(failed)? {
         None => return Ok(Read::Absent),
         Some(Kind::File) => "file",
         Some(Kind::Folder) => "directory",
@@ -205,7 +208,7 @@ fn read_in(system: &impl System, at: &At, shown: &str, range: Option<&Range>) ->
         return Ok(Read::Inside { kind, sha256: None, uid: None, gid: None, mode: None, content: None, size: None });
     }
     let read = at
-        .archived(system, shown, |copy| {
+        .archived(system, shown, Some(STAGED), |copy| {
             let (uid, gid, mode) = system.owner_of(copy)?;
             let mut stream = stdfs::File::open(copy).map_err(|error| error.to_string())?;
             let (sha256, content, size) = pass(&mut stream, range).map_err(|error| error.to_string())?;

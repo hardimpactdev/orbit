@@ -28,6 +28,24 @@ struct Incus {
     pulled: RefCell<BTreeMap<PathBuf, (u32, u32, u32)>>,
     /// Whether `create` leaves a folder `0:0`, as Incus does for an id outside the instance's map.
     unmapped: Cell<bool>,
+    /// The `prlimit --fsize` bound of each call, `None` for a call without it.
+    bounds: RefCell<Vec<Option<u64>>>,
+    /// What goes wrong in the next pull, if anything.
+    fault: RefCell<Option<Fault>>,
+}
+
+/// One failure a test sets up for `file.read` with `at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fault {
+    /// The probe, or the archive pull, fails with this message, as a refused or broken transport does.
+    Probe(&'static str),
+    Held(&'static str),
+    /// The entry goes, or a folder takes its place, between the probe and the archive pull.
+    Vanishes,
+    BecomesFolder,
+    /// The staged copy's owner, or its bytes, cannot be read on the Node.
+    Owner,
+    Bytes,
 }
 
 impl Incus {
@@ -38,6 +56,8 @@ impl Incus {
             entries: RefCell::default(),
             pulled: RefCell::default(),
             unmapped: Cell::new(false),
+            bounds: RefCell::default(),
+            fault: RefCell::default(),
         };
         std::fs::create_dir_all(incus.path("/tmp")).expect("tmp");
         std::fs::create_dir_all(incus.path("/var/scratch")).expect("scratch");
@@ -120,6 +140,18 @@ impl System for Incus {
     }
 
     fn exec(&self, _seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<Exit, String> {
+        // `prlimit --fsize=<n>:<n> -- <incus argv>`: the kernel stops the client's writes at `n` bytes.
+        let (bound, argv) = match argv.first().map(String::as_str) {
+            Some("/usr/bin/prlimit") => {
+                let limit = argv[1].strip_prefix("--fsize=").and_then(|limits| limits.split_once(':')).filter(|(soft, hard)| soft == hard).map(|(soft, _)| soft.parse::<u64>().expect("a bound"));
+                if argv[2] != "--" {
+                    return Err(format!("the bounded command does not follow --: {argv:?}"));
+                }
+                (Some(limit.expect("--fsize=<n>:<n>")), &argv[3..])
+            }
+            _ => (None, argv),
+        };
+        self.bounds.borrow_mut().push(bound);
         self.calls.borrow_mut().push(argv.to_vec());
         let inside = |target: &str| target.find('/').map_or_else(String::new, |slash| target[slash..].to_owned());
         let flag = |name: &str| argv.iter().position(|part| part == name).map(|at| argv[at + 1].clone()).expect("a flag");
@@ -150,8 +182,16 @@ impl System for Incus {
             ("pull", "--archive") => {
                 let copy = PathBuf::from(&argv[7]);
                 let local = copy.display().to_string();
+                let probe = !copy.parent().expect("a parent").exists();
+                let fault = self.fault.borrow().clone();
+                match (&fault, probe) {
+                    (Some(Fault::Probe(message)), true) | (Some(Fault::Held(message)), false) => return Ok(error((*message).to_owned())),
+                    (Some(Fault::Vanishes), false) => drop(self.entries.borrow_mut().remove(&inside(&argv[6]))),
+                    (Some(Fault::BecomesFolder), false) => self.folder(&inside(&argv[6]), 0o755),
+                    _ => {}
+                }
                 let entry = self.entry(&inside(&argv[6]));
-                if !copy.parent().expect("a parent").exists() {
+                if probe {
                     return Ok(match entry {
                         None => missing(),
                         Some(Entry::Folder { .. }) => error(format!("mkdir {local}: no such file or directory")),
@@ -162,8 +202,18 @@ impl System for Incus {
                 match entry {
                     None => missing(),
                     Some(Entry::File { bytes, uid, gid, mode }) => {
-                        std::fs::write(&copy, bytes).expect("the pulled copy");
-                        self.pulled.borrow_mut().insert(copy, (uid, gid, mode));
+                        // Under the bound, the write stops at it and the client fails, as Linux's `EFBIG` makes it.
+                        let kept = bound.map_or(bytes.len(), |bound| bytes.len().min(usize::try_from(bound).expect("a small bound")));
+                        std::fs::write(&copy, &bytes[..kept]).expect("the pulled copy");
+                        if kept < bytes.len() {
+                            return Ok(error(format!("write {local}: file too large")));
+                        }
+                        if fault == Some(Fault::Bytes) {
+                            std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o000)).expect("seal the copy");
+                        }
+                        if fault != Some(Fault::Owner) {
+                            self.pulled.borrow_mut().insert(copy, (uid, gid, mode));
+                        }
                         done(Vec::new())
                     }
                     Some(Entry::Folder { uid, gid, mode }) => {
@@ -536,4 +586,65 @@ fn file_read_at_refuses_orders_outside_the_shape_before_any_call_and_without_it_
     keys.sort_unstable();
     assert_eq!(keys, ["gid", "mode", "sha256", "state", "type", "uid"]);
     assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
+}
+
+/// The bound of every pull of `file.read` with `at`: 1 MiB, and one byte more that marks a larger entry.
+const STAGED: u64 = 1024 * 1024 + 1;
+
+/// Whether the Node's scratch folder holds anything a read left behind.
+fn staging_left(incus: &Incus) -> usize {
+    std::fs::read_dir(incus.path("/tmp")).expect("tmp").count()
+}
+
+#[test]
+fn file_read_at_bounds_every_pull_and_refuses_an_entry_that_reaches_the_bound_leaving_no_staging() {
+    let incus = Incus::new();
+    // 1 MiB is within the bound, and every pull of the read, the probe included, runs under it.
+    let mib = vec![b'x'; 1024 * 1024];
+    incus.file("/etc/unit.service", &mib, 0, 0, 0o644);
+    let answer = read_in(&incus, &json!({"path": "/etc/unit.service", "at": at()})).expect("1 MiB reads");
+    assert_eq!(answer["sha256"], json!(sha256(&mib)));
+    assert_eq!(*incus.bounds.borrow(), [Some(STAGED), Some(STAGED)]);
+    // One byte more, or a device that never ends, stops at the bound and fails, whether content is asked or not.
+    let more = vec![b'x'; 1024 * 1024 + 1];
+    let endless = vec![0; 4 * 1024 * 1024];
+    for (bytes, content) in [(&more, None), (&endless, None), (&endless, Some(json!({"offset": 0, "length": 16})))] {
+        incus.file("/dev/zero", bytes, 0, 0, 0o666);
+        let mut input = json!({"path": "/dev/zero", "at": at()});
+        if let Some(content) = content {
+            input["content"] = content;
+        }
+        assert_eq!(read_in(&incus, &input), Err("file.read_failed"), "{input}");
+        assert_eq!(staging_left(&incus), 0, "no partial staging stays");
+    }
+    // `file.ensure` keeps its unbounded pulls.
+    incus.bounds.borrow_mut().clear();
+    assert_eq!(code(file_ensure(&incus, &json!({"state": "absent", "at": at(), "path": "/etc/unit.service"}))), Ok(1));
+    assert!(incus.bounds.borrow().iter().all(Option::is_none));
+}
+
+#[test]
+fn file_read_at_answers_absent_only_for_a_path_that_is_gone_and_fails_every_other_failure() {
+    let read = |fault: Fault| {
+        let incus = Incus::new();
+        incus.file("/etc/unit.service", b"# Managed\n", 0, 0, 0o644);
+        *incus.fault.borrow_mut() = Some(fault);
+        let answer = read_in(&incus, &json!({"path": "/etc/unit.service", "at": at()}));
+        assert_eq!(staging_left(&incus), 0, "no staging stays");
+        (answer, incus.verbs())
+    };
+    // A refused or broken transport at the probe, or at the archive pull, is no answer.
+    for message in ["Forbidden", "Failed to connect to the daemon: permission denied", "Instance is not running"] {
+        assert_eq!(read(Fault::Probe(message)).0, Err("file.read_failed"), "{message}");
+        assert_eq!(read(Fault::Held(message)), (Err("file.read_failed"), vec!["probe /etc/unit.service".to_owned(), "held /etc/unit.service".to_owned()]), "{message}");
+    }
+    // Gone between the two calls is absent; a folder in its place is not a plain file.
+    assert_eq!(read(Fault::Vanishes).0, Ok(json!({"state": "absent"})));
+    assert_eq!(read(Fault::BecomesFolder).0, Err("file.read_failed"));
+    // A staged copy whose owner or bytes cannot be read on the Node fails. Root reads a sealed copy, so only the owner case
+    // holds there.
+    assert_eq!(read(Fault::Owner).0, Err("file.read_failed"));
+    if std::fs::metadata("/proc/self").map(|meta| std::os::unix::fs::MetadataExt::uid(&meta)).expect("own uid") != 0 {
+        assert_eq!(read(Fault::Bytes).0, Err("file.read_failed"));
+    }
 }

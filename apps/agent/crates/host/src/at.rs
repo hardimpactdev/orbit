@@ -18,6 +18,8 @@ const INCUS: &str = "/usr/bin/incus";
 /// What runs a command inside the instance with an empty environment, and the bound it gets there.
 const ENV: &str = "/usr/bin/env";
 const TIMEOUT: &str = "/usr/bin/timeout";
+/// What bounds the bytes one `incus file pull` may write on the Node: the kernel's file size limit of the client.
+const PRLIMIT: &str = "/usr/bin/prlimit";
 /// The time limit of one `incus file` call; a pushed file can be large.
 const SECONDS: u32 = 300;
 /// Where a pulled copy is read on the Node, in a private folder of its own that is removed again.
@@ -196,9 +198,14 @@ impl At {
     /// call its client makes for the entry: `mkdir` for a folder, `symlink` for a link and `open` for anything else. The
     /// client exits 1 for every failure, so its message is the only sign. A device reads as a file.
     pub(crate) fn kind(&self, system: &impl System, path: &str) -> Result<Option<Kind>, String> {
+        self.kind_within(system, path, None)
+    }
+
+    /// [`At::kind`], with the pull's client limited to writing files of fewer than `bound` bytes when it is set.
+    pub(crate) fn kind_within(&self, system: &impl System, path: &str, bound: Option<u64>) -> Result<Option<Kind>, String> {
         let scratch = Scratch::new(system)?;
         let local = scratch.0.join("none").join("held").display().to_string();
-        let Err(error) = self.call(system, &["pull", "--archive", &self.target(path), &local], None) else {
+        let Err(error) = self.call_within(system, &["pull", "--archive", &self.target(path), &local], None, bound) else {
             return Err(format!("{path}: a copy into a missing folder succeeded"));
         };
         let failed = |call: &str| error.starts_with(&format!("Error: {call} ")) && error.contains(&format!("{local}: "));
@@ -216,7 +223,7 @@ impl At {
     /// The file at `path` as `incus file pull --archive` keeps it, with its owner and mode, in a private folder on the Node
     /// that is removed again; `None` when nothing is there. The caller has read the entry as a file with [`At::kind`].
     pub(crate) fn held(&self, system: &impl System, path: &str) -> Result<Option<Held>, String> {
-        self.archived(system, path, |copy| {
+        self.archived(system, path, None, |copy| {
             let (uid, gid, mode) = system.owner_of(copy)?;
             let bytes = std::fs::read(copy).map_err(|error| error.to_string())?;
             Ok(Held { sha256: sha256(&bytes), uid, gid, mode })
@@ -225,11 +232,17 @@ impl At {
 
     /// `read` of the plain file at `path` as `incus file pull --archive` copies it, with its owner and mode, into a private
     /// folder on the Node that is removed again; `None` when nothing is there. The caller has read the entry as a file with
-    /// [`At::kind`].
-    pub(crate) fn archived<R>(&self, system: &impl System, path: &str, read: impl FnOnce(&Path) -> Result<R, String>) -> Result<Option<R>, String> {
+    /// [`At::kind`]. With `bound`, the client writes at most `bound` bytes on the Node: a copy that reaches it, from a file that
+    /// large or a device that keeps producing bytes, stops there and fails as larger than the read bound, and its partial
+    /// copy goes with the private folder.
+    pub(crate) fn archived<R>(&self, system: &impl System, path: &str, bound: Option<u64>, read: impl FnOnce(&Path) -> Result<R, String>) -> Result<Option<R>, String> {
         let scratch = Scratch::new(system)?;
         let copy = scratch.0.join("held");
-        if self.found(self.call(system, &["pull", "--archive", &self.target(path), &copy.display().to_string()], None))?.is_none() {
+        let pulled = self.call_within(system, &["pull", "--archive", &self.target(path), &copy.display().to_string()], None, bound);
+        if bound.is_some_and(|bound| std::fs::symlink_metadata(&copy).is_ok_and(|meta| meta.len() >= bound)) {
+            return Err(format!("{path} is larger than the read bound"));
+        }
+        if self.found(pulled)?.is_none() {
             return Ok(None);
         }
         if !std::fs::symlink_metadata(&copy).map_err(|error| error.to_string())?.file_type().is_file() {
@@ -251,7 +264,16 @@ impl At {
 
     /// A call's standard output, or its standard error when it fails.
     fn call(&self, system: &impl System, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, String> {
-        let exit = system.exec(SECONDS, &self.argv(args), stdin)?;
+        self.call_within(system, args, stdin, None)
+    }
+
+    /// [`At::call`]; with `bound`, under `prlimit --fsize=<bound>`, so the kernel stops the client's write at `bound` bytes.
+    fn call_within(&self, system: &impl System, args: &[&str], stdin: Option<&[u8]>, bound: Option<u64>) -> Result<Vec<u8>, String> {
+        let command = match bound {
+            Some(bound) => [PRLIMIT.to_owned(), format!("--fsize={bound}:{bound}"), "--".to_owned()].into_iter().chain(self.argv(args)).collect(),
+            None => self.argv(args),
+        };
+        let exit = system.exec(SECONDS, &command, stdin)?;
         if exit.code == Some(0) {
             Ok(exit.stdout)
         } else {
