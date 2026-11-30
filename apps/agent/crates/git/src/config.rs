@@ -1,6 +1,6 @@
 //! `git.config.ensure`: one key of the `at` user's global Git configuration inside an instance, as desired state.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -115,6 +115,11 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
     let guest = system.targeted(Some(&input.at), None)?;
     let home = guest.home()?;
     unlinked(&guest, &home)?;
+    if !identity && input.state == State::Present {
+        for value in &input.values {
+            real_folder(&guest, Path::new(value))?;
+        }
+    }
     let system = &guest.with_home(&home);
     let mut changes = 0;
     let mut reason = None;
@@ -194,6 +199,28 @@ fn checked(key: &str, value: &str, at: &crate::At) -> Result<(), Failure> {
         return Err(invalid(
             "an identity value holds at most 256 bytes and no control byte",
         ));
+    }
+    Ok(())
+}
+
+/// Refuses (`git.input_invalid`) a `safe.directory` value to trust that is not a real folder by its own path. Git reads
+/// each value through `real_pathdup`, and a canonical path that ends in `/*` trusts every repository below it, so a
+/// value with no `*` that reached a folder named `*` through a link would trust its siblings. Every component from `/`
+/// down is read without following a link and must be a folder, so no link, missing path or file passes; then the
+/// guest's `realpath` of the value must be the value itself. `checked` already refused any `*` in it.
+fn real_folder(guest: &NodeSystem, value: &Path) -> Result<(), Failure> {
+    let mut at = PathBuf::from("/");
+    for component in value.components().skip(1) {
+        at.push(component);
+        if guest.probe(CODE, &at)?.0 != Entry::Folder {
+            return Err(invalid(format!(
+                "a safe.directory value is a real folder, and {} is a link, missing or no folder",
+                at.display()
+            )));
+        }
+    }
+    if guest.canonical(CODE, value)? != value {
+        return Err(invalid("a safe.directory value is its own real path"));
     }
     Ok(())
 }

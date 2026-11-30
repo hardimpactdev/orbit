@@ -48,6 +48,7 @@ const RUNUSER: &str = "/usr/sbin/runuser";
 const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
 const GETENT: &str = "/usr/bin/getent";
+const REALPATH: &str = "/usr/bin/realpath";
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
 const KILL: &str = "--signal=KILL";
 /// A local call's bound; a remote call has its own.
@@ -730,6 +731,44 @@ impl NodeSystem {
                 _ => Err(Failure::new(code, format!("find: {}", ran.stderr.trim()))),
             },
             _ => Err(Failure::new(code, format!("find: {}", ran.stderr.trim()))),
+        }
+    }
+
+    /// The canonical path of an existing path, every link resolved, as Git's `real_pathdup` makes it. Inside an instance,
+    /// the guest's `realpath -e` answers it as the order's user, under the order's bound. Any failure fails with `code`.
+    pub(crate) fn canonical(&self, code: &'static str, path: &Path) -> Result<PathBuf, Failure> {
+        let Some(guest) = &self.guest else {
+            return std::fs::canonicalize(path)
+                .map_err(|error| Failure::new(code, error.to_string()));
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let ran = self.in_instance(
+            guest,
+            Path::new("/"),
+            [
+                "LC_ALL=C",
+                TIMEOUT,
+                KILL,
+                &bound,
+                REALPATH,
+                "-e",
+                "-z",
+                "--",
+                &path.display().to_string(),
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        let ran = self.expired(ran)?;
+        match (ran.code, ran.stdout.split_last()) {
+            (Some(0), Some((0, real))) => String::from_utf8(real.to_vec())
+                .map(PathBuf::from)
+                .map_err(|_| Failure::new(code, "realpath answered no UTF-8 path")),
+            _ => Err(Failure::new(
+                code,
+                format!("realpath: {}", ran.stderr.trim()),
+            )),
         }
     }
 

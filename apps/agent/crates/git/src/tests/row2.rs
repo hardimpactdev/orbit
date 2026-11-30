@@ -387,6 +387,16 @@ fn global(s: &Scratch, name: &str) -> (PathBuf, PathBuf) {
     (home, file)
 }
 
+/// A real folder in the scratch directory, by its canonical path, for a `safe.directory` value to trust.
+fn tree(s: &Scratch, name: &str) -> String {
+    let at = s.at(name);
+    std::fs::create_dir_all(&at).expect("tree");
+    std::fs::canonicalize(&at)
+        .expect("canonical")
+        .display()
+        .to_string()
+}
+
 /// A guest whose user `agent` has `home` as its home directory, and whose every other call runs for real.
 fn guest_at(home: &Path) -> NodeSystem {
     let mut guest = foreign_guest();
@@ -456,50 +466,40 @@ fn trusts(home: &Path, tree: &str) -> bool {
 fn config_ensure_adds_a_safe_directory_reads_it_back_and_repeats_with_no_change() {
     let s = scratch();
     let (home, file) = global(&s, "home");
+    let (w, a, b) = (tree(&s, "workspace"), tree(&s, "a"), tree(&s, "b"));
     let guest = guest_at(&home);
-    let safe = json!({"key": "safe.directory", "values": ["/srv/workspace"], "state": "present"});
+    let safe = json!({"key": "safe.directory", "values": [w], "state": "present"});
     let done = ensure(&guest, &safe).expect("written");
-    assert_eq!(
-        (done.values, done.changes),
-        (vec!["/srv/workspace".to_owned()], 1)
-    );
+    assert_eq!((done.values, done.changes), (vec![w.clone()], 1));
     assert_eq!(
         writes(&guest),
-        ["config --global --add -- safe.directory /srv/workspace"]
+        [format!("config --global --add -- safe.directory {w}")]
     );
     let guest = guest_at(&home);
     assert_eq!(ensure(&guest, &safe).expect("repeat").changes, 0);
     assert_eq!(writes(&guest), Vec::<String>::new());
     assert_eq!(
         std::fs::read_to_string(&file).expect("file"),
-        "[safe]\n\tdirectory = /srv/workspace\n"
+        format!("[safe]\n\tdirectory = {w}\n")
     );
     // Several values: each missing one is added once, in order, and a duplicate in the order is added once.
-    let two = json!({"key": "safe.directory", "values": ["/a", "/b", "/a"], "state": "present"});
+    let two = json!({"key": "safe.directory", "values": [a, b, a], "state": "present"});
     let done = ensure(&guest, &two).expect("two");
     assert_eq!(
         (done.values, done.changes),
-        (
-            vec![
-                "/srv/workspace".to_owned(),
-                "/a".to_owned(),
-                "/b".to_owned()
-            ],
-            2
-        )
+        (vec![w.clone(), a.clone(), b.clone()], 2)
     );
     assert_eq!(ensure(&guest, &two).expect("repeat").changes, 0);
     // absent removes only the exact value, with a fixed-value match, and repeats with no change.
     let guest = guest_at(&home);
-    let absent = json!({"key": "safe.directory", "values": ["/a"], "state": "absent"});
+    let absent = json!({"key": "safe.directory", "values": [a], "state": "absent"});
     let gone = ensure(&guest, &absent).expect("removed");
-    assert_eq!(
-        (gone.values, gone.changes),
-        (vec!["/srv/workspace".to_owned(), "/b".to_owned()], 1)
-    );
+    assert_eq!((gone.values, gone.changes), (vec![w, b], 1));
     assert_eq!(
         writes(&guest),
-        ["config --global --unset-all --fixed-value -- safe.directory /a"]
+        [format!(
+            "config --global --unset-all --fixed-value -- safe.directory {a}"
+        )]
     );
     assert_eq!(ensure(&guest, &absent).expect("repeat").changes, 0);
     // A missing file stays missing after absent.
@@ -528,8 +528,8 @@ fn config_ensure_never_removes_another_safe_directory_entry_so_an_empty_entry_ke
     .expect("file");
     assert!(!trusts(&home, "/anywhere"), "the wildcard is cancelled");
     let guest = guest_at(&home);
-    let present =
-        json!({"key": "safe.directory", "values": ["/srv/workspace"], "state": "present"});
+    let w = tree(&s, "workspace");
+    let present = json!({"key": "safe.directory", "values": [w], "state": "present"});
     let done = ensure(&guest, &present).expect("added");
     assert_eq!(
         (done.values, done.changes),
@@ -538,20 +538,20 @@ fn config_ensure_never_removes_another_safe_directory_entry_so_an_empty_entry_ke
                 "*".to_owned(),
                 String::new(),
                 "/other".to_owned(),
-                "/srv/workspace".to_owned()
+                w.clone()
             ],
             1
         )
     );
     assert_eq!(
         writes(&guest),
-        ["config --global --add -- safe.directory /srv/workspace"]
+        [format!("config --global --add -- safe.directory {w}")]
     );
     assert_eq!(
         std::fs::read_to_string(&file).expect("file"),
-        "# mine\n[core]\n\tabbrev = 9\n[safe]\n\tdirectory =\n\tdirectory = /other\n\tdirectory = /srv/workspace\n"
+        format!("# mine\n[core]\n\tabbrev = 9\n[safe]\n\tdirectory =\n\tdirectory = /other\n\tdirectory = {w}\n")
     );
-    assert!(trusts(&home, "/srv/workspace"));
+    assert!(trusts(&home, &w));
     assert!(!trusts(&home, "/anywhere"), "still cancelled after present");
     // absent of another path removes that path alone: the empty entry stays, so `*` stays cancelled.
     let guest = guest_at(&home);
@@ -559,7 +559,7 @@ fn config_ensure_never_removes_another_safe_directory_entry_so_an_empty_entry_ke
     assert_eq!(ensure(&guest, &absent).expect("removed").changes, 1);
     assert_eq!(
         std::fs::read_to_string(&file).expect("file"),
-        "# mine\n[core]\n\tabbrev = 9\n[safe]\n\tdirectory =\n\tdirectory = /srv/workspace\n"
+        format!("# mine\n[core]\n\tabbrev = 9\n[safe]\n\tdirectory =\n\tdirectory = {w}\n")
     );
     assert!(!trusts(&home, "/other"));
     assert!(!trusts(&home, "/anywhere"), "still cancelled after absent");
@@ -568,18 +568,14 @@ fn config_ensure_never_removes_another_safe_directory_entry_so_an_empty_entry_ke
         "[safe]\n\tdirectory = *\n"
     );
     // A path held only before the empty entry is cancelled, so present adds it after it.
-    std::fs::write(
-        &file,
-        "[safe]\n\tdirectory = /srv/workspace\n\tdirectory =\n",
-    )
-    .expect("file");
+    std::fs::write(&file, format!("[safe]\n\tdirectory = {w}\n\tdirectory =\n")).expect("file");
     let guest = guest_at(&home);
     assert_eq!(ensure(&guest, &present).expect("added").changes, 1);
     assert_eq!(
         std::fs::read_to_string(&file).expect("file"),
-        "[safe]\n\tdirectory = /srv/workspace\n\tdirectory =\n\tdirectory = /srv/workspace\n"
+        format!("[safe]\n\tdirectory = {w}\n\tdirectory =\n\tdirectory = {w}\n")
     );
-    assert!(trusts(&home, "/srv/workspace"));
+    assert!(trusts(&home, &w));
     assert!(!trusts(&home, "/anywhere"));
 }
 
@@ -875,15 +871,99 @@ fn config_ensure_refuses_a_wildcard_relative_or_empty_safe_directory_and_a_long_
 }
 
 #[test]
+fn config_ensure_trusts_only_a_real_folder_by_its_own_path_so_no_link_reaches_a_folder_named_star()
+{
+    let s = scratch();
+    let (home, file) = global(&s, "home");
+    let held = "[safe]\n\tdirectory = /other\n";
+    let root = tree(&s, "trees");
+    let root = Path::new(&root);
+    // A folder literally named `*`: Git's `real_pathdup` of a link to it ends in `/*`, which trusts every sibling.
+    std::fs::create_dir_all(root.join("parent/*")).expect("star");
+    std::fs::create_dir_all(root.join("parent/sibling")).expect("sibling");
+    std::os::unix::fs::symlink(root.join("parent/*"), root.join("to-star")).expect("link");
+    std::fs::create_dir_all(root.join("real/child")).expect("real");
+    std::os::unix::fs::symlink(root.join("real"), root.join("linked")).expect("link");
+    std::fs::write(root.join("plain"), "").expect("plain");
+    for (case, value) in [
+        ("a link to a folder named *", root.join("to-star")),
+        ("a link as the last component", root.join("linked")),
+        ("a link in the middle", root.join("linked/child")),
+        ("a missing path", root.join("missing")),
+        ("below a missing folder", root.join("missing/child")),
+        ("a file", root.join("plain")),
+    ] {
+        std::fs::write(&file, held).expect("file");
+        let guest = guest_at(&home);
+        let order = json!({"key": "safe.directory", "values": [value.display().to_string()], "state": "present"});
+        assert_eq!(code(ensure(&guest, &order)), "git.input_invalid", "{case}");
+        assert_eq!(writes(&guest), Vec::<String>::new(), "{case}");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("file"),
+            held,
+            "{case}"
+        );
+        assert!(
+            !trusts(&home, &root.join("parent/sibling").display().to_string()),
+            "{case}"
+        );
+    }
+    // A later value that fails refuses before the first one is written.
+    let real = root.join("real").display().to_string();
+    let order = json!({"key": "safe.directory", "values": [real, root.join("linked").display().to_string()], "state": "present"});
+    let guest = guest_at(&home);
+    assert_eq!(code(ensure(&guest, &order)), "git.input_invalid");
+    assert_eq!(writes(&guest), Vec::<String>::new());
+    // A real folder converges, and a repeat writes nothing.
+    let order = json!({"key": "safe.directory", "values": [real], "state": "present"});
+    let guest = guest_at(&home);
+    let done = ensure(&guest, &order).expect("written");
+    assert_eq!(
+        (done.values, done.changes),
+        (vec!["/other".to_owned(), real.clone()], 1)
+    );
+    let resolve = [
+        "/usr/bin/realpath".to_owned(),
+        "-e".to_owned(),
+        "-z".to_owned(),
+        "--".to_owned(),
+        real.clone(),
+    ];
+    assert!(calls(&guest).iter().any(|argv| argv.ends_with(&resolve)));
+    let guest = guest_at(&home);
+    assert_eq!(ensure(&guest, &order).expect("repeat").changes, 0);
+    assert_eq!(writes(&guest), Vec::<String>::new());
+    // absent removes the exact value with no resolution: a link or a missing path is removed as written.
+    let gone = root.join("linked").display().to_string();
+    std::fs::write(
+        &file,
+        format!("[safe]\n\tdirectory = {gone}\n\tdirectory = {real}\n"),
+    )
+    .expect("file");
+    let guest = guest_at(&home);
+    let absent = json!({"key": "safe.directory", "values": [gone], "state": "absent"});
+    assert_eq!(ensure(&guest, &absent).expect("removed").changes, 1);
+    assert!(!calls(&guest)
+        .iter()
+        .flatten()
+        .any(|part| part == "/usr/bin/realpath"));
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("file"),
+        format!("[safe]\n\tdirectory = {real}\n")
+    );
+}
+
+#[test]
 fn config_ensure_runs_git_with_the_home_getent_names_and_no_path_in_any_argv() {
     let s = scratch();
     let (home, file) = global(&s, "home");
     let guest = guest_at(&home);
-    let order = json!({"key": "safe.directory", "values": ["/srv/workspace"], "state": "present"});
+    let w = tree(&s, "workspace");
+    let order = json!({"key": "safe.directory", "values": [w], "state": "present"});
     assert_eq!(ensure(&guest, &order).expect("written").changes, 1);
     assert_eq!(
         std::fs::read_to_string(&file).expect("file"),
-        "[safe]\n\tdirectory = /srv/workspace\n"
+        format!("[safe]\n\tdirectory = {w}\n")
     );
     let all = calls(&guest);
     assert!(all.iter().any(|argv| argv.ends_with(&[
