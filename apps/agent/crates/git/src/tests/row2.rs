@@ -998,7 +998,9 @@ fn config_ensure_refuses_a_link_anywhere_from_the_home_to_a_global_file_before_a
     let s = scratch();
     let elsewhere = s.at("elsewhere");
     let held = "[user]\n\tname = Someone\n";
-    let order = json!({"key": "safe.directory", "values": ["/srv/workspace"], "state": "present"});
+    // A real folder of the test's own, so only the link decides each case.
+    let w = tree(&s, "workspace");
+    let order = json!({"key": "safe.directory", "values": [w], "state": "present"});
     // Each case links one component to a folder or file outside the home; the target holds `held` at the path Git
     // would write. `missing` leaves the final file absent below the linked folder.
     for (case, link, target, missing) in [
