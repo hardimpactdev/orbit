@@ -753,7 +753,7 @@ mod tests {
             "git.checkout.recreate",
             "git.checkout.clear_flags",
             "git.checkout.clean_excludes",
-            "git.checkout.nested",
+            "git.checkout.budget",
             "git.worktree.excludes_file",
         ]),
         ("incus", &[

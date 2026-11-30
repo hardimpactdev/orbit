@@ -46,6 +46,24 @@ const INCUS: &str = "/usr/bin/incus";
 const RUNUSER: &str = "/usr/sbin/runuser";
 const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
+
+/// The fixed programs besides Git and `find` that a primitive of this family may run inside an instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tool {
+    Copy,
+    Move,
+    Remove,
+}
+
+impl Tool {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Copy => "/usr/bin/cp",
+            Self::Move => "/usr/bin/mv",
+            Self::Remove => "/usr/bin/rm",
+        }
+    }
+}
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
 const KILL: &str = "--signal=KILL";
 /// A local call's bound; a remote call has its own.
@@ -467,6 +485,19 @@ impl NodeSystem {
         secret: &[(String, String)],
         args: &[&str],
     ) -> Result<Ran, Failure> {
+        self.run_fed(seconds, at, settings, secret, args, &[])
+    }
+
+    /// [`Self::run`] with bytes on standard input; empty bytes give the call no input, as [`Self::run`] does.
+    pub(crate) fn run_fed(
+        &self,
+        seconds: u32,
+        at: &Path,
+        settings: &[String],
+        secret: &[(String, String)],
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Result<Ran, Failure> {
         // Discovery stops at the named folder, so a path that is no repository never resolves to one above it.
         let ceiling = at.parent().unwrap_or(at).display().to_string();
         let bound = self.bound(seconds)?;
@@ -514,7 +545,7 @@ impl NodeSystem {
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect();
             env.extend(secret.iter().cloned());
-            return self.expired(self.exec(&git, &env, &[])?);
+            return self.expired(self.exec(&git, &env, stdin)?);
         };
         // Inside the instance the environment is the fixed `env -i` list; a secret never goes there, as an argument list
         // is readable by every user of the Node.
@@ -526,7 +557,7 @@ impl NodeSystem {
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
         tail.extend(git);
-        let ran = self.in_instance(guest, at, tail)?;
+        let ran = self.in_instance_fed(guest, at, tail, stdin)?;
         self.expired(ran)
     }
 
@@ -574,13 +605,24 @@ impl NodeSystem {
 
     /// Runs one fixed program inside the instance as its user, with only the environment `tail` starts with.
     fn in_instance(&self, guest: &Guest, cwd: &Path, tail: Vec<String>) -> Result<Ran, Failure> {
+        self.in_instance_fed(guest, cwd, tail, &[])
+    }
+
+    /// [`Self::in_instance`] with bytes on standard input: only then is the instance's standard input open.
+    fn in_instance_fed(
+        &self,
+        guest: &Guest,
+        cwd: &Path,
+        tail: Vec<String>,
+        stdin: &[u8],
+    ) -> Result<Ran, Failure> {
         let cwd = cwd.display().to_string();
         let mut argv: Vec<String> = [
             INCUS,
             "--project",
             &guest.project,
             "exec",
-            "--disable-stdin",
+            if stdin.is_empty() { "--disable-stdin" } else { "--force-noninteractive" },
             "--cwd",
             &cwd,
             &guest.name,
@@ -596,7 +638,7 @@ impl NodeSystem {
         .map(|part| (*part).to_owned())
         .collect();
         argv.extend(tail);
-        let ran = self.exec(&argv, &[], &[])?;
+        let ran = self.exec(&argv, &[], stdin)?;
         // Incus, `runuser`, `env` and `timeout` speak before Git does; none of their failures is Git's answer.
         if matches!(ran.code, Some(125..=127 | 255))
             || ran.stderr.starts_with("Error: ")
@@ -842,12 +884,12 @@ impl NodeSystem {
         &self,
         argv: &[String],
         env: &[(String, String)],
-        _stdin: &[u8],
+        stdin: &[u8],
     ) -> Result<Ran, Failure> {
         use std::os::unix::process::CommandExt as _;
         #[cfg(test)]
         if let Some(script) = &self.script {
-            return script.answer(argv, env);
+            return script.answer(argv, env, stdin);
         }
         if self
             .deadline
@@ -872,7 +914,7 @@ impl NodeSystem {
             )
             .args(arguments)
             .process_group(0)
-            .stdin(Stdio::null())
+            .stdin(if stdin.is_empty() { Stdio::null() } else { Stdio::piped() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|error| {
@@ -883,6 +925,12 @@ impl NodeSystem {
             };
             Failure::new(code, error.to_string())
         })?;
+        if let Some(mut pipe) = child.stdin.take() {
+            let bytes = stdin.to_vec();
+            std::thread::spawn(move || {
+                let _ = std::io::Write::write_all(&mut pipe, &bytes);
+            });
+        }
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
         let status = loop {
@@ -916,6 +964,47 @@ impl NodeSystem {
             stdout: stdout.join().unwrap_or_default(),
             stderr: String::from_utf8_lossy(&stderr.join().unwrap_or_default()).into_owned(),
         })
+    }
+
+    /// Inside an instance, one fixed program of this family (`cp`, `mv` or `rm`, never one the order names) with operands
+    /// after `--`, under the order's bound; fails with `code` on any exit but 0.
+    pub(crate) fn tool(&self, code: &'static str, program: Tool, args: &[&str]) -> Result<(), Failure> {
+        let Some(guest) = &self.guest else {
+            return Err(Failure::new(code, "a file is published only inside an instance"));
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let mut tail: Vec<String> = ["LC_ALL=C", TIMEOUT, KILL, &bound, program.path()]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect();
+        tail.extend(args.iter().map(|arg| (*arg).to_owned()));
+        let ran = self.expired(self.in_instance(guest, Path::new("/"), tail)?)?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(code, format!("{}: {}", program.path(), ran.stderr.trim())));
+        }
+        Ok(())
+    }
+
+    /// Inside an instance, the owner, group and mode of a path as `find -printf '%U %G %m'` prints them, never following a
+    /// final link; `None` when nothing is there.
+    pub(crate) fn owner_mode(&self, code: &'static str, path: &Path) -> Result<Option<String>, Failure> {
+        let Some(guest) = &self.guest else {
+            return Err(Failure::new(code, "a file is published only inside an instance"));
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let ran = self.expired(self.in_instance(
+            guest,
+            Path::new("/"),
+            ["LC_ALL=C", TIMEOUT, KILL, &bound, FIND, &path.display().to_string(), "-maxdepth", "0", "-printf", "%y %U %G %m"]
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect(),
+        )?)?;
+        match ran.code {
+            Some(0) => Ok(Some(String::from_utf8_lossy(&ran.stdout).into_owned())),
+            Some(1) if find_reason(&ran.stderr) == Some(MISSING) => Ok(None),
+            _ => Err(Failure::new(code, format!("find: {}", ran.stderr.trim()))),
+        }
     }
 
     /// Runs Git with no extra settings.
@@ -1196,14 +1285,6 @@ const REFUSED_EXACT: [&str; 3] = [
     "core.alternaterefscommand",
 ];
 
-/// Whether a lowercase configuration key is one a repository may not hold.
-pub(crate) fn refused_key(key: &str) -> bool {
-    REFUSED
-        .iter()
-        .any(|(prefix, suffix)| key.starts_with(prefix) && key.ends_with(suffix))
-        || REFUSED_EXACT.contains(&key)
-}
-
 /// The repository's own top folder: the named path must be the work tree (or the bare repository) itself, and its own
 /// configuration must hold no refused key. On the Node the folder is compared first and the configuration second, as
 /// before `at` existed. Inside an instance the configuration is read before any other Git call, so no refused key ever
@@ -1413,7 +1494,12 @@ fn refuse_configuration(system: &NodeSystem, code: &'static str, at: &Path) -> R
             .unwrap_or_default()
             .to_ascii_lowercase();
         let key = String::from_utf8_lossy(&key);
-        if refused_key(&key) || partial_clone(&key) {
+        if REFUSED
+            .iter()
+            .any(|(prefix, suffix)| key.starts_with(prefix) && key.ends_with(suffix))
+            || REFUSED_EXACT.contains(&key.as_ref())
+            || partial_clone(&key)
+        {
             return Err(Failure::new(
                 "git.repository_refused",
                 format!("the repository's configuration sets {key}"),
@@ -1553,9 +1639,9 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // Every Git call of the family with `at` trusts the folder it runs in (`safe.directory`), so a repository the order's
         // user does not own reads as it does on the Node.
         (8, "git.worktree.read", &["git.at_safe_directory"]),
-        // `git.checkout` takes `recreate`, `clear_index_flags`, `excludes_file` on a clean and `nested`; `git.worktree.read`
+        // `git.checkout` takes `recreate`, `clear_index_flags`, `excludes_file` on a clean and `budget_ms`; `git.worktree.read`
         // takes `excludes_file`.
-        (8, "git.checkout", &["git.checkout.recreate", "git.checkout.clear_flags", "git.checkout.clean_excludes", "git.checkout.nested"]),
+        (8, "git.checkout", &["git.checkout.recreate", "git.checkout.clear_flags", "git.checkout.clean_excludes", "git.checkout.budget"]),
         (8, "git.worktree.read", &["git.worktree.excludes_file"]),
     ]
 }

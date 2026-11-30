@@ -1352,7 +1352,12 @@ pub(crate) struct Script {
 }
 
 impl Script {
-    pub(crate) fn answer(&self, argv: &[String], env: &[(String, String)]) -> Result<Ran, Failure> {
+    pub(crate) fn answer(
+        &self,
+        argv: &[String],
+        env: &[(String, String)],
+        stdin: &[u8],
+    ) -> Result<Ran, Failure> {
         self.calls.lock().expect("calls").push(argv.to_vec());
         let joined = argv.join(" ");
         for (needle, code, stdout, stderr) in &self.rules {
@@ -1366,15 +1371,13 @@ impl Script {
         }
         // On the Node a call runs as the system runs it: its argv, in a cleared environment plus its own.
         if self.real.is_some() && argv.first().map(String::as_str) == Some("/usr/bin/timeout") {
-            let ran = Command::new(&argv[0])
-                .args(&argv[1..])
-                .env_clear()
-                .envs(
+            let ran = fed(
+                Command::new(&argv[0]).args(&argv[1..]).env_clear().envs(
                     env.iter()
                         .map(|(key, value)| (key.as_str(), value.as_str())),
-                )
-                .output()
-                .expect("the call runs");
+                ),
+                stdin,
+            );
             return Ok(Ran {
                 code: ran.status.code(),
                 stdout: ran.stdout,
@@ -1385,12 +1388,13 @@ impl Script {
             &self.real,
             argv.iter().position(|part| part == "/usr/bin/env"),
         ) {
-            let ran = Command::new(&argv[start])
-                .arg("-i")
-                .args(extra)
-                .args(&argv[start + 2..])
-                .output()
-                .expect("the call runs");
+            let ran = fed(
+                Command::new(&argv[start])
+                    .arg("-i")
+                    .args(extra)
+                    .args(&argv[start + 2..]),
+                stdin,
+            );
             return Ok(Ran {
                 code: ran.status.code(),
                 stdout: ran.stdout,
@@ -1494,6 +1498,18 @@ fn with_at_a_repository_its_user_does_not_own_reads_as_on_the_node() {
 }
 
 /// A guest whose calls run for real on the Node, as a repository another account owns reads for the order's user.
+/// Runs a recorded call for real with its standard input.
+fn fed(command: &mut Command, stdin: &[u8]) -> std::process::Output {
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the call runs");
+    std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), stdin).expect("stdin written");
+    child.wait_with_output().expect("the call ends")
+}
+
 fn foreign_guest() -> NodeSystem {
     let mut guest = NodeSystem::new("/nonexistent");
     guest.script = Some(Script {
