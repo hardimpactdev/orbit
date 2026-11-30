@@ -1,5 +1,6 @@
 //! `incus.instance.ensure`: one Incus instance, copied from a snapshot, running, stopped or absent.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,9 @@ struct Input {
     /// The Node folder under which `socket` is resolved, such as another Incus's instance root.
     #[serde(default, deserialize_with = "given")]
     socket_root: Option<String>,
+    /// With `source`: instance keys set in the copy's create, and converged and read back on an existing copy.
+    #[serde(default, deserialize_with = "map")]
+    config: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -70,6 +74,10 @@ impl Source {
 struct Found {
     status: String,
     source: Option<String>,
+    /// Its own configuration's string values.
+    config: BTreeMap<String, String>,
+    /// The `ETag` of the read, for a configuration change under it.
+    etag: Option<String>,
     /// Whether stopping it deletes it.
     ephemeral: bool,
     /// The custom storage volumes its devices attach, as `<pool>/<volume>`, `dependent` or not.
@@ -161,11 +169,11 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
     }
 
     let instance = found.ok_or_else(|| Failure::new("incus.readback_mismatch", format!("{url} is missing after its copy")))?;
-    let status = instance.status;
+    let status = instance.status.as_str();
     if input.state == State::Stopped && (status == "Running" || status == "Frozen" && input.force) && instance.ephemeral {
         return Err(Failure::new("incus.instance_ephemeral", format!("{url} is ephemeral: stopping it would delete it")));
     }
-    let action = match (input.state, status.as_str()) {
+    let action = match (input.state, status) {
         (State::Running, "Running") | (State::Stopped, "Stopped") => None,
         (State::Running, "Stopped") => Some(Change::Start),
         (State::Stopped, "Running") => Some(if input.force { Change::Kill } else { Change::Stop }),
@@ -178,17 +186,18 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
             ))
         }
     };
+    // Every refusal above reads only, so the configuration changes only once the order is known to proceed.
+    if let Some(config) = input.config.as_ref().filter(|config| !holds(&instance, config)) {
+        configure(&incus, &url, &instance, config)?;
+        changes += 1;
+    }
     if let Some(action) = action {
         change(&incus, &input, action)?;
         changes += 1;
     }
-    let want = if input.state == State::Running {
-        "Running"
-    } else {
-        "Stopped"
-    };
+    let want = if input.state == State::Running { "Running" } else { "Stopped" };
     match read(&incus, &url)? {
-        Some(instance) if instance.status == want => Ok(changes),
+        Some(instance) if instance.status == want && input.config.as_ref().is_none_or(|config| holds(&instance, config)) => Ok(changes),
         other => Err(Failure::new(
             "incus.readback_mismatch",
             format!(
@@ -197,6 +206,54 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
             ),
         )),
     }
+}
+
+/// Sets the given keys with one `PATCH` under the `ETag` read, which merges them into the instance's own configuration and
+/// leaves every other key and field as it was, then reads the instance back.
+fn configure(incus: &NodeSystem, url: &str, instance: &Found, config: &BTreeMap<String, String>) -> Result<(), Failure> {
+    let body = json!({"config": config});
+    let (answer, _) = incus.send("PATCH", url, Some(&body), instance.etag.as_deref())?;
+    settle(incus, answer, url)?;
+    match read(incus, url)? {
+        Some(instance) if holds(&instance, config) => Ok(()),
+        _ => Err(Failure::new("incus.readback_mismatch", format!("{url} does not read back the ordered config"))),
+    }
+}
+
+/// Whether `config` may set this instance key to this value. The keys form a closed list of resource limits, the boot flag
+/// and the proxy environment, each with its value grammar. Every other key refuses: no `security.*`, `raw.*`, `linux.*`,
+/// `user.*` or `volatile.*` key, since a privilege, an ID map, a raw LXC line or a kernel module would reach the host.
+fn admitted(key: &str, value: &str) -> bool {
+    match key {
+        "limits.cpu" | "limits.processes" => count(value),
+        "limits.memory" | "limits.memory.swap" => size(value),
+        "boot.autostart" => matches!(value, "true" | "false"),
+        "environment.NO_PROXY" | "environment.no_proxy" => no_proxy(value),
+        _ => false,
+    }
+}
+
+/// A positive whole number without a leading zero, at most nine digits.
+fn count(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 9 && !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A size: a positive whole number and a binary unit, such as `8GiB`.
+fn size(value: &str) -> bool {
+    ["KiB", "MiB", "GiB", "TiB"].iter().any(|unit| value.strip_suffix(unit).is_some_and(count))
+}
+
+/// A proxy exclusion list: names, addresses and CIDRs separated by commas, none empty, without white space or control bytes.
+fn no_proxy(value: &str) -> bool {
+    value.len() <= 4096
+        && value.split(',').all(|part| {
+            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".:/-_*".contains(&byte))
+        })
+}
+
+/// Whether the instance's own configuration holds every given key with its value.
+fn holds(instance: &Found, config: &BTreeMap<String, String>) -> bool {
+    config.iter().all(|(key, value)| instance.config.get(key) == Some(value))
 }
 
 pub(crate) fn invalid(detail: &str) -> Failure {
@@ -208,6 +265,11 @@ pub(crate) fn given<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+/// A string map that may be omitted but, when given, must be a map: `null` refuses, unlike an omitted field.
+fn map<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    BTreeMap::deserialize(deserializer).map(Some)
 }
 
 /// `socket` as the order gives it.
@@ -316,6 +378,14 @@ fn validate(input: &Input) -> Result<(), Failure> {
         &input.name,
         input.timeout_seconds,
     )?;
+    if let Some(config) = &input.config {
+        if input.source.is_none() {
+            return Err(invalid("config needs source"));
+        }
+        if let Some((key, _)) = config.iter().find(|(key, value)| !admitted(key, value)) {
+            return Err(invalid(&format!("config key {key:?} is not admitted, or its value does not match the key's grammar")));
+        }
+    }
     match (&input.source, &input.profiles) {
         (None, None) => Ok(()),
         (Some(_), _) if input.state == State::Absent => Err(invalid("source with absent")),
@@ -334,8 +404,8 @@ fn validate(input: &Input) -> Result<(), Failure> {
 
 /// The instance, or `None` when Incus does not hold it.
 fn read(incus: &NodeSystem, url: &str) -> Result<Option<Found>, Failure> {
-    match incus.request("GET", url, None)? {
-        Answer::Sync(metadata) => {
+    match incus.send("GET", url, None, None)? {
+        (Answer::Sync(metadata), etag) => {
             let status = metadata
                 .get("status")
                 .and_then(Value::as_str)
@@ -358,10 +428,17 @@ fn read(incus: &NodeSystem, url: &str) -> Result<Option<Found>, Failure> {
                     Some(format!("{pool}/{volume}"))
                 })
                 .collect();
-            Ok(Some(Found { status: status.to_owned(), source, ephemeral, volumes }))
+            let config = metadata
+                .get("config")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+                .collect();
+            Ok(Some(Found { status: status.to_owned(), source, config, etag, ephemeral, volumes }))
         }
-        Answer::Error(404, _) => Ok(None),
-        other => Err(unexpected(url, &other)),
+        (Answer::Error(404, _), _) => Ok(None),
+        (other, _) => Err(unexpected(url, &other)),
     }
 }
 
@@ -414,11 +491,13 @@ fn copy(incus: &NodeSystem, input: &Input, source: &Source) -> Result<(), Failur
         other => return Err(unexpected(&origin, &other)),
     };
     let url = format!("/1.0/instances?project={}", input.project);
+    let mut config = input.config.clone().unwrap_or_default();
+    config.insert(SOURCE_KEY.to_owned(), source.marker());
     let body = json!({
         "name": input.name,
         "type": kind,
         "profiles": input.profiles,
-        "config": {SOURCE_KEY: source.marker()},
+        "config": config,
         "source": {"type": "copy", "source": format!("{}/{}", source.instance, source.snapshot), "project": source.project},
     });
     settle(incus, incus.request("POST", &url, Some(&body))?, &url)
