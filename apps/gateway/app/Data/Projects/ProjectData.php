@@ -16,6 +16,7 @@ use Spatie\LaravelData\Mappers\SnakeCaseMapper;
 #[MapOutputName(SnakeCaseMapper::class)]
 final class ProjectData extends Data
 {
+    /** @param list<string> $engineComposed the kinds whose composed plan the Project runs (EngineKinds::composes) */
     public function __construct(
         public int $id,
         public string $name,
@@ -34,7 +35,6 @@ final class ProjectData extends Data
         public ?bool $isLaravel = null,
         public bool $maintenance = false,
         public bool $nestedFleet = false,
-        /** @var list<string> the kinds whose composed plan the Project runs */
         public array $engineComposed = [],
         public ?string $taskImplementerProvider = null,
         public ?string $taskImplementerModel = null,
