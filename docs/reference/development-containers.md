@@ -193,22 +193,21 @@ Every container's model environment (`~/.config/orbit/model.env`) holds `ORBIT_G
 
 `GET /orbit/v1/github/token` on the Node's [model forwarder](/reference/ai-router#orbit-routes-for-task-copies) goes to `/api/v1/github/token`. The route requires the container's key, sent from its own Node's WireGuard address. It allows 12 calls an hour per container.
 
-The answer holds `token` and `expires_at`. The token is an App installation token with only `metadata: read`. Its one repository must be public on GitHub: `ORBIT_GITHUB_PUBLIC_READ_REPOSITORY`, by default `hardimpactdev/orbit`. Such a token reads only public data, at the App's rate limit. Composer's public dists need no `contents` scope. All containers share one token for 15 minutes, so each answer has at least 45 minutes left.
+The answer holds `token` and `expires_at`. The token is an App installation token with only `metadata: read`. Its one repository must be public on GitHub: `ORBIT_GITHUB_PUBLIC_READ_REPOSITORY`, by default `hardimpactdev/orbit`. Such a token reads only public data, at the App's rate limit. Composer's public dists need no `contents` scope. Each request mints its own token, which no other container holds.
 
 #### The refresher
 
-Root's `orbit-github-token.timer` runs `/usr/local/libexec/orbit-github-token` 30 seconds after boot and every 40 minutes. The refresher sets `github-oauth.github.com` in each global Composer `auth.json`:
+`agent` runs `/usr/local/libexec/orbit-github-token` from `orbit-github-token.timer`, 5 seconds after boot and then every 40 minutes. It asks the token route and sets `github-oauth.github.com` in `agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. The token is never a command argument. Other entries in the file stay, and nothing lands in the workspace.
 
-| Folder | Users |
-| --- | --- |
-| `~/.config/composer` and `~/.composer` | root, `agent` and `www-data`, each file `0600` and owned by its user |
-| `/opt/orbit/composer` | its owner, when the folder exists |
+The refresher keeps the token it wrote last and its expiry in `~/.local/state/orbit/github-token.json`. That file survives a reboot, so the refresher still knows its own token afterwards. It changes the entry only when it is absent or still holds that token, so a credential that `agent` sets stays. Each run first removes Orbit's token once it has expired, even when the fetch then fails, and Composer reads anonymously again.
 
-Other entries in the file stay, and nothing lands in the workspace. Root's `/var/lib/orbit/github-token.json` keeps the token and its expiry. When a refresh fails, the old token stays until it expires. Then the refresher removes the entry, and Composer reads anonymously again.
+#### Limits
 
-On a host with Incus, the refresher also writes the token into every running container, up to three levels down. This covers a nested fleet's Nodes and, through them, its Instances. A nested Gateway mints no token.
+- Only `agent`'s Composer gets the token. Composer that runs as `www-data` or `orbit`, such as a deployment's, stays anonymous.
+- A Composer run in the first seconds after boot, before the first refresh, may be anonymous.
+- A nested fleet's guests get no token, and their Composer reads GitHub anonymously.
 
-The image and the Node converge write the program and its units. A clone gets the units with its boot files and the program from its seed. A container that was running at the converge starts the timer at its next boot. A copy of an older seed starts it after the seed is retaken.
+The image and the Node converge write the program and its units, and a seed retake writes them into the seed. A clone gets the units with its boot files, and the program from its seed. A container that was running at the converge starts the timer at its next boot.
 
 ### Model access
 

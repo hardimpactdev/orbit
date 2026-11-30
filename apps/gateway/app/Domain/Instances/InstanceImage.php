@@ -182,8 +182,9 @@ final readonly class InstanceImage
      *   older seed, get it here; sudo reads it at each call.
      * - Root's swap file of the app account (self::AppUserSwap, swamp/ansible/files/instance-app-user.sh). A copy of an older seed
      *   gets it with its boot files, and its clone guest runs it before its Node store step.
-     * - The public GitHub read token's refresher (self::GitHubToken, swamp/ansible/files/instance-github-token.py), its unit and its
-     *   timer, which a drop-in of `timers.target` pulls in at each boot (docs/reference/development-containers.md#github-read-token).
+     * - The public GitHub read token's refresher (self::GitHubToken, swamp/ansible/files/instance-github-token.py), its unit, which
+     *   runs it as `agent`, and its timer, which a drop-in of `timers.target` pulls in at each boot
+     *   (docs/reference/development-containers.md#github-read-token).
      *   A running container of an older image starts it at its next boot.
      *
      * @return list<array{path: string, content: string, uid: int, gid: int, mode: string, existing: true}>
@@ -198,12 +199,15 @@ final readonly class InstanceImage
             $file('/etc/gitconfig', "# Managed by Orbit.\n[safe]\n\tdirectory = ".InstanceHostIntent::Workspace."\n"),
             ['path' => self::SudoGrant, 'content' => "agent ALL=(ALL:ALL) NOPASSWD: ALL\n", 'uid' => 0, 'gid' => 0, 'mode' => '0440', 'existing' => true],
             [...self::appAccount(), 'uid' => 0, 'gid' => 0, 'mode' => '0755', 'existing' => true],
-            ['path' => self::GitHubToken, 'content' => self::file('instance-github-token.py'), 'uid' => 0, 'gid' => 0, 'mode' => '0700', 'existing' => true],
+            // `agent` runs it, so it reaches the forwarder, which the container admits only for `agent`, and writes only its own files.
+            ['path' => self::GitHubToken, 'content' => self::file('instance-github-token.py'), 'uid' => 0, 'gid' => 0, 'mode' => '0755', 'existing' => true],
             $file('/etc/systemd/system/orbit-github-token.service', "# Managed by Orbit.\n[Unit]\nDescription=Orbit public GitHub read token for Composer\n"
-                ."After=network-online.target\nConditionPathExists=".self::GitHubToken."\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I ".self::GitHubToken."\n"),
-            // About every 40 minutes: each token the Gateway hands out has at least 45 of its 60 minutes left (PublicGitHubReadToken).
+                ."After=network-online.target\nConditionPathExists=".self::GitHubToken."\n\n[Service]\nType=oneshot\nUser=agent\nGroup=agent\n"
+                .'ExecStart=/usr/bin/python3 -I '.self::GitHubToken."\n"),
+            // Soon after boot, then every 40 minutes: each token is new and lives 60 (PublicGitHubReadToken). No random delay, which would
+            // also hold the first run back.
             $file('/etc/systemd/system/orbit-github-token.timer', "# Managed by Orbit.\n[Unit]\nDescription=Refresh Orbit's public GitHub read token\n\n"
-                ."[Timer]\nOnBootSec=30s\nOnUnitActiveSec=40min\nRandomizedDelaySec=2min\n"),
+                ."[Timer]\nOnBootSec=5s\nOnUnitActiveSec=40min\n"),
             // A regular file, as the shared files are: a `.wants` entry would have to be a link.
             $file('/etc/systemd/system/timers.target.d/90-orbit-github-token.conf', "# Managed by Orbit.\n[Unit]\nWants=orbit-github-token.timer\n"),
         ];

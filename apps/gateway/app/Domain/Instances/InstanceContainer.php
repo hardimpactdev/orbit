@@ -658,9 +658,15 @@ final readonly class InstanceContainer
                 isset($file['source']) => ['trust' => array_intersect_key($file, array_flip(['source', 'path', 'hash_directory', 'uid', 'gid', 'mode']))],
                 isset($file['entry']) => ['nss' => array_intersect_key($file, array_flip(['home', 'directories', 'path', 'entry', 'uid', 'gid', 'mode',
                     'directory_mode', 'library', 'version']))],
-                default => ['file' => ['path' => $file['path'], 'uid' => $file['uid'], 'gid' => $file['gid'], 'mode' => $file['mode'], 'content' => $file['content']]],
+                // A seed of an older image may lack a boot file's folder, such as `timers.target.d`.
+                default => ['file' => ['path' => $file['path'], 'uid' => $file['uid'], 'gid' => $file['gid'], 'mode' => $file['mode'], 'content' => $file['content'],
+                    'parents' => true]],
             };
         }
+        // The GitHub token's program, which the boot files leave out for the clone intent's size; the seed passes it on to each copy.
+        $program = array_values(array_filter(InstanceImage::shared(), static fn (array $file): bool => $file['path'] === InstanceImage::GitHubToken))[0];
+        $items[] = ['file' => ['path' => $program['path'], 'uid' => $program['uid'], 'gid' => $program['gid'], 'mode' => $program['mode'],
+            'content' => $program['content'], 'parents' => true]];
         $items[] = ['file' => ['path' => '/home/agent/.codex/config.toml', 'uid' => $agent, 'gid' => $agent, 'mode' => '0600', 'content' => self::codexConfig($gateway),
             'parents' => true]];
         $conn = (new InstanceRuntime)->forceFill(['container_server' => ContainerServer::Conn]);

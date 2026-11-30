@@ -571,11 +571,13 @@ describe('the Instance image', function (): void {
                 '<family>sans-serif</family>', '<family>serif</family>', '<family>monospace</family>', 'Noto Color Emoji')
             // sudo reads only a grant that is not writable by others; the converge and the clone push it with this mode, root-owned.
             ->and(array_column($shared, 'mode', 'path'))->toBe(['/etc/ld.so.conf.d/zz-orbit-browser.conf' => '0644', '/etc/fonts/fonts.conf' => '0644', '/etc/gitconfig' => '0644', '/etc/sudoers.d/orbit-agent' => '0440', InstanceImage::AppUserSwap => '0755',
-                InstanceImage::GitHubToken => '0700', '/etc/systemd/system/orbit-github-token.service' => '0644', '/etc/systemd/system/orbit-github-token.timer' => '0644',
+                InstanceImage::GitHubToken => '0755', '/etc/systemd/system/orbit-github-token.service' => '0644', '/etc/systemd/system/orbit-github-token.timer' => '0644',
                 '/etc/systemd/system/timers.target.d/90-orbit-github-token.conf' => '0644'])
             // Root's refresher of the public GitHub read token is the one shipped file, and a drop-in of timers.target starts its timer at each boot.
             ->and($shared[InstanceImage::GitHubToken]['content'])->toBe(file_get_contents(base_path('../../swamp/ansible/files/instance-github-token.py')))
-            ->and($shared['/etc/systemd/system/orbit-github-token.timer']['content'])->toContain("OnBootSec=30s\nOnUnitActiveSec=40min\n")
+            ->and($shared['/etc/systemd/system/orbit-github-token.timer']['content'])->toBe("# Managed by Orbit.\n[Unit]\nDescription=Refresh Orbit's public GitHub read token\n\n[Timer]\nOnBootSec=5s\nOnUnitActiveSec=40min\n")
+            // `agent` runs the refresher: the container admits only `agent` to the forwarder, and it writes only `agent`'s own Composer auth.
+            ->and($shared['/etc/systemd/system/orbit-github-token.service']['content'])->toContain("[Service]\nType=oneshot\nUser=agent\nGroup=agent\nExecStart=/usr/bin/python3 -I /usr/local/libexec/orbit-github-token\n")
             ->and($shared['/etc/systemd/system/timers.target.d/90-orbit-github-token.conf']['content'])->toContain("Wants=orbit-github-token.timer\n")
             // Root runs the app account's swap file; its content is the one shipped file (swamp/ansible/files/instance-app-user.sh).
             ->and($shared[InstanceImage::AppUserSwap]['content'])->toBe(str_replace('@nested-app-guard@', InstanceImage::NestedAppGuard, file_get_contents(base_path('../../swamp/ansible/files/instance-app-user.sh'))))

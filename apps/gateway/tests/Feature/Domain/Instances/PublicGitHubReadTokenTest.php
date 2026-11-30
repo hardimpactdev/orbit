@@ -73,7 +73,7 @@ it('gives every container, a task copy or not, its own GitHub key beside the cop
         ->and($this->runtime->toArray())->not->toHaveKey('github_key_hash');
 });
 
-it('answers the container\'s own key from its own Node with a metadata-only token on the public repository, and caches it', function (): void {
+it('answers the container\'s own key from its own Node with a metadata-only token on the public repository, minted for that request alone', function (): void {
     fakePublicGitHub();
     $key = githubKeyOf($this->runtime);
 
@@ -82,9 +82,10 @@ it('answers the container\'s own key from its own Node with a metadata-only toke
 
     $first->assertOk()->assertJsonPath('data.token', 'ghs_publicread')->assertHeader('Cache-Control', 'no-store, private');
     expect($first->json('data.expires_at'))->toMatch('/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\z/')
-        ->and($second->json('data'))->toBe($first->json('data'));
-    // One mint for both answers, asking only `metadata: read` on the one public repository.
-    Http::assertSentCount(4);
+        ->and($second->json('data.token'))->toBe('ghs_publicread');
+    // A mint for each answer, so no token is shared between holders, each asking only `metadata: read` on the one public repository.
+    Http::assertSentCount(8);
+    expect(count(array_filter(Http::recorded()->all(), static fn (array $pair): bool => str_ends_with($pair[0]->url(), '/access_tokens'))))->toBe(2);
     Http::assertSent(static fn (Request $request): bool => str_ends_with($request->url(), '/app/installations/7/access_tokens')
         && $request->data() === ['repositories' => ['orbit'], 'permissions' => ['metadata' => 'read']]);
 });

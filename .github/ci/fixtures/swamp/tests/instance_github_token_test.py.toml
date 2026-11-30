@@ -1,16 +1,18 @@
 order = 1554
 cases = [
-  "test_writes_the_token_into_each_global_composer_home_beside_the_users_own_entries",
-  "test_a_failed_refresh_keeps_the_token_until_it_expires_then_removes_only_orbits_entry",
+  "test_writes_the_token_where_composer_names_its_home_and_keeps_every_other_entry",
+  "test_replaces_its_own_token_and_never_an_agents_own_credential",
+  "test_removes_its_expired_token_on_a_tick_whose_fetch_fails_but_never_an_agents_own",
   "test_refuses_an_answer_without_a_valid_unexpired_token",
 ]
 file = "swamp/tests/instance_github_token_test.py"
-cost = 3
+cost = 4
 # A container's public GitHub read token refresher (docs/reference/development-containers.md#github-read-token).
 inputs = [
   "swamp/ansible/files/instance-github-token.py",
 ]
 [case_costs]
-"test_writes_the_token_into_each_global_composer_home_beside_the_users_own_entries" = 1
-"test_a_failed_refresh_keeps_the_token_until_it_expires_then_removes_only_orbits_entry" = 1
+"test_writes_the_token_where_composer_names_its_home_and_keeps_every_other_entry" = 1
+"test_replaces_its_own_token_and_never_an_agents_own_credential" = 1
+"test_removes_its_expired_token_on_a_tick_whose_fetch_fails_but_never_an_agents_own" = 1
 "test_refuses_an_answer_without_a_valid_unexpired_token" = 1
