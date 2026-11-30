@@ -12,6 +12,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
+# The agent folder a clone inherits from its seed (InstanceAgentInstructions::Folder).
+AGENT_FOLDER = "/home/agent/.config/orbit/agent"
+
 # Mirrored by the Node boundary; the clone tests keep the two sets in sync.
 GUEST_COMMANDS = ("conn-server", "orbit-app-user", "curl", "git", "mkdir", "php", "python3", "systemctl", "t3")
 # The Node's clone script hands this helper to the `workspace` and `services` parts in their intent.
@@ -617,6 +620,10 @@ def phase_main(phase, raw):
                 )
             write(f["path"], value, f["uid"], f["gid"], f["mode"])
         for f in c["clone"]["links"]:
+            # A clone inherits the agent folder and its links from the seed: a create admitted before that rule names them, and none
+            # is written (development-containers.md#agent-instructions).
+            if f["target"].startswith(AGENT_FOLDER + "/"):
+                continue
             p = root(f["path"])
             if not p.parent.is_dir():
                 run(["mkdir", "-p", "-m", "0700", str(p.parent)], agent=True)

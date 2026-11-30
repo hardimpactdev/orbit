@@ -478,6 +478,11 @@ final readonly class InstanceCreateEngineFlow implements EngineDefinition, Engin
         }
         foreach (self::rows($clone['links'] ?? []) as $raw) {
             $link = ValidatedData::object($raw);
+            // A clone inherits the agent folder and its links from the seed: a create admitted before that rule names them, and none
+            // is placed (docs/reference/development-containers.md#agent-instructions).
+            if (InstanceAgentInstructions::inherited(ValidatedData::string($link['target']))) {
+                continue;
+            }
             $items[] = ['link' => ['path' => $link['path'], 'target' => $link['target'], 'owner' => ['uid' => 2750, 'gid' => 2750]]];
         }
         foreach (self::rows($container['mail_units'] ?? []) as $raw) {

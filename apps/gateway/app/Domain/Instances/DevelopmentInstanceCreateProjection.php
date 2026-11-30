@@ -17,6 +17,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Instances\ContainerWorkspaceRead;
 use App\Infrastructure\Swamp\NativeStepFailure;
 use App\Infrastructure\Swamp\SwampVaultExecutionCopy;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
@@ -190,7 +191,9 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
                 if ($container !== null) {
                     // A container default runs, and clones start at the seed snapshot the run took of its commit.
                     $instance->runtime()->firstOrFail()->update(['power_state' => InstanceRuntimePowerState::Running, 'seed_commit' => ValidatedData::string($result['commit']), 'seed_taken_at' => now(),
-                        'seed_composable' => InstanceSeedFact::composable($result)]);
+                        'seed_composable' => InstanceSeedFact::composable($result), 'seed_agent_digest' => null]);
+                    // The first seed holds no agent folder: the refresh places it and retakes the seed (development-containers.md#agent-instructions).
+                    RefreshDefaultAgentInstructions::dispatch($instance->project_id);
                 }
             } elseif (in_array($data['status'], ['failed', 'cancelled'], true)) {
                 $instance->update(['failed_step' => $result['failed_step'] ?? 'source', 'error_code' => $data['error_code'] ?? 'operation.cancelled']);

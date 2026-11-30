@@ -20,6 +20,7 @@ use App\Domain\Operations\DirectOperationWorkflowInput;
 use App\Domain\Operations\NativeOperationProjection;
 use App\Domain\Tools\VpEnvironment;
 use App\Infrastructure\Swamp\SwampLockTimeout;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
 use App\Models\InstanceDeployment;
 use App\Models\Operation;
@@ -184,7 +185,9 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
                 $runtime = $instance->runtime()->firstOrFail();
                 $runtime->update([...($payload['started'] ?? false) === true ? ['power_state' => InstanceRuntimePowerState::Running] : [],
                     ...$status === 'succeeded' && ! $alreadyNewer ? ['seed_commit' => $facts['commit'], 'seed_taken_at' => now(),
-                        'seed_composable' => InstanceSeedFact::composable($payload)] : []]);
+                        'seed_composable' => InstanceSeedFact::composable($payload),
+                        // The agent folder and links this run placed before its snapshot (RefreshDefaultAgentInstructions::digest).
+                        'seed_agent_digest' => RefreshDefaultAgentInstructions::digest(ValidatedData::object($admitted['container'] ?? [])['seed_files'] ?? [])] : []]);
                 if (! $alreadyNewer) {
                     app(ContainerProcesses::class)->complete($instance, ValidatedData::object($admitted['container'])['processes'] ?? [],
                         $status === 'succeeded', ValidatedData::nullableString($data['error_code'] ?? null),

@@ -8,11 +8,13 @@ use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\ExecutorOrderSigner;
+use App\Domain\Instances\InstanceAgentInstructions;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceCreateEngineFlow;
 use App\Domain\Instances\NestedFleetClubKey;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
+use App\Support\ValidatedData;
 
 /** The admitted clone intent of the first engine clone (nested create 288), as a create Operation. */
 function engineCloneOperation(?Closure $change = null): Operation
@@ -321,4 +323,17 @@ it('changes the services digest with the guest program and the PHP settings it w
     expect(InstanceContainer::servicesDigest($container))->toBe(InstanceContainer::servicesDigest($container))
         ->and(InstanceContainer::servicesDigest([...$container, 'php_cli_ini' => null]))->not->toBe(InstanceContainer::servicesDigest($container))
         ->and(InstanceContainer::servicesDigest([...$container, 'php' => null]))->not->toBe(InstanceContainer::servicesDigest($container));
+});
+
+it('places no agent instruction link that a create admitted before the seed rule still names', function (): void {
+    $operation = engineCloneOperation(static function (array $input): array {
+        $input['direct_provisioning']['container']['clone']['links'] = array_map(static fn (array $link): array => $link, InstanceAgentInstructions::links());
+
+        return $input;
+    });
+    $links = ValidatedData::object($operation->input['direct_provisioning']['container']['clone'])['links'];
+
+    expect(array_filter($links, static fn (array $link): bool => ! InstanceAgentInstructions::inherited($link['target'])))->toBe([])
+        ->and(InstanceAgentInstructions::inherited('/home/agent/.config/orbit/agent-other/x'))->toBeFalse()
+        ->and(InstanceAgentInstructions::inherited('/usr/local/share/orbit/notes/package.md'))->toBeFalse();
 });

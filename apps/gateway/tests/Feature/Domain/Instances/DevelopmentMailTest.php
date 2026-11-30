@@ -63,17 +63,13 @@ it('admits exactly the public SMTP target in the own ACL and bridge for defaults
     expect($policy->nodeEndpoints($instance->node))->toBe([$endpoint]);
 });
 
-it('places the mail sockets\' wants links in the default before its seed, as a clone\'s prepare renders them', function (): void {
+it('places no mail socket wants link with the seed files: the manifest records only those mail setup left on disk', function (): void {
     [$instance] = forwarderFixture();
     $container = InstanceDeploymentIntent::container($instance, $instance->runtime()->sole());
-    $wants = collect($container['seed_files'])->filter(static fn (array $item): bool => str_starts_with($item['link']['path'] ?? '', '/etc/systemd/system/sockets.target.wants/'))
-        ->values()->all();
 
-    // The seed phase places and records exactly the clone's own items, so a clone's prepare finds them held (instance_seed_files.py).
-    expect($wants)->toBe([
-        ['link' => ['path' => '/etc/systemd/system/sockets.target.wants/orbit-mail-1025.socket', 'target' => '/etc/systemd/system/orbit-mail-1025.socket', 'owner' => ['uid' => 0, 'gid' => 0]]],
-        ['link' => ['path' => '/etc/systemd/system/sockets.target.wants/orbit-mail-2525.socket', 'target' => '/etc/systemd/system/orbit-mail-2525.socket', 'owner' => ['uid' => 0, 'gid' => 0]]],
-    ])->and($wants)->toBe(InstanceContainer::mailWantsLinks($container['mail_units']));
+    // Mail decides which socket is enabled (instance_mail.py); the seed placement never enables one (instance_seed_files.py `mail_links`).
+    expect(collect($container['seed_files'])->filter(static fn (array $item): bool => str_contains($item['link']['path'] ?? '', 'sockets.target.wants'))->all())->toBe([])
+        ->and(InstanceContainer::mailWantsLinks($container['mail_units']))->toHaveCount(2);
 });
 
 it('requires the configured active desired-running Docker Node Process and reachable TCP publication', function (array $change): void {

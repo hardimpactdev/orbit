@@ -178,6 +178,21 @@ def record(items, ca):
     return {"files": files, "links": links, "folders": folders, "bundles": bundles, "nss": nss}
 
 
+# The mail sockets' wants links (DevelopmentMail): the manifest records those the default holds after its mail setup, read from disk, so
+# a clone finds them held. None is placed here: mail decides which socket is enabled.
+MAIL_WANTS = "/etc/systemd/system/sockets.target.wants"
+
+
+def mail_links():
+    held = {}
+    if os.path.isdir(MAIL_WANTS):
+        for name in sorted(os.listdir(MAIL_WANTS)):
+            path = MAIL_WANTS + "/" + name
+            if name.startswith("orbit-mail-") and name.endswith(".socket") and os.path.islink(path):
+                held[path] = os.readlink(path)
+    return held
+
+
 def units():
     gone = []
     for folder, goes in PURGE:
@@ -213,7 +228,9 @@ def main():
     # Not clean until the seed phase checks the tree right before the snapshot (`clean`).
     # The digest of the services part the default holds (InstanceContainer::servicesDigest): a clone whose own digest matches, with
     # nothing else to start, skips that part.
-    manifest = {"version": 1, **record(data["items"], data["ca"]), "units": units(), "workspace_clean": False,
+    recorded = record(data["items"], data["ca"])
+    recorded["links"].update(mail_links())
+    manifest = {"version": 1, **recorded, "units": units(), "workspace_clean": False,
                 "services_digest": data.get("services_digest")}
     os.makedirs(os.path.dirname(MANIFEST), exist_ok=True)
     write(MANIFEST, (json.dumps(manifest, sort_keys=True) + "\n").encode(), 0, 0, "0644")

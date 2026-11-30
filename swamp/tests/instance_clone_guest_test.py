@@ -1681,8 +1681,16 @@ class CloneGuestTest(unittest.TestCase):
                 self.assertNotIn("seeded", output.getvalue())
                 return json.loads(output.getvalue())["changes"]
 
+            # A create admitted before the seed rule still names the four instruction links: the agent part writes none of them.
+            container["clone"]["links"] = [{"path": "/home/agent/.claude/CLAUDE.md", "target": "/home/agent/.config/orbit/agent/AGENTS.md"},
+                                           {"path": "/home/agent/.codex/AGENTS.md", "target": "/home/agent/.config/orbit/agent/AGENTS.md"},
+                                           {"path": "/home/agent/.claude/skills", "target": "/home/agent/.config/orbit/agent/.skills"},
+                                           {"path": "/home/agent/.agents/skills", "target": "/home/agent/.config/orbit/agent/.skills"}]
+            container["clone"]["agent_instructions"] = {"folder": "/home/agent/.config/orbit/agent", "files": [{"path": "AGENTS.md", "content": "OLD\n"}]}
             changes = run()
             self.assertIn("/home/agent/.t3/userdata/settings.json", changes)
+            self.assertFalse((base / "home/agent/.codex/AGENTS.md").exists() or (base / "home/agent/.codex/AGENTS.md").is_symlink())
+            self.assertEqual((base / "home/agent/.config/orbit/agent/AGENTS.md").read_text(), "SEED\n")
             # The agent part writes no agent-instruction file or link: the seed's stay as they were.
             self.assertEqual([c for c in changes if "/orbit/agent" in c or c.endswith(("CLAUDE.md", "AGENTS.md", "skills"))], [])
             self.assertEqual({p: os.lstat(p).st_mtime_ns for p in seeded}, seeded)

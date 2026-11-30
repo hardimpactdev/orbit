@@ -693,9 +693,9 @@ final readonly class InstanceContainer
     }
 
     /**
-     * The `sockets.target.wants` links of a container's mail sockets (DevelopmentMail::units), as `instance.prepare` items. A default's
-     * seed holds them and its manifest records them, so a clone of that seed finds them held and places them only when the seed lacks them
-     * (docs/reference/development-containers.md#the-seed-manifest).
+     * The `sockets.target.wants` links of a container's mail sockets (DevelopmentMail::units), as `instance.prepare` items. The seed's
+     * manifest records the ones the default holds on disk after its mail setup (instance_seed_files.py), so a clone of that seed finds
+     * them held (docs/reference/development-containers.md#the-seed-manifest).
      *
      * @param  list<mixed>  $mailUnits
      * @return list<array{link: array{path: string, target: string, owner: array{uid: int, gid: int}}}>

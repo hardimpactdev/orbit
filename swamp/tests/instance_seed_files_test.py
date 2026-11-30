@@ -56,18 +56,15 @@ class SeedFilesTest(unittest.TestCase):
         self.assertEqual(manifest['links'], {self.path('home/.claude/CLAUDE.md'): self.path('agent/AGENTS.md')})
 
     def test_the_manifest_records_the_mail_sockets_wants_links(self):
-        # The default holds its mail sockets' wants links before the seed; a clone's prepare finds them in the manifest's links.
-        unit = self.path('etc/systemd/system/orbit-mail-1025.socket')
-        os.makedirs(os.path.dirname(unit))
-        Path(unit).write_text('[Socket]\n')
-        wants = self.path('etc/systemd/system/sockets.target.wants/orbit-mail-1025.socket')
-        items = [{'link': {'path': wants, 'target': unit, 'owner': {'uid': UID, 'gid': GID}}}]
-
-        for item in items:
-            seed.place(item, '')
-
-        self.assertEqual(os.readlink(wants), unit)
-        self.assertEqual(seed.record(items, '')['links'], {wants: unit})
+        # The manifest records the mail wants links that mail setup left in the default, read from disk; none is placed from a unit list.
+        wants = self.path('wants')
+        os.makedirs(wants)
+        os.symlink('/etc/systemd/system/orbit-mail-1025.socket', wants + '/orbit-mail-1025.socket')
+        os.symlink('/usr/lib/systemd/system/other.socket', wants + '/other.socket')
+        with mock.patch.object(seed, 'MAIL_WANTS', wants):
+            self.assertEqual(seed.mail_links(), {wants + '/orbit-mail-1025.socket': '/etc/systemd/system/orbit-mail-1025.socket'})
+        with mock.patch.object(seed, 'MAIL_WANTS', self.path('absent')):
+            self.assertEqual(seed.mail_links(), {})
 
     def test_a_seed_of_an_older_image_gets_the_github_token_units_in_the_folder_it_lacks(self):
         # An image before the GitHub read token has /etc/systemd/system but no timers.target.d.

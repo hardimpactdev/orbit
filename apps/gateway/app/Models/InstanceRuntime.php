@@ -71,6 +71,7 @@ final class InstanceRuntime extends Model
         'seed_commit',
         'seed_taken_at',
         'seed_composable',
+        'seed_agent_digest',
         'workspace_baseline',
         'workspace_baseline_at',
         'idle_watch_started_at',

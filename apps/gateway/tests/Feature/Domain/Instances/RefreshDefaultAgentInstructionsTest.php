@@ -2,90 +2,140 @@
 
 declare(strict_types=1);
 
-use App\Actions\Instances\StartInstanceDeployAction;
+use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\InstanceAgentInstructions;
-use App\Domain\Instances\InstanceContainer;
+use App\Domain\Instances\PhpSymbolIndexRefresh;
 use App\Domain\Operations\OperationStatus;
-use App\Domain\Projects\ProjectSourceReader;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Operation;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
+use Orbit\Extensions\Documents\Actions\DocumentTreeAction;
 use Orbit\Extensions\Documents\Models\ProjectDocumentEntry;
 use Orbit\Extensions\Documents\Models\ProjectDocumentUpload;
 use Orbit\Extensions\Documents\Models\ProjectDocumentVersion;
 
 require_once __DIR__.'/AgentInstructionsHelpers.php';
 
-// A change to a Project's agent instructions updates its container default and retakes the seed, which every new copy inherits
-// (docs/reference/development-containers.md#agent-instructions).
+// A change to a Project's agent instructions retakes its container default's seed, which every new copy inherits, through the seed
+// refresh alone: no deployment touches the default's tree (docs/reference/development-containers.md#agent-instructions).
 uses(RefreshDatabase::class);
 
 beforeEach(fn () => instructionsDatabase($this));
 
 afterEach(fn () => instructionsDatabaseClosed($this));
 
-/** The default's seed commit as the source reads it, a Laravel app on PHP 8.5. */
-function refreshedSource(int $times = 1): void
+/** One pass of the job, synchronously. */
+function refreshPass(Instance $default): void
 {
-    $file = static fn (string $content): array => ['mode' => '100644', 'object' => str_repeat('d', 40), 'content' => $content];
-    test()->mock(ProjectSourceReader::class)->shouldReceive('read')->times($times)->andReturn(['head' => str_repeat('c', 40), 'files' => [
-        '.env.example' => $file("APP_NAME=tool\n"), 'composer.json' => $file('{"require":{"php":"^8.5","laravel/framework":"^13.0"}}'), 'artisan' => $file('entry')]]);
+    app(RefreshDefaultAgentInstructions::class, ['projectId' => $default->project_id])->handle(app(InstanceAgentInstructions::class), app(PhpSymbolIndexRefresh::class));
 }
 
-/** The AGENTS.md content that a deployment of the default places in its seed. */
-function seededAgents(Operation $deploy): string
+/** The AGENTS.md a seed refresh places in the seed. */
+function refreshedAgents(Operation $refresh): string
 {
-    return collect($deploy->input['deployment']['container']['seed_files'])->firstWhere('folder.path', InstanceAgentInstructions::Folder)['folder']['files'][0]['content'];
+    return collect($refresh->input['container']['seed_files'])->firstWhere('folder.path', InstanceAgentInstructions::Folder)['folder']['files'][0]['content'];
 }
 
-it('queues the default\'s refresh for a change in the Project\'s Documents', function (): void {
+/** The seed refresh succeeded: its projection records the seed it took. */
+function refreshSettled(Operation $refresh): void
+{
+    $refresh->forceFill(['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => 'seed-run']])->save();
+    app(PhpSymbolIndexRefresh::class)->apply($refresh, ['run_id' => 'seed-run', 'status' => 'succeeded', 'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(), 'result' => []]);
+    $refresh->refresh()->forceFill(['lock_key' => null])->save();
+}
+
+/** A new version of the Document at `$name`. */
+function reviseDocument(object $test, int $projectId, string $name, string $body, int $number): void
+{
+    $entry = ProjectDocumentEntry::query()->where('project_id', $projectId)->where('name', $name)->sole();
+    $key = "documents/{$entry->id}/{$number}";
+    $upload = ProjectDocumentUpload::query()->create(['project_id' => $projectId, 'entry_id' => $entry->id, 'storage_key' => $key, 'state' => 'published']);
+    $version = ProjectDocumentVersion::query()->create(['entry_id' => $entry->id, 'upload_id' => $upload->id, 'number' => $number, 'media_type' => 'text/markdown',
+        'size_bytes' => strlen($body), 'sha256' => hash('sha256', $body), 'storage_key' => $key]);
+    $test->bodies[$key] = $body;
+    $entry->update(['current_version_id' => $version->id, 'revision' => $number]);
+}
+
+it('queues the refresh for a Document change, a bulk removal of the agent folder, and an extension switch', function (): void {
     $default = instructedDefault();
+    $pushed = static fn (): int => Queue::pushed(RefreshDefaultAgentInstructions::class, static fn (RefreshDefaultAgentInstructions $job): bool => $job->projectId === $default->project_id)->count();
     Queue::fake();
-
     instructedDocument($this, $default->project_id, 'agent/AGENTS.md', "Run the tests.\n");
+    expect($pushed())->toBeGreaterThan(0);
 
-    Queue::assertPushed(RefreshDefaultAgentInstructions::class, static fn (RefreshDefaultAgentInstructions $job): bool => $job->projectId === $default->project_id);
+    Queue::fake();
+    $folder = ProjectDocumentEntry::query()->where('project_id', $default->project_id)->where('name', 'agent')->sole();
+    app(DocumentTreeAction::class)->remove($default->project_id, $folder->id, $folder->revision, recursive: true);
+    expect($pushed())->toBe(1);
+
+    Queue::fake();
+    app(ExtensionStore::class)->set('documents', false);
+    expect($pushed())->toBe(1);
 });
 
-it('deploys the default at its seed commit when the instructions differ from its seed, and not again once its seed holds them', function (): void {
+it('retakes the seed through the seed refresh, never a deployment, until the seed holds the current text', function (): void {
     $default = instructedDefault();
-    $this->freezeTime();
     instructedDocument($this, $default->project_id, 'agent/AGENTS.md', "First.\n");
-    refreshedSource(2);
 
-    (new RefreshDefaultAgentInstructions($default->project_id))->handle(app(InstanceContainer::class), app(StartInstanceDeployAction::class));
-    $first = Operation::query()->where('kind', 'instance.deploy')->sole();
-    expect($first->triggered_by)->toBe(RefreshDefaultAgentInstructions::Trigger)
-        ->and($first->input['commit'])->toBe(str_repeat('c', 40))
-        ->and(seededAgents($first))->toEndWith(InstanceAgentInstructions::ProjectHeading."\n\nFirst.\n");
+    refreshPass($default);
+    $first = Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->sole();
+    expect(Operation::query()->where('kind', 'instance.deploy')->exists())->toBeFalse()
+        ->and($first->triggered_by)->toBe(RefreshDefaultAgentInstructions::Trigger)
+        ->and($first->input['seed_refresh'])->toBeTrue()
+        ->and($first->input['seed_commit'])->toBe(str_repeat('c', 40))
+        ->and(refreshedAgents($first))->toEndWith(InstanceAgentInstructions::ProjectHeading."\n\nFirst.\n");
 
-    // The seed holds this version: the next run deploys nothing.
-    $first->forceFill(['status' => OperationStatus::Succeeded, 'lock_key' => null])->save();
-    (new RefreshDefaultAgentInstructions($default->project_id))->handle(app(InstanceContainer::class), app(StartInstanceDeployAction::class));
-    expect(Operation::query()->where('kind', 'instance.deploy')->count())->toBe(1);
+    // While the refresh runs, a pass starts nothing and checks again later.
+    refreshPass($default);
+    expect(Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->count())->toBe(1);
 
-    // A new version of AGENTS.md: the default is deployed again, and its seed gets the new text.
-    $entry = ProjectDocumentEntry::query()->where('project_id', $default->project_id)->where('name', 'AGENTS.md')->sole();
-    $key = "documents/{$entry->id}/2";
-    $upload = ProjectDocumentUpload::query()->create(['project_id' => $default->project_id, 'entry_id' => $entry->id, 'storage_key' => $key, 'state' => 'published']);
-    $version = ProjectDocumentVersion::query()->create(['entry_id' => $entry->id, 'upload_id' => $upload->id, 'number' => 2, 'media_type' => 'text/markdown',
-        'size_bytes' => 8, 'sha256' => hash('sha256', "Second.\n"), 'storage_key' => $key]);
-    $this->bodies[$key] = "Second.\n";
-    $entry->update(['current_version_id' => $version->id, 'revision' => 2]);
+    // The refresh failed: the last good seed stays, and the next pass tries again.
+    $first->forceFill(['status' => OperationStatus::Failed, 'lock_key' => null])->save();
+    refreshPass($default);
+    $second = Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->orderByDesc('id')->firstOrFail();
+    expect($second->id)->not->toBe($first->id);
 
-    (new RefreshDefaultAgentInstructions($default->project_id))->handle(app(InstanceContainer::class), app(StartInstanceDeployAction::class));
-    $second = Operation::query()->where('kind', 'instance.deploy')->orderByDesc('id')->first();
-    expect($second->id)->not->toBe($first->id)
-        ->and(seededAgents($second))->toEndWith(InstanceAgentInstructions::ProjectHeading."\n\nSecond.\n");
+    // It succeeded: the seed records what it holds, and a pass with the same text starts nothing.
+    refreshSettled($second);
+    expect($second->refresh()->status)->toBe(OperationStatus::Succeeded);
+    expect(InstanceRuntime::query()->where('instance_id', $default->id)->value('seed_agent_digest'))->not->toBeNull();
+    refreshPass($default);
+    expect(Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->count())->toBe(2);
+
+    // An edit back and forth converges on the latest text.
+    reviseDocument($this, $default->project_id, 'AGENTS.md', "Second.\n", 2);
+    refreshPass($default);
+    $third = Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->orderByDesc('id')->firstOrFail();
+    expect(refreshedAgents($third))->toEndWith("\n\nSecond.\n");
 });
 
-it('does nothing for a Project without a container default with a seed', function (): void {
+it('keeps the seed and tries again when the Documents store does not answer', function (): void {
+    $default = instructedDefault();
+    instructedDocument($this, $default->project_id, 'agent/AGENTS.md', "First.\n");
+    $this->bodies = [];
+
+    refreshPass($default);
+
+    expect(Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->exists())->toBeFalse();
+});
+
+it('waits for a default without a seed', function (): void {
     $default = instructedDefault();
     $default->runtime()->update(['seed_commit' => null]);
     instructedDocument($this, $default->project_id, 'agent/AGENTS.md', "First.\n");
 
-    (new RefreshDefaultAgentInstructions($default->project_id))->handle(app(InstanceContainer::class), app(StartInstanceDeployAction::class));
+    refreshPass($default);
 
-    expect(Operation::query()->where('kind', 'instance.deploy')->exists())->toBeFalse();
+    expect(Operation::query()->whereIn('kind', [PhpSymbolIndexRefresh::Kind, 'instance.deploy'])->exists())->toBeFalse();
+});
+
+it('digests the agent folder and the four links, and nothing for a seed without the folder', function (): void {
+    $items = RefreshDefaultAgentInstructions::items(['folder' => InstanceAgentInstructions::Folder, 'files' => [['path' => 'AGENTS.md', 'content' => "x\n"]]]);
+    $owned = array_map(static fn (array $item): array => isset($item['link']) ? ['link' => [...$item['link'], 'owner' => ['uid' => 2750, 'gid' => 2750]]] : $item, $items);
+
+    expect(RefreshDefaultAgentInstructions::digest($items))->toBe(RefreshDefaultAgentInstructions::digest(array_reverse($owned)))
+        ->and(RefreshDefaultAgentInstructions::digest(array_slice($items, 1)))->toBeNull();
 });

@@ -7,6 +7,7 @@ namespace App\Domain\Extensions;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 
 /** The Gateway-owned extension switches, one Gateway setting per known extension. */
 final readonly class ExtensionStore
@@ -37,6 +38,8 @@ final readonly class ExtensionStore
         } else {
             $this->settings->delete($this->scope(), $key);
         }
+        // An extension may contribute a Project's agent instructions: each default's seed follows the switch.
+        RefreshDefaultAgentInstructions::dispatchAll();
     }
 
     private function scope(): SettingScope
