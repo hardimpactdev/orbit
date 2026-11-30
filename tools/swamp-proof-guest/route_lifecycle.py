@@ -5,16 +5,15 @@ behind the guard that admits the Gateway's own `orbit` user to the bus."""
 import functools
 import hashlib
 import json
-from pathlib import Path
 import re
 import shlex
 import subprocess
 import threading
 import time
 import traceback
+from pathlib import Path
 
 from clone_lifecycle import (
-    removal_skips,
     EXECUTOR,
     EXECUTOR_UNIT,
     GATEWAY_DB,
@@ -23,6 +22,7 @@ from clone_lifecycle import (
     CloneLane,
     ProofFailure,
     ProofInfrastructure,
+    removal_skips,
     require,
     wait_for,
 )

@@ -1544,7 +1544,7 @@ class SyncLane(CloneLane):
         outcome = {'instance': instance, 'group': group, 'sibling': other, 'advertisement': advertised, 'before': before, 'after': after,
                    'operation': summary, 'result': result, 'credential_hits': hits, 'bundled': bundled, 'imported_owners': owners,
                    'credential': self.credential_digest(operation), 'http_replay': {'id': replay['id'], 'status': replay['status']},
-                   'request_to_202_ms': accepted_ms, 'request_through_terminal_ms': elapsed}
+                   'request_through_terminal_ms': elapsed}
         self.syncs[key] = outcome
         self.record(key + '-sync', outcome)
 
