@@ -2,6 +2,8 @@
 
 Composer is played by a stand-in that answers as Composer does: `config --global home` names the home, and
 `config --global github-oauth.github.com` reports the credential it would use, `auth.json` before `config.json`. One test runs real Composer.
+Every test runs with an explicit environment: no `COMPOSER_*` of the shell or the CI job reaches the refresher or Composer, and `HOME` is
+the test's own.
 """
 
 import datetime
@@ -46,11 +48,15 @@ class RefresherTest(unittest.TestCase):
         self.state = Path(self.names["STATE"])
         (self.root / "model.env").write_text("ORBIT_GITHUB_KEY=" + "a" * 64 + "\nORBIT_GITHUB_API=http://10.253.0.1:8319/orbit/v1/github\n")
         self.calls = []
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("COMPOSER")}
+        self.environment = patch.dict(os.environ, {**environment, "HOME": str(self.home)}, clear=True)
+        self.environment.start()
         self.patch = patch("subprocess.run", self.fake_composer)
         self.patch.start()
 
     def tearDown(self):
         self.patch.stop()
+        self.environment.stop()
 
     def fake_composer(self, argv, **options):
         self.calls.append(argv)
@@ -137,7 +143,6 @@ class RefresherTest(unittest.TestCase):
         self.patch.stop()
         try:
             with patch.dict(os.environ, {"COMPOSER_HOME": str(self.composer)}):
-                os.environ.pop("COMPOSER_AUTH", None)
                 self.write("auth.json", {"http-basic": {"repo.example": {"username": "u", "password": "p"}}})
                 self.assertIsNone(self.refresh({"token": "ghs_orbit", "expires_at": stamp(50)}))
                 self.assertEqual(self.auth()["github-oauth"], {"github.com": "ghs_orbit"})
@@ -192,6 +197,21 @@ class RefresherTest(unittest.TestCase):
         state = json.loads(self.state.read_text())
         self.assertEqual(state["stood_down"]["reason"], "agent's global auth.json is a link")
         self.assertEqual(state["tokens"], [])
+
+    def test_a_github_credential_in_agents_composer_auth_stands_orbit_down_and_removes_only_orbits_entry(self):
+        # Composer ranks COMPOSER_AUTH above auth.json, so a github.com entry there is agent's own credential.
+        self.write("auth.json", {"http-basic": {"repo.example": {"username": "u", "password": "p"}}})
+        self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+        self.assertEqual(self.auth()["github-oauth"], {"github.com": "ghs_one"})
+        with patch.dict(os.environ, {"COMPOSER_AUTH": json.dumps({"github-oauth": {"github.com": "ghp_user"}})}):
+            self.refresh({"token": "ghs_two", "expires_at": stamp(60)})
+        self.assertEqual(self.auth(), {"http-basic": {"repo.example": {"username": "u", "password": "p"}}})
+        self.assertEqual(json.loads(self.state.read_text())["stood_down"]["reason"],
+                         "agent's own GitHub credential is set in config.json or COMPOSER_AUTH")
+        # A COMPOSER_AUTH without a github.com entry is no credential for GitHub: Orbit writes again.
+        with patch.dict(os.environ, {"COMPOSER_AUTH": json.dumps({"bearer": {"repo.example": "b"}})}):
+            self.refresh({"token": "ghs_three", "expires_at": stamp(60)})
+        self.assertEqual(self.auth()["github-oauth"], {"github.com": "ghs_three"})
 
     def test_never_overrides_agents_own_credential_from_auth_or_config(self):
         self.write("config.json", {"config": {"github-oauth": {"github.com": "ghp_in_config"}}})

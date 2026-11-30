@@ -578,6 +578,8 @@ describe('the Instance image', function (): void {
             ->and($shared['/etc/systemd/system/orbit-github-token.timer']['content'])->toBe("# Managed by Orbit.\n[Unit]\nDescription=Refresh Orbit's public GitHub read token\n\n[Timer]\nOnBootSec=5s\nOnUnitActiveSec=40min\n")
             // `agent` runs the refresher: the container admits only `agent` to the forwarder, and it writes only `agent`'s own Composer auth.
             ->and($shared['/etc/systemd/system/orbit-github-token.service']['content'])->toContain("[Service]\nType=oneshot\nUser=agent\nGroup=agent\nExecStart=/usr/bin/python3 -I /usr/local/libexec/orbit-github-token\n")
+            // The unit passes no Composer setting of its own: a COMPOSER_AUTH there would outrank agent's auth.json and hide agent's own.
+            ->and($shared['/etc/systemd/system/orbit-github-token.service']['content'])->not->toContain('COMPOSER')
             ->and($shared['/etc/systemd/system/timers.target.d/90-orbit-github-token.conf']['content'])->toContain("Wants=orbit-github-token.timer\n")
             // Root runs the app account's swap file; its content is the one shipped file (swamp/ansible/files/instance-app-user.sh).
             ->and($shared[InstanceImage::AppUserSwap]['content'])->toBe(str_replace('@nested-app-guard@', InstanceImage::NestedAppGuard, file_get_contents(base_path('../../swamp/ansible/files/instance-app-user.sh'))))
