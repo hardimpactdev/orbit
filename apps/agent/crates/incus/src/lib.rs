@@ -75,6 +75,23 @@ pub const DEFAULT_SOCKET: &str = "/var/lib/incus/unix.socket";
 pub(crate) static NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$").expect("a valid pattern"));
 
+/// A pool, project, volume or snapshot name as Incus admits it for that resource: one path part that is not empty, `.` or
+/// `..`, without a separator, white space or a control character, at most 255 bytes. So a 64-character image fingerprint, a
+/// `#` or a `:` passes; the caller percent-encodes it wherever it goes into a path or query.
+pub(crate) fn resource(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name.len() <= 255
+        && !name.chars().any(|character| character == '/' || character.is_whitespace() || character.is_control())
+}
+
+/// Refuses the first name that is not a [`resource`] name, before any request.
+pub(crate) fn resources(names: &[&str]) -> Result<(), Failure> {
+    match names.iter().find(|name| !resource(name)) {
+        Some(name) => Err(Failure::new("incus.input_invalid", format!("{name:?} is not an Incus resource name"))),
+        None => Ok(()),
+    }
+}
+
 /// Whether the resource must exist or be gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]

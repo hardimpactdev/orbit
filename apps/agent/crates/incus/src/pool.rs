@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::api::API_FAILED;
-use crate::{connect, input, Failure};
+use crate::read::encode;
+use crate::{connect, input, resources, Failure};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,8 +36,9 @@ pub struct PoolRead {
 /// configuration value that is not a string; `incus.operation_timeout` past the deadline.
 pub fn pool_read(raw: &serde_json::Value) -> Result<PoolRead, Failure> {
     let input: Input = input(raw)?;
-    let client = connect(input.socket.as_deref(), input.timeout_ms, &[&input.pool])?;
-    let url = format!("/1.0/storage-pools/{}", input.pool);
+    resources(&[&input.pool])?;
+    let client = connect(input.socket.as_deref(), input.timeout_ms, &[])?;
+    let url = format!("/1.0/storage-pools/{}", encode(&input.pool));
     let (pool, _) = client.get(&url)?.ok_or_else(|| Failure::new("incus.pool_missing", input.pool.clone()))?;
     let malformed = |what: &str| Failure::new(API_FAILED, format!("{url}: {what}"));
     if pool["name"] != input.pool.as_str() {

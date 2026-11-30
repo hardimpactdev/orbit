@@ -1301,19 +1301,21 @@ It does not hold the id-map shift of the root filesystem yet. That joins it in t
 
 `incus.instance.ensure` takes `config` with `source` (feature `incus.instance.ensure_config`): a map of instance keys to string values, such as `limits.memory` or a `user.` key, from the Gateway.
 
-A missing instance gets the keys in the copy's `POST /1.0/instances`, beside `user.source_snapshot`. The copy's read-back must show them.
+A missing instance gets the keys in the copy's `POST /1.0/instances`, beside `user.source_snapshot`.
 
-An existing copy of that same snapshot is read first. When a key differs, one `PATCH /1.0/instances/<name>` with `{"config": <the keys>}` merges them into its own configuration. It carries the `ETag` read and comes before any start or stop. Every other key, device and profile stays as it was. That change counts one. The instance is then read again, and a key that does not read back fails `incus.readback_mismatch`.
-- The final read-back after a start or stop checks the keys too. A repeat reads them back equal and answers 0.
-Some inputs fail `incus.input_invalid` before any request:
+An existing copy of that same snapshot is read first. Every refusal of the order comes before any change: another source (`incus.source_conflict`), a stop that would delete an ephemeral instance, a forced stop of a frozen ephemeral one (`incus.instance_ephemeral`), and a state it does not handle (`incus.instance_state_unsupported`). A refused order changes nothing.
+
+Then, when a key differs, one `PATCH /1.0/instances/<name>` with `{"config": <the keys>}` merges them into its own configuration. It carries the `ETag` read and comes before any start or stop. Every other key, device and profile stays as it was. That change counts one. The instance is then read again, and a key that does not read back fails `incus.readback_mismatch`.
+
+The final read-back after a start or stop checks the keys too, so a start that loses one fails `incus.readback_mismatch`. A repeat reads them back equal and answers 0.
+
+Incus stores any key and string value as given, so the order may send a padded value, one that ends in a newline, a long `user.` key or a key with a `/`. Each must read back exactly. Some inputs fail `incus.input_invalid` before any request:
 
 - `config` without `source`, or `null`;
-- a value that is not a string, or that is empty or padded;
-- a key that is not a plain name;
+- a value that is not a string, or an empty key or value: Incus reads an empty value as unset;
 - `user.source_snapshot` and every `volatile.` key.
 
 `absent` takes no `source`, so it takes no `config` either.
-- An existing instance from another source still refuses `incus.source_conflict` before any write.
 
 Without `config`, the requests and the answer are byte-identical to an executor without the feature: the create carries only `user.source_snapshot`, and an existing copy is never patched. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
 
@@ -1376,6 +1378,8 @@ With `"devices": true` (feature `incus.instance.read_devices`) the answer adds t
 - An answer without an object `expanded_config` and `expanded_devices`, or with a value in them that is not a string, fails `incus.api_failed`.
 - `devices` and `expanded` may come together; each adds its own fields.
 
+With `devices`, the whole read has one deadline: `timeout_seconds`, at most 60 s. The connect, every request and every answer, a snapshot's included, must finish before it, else the read fails `incus.operation_timeout`.
+
 Without `devices`, or with `false`, the answer is byte-identical to that of an executor without the feature. The option takes only a boolean, else `incus.input_invalid` before any request. An earlier executor refuses the unknown field, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate. The answer is bounded like every read of the family, at 60 KiB.
 
 Without `ready`, or with `false`, the read sends no ready request and is byte-identical to that of an executor without the feature. The option takes only a boolean, else `incus.input_invalid` before any request. An earlier executor refuses the unknown field, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
@@ -1428,16 +1432,22 @@ A rule takes `action` (`allow`, `allow-stateless`, `drop` or `reject`) and `stat
 
 `incus.volume.ensure` takes `take_from` on `present` (feature `incus.volume.ensure_take`): the name of another custom volume in the same pool and project, such as a spare the Gateway made earlier.
 
-It acts only when the destination is missing, and then reads `take_from`:
+A missing destination first reads `take_from`:
 
 - That volume qualifies when it records the same `user.source` and nothing uses it.
 - An ISO volume never qualifies. Neither does one marked `user.source.copying`.
 - A qualifying volume is renamed to the destination with one `POST …/volumes/custom/<take_from>` and `{"name": <name>}`. That counts one, and no copy runs.
-- The destination is read back under its name. Each given `config` key that differs is then set, as after a copy.
-- A `take_from` that is missing or fails any of those checks is left untouched, and the order copies from `source` as without the option.
-- An existing destination never reads `take_from`: a repeat answers 0, and one from another source still refuses `incus.volume_source_conflict`.
-- A rename that Incus refuses fails `incus.api_failed`.
-- A `take_from` that is not a name, `null`, the destination itself or the source volume, or that comes with `absent`, fails `incus.input_invalid` before any request.
+- A `take_from` that is missing or fails any of those checks is left untouched.
+
+The read-back after a rename is the same as after a copy. The destination must be there under its name, unmarked, and record this `user.source`, else `incus.not_converged`. Each given `config` key that differs is then set and read back.
+
+An existing complete destination with this provenance never reads `take_from` or the source. Its keys are converged whatever the source's state, so a repeat after a rename that ran without its keys sets them, and a repeat with them answers 0. One from another source still refuses `incus.volume_source_conflict`.
+
+The source is read only when a copy is needed: when nothing was renamed, or the destination is marked. Such a run copies from `source` as without the option, so a marked or ISO source refuses on every run that copies.
+
+Another order may take the spare between the read and the rename. Then Incus refuses the rename, and the destination is read again. A destination still missing is copied from `source`. One that is there now is taken when it records this source, and refuses `incus.volume_source_conflict` otherwise. A rename still running at the deadline fails `incus.operation_timeout`.
+
+A `take_from` that is not an [Incus resource name](#incus-resource-names), `null`, the destination itself or the source volume, or that comes with `absent`, fails `incus.input_invalid` before any request.
 
 Without `take_from`, the requests and the answer are byte-identical to an executor without the feature. An earlier executor refuses the unknown field, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
 
@@ -1471,15 +1481,19 @@ It meets the [five conditions](#what-a-primitive-may-be). It reads one Incus poo
 
 #### incus.pool.read
 
-`incus.pool.read` takes `pool`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as the other primitives of the family check them. A pool is global in Incus, so it takes no project. An unknown field fails `incus.input_invalid` before any request. It never writes and runs outside the journal.
+`incus.pool.read` takes `pool`, `timeout_ms` (1000 to 600000) and optionally `socket`. The socket and time limit are checked as the other primitives of the family check them; the pool as an [Incus resource name](#incus-resource-names). A pool is global in Incus, so it takes no project. An unknown field fails `incus.input_invalid` before any request. It never writes and runs outside the journal.
 
 It sends one `GET /1.0/storage-pools/<pool>` and answers `{"driver", "config"}`: Incus's driver, such as `zfs`, `btrfs` or `dir`, and the pool's configuration as a map of strings, such as `source` and `zfs.pool_name`. The Gateway decides what a driver means, such as whether a root disk takes a size. A missing pool fails `incus.pool_missing`. An answer for another pool, without a string `driver`, or with a configuration value that is not a string, and any other Incus error, fail `incus.api_failed`. The answer is bounded at 60 KiB like the other reads.
 
 It meets the [five conditions](#what-a-primitive-may-be): one Incus pool, no Orbit name, the pool from the Gateway, read only, and one fixed request.
 
+#### Incus resource names
+
+`incus.pool.read`, `incus.volume.read` and the `take_from` of `incus.volume.ensure` take each pool, project, volume and spare name as Incus admits it for that resource. That is one path part that is not empty, `.` or `..`, without a `/`, white space or a control character, and at most 255 bytes. So a 64-character image fingerprint, a 64-character pool, project or volume name, a `#` and a `:` pass. Any other name fails `incus.input_invalid` before any request. Each name is percent-encoded once in the path or query it goes into, so `pool#1:a` goes as `pool%231%3Aa`. The older inputs of the family keep their own name check.
+
 #### incus.volume.read
 
-`incus.volume.read` takes `project`, `pool`, `type` (Incus's volume type, such as `custom` or `container`), `name`, `timeout_ms` (1000 to 600000) and optionally `socket`. Each name is one plain path part. An unknown field fails `incus.input_invalid` before any request. It never writes and runs outside the journal.
+`incus.volume.read` takes `project`, `pool`, `type`, `name`, `timeout_ms` (1000 to 600000) and optionally `socket`. `type` is one of Incus's volume types: `custom`, `container`, `virtual-machine` or `image`. The project, pool and name are [Incus resource names](#incus-resource-names). An unknown field fails `incus.input_invalid` before any request. It never writes and runs outside the journal.
 
 It reads in three steps, none of them recursive:
 
@@ -1489,11 +1503,11 @@ It reads in three steps, none of them recursive:
 
 Incus unescapes a volume snapshot's name once, so the read percent-encodes it once. The answer must name the same snapshot.
 
-A 404 on the first request answers `{"state": "absent"}`. Otherwise it answers `{"state": "present", "description", "config", "used_by", "snapshots"}`. `config` holds every key as a string, `user.` and `volatile.` keys included, such as a `user.seed_take` the Gateway set or `zfs.delegate`. `used_by` lists Incus's URLs of the instances and profiles that use the volume. `snapshots` lists `{"name", "created_at"}` in Incus's order; a snapshot URL is `<volume>/snapshots/<name>` followed by `?project=<project>` or by nothing.
+A 404 on the first request answers `{"state": "absent"}`. Otherwise it answers `{"state": "present", "description", "config", "used_by", "snapshots"}`. `config` holds every key as a string, `user.` and `volatile.` keys included, such as a `user.seed_take` the Gateway set or `zfs.delegate`. `used_by` lists Incus's URLs of the instances and profiles that use the volume; Incus answers `null` for none, which reads as `[]`. `snapshots` lists `{"name", "created_at"}` in Incus's order. A snapshot URL is `<volume>/snapshots/<name>`, the pool and volume names as they are or encoded, followed by `?project=<project>` or by nothing.
 
 These fail `incus.api_failed`:
 
-- an answer for another name or type, or without a string description;
+- an answer for another name or type, without a string description, or without `used_by`;
 - a configuration value that is not a string, or a `used_by` that is not a list of strings;
 - a snapshot URL outside the volume, or a snapshot that is gone during the read;
 - a snapshot answer for another name or without `created_at`;

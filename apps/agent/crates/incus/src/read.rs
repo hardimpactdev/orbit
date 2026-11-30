@@ -139,7 +139,8 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         &input.name,
         input.timeout_seconds,
     )?;
-    let incus = client(socket, input.socket_root.as_deref(), input.timeout_seconds)?;
+    let seconds = if input.devices { devices_budget(input.timeout_seconds) } else { input.timeout_seconds };
+    let incus = client(socket, input.socket_root.as_deref(), seconds)?;
     if input.ready {
         incus.wait_ready()?;
     }
@@ -223,6 +224,15 @@ fn expanded(metadata: &Value) -> Option<Expanded> {
     // Sorted by key, so the answer is the same whatever order Incus or the JSON map keeps.
     disks.sort_by(|left, right| left.key.cmp(&right.key));
     Some(Expanded { kind, ephemeral, disks })
+}
+
+/// The longest a read with `devices` may take, in seconds: its one deadline covers every request of the read.
+pub(crate) const DEVICES_SECONDS: u64 = 60;
+
+/// The one deadline of a read with `devices`, in seconds: `timeout_seconds`, at most [`DEVICES_SECONDS`]. Without `devices`
+/// the deadline is `timeout_seconds`, as it always was.
+pub(crate) fn devices_budget(timeout_seconds: u64) -> u64 {
+    timeout_seconds.min(DEVICES_SECONDS)
 }
 
 /// The expanded configuration and devices of one instance answer, or `None` when one is missing or holds a value that is not

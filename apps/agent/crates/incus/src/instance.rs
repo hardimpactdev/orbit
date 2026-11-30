@@ -168,16 +168,12 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
         (Some(_), _) => {}
     }
 
-    let mut instance = found.ok_or_else(|| Failure::new("incus.readback_mismatch", format!("{url} is missing after its copy")))?;
-    if let Some(config) = input.config.as_ref().filter(|config| !holds(&instance, config)) {
-        instance = configure(&incus, &url, &instance, config)?;
-        changes += 1;
-    }
-    let status = instance.status;
+    let instance = found.ok_or_else(|| Failure::new("incus.readback_mismatch", format!("{url} is missing after its copy")))?;
+    let status = instance.status.as_str();
     if input.state == State::Stopped && (status == "Running" || status == "Frozen" && input.force) && instance.ephemeral {
         return Err(Failure::new("incus.instance_ephemeral", format!("{url} is ephemeral: stopping it would delete it")));
     }
-    let action = match (input.state, status.as_str()) {
+    let action = match (input.state, status) {
         (State::Running, "Running") | (State::Stopped, "Stopped") => None,
         (State::Running, "Stopped") => Some(Change::Start),
         (State::Stopped, "Running") => Some(if input.force { Change::Kill } else { Change::Stop }),
@@ -190,6 +186,11 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
             ))
         }
     };
+    // Every refusal above reads only, so the configuration changes only once the order is known to proceed.
+    if let Some(config) = input.config.as_ref().filter(|config| !holds(&instance, config)) {
+        configure(&incus, &url, &instance, config)?;
+        changes += 1;
+    }
     if let Some(action) = action {
         change(&incus, &input, action)?;
         changes += 1;
@@ -209,12 +210,12 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
 
 /// Sets the given keys with one `PATCH` under the `ETag` read, which merges them into the instance's own configuration and
 /// leaves every other key and field as it was, then reads the instance back.
-fn configure(incus: &NodeSystem, url: &str, instance: &Found, config: &BTreeMap<String, String>) -> Result<Found, Failure> {
+fn configure(incus: &NodeSystem, url: &str, instance: &Found, config: &BTreeMap<String, String>) -> Result<(), Failure> {
     let body = json!({"config": config});
     let (answer, _) = incus.send("PATCH", url, Some(&body), instance.etag.as_deref())?;
     settle(incus, answer, url)?;
     match read(incus, url)? {
-        Some(instance) if holds(&instance, config) => Ok(instance),
+        Some(instance) if holds(&instance, config) => Ok(()),
         _ => Err(Failure::new("incus.readback_mismatch", format!("{url} does not read back the ordered config"))),
     }
 }
@@ -348,11 +349,10 @@ fn validate(input: &Input) -> Result<(), Failure> {
     )?;
     if let Some(config) = &input.config {
         if input.source.is_none()
-            || config.iter().any(|(key, value)| {
-                key == SOURCE_KEY || key.starts_with("volatile.") || !NAME.is_match(key) || !crate::plain(value)
-            })
+            || config.iter().any(|(key, value)| key.is_empty() || value.is_empty() || key == SOURCE_KEY || key.starts_with("volatile."))
         {
-            return Err(invalid("config needs source, a plain key and value, and no user.source_snapshot or volatile. key"));
+            // Incus stores any other key and value as given; an empty value would unset the key, so it never reads back.
+            return Err(invalid("config needs source, a key and a value that are not empty, and no user.source_snapshot or volatile. key"));
         }
     }
     match (&input.source, &input.profiles) {

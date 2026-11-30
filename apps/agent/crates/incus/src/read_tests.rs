@@ -18,6 +18,8 @@ struct Fake {
     socket: String,
     /// Every request target the fake received, with its size of answer.
     requests: Arc<Mutex<Vec<(String, usize)>>>,
+    /// How long the fake waits before each answer.
+    pause: Arc<Mutex<std::time::Duration>>,
     /// The raw answers to `GET /internal/ready`.
     ready: Arc<Mutex<Ready>>,
 }
@@ -68,6 +70,8 @@ impl Fake {
         let listener = UnixListener::bind(&socket).expect("the fake socket");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
+        let pause = Arc::new(Mutex::new(std::time::Duration::ZERO));
+        let wait = Arc::clone(&pause);
         let ready = Arc::new(Mutex::new(Ready {
             first: std::collections::VecDeque::new(),
             then: is_ready(),
@@ -98,6 +102,8 @@ impl Fake {
                     reply(code, &envelope.to_string())
                 };
                 seen.lock().expect("requests").push((target, reply.len()));
+                let delay = *wait.lock().expect("pause");
+                std::thread::sleep(delay);
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
@@ -106,6 +112,7 @@ impl Fake {
             socket: socket.display().to_string(),
             requests,
             ready,
+            pause,
         }
     }
 
@@ -969,4 +976,20 @@ fn devices_takes_only_a_boolean() {
         assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.input_invalid"), "{order}");
     }
     assert!(fake.targets().is_empty(), "no request before the input is valid");
+}
+
+#[test]
+fn devices_reads_within_one_deadline_of_at_most_60_seconds() {
+    assert_eq!(crate::read::devices_budget(600), 60);
+    assert_eq!(crate::read::devices_budget(30), 30);
+    // Each answer comes within the deadline, but the read's three answers together outlast it: one deadline spans the read.
+    let fake = Fake::instance(&devised(), &[("s1", "2026-11-30T09:00:00Z", json!({}))]);
+    *fake.pause.lock().expect("pause") = std::time::Duration::from_millis(450);
+    let mut order = fake.order();
+    order["timeout_seconds"] = json!(1);
+    order["devices"] = json!(true);
+    let started = std::time::Instant::now();
+    assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.operation_timeout"));
+    assert!(started.elapsed() < std::time::Duration::from_millis(1_400), "it ends at the deadline: {:?}", started.elapsed());
+    assert_eq!(fake.targets().len(), 3, "the deadline ends the read at its third answer");
 }

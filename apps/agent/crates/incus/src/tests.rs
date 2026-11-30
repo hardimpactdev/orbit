@@ -42,6 +42,8 @@ struct State {
     patch_ignored: bool,
     /// The `If-Match` of each `PATCH`.
     if_match: Vec<Option<String>>,
+    /// A start drops the instance's own configuration keys, so only the final read-back can see it.
+    start_drops_config: bool,
 }
 
 /// What a background operation does to the fake when it finishes.
@@ -76,6 +78,7 @@ impl Fake {
             config: BTreeMap::new(),
             patch_ignored: false,
             if_match: Vec::new(),
+            start_drops_config: false,
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -296,6 +299,7 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, 
                 "Stopped"
             };
             state.pending = Some(Box::new(move |state: &mut State| {
+                if status == "Running" && state.start_drops_config { state.config.remove(&key.1); }
                 if status == "Stopped" && state.ephemeral.contains(&key.1) {
                     state.instances.remove(&key);
                 } else if let Some(found) = state.instances.get_mut(&key) {
@@ -986,9 +990,7 @@ fn config_refuses_its_input_before_any_request() {
         json!({"volatile.uuid": "u"}),
         json!({"volatile.idmap.next": "[]"}),
         json!({"limits.memory": ""}),
-        json!({"limits.memory": " 4GiB"}),
-        json!({"a key": "v"}),
-        json!({"limits/memory": "v"}),
+        json!({"": "v"}),
         json!({"limits.memory": 4}),
         json!(null),
         json!(["limits.memory"]),
@@ -1005,4 +1007,59 @@ fn config_refuses_its_input_before_any_request() {
         assert_eq!(instance_ensure(&order).map_err(|failure| failure.code), Err("incus.input_invalid"), "{state}");
     }
     assert!(requests(&fake).is_empty(), "no request before the input is valid");
+}
+
+#[test]
+fn config_changes_nothing_when_the_order_refuses_its_state() {
+    let config = json!({"limits.memory": "4GiB"});
+    // A running ephemeral copy ordered stopped, a frozen one ordered running, and a frozen ephemeral one ordered a forced stop.
+    for (status, ephemeral, state, force, code) in [
+        ("Running", true, "stopped", false, "incus.instance_ephemeral"),
+        ("Frozen", false, "running", false, "incus.instance_state_unsupported"),
+        ("Frozen", false, "stopped", false, "incus.instance_state_unsupported"),
+        ("Frozen", true, "stopped", true, "incus.instance_ephemeral"),
+    ] {
+        let fake = Fake::new();
+        fake.with("throwaway", "copy-1", status, Some("seeds/seed/base"));
+        if ephemeral {
+            fake.state.lock().expect("state").ephemeral.insert("copy-1".to_owned());
+        }
+        let mut order = config_order(&fake, state, &config);
+        order["force"] = json!(force);
+        assert_eq!(instance_ensure(&order).map_err(|failure| failure.code), Err(code), "{status} {state}");
+        assert!(fake.changing().is_empty(), "a refused order changes nothing: {:?}", fake.changing());
+    }
+}
+
+#[test]
+fn config_takes_every_entry_incus_stores_exactly_and_reads_it_back() {
+    let long = format!("user.{}", "k".repeat(250));
+    let config = json!({"user.padded": "  spaced  ", "raw.lxc": "lxc.apparmor.profile=unconfined\n", "user.a/b": "c", long.as_str(): "v", "user.é": "ü"});
+    let fake = Fake::new();
+    assert_eq!(instance_ensure(&config_order(&fake, "stopped", &config)), Ok(1));
+    let post: Value = serde_json::from_str(fake.changing()[0].splitn(3, ' ').nth(2).expect("a body")).expect("JSON");
+    for (key, value) in config.as_object().expect("a map") {
+        assert_eq!(&post["config"][key], value, "{key} goes as given");
+    }
+    assert_eq!(instance_ensure(&config_order(&fake, "stopped", &config)), Ok(0), "each reads back exactly");
+    // On an existing copy, the same entries go in one PATCH and read back.
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/base"));
+    assert_eq!(instance_ensure(&config_order(&fake, "stopped", &config)), Ok(1));
+    assert_eq!(fake.changing(), [format!("PATCH /1.0/instances/copy-1?project=throwaway {}", json!({"config": config}))]);
+    assert_eq!(instance_ensure(&config_order(&fake, "stopped", &config)), Ok(0));
+}
+
+#[test]
+fn config_lost_by_the_start_fails_the_final_read_back() {
+    let fake = Fake::new();
+    fake.state.lock().expect("state").start_drops_config = true;
+    assert_eq!(
+        instance_ensure(&config_order(&fake, "running", &json!({"user.seed_take": "spare-3"}))).map_err(|failure| failure.code),
+        Err("incus.readback_mismatch")
+    );
+    // Without config the same start reads back as ordered.
+    let fake = Fake::new();
+    fake.state.lock().expect("state").start_drops_config = true;
+    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(2));
 }
