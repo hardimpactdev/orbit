@@ -71,7 +71,7 @@ Core calls extensions exclusively through these typed interfaces:
 | `App\Domain\Processes\Artifacts\ProcessArtifactPreset` | [`process:artifact:set --preset`](/cli/process/artifact-set) ([Upgrade a Process](/reference/processes-and-schedules#upgrade-a-process)) | `name()` and `fields()` |
 | `App\Domain\Projects\ProjectRemovalHook` | `project:destroy` | Lock and remove extension resources before deleting a Project. |
 | `App\Domain\Projects\ProjectAgentInstructionSource` | Container clone create, `project:show` | Supply Project agent instructions (`documents` returns none when off). |
-| `App\Domain\GatewayReleases\GatewayReleaseCleanup` | `gateway:release:cleanup` | Reconcile and resume extension cleanup after release switch, once the new scheduler's start rotated its generation (up to 90 s: a release container's timer starts its first run on the next minute). |
+| `App\Domain\GatewayReleases\GatewayReleaseCleanup` | `gateway:release:cleanup` | Reconcile and resume extension cleanup after release switch, once the new scheduler rotated its generation (wait: up to 90 s). |
 | `App\Domain\GatewayReleases\GatewayReleaseFollowUp` | Post-fleet release pass | Advance release follow-up phases (`ai-router` guard). |
 | `App\Domain\Activity\ActivityInputRedaction` | Activity recorder | Redact or skip request body parsing before authorization (`conn`, `documents`). |
 | `App\Infrastructure\Firewall\ContributedNodeFirewallRules` | Desired firewall catalog | Declare UFW rules managed by an extension (`ai-router`). |
