@@ -445,3 +445,124 @@ fn a_staged_entry_never_reuses_a_name_that_is_there() {
     assert!(crate::guest::stage(&etc, ".hostname.fresh", b"new\n", uid, gid, 0o600).is_ok());
     assert_eq!(std::fs::metadata(made.guest("/etc/.hostname.fresh")).expect("fresh").mode() & 0o7777, 0o600);
 }
+
+/// Stops or runs `hook` at a step of a link order, in this test thread; the hook goes when the guard drops.
+struct Hook;
+
+impl Hook {
+    fn set(hook: impl Fn(crate::file::LinkStep) -> bool + 'static) -> Self {
+        crate::file::LINK_STEP.with(|step| *step.borrow_mut() = Some(std::boxed::Box::new(hook)));
+        Self
+    }
+}
+
+impl Drop for Hook {
+    fn drop(&mut self) {
+        crate::file::LINK_STEP.with(|step| *step.borrow_mut() = None);
+    }
+}
+
+/// The names in a container folder.
+fn names(made: &Box, folder: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(made.guest(folder)).expect("a folder").map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+/// A second name of another link put at the staging name after `symlinkat`: the order refuses before any owner change, the
+/// other link keeps its target, owner and one name, and nothing is made at the destination.
+#[test]
+fn a_link_at_refuses_a_hard_link_substituted_at_the_staging_name_and_leaves_its_inode_unchanged() {
+    let made = Box::new();
+    let certs = "/etc/ssl/certs";
+    std::os::unix::fs::symlink("/srv/victim-target", made.guest("/srv/victim")).expect("another link");
+    let before = std::fs::symlink_metadata(made.guest("/srv/victim")).expect("victim");
+    let staging = made.guest(&format!("{certs}/.root-ca.pem.stage"));
+    let victim = made.guest("/srv/victim");
+    let _hook = Hook::set(move |step| {
+        if step == crate::file::LinkStep::Staged {
+            std::fs::remove_file(&staging).expect("the staged link");
+            rustix::fs::linkat(rustix::fs::CWD, &victim, rustix::fs::CWD, &staging, rustix::fs::AtFlags::empty()).expect("a second name");
+        }
+        false
+    });
+    assert_eq!(ensure(&made, &link(&format!("{certs}/root-ca.pem"), "/usr/local/share/ca-certificates/root-ca.crt")), Err("file.ensure_failed"));
+    let after = std::fs::symlink_metadata(made.guest("/srv/victim")).expect("victim");
+    assert_eq!(target(&made.guest("/srv/victim")), "/srv/victim-target");
+    assert_eq!((after.ino(), after.uid(), after.gid(), after.nlink()), (before.ino(), before.uid(), before.gid(), 1));
+    assert!(names(&made, certs).is_empty(), "{:?}", names(&made, certs));
+}
+
+/// An order stopped after `symlinkat` leaves its link at the staging name, and one stopped after the exchange leaves the old
+/// link there: the retry removes it first, and no link is left at a name the policy does not list.
+#[test]
+fn a_retry_of_an_interrupted_link_at_removes_the_staged_or_exchanged_link() {
+    let made = Box::new();
+    let wants = "/etc/systemd/system/sockets.target.wants";
+    let path = format!("{wants}/mail.socket");
+    {
+        let _hook = Hook::set(|step| step == crate::file::LinkStep::Staged);
+        assert_eq!(ensure(&made, &link(&path, "/etc/systemd/system/mail.socket")), Err("file.ensure_failed"));
+    }
+    assert_eq!(names(&made, wants), [".mail.socket.stage"]);
+    assert_eq!(ensure(&made, &link(&path, "/etc/systemd/system/mail.socket")), Ok(1));
+    assert_eq!(names(&made, wants), ["mail.socket"]);
+    {
+        let _hook = Hook::set(|step| step == crate::file::LinkStep::Exchanged);
+        assert_eq!(ensure(&made, &link(&path, "../mail.socket")), Err("file.ensure_failed"));
+    }
+    assert_eq!(names(&made, wants), [".mail.socket.stage", "mail.socket"]);
+    assert_eq!(target(&made.guest(&format!("{wants}/.mail.socket.stage"))), "/etc/systemd/system/mail.socket", "the old link");
+    assert_eq!(ensure(&made, &link(&path, "../mail.socket")), Ok(0), "the exchange already took place");
+    assert_eq!(names(&made, wants), ["mail.socket"]);
+    assert_eq!(target(&made.guest(&path)), "../mail.socket");
+    // Anything but a link at the staging name stays, and the order fails before any change.
+    std::fs::write(made.guest(&format!("{wants}/.mail.socket.stage")), b"kept").expect("a file");
+    assert_eq!(ensure(&made, &link(&path, "/x")), Err("file.ensure_failed"));
+    assert_eq!(std::fs::read(made.guest(&format!("{wants}/.mail.socket.stage"))).expect("kept"), b"kept");
+    assert_eq!(target(&made.guest(&path)), "../mail.socket");
+}
+
+/// Runs [`leaf_mounts_in_a_namespace`] in a new mount namespace, as `acl_hard_links` does: a user namespace first, else root
+/// through `sudo -n`. A host with neither fails: the mount proof is never skipped.
+#[test]
+fn a_regular_file_bind_mounted_at_the_leaf_is_refused_by_the_sealed_read_and_the_hostname() {
+    use std::fmt::Write as _;
+    let test = std::env::current_exe().expect("the test binary");
+    let inner = ["--exact", "guest_tests::leaf_mounts_in_a_namespace", "--ignored", "--nocapture", "--test-threads=1"];
+    let mut tried = String::new();
+    for launcher in [&["unshare", "--user", "--map-root-user", "--mount", "--"][..], &["sudo", "-n", "unshare", "--mount", "--propagation", "private", "--"][..]] {
+        let held = std::process::Command::new(launcher[0]).args(&launcher[1..]).arg(&test).args(inner).output().expect("a launcher");
+        let (out, err) = (String::from_utf8_lossy(&held.stdout), String::from_utf8_lossy(&held.stderr));
+        if out.contains("bind mounts made") {
+            assert!(held.status.success() && out.contains("1 passed"), "{launcher:?}: {out}{err}");
+            return;
+        }
+        let _ = writeln!(tried, "{launcher:?}: {out}{err}");
+    }
+    panic!("no launcher could make the bind mounts:\n{tried}");
+}
+
+/// A regular file outside the container bind-mounted at `/srv/.env` and at `/etc/hostname`: neither is opened, read or
+/// replaced.
+#[test]
+#[ignore = "runs inside the namespace that a_regular_file_bind_mounted_at_the_leaf_is_refused_by_the_sealed_read_and_the_hostname makes"]
+fn leaf_mounts_in_a_namespace() {
+    let made = Box::new();
+    made.write("/outside", b"DB_PASSWORD=outside-marker\n");
+    std::fs::write(made.guest("/srv/.env"), b"inner\n").expect("the leaf");
+    std::fs::write(made.guest("/etc/hostname"), b"old\n").expect("the leaf");
+    for point in ["/srv/.env", "/etc/hostname"] {
+        assert!(std::process::Command::new("mount").arg("--bind").arg(made.path("/outside")).arg(made.guest(point)).status().expect("mount").success(), "{point}");
+    }
+    println!("bind mounts made");
+    let key = super::row2_tests::recipient();
+    let read = file_read(&made, &json!({"path": "/srv/.env", "at": at(), "content": {"offset": 0, "length": 64}, "seal_to": key}));
+    assert_eq!(read.map_err(|failure| failure.code).err(), Some("file.read_failed"));
+    assert_eq!(hostname(&made, "copy-1"), Err("hostname.state_ambiguous"));
+    assert_eq!(*made.uts.borrow(), "old", "the kernel name is unchanged");
+    assert_eq!(std::fs::read(made.path("/outside")).expect("outside"), b"DB_PASSWORD=outside-marker\n");
+    for point in ["/srv/.env", "/etc/hostname"] {
+        assert!(std::process::Command::new("umount").arg(made.guest(point)).status().expect("umount").success(), "{point}");
+    }
+}

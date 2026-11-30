@@ -141,6 +141,9 @@ pub fn config_apply(system: &impl System, input: &serde_json::Value) -> Result<u
     let order = sha256(&serde_json::to_vec(input).map_err(|error| invalid(&error.to_string()))?);
     let input: Input = parse(input)?;
     validate(&input)?;
+    for path in input.files.iter().map(|file| file.path.as_str()).chain([input.lock.as_str(), input.recovery_dir.as_str()]) {
+        crate::own::outside(system, path, crate::own::Reach::Path)?;
+    }
     let mut desired = Vec::new();
     for file in &input.files {
         desired.push((file, file.content.bytes(system)?, file.owner.ids(system, "config.write_failed")?));

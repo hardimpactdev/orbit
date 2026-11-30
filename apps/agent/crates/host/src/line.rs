@@ -111,6 +111,7 @@ enum Target<'a> {
 pub fn line_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let input: Input = parse(input)?;
     let target = target(&input)?;
+    crate::own::outside(system, &input.path, crate::own::Reach::Path)?;
     let failed = |detail: String| Failure::new("file.line_failed", detail);
     let path = &input.path;
     let dest = system.path(path);

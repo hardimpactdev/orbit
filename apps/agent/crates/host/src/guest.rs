@@ -91,6 +91,39 @@ pub(crate) fn temporary(leaf: &str) -> String {
     format!(".{leaf}.{}-{nanos}", std::process::id())
 }
 
+/// The one staging name of the link `leaf` in its folder: `.<leaf>.stage`. Every `file.ensure` `link` order for `leaf` uses
+/// it, so a link an interrupted order left there is the next order's to remove ([`clear_link`]).
+pub(crate) fn staging(leaf: &str) -> String {
+    format!(".{leaf}.stage")
+}
+
+/// Removes the entry `name` in `folder` when it is a link, and answers whether it did; a missing entry is left as it is, and
+/// any other type fails.
+pub(crate) fn clear_link(folder: &OwnedFd, name: &str) -> Result<bool, String> {
+    match stat_of(folder, name)? {
+        None => Ok(false),
+        Some(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+            rustix::fs::unlinkat(folder, name, AtFlags::empty()).map_err(|error| format!("{name}: {error}"))?;
+            Ok(true)
+        }
+        Some(stat) => Err(format!("{name} is a {}, not a link", kind_name(FileType::from_raw_mode(stat.st_mode)))),
+    }
+}
+
+/// The link `name` in `folder` that this call just made with `symlinkat`, opened `O_PATH | O_NOFOLLOW` with [`WALK`]: through
+/// `fstat` it must be a link owned by the executor's own user, with one name only and `target` as its bytes, so a link the
+/// container put there in its place, or a second name of another link, fails. The owner then changes through this descriptor.
+pub(crate) fn own_link(folder: &OwnedFd, name: &str, target: &str) -> Result<OwnedFd, String> {
+    let failed = |error: Errno| format!("{name}: {error}");
+    let entry = rustix::fs::openat2(folder, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), WALK).map_err(failed)?;
+    let stat = rustix::fs::fstat(&entry).map_err(failed)?;
+    let held = rustix::fs::readlinkat(&entry, "", Vec::new()).map_err(failed)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Symlink || stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_nlink != 1 || held.as_bytes() != target.as_bytes() {
+        return Err(format!("{name} is not the link this call made"));
+    }
+    Ok(entry)
+}
+
 impl At {
     /// The container, verified as [the module](self) describes, before any action; else why not.
     pub(crate) fn guest(&self, system: &impl System) -> Result<Guest, String> {
@@ -204,14 +237,16 @@ impl Guest {
     }
 }
 
-/// The plain file `leaf` in `folder`, read whole up to `bound` bytes. The entry opens `O_PATH | O_NOFOLLOW`, so nothing is
-/// read and a link is never followed; only when `fstat` reports a regular file is that same inode opened for reading, through
+/// The plain file `leaf` in `folder`, read whole up to `bound` bytes. The entry opens `O_PATH | O_NOFOLLOW` with [`WALK`], as
+/// the parent's walk does, so nothing is read, a link is never followed and an entry on another mount, a file bind-mounted
+/// at the leaf included, fails; only when `fstat` reports a regular file is that same inode opened for reading, through
 /// the executor's own `/proc/self/fd/<n>`, and checked again. A device, FIFO, socket, folder or link is never opened for
 /// reading. A file larger than `bound` fails.
 pub(crate) fn read_plain(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<Found, String> {
-    let entry = match rustix::fs::openat(folder, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+    let entry = match rustix::fs::openat2(folder, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), WALK) {
         Ok(entry) => entry,
         Err(Errno::NOENT) => return Ok(Found::Absent),
+        Err(Errno::XDEV) => return Err(format!("{leaf}: another mount is there")),
         Err(error) => return Err(format!("{leaf}: {error}")),
     };
     let stat = rustix::fs::fstat(&entry).map_err(|error| format!("{leaf}: {error}"))?;

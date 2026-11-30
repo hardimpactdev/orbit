@@ -480,6 +480,12 @@ Only an account or group that neither NSS nor its local file holds is absent and
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order.
 
+#### The executor's own configuration
+
+No Node file order acts on the executor's own configuration folder, where the link policy lives, or on anything under it. The folder is the one that holds the executor's `enabled` file, `/etc/orbit/executor` on a Node; the executor names it to the host family itself, so the Rust host code holds no path for it.
+
+`file.ensure` in every state, `file.line.ensure`, `json.ensure`, `dotenv.ensure`, `config.apply` (each file, the lock and `recovery_dir`) and `posix.acl.ensure` refuse a path that is the folder or under it, as spelled or resolved through every link on the way and a final link, a dangling one included. A recursive removal and a `scope: tree` access list also refuse a path that holds the folder. The refusal is `host.own_config`, before any lookup, command or change. An order with `at` acts inside the instance and is not affected.
+
 #### Inside an instance
 
 `file.ensure`, `file.read` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
@@ -589,7 +595,8 @@ Incus names the payload cgroup `lxc.payload.<name>` in the `default` project and
 
 Every path inside walks from the root descriptor with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`. No link on the way is followed, inside the root or out of it, and no mount is crossed. `filesystem` alone crosses mounts, because the mount is what it reports. The entry itself is then read, linked or renamed through the descriptor of its parent:
 
-- A read opens the entry `O_PATH | O_NOFOLLOW` and checks it with `fstat`.
+- A read opens the entry `O_PATH | O_NOFOLLOW` with the walk's `openat2` flags and checks it with `fstat`.
+- An entry on another mount fails, such as a file bind-mounted at the leaf.
 - Only a regular file is then opened for reading, through `/proc/self/fd/<n>`, and checked again. Nothing else is ever opened for reading.
 - A read stops at its cap plus one byte. A larger file is refused.
 - A link's target is read with `readlinkat`.
@@ -597,7 +604,7 @@ Every path inside walks from the root descriptor with `openat2(RESOLVE_BENEATH |
 
 **Path bounds.** The path of a link with `at`, of `filesystem` and of `seal_to` is absolute in its one spelling, each component at most 255 bytes and at most 4096 bytes in all. Anything else fails `host.input_invalid` before any I/O.
 
-**`file.ensure` `state: "link"` with `at`** (feature `file.ensure_at_link`): `{"state": "link", "at", "path", "target"}`. The path must be a destination that the Node's link policy names. The Rust code holds no destination. The executor reads the policy from `link-destinations` in its configuration folder, beside `enabled`, which is `/etc/orbit/executor/link-destinations` on a Node. The Gateway renders the file (`NodeExecutorInput::linkDestinations`), and the Node's converge writes it as `root:root 0644` with the executor's other files. No order can change it.
+**`file.ensure` `state: "link"` with `at`** (feature `file.ensure_at_link`): `{"state": "link", "at", "path", "target"}`. The path must be a destination that the Node's link policy names. The Rust code holds no destination. The executor reads the policy from `link-destinations` in its configuration folder, beside `enabled`, which is `/etc/orbit/executor/link-destinations` on a Node. The Gateway renders the file (`NodeExecutorInput::linkDestinations`), and the Node's converge writes it as `root:root 0644` with the executor's other files. No order can change it: see [The executor's own configuration](#the-executors-own-configuration).
 
 The file is opened `O_NOFOLLOW` on every order. It must be a regular file owned by root, writable by no group or other user, and at most 64 KiB. Each line is blank, a `#` comment, or one absolute destination:
 
@@ -618,15 +625,18 @@ The Gateway renders exactly the destinations that `instance.create` links into:
 
 The target is 1 to 4095 bytes in the spelling the Incus client keeps. It has no leading `-`, NUL or line break, no empty or `.` component and no trailing `/`, and `..` only as the leading components of a relative target. Any other target fails `host.input_invalid` before any call.
 
-The parent opens as described above, inside a verified local container. The entry is read with `readlinkat` and compared as bytes, so any other target, one that is not UTF-8 included, is replaced. A link with the target answers 0. A file, folder, device or FIFO in its place fails `file.ensure_failed`, and nothing changes.
+The parent opens as described above, inside a verified local container. Each destination has one staging name in its parent, `.<leaf>.stage`. Before anything else, a link at that name, which an interrupted order left there, is removed through the parent's descriptor; anything else at that name stays, and the order fails. The entry is read with `readlinkat` and compared as bytes, so any other target, one that is not UTF-8 included, is replaced. A link with the target answers 0. A file, folder, device or FIFO in its place fails `file.ensure_failed`, and nothing changes.
 
 A missing entry or another target is handled as follows:
 
-1. `symlinkat` makes the new link under a fresh name of its own in the parent; it fails for a name that is there.
-2. The link is owned by the owner of the container's `/`, its root through the id map, as `incus file` made links.
-3. `renameat2` moves it into place: with `RENAME_NOREPLACE` where nothing was, else with `RENAME_EXCHANGE`.
-4. After an exchange, the entry it replaced must still be a link. Otherwise the exchange is undone and the call fails. The old link is then removed.
-5. The folder is synced, and the target is read back as bytes. A read-back that differs fails `file.ensure_failed`.
+1. `symlinkat` makes the new link at the staging name; it fails for a name that is there.
+2. The staging entry is opened `O_PATH | O_NOFOLLOW` and checked with `fstat`. It must be the link just made: a link of the executor's user, with one name and the order's target.
+3. A second name of another link in its place fails. Only that name goes, and the other link is unchanged.
+4. The link takes the owner of the container's `/`, as `incus file` made links. The change runs through that descriptor (`fchownat(AT_EMPTY_PATH)`), never by name.
+5. `renameat2` moves it into place: with `RENAME_NOREPLACE` where nothing was, else with `RENAME_EXCHANGE`.
+6. After an exchange, the old entry is at the staging name and must still be a link. Otherwise the exchange is undone and the call fails.
+7. The old link is then removed. An order stopped before this step leaves it for the next order to remove.
+8. The folder is synced, and the target is read back as bytes. A read-back that differs fails `file.ensure_failed`.
 
 It answers 1.
 

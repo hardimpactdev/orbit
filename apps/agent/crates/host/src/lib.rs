@@ -34,6 +34,7 @@ mod account_ensure;
 mod acl;
 mod at;
 mod guest;
+mod own;
 mod policy;
 mod conn;
 mod config;
@@ -369,6 +370,12 @@ pub trait System {
         None
     }
 
+    /// The executor's own configuration folder, where the link policy lives, if this system has one: no Node file order acts
+    /// on it ([`crate::own`]).
+    fn own_config(&self) -> Option<&Path> {
+        None
+    }
+
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
     fn root_ids(&self) -> (u32, u32) {
         (0, 0)
@@ -409,18 +416,26 @@ pub(crate) fn clean(command: &mut Command) -> &mut Command {
 pub struct NodeSystem {
     blobs: PathBuf,
     links: Option<PathBuf>,
+    own: Option<PathBuf>,
 }
 
 impl NodeSystem {
     /// A system that reads blobs from `blobs`, the executor's content cache.
     pub fn new(blobs: impl Into<PathBuf>) -> Self {
-        Self { blobs: blobs.into(), links: None }
+        Self { blobs: blobs.into(), links: None, own: None }
     }
 
     /// The system with the Node's link policy at `path`: the destinations `file.ensure` `link` with `at` admits.
     #[must_use]
     pub fn with_link_policy(mut self, path: impl Into<PathBuf>) -> Self {
         self.links = Some(path.into());
+        self
+    }
+
+    /// The system with the executor's own configuration folder at `path`, which no Node file order may act on.
+    #[must_use]
+    pub fn with_own_config(mut self, path: impl Into<PathBuf>) -> Self {
+        self.own = Some(path.into());
         self
     }
 }
@@ -432,6 +447,10 @@ impl System for NodeSystem {
 
     fn link_policy(&self) -> Option<&Path> {
         self.links.as_deref()
+    }
+
+    fn own_config(&self) -> Option<&Path> {
+        self.own.as_deref()
     }
 
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {

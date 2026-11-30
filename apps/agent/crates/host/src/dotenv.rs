@@ -51,6 +51,7 @@ pub fn dotenv_ensure(system: &impl System, input: &serde_json::Value) -> Result<
     if keys.len() != input.values.len() {
         return Err(invalid("a key named twice"));
     }
+    crate::own::outside(system, &input.path, crate::own::Reach::Path)?;
     let failed = |detail: String| Failure::new("dotenv.ensure_failed", detail);
     let real = stdfs::canonicalize(system.path(&input.path)).map_err(|error| failed(error.to_string()))?;
     let uid = system.user(&input.user).map_err(failed)?;
