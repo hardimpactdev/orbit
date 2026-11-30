@@ -69,6 +69,8 @@ mod unit_tests;
 mod unit_parity_tests;
 #[cfg(test)]
 mod unit_at_tests;
+#[cfg(test)]
+mod unit_ensure_at_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -558,5 +560,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_reset_failed"]),
         // `systemd.unit.signal` takes `at`: the unit inside one running Incus instance, signalled as root through `incus exec`.
         (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
+        // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
+        // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
     ]
 }
