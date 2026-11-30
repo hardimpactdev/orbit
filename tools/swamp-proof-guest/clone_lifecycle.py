@@ -1349,8 +1349,9 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
     # The catalogue reads of the composed workspace read and the families that hold them (docs/reference/gateway-engine.md#the-workspace-read).
     COMPOSED = ('file.read', 'git.history.read', 'git.worktree.read', 'incus.instance.read')
     COMPOSED_FAMILIES = 'git\nhost\nincus\n'
-    # The git feature the Gateway's composed read requires: Git inside a copy trusts the order's own path (`safe.directory`).
-    SAFE_DIRECTORY = 'git.at_safe_directory'
+    # The git features the Gateway's composed read requires: Git inside a copy trusts the order's own path (`safe.directory`), and
+    # reads a copy whose configuration sets a key every call overrides, such as Vite+'s `core.hooksPath`.
+    GIT_FEATURES = ('git.at_safe_directory', 'git.at_overridden_keys')
 
     def set_composed(self, enabled):
         """The Node reports the composition without `instance.work_read` (its families on, the instance family off), or only the
@@ -1366,12 +1367,12 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         self.capability = None
 
         def advertised():
-            # Composed: every catalogue read and `git.at_safe_directory`, which the Gateway requires to compose, and no
+            # Composed: every catalogue read and both git features, which the Gateway requires to compose, and no
             # `instance.work_read`, which it would prefer. Old: `instance.work_read` and none of the catalogue reads.
             found = self.helper('capabilities', self.node_id)
             actions, features = found['actions'], found.get('features', [])
             held = (('instance.work_read' in actions) is not enabled and all((action in actions) is enabled for action in self.COMPOSED)
-                    and (not enabled or self.SAFE_DIRECTORY in features))
+                    and (not enabled or all(feature in features for feature in self.GIT_FEATURES)))
             return found if held else None
 
         return wait_for(advertised, f'executor did not advertise the composed read ({enabled})', 15)
