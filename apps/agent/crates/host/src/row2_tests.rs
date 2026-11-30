@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
@@ -18,9 +19,20 @@ struct Host {
     status: &'static str,
     /// The inner Incus's status of the nested instance; `None` when it has none.
     nested_status: Option<&'static str>,
-    invocation: RefCell<u32>,
-    calls: RefCell<Vec<Vec<String>>>,
+    invocation: Rc<RefCell<u32>>,
+    calls: Rc<RefCell<Vec<Vec<String>>>>,
     clock: RefCell<Instant>,
+    /// What `incus query` answers as the instance's `type`.
+    kind: &'static str,
+}
+
+/// The inner Incus of [`Host`], sharing its calls and its unit's run.
+struct Inner {
+    root: String,
+    socket: String,
+    status: Option<&'static str>,
+    invocation: Rc<RefCell<u32>>,
+    calls: Rc<RefCell<Vec<Vec<String>>>>,
 }
 
 impl Host {
@@ -30,10 +42,23 @@ impl Host {
             pids: RefCell::new(vec![4242]),
             status: "Running",
             nested_status: Some("Running"),
-            invocation: RefCell::new(1),
-            calls: RefCell::default(),
+            invocation: Rc::default(),
+            calls: Rc::default(),
             clock: RefCell::new(Instant::now()),
+            kind: "container",
         }
+        .with_namespaces()
+    }
+
+    /// Distinct namespace files for the executor and each init pid the tests use, as `/proc/<pid>/ns/<kind>` shows them.
+    fn with_namespaces(self) -> Self {
+        *self.invocation.borrow_mut() = 1;
+        for process in ["self", "4242", "5151"] {
+            for kind in ["mnt", "uts"] {
+                self.write(&format!("/proc/{process}/ns/{kind}"), process.as_bytes());
+            }
+        }
+        self
     }
 
     fn write(&self, path: &str, bytes: &[u8]) {
@@ -50,6 +75,9 @@ impl System for Host {
 
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
         self.calls.borrow_mut().push(argv.to_vec());
+        if argv == strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1?project=copies"]) {
+            return Ok(json!({"type": self.kind, "status": self.status}).to_string());
+        }
         if argv != strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1/state?project=copies"]) {
             return Err(format!("unexpected {argv:?}"));
         }
@@ -92,13 +120,26 @@ impl System for Host {
         *self.clock.borrow_mut() += duration;
     }
 
-    fn nested_status(&self, socket_root: &str, socket: &str, project: &str, name: &str, _limit: Duration) -> Result<Option<String>, String> {
-        self.calls.borrow_mut().push(strings(&["status", socket_root, socket, project, name]));
-        Ok(self.nested_status.map(str::to_owned))
+    fn inner_incus(&self, socket_root: &str, socket: &str) -> Result<Box<dyn crate::InnerIncus>, String> {
+        self.calls.borrow_mut().push(strings(&["open", socket_root, socket]));
+        Ok(Box::new(Inner {
+            root: socket_root.to_owned(),
+            socket: socket.to_owned(),
+            status: self.nested_status,
+            invocation: Rc::clone(&self.invocation),
+            calls: Rc::clone(&self.calls),
+        }))
+    }
+}
+
+impl crate::InnerIncus for Inner {
+    fn status(&self, project: &str, name: &str, _limit: Duration) -> Result<Option<String>, String> {
+        self.calls.borrow_mut().push(strings(&["status", &self.root, &self.socket, project, name]));
+        Ok(self.status.map(str::to_owned))
     }
 
-    fn nested_exec(&self, socket_root: &str, socket: &str, project: &str, name: &str, limit: Duration, argv: &[String]) -> Result<String, String> {
-        self.calls.borrow_mut().push([strings(&["exec", socket_root, socket, project, name]), argv.to_vec()].concat());
+    fn exec(&self, project: &str, name: &str, limit: Duration, argv: &[String]) -> Result<String, String> {
+        self.calls.borrow_mut().push([strings(&["exec", &self.root, &self.socket, project, name]), argv.to_vec()].concat());
         let head = strings(&["/usr/bin/env", "-i", "/usr/bin/timeout", &crate::at::seconds(limit), "/usr/bin/systemctl"]);
         let Some(rest) = argv.strip_prefix(head.as_slice()) else { return Err("not the fixed command".to_owned()) };
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -283,11 +324,14 @@ fn restart_at_nested_reads_the_inner_status_first_then_restarts_through_the_inne
     assert_eq!(answer, Ok(json!({"state": "restarted", "invocation_id": format!("{:032x}", 2), "active_enter_timestamp_monotonic": 200})));
     let where_ = strings(&["/var/lib/incus/containers/p_copy/rootfs", "/var/lib/incus/unix.socket", "default", "nested-gateway"]);
     let calls = host.calls.borrow();
-    assert_eq!(calls[0], [strings(&["status"]), where_.clone()].concat());
-    let verbs: Vec<&str> = calls[1..].iter().map(|argv| argv[10].as_str()).collect();
+    // The root opens once, and the status, the restart and the read-back all use it.
+    assert_eq!(calls[0], strings(&["open", "/var/lib/incus/containers/p_copy/rootfs", "/var/lib/incus/unix.socket"]));
+    assert_eq!(calls.iter().filter(|argv| argv[0] == "open").count(), 1);
+    assert_eq!(calls[1], [strings(&["status"]), where_.clone()].concat());
+    let verbs: Vec<&str> = calls[2..].iter().map(|argv| argv[10].as_str()).collect();
     assert_eq!(verbs, ["show", "restart", "show"]);
-    assert!(calls[1..].iter().all(|argv| argv[..5] == [strings(&["exec"]), where_.clone()].concat()[..]));
-    assert_eq!(calls[2][9..], strings(&["/usr/bin/systemctl", "restart", "--no-block", "--", "gateway-serve.service"])[..]);
+    assert!(calls[2..].iter().all(|argv| argv[..5] == [strings(&["exec"]), where_.clone()].concat()[..]));
+    assert_eq!(calls[3][9..], strings(&["/usr/bin/systemctl", "restart", "--no-block", "--", "gateway-serve.service"])[..]);
     drop(calls);
     // An instance the inner Incus does not run, or does not have, fails before any exec.
     for status in [Some("Stopped"), None] {
@@ -295,7 +339,7 @@ fn restart_at_nested_reads_the_inner_status_first_then_restarts_through_the_inne
         host.nested_status = status;
         let failure = unit_restart(&host, &json!({"unit": "gateway-serve.service", "budget_ms": 10_000, "at": nested()}), Attempt::Fresh, &|_| Err("no note".to_owned()));
         assert_eq!(failure.map_err(|failure| failure.code), Err("unit.restart_failed"), "{status:?}");
-        assert_eq!(host.calls.borrow().len(), 1, "{status:?}");
+        assert_eq!(host.calls.borrow().len(), 2, "only the open and the status: {status:?}");
     }
 }
 
@@ -309,6 +353,12 @@ fn restart_at_nested_refuses_orders_outside_its_shape_before_any_call() {
     };
     for input in [
         with("socket_root", json!("relative/root")),
+        with("socket_root", json!("/var/lib/incus/containers/../../../etc")),
+        with("socket_root", json!("/var/lib/./incus")),
+        with("socket_root", json!("/var//lib")),
+        with("socket_root", json!(format!("/{}", "r".repeat(256)))),
+        with("socket", json!("/var/lib/incus/../unix.socket")),
+        with("socket", json!("/var/lib/incus/unix.socket/")),
         with("socket_root", json!(null)),
         with("socket", json!("unix.socket")),
         with("socket", json!(null)),
@@ -323,4 +373,74 @@ fn restart_at_nested_refuses_orders_outside_its_shape_before_any_call() {
         assert_eq!(failure.map_err(|failure| failure.code), Err("host.input_invalid"), "{input}");
     }
     assert_eq!(*host.calls.borrow(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn file_read_filesystem_at_refuses_a_machine_that_is_not_a_container_with_its_own_mount_namespace() {
+    let at = json!({"instance": {"project": "copies", "name": "copy-1"}});
+    // A virtual machine's state names the Node's QEMU process: refused before any pid is read or root opened.
+    let mut vm = Host::new();
+    vm.kind = "virtual-machine";
+    vm.write("/proc/4242/root/run/key", b"k");
+    assert_eq!(answer(&vm, &json!({"path": "/run", "filesystem": true, "at": at})), Err("file.read_failed"));
+    assert_eq!(vm.calls.borrow().len(), 1, "only the instance query: {:?}", vm.calls.borrow());
+    // An init in the executor's own mount namespace is refused.
+    let shared = Host::new();
+    shared.write("/proc/4242/root/run/key", b"k");
+    std::fs::remove_file(shared.path("/proc/4242/ns/mnt")).expect("rm");
+    std::fs::hard_link(shared.path("/proc/self/ns/mnt"), shared.path("/proc/4242/ns/mnt")).expect("the same namespace");
+    assert_eq!(answer(&shared, &json!({"path": "/run", "filesystem": true, "at": at})), Err("file.read_failed"));
+}
+
+#[test]
+fn file_read_filesystem_never_reports_through_a_final_link() {
+    let host = Host::new();
+    host.write("/proc/4242/root/var/dir/x", b"x");
+    std::fs::create_dir_all(host.path("/proc/4242/root/run")).expect("run");
+    std::os::unix::fs::symlink("/var/dir", host.path("/proc/4242/root/run/key")).expect("a link");
+    let at = json!({"instance": {"project": "copies", "name": "copy-1"}});
+    assert_eq!(answer(&host, &json!({"path": "/run/key", "filesystem": true, "at": at})), Ok(r#"{"state":"present","type":"symlink"}"#.to_owned()));
+    host.write("/var/dir/x", b"x");
+    std::os::unix::fs::symlink("/var/dir", host.path("/var/link")).expect("a link");
+    assert_eq!(answer(&host, &json!({"path": "/var/link", "filesystem": true})), Ok(r#"{"state":"present","type":"symlink"}"#.to_owned()));
+    // A component over 255 bytes is refused before any I/O.
+    let long = format!("/run/{}", "k".repeat(256));
+    assert_eq!(answer(&host, &json!({"path": long, "filesystem": true, "at": at})), Err("host.input_invalid"));
+    assert_eq!(answer(&host, &json!({"path": long, "content": {"offset": 0, "length": 8}, "seal_to": recipient()})), Err("host.input_invalid"));
+}
+
+#[test]
+fn restart_at_nested_fails_a_root_the_inner_incus_cannot_open() {
+    struct Closed(Host);
+    impl System for Closed {
+        fn root(&self) -> &Path {
+            self.0.root()
+        }
+        fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+            self.0.run(seconds, argv)
+        }
+        fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+            self.0.change(seconds, argv)
+        }
+        fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+            self.0.status(seconds, argv)
+        }
+        fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
+            self.0.run_clean(limit, argv)
+        }
+        fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+            self.0.blob(sha256)
+        }
+    }
+    // The production opener: a root that is a link is not followed, and a missing root fails, before any request.
+    let closed = Closed(Host::new());
+    let real = closed.0.root.path().join("real");
+    std::fs::create_dir_all(&real).expect("real");
+    std::os::unix::fs::symlink(&real, closed.0.root.path().join("linked")).expect("a link");
+    for root in [closed.0.root.path().join("linked"), closed.0.root.path().join("missing")] {
+        let mut at = nested();
+        at["socket_root"] = json!(root.to_str().expect("utf-8"));
+        let failure = unit_restart(&closed, &json!({"unit": "gateway-serve.service", "budget_ms": 2000, "at": at}), Attempt::Fresh, &|_| Err("no note".to_owned()));
+        assert_eq!(failure.map_err(|failure| failure.code), Err("unit.restart_failed"), "{root:?}");
+    }
 }

@@ -24,6 +24,8 @@ const PRLIMIT: &str = "/usr/bin/prlimit";
 const SECONDS: u32 = 300;
 /// Where a pulled copy is read on the Node, in a private folder of its own that is removed again.
 const SCRATCH: &str = "/tmp";
+/// The bound of a link target's pull: 4 KiB and one byte more that marks a larger entry.
+const LINK_BOUND: u64 = 4097;
 /// The characters Incus 7.0.2 refuses anywhere in a project name, besides Unicode white space.
 const PROJECT_REFUSED: &str = "_/$?&+\"'`*";
 
@@ -52,10 +54,15 @@ pub(crate) struct Nested {
 }
 
 impl Nested {
-    /// Whether the names are names Incus admits and both paths are absolute, without a NUL.
+    /// Whether the names are names Incus admits and both paths are plain: absolute, no empty, `.` or `..` component, and
+    /// within the file system's bounds.
     pub(crate) fn valid(&self) -> bool {
-        let path = |value: &str| value.starts_with('/') && !value.contains('\0');
-        At { instance: self.instance.clone() }.valid() && path(&self.socket_root) && path(&self.socket)
+        At { instance: self.instance.clone() }.valid() && crate::bounded(&self.socket_root) && crate::bounded(&self.socket)
+    }
+
+    /// The inner Incus, its root opened once without following its final component.
+    pub(crate) fn open<'s>(&self, system: &'s impl System) -> Result<Box<dyn crate::InnerIncus + 's>, String> {
+        system.inner_incus(&self.socket_root, &self.socket)
     }
 
     /// `/usr/bin/env -i /usr/bin/timeout <limit> <argv…>`: the command the exec API runs, as [`At::exec`] runs it.
@@ -64,13 +71,13 @@ impl Nested {
     }
 
     /// The instance's status through the inner Incus, such as `Running`, within `limit`.
-    pub(crate) fn status(&self, system: &impl System, limit: std::time::Duration) -> Result<String, String> {
-        system.nested_status(&self.socket_root, &self.socket, &self.instance.project, &self.instance.name, limit)?.ok_or_else(|| format!("{} is not there", self.instance.name))
+    pub(crate) fn status(&self, inner: &dyn crate::InnerIncus, limit: std::time::Duration) -> Result<String, String> {
+        inner.status(&self.instance.project, &self.instance.name, limit)?.ok_or_else(|| format!("{} is not there", self.instance.name))
     }
 
     /// Runs the command inside the instance within `limit`: its standard output, or its standard error when it fails.
-    pub(crate) fn run(&self, system: &impl System, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
-        system.nested_exec(&self.socket_root, &self.socket, &self.instance.project, &self.instance.name, limit, &Self::command(limit, argv))
+    pub(crate) fn run(&self, inner: &dyn crate::InnerIncus, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        inner.exec(&self.instance.project, &self.instance.name, limit, &Self::command(limit, argv))
     }
 }
 
@@ -189,6 +196,35 @@ impl At {
         [INCUS.to_owned(), "query".to_owned(), format!("/1.0/instances/{}/state?project={project}", self.instance.name)].to_vec()
     }
 
+    /// `incus query /1.0/instances/<instance>?project=<project>`: the instance itself, with its `type`.
+    pub(crate) fn info(&self) -> Vec<String> {
+        let mut argv = self.state();
+        argv[2] = argv[2].replacen("/state?", "?", 1);
+        argv
+    }
+
+    /// The pid of the named instance's init, established as a local container's: `incus query` reads the instance as a
+    /// `container` (a virtual machine's pid is the Node's QEMU process), then its state as running with a pid above 1; and the
+    /// pid's namespaces of each `kinds` (`mnt`, `uts`) must differ from the executor's own, so nothing reaches the Node's.
+    pub(crate) fn container_pid(&self, system: &impl System, kinds: &[&str]) -> Result<u32, String> {
+        const QUERY_SECONDS: u32 = 10;
+        let info: Value = serde_json::from_str(&system.run(QUERY_SECONDS, &self.info())?).map_err(|error| format!("{}: {error}", self.instance.name))?;
+        match info.get("type").and_then(Value::as_str) {
+            Some("container") => {}
+            other => return Err(format!("{} is not a container: {}", self.instance.name, other.unwrap_or("no type"))),
+        }
+        let answer = system.run(QUERY_SECONDS, &self.state())?;
+        self.running(&answer)?;
+        let state: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+        let pid = state.get("pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 1).ok_or_else(|| "the state holds no init pid".to_owned())?;
+        for kind in kinds {
+            if system.namespace(Some(pid), kind)? == system.namespace(None, kind)? {
+                return Err(format!("{} shares the executor's {kind} namespace", self.instance.name));
+            }
+        }
+        Ok(pid)
+    }
+
     /// Whether the state `incus query` answered is a running instance; else why not.
     pub(crate) fn running(&self, answer: &str) -> Result<(), String> {
         let state: Value = serde_json::from_str(answer).map_err(|error| format!("{}: the state does not read: {error}", self.instance.name))?;
@@ -273,7 +309,12 @@ impl At {
     /// The file at `path` as `incus file pull --archive` keeps it, with its owner and mode, in a private folder on the Node
     /// that is removed again; `None` when nothing is there. The caller has read the entry as a file with [`At::kind`].
     pub(crate) fn held(&self, system: &impl System, path: &str) -> Result<Option<Held>, String> {
-        self.archived(system, path, None, |copy| {
+        self.held_within(system, path, None)
+    }
+
+    /// [`At::held`], its copy bounded to fewer than `bound` bytes when set.
+    pub(crate) fn held_within(&self, system: &impl System, path: &str, bound: Option<u64>) -> Result<Option<Held>, String> {
+        self.archived(system, path, bound, |copy| {
             let (uid, gid, mode) = system.owner_of(copy)?;
             let bytes = std::fs::read(copy).map_err(|error| error.to_string())?;
             Ok(Held { sha256: sha256(&bytes), uid, gid, mode })
@@ -303,20 +344,46 @@ impl At {
 
     /// The target of the link at `path`, which the caller has read as a link with [`At::kind`], from its `incus file pull
     /// --archive` copy in a private folder on the Node that is removed again; `None` when nothing is there.
-    pub(crate) fn link_target(&self, system: &impl System, path: &str) -> Result<Option<String>, String> {
+    /// The target of the link at `path` as its bytes, which the caller has read as a link with [`At::kind`], from its `incus
+    /// file pull --archive` copy in a private folder on the Node that is removed again; `None` when nothing is there. The pull
+    /// writes fewer than 4 KiB and one byte on the Node, and an entry that is no longer a link fails.
+    pub(crate) fn link_target(&self, system: &impl System, path: &str) -> Result<Option<Vec<u8>>, String> {
+        use std::os::unix::ffi::OsStrExt as _;
         let scratch = Scratch::new(system)?;
         let copy = scratch.0.join("held");
-        let pulled = self.call(system, &["pull", "--archive", &self.target(path), &copy.display().to_string()], None);
+        let pulled = self.call_within(system, &["pull", "--archive", &self.target(path), &copy.display().to_string()], None, Some(LINK_BOUND));
         if self.found(pulled)?.is_none() {
             return Ok(None);
         }
-        let target = std::fs::read_link(&copy).map_err(|error| format!("{path} is not a link: {error}"))?;
-        target.into_os_string().into_string().map(Some).map_err(|_| format!("{path}: a target that is not UTF-8"))
+        if !std::fs::symlink_metadata(&copy).map_err(|error| error.to_string())?.file_type().is_symlink() {
+            return Err(format!("{path} is not a link"));
+        }
+        let target = std::fs::read_link(&copy).map_err(|error| format!("{path}: {error}"))?;
+        Ok(Some(target.as_os_str().as_bytes().to_vec()))
     }
 
-    /// Makes `path` a link to `target` with `incus file create --type=symlink --force`, which replaces a link that is there.
+    /// Makes `path` a link to `target` with `incus file create --type=symlink --force -- <instance><path> <target>`, which
+    /// replaces a link that is there; after `--` neither operand is read as an option.
     pub(crate) fn symlink(&self, system: &impl System, path: &str, target: &str) -> Result<(), String> {
-        self.call(system, &["create", "--type=symlink", "--force", &self.target(path), target], None).map(drop).map_err(|error| format!("{}: {error}", self.instance.name))
+        self.call(system, &["create", "--type=symlink", "--force", "--", &self.target(path), target], None).map(drop).map_err(|error| format!("{}: {error}", self.instance.name))
+    }
+
+    /// The bytes of the plain file at `path`, pulled without `--archive`, so a folder is refused and never copied, under a bound
+    /// of fewer than `bound` bytes for the whole transfer; `None` when nothing is there. No owner or mode comes with it.
+    pub(crate) fn bytes_within(&self, system: &impl System, path: &str, bound: u64) -> Result<Option<Vec<u8>>, String> {
+        let scratch = Scratch::new(system)?;
+        let copy = scratch.0.join("held");
+        let pulled = self.call_within(system, &["pull", &self.target(path), &copy.display().to_string()], None, Some(bound));
+        if std::fs::symlink_metadata(&copy).is_ok_and(|meta| meta.len() >= bound) {
+            return Err(format!("{path} is larger than the read bound"));
+        }
+        if self.found(pulled)?.is_none() {
+            return Ok(None);
+        }
+        if !std::fs::symlink_metadata(&copy).map_err(|error| error.to_string())?.file_type().is_file() {
+            return Err(format!("{path} is not a plain file"));
+        }
+        std::fs::read(&copy).map(Some).map_err(|error| error.to_string())
     }
 
     /// The uid, gid and mode of the folder at `path`, which the caller has just made, so `--archive` copies it empty.

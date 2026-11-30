@@ -19,6 +19,8 @@ struct Guest {
     file: RefCell<&'static str>,
     need_reload: RefCell<&'static str>,
     reload_fails: bool,
+    /// Whether `daemon-reload` leaves systemd still asking for one.
+    reload_sticks: bool,
     calls: RefCell<Vec<(Duration, Vec<String>)>>,
 }
 
@@ -31,6 +33,7 @@ impl Guest {
             file: RefCell::new(file),
             need_reload: RefCell::new(need_reload),
             reload_fails: false,
+            reload_sticks: false,
             calls: RefCell::default(),
         }
     }
@@ -83,11 +86,13 @@ impl System for Guest {
         match inner.as_slice() {
             ["/usr/bin/systemctl", "daemon-reload"] if self.reload_fails => error("Failed to reload daemon"),
             ["/usr/bin/systemctl", "daemon-reload"] => {
-                *self.need_reload.borrow_mut() = "no";
+                if !self.reload_sticks {
+                    *self.need_reload.borrow_mut() = "no";
+                }
                 done(String::new())
             }
             ["/usr/bin/systemctl", "show", .., "--", "web.service"] => {
-                let reload = if inner.contains(&"--property=NeedDaemonReload") { format!("NeedDaemonReload={}\n", self.need_reload.borrow()) } else { String::new() };
+                let reload = if inner.contains(&"--property=NeedDaemonReload") && *self.need_reload.borrow() != "omitted" { format!("NeedDaemonReload={}\n", self.need_reload.borrow()) } else { String::new() };
                 done(format!("LoadState=loaded\nActiveState={}\nSubState=x\nUnitFileState={}\nNextElapseUSecRealtime=\n{reload}", self.active.borrow(), self.file.borrow()))
             }
             ["/usr/bin/systemctl", "enable", "--", "web.service"] => {
@@ -207,4 +212,19 @@ fn ensure_at_refuses_orders_outside_its_shape_before_any_call() {
         assert_eq!(unit_ensure(&guest, &input).map_err(|failure| failure.code), Err("host.input_invalid"), "{input}");
     }
     assert_eq!(guest.argvs(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn ensure_at_requires_a_recognised_need_daemon_reload_and_a_final_no() {
+    // Missing or not one of systemd's two answers: the first read fails, and nothing changes.
+    for value in ["omitted", "", "maybe", "Yes"] {
+        let guest = Guest::new("inactive", "disabled", value);
+        assert_eq!(unit_ensure(&guest, &order(&json!({}))).map_err(|failure| failure.code), Err("unit.apply_failed"), "{value}");
+        assert_eq!(guest.argvs(), [query(), show()], "{value}");
+    }
+    // A reload after which systemd still asks for one is not convergence.
+    let mut guest = Guest::new("active", "enabled", "yes");
+    guest.reload_sticks = true;
+    assert_eq!(unit_ensure(&guest, &order(&json!({}))).map_err(|failure| failure.code), Err("unit.state_mismatch"));
+    assert_eq!(guest.argvs(), [query(), show(), inside(&["daemon-reload"]), show(), show()]);
 }

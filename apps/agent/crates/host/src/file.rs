@@ -275,17 +275,18 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             Ok(1)
         }
         InInput::Link { at, path, target } => {
-            if !at.valid() || !absolute(&path) || target.is_empty() || target.contains(['\n', '\0']) {
+            if !at.valid() || !crate::bounded(&path) || !link_scope(&path) || !link_target(&target) {
                 return Err(invalid("link"));
             }
+            // The parent must read as a folder, itself, for a new link as for a replaced one.
+            parent(&at, &path)?;
             match at.kind(system, &path).map_err(failed)? {
-                Some(Kind::Link) if at.link_target(system, &path).map_err(failed)?.as_deref() == Some(target.as_str()) => return Ok(0),
-                Some(Kind::Link) => {}
+                Some(Kind::Link) if at.link_target(system, &path).map_err(failed)?.as_deref() == Some(target.as_bytes()) => return Ok(0),
+                Some(Kind::Link) | None => {}
                 Some(kind) => return Err(failed(format!("{path} is a {kind:?}, not a link"))),
-                None => parent(&at, &path)?,
             }
             at.symlink(system, &path, &target).map_err(failed)?;
-            if at.kind(system, &path).map_err(failed)? != Some(Kind::Link) || at.link_target(system, &path).map_err(failed)?.as_deref() != Some(target.as_str()) {
+            if at.kind(system, &path).map_err(failed)? != Some(Kind::Link) || at.link_target(system, &path).map_err(failed)?.as_deref() != Some(target.as_bytes()) {
                 return Err(failed(format!("{path} read-back")));
             }
             Ok(1)
@@ -306,6 +307,36 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             Ok(1)
         }
     }
+}
+
+/// Where a link inside an instance may be: a unit's `.wants` or `.requires` folder of `/etc/systemd/system`, the system trust
+/// folder `/etc/ssl/certs`, or a dot folder of a home (`/root/.<name>/…`, `/home/<user>/.<name>/…`); never a path with a `.git`
+/// or `hooks` component.
+fn link_scope(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('/').skip(1).collect();
+    if parts.iter().any(|part| *part == ".git" || *part == "hooks") {
+        return false;
+    }
+    match parts.as_slice() {
+        ["etc", "systemd", "system", wants, _] => std::path::Path::new(wants).extension().is_some_and(|extension| extension == "wants" || extension == "requires"),
+        ["etc", "ssl", "certs", _] => true,
+        ["root", dot, _, ..] | ["home", _, dot, _, ..] => dot.len() > 1 && dot.starts_with('.') && *dot != "..",
+        _ => false,
+    }
+}
+
+/// Whether `incus file create` keeps `target` as it is spelled: 1 to 4095 bytes, no NUL or line break, no leading `-`, and in
+/// its clean form, so the client's path cleaning changes nothing: no empty or `.` component, no trailing `/`, and `..` only
+/// as the leading components of a relative target.
+fn link_target(target: &str) -> bool {
+    let relative = !target.starts_with('/');
+    let parts: Vec<&str> = target.split('/').skip(usize::from(!relative)).collect();
+    let leading = parts.iter().take_while(|part| **part == "..").count();
+    (1..=4095).contains(&target.len())
+        && !target.contains(['\0', '\n'])
+        && !target.starts_with('-')
+        && parts.iter().all(|part| !part.is_empty() && *part != ".")
+        && parts.iter().skip(if relative { leading } else { 0 }).all(|part| *part != "..")
 }
 
 /// The bytes and identity of the plain file at `source`, opened without following a link. A source that cannot be read

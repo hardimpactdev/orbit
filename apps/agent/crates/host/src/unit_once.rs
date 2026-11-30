@@ -166,7 +166,7 @@ pub(crate) struct Unit<'a, S: System> {
     /// The instance whose unit it is; `None` for the Node's own.
     pub(crate) at: Option<&'a At>,
     /// The instance of an inner Incus whose unit it is, reached through that Incus's exec API.
-    pub(crate) nested: Option<&'a Nested>,
+    pub(crate) nested: Option<(&'a Nested, &'a dyn crate::InnerIncus)>,
 }
 
 impl<S: System> Unit<'_, S> {
@@ -184,7 +184,7 @@ impl<S: System> Unit<'_, S> {
         }
         let call = [strings(&[SYSTEMCTL]), strings(args), strings(&["--", self.name])].concat();
         let answer = match self.nested {
-            Some(nested) => nested.run(self.system, left, &call),
+            Some((nested, inner)) => nested.run(inner, left, &call),
             None => self.system.run_clean(left, &self.at.map_or_else(|| call.clone(), |at| at.exec(left, &call))),
         };
         // `timeout` ends a call at the deadline; an answer at or past it came too late to count.
@@ -210,12 +210,12 @@ impl<S: System> Unit<'_, S> {
 
     /// The inner Incus's status of the nested instance within what is left of the budget: `Running`, else
     /// [`Call::Failed`]. It never starts the instance.
-    fn nested_running(&self, nested: &Nested) -> Result<(), Call> {
+    fn nested_running(&self, nested: &Nested, inner: &dyn crate::InnerIncus) -> Result<(), Call> {
         let left = Duration::from_millis(u64::try_from(self.left().as_millis()).unwrap_or(u64::MAX));
         if left.is_zero() {
             return Err(Call::Late);
         }
-        let status = nested.status(self.system, left);
+        let status = nested.status(inner, left);
         if self.system.now() >= self.deadline {
             return Err(Call::Late);
         }
@@ -301,7 +301,12 @@ pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: At
     let (input, at) = crate::at::take(&input)?;
     let input: RestartInput = parse(&input)?;
     let mut unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms, at.as_ref())?;
-    unit.nested = nested.as_ref();
+    // The inner Incus's root is opened once and kept for the status, the restart and every read-back.
+    let inner = match &nested {
+        Some(nested) => Some(nested.open(system).map_err(|detail| Failure::new("unit.restart_failed", detail))?),
+        None => None,
+    };
+    unit.nested = nested.as_ref().zip(inner.as_deref());
     if let Some(parity) = input.parity()? {
         return unit_parity::restart(system, &input.unit, input.budget_ms, &parity, attempt, note);
     }
@@ -310,8 +315,8 @@ pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: At
     if let Some(at) = &at {
         unit.running(at).map_err(call)?;
     }
-    if let Some(nested) = &nested {
-        unit.nested_running(nested).map_err(call)?;
+    if let Some((nested, inner)) = unit.nested {
+        unit.nested_running(nested, inner).map_err(call)?;
     }
     let before = unit.loaded("unit.restart_failed", "unit.restart_timeout")?;
     if input.reset_failed && before.active == "failed" {

@@ -219,7 +219,8 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
         systemctl(&["stop"], "unit.stop_failed")?;
     }
     let after = shown(&systemctl, input, at, "unit.read_failed")?;
-    if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) {
+    // With `at`, convergence also needs systemd to have loaded the unit file as it is now.
+    if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) || after.reload {
         return Err(Failure::new(
             "unit.state_mismatch",
             format!("{}: LoadState={} ActiveState={} SubState={} UnitFileState={}", input.unit, after.load, after.active, after.sub, after.file),
@@ -260,7 +261,12 @@ fn shown(systemctl: &impl Fn(&[&str], &'static str) -> Result<String, Failure>, 
     let shown = systemctl(&properties, code)?;
     let value = |name: &str| shown.lines().find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))).map(|value| value.trim().to_owned());
     let next_elapse = value("NextElapseUSecRealtime");
-    let reload = at.is_some() && value("NeedDaemonReload").as_deref() == Some("yes");
+    // With `at`, the property is required and must be one systemd's two answers.
+    let reload = match (at.is_some(), value("NeedDaemonReload").as_deref()) {
+        (false, _) | (true, Some("no")) => false,
+        (true, Some("yes")) => true,
+        (true, _) => return Err(Failure::new(code, format!("{}: NeedDaemonReload is missing or not yes or no", input.unit))),
+    };
     match (value("LoadState"), value("ActiveState"), value("SubState"), value("UnitFileState")) {
         (Some(load), Some(active), Some(sub), Some(file)) if input.report != Some(true) || next_elapse.is_some() => Ok(Shown { load, active, sub, file, next_elapse, reload }),
         _ => Err(Failure::new(code, format!("{}: systemd left a property out", input.unit))),

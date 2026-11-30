@@ -754,6 +754,52 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_sealed_file_read_answers_no_clear_byte_in_its_reply_or_journal() {
+        use base64::Engine as _;
+        use orbit_executor_core::server::Settings;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let secret = b"DB_PASSWORD=marker-91c2\nREDIS_PASSWORD=marker-91c3\n";
+        std::fs::write(dir.path().join(".env"), secret).expect("write");
+        std::fs::create_dir(dir.path().join("folder")).expect("folder");
+        let path = |name: &str| dir.path().join(name).to_str().expect("utf-8").to_owned();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let gateway = crypto_box::SecretKey::from([4; 32]);
+        let seal_to = base64::engine::general_purpose::STANDARD.encode(gateway.public_key().as_bytes());
+        let settings = Settings {
+            policy: orbit_executor_core::caller::Policy::production(None, std::path::PathBuf::from("/usr/local/bin/orbit-agent")),
+            keys: orbit_executor_core::order::PinnedKeys::parse(&base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes()))
+                .expect("key"),
+            enabled: orbit_executor_core::action::Enabled::parse("host").expect("families"),
+            node: "7".parse().expect("node"),
+        };
+        let families = Families(orbit_executor_power::Power::new(orbit_executor_power::MIN_THREADS).expect("power"));
+        let journal = dir.path().join("journal");
+        let (executor, _) = Executor::start(&journal, families, server::now_ms, |_| {}).expect("start");
+        let line = |nonce: u32, input: serde_json::Value| {
+            let wire = read_order(&key, nonce, &input);
+            let verified = server::verify(&wire, &settings, &executor, server::now_ms(), |_| {}, "test").expect("verified");
+            assert!(verified.action().outside_journal(verified.input()), "the read path answers it");
+            server::run_line(&executor, &verified, server::now_ms(), |_| {}, "test").to_string()
+        };
+        let range = serde_json::json!({"offset": 0, "length": 32_768});
+        let answered = line(1, serde_json::json!({"path": path(".env"), "content": range, "seal_to": seal_to}));
+        assert!(!answered.contains("marker-91c"), "{answered}");
+        assert!(!answered.contains(&base64::engine::general_purpose::STANDARD.encode(secret)), "{answered}");
+        let reply: serde_json::Value = serde_json::from_str(&answered).expect("line");
+        let answer: serde_json::Value = serde_json::from_str(reply["stdout"].as_str().expect("stdout")).expect("answer");
+        let sealed = base64::engine::general_purpose::STANDARD.decode(answer["content"]["sealed"].as_str().expect("sealed")).expect("base64");
+        assert_eq!(gateway.unseal(&sealed).expect("opens"), secret);
+        // A failed sealed read answers its code alone.
+        let failed: serde_json::Value = serde_json::from_str(&line(2, serde_json::json!({"path": path("folder"), "content": range, "seal_to": seal_to}))).expect("line");
+        assert_eq!((failed["status"].as_str(), failed["code"].as_str()), (Some("failed"), Some("file.read_failed")));
+        // Nothing of the file reached the journal.
+        for entry in std::fs::read_dir(&journal).into_iter().flatten().flatten() {
+            let bytes = std::fs::read(entry.path()).unwrap_or_default();
+            assert!(!String::from_utf8_lossy(&bytes).contains("marker-91c"), "{}", entry.path().display());
+        }
+    }
+
+    #[test]
     fn a_signed_file_read_answers_its_content_ranges_through_the_read_dispatch_within_the_reply_bound() {
         use base64::Engine as _;
         use orbit_executor_core::server::Settings;

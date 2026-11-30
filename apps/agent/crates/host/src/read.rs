@@ -145,7 +145,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         None => {}
         Some(serde_json::Value::Bool(true)) if range.is_none() && seal_to.is_none() => {
             let input: Input = parse(&input)?;
-            if !absolute(&input.path) {
+            if !crate::bounded(&input.path) {
                 return Err(invalid("path"));
             }
             return crate::statfs::filesystem(system, at.as_ref(), &input.path);
@@ -159,7 +159,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         Some(_) => return Err(invalid("seal_to: an X25519 key, with content")),
     };
     let input: Input = parse(&input)?;
-    if !absolute(&input.path) {
+    if !absolute(&input.path) || (seal_to.is_some() && !crate::bounded(&input.path)) {
         return Err(invalid("path"));
     }
     // Present at all, `null` included, it is an object of `offset` and a `length` of 1 to 32 KiB.
@@ -171,22 +171,43 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     if range.as_ref().is_some_and(|range| range.length == 0 || range.length > MOST) {
         return Err(invalid("content length: 1 to 32768"));
     }
-    let read = match at {
-        Some(at) => read_in(system, &at, &input.path, range.as_ref())?,
-        None => read_node(system, &input.path, range.as_ref())?,
+    let Some(key) = seal_to else {
+        return match at {
+            Some(at) => read_in(system, &at, &input.path, range.as_ref()),
+            None => read_node(system, &input.path, range.as_ref()),
+        };
     };
-    match seal_to {
-        Some(key) => seal(read, &key, &input.path),
-        None => Ok(read),
+    // A sealed read's failure carries its step alone: no guest diagnostic, which could quote the content, reaches the log.
+    let sealed_failure = |step: &'static str| move |failure: Failure| Failure::new(failure.code, format!("the sealed read failed at {step}"));
+    let read = match at {
+        Some(at) => read_sealed_in(system, &at, &input.path, range.as_ref()).map_err(sealed_failure("the guest read"))?,
+        None => read_node(system, &input.path, range.as_ref()).map_err(sealed_failure("the Node read"))?,
+    };
+    seal(read, &key).map_err(sealed_failure("the seal"))
+}
+
+/// A sealed range inside the instance: what the entry is, then the plain file's bytes from one `incus file pull` without
+/// `--archive`, which refuses a folder, bounded to [`STAGED`] bytes for the whole transfer. It answers no owner or mode.
+fn read_sealed_in(system: &impl System, at: &At, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
+    let failed = |detail: String| Failure::new("file.read_failed", format!("{shown}: {detail}"));
+    match at.kind_within(system, shown, Some(STAGED)).map_err(failed)? {
+        None => return Ok(Read::Absent),
+        Some(Kind::File) => {}
+        Some(kind) => return Err(failed(format!("content of a {kind:?}"))),
     }
+    let Some(bytes) = at.bytes_within(system, shown, STAGED).map_err(failed)? else {
+        return Ok(Read::Absent);
+    };
+    let (sha256, content, size) = pass(&mut bytes.as_slice(), range).map_err(|error| failed(error.to_string()))?;
+    Ok(Read::Inside { kind: "file", sha256: Some(sha256), uid: None, gid: None, mode: None, content, size })
 }
 
 /// The read with its range's bytes sealed to `key`, and their clear form dropped.
-fn seal(mut read: Read, key: &str, shown: &str) -> Result<Read, Failure> {
+fn seal(mut read: Read, key: &str) -> Result<Read, Failure> {
     if let Read::Present { content: Some(content), .. } | Read::Inside { content: Some(content), .. } = &mut read {
         let clear = content.base64.take().unwrap_or_default();
-        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, clear).map_err(|_| Failure::new("file.read_failed", format!("{shown}: the range does not decode")))?;
-        content.sealed = Some(orbit_executor_core::seal::seal(key, &bytes).map_err(|_| Failure::new("file.read_failed", format!("{shown}: the range cannot be sealed")))?);
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, clear).map_err(|_| Failure::new("file.read_failed", "the range does not decode"))?;
+        content.sealed = Some(orbit_executor_core::seal::seal(key, &bytes).map_err(|_| Failure::new("file.read_failed", "the range cannot be sealed"))?);
     }
     Ok(read)
 }

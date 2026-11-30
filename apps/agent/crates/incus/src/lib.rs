@@ -21,6 +21,8 @@ mod acl;
 mod api;
 mod device;
 mod exec;
+#[cfg(test)]
+mod exec_tests;
 mod instance;
 mod list;
 mod pool;
@@ -48,7 +50,7 @@ use serde_json::Value;
 pub use acl::acl_ensure;
 pub use api::NodeSystem;
 pub use device::device_ensure;
-pub use exec::{instance_exec, instance_status, Executed};
+pub use exec::{plain_path, Executed, Inner};
 pub use instance::instance_ensure;
 pub use list::{volume_list, Volume, VolumeList};
 pub use pool::{pool_read, PoolRead};

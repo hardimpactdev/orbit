@@ -4,7 +4,8 @@
 //!
 //! With `at`, the host name of one running Incus instance on the Node: its `/etc/hostname` through `incus file` alone, and
 //! its kernel name in the UTS namespace of the instance's init, which a thread of its own joins with `setns`. The pid comes
-//! from the Incus API's `/1.0/instances/<name>/state`, as `http.probe` with `at` enters the network namespace.
+//! from the Incus API's `/1.0/instances/<name>/state`, as `http.probe` with `at` enters the network namespace, once the
+//! instance reads as a container whose init has namespaces of its own.
 
 use serde::Deserialize;
 
@@ -101,56 +102,61 @@ pub(crate) fn valid(name: &str) -> bool {
         })
 }
 
-/// The time limit of the state query.
-const QUERY_SECONDS: u32 = 10;
+/// The most bytes `/etc/hostname` inside an instance may hold, and one more that marks a larger entry.
+const HELD_BOUND: u64 = 257;
 
-/// [`hostname_ensure`] inside the instance: `/etc/hostname` read with `incus file pull --archive` and written with `incus
-/// file push`, keeping an existing file's owner and mode (a new one is `0:0 0644`), and the kernel name in the init's UTS
-/// namespace; each only where it differs, both read back, and the init's pid read again after: a pid that changed fails.
+/// [`hostname_ensure`] inside the instance, which must be a local container whose init has UTS and mount namespaces of its
+/// own ([`At::container_pid`]): `/etc/hostname` read with `incus file pull --archive`, bounded to 256 bytes and a plain file,
+/// and the kernel name in the init's UTS namespace; each changed only where it differs, both read back, and the init's pid
+/// read again after. A changed file is pushed whole to a new name in `/etc`, with the owner and mode it keeps (`0:0 0644`
+/// when new), and renamed over `/etc/hostname` under the init's root, so only that entry is replaced: another hard link of
+/// the old file, or what a link there pointed to, is never written. The read-back checks its bytes, owner and mode.
 ///
-/// The same codes as on the Node; an instance that does not run, or whose state does not read, is `hostname.ensure_failed`
-/// before any change.
+/// The same codes as on the Node; a machine that is not such a container, or whose state does not read, is
+/// `hostname.ensure_failed` before any change.
 fn inside(system: &impl System, at: &At, hostname: &str) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("hostname.ensure_failed", detail);
-    let pid = init_pid(system, at).map_err(failed)?;
+    let pid = at.container_pid(system, &["uts", "mnt"]).map_err(failed)?;
     let wanted = format!("{hostname}\n");
-    let digest = crate::sha256(wanted.as_bytes());
     let held = held_in(system, at)?;
     let kernel = system.uts_hostname(pid, None).map_err(failed)?;
+    let (uid, gid, mode) = held.as_ref().map_or((0, 0, 0o644), |held| (held.uid, held.gid, held.mode & 0o7777));
+    let goal = Held { sha256: crate::sha256(wanted.as_bytes()), uid, gid, mode };
     let mut changes = 0;
-    if held.as_ref().map(|held| held.sha256.as_str()) != Some(digest.as_str()) {
-        let (uid, gid, mode) = held.map_or((0, 0, 0o644), |held| (held.uid, held.gid, held.mode & 0o7777));
-        at.push(system, FILE, wanted.as_bytes(), uid, gid, mode).map_err(failed)?;
+    if held.as_ref().map(|held| held.sha256.as_str()) != Some(goal.sha256.as_str()) {
+        let (folder, name) = FILE.rsplit_once('/').unwrap_or(("/", FILE));
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.subsec_nanos());
+        let temporary = format!(".{name}.{}-{nanos}", std::process::id());
+        let staged = format!("{folder}/{temporary}");
+        at.push(system, &staged, wanted.as_bytes(), uid, gid, mode).map_err(failed)?;
+        if let Err(error) = system.rename_in_root(pid, folder, &temporary, name) {
+            let _ = at.delete(system, &staged);
+            return Err(failed(error));
+        }
         changes += 1;
     }
     if kernel != hostname {
         system.uts_hostname(pid, Some(hostname)).map_err(failed)?;
         changes += 1;
     }
-    let file_back = held_in(system, at)?.map(|held| held.sha256);
+    let file_back = held_in(system, at)?;
     let kernel_back = system.uts_hostname(pid, None).map_err(failed)?;
-    if init_pid(system, at).map_err(failed)? != pid {
+    if at.container_pid(system, &["uts", "mnt"]).map_err(failed)? != pid {
         return Err(failed("the instance's init changed during the ensure".to_owned()));
     }
-    if file_back.as_deref() != Some(digest.as_str()) || kernel_back != hostname {
+    if file_back.as_ref() != Some(&goal) || kernel_back != hostname {
         return Err(Failure::new("hostname.not_converged", "the host name read back differs"));
     }
     Ok(changes)
 }
 
-/// The instance's `/etc/hostname`, `None` when nothing is there; a link or a folder refuses.
+/// The instance's `/etc/hostname`, `None` when nothing is there; a link, a folder, an entry that is not a plain file or one
+/// of more than 256 bytes refuses before any change.
 fn held_in(system: &impl System, at: &At) -> Result<Option<Held>, Failure> {
-    match at.kind(system, FILE).map_err(|detail| Failure::new("hostname.ensure_failed", detail))? {
+    let ambiguous = |detail: String| Failure::new("hostname.state_ambiguous", detail);
+    match at.kind_within(system, FILE, Some(HELD_BOUND)).map_err(|detail| Failure::new("hostname.ensure_failed", detail))? {
         None => Ok(None),
-        Some(Kind::File) => at.held(system, FILE).map_err(|detail| Failure::new("hostname.ensure_failed", detail)),
-        Some(kind) => Err(Failure::new("hostname.state_ambiguous", format!("{FILE} is a {kind:?}, not a plain file"))),
+        Some(Kind::File) => at.held_within(system, FILE, Some(HELD_BOUND)).map_err(ambiguous),
+        Some(kind) => Err(ambiguous(format!("{FILE} is a {kind:?}, not a plain file"))),
     }
-}
-
-/// The pid of the running instance's init, from `incus query` of its state.
-pub(crate) fn init_pid(system: &impl System, at: &At) -> Result<u32, String> {
-    let answer = system.run(QUERY_SECONDS, &at.state())?;
-    at.running(&answer)?;
-    let state: serde_json::Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
-    state.get("pid").and_then(serde_json::Value::as_u64).and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 1).ok_or_else(|| "the state holds no init pid".to_owned())
 }

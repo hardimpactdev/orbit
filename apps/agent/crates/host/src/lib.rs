@@ -348,29 +348,41 @@ pub trait System {
         .map_err(|_| "the namespace thread panicked".to_owned())?
     }
 
-    /// The status of one instance of the Incus behind `socket`, resolved under the Node folder `socket_root`, such as
-    /// `Running`; `None` when that Incus has no such instance.
+    /// The inner Incus behind `socket`, resolved under the Node folder `socket_root`: the root is opened once, without following
+    /// its final component, and kept for every request.
     ///
     /// # Errors
     ///
-    /// Why the request failed or came too late.
-    fn nested_status(&self, socket_root: &str, socket: &str, project: &str, name: &str, limit: Duration) -> Result<Option<String>, String> {
-        orbit_executor_incus::instance_status(Some(socket_root), socket, project, name, Instant::now() + limit).map_err(|failure| failure.detail)
+    /// Why the root or the paths are refused.
+    fn inner_incus(&self, socket_root: &str, socket: &str) -> Result<Box<dyn InnerIncus>, String> {
+        orbit_executor_incus::Inner::open(socket_root, socket).map(|inner| -> Box<dyn InnerIncus> { Box::new(inner) }).map_err(|failure| failure.detail)
     }
 
-    /// Runs `argv` inside one instance of the Incus behind `socket`, resolved under `socket_root`, through its exec API, and
-    /// answers its standard output.
+    /// The inode of namespace `kind` (`mnt`, `uts`) of process `pid`, or of the executor itself for `None`.
     ///
     /// # Errors
     ///
-    /// The command's standard error when it exits other than 0, or why the request failed or came too late.
-    fn nested_exec(&self, socket_root: &str, socket: &str, project: &str, name: &str, limit: Duration, argv: &[String]) -> Result<String, String> {
-        let executed = orbit_executor_incus::instance_exec(Some(socket_root), socket, project, name, argv, Instant::now() + limit).map_err(|failure| failure.detail)?;
-        if executed.code == 0 {
-            Ok(String::from_utf8_lossy(&executed.stdout).into_owned())
-        } else {
-            Err(format!("exit {}: {}", executed.code, String::from_utf8_lossy(&executed.stderr).trim()))
-        }
+    /// The system error of the `stat`.
+    fn namespace(&self, pid: Option<u32>, kind: &str) -> Result<u64, String> {
+        use std::os::unix::fs::MetadataExt as _;
+        let process = pid.map_or_else(|| "self".to_owned(), |pid| pid.to_string());
+        let path = self.path(&format!("/proc/{process}/ns/{kind}"));
+        std::fs::metadata(&path).map(|meta| meta.ino()).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Renames the entry `from` to `to` in the folder `folder` inside the root of process `pid`: the folder resolves under
+    /// `/proc/<pid>/root` with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` and its final link refused, and `renameat`
+    /// replaces the named entry itself, never what a link or another name of it points to.
+    ///
+    /// # Errors
+    ///
+    /// The system error of an open or of the rename.
+    fn rename_in_root(&self, pid: u32, folder: &str, from: &str, to: &str) -> Result<(), String> {
+        use rustix::fs::{Mode, OFlags, ResolveFlags};
+        let root = rustix::fs::open(self.path(&format!("/proc/{pid}/root")), OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("the root: {error}"))?;
+        let folder = rustix::fs::openat2(&root, folder, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS)
+            .map_err(|error| format!("{folder}: {error}"))?;
+        rustix::fs::renameat(&folder, from, &folder, to).map_err(|error| format!("rename: {error}"))
     }
 
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
@@ -538,6 +550,43 @@ impl Owner {
 /// `0644` or `644` as permission bits, at most `07777`.
 pub(crate) fn mode(value: &str) -> Option<u32> {
     (value.len() <= 4 && !value.is_empty()).then(|| u32::from_str_radix(value, 8).ok()).flatten().filter(|bits| *bits <= 0o7777)
+}
+
+/// One inner Incus, reached at a socket under a Node folder ([`System::inner_incus`]).
+pub trait InnerIncus {
+    /// The instance's status, such as `Running`, within `limit`; `None` when that Incus has no such instance.
+    ///
+    /// # Errors
+    ///
+    /// Why the request failed or came too late.
+    fn status(&self, project: &str, name: &str, limit: Duration) -> Result<Option<String>, String>;
+
+    /// Runs `argv` inside the instance through the exec API within `limit`, and answers its standard output.
+    ///
+    /// # Errors
+    ///
+    /// The command's standard error when it exits other than 0, or why the request failed or came too late.
+    fn exec(&self, project: &str, name: &str, limit: Duration, argv: &[String]) -> Result<String, String>;
+}
+
+impl InnerIncus for orbit_executor_incus::Inner {
+    fn status(&self, project: &str, name: &str, limit: Duration) -> Result<Option<String>, String> {
+        orbit_executor_incus::Inner::status(self, project, name, Instant::now() + limit).map_err(|failure| failure.detail)
+    }
+
+    fn exec(&self, project: &str, name: &str, limit: Duration, argv: &[String]) -> Result<String, String> {
+        let executed = orbit_executor_incus::Inner::exec(self, project, name, argv, Instant::now() + limit).map_err(|failure| failure.detail)?;
+        if executed.code == 0 {
+            Ok(String::from_utf8_lossy(&executed.stdout).into_owned())
+        } else {
+            Err(format!("exit {}: {}", executed.code, String::from_utf8_lossy(&executed.stderr).trim()))
+        }
+    }
+}
+
+/// [`absolute`], with each component at most 255 bytes and at most 4096 bytes in all, as a Linux file system admits.
+pub(crate) fn bounded(value: &str) -> bool {
+    orbit_executor_incus::plain_path(value) && absolute(value)
 }
 
 /// An absolute path in its one spelling: below `/`, with no empty, `.` or `..` part, no trailing `/`, no line break and no
