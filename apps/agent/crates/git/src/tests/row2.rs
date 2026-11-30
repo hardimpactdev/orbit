@@ -379,12 +379,32 @@ fn recreate_with_a_reset_to_another_commit_refuses_before_any_change() {
 
 // B20: git.config.ensure, inside an instance only.
 
+/// A home directory for the order's user, and its global Git file `.gitconfig`, which the guest's `getent` names.
+fn global(s: &Scratch, name: &str) -> (PathBuf, PathBuf) {
+    let home = s.at(name);
+    std::fs::create_dir(&home).expect("home");
+    let file = home.join(".gitconfig");
+    (home, file)
+}
+
+/// A guest whose user `agent` has `home` as its home directory, and whose every other call runs for real.
+fn guest_at(home: &Path) -> NodeSystem {
+    let mut guest = foreign_guest();
+    let script = guest.script.as_mut().expect("script");
+    script.rules.push((
+        "getent passwd -- agent".to_owned(),
+        Some(0),
+        format!("agent:x:1000:1000::{}:/bin/sh\n", home.display()),
+        String::new(),
+    ));
+    guest
+}
+
 fn ensure(
     guest: &NodeSystem,
-    file: &Path,
     rest: &serde_json::Value,
 ) -> Result<crate::config::Configured, Failure> {
-    let mut input = json!({"file": file, "at": at()});
+    let mut input = json!({"scope": "global", "at": at()});
     for (key, value) in rest.as_object().expect("object") {
         input[key] = value.clone();
     }
@@ -394,36 +414,33 @@ fn ensure(
 #[test]
 fn config_ensure_writes_one_key_reads_it_back_and_repeats_with_no_change() {
     let s = scratch();
-    let file = s.at("gitconfig");
-    let guest = foreign_guest();
+    let (home, file) = global(&s, "home");
+    let guest = guest_at(&home);
     let safe = json!({"key": "safe.directory", "values": ["/srv/workspace"], "state": "present"});
-    let done = ensure(&guest, &file, &safe).expect("written");
+    let done = ensure(&guest, &safe).expect("written");
     assert_eq!(
         (done.values, done.changes),
         (vec!["/srv/workspace".to_owned()], 1)
     );
-    assert_eq!(ensure(&guest, &file, &safe).expect("repeat").changes, 0);
+    assert_eq!(ensure(&guest, &safe).expect("repeat").changes, 0);
     assert_eq!(
         std::fs::read_to_string(&file).expect("file"),
         "[safe]\n\tdirectory = /srv/workspace\n"
     );
     // Exactly the values, in order.
     let two = json!({"key": "safe.directory", "values": ["/a", "/b"], "state": "present"});
-    assert_eq!(
-        ensure(&guest, &file, &two).expect("two").values,
-        ["/a", "/b"]
-    );
-    assert_eq!(ensure(&guest, &file, &two).expect("repeat").changes, 0);
+    assert_eq!(ensure(&guest, &two).expect("two").values, ["/a", "/b"]);
+    assert_eq!(ensure(&guest, &two).expect("repeat").changes, 0);
     // Values are literal data: a leading `-` and an empty string stay values, read back NUL-delimited.
     let literal = json!({"key": "user.name", "values": ["-Team", ""], "state": "present"});
-    let done = ensure(&guest, &file, &literal).expect("literal");
+    let done = ensure(&guest, &literal).expect("literal");
     assert_eq!(
         (done.values, done.changes),
         (vec!["-Team".to_owned(), String::new()], 2)
     );
-    assert_eq!(ensure(&guest, &file, &literal).expect("repeat").changes, 0);
+    assert_eq!(ensure(&guest, &literal).expect("repeat").changes, 0);
     // keep_existing keeps any value, an empty one included; a missing key is written.
-    let kept = ensure(&guest, &file, &json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true}),
+    let kept = ensure(&guest, &json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true}),
     )
     .expect("kept");
     assert_eq!(
@@ -432,70 +449,68 @@ fn config_ensure_writes_one_key_reads_it_back_and_repeats_with_no_change() {
     );
     let email =
         json!({"key": "user.email", "values": ["a@b"], "state": "present", "keep_existing": true});
-    assert_eq!(ensure(&guest, &file, &email).expect("written").changes, 1);
-    assert_eq!(ensure(&guest, &file, &email).expect("repeat").changes, 0);
+    assert_eq!(ensure(&guest, &email).expect("written").changes, 1);
+    assert_eq!(ensure(&guest, &email).expect("repeat").changes, 0);
     // absent removes every value, empty ones too, then repeats with no change; a missing file stays missing.
     let absent = json!({"key": "user.name", "state": "absent"});
-    let gone = ensure(&guest, &file, &absent).expect("removed");
+    let gone = ensure(&guest, &absent).expect("removed");
     assert_eq!((gone.values.len(), gone.changes), (0, 1));
-    assert_eq!(ensure(&guest, &file, &absent).expect("repeat").changes, 0);
+    assert_eq!(ensure(&guest, &absent).expect("repeat").changes, 0);
+    let (none, missing) = global(&s, "none");
     assert_eq!(
-        ensure(&guest, &s.at("none"), &absent)
-            .expect("nothing")
-            .changes,
+        ensure(&guest_at(&none), &absent).expect("nothing").changes,
         0
     );
-    assert!(!s.at("none").exists());
+    assert!(!missing.exists());
 }
 
 #[test]
 fn config_ensure_converges_by_read_back_and_writes_through_gits_own_config_edits() {
     let s = scratch();
-    let file = s.at("gitconfig");
+    let (home, file) = global(&s, "home");
     // Another key and a comment, which Git's own edit of this one key keeps.
     std::fs::write(
         &file,
         "# mine\n[core]\n\tabbrev = 9\n[safe]\n\tdirectory = /a\n",
     )
     .expect("file");
-    let guest = foreign_guest();
+    let guest = guest_at(&home);
     let order = json!({"key": "safe.directory", "values": ["/a", "/b", "/c"], "state": "present"});
     // The held values are the first of the wanted ones, as after an interrupted run: only the rest are added.
-    let done = ensure(&guest, &file, &order).expect("completed");
+    let done = ensure(&guest, &order).expect("completed");
     assert_eq!((done.values.len(), done.changes), (3, 2));
     let writes: Vec<String> = operands(&guest)
         .into_iter()
         .filter(|call| call.contains("--add") || call.contains("--unset-all"))
         .collect();
-    let name = file.display();
     assert_eq!(
         writes,
         [
-            format!("config --file {name} --add -- safe.directory /b"),
-            format!("config --file {name} --add -- safe.directory /c"),
+            "config --global --add -- safe.directory /b".to_owned(),
+            "config --global --add -- safe.directory /c".to_owned(),
         ]
     );
     assert_eq!(
         std::fs::read_to_string(&file).expect("file"),
         "# mine\n[core]\n\tabbrev = 9\n[safe]\n\tdirectory = /a\n\tdirectory = /b\n\tdirectory = /c\n"
     );
-    assert_eq!(ensure(&guest, &file, &order).expect("repeat").changes, 0);
+    assert_eq!(ensure(&guest, &order).expect("repeat").changes, 0);
     // Values that are not the start of the wanted set are removed, then the set is written whole.
     std::fs::write(&file, "[safe]\n\tdirectory = /c\n\tdirectory = /x\n").expect("file");
-    let done = ensure(&guest, &file, &order).expect("rewritten");
+    let done = ensure(&guest, &order).expect("rewritten");
     assert_eq!(
         (done.values, done.changes),
         (vec!["/a".to_owned(), "/b".to_owned(), "/c".to_owned()], 4)
     );
     // A run after only the removal completes the set and never answers 0 while a value is missing.
     std::fs::write(&file, "[safe]\n").expect("file");
-    assert_eq!(ensure(&guest, &file, &order).expect("completed").changes, 3);
-    assert_eq!(ensure(&guest, &file, &order).expect("repeat").changes, 0);
+    assert_eq!(ensure(&guest, &order).expect("completed").changes, 3);
+    assert_eq!(ensure(&guest, &order).expect("repeat").changes, 0);
     // Git's lockfile is in the way: the write fails and the file stays as it was.
     std::fs::write(PathBuf::from(format!("{}.lock", file.display())), "").expect("lock");
     let other = json!({"key": "user.name", "values": ["A"], "state": "present"});
     // Git exits 255 on a held lock, which the family reads inside an instance as an exec failure.
-    ensure(&guest, &file, &other).expect_err("the lock refuses");
+    ensure(&guest, &other).expect_err("the lock refuses");
     assert!(!std::fs::read_to_string(&file)
         .expect("file")
         .contains("[user]"));
@@ -504,12 +519,12 @@ fn config_ensure_converges_by_read_back_and_writes_through_gits_own_config_edits
 #[test]
 fn config_ensure_keep_existing_takes_exactly_one_value() {
     let s = scratch();
-    let file = s.at("gitconfig");
+    let (home, file) = global(&s, "home");
     let held = "[user]\n\tname = Someone\n";
     std::fs::write(&file, held).expect("file");
     for values in [json!(["Agent", "Other"]), json!([])] {
-        let guest = foreign_guest();
-        let order = json!({"file": file, "key": "user.name", "values": values, "state": "present",
+        let guest = guest_at(&home);
+        let order = json!({"scope": "global", "key": "user.name", "values": values, "state": "present",
             "keep_existing": true, "at": at()});
         assert_eq!(
             code(config_ensure(&guest, &order)),
@@ -524,13 +539,13 @@ fn config_ensure_keep_existing_takes_exactly_one_value() {
 #[test]
 fn config_ensure_keep_existing_leaves_a_foreign_identity_alone() {
     let s = scratch();
-    let file = s.at("gitconfig");
+    let (home, file) = global(&s, "home");
     let held = "[user]\n\tname = Someone\n";
     std::fs::write(&file, held).expect("file");
     let order =
         json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true});
-    let guest = foreign_guest();
-    let kept = ensure(&guest, &file, &order).expect("kept");
+    let guest = guest_at(&home);
+    let kept = ensure(&guest, &order).expect("kept");
     assert_eq!((kept.values, kept.changes), (vec!["Someone".to_owned()], 0));
     assert!(!operands(&guest)
         .iter()
@@ -549,29 +564,28 @@ fn config_ensure_keep_existing_leaves_a_foreign_identity_alone() {
 #[test]
 fn config_ensure_keep_existing_writes_a_missing_key_once() {
     let s = scratch();
-    let file = s.at("gitconfig");
+    let (home, file) = global(&s, "home");
     std::fs::write(&file, "[user]\n\temail = a@b\n").expect("file");
     let order =
         json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true});
-    let guest = foreign_guest();
-    let done = ensure(&guest, &file, &order).expect("written");
+    let guest = guest_at(&home);
+    let done = ensure(&guest, &order).expect("written");
     assert_eq!((done.values, done.changes), (vec!["Agent".to_owned()], 1));
-    let name = file.display();
     let writes: Vec<String> = operands(&guest)
         .into_iter()
         .filter(|call| call.contains("--add") || call.contains("--unset-all"))
         .collect();
     assert_eq!(
         writes,
-        [format!("config --file {name} --add -- user.name Agent")]
+        ["config --global --add -- user.name Agent".to_owned()]
     );
     assert_eq!(
         std::fs::read_to_string(&file).expect("file"),
         "[user]\n\temail = a@b\n\tname = Agent\n"
     );
     // A repeat changes nothing.
-    let guest = foreign_guest();
-    assert_eq!(ensure(&guest, &file, &order).expect("repeat").changes, 0);
+    let guest = guest_at(&home);
+    assert_eq!(ensure(&guest, &order).expect("repeat").changes, 0);
     assert!(!operands(&guest)
         .iter()
         .any(|call| call.contains("--add") || call.contains("--unset-all")));
@@ -580,9 +594,8 @@ fn config_ensure_keep_existing_writes_a_missing_key_once() {
 #[test]
 fn config_ensure_refuses_bad_input_before_anything_runs() {
     let s = scratch();
-    let file = s.at("gitconfig");
-    let base =
-        json!({"file": file, "key": "user.name", "values": ["A"], "state": "present", "at": at()});
+    let (home, file) = global(&s, "home");
+    let base = json!({"scope": "global", "key": "user.name", "values": ["A"], "state": "present", "at": at()});
     let with = |key: &str, value: serde_json::Value| {
         let mut input = base.clone();
         input[key] = value;
@@ -593,8 +606,9 @@ fn config_ensure_refuses_bad_input_before_anything_runs() {
     for bad in [
         without_at,
         with("at", json!(null)),
-        with("file", json!("relative")),
-        with("file", json!("/a/../b")),
+        with("scope", json!("local")),
+        with("scope", json!(null)),
+        with("file", json!("/home/agent/.gitconfig")),
         with("key", json!("core.hooksPath")),
         with("key", json!("include.path")),
         with("key", json!("user.signingkey")),
@@ -605,9 +619,9 @@ fn config_ensure_refuses_bad_input_before_anything_runs() {
         with("state", json!("other")),
         with("unknown", json!(1)),
         with("state", json!("absent")),
-        json!({"file": file, "key": "user.name", "state": "absent", "keep_existing": true, "at": at()}),
+        json!({"scope": "global", "key": "user.name", "state": "absent", "keep_existing": true, "at": at()}),
     ] {
-        let guest = foreign_guest();
+        let guest = guest_at(&home);
         assert_eq!(
             code(config_ensure(&guest, &bad)),
             "git.input_invalid",
@@ -616,4 +630,129 @@ fn config_ensure_refuses_bad_input_before_anything_runs() {
         assert!(calls(&guest).is_empty(), "nothing ran: {bad}");
     }
     assert!(!file.exists());
+}
+
+#[test]
+fn config_ensure_refuses_a_wildcard_relative_or_empty_safe_directory_and_a_long_or_controlled_identity(
+) {
+    let s = scratch();
+    let (home, file) = global(&s, "home");
+    let order = |key: &str, value: &str| json!({"scope": "global", "key": key, "values": [value], "state": "present", "at": at()});
+    let long = "n".repeat(257);
+    for bad in [
+        order("safe.directory", "*"),
+        order("safe.directory", "/srv/*"),
+        order("safe.directory", "/srv/work*"),
+        order("safe.directory", "/srv/*/x"),
+        order("safe.directory", "srv/workspace"),
+        order("safe.directory", ""),
+        order("safe.directory", "/"),
+        order("safe.directory", "/srv/../etc"),
+        order("safe.directory", "/srv/workspace/"),
+        order("user.name", &long),
+        order("user.name", "a\nb"),
+        order("user.email", "a\u{7f}b"),
+    ] {
+        let guest = guest_at(&home);
+        assert_eq!(
+            code(config_ensure(&guest, &bad)),
+            "git.input_invalid",
+            "{bad}"
+        );
+        assert!(calls(&guest).is_empty(), "nothing ran: {bad}");
+    }
+    assert!(!file.exists());
+    // 256 bytes is the bound itself.
+    let guest = guest_at(&home);
+    assert_eq!(
+        ensure(
+            &guest,
+            &json!({"key": "user.name", "values": ["n".repeat(256)], "state": "present"})
+        )
+        .expect("at the bound")
+        .changes,
+        1
+    );
+}
+
+#[test]
+fn config_ensure_writes_a_valid_path_into_the_users_global_file_and_repeats_with_no_change() {
+    let s = scratch();
+    let (home, file) = global(&s, "home");
+    let guest = guest_at(&home);
+    let order = json!({"key": "safe.directory", "values": ["/srv/workspace"], "state": "present"});
+    let done = ensure(&guest, &order).expect("written");
+    assert_eq!(
+        (done.values, done.changes),
+        (vec!["/srv/workspace".to_owned()], 1)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("file"),
+        "[safe]\n\tdirectory = /srv/workspace\n"
+    );
+    // Git runs with the home `getent` names inside the instance and finds its own global file: no path is in any argv.
+    let all = calls(&guest);
+    assert!(all.iter().any(|argv| argv.ends_with(&[
+        "/usr/bin/getent".to_owned(),
+        "passwd".to_owned(),
+        "--".to_owned(),
+        "agent".to_owned()
+    ])));
+    let home_env = format!("HOME={}", home.display());
+    for argv in all
+        .iter()
+        .filter(|argv| argv.iter().any(|part| part == "config"))
+    {
+        assert!(argv.contains(&home_env), "{argv:?}");
+        assert!(
+            !argv
+                .iter()
+                .any(|part| part.starts_with("GIT_CONFIG_GLOBAL=")),
+            "{argv:?}"
+        );
+        assert!(argv.contains(&"--global".to_owned()), "{argv:?}");
+        assert!(!argv.iter().any(|part| part == "--file"), "{argv:?}");
+    }
+    let guest = guest_at(&home);
+    assert_eq!(ensure(&guest, &order).expect("repeat").changes, 0);
+    // A user whose global file is Git's XDG one keeps it: Git reads and writes that file, and makes no `.gitconfig`.
+    let xdg = s.at("xdg");
+    std::fs::create_dir_all(xdg.join(".config/git")).expect("xdg");
+    std::fs::write(xdg.join(".config/git/config"), "[user]\n\tname = Someone\n").expect("file");
+    let kept = ensure(
+        &guest_at(&xdg),
+        &json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true}),
+    )
+    .expect("kept");
+    assert_eq!((kept.values, kept.changes), (vec!["Someone".to_owned()], 0));
+    assert!(!xdg.join(".gitconfig").exists());
+}
+
+#[test]
+fn config_ensure_refuses_a_global_file_that_is_a_link_and_leaves_its_target_unchanged() {
+    let s = scratch();
+    let target = s.at("target");
+    let held = "[user]\n\tname = Someone\n";
+    let order = json!({"key": "safe.directory", "values": ["/srv/workspace"], "state": "present"});
+    for file in [".gitconfig", ".config/git/config"] {
+        std::fs::write(&target, held).expect("target");
+        let home = s.at(&format!("home-{}", file.replace('/', "-")));
+        let link = home.join(file);
+        std::fs::create_dir_all(link.parent().expect("folder")).expect("home");
+        std::os::unix::fs::symlink(&target, &link).expect("link");
+        let guest = guest_at(&home);
+        assert_eq!(code(ensure(&guest, &order)), "git.config_link", "{file}");
+        assert!(
+            !operands(&guest)
+                .iter()
+                .any(|call| call.starts_with("config")),
+            "no git config ran: {file}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), held);
+    }
+    // A dangling link refuses too, and Git makes no file at its target.
+    std::fs::remove_file(&target).expect("target");
+    let home = s.at("home-.gitconfig");
+    assert_eq!(code(ensure(&guest_at(&home), &order)), "git.config_link");
+    assert!(!target.exists());
 }

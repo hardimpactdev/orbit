@@ -6,7 +6,7 @@
 //! - [`worktree_read`] (`git.worktree.read`): the state of one work tree, read only.
 //! - [`bundle_ensure`] (`git.bundle.ensure`): one bundle file of one ref, written from a repository on the Node.
 //! - [`history_read`] (`git.history.read`): answers about one repository's commit graph, read only.
-//! - [`config_ensure`] (`git.config.ensure`): one key of one Git configuration file inside an instance, present or absent.
+//! - [`config_ensure`] (`git.config.ensure`): one key of the `at` user's global Git configuration inside an instance, present or absent.
 //!
 //! An order may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
 //! as that user, through `incus exec` with the same Git argument list; `/usr/bin/git` is the guest's own binary there.
@@ -47,6 +47,7 @@ const INCUS: &str = "/usr/bin/incus";
 const RUNUSER: &str = "/usr/sbin/runuser";
 const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
+const GETENT: &str = "/usr/bin/getent";
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
 const KILL: &str = "--signal=KILL";
 /// A local call's bound; a remote call has its own.
@@ -122,6 +123,9 @@ pub struct NodeSystem {
     deadline: Option<Instant>,
     /// Settings an order adds to every call it makes, such as `core.excludesFile=<path>`; empty unless an option asks.
     settings: Vec<String>,
+    /// The `at` user's home directory, as the guest's own user database names it, when an action works on that user's
+    /// global Git configuration: Git then runs with this `HOME` and reads its global file, never `/dev/null`.
+    home: Option<String>,
     #[cfg(test)]
     pub(crate) script: Option<tests::Script>,
     /// A test's clock: once the read reaches the named phase, every later reading of the clock is an hour ahead.
@@ -335,6 +339,7 @@ impl NodeSystem {
             guest: None,
             deadline: None,
             settings: Vec::new(),
+            home: None,
             #[cfg(test)]
             script: None,
             #[cfg(test)]
@@ -350,6 +355,58 @@ impl NodeSystem {
                 .settings
                 .push(format!("core.excludesFile={}", file.display()));
         }
+        system
+    }
+
+    /// Inside an instance, the order's user's home directory as the guest's own `getent passwd` answers it: an absolute
+    /// normal path, or `git.config_failed`. Nothing comes from the order but the user's name.
+    pub(crate) fn home(&self) -> Result<PathBuf, Failure> {
+        const CODE: &str = "git.config_failed";
+        let Some(guest) = &self.guest else {
+            return Err(invalid("a home directory is read only inside an instance"));
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let ran = self.in_instance(
+            guest,
+            Path::new("/"),
+            [
+                "LC_ALL=C",
+                TIMEOUT,
+                &bound,
+                GETENT,
+                "passwd",
+                "--",
+                &guest.user,
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        let ran = self.expired(ran)?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(
+                CODE,
+                format!("getent passwd: {}", ran.stderr.trim()),
+            ));
+        }
+        let line = String::from_utf8(ran.stdout)
+            .map_err(|_| Failure::new(CODE, "getent answered no UTF-8"))?;
+        let fields: Vec<&str> = line.trim_end_matches('\n').split(':').collect();
+        match fields.as_slice() {
+            [name, _, _, _, _, home, _] if *name == guest.user => path(home, "the user's home")
+                .map_err(|_| Failure::new(CODE, "the user's home is not an absolute normal path")),
+            _ => Err(Failure::new(
+                CODE,
+                "getent answered no single passwd entry for the user",
+            )),
+        }
+    }
+
+    /// The same system with Git's global configuration as the user at `home` has it: `HOME` is `home`, and
+    /// `GIT_CONFIG_GLOBAL` is unset, so Git finds `$HOME/.gitconfig` and `$HOME/.config/git/config` itself.
+    pub(crate) fn with_home(&self, home: &Path) -> Self {
+        let mut system = self.clone();
+        system.home = Some(home.display().to_string());
         system
     }
 
@@ -498,16 +555,25 @@ impl NodeSystem {
         git.push("-C".to_owned());
         git.push(at.display().to_string());
         git.extend(args.iter().map(|arg| (*arg).to_owned()));
-        let env = [
+        // Without a home every call reads no global configuration; with one, Git reads that user's global file.
+        let env: Vec<(&str, &str)> = [
             ("PATH", "/usr/bin:/bin"),
-            ("HOME", "/nonexistent"),
+            ("HOME", self.home.as_deref().unwrap_or("/nonexistent")),
             ("LC_ALL", "C"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
-            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ]
+        .into_iter()
+        .chain(
+            self.home
+                .is_none()
+                .then_some(("GIT_CONFIG_GLOBAL", "/dev/null")),
+        )
+        .chain([
             ("GIT_TERMINAL_PROMPT", "0"),
             ("GIT_ASKPASS", "/bin/false"),
             ("GIT_CEILING_DIRECTORIES", ceiling.as_str()),
-        ];
+        ])
+        .collect();
         let Some(guest) = &self.guest else {
             // A credentialed fetch replaces `GIT_ASKPASS` and adds the answers it reads; nothing else enters the environment.
             let mut env: Vec<(String, String)> = env
