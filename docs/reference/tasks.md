@@ -66,6 +66,8 @@ To run another implementer pass on a completed subtask before publication, reope
 
 `task:start` (`tasks.provision`) creates a container Instance clone (`task-{id}`) from the Project's default container Instance, mounting `/srv/workspace`. Projects without a container default refuse with `422 tasks.vm_runtime_removed`.
 
+Every Project's task copy publishes its reviewed work through the Gateway, behind the guards of [`task:publish`](/cli/task/publish). A publish refusal that an older Gateway stored with the code `tasks.copy_publish_held` counts as no refusal: the `task:pr-when-done` tick publishes that done check, and its publication shows no refusal.
+
 ### Workspace ownership
 
 The task group owns its container Instance until `task:complete` or `task:cancel` destroys it.
@@ -450,7 +452,6 @@ Configure Tasks in the Gateway environment (`config/orbit.php` `tasks.*`):
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ORBIT_TASKS_COPIES_MAX` | `1` | Maximum concurrent container task copies |
-| `ORBIT_TASKS_COPY_PUBLISH_PROJECTS` | `[]` | JSON array of Project IDs enabled for copy publishing |
 | `ORBIT_TASKS_REVIEW_REQUEST_LOGINS` | empty | GitHub logins requested as PR reviewers |
 | `ORBIT_TASKS_PULL_REQUEST_AUTHORS` | empty | Allowlisted GitHub authors for incoming PR review |
 | `ORBIT_TASKS_RESERVED_TIMEOUT_SECONDS` | `3600` | Timeout for a reserved group before recovery |

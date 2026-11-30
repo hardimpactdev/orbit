@@ -80,9 +80,9 @@ final class TaskPublicationData extends Data
         }
         $text = TaskGroupDone::prText($group, $check);
         $text = $text === null ? null : new TaskPullRequestTextData($text['title'], $text['body'], $text['operation_id']);
-        $refusal = $group->publish_refusal;
-        if ($refusal !== null && $refusal['check_id'] === $check->id) {
-            return new self($mode, $source, self::Refused, $check->id, $check->commit_sha, null, $refusal['code'], $text);
+        $refusal = TaskDonePublication::refusal($group, $check);
+        if ($refusal !== null) {
+            return new self($mode, $source, self::Refused, $check->id, $check->commit_sha, null, $refusal, $text);
         }
         $failed = TaskDonePublication::unsuccessful($group, $check, $mode);
         if ($failed instanceof Operation) {
