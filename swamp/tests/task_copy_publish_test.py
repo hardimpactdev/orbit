@@ -427,13 +427,14 @@ class TaskPublishTest(unittest.TestCase):
     def test_a_mode_key_holds_no_exempt_value_outside_its_public_words(self):
         """A token placed under a mode key is a checked value like any other: only the key's public words are exempt."""
         token = 'tk-0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e'
-        for key in ['APP_ENV', 'NODE_ENV', 'LOG_LEVEL', 'LOG_CHANNEL']:
-            for name, files in {'file': {'docs/leak.md': 'see ' + token + '\n'}, 'case': {'docs/leak.md': 'Development\n'}}.items():
-                with self.subTest(key=key, leak=name):
-                    value = token if name == 'file' else 'Development'
-                    work, start = self.copy_repository()
-                    self.commit(work, 'x', files)
-                    done = self.content_check(self.candidate(work), start, copy=key + '=' + value + '\n')
+        # A word that differs from a public word only in case is no public word either.
+        for value in [token, 'Development']:
+            work, start = self.copy_repository()
+            self.commit(work, 'x', {'docs/leak.md': 'see ' + value + '\n'})
+            repository = self.candidate(work)
+            for key in ['APP_ENV', 'NODE_ENV', 'LOG_LEVEL', 'LOG_CHANNEL']:
+                with self.subTest(key=key, value=value[:3]):
+                    done = self.content_check(repository, start, copy=key + '=' + value + '\n')
                     self.refused(done, "file 'docs/leak.md'")
                     self.assertNotIn(value, done.stderr)
         work, start = self.copy_repository()
