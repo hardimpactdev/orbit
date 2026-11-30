@@ -19,6 +19,7 @@ import datetime
 import hashlib
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import urllib.request
@@ -103,13 +104,10 @@ def destination():
     if not inside(home) or inside(os.path.realpath(WORKSPACE)):
         raise Refused("the global Composer home is outside agent's home; nothing is written")
     # No Git checkout holds the file, the home itself and its ancestors included: a Project's files never hold Orbit's token.
-    parent = os.path.dirname(path)
-    while True:
-        if os.path.lexists(os.path.join(parent, ".git")):
-            raise Refused("the global Composer home is inside a Git checkout; nothing is written")
-        if parent == "/":
-            return path
-        parent = os.path.dirname(parent)
+    folder = pathlib.PurePosixPath(path).parent
+    if any(os.path.lexists(os.path.join(ancestor, ".git")) for ancestor in (folder, *folder.parents)):
+        raise Refused("the global Composer home is inside a Git checkout; nothing is written")
+    return path
 
 
 def held_in(value):
