@@ -1438,6 +1438,9 @@ it('answers the retired action\'s answer from the primitives: a ready fleet, a g
         '{"fleet":"seed_without_tunnel","started":["nested-app-dev"]}'],
     'a restart error, then the unit active' => [fn (Operation $fleet) => fleetAnswers($fleet, [], 'failed', ['status' => 'failed', 'code' => 'unit.restart_timeout'], again: 'active'),
         [OperationStatus::Succeeded, null, null, 'ready', null], '{"fleet":"ready","started":[]}'],
+    'a nodes answer whose data is an object keyed like a list' => [fn (Operation $fleet) => fleetAnswers($fleet, nodes: fleetOutput(['body' => json_encode(['data' => (object) array_map(
+        static fn (string $node): array => ['name' => $node, 'agent' => ['state' => 'online'], 'wireguard_public_key' => 'operator-key'], [...array_keys(NestedFleetLayout::Guests), 'operator'])], JSON_THROW_ON_ERROR)])),
+        [OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed], null],
     'a nodes answer whose data is no list' => [fn (Operation $fleet) => fleetAnswers($fleet, nodes: fleetOutput(['body' => '{"data":{"gateway":{"name":"gateway"}}}'])),
         [OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed], null],
     'an agent that is not online' => [fn (Operation $fleet) => fleetAnswers($fleet, nodes: fleetNodes('offline')),

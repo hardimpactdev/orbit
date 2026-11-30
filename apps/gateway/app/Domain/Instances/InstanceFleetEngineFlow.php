@@ -289,8 +289,14 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
         if (($run->steps['nodes']->done_ms ?? PHP_INT_MAX) > self::deadlineMs($run)) {
             throw self::check('agents');
         }
-        $nodes = json_decode(ValidatedData::string(self::json($run, 'nodes')['body'] ?? ''), true);
-        if (! is_array($nodes) || ! is_array($nodes['data'] ?? null) || ! array_is_list($nodes['data'])) {
+        $body = ValidatedData::string(self::json($run, 'nodes')['body'] ?? '');
+        // `data` must be a JSON list, as main reads it: decoded with objects kept, so an object keyed "0", "1", ... is no list.
+        $shape = json_decode($body);
+        if (! $shape instanceof \stdClass || ! property_exists($shape, 'data') || ! is_array($shape->data)) {
+            throw self::check('agents');
+        }
+        $nodes = json_decode($body, true);
+        if (! is_array($nodes) || ! is_array($nodes['data'] ?? null)) {
             throw self::check('agents');
         }
         $rows = array_values(array_filter($nodes['data'], is_array(...)));

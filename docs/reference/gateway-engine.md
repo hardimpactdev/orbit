@@ -498,6 +498,18 @@ A Node that lacks any one of them runs main's one step, `fleet` on `instance.fle
 - Doctor needs a 2xx status with the prefix. Main took any status with the prefix.
 - The engine's bus schedules a poll at 1 s granularity, so a poll of 250 ms runs about once a second.
 
+#### Accepted limits
+
+These limits were accepted in review (check 4107) and are left for a follow-up:
+
+- A final observation can land within about 1 s of the 300 s deadline.
+- The 30 s unit-file window holds to within one poll interval.
+- A verdict step is recovered only within its own budget, 420 s.
+- A wait queued before this release has no stored `plan`. It binds its plan at its start.
+- A `reset-failed` that stalls for the whole restart budget fails the restart.
+- The readiness, discovery and start bounds hold to within one poll interval of main's. A start resent after a lost receipt can pass main's 120 s batch bound.
+- A unit file whose marker lies beyond what its read's budget can reach has no marker. Real unit files are about 1 KiB.
+
 #### Orders
 
 A ready fleet takes 8 orders in 5 rounds: the three reads together, the two file reads together, then the unit, Doctor and the Nodes. A stopped guest adds one start, and a failed unit one restart, with one more read after a restart error. Each poll is one more order.
