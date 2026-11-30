@@ -575,45 +575,67 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one unit
 
 ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) composes from these options. Each is optional, has its own feature in the host family's `features()`, and has no `FamilySince` entry or version gate. Without it, the action runs and answers byte for byte as before, and an earlier executor refuses the field with `host.input_invalid`, so the Gateway sends it only to a Node that reports the feature. No flow sends them yet.
 
-**`file.ensure` `state: "link"` with `at`** (feature `file.ensure_at_link`): `{"state": "link", "at", "path", "target"}`. It reads what the entry is with `incus file pull --archive` into a missing Node folder ([How the entry is read](#how-the-entry-is-read)), and a link's target from one `--archive` copy, which keeps the link as a link, in a private Node folder that is removed again. A link with the target answers 0. A missing entry, whose parent must read as a folder, or a link with another target is made with `incus file create --type=symlink --force <name><path> <target>`, then read back the same way, and answers 1.
+**Inside a container.** `file.read` `filesystem` with `at` and `hostname.ensure` with `at` first read the instance with `incus query /1.0/instances/<name>`. Anything but `type: container` fails before a pid is read, because a virtual machine's state names the Node's QEMU process. The init's pid comes from `/1.0/instances/<name>/state`, as [`http.probe`](#httpprobes-options) reads it.
 
-A file or a folder in its place fails `file.ensure_failed` and nothing changes: unlike the Node's form, an empty folder is not removed. The link takes no owner: Incus creates it as root inside the instance, and only its target converges. A target is any non-empty text without a line break or NUL, relative or absolute, never resolved by the executor. Its limit is `incus file`'s: one call per read or change, each under the 300 s bound of the other `incus file` calls.
+The pid's mount namespace, and for `hostname.ensure` its UTS namespace too, must differ from the executor's own (`/proc/<pid>/ns/<kind>` against `/proc/self/ns/<kind>`). A shared one fails before any change. The pid is read again at the end, and a pid that changed fails.
 
-**`file.read` `filesystem: true`** (feature `file.read_filesystem`): `{"path", "filesystem": true}`, alone, with an optional `at`, and with no `content` or `seal_to`. It answers `{"state": "present", "filesystem"}`, where `filesystem` is the type that `fstatfs` reports for the path itself, opened `O_PATH | O_NOFOLLOW`: `tmpfs`, `ext4`, `btrfs`, `xfs`, `zfs`, `overlayfs`, `fuse`, `proc`, `sysfs`, `cgroup2`, `devtmpfs` or `ramfs`, else the magic number in hex. A missing path answers `absent`.
+**Path bounds.** The path of a link with `at`, of `filesystem` and of `seal_to` is absolute in its one spelling, each component at most 255 bytes and at most 4096 bytes in all. Anything else fails `host.input_invalid` before any I/O.
 
-With `at`, `incus query` reads the instance's init pid from `/1.0/instances/<name>/state`, as [`http.probe`](#httpprobes-options) does for its namespace; the path resolves under `/proc/<pid>/root` with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, so every link stays inside the instance's root, and the mounts are the instance's own.
+**`file.ensure` `state: "link"` with `at`** (feature `file.ensure_at_link`): `{"state": "link", "at", "path", "target"}`. The path must lie in one of these folders, and no component may be `.git` or `hooks`:
 
-The state is read again after the read: an instance that does not run, or an init that changed, fails `file.read_failed`. Nothing runs inside the instance. `instance.create`'s `club_key` step reads `/run` and the key folder this way and refuses anything but `tmpfs` (`instance.nested_club_key_not_tmpfs`, the Gateway's code).
+- a `.wants` or `.requires` folder of `/etc/systemd/system`, one level deep;
+- `/etc/ssl/certs`;
+- a dot folder of a home: `/root/.<name>/…` or `/home/<user>/.<name>/…`.
 
-**`file.read` `seal_to`** (feature `file.read_sealed`): an X25519 public key in standard base64, checked as the Conn primitives check theirs (32 bytes, contributory), and only with `content`. The range is read as without it, on the Node or with `at` (a 1 MiB staged copy, ranges of up to 32 KiB), and answers `content: {"offset", "length", "sealed"}`, the bytes sealed to that key (a sealed box) in place of `base64`.
+These are the folders row 2 links into: agent instruction links in `.claude`, `.codex` and `.agents`, mail sockets in `sockets.target.wants`, and trust links.
 
-The clear bytes appear in no answer, receipt, journal or log: `file.read` is a read outside the journal, and a failure's detail names the path, never the content. The digest of the whole file stays in the answer as the guard of the write that follows. `seal_to` without `content`, `null`, or a key that is not a contributory X25519 key fails `host.input_invalid`. `instance.create`'s checkout reads the default's `.env` this way for the merge the Gateway makes.
+The target is 1 to 4095 bytes in the spelling the Incus client keeps. It has no leading `-`, NUL or line break, no empty or `.` component and no trailing `/`, and `..` only as the leading components of a relative target. Any other target fails `host.input_invalid` before any call.
 
-**`hostname.ensure` with `at`** (feature `hostname.ensure_at`): `{"hostname", "at"}`. The name rules are the Node's. `incus query` first reads the instance as running and its init's pid. `/etc/hostname` is read with `incus file pull --archive` and, where it differs, written whole with `incus file push`, keeping an existing file's owner and mode; a new one is `0:0 0644`. A link or a folder there refuses `hostname.state_ambiguous` before any change.
+For a new link as for a replaced one, the parent must first read as a folder, itself, with `incus file pull --archive` into a missing Node folder ([How the entry is read](#how-the-entry-is-read)). The link's target comes from one `--archive` copy, bounded to 4 KiB and one byte, and must still be a link. It is compared as bytes, so any other target, one that is not UTF-8 included, is replaced.
 
-The kernel name is read and, where it differs, set by a thread of its own that joins the init's UTS namespace with `setns` on `/proc/<pid>/ns/uts`, calls `sethostname` and ends, so the executor's other threads keep the Node's namespace.
+A link with the target answers 0. A missing entry or another target is made with `incus file create --type=symlink --force -- <name><path> <target>`, its operands after `--`, then read back the same way, and answers 1. A read-back that differs fails `file.ensure_failed`. A file or a folder in its place fails `file.ensure_failed` and nothing changes. The link takes no owner: Incus creates it as root inside the instance.
 
-Both are read back and the pid read again: a pid that changed, or an instance that stopped, fails `hostname.ensure_failed`; a read-back that differs fails `hostname.not_converged`. It answers the number of the two that changed. Nothing runs inside the instance.
+**`file.read` `filesystem: true`** (feature `file.read_filesystem`): `{"path", "filesystem": true}`, alone, with an optional `at`, and with no `content` or `seal_to`. It answers `{"state": "present", "filesystem"}`, where `filesystem` is the type that `fstatfs` reports for the path itself, opened `O_PATH | O_NOFOLLOW`. The names are `tmpfs`, `ext4`, `btrfs`, `xfs`, `zfs`, `overlayfs`, `fuse`, `proc`, `sysfs`, `cgroup2`, `devtmpfs` or `ramfs`, else the magic number in hex. A missing path answers `absent`.
+
+A final link answers `{"state": "present", "type": "symlink"}` and no file system, so a link is never taken for the folder it points to.
+
+With `at`, inside a container as above, the path resolves under `/proc/<pid>/root` with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`. Every link stays inside the instance's root, and the mounts are the instance's own. Nothing runs inside the instance. `instance.create`'s `club_key` step reads `/run` and the key folder this way and refuses anything but `tmpfs` (`instance.nested_club_key_not_tmpfs`, the Gateway's code).
+
+**`file.read` `seal_to`** (feature `file.read_sealed`): an X25519 public key in standard base64, checked as the Conn primitives check theirs (32 bytes, contributory), and only with `content`. It answers `content: {"offset", "length", "sealed"}`, the range's bytes sealed to that key (a sealed box) in place of `base64`. The digest of the whole file stays in the answer as the guard of the write that follows.
+
+On the Node the range is read as without the option. With `at`, after the entry reads as a file, one `incus file pull` without `--archive` copies it. It refuses a folder and copies nothing recursively, and it runs under `prlimit --fsize`, so the whole transfer stays under 1 MiB and one byte. That answer holds no `uid`, `gid` or `mode`.
+
+The clear bytes appear in no answer, receipt, journal or log. `file.read` is a read outside the journal. A failed sealed read answers its code with the fixed detail `the sealed read failed at <step>`, where the step is the guest read, the Node read or the seal, so no guest diagnostic reaches the log. `seal_to` without `content`, `null`, or a key that is not a contributory X25519 key fails `host.input_invalid`. `instance.create`'s checkout reads the default's `.env` this way.
+
+**`hostname.ensure` with `at`** (feature `hostname.ensure_at`): `{"hostname", "at"}`, inside a container as above. The name rules are the Node's. `/etc/hostname` is read with `incus file pull --archive`, bounded to 256 bytes and one byte. A link, a folder, any entry but a plain file, or a larger one refuses `hostname.state_ambiguous` before any change.
+
+Where it differs, the new content is pushed with `incus file push` to a new name in `/etc`, with the owner and mode the old file had (`0:0 0644` when new). It is then renamed over `/etc/hostname` with `renameat` in `/etc`, opened under `/proc/<pid>/root` with `RESOLVE_IN_ROOT` and `O_NOFOLLOW`. Only the named entry is replaced: another hard link of the old file, or what a link pointed to, is never written. A failed rename deletes the new file.
+
+The kernel name is read and, where it differs, set by a thread of its own that joins the init's UTS namespace with `setns` on `/proc/<pid>/ns/uts`, calls `sethostname` and ends. The executor's other threads keep the Node's namespace.
+
+Both are read back. The file's bytes, uid, gid and mode must all be the ones written, and the kernel name the one asked. A read-back that differs fails `hostname.not_converged`; a pid that changed, a failed push, rename or `sethostname` fails `hostname.ensure_failed`. It answers the number of the two that changed.
 
 **`systemd.unit.ensure` with `at`** (feature `systemd.unit.ensure_at`): only with `strict`; `at` without it fails `host.input_invalid`. `incus query` first reads the instance as running, else `unit.apply_failed`. Each strict call then runs as [A unit inside an instance](#a-unit-inside-an-instance) runs it, under `budget_ms`, and each read also asks `--property=NeedDaemonReload`.
 
-When the first read answers `yes`, `systemctl daemon-reload` runs once inside the instance and counts one change, and the read after it is taken as found. A reload that fails is `unit.apply_failed`. The rest is the strict form's: enable and start, disable and stop, a final stop, and the read-back.
+Each read must answer `NeedDaemonReload` as `yes` or `no`; a missing or other value fails the read's code. When the first read answers `yes`, `systemctl daemon-reload` runs once inside the instance and counts one change, and the read after it is taken as found. A reload that fails is `unit.apply_failed`. The final read must answer `no`, else `unit.state_mismatch`. The rest is the strict form's.
 
-**`systemd.unit.restart` with a nested `at`** (feature `systemd.unit.restart_at_nested`): `at: {"instance": {"project", "name"}, "socket_root", "socket"}` names an instance of an inner Incus, such as the one a nested-fleet copy runs. `socket` is resolved under the Node folder `socket_root` with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, as [`incus.socket_root`](#the-incus-family) resolves it; both are absolute and come from the Gateway.
+**`systemd.unit.restart` with a nested `at`** (feature `systemd.unit.restart_at_nested`): `at: {"instance": {"project", "name"}, "socket_root", "socket"}` names an instance of an inner Incus, such as the one a nested-fleet copy runs. The project and name follow the rules of [Inside an instance](#inside-an-instance). `socket_root` and `socket` are absolute in their one spelling, with no `.` or `..` component and the same bounds as above.
 
-The inner Incus first reads the instance (`GET /1.0/instances/<name>?project=<project>`): one that is not there or not `Running` fails `unit.restart_failed` before any call inside.
+`socket_root` is opened once, `O_PATH | O_DIRECTORY | O_NOFOLLOW`, and that descriptor serves the status, the restart and every read-back. `socket` resolves under it with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` and `O_NOFOLLOW`, and must be a socket. A root that is a link, such as Incus's own `/var/lib/incus/containers/<name>`, fails `unit.restart_failed`; the Gateway sends the path below it.
 
-Each `systemctl` call of the restart then runs through that Incus's exec API, `POST /1.0/instances/<name>/exec` with `/usr/bin/env -i /usr/bin/timeout <limit> /usr/bin/systemctl <fixed verb> -- <unit>`, an empty environment, no standard input, no terminal and recorded output. The executor waits for the operation within what is left of the budget. It then reads the recorded output and deletes it.
+The inner Incus first reads the instance (`GET /1.0/instances/<name>?project=<project>`, the project percent-encoded in every request): one that is not there or not `Running` fails `unit.restart_failed` before any call inside.
 
-The answers, codes and limits are those of the restart with `at`; it is at most once per order, and takes no `parity`.
+Each `systemctl` call then runs through that Incus's exec API, `POST /1.0/instances/<name>/exec` with `/usr/bin/env -i /usr/bin/timeout <limit> /usr/bin/systemctl <fixed verb> -- <unit>`. It runs with an empty environment, no standard input, no terminal and recorded output. The executor waits for the operation within what is left of the budget.
 
-`instance.create`'s `club_key` step restarts the nested Gateway's serve unit this way, and the Gateway maps any failure to `changed_serve_pending`, as main does.
+Incus names the records `exec_<operation id>.stdout` and `.stderr`. The executor reads only these two, and only when the operation's answer names exactly them. It then deletes both, whatever else failed, and a deletion Incus does not confirm fails the call.
+
+The answers, codes and limits are those of the restart with `at`; it is at most once per order, and takes no `parity`. `instance.create`'s `club_key` step restarts the nested Gateway's serve unit this way, and the Gateway maps any failure to `changed_serve_pending`, as main does.
 
 They meet the [five conditions](#what-a-primitive-may-be). Each acts on one resource: one link, one path's file system, one file's range, one machine's host name, or one unit. Every name and path comes in the order; the Rust code holds only `/etc/hostname`, part of every Linux host, and the fixed `incus`, `env`, `timeout` and `systemctl` paths.
 
 A read only reads; a change is desired state with a read-back; a restart or a signal is once per order. The input is typed with `deny_unknown_fields`, and no order carries a command or an argument list.
 
-Real check, 2026-11-30, on a nested fleet with Incus 7.0.2: every option ran with the production `System` against its guests, and its commands and answers were recorded. `/run` read `tmpfs`. An existing link with the same target answered 0. A changed unit file read `NeedDaemonReload=yes` and was reloaded. The inner Incus kept no recorded exec output.
+Real check, 2026-11-30, on a nested fleet with Incus 7.0.2: every option ran with the production `System` against its guests, and its commands and answers were recorded. `/run` read `tmpfs`, and a link in `/run` answered `symlink`. A link whose target was the byte `0xff` was replaced. A hard link of `/etc/hostname` kept the old name and inode. A changed unit file read `NeedDaemonReload=yes` and was reloaded. The inner Incus kept no recorded exec output.
 
 #### One line of a file
 
