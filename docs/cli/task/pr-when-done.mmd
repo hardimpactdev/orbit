@@ -72,7 +72,7 @@ sequenceDiagram
     SW--xGW: Run failed<br/>error_code, failed step
     %%> When:
     %%> - a step failed, such as `tasks.publish_secret_content` or `tasks.push_failed`; any failure but a lock timeout
-    %%> - an admission refusal, such as `tasks.copy_publish_held` or `tasks.commit_not_checked`, starts no run and ends here too
+    %%> - an admission refusal, such as `tasks.commit_not_checked` or `tasks.pr_text_missing`, starts no run and ends here too
     %%> - a stopped task copy refuses at admission with `tasks.instance_not_running` and is stored too
     %%> - only `operation.target_busy`, `tasks.copy_turn_unended` and `tasks.not_done` are no refusal: the next tick reads the group again and stores nothing
     %%> - a fault that is no refusal is stored as `tasks.publish_failed`; a refusal is never stored over a publish admitted in between

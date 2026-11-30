@@ -34,7 +34,6 @@ sequenceDiagram
   %%> Requirements:
   %%> - your Node has an access grant to the Gateway
   %%> - group 42 is an open external group with its own task copy whose container runs (`tasks.instance_not_running`) and has a start commit; a group without a task copy gets `tasks.no_workspace`: task VM workspaces are removed
-  %%> - a task copy's Project is released for publishing: a nested-fleet Project, such as the Orbit Project, or listed in the Gateway's `ORBIT_TASKS_COPY_PUBLISH_PROJECTS`; otherwise HTTP 409 `tasks.copy_publish_held`, and the checked commit stays in the copy
   %%> - a task copy has no earlier turn that may still run (`tasks.copy_turn_unended`)
   %%> - a task copy's last completion did not fail (`tasks.copy_completion_failed`, with its Operation, failed step, error code and the retry `orbit instance:complete ID`), and the copy is `active` (`tasks.copy_not_ready`)
   %%> - check 17 passed for group 42, and required hosted CI passed on its commit, else `tasks.commit_not_checked`

@@ -49,8 +49,6 @@ final class TaskDoneFixture
         ]));
         $node->forceFill(['instance_bridge' => '10.'.(253 - $n).'.0.0/24'])->saveQuietly();
         $project = Project::query()->create(['name' => 'Trial'.$suffix, 'slug' => 'trial'.$suffix, 'repository_url' => 'https://github.com/example/trial'.$suffix.'.git', 'default_branch' => 'main', 'root' => 'public']);
-        $listed = config('orbit.tasks.copy_publish_projects');
-        config(['orbit.tasks.copy_publish_projects' => [...($n === 0 || ! is_array($listed) ? [] : $listed), $project->id]]);
         $group = Task::query()->create(['project_id' => $project->id, 'title' => 'Add the export', 'brief' => 'Export the board as CSV.', 'status' => TaskGroupStatus::Running]);
         $instance = Instance::query()->create(['project_id' => $project->id, 'node_id' => $node->id, 'name' => 'task-'.$group->id, 'checkout_path' => '/var/lib/incus/rootfs/srv/workspace',
             'status' => InstanceState::Active, 'branch' => 'task-'.$group->id, 'task_workspace_owner_id' => $group->id, 'starting_commit' => str_repeat('a', 40)]);

@@ -41,8 +41,8 @@ it('reports each publication state of a task copy from its records', function (C
     'waiting for release' => [fn (TaskDoneFixture $w) => null, 'waiting_for_release', null, true],
     'waiting for the pull request text' => [fn (TaskDoneFixture $w) => $w->check->update(['pr_text_operation_id' => null]) && false, 'waiting_for_pr_text', null, true],
     'working' => [fn (TaskDoneFixture $w) => $w->turn->update(['result' => ['state' => 'asking_for_input', 'ended' => true]]) && false, 'working', null, false],
-    'refused at admission' => [fn (TaskDoneFixture $w) => $w->group->update(['publish_refusal' => ['code' => 'tasks.copy_publish_held', 'check_id' => $w->check->id, 'at' => now()->toIso8601String()]]) && false,
-        'refused', 'tasks.copy_publish_held', true],
+    'refused at admission' => [fn (TaskDoneFixture $w) => $w->group->update(['publish_refusal' => ['code' => 'tasks.instance_not_running', 'check_id' => $w->check->id, 'at' => now()->toIso8601String()]]) && false,
+        'refused', 'tasks.instance_not_running', true],
     'refused run' => [fn (TaskDoneFixture $w) => publicationPublish($w, OperationStatus::Failed, 'tasks.publish_secret_content'), 'refused', 'tasks.publish_secret_content', true],
     'publishing' => [fn (TaskDoneFixture $w) => publicationPublish($w, OperationStatus::Running), 'publishing', null, true],
     'published' => [function (TaskDoneFixture $w): Operation {

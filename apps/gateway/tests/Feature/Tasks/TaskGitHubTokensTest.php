@@ -386,7 +386,8 @@ it('fails with the publish code when the App is not installed on the repository'
     [$operation] = pushOperation('tasks.publish');
 
     expect(fn () => app(TaskGitHubTokens::class)->issue($operation, SwampNodeFixture::Id, TOKEN_RUN, 'publish'))
-        ->toThrow(fn (ResourceOperationException $exception) => expect($exception->getMessage())->toContain('cannot publish'));
+        ->toThrow(fn (ResourceOperationException $exception) => expect($exception->errorCode)->toBe('tasks.publish_failed')
+            ->and($exception->status)->toBe(503)->and($exception->getMessage())->toContain('cannot publish'));
 });
 
 // A publish step can run long after admission, a provision can wait for capacity before it clones, and an installation token lives one hour.

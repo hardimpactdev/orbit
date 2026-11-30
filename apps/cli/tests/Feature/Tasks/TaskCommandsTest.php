@@ -1146,11 +1146,11 @@ describe('the pull request mode of a task group', function (): void {
     it('shows the mode, its source and the publication of a task copy group', function (): void {
         $reply = json_decode(gateway_fixture('tasks/task-show/default')['body'], true, flags: JSON_THROW_ON_ERROR);
         $reply['data'] = [...$reply['data'], 'pr_mode' => 'review_before_pr', 'pr_mode_source' => 'project', 'publication' => ['mode' => 'review_before_pr',
-            'mode_source' => 'project', 'state' => 'refused', 'check_id' => 17, 'commit' => str_repeat('b', 40), 'operation_id' => null, 'error_code' => 'tasks.copy_publish_held']];
+            'mode_source' => 'project', 'state' => 'refused', 'check_id' => 17, 'commit' => str_repeat('b', 40), 'operation_id' => null, 'error_code' => 'tasks.instance_not_running']];
         MockClient::global([ShowTaskRequest::class => MockResponse::make($reply)]);
 
         expect(Artisan::call('task:show', ['task' => '1']))->toBe(0);
-        expect(Artisan::output())->toContain('Pull request mode')->toContain('review_before_pr (project)')->toContain('refused: tasks.copy_publish_held');
+        expect(Artisan::output())->toContain('Pull request mode')->toContain('review_before_pr (project)')->toContain('refused: tasks.instance_not_running');
     });
 
     it('shows the issue and the reviewer\'s pull request title, and keeps them in JSON', function (): void {

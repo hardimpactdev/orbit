@@ -138,24 +138,6 @@ it('ignores a group whose work is not done', function (): void {
     expect(whenDoneTick())->toBe([])->and(whenDonePublishes($world->group))->toBe(0);
 });
 
-it('keeps a refused admission on the group with its code, keeps the copy, and does not try the same check again', function (): void {
-    $world = TaskDoneFixture::make();
-    $world->group->update(['pr_mode' => TaskPrMode::PrWhenDone]);
-    config(['orbit.tasks.copy_publish_projects' => []]);
-
-    $first = whenDoneTick();
-    $second = whenDoneTick();
-
-    $group = $world->group->refresh();
-    expect($first[0]['result'])->toBe('skipped')->and($first[0]['code'])->toBe('tasks.copy_publish_held')
-        ->and($group->publish_refusal)->toMatchArray(['code' => 'tasks.copy_publish_held', 'check_id' => $world->check->id])
-        ->and($second[0])->toMatchArray(['result' => 'skipped', 'code' => 'tasks.copy_publish_held'])
-        ->and(whenDonePublishes($group))->toBe(0)
-        ->and($group->status)->toBe(TaskGroupStatus::Running)
-        ->and($group->taskable_id)->toBe($world->instance->id)
-        ->and(Instance::query()->find($world->instance->id)?->task_workspace_owner_id)->toBe($group->id);
-});
-
 it('refuses the tick\'s publish of the done check it read with tasks.not_done once a todo subtask was added', function (): void {
     $world = TaskDoneFixture::make();
     $world->group->update(['pr_mode' => TaskPrMode::PrWhenDone]);
@@ -172,7 +154,7 @@ it('refuses the tick\'s publish of the done check it read with tasks.not_done on
 
 it('tries again for a new done check and clears the refusal once a publish is admitted', function (): void {
     $world = TaskDoneFixture::make();
-    $world->group->update(['pr_mode' => TaskPrMode::PrWhenDone, 'publish_refusal' => ['code' => 'tasks.copy_publish_held', 'check_id' => $world->check->id - 1, 'at' => now()->toIso8601String()]]);
+    $world->group->update(['pr_mode' => TaskPrMode::PrWhenDone, 'publish_refusal' => ['code' => 'tasks.instance_not_running', 'check_id' => $world->check->id - 1, 'at' => now()->toIso8601String()]]);
 
     expect(whenDoneTick()[0]['result'])->toBe('admitted')->and($world->group->refresh()->publish_refusal)->toBeNull();
 });
@@ -197,7 +179,7 @@ it('prints one JSON object per tick and does nothing while the extension is off'
 
 it('releases a waiting group\'s done check without --check, with the same title and body and a ready pull request', function (): void {
     $world = TaskDoneFixture::make(TaskPrMode::ReviewBeforePr);
-    $world->group->update(['publish_refusal' => ['code' => 'tasks.copy_publish_held', 'check_id' => $world->check->id, 'at' => now()->toIso8601String()]]);
+    $world->group->update(['publish_refusal' => ['code' => 'tasks.instance_not_running', 'check_id' => $world->check->id, 'at' => now()->toIso8601String()]]);
 
     $operation = app(StartTaskPublishAction::class)->execute($world->group->refresh(), new StartTaskPublishData, 'person', null);
 
@@ -303,7 +285,7 @@ it('only pushes a named check that is not the done check of a group that has its
     expect($operation->input['check'])->toBe($newer->id)->and($operation->input['pull_request'])->toBeNull();
 });
 
-it('stores a stopped copy as a refusal the group shows, and does not try that check again', function (): void {
+it('stores a stopped copy as a refusal the group shows, keeps the copy, and does not try that check again', function (): void {
     $world = TaskDoneFixture::make();
     $world->group->update(['pr_mode' => TaskPrMode::PrWhenDone]);
     InstanceRuntime::query()->where('instance_id', $world->instance->id)->update(['power_state' => 'stopped']);
@@ -317,7 +299,10 @@ it('stores a stopped copy as a refusal the group shows, and does not try that ch
         ->and(TaskPublicationData::fromModel($group)?->state)->toBe('refused')
         ->and(TaskPublicationData::fromModel($group)?->errorCode)->toBe('tasks.instance_not_running')
         ->and($second[0])->toMatchArray(['result' => 'skipped', 'code' => 'tasks.instance_not_running'])
-        ->and(whenDonePublishes($group))->toBe(0);
+        ->and(whenDonePublishes($group))->toBe(0)
+        ->and($group->status)->toBe(TaskGroupStatus::Running)
+        ->and($group->taskable_id)->toBe($world->instance->id)
+        ->and(Instance::query()->find($world->instance->id)?->task_workspace_owner_id)->toBe($group->id);
 });
 
 it('shows a cancelled publish of the done check, or one that failed on anything but a lock timeout, as refused, whoever started it, and the tick does not start it again', function (string $caller, OperationStatus $status, ?string $code, string $shown): void {
@@ -506,11 +491,11 @@ it('does not store a refusal over a publish that was admitted in between', funct
             Operation::query()->create(['kind' => OperationKinds::TasksPublish, 'target_type' => OperationKinds::TaskGroupTarget, 'target_id' => $groupId, 'node_id' => null,
                 'input' => ['check' => 1], 'status' => OperationStatus::Queued, 'triggered_by' => 'person', 'sequence' => 1, 'attempts' => 1]);
 
-            throw new ResourceOperationException('tasks.copy_publish_held', 'Held.', 409);
+            throw new ResourceOperationException('tasks.instance_not_running', 'Stopped.', 409);
         }
     });
 
-    expect(whenDoneTick()[0])->toMatchArray(['result' => 'skipped', 'code' => 'tasks.copy_publish_held'])
+    expect(whenDoneTick()[0])->toMatchArray(['result' => 'skipped', 'code' => 'tasks.instance_not_running'])
         ->and($world->group->refresh()->publish_refusal)->toBeNull();
 });
 

@@ -148,10 +148,6 @@ return [
         // An upper bound on the nested-fleet task copies (docs/cli/task/start.mmd) one Node holds at once, counted at each task start. The
         // Node's real isolated ID ranges decide first (docs/reference/development-containers.md#isolated-id-ranges). Set in the Gateway's .env.
         'copies_max' => max(0, (int) env('ORBIT_TASKS_COPIES_MAX', 1)),
-        // The Projects, besides nested-fleet trial Projects, whose task copies may publish (docs/reference/tasks.md#task-copy): a JSON list
-        // of positive integer Project ids. An operator adds a Project once the publish guard for .env content is live. Malformed JSON or a
-        // JSON object stays as decoded and refuses every Project but a nested-fleet one.
-        'copy_publish_projects' => json_decode((string) (env('ORBIT_TASKS_COPY_PUBLISH_PROJECTS') ?: '[]')),
         // The mode of a task copy's group when neither the group nor its Project sets one: review_before_pr or pr_when_done
         // (docs/reference/tasks.md#task-group-modes). TaskPrMode::gateway() refuses any other value.
         'pr_mode' => (string) (env('ORBIT_TASKS_PR_MODE') ?: 'review_before_pr'),
