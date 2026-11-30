@@ -26,7 +26,6 @@ use App\Domain\Instances\InstanceHostIntent;
 use App\Domain\Instances\InstanceImage;
 use App\Domain\Instances\InstanceLifecycleContributions;
 use App\Domain\Instances\InstanceMachineName;
-use App\Domain\Instances\InstanceNotes;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Nodes\RoleName;
