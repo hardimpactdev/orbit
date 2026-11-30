@@ -7,7 +7,10 @@ cases:
   - id: signed-and-swamp-clone-lifecycle
     batch: fresh-fleet
     covers: ["path:admitted", "path:default-unavailable", "path:force-required", "path:removal-failed", "path:succeeded"]
-    summary: Create ready disposable clones, remove them through both engines, and recover a dropped signed receipt without repeating deletion or releasing the fence early.
+    summary: >-
+      Remove a plain dev clone with its ufw rules beside a live sibling on the engine (catalogue primitives only), recover a dropped
+      receipt of its held discard without repeating it or releasing the fence, stop at a held inner volume keeping what main kept,
+      remove a clone whose create really failed, and remove one on Swamp, the production path; each records its POST-to-202 time.
     exclusive: true
     fails_on_base: true
     timeout: 600
@@ -21,6 +24,9 @@ cases:
       - clone_destroy: {name: interrupted, via: engine, sibling: sibling, fault: receipt}
       - clone_create: {name: retry, via: engine}
       - clone_destroy: {name: retry, via: engine, sibling: sibling, fault: held-volume}
+      # A destroy after a create that really failed: the copy found no seed snapshot, and the Instance stayed for its removal.
+      - clone_create_failed: {name: broken}
+      - clone_destroy: {name: broken, via: engine, sibling: sibling, fault: failed-create}
       - clone_create: {name: fallback, via: swamp}
       - clone_destroy: {name: fallback, via: swamp, sibling: sibling}
     expect:
@@ -84,6 +90,28 @@ cases:
       - clone_create: {name: quiet, via: engine}
       - clone_create: {name: worked, via: engine}
       - clone_work: {name: worked, quiet: quiet}
+    expect:
+      - clone_cleanup: {}
+  - id: work-read-composed
+    batch: fresh-fleet
+    covers: ["path:admitted"]
+    summary: >-
+      Read one disposable clone's unsaved work through Conn's GET .../work by the composed read (catalogue reads only) and by the
+      predating instance.work_read, switched by the Node's report: clean, behind main, with local work (commit, stash, tracked
+      edit, untracked file), with names that are not UTF-8, and without a baseline: a default that moved on, whose held step lists
+      the default's commits past the copy in one page beside 1,200 lost commits, in five orders and no page of lost commits, and 4,990 lost commits with nothing inherited, read in three
+      orders and no page; the reader's own duration within 4,000 ms. Both answer alike and never unknown, the bus shows only catalogue reads for the composed
+      read, and a sibling clone reads clean in one order, the same, before and after every state, within 2,000 ms of the reader's
+      own time.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    setup:
+      - clone_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+    act:
+      - clone_create: {name: sibling, via: engine}
+      - clone_create: {name: composed, via: engine}
+      - clone_work_compose: {name: composed, sibling: sibling}
     expect:
       - clone_cleanup: {}
 uncovered:

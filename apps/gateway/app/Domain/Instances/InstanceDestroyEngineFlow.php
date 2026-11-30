@@ -7,6 +7,7 @@ namespace App\Domain\Instances;
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
+use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Hibernation\RuntimeHibernation;
@@ -20,6 +21,7 @@ use App\Domain\Routes\RouteWithdrawalSteps;
 use App\Models\Operation;
 use App\Models\Route;
 use App\Support\ValidatedData;
+use Closure;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\DB;
 use LogicException;
@@ -44,23 +46,83 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
     public const bool ReceiptBound = true;
 
     /** The actions this kind no longer sends, with the code a step bound to one ends with (`Engine::retire`). */
-    public const array RetiredActions = [self::LegacyDns => 'route.withdrawal_failed', self::LegacyWithdraw => 'route.withdrawal_failed'];
+    public const array RetiredActions = [self::LegacyDns => 'route.withdrawal_failed', self::LegacyWithdraw => 'route.withdrawal_failed',
+        self::LegacyRemove => self::Incomplete];
+
+    /** A retired step the old release published keeps its fence until its own receipt or its drain (`Engine::retire`). */
+    public const bool DrainsRetired = true;
 
     /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
     public const array FencedSuccess = [
+        // A retired step that was published before its release settles on its own receipt (`DrainsRetired`).
         'instance.destroy' => 'done',
+        'dns.publish_records' => 'applied',
+        'route.withdraw_site' => 'applied',
         // The Incus reads (ADR 0271 N3) answer the instance or `absent`, and a pool's volumes, as output.
         'incus.instance.read' => 'output',
         'incus.volume.list' => 'output',
+        // The Incus writes, the ufw rule and the file removals answer their changes; the rule list its rules.
+        'incus.instance.ensure' => 'applied',
+        'incus.device.ensure' => 'applied',
+        'incus.volume.ensure' => 'applied',
+        'incus.acl.ensure' => 'applied',
+        'ufw.ensure_rule' => 'applied',
+        'ufw.rule.list' => 'output',
+        'file.ensure' => 'applied',
     ];
 
     public const string Kind = 'instance.destroy';
 
-    private const string Remove = 'remove';
+    private const string Read = 'read';
+
+    private const string Check = 'check';
+
+    private const string Stop = 'stop';
+
+    private const string Delete = 'delete';
+
+    private const string Volumes = 'volumes';
+
+    private const string Rules = 'rules';
+
+    private const string Plan = 'plan';
+
+    private const string Guard = 'guard';
+
+    private const string Build = 'build';
+
+    private const string RulePlan = 'ruleplan';
+
+    /** main's one step, on the deleted `instance.destroy` action, which only an Operation bound before this release names. */
+    private const string LegacyStep = 'remove';
+
+    private const string Inner = 'inner';
+
+    private const string Relist = 'relist';
+
+    private const string Verify = 'verify';
+
+    private const string Discard = 'discard';
+
+    /** The action name of the removal's Gateway checks, which never reach a Node. */
+    private const string GatewayCheck = 'instance.destroy_check';
+
+    /** The code of every refusal of the removal's own checks, as main's `instance.destroy` answered them. */
+    public const string Incomplete = 'instance.removal_incomplete';
+
+    /** Slots for the lists known only at run time: the container's own custom-volume disks, the spares and builder, the rules. */
+    private const int DiskSlots = 4;
+
+    private const int SpareSlots = 4;
+
+    private const int RuleSlots = 16;
+
+    /** main's one step, on the predating action, which an Operation bound before this release still names (`RetiredActions`). */
+    public const string LegacyRemove = 'instance.destroy';
 
     private const string Release = 'release';
 
-    /** The actions main bound a clone's Route steps to, which an Operation bound before this release still names (Engine::RetiredActions). */
+    /** The actions main bound a clone's Route steps to, which an Operation bound before this release still names (`RetiredActions`). */
     public const string LegacyDns = 'dns.publish_records';
 
     public const string LegacyWithdraw = 'route.withdraw_site';
@@ -70,11 +132,11 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
     public function steps(Operation $operation): array
     {
         $container = self::container($operation);
-        $remove = static fn (array $after): StepSpec => new StepSpec(self::Remove, ValidatedData::integer($operation->node_id), self::Kind,
-            (string) ValidatedData::integer($container['instance_id']), ValidatedData::stringList($after), budgetMs: 600_000, resendMs: 15_000);
+        $node = ValidatedData::integer($operation->node_id);
+        $removal = self::removal($node, (string) ValidatedData::integer($container['instance_id']), isset($container['inner_volume']));
         $withdrawal = self::withdrawal($operation);
         if ($withdrawal === null) {
-            return [$remove([])];
+            return $removal([]);
         }
         // route.destroy's production gate, at admission and at the bind (both build the steps): a serving Node without an active
         // app-dev role, or a DNS Node without an active vpn role, sends the whole removal to Swamp before any write.
@@ -83,27 +145,145 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
         $done = array_map(static fn (StepSpec $step): string => $step->name, array_filter($steps, static fn (StepSpec $step): bool => str_starts_with($step->name, 'sibling-')
             || str_starts_with($step->name, 'dns-')));
         $steps[] = new StepSpec(self::Release, 0, 'route.release', 'gateway', array_values($done), budgetMs: 30_000);
-        $steps[] = $remove([self::Release]);
 
-        return $steps;
+        return [...$steps, ...$removal([self::Release])];
+    }
+
+    /**
+     * The container's removal, main's `instance.destroy` as catalogue primitives in its order, one step after another, so a failure
+     * leaves in place what main's left: read and check the container, stop it (also a frozen one), refuse a protected one as its
+     * delete did, detach its own custom volumes, delete it; delete the inner volume with its snapshots, its builder and its spares;
+     * the ACL; read the container's volume back; list and delete its ufw rules; discard both engines' freeze state; remove its Node
+     * files. The spare and rule lists are known only at run time, so their deletions are bounded slots that `needed` skips; a list
+     * longer than its slots fails `plan` or `ruleplan` before any of them.
+     *
+     * @return Closure(list<string>): list<StepSpec>
+     */
+    private static function removal(int $node, string $id, bool $inner): Closure
+    {
+        return static function (array $after) use ($node, $id, $inner): array {
+            $chain = [];
+            $last = $after;
+            $on = static function (string $name, string $action, array $features = [], ?string $target = null) use ($node, &$last, &$chain): void {
+                $chain[] = new StepSpec($name, $node, $action, $target ?? (string) $node, array_values($last), budgetMs: 600_000, resendMs: 15_000,
+                    features: array_values($features));
+                $last = [$name];
+            };
+            $gateway = static function (string $name) use (&$last, &$chain): void {
+                $chain[] = new StepSpec($name, 0, self::GatewayCheck, 'gateway', array_values($last), budgetMs: 30_000);
+                $last = [$name];
+            };
+            $volume = ['incus.volume.ensure_fenced', 'incus.volume.absent_snapshots'];
+            $on(self::Read, 'incus.instance.read', ['incus.instance.read_expanded']);
+            $gateway(self::Check);
+            $on(self::Stop, 'incus.instance.ensure', ['incus.instance.stop_frozen']);
+            $gateway(self::Guard);
+            foreach (range(0, self::DiskSlots - 1) as $i) {
+                $on("detach-{$i}", 'incus.device.ensure', ['incus.device.ensure_fenced']);
+            }
+            $on(self::Delete, 'incus.instance.ensure');
+            if ($inner) {
+                $on(self::Volumes, 'incus.volume.list');
+                $gateway(self::Plan);
+                $on(self::Inner, 'incus.volume.ensure', $volume);
+                $on(self::Build, 'incus.volume.ensure', $volume);
+                foreach (range(0, self::SpareSlots - 1) as $i) {
+                    $on("spare-{$i}", 'incus.volume.ensure', $volume);
+                }
+            }
+            $on('acl', 'incus.acl.ensure', ['incus.acl.ensure_fenced']);
+            $on(self::Relist, 'incus.volume.list');
+            $gateway(self::Verify);
+            $on(self::Rules, 'ufw.rule.list');
+            $gateway(self::RulePlan);
+            foreach (range(0, self::RuleSlots - 1) as $i) {
+                $on("rule-{$i}", 'ufw.ensure_rule', ['ufw.ensure_rule_tuple', 'ufw.ensure_rule_fenced']);
+            }
+            $on(self::Discard, 'discard', ['discard.fenced', 'discard.legacy'], $id);
+            foreach (array_keys(self::files($id)) as $file) {
+                $on($file, 'file.ensure');
+            }
+
+            return $chain;
+        };
+    }
+
+    /**
+     * The Node files main removes, in its order: the mail activation folder, the mirror and its seed staging, the task base scratch,
+     * the hibernation files, and last the executor's emptied freeze-state folder, which `discard` keeps.
+     *
+     * @return array<string, string>
+     */
+    private static function files(string $id): array
+    {
+        $key = RuntimeHibernation::key((int) $id);
+
+        return ['file-mail' => "/var/lib/orbit/instance-mail/instance-{$id}", 'file-mirror' => "/var/lib/orbit/instance-repositories/{$id}.git",
+            'file-seeding' => "/var/lib/orbit/instance-repositories/{$id}.git.seeding", 'file-base' => "/var/tmp/orbit-task-base-{$id}",
+            'file-asleep' => RuntimeHibernation::asleepPath($key), 'file-cold' => RuntimeHibernation::coldPath($key),
+            'file-log' => RuntimeHibernation::accessLogPath($key), 'file-awake' => RuntimeHibernation::awakePath($key),
+            'file-power' => "/var/lib/orbit/executor/power/{$id}"];
     }
 
     public function input(Operation $operation, string $step, EngineRun $run): array
     {
-        if ($step === self::Remove) {
-            return Arr::only(self::container($operation), ['project', 'name', 'pool', 'acl', 'inner_volume']);
-        }
+        $container = self::container($operation);
+        $project = ValidatedData::string($container['project']);
+        $name = ValidatedData::string($container['name']);
+        $pool = ValidatedData::string($container['pool']);
+        $inner = isset($container['inner_volume']) ? ValidatedData::string($container['inner_volume']) : null;
+        [$kind, $slot] = explode('-', $step, 2) + [1 => ''];
+        $volume = static fn (string $volume): array => ['project' => $project, 'pool' => $pool, 'name' => $volume, 'state' => 'absent',
+            'timeout_ms' => 300_000, 'with_snapshots' => true];
+        $list = static fn (string $prefix): array => ['project' => $project, 'pool' => $pool, 'timeout_ms' => 30_000, 'name_prefix' => $prefix];
+        $files = self::files((string) $operation->target_id);
 
-        return RouteWithdrawalSteps::input(self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal."), $step, $run);
+        return match (true) {
+            // main's one step, which only an Operation bound before this release names: its order is never signed again.
+            $step === self::LegacyStep => Arr::only($container, ['project', 'name', 'pool', 'acl', 'inner_volume']),
+            $step === self::Read => ['project' => $project, 'name' => $name, 'timeout_seconds' => 30, 'expanded' => true],
+            $step === self::Stop => ['project' => $project, 'name' => $name, 'state' => 'stopped', 'force' => true, 'timeout_seconds' => 300],
+            // Forced, as main's `incus delete --force`: a container that started again after the stop still goes.
+            $step === self::Delete => ['project' => $project, 'name' => $name, 'state' => 'absent', 'force' => true, 'timeout_seconds' => 300],
+            $kind === 'detach' => ['project' => $project, 'instance' => $name, 'device' => self::disks($run)[(int) $slot]['key'], 'state' => 'absent', 'timeout_ms' => 60_000],
+            // Only this Instance's own volumes: the spares by their prefix, the container's volume by its name.
+            $step === self::Volumes => $list('spare-'.$inner.'-'),
+            $step === self::Relist => $list($name),
+            $step === self::Rules => ['comment_prefix' => ValidatedData::string($container['firewall_prefix'])],
+            $step === 'acl' => ['project' => 'default', 'name' => ValidatedData::string($container['acl']), 'state' => 'absent', 'timeout_ms' => 60_000],
+            $step === self::Inner => $volume((string) $inner),
+            $step === self::Build => $volume('build-'.$inner),
+            $kind === 'spare' => $volume(self::spares($operation, $run)[(int) $slot]),
+            $kind === 'rule' => [...self::rules($run)[(int) $slot], 'ensure' => 'absent'],
+            $step === self::Discard => ['legacy' => true],
+            isset($files[$step]) => ['state' => 'absent', 'path' => $files[$step], 'recursive' => true],
+            default => RouteWithdrawalSteps::input(self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal."), $step, $run),
+        };
     }
 
     public function needed(Operation $operation, string $step, EngineRun $run): bool
     {
-        return in_array($step, [self::Remove, self::Release], true) || RouteWithdrawalSteps::needed(self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal."), $step, $run);
+        [$kind, $slot] = explode('-', $step, 2) + [1 => ''];
+        $read = static fn (): array => self::read($run);
+
+        return match (true) {
+            // Main stops only a container that is there and not Stopped; an ephemeral one goes with the forced delete, as its stop would.
+            $step === self::Stop => $read()['state'] === 'present' && $read()['status'] !== 'Stopped' && $read()['ephemeral'] !== true,
+            $kind === 'detach' => $read()['state'] === 'present' && count(self::disks($run)) > (int) $slot,
+            $step === self::Delete => $read()['state'] === 'present',
+            $kind === 'spare' => count(self::spares($operation, $run)) > (int) $slot,
+            $kind === 'rule' => count(self::rules($run)) > (int) $slot,
+            str_starts_with($step, 'file-') || in_array($step, [self::Read, self::Volumes, self::Rules, self::Relist, self::Discard, self::Inner, self::Build, 'acl',
+                self::Release, self::LegacyStep], true) => true,
+            default => RouteWithdrawalSteps::needed(self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal."), $step, $run),
+        };
     }
 
     public function local(Operation $operation, string $step, EngineRun $run): string
     {
+        if (in_array($step, [self::Check, self::Guard, self::Plan, self::Verify, self::RulePlan], true)) {
+            return self::check($operation, $step, $run);
+        }
         [$kind] = explode('-', $step, 2);
         $withdrawal = self::withdrawal($operation) ?? throw new LogicException("Step [{$step}] has no Route withdrawal.");
 
@@ -112,6 +292,143 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
             self::Release => self::release($operation),
             default => RouteWithdrawalSteps::local($withdrawal, $step, $run),
         };
+    }
+
+    /**
+     * Whether a failed removal failed at the container's stop, so its public step is `Stop the container`: the `stop` step, the
+     * forced delete of a running ephemeral container that `stop` left to it (its stop is the delete's first act), or main's `remove`
+     * that failed its stop.
+     */
+    public static function failedStopping(EngineRun $run): bool
+    {
+        $step = $run->failed();
+        if ($step === null) {
+            return false;
+        }
+        if ($step->name === self::Delete) {
+            try {
+                $read = self::read($run);
+            } catch (EngineStepRefusal) {
+                return false;
+            }
+
+            return $read['state'] === 'present' && $read['status'] !== 'Stopped' && $read['ephemeral'] === true;
+        }
+
+        return $step->name === self::Stop || ($step->name === self::LegacyStep && $step->error_code === 'instance.removal_stop_failed');
+    }
+
+    /**
+     * Main's refusals, each `instance.removal_incomplete`, at the point where main refused: `check` a container that is not one on
+     * the admitted pool, a custom volume a profile attaches (the primitive never edits a profile), and an answer that is not the
+     * typed read; `guard`, after the stop, a container whose own configuration protects it from deletion, as its delete refused;
+     * `plan` more spares than its slots; `verify` the container's volume still listed; `ruleplan` a rule the list cannot address
+     * (main deleted it by its text) or more rules than its slots. A list that is not the typed inventory refuses where it is read.
+     */
+    private static function check(Operation $operation, string $step, EngineRun $run): string
+    {
+        $refuse = static fn (string $why): never => throw new EngineStepRefusal(self::Incomplete, $why);
+        $container = self::container($operation);
+        $read = in_array($step, [self::Check, self::Guard], true) ? self::read($run) : null;
+
+        return match ($step) {
+            self::Check => match (true) {
+                $read === null || $read['state'] === 'absent' => 'absent',
+                $read['type'] !== 'container' || (array_values(array_filter($read['disks'], static fn (array $disk): bool => $disk['key'] === 'root'))[0]['pool'] ?? null) !== $container['pool'] => $refuse('the admitted name is not a container on the admitted pool'),
+                array_any($read['disks'], static fn (array $disk): bool => $disk['origin'] === 'profile' && $disk['pool'] !== null && $disk['source'] !== null)
+                    || count(self::disks($run)) > self::DiskSlots => $refuse('a custom volume the removal cannot detach is attached'),
+                default => 'checked',
+            },
+            // Incus reads a boolean key as true for `true`, `1`, `yes` or `on`, in any case.
+            self::Guard => $read !== null && $read['state'] === 'present'
+                && is_string($protection = $read['config']['security.protection.delete'] ?? null) && in_array(strtolower($protection), ['true', '1', 'yes', 'on'], true)
+                ? $refuse('the container is protected from deletion') : 'unprotected',
+            self::Plan => count(self::spares($operation, $run)) > self::SpareSlots ? $refuse('more owned spare volumes than the removal deletes') : 'planned',
+            self::Verify => array_any(self::inventory($run, self::Relist, 'volumes'), static fn (array $volume): bool => $volume['type'] === 'container'
+                && $volume['name'] === $container['name']) ? $refuse('an owned Incus resource still exists') : 'verified',
+            default => array_any(self::rules($run), static fn (array $rule): bool => ($rule['unaddressable'] ?? false) === true) || count(self::rules($run)) > self::RuleSlots
+                ? $refuse('an owned firewall rule cannot be deleted by its tuple') : 'planned',
+        };
+    }
+
+    /**
+     * The typed answer of `read`: `absent`, or `present` with its status, configuration, type, `ephemeral` and disks. Any other
+     * answer refuses, so no step is skipped or sent from a guess.
+     *
+     * @return array{state: string, status: string, config: array<string, mixed>, type: string, ephemeral: bool, disks: list<array<string, mixed>>}
+     */
+    private static function read(EngineRun $run): array
+    {
+        $answer = self::answer($run, self::Read);
+        if (($answer['state'] ?? null) === 'absent') {
+            return ['state' => 'absent', 'status' => '', 'config' => [], 'type' => '', 'ephemeral' => false, 'disks' => []];
+        }
+        $disks = $answer['disks'] ?? null;
+        if (($answer['state'] ?? null) !== 'present' || ! is_string($answer['status'] ?? null) || ! is_string($answer['type'] ?? null)
+            || ! is_bool($answer['ephemeral'] ?? null) || ! is_array($answer['config'] ?? null) || ! is_array($disks) || ! array_is_list($disks)
+            || ! array_all($disks, static fn (mixed $disk): bool => is_array($disk) && is_string($disk['key'] ?? null) && in_array($disk['origin'] ?? null, ['instance', 'profile'], true)
+                && array_key_exists('pool', $disk) && array_key_exists('source', $disk))) {
+            throw new EngineStepRefusal(self::Incomplete, 'the instance read is not the typed answer');
+        }
+
+        return ['state' => 'present', 'status' => $answer['status'], 'config' => ValidatedData::object($answer['config']), 'type' => $answer['type'],
+            'ephemeral' => $answer['ephemeral'], 'disks' => array_map(ValidatedData::object(...), $disks)];
+    }
+
+    /** @return array<string, mixed> */
+    private static function answer(EngineRun $run, string $step): array
+    {
+        $answer = json_decode($run->output($step) ?? '', true, 16);
+
+        return is_array($answer) && ! array_is_list($answer) ? ValidatedData::object($answer) : throw new EngineStepRefusal(self::Incomplete, "the {$step} answer is not a JSON object");
+    }
+
+    /**
+     * The container's own custom-volume disks, which its delete would otherwise refuse on.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private static function disks(EngineRun $run): array
+    {
+        return array_values(array_filter(self::read($run)['disks'], static fn (array $disk): bool => $disk['origin'] === 'instance'
+            && $disk['pool'] !== null && $disk['source'] !== null));
+    }
+
+    /**
+     * A list's typed inventory: the field must be there as a list of objects, each volume with its type and name. A missing or
+     * mistyped inventory refuses; it is never read as empty.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private static function inventory(EngineRun $run, string $step, string $field): array
+    {
+        $rows = self::answer($run, $step)[$field] ?? null;
+        $typed = is_array($rows) && array_is_list($rows) && array_all($rows, static fn (mixed $row): bool => is_array($row)
+            && ($field !== 'volumes' || (is_string($row['type'] ?? null) && is_string($row['name'] ?? null))));
+
+        return $typed ? array_map(ValidatedData::object(...), $rows) : throw new EngineStepRefusal(self::Incomplete, "the {$step} answer holds no typed {$field}");
+    }
+
+    /** @return list<array<string, mixed>> */
+    private static function rules(EngineRun $run): array
+    {
+        return self::inventory($run, self::Rules, 'rules');
+    }
+
+    /**
+     * The spares of the inner volume the prefix list holds, by main's pattern.
+     *
+     * @return list<string>
+     */
+    private static function spares(Operation $operation, EngineRun $run): array
+    {
+        $inner = self::container($operation)['inner_volume'] ?? null;
+        if (! is_string($inner)) {
+            return [];
+        }
+
+        return array_values(array_filter(array_map(static fn (array $volume): string => $volume['type'] === 'custom' ? ValidatedData::string($volume['name']) : '',
+            self::inventory($run, self::Volumes, 'volumes')), static fn (string $name): bool => preg_match('/\Aspare-'.preg_quote($inner, '/').'-(seed-)?[0-9a-f]+\z/', $name) === 1));
     }
 
     public function finish(Operation $operation, EngineRun $run): void

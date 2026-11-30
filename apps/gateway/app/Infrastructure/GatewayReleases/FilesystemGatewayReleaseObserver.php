@@ -133,7 +133,13 @@ final readonly class FilesystemGatewayReleaseObserver implements GatewayReleaseO
             throw $this->failed();
         }
 
-        return new GatewayReleaseInventory($ids[0], 'adopted', $superseded, $commits, [], $ids, $hostRetired, $parked, $verified);
+        // Only a completed engine handover writes the field; until then the host owns the consumer.
+        $engine = $record['engine'] ?? null;
+        if ($engine !== null && $engine !== 'container') {
+            throw $this->failed();
+        }
+
+        return new GatewayReleaseInventory($ids[0], 'adopted', $superseded, $commits, [], $ids, $hostRetired, $parked, $verified, $engine === 'container');
     }
 
     /** The release the current path links to, or null for an in-place checkout or a link to anything else. */

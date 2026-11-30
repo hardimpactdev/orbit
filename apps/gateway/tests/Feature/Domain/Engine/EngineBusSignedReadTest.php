@@ -66,7 +66,7 @@ it('gives up on a silent peer at the deadline, not at the client timeout', funct
 
     expect($line)->toBeNull()->and($took)->toBeGreaterThan(0.7)->toBeLessThan(1.0);
     $started = hrtime(true) / 1e9;
-    expect((new EngineBus)->actions(7, $started + 0.3))->toBe([])
+    expect((new EngineBus)->capabilities(7, $started + 0.3))->toBe(['actions' => [], 'features' => []])
         ->and(hrtime(true) / 1e9 - $started)->toBeLessThan(0.5);
 });
 

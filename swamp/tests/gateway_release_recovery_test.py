@@ -87,6 +87,8 @@ def stub(name, args):
             print('{"generations":[]}' if "gateway:release:cleanup" in command else (state / "receipt").read_text())
         else:
             return subprocess.call(command)
+    elif name == "sync":
+        event(f"sync quiet={(root / 'var/gateway-release-switch/quiet').exists()}")
     elif name == "orbit-gateway-environment":
         assert action == "refresh"
     elif name == "orbit-gateway-site":
@@ -142,19 +144,56 @@ def stub(name, args):
                   f" units={','.join(horizons.read_text().splitlines()) if horizons.exists() else '-'}")
             interrupt(f"before {machine} drain")
             print("KillMode=mixed\nSendSIGKILL=no")
+        elif action == "show" and "UnitFileState" in args and "--value" not in args:
+            if unit.startswith("orbit-gateway-engine") and (state / f"broken-query-{machine}").exists():
+                return 1
+            enabled = state / f"{machine}-{unit}.enabled"
+            # Only the engine can be missing: a release from before it moved has no engine unit.
+            found = not unit.startswith("orbit-gateway-engine") or active.exists() or enabled.exists() or \
+                (state / f"{machine}-{unit}.unit").exists()
+            # A unit file removed under a running process: systemd no longer finds the unit, the process still runs.
+            found = found and not (state / f"fragment-removed-{machine}").exists()
+            print(f"LoadState={'loaded' if found else 'not-found'}\nActiveState={'active' if active.exists() else 'inactive'}"
+                  f"\nUnitFileState={('enabled' if enabled.exists() else 'disabled') if found else ''}")
         elif action == "show" and "ActiveState" in args:
             interrupt(f"after {machine} drain")
             print("active" if active.exists() else "inactive")
         elif action == "is-active":
             return 0 if active.exists() else 3
+        elif action == "cat":
+            return 0 if active.exists() or (state / f"{machine}-{unit}.unit").exists() else 1
+        elif action == "show" and "LoadState" in args:
+            print("loaded" if active.exists() or (state / f"{machine}-{unit}.unit").exists() else "not-found")
+        elif action == "show" and "NRestarts" in args:
+            print("3" if (state / f"crashloop-{machine}").exists() else "0")
+        elif action == "show" and "MainPID" in args:
+            pid = state / f"{machine}-{unit}.pid"
+            if (state / f"crashloop-{machine}").exists():
+                # systemd restarts a crashing consumer: every look finds another process.
+                print(os.getpid() if active.exists() else "0")
+            else:
+                print(pid.read_text() if active.exists() and pid.exists() else "0")
         elif action in ("start", "enable") and (action == "start" or "--now" in args):
             if machine == candidate and unit == HORIZON and (state / "broken-horizon").exists():
                 return 1
+            if machine == candidate and (state / f"broken-start-{unit}").exists():
+                return 1
+            if unit == "orbit-gateway-engine.service" and machine == candidate and not (state / f"{machine}-{unit}.ready").exists():
+                # A notify unit's start fails when the consumer never reports ready.
+                return 1
             active.touch()
+            if action == "enable":
+                (state / f"{machine}-{unit}.enabled").touch()
             event(f"start {machine} {unit}")
         elif action in ("stop", "disable") and (action == "stop" or "--now" in args):
             active.unlink(missing_ok=True)
+            if action == "disable":
+                (state / f"{machine}-{unit}.enabled").unlink(missing_ok=True)
             event(f"stop {machine} {unit}")
+        elif action in ("enable", "disable"):
+            enabled = state / f"{machine}-{unit}.enabled"
+            enabled.touch() if action == "enable" else enabled.unlink(missing_ok=True)
+            event(f"systemctl {action} {unit}")
         else:
             event(f"systemctl {action} {unit}")
     elif name == "incus":
@@ -202,6 +241,8 @@ def stub(name, args):
                 if count:
                     busy.write_text(str(count - 1))
                 return 0
+            elif command[0] == "/bin/sh" and any("NRestarts" in arg for arg in command) and (state / "broken-probe").exists():
+                return 1
             elif command[0] in ("systemctl", "/bin/sh", "bash"):
                 return subprocess.call(command, env=env)
             if any(arg.endswith("/bin/gateway-horizon-ready") for arg in command):
@@ -219,6 +260,10 @@ def stub(name, args):
                 return int(result.read_text()) if result.exists() else 0
             if "gateway:release:cleanup" in command:
                 print('{"generations":[]}')
+            elif "-r" in command and any("GatewayBus" in arg for arg in command):
+                if (state / "broken-bus").exists():
+                    return 1
+                print("yes" if (state / "bus").exists() else "no")
             elif "-r" in command:
                 print("no" if (state / "unconfigured-queue").exists() else "yes")
         elif action == "config" and args[1] == "get":
@@ -336,7 +381,7 @@ class GatewayReleaseFixture(unittest.TestCase):
         self.env.pop("ORBIT_GATEWAY_RELEASE_LOCK_HELD", None)
         self.env.pop("ORBIT_RELEASE_BASE", None)
 
-        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install"):
+        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install", "sync"):
             self.make_stub(self.stubs / name)
         for name in ("orbit-gateway-site", "orbit-gateway-unit", "orbit-gateway-environment"):
             self.make_stub(self.libexec / name)

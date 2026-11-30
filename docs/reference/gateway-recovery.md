@@ -106,6 +106,12 @@ The switch journal records the new serving commit before Caddy switches upstream
 3. Stop the former live container with `boot.autostart=false` and promote the most recent verified former live to `old`.
 4. Once the new live passes its public check, delete extra stopped releases and clone a fresh `preparation` container via ZFS clone and `zfs promote`. Otherwise keep the extra release as `earlier` until rollback or `--recover`.
 
+With the machine bus configured, the engine consumer (`orbit-gateway-engine.service`) is one of the exclusive background units, with the agent view, the hibernator and the scheduler. They move together, stop-then-start, and each stop is confirmed: the unit must read inactive and not enabled. The engine's owner is the host until the inventory records `engine: "container"`, which only a completed handover writes; after that it is the former live. The switch refuses a candidate without the unit before traffic moves.
+
+The new live's consumer counts as ready once its notify start succeeded, which waits until it subscribed. Its process must then still run, unrestarted, from a checkout whose `REVISION` is the released commit. Otherwise retire stops it, restarts the owner and fails with the handover open. The open handover refuses builds and rollbacks: fix the cause and run `--recover`. Every path that marks a release verified, the public check and `--recover` included, also requires this consumer.
+
+A former live is kept as `old` only after its units were confirmed quiet; one that stopped before that, after a reboot, is deleted. The first handover from the host keeps no former release, verified or not, since none has the engine unit. If its public check failed, a corrective build of a descendant commit may follow without that check passing; it seeds preparation from the unverified live and verifies nothing.
+
 If Horizon fails to start on the selected container, Orbit keeps the outgoing workers and handover journal active so you can inspect the journal, repair the issue, and rerun `--recover`.
 
 ### Host environment and nested-fleet refresh
