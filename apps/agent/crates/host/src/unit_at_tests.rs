@@ -296,7 +296,7 @@ fn read_at_reads_the_state_first_then_runs_the_same_two_shows_as_root_inside_wit
         .calls
         .borrow()
         .iter()
-        .all(|(limit, _)| *limit == Duration::from_millis(20_000)));
+        .all(|(limit, _)| *limit == Duration::from_secs(20)));
     // `replay: "first"` reads the same.
     let guest = Guest::new();
     assert_eq!(
