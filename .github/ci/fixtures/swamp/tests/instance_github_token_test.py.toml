@@ -10,9 +10,11 @@ cases = [
   "test_refuses_when_agents_home_is_a_checkout_root_or_inside_one",
   "test_a_config_json_credential_set_after_orbits_token_stands_orbit_down_and_real_composer_uses_it",
   "test_a_user_credential_set_during_the_fetch_stands_orbit_down_before_the_write",
+  "test_a_linked_auth_json_with_a_user_credential_in_the_global_home_stands_orbit_down",
+  "test_a_linked_auth_json_alone_stands_orbit_down_and_writes_no_token",
 ]
 file = "swamp/tests/instance_github_token_test.py"
-cost = 10
+cost = 12
 # One case runs real Composer.
 php = true
 # A container's public GitHub read token refresher (docs/reference/development-containers.md#github-read-token).
@@ -30,3 +32,5 @@ inputs = [
 "test_refuses_when_agents_home_is_a_checkout_root_or_inside_one" = 1
 "test_a_config_json_credential_set_after_orbits_token_stands_orbit_down_and_real_composer_uses_it" = 1
 "test_a_user_credential_set_during_the_fetch_stands_orbit_down_before_the_write" = 1
+"test_a_linked_auth_json_with_a_user_credential_in_the_global_home_stands_orbit_down" = 1
+"test_a_linked_auth_json_alone_stands_orbit_down_and_writes_no_token" = 1
