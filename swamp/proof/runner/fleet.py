@@ -53,8 +53,9 @@ class FleetError(Exception):
 
 # The agent the nested Nodes run, executor included (docs/cli/proof/proof.mdx#the-agent-under-test). The nested Gateway gives its Nodes
 # the delivery that `apps/agent/delivery/manifest.json` of the checkout names (config `orbit.agent.delivery`). While the agent source is
-# the pinned commit that delivery is the pin; otherwise the run builds the agent source of the checkout once, keyed by its commit. Either
-# way its Linux artifacts sit in one cache folder a commit, and every batch's setup installs that one executor and verifies it runs.
+# the pinned commit that delivery is the pin; otherwise the run builds the agent source of the checkout once. Either way its Linux
+# artifacts sit in one cache folder for each delivery and commit (`pin/<commit>` or `build/<commit>`), and every batch's setup installs
+# that one executor and verifies it runs.
 AGENT_SOURCE = CHECKOUT / 'apps/agent'
 AGENT_PIN = CHECKOUT / 'apps/gateway/resources/agent/frozen-manifest.json'
 AGENT_DELIVERY = AGENT_SOURCE / 'delivery/manifest.json'
@@ -66,7 +67,7 @@ BUILD_SECONDS = 1500
 
 
 def delivery_cache():
-    """The deliveries, one folder a commit, in the home of the user that runs the runner: they outlive the checkout's resets."""
+    """The deliveries, one folder for each delivery and commit, in the home of the user that runs the runner: they outlive the checkout's resets."""
     return Path(outer_home()) / '.cache/orbit-proof/agent'
 
 
@@ -134,15 +135,18 @@ def build_delivery(commit, staged):
 
 def candidate_delivery(build=False):
     """`(manifest, folder, source)`: the delivery of the agent source commit, `source` `pin` when that commit is the pinned one, else
-    `build`. The source must be clean before anything else is read. Only `build` fills a missing cache folder (a download of the pin's
-    artifacts, or a build); a batch that finds none is an infrastructure failure that names the commit. A failed fill leaves no folder."""
+    `build`. The cache is keyed by both, so a local build never stands in for a pin of the same commit, nor a pin for a build, and
+    `source` names the folder the delivery came from. The source must be clean before anything else is read. Only `build` fills a missing
+    cache folder (a download of the pin's artifacts, or a build); a batch that finds none is an infrastructure failure that names the
+    commit. A failed fill leaves no folder."""
     commit = agent_source_commit()
     pin = json.loads(AGENT_PIN.read_bytes())
     source = 'pin' if commit == pin['commit'] else 'build'
-    folder = delivery_cache() / commit
+    folder = delivery_cache() / source / commit
     if not (folder / 'manifest.json').is_file():
         if not build:
-            raise FleetError(f'no delivery of the agent source {commit}: the proof run prepares it before its first batch')
+            raise FleetError(f'no {source} delivery of the agent source {commit}: the proof run prepares it before its first batch')
+        folder.parent.mkdir(parents=True, exist_ok=True)
         staged = folder.with_name(f'.{commit}-{os.getpid()}')
         shutil.rmtree(staged, ignore_errors=True)
         try:

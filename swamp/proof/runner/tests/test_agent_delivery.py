@@ -80,6 +80,10 @@ class Machine:
     def cache(self):
         return self.root / 'home/.cache/orbit-proof/agent'
 
+    def publish(self, pin):
+        """The checkout's pin moves, as a merge of a newly published pin does; the agent source commit does not."""
+        (self.root / 'checkout/apps/gateway/resources/agent/frozen-manifest.json').write_text(json.dumps(pin))
+
 
 class CandidateDeliveryTest(unittest.TestCase):
 
@@ -103,8 +107,9 @@ class CandidateDeliveryTest(unittest.TestCase):
             for commit in (PINNED, CHANGED):
                 with self.subTest(dirty=dirty, commit=commit):
                     machine = self.machine(commit, dirty=dirty)
-                    (machine.cache() / commit).mkdir(parents=True)
-                    (machine.cache() / commit / 'manifest.json').write_text(json.dumps(BUILT))
+                    for source in ('pin', 'build'):
+                        (machine.cache() / source / commit).mkdir(parents=True)
+                        (machine.cache() / source / commit / 'manifest.json').write_text(json.dumps(BUILT))
                     machine.root.joinpath('checkout/apps/gateway/resources/agent/frozen-manifest.json').unlink()   # never read
                     with self.assertRaises(fleet_module.FleetError) as caught:
                         fleet_module.candidate_delivery(build=True)
@@ -115,7 +120,7 @@ class CandidateDeliveryTest(unittest.TestCase):
     def test_the_pinned_agent_source_fetches_the_pin_once_and_builds_nothing(self):
         machine = self.machine(PINNED)
         manifest, folder, source = fleet_module.candidate_delivery(build=True)
-        self.assertEqual((manifest, folder, source), (PIN, machine.cache() / PINNED, 'pin'))
+        self.assertEqual((manifest, folder, source), (PIN, machine.cache() / 'pin' / PINNED, 'pin'))
         self.assertEqual((folder / 'orbit-executor-linux-x86_64').read_bytes(), EXECUTOR_BYTES)
         self.assertEqual(fleet_module.candidate_delivery(), (PIN, folder, 'pin'))
         self.assertEqual(machine.builds, 0)
@@ -125,13 +130,13 @@ class CandidateDeliveryTest(unittest.TestCase):
         machine = self.machine(PINNED, fetched={'orbit-agent-linux-x86_64': AGENT_BYTES, 'orbit-executor-linux-x86_64': b'tampered'})
         with self.assertRaises(fleet_module.FleetError):
             fleet_module.candidate_delivery(build=True)
-        self.assertEqual(list(machine.cache().iterdir()), [])
+        self.assertEqual(list((machine.cache() / 'pin').iterdir()), [])
 
     def test_a_changed_agent_source_is_built_once_and_then_read_from_the_cache_of_its_commit(self):
         machine = self.machine(CHANGED)
         manifest, folder, source = fleet_module.candidate_delivery(build=True)
         again = fleet_module.candidate_delivery(build=True)
-        self.assertEqual((manifest, folder, source), (BUILT, machine.cache() / CHANGED, 'build'))
+        self.assertEqual((manifest, folder, source), (BUILT, machine.cache() / 'build' / CHANGED, 'build'))
         self.assertEqual(again, (manifest, folder, source))
         self.assertEqual(machine.builds, 1)
         build = [call for call in machine.calls if call[0].endswith('scripts/build-delivery')][0]
@@ -142,7 +147,34 @@ class CandidateDeliveryTest(unittest.TestCase):
         with self.assertRaises(fleet_module.FleetError) as caught:
             fleet_module.candidate_delivery(build=True)
         self.assertIn('exit 101', str(caught.exception))
-        self.assertEqual(list(machine.cache().iterdir()), [])
+        self.assertEqual(list((machine.cache() / 'build').iterdir()), [])
+
+    def test_a_copy_that_built_the_source_runs_a_newly_published_pin_of_that_commit(self):
+        machine = self.machine(CHANGED)
+        manifest, _folder, source = fleet_module.candidate_delivery(build=True)
+        self.assertEqual((manifest, source), (BUILT, 'build'))
+        published = {**PIN, 'commit': CHANGED}
+        machine.publish(published)
+        manifest, folder, source = fleet_module.candidate_delivery(build=True)
+        self.assertEqual((manifest, source), (published, 'pin'))
+        self.assertEqual((folder / 'orbit-executor-linux-x86_64').read_bytes(), EXECUTOR_BYTES)
+        self.assertEqual(len([call for call in machine.calls if call[0] == 'curl']), 2)
+        self.assertEqual(machine.builds, 1)
+        self.assertEqual(folder, machine.cache() / 'pin' / CHANGED)
+
+    def test_a_copy_that_fetched_the_pin_reports_the_pin_and_never_its_artifacts_as_a_build(self):
+        machine = self.machine(PINNED)
+        manifest, _folder, source = fleet_module.candidate_delivery(build=True)
+        self.assertEqual((manifest, source), (PIN, 'pin'))
+        machine.publish({**PIN, 'commit': CHANGED})   # the pin moves on: the same source commit is now a build, never the fetched pin
+        manifest, _folder, source = fleet_module.candidate_delivery(build=True)
+        self.assertEqual((manifest, source, machine.builds), (BUILT, 'build', 1))
+        machine.publish(PIN)   # and back: the copy that also built the source runs the pin it fetched, and says so
+        manifest, folder, source = fleet_module.candidate_delivery()
+        self.assertEqual((manifest, source), (PIN, 'pin'))
+        self.assertEqual((folder / 'orbit-executor-linux-x86_64').read_bytes(), EXECUTOR_BYTES)
+        self.assertEqual(len([call for call in machine.calls if call[0] == 'curl']), 2)
+        self.assertEqual(folder, machine.cache() / 'pin' / PINNED)
 
     def test_a_batch_never_builds_and_names_the_missing_commit(self):
         machine = self.machine(CHANGED)

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Proof\ProofVerifyProjection;
+use App\Infrastructure\Swamp\NativeRunResult;
 use App\Models\Node;
 use App\Models\Operation;
 use App\Models\Project;
@@ -35,10 +36,14 @@ function verifyOperation(): Operation
         ]]);
 }
 
+/** The terminal event as SwampCommandStep reads it: the native result of the run, whose step stdout is cut at 4 KB, and the full `report` capture. */
 function verifyEnded(string $status, string $report = ''): array
 {
+    $steps = $report === '' ? [] : [['name' => 'report', 'status' => 'succeeded', 'outputs' => ['stdout' => $report]]];
+    $native = (new NativeRunResult)->fromRun(['status' => $status, 'jobs' => [['name' => 'report', 'steps' => $steps]]]);
+
     return ['run_id' => VERIFY_RUN_ID, 'status' => $status, 'started_at' => now()->subMinute()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
-        'result' => ['steps' => $report === '' ? [] : ['report' => ['status' => 'succeeded', 'stdout' => $report]], 'summary' => ['status' => $status, 'failed_steps' => []]]];
+        'result' => [...$native, ...($report === '' ? [] : ['report' => $report])]];
 }
 
 describe('the inputs of the run', function (): void {
@@ -136,4 +141,38 @@ it('keeps the run failure of a run whose cases never ran, with no executor', fun
     $projected = app(ProofVerifyProjection::class)->apply(verifyOperation(), verifyEnded('failed', VERIFY_UNRUN));
 
     expect($projected->error_code)->toBe('proof.run_failed')->and($projected->result['executor_error'])->toBe('absent');
+});
+
+describe('a report longer than the native step summary', function (): void {
+    it('keeps every case of a 4,701-byte single-batch report with 82 passing cases, and passes', function (): void {
+        $cases = array_map(static fn (int $index): string => sprintf('{"id": "case-%02d", "verdict": "passed", "secs": 9.5}', $index), range(1, 82));
+        $report = VERIFY_AGENT."\n".implode("\n", $cases);
+        $report .= str_repeat(' ', 4701 - strlen($report));
+        expect(strlen($report))->toBe(4701);
+
+        $ended = verifyEnded('succeeded', $report);
+        expect(strlen($ended['result']['steps']['report']['stdout']))->toBe(NativeRunResult::MaximumStdoutBytes);
+        $projected = app(ProofVerifyProjection::class)->apply(verifyOperation(), $ended);
+
+        expect($projected->status)->toBe(OperationStatus::Succeeded)->and($projected->error_code)->toBeNull()
+            ->and($projected->result['cases'])->toHaveCount(82)
+            ->and(array_unique(array_column($projected->result['cases'], 'verdict')))->toBe(['passed'])
+            ->and($projected->result['cases'][81]['case'])->toBe('case-82');
+    });
+
+    it('fails a two-batch report whose second batch names an unknown executor after byte 4,096 as proof.executor_unknown', function (): void {
+        $first = array_map(static fn (int $index): string => sprintf('{"id": "first-%02d", "verdict": "passed", "secs": 9.5}', $index), range(1, 80));
+        $report = VERIFY_AGENT."\n".implode("\n", $first)."\n".'{"id": "second", "verdict": "passed", "secs": 3}';
+        $unknown = '{"batch": "second-fleet", "agent": null}';
+        $report .= "\n".$unknown;
+        expect(strpos($report, $unknown))->toBeGreaterThan(NativeRunResult::MaximumStdoutBytes);
+
+        $projected = app(ProofVerifyProjection::class)->apply(verifyOperation(), verifyEnded('succeeded', $report));
+
+        expect($projected->status)->toBe(OperationStatus::Failed)
+            ->and($projected->error_code)->toBe(ProofVerifyProjection::ExecutorUnknown)
+            ->and($projected->result['executor'])->toBeNull()
+            ->and($projected->result['executor_error'])->toBe('unknown')
+            ->and($projected->result['cases'])->toHaveCount(81);
+    });
 });

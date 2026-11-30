@@ -421,7 +421,7 @@ def command_setup(args):
 
 
 def command_build(args):
-    """Prepare the delivery of the checkout's agent source once for the run: the pin's artifacts, or a build, each cached by the commit
+    """Prepare the delivery of the checkout's agent source once for the run: the pin's artifacts, or a build, each cached by delivery and commit
     (fleet.candidate_delivery). One JSON line that names the commit; exit 1 when it fails, which fails the run."""
     try:
         manifest, _folder, source = fleet_module.candidate_delivery(build=True)

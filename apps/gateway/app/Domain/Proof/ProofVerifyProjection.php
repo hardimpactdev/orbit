@@ -40,8 +40,9 @@ final readonly class ProofVerifyProjection implements DirectOperationProjection
             $input = ValidatedData::object($operation->input);
             $status = ValidatedData::string($data['status']);
 
-            $steps = $native['steps'] ?? null;
-            $report = is_array($steps) && is_array($steps['report'] ?? null) && is_string($steps['report']['stdout'] ?? null) ? $steps['report']['stdout'] : '';
+            // The full stdout of the `report` step, as the kind captures it: a step's stdout in the native summary is cut at
+            // NativeRunResult::MaximumStdoutBytes, and verdicts or an executor line past that cut would be lost.
+            $report = is_string($native['report'] ?? null) ? $native['report'] : '';
             $verdicts = ProofVerdicts::rows(ValidatedData::string($input['command']), ValidatedData::string($input['file']), $report);
             $executor = ProofVerdictLines::executor($report);
             if (in_array($status, ['succeeded', 'failed'], true)) {
