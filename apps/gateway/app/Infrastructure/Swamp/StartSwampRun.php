@@ -91,6 +91,8 @@ final readonly class StartSwampRun
                 // An engine-eligible copy sync never starts beside its copy's removal: it is refused, not sent to Swamp. A plan the
                 // engine does not cover took the unchanged Swamp path above.
                 TaskSyncEngineFlow::assertCopyFree($operation);
+                // A two-plan kind binds the plan routing checked, before the engine starts: nothing after admission switches it.
+                app(EngineKinds::class)->bindPlan($operation);
                 $runId = EngineRun::runIdOf($operation->id);
                 if (Engine::receiptBound($operation->kind)) {
                     $lock = Engine::fenceKey($operation);

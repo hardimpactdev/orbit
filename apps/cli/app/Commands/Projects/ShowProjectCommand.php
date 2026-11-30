@@ -71,6 +71,7 @@ final class ShowProjectCommand extends GatewayCommand
             'Reviewer agent' => $project->taskAgentLabel('reviewer') ?? 'Gateway default',
             ...($project->hasTaskPrMode ? ['Task pull request mode' => $project->taskPrMode ?? 'Gateway default'] : []),
             ...($project->containerServer === null ? [] : ['Container server' => $project->containerServer]),
+            ...($project->engineComposed === null ? [] : ['Engine composed' => $project->engineComposed === [] ? 'none' : implode(', ', $project->engineComposed)]),
             ...($project->agentInstructionsLabel() === null ? [] : ['Agent instructions' => $project->agentInstructionsLabel()]),
             'Task workspace routed' => $project->taskWorkspaceRouted,
             ...($project->defaultAutoDeploy === null ? [] : ['Default auto-deploy' => $project->defaultAutoDeploy]),

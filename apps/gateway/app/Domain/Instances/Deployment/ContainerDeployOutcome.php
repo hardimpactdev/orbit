@@ -98,6 +98,12 @@ final readonly class ContainerDeployOutcome
         $status = ValidatedData::nullableString($data['status'] ?? null);
         if ($status === 'succeeded') {
             $payload['commit'] = is_string($file['commit'] ?? null) ? $file['commit'] : null;
+            // The seed writer's word on the seed it took, `false` included (InstanceSeedFact): the retake records it as a create does.
+            foreach (['seed_manifest', 'app_account_converted'] as $fact) {
+                if (is_bool($file[$fact] ?? null)) {
+                    $payload[$fact] = $file[$fact];
+                }
+            }
             // The probe found the checkout already past the commit: the run kept it as it was and changed nothing, so `commit` is the
             // checkout's HEAD, which the probe read.
             if (($file['outcome'] ?? null) === self::AlreadyNewer && is_string($file['kept_commit'] ?? null) && is_string($file['target_commit'] ?? null)) {
