@@ -13,10 +13,6 @@ LEGACY = "orbit-process-7-schedule-work.service"
 
 
 class GatewayReleaseScheduler(GatewayReleaseFixture):
-    def setUp(self):
-        super().setUp()
-        self.env["GATEWAY_SCHEDULER_RUN_WAIT"] = "2"
-
     def scheduling(self, machine, unit=TIMER):
         (self.state / f"{machine}-{unit}").touch()
         (self.state / f"{machine}-{unit}.enabled").touch()
@@ -55,17 +51,21 @@ class GatewayReleaseScheduler(GatewayReleaseFixture):
         self.serving_former()
         self.scheduling(self.retained)
         (self.state / f"{self.retained}-{RUN}").touch()
-        (self.state / f"{self.retained}-{RUN}.remaining").write_text("2")
+        (self.state / f"{self.retained}-{RUN}.pid").write_text("4242")
+        (self.state / f"{self.retained}-{RUN}.ends").touch()
         self.assert_ok(self.release())
         self.assertEqual(self.scheduler_events(), [f"stop {self.retained} {TIMER}", f"run ends {self.retained}",
                                                    f"start {self.candidate} {TIMER}"])
+        self.assertIn(f"wait run {self.retained} --pid=4242", (self.state / "events").read_text().splitlines())
         self.assert_one_scheduler_in_live()
 
     def test_a_run_that_outlasts_the_bound_is_stopped_before_the_candidate_timer_starts(self):
         self.serving_former()
         self.scheduling(self.retained)
         (self.state / f"{self.retained}-{RUN}").touch()
+        (self.state / f"{self.retained}-{RUN}.pid").write_text("4242")
         self.assert_ok(self.release())
+        self.assertIn(f"wait run {self.retained} --pid=4242", (self.state / "events").read_text().splitlines())
         self.assertEqual(self.scheduler_events(), [f"stop {self.retained} {TIMER}", f"stop {self.retained} {RUN}",
                                                    f"start {self.candidate} {TIMER}"])
         self.assert_one_scheduler_in_live()

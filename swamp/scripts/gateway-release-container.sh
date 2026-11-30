@@ -409,18 +409,17 @@ stop_background() {
   done < "${2:-$journal/background}"
   if grep -qxF "${scheduler[0]}" "${2:-$journal/background}"; then stop_scheduler_run "$machine"; fi
 }
-# Once the timer stopped, no tick starts a run. A run that is still going ends with its minute: wait for it, bounded,
-# then stop it. Confirmed inactive like the other units; the run unit has no install section, so it is never enabled.
+# Once the timer stopped, no tick starts a run. A run that is still going ends with its minute: wait for its process,
+# bounded, then stop it. Confirmed inactive like the other units; the run unit has no install section, so it is never enabled.
 stop_scheduler_run() {
-  local machine=$1 run=${scheduler[1]} state deadline
-  deadline=$((SECONDS + ${GATEWAY_SCHEDULER_RUN_WAIT:-75}))
-  while :; do
-    state=$(run_on "$machine" systemctl show -p ActiveState --value -- "$run" </dev/null) ||
-      fail "cannot read $run on $machine; it may still run"
-    case $state in inactive|failed) return 0 ;; esac
-    (( SECONDS < deadline )) || break
-    sleep 1
-  done
+  local machine=$1 run=${scheduler[1]} state pid
+  pid=$(run_on "$machine" systemctl show -p MainPID --value -- "$run" </dev/null) || fail "cannot read $run on $machine; it may still run"
+  if [[ $pid =~ ^[1-9][0-9]*$ ]]; then
+    run_on "$machine" timeout 75 tail --pid="$pid" -f /dev/null </dev/null || :
+  fi
+  state=$(run_on "$machine" systemctl show -p ActiveState --value -- "$run" </dev/null) ||
+    fail "cannot read $run on $machine; it may still run"
+  case $state in inactive|failed) return 0 ;; esac
   run_on "$machine" systemctl stop -- "$run" </dev/null >&2 || fail "cannot stop $run on $machine"
   state=$(run_on "$machine" systemctl show -p ActiveState --value -- "$run" </dev/null) ||
     fail "cannot confirm that $run stopped on $machine"

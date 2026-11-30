@@ -134,16 +134,6 @@ def stub(name, args):
             print("{ path=/usr/bin/php8.5 ; argv[]=/usr/bin/php8.5 artisan schedule:work ; }" if "schedule-work" in unit else "")
         elif action == "show" and "WorkingDirectory" in args:
             print(root / "home/orbit/apps/gateway")
-        elif action == "show" and args[1:] == ["-p", "ActiveState", "--value", "--", unit] and unit.endswith("-scheduler.service"):
-            # A schedule:run that is still going ends after the given number of looks.
-            remaining = state / f"{machine}-{unit}.remaining"
-            if active.exists() and remaining.exists():
-                left = int(remaining.read_text()) - 1
-                remaining.write_text(str(left))
-                if left <= 0:
-                    active.unlink()
-                    event(f"run ends {machine}")
-            print("active" if active.exists() else "inactive")
         elif action == "list-units" and "--state=active,activating,deactivating" in args:
             prefix = f"{machine}-"
             for service in sorted(state.glob(f"{prefix}*horizon.service")):
@@ -262,6 +252,15 @@ def stub(name, args):
                 return 0
             elif command[0] == "/bin/sh" and any("NRestarts" in arg for arg in command) and (state / "broken-probe").exists():
                 return 1
+            elif command[0] == "timeout" and command[2] == "tail":
+                # Waiting for a schedule:run that is still going: one that ends within its minute ends here.
+                run = state / f"{machine}-orbit-gateway-scheduler.service"
+                event(f"wait run {machine} {command[3]}")
+                if (state / f"{machine}-orbit-gateway-scheduler.service.ends").exists():
+                    run.unlink(missing_ok=True)
+                    event(f"run ends {machine}")
+                    return 0
+                return 124
             elif command[0] in ("systemctl", "/bin/sh", "bash"):
                 return subprocess.call(command, env=env)
             if any(arg.endswith("/bin/gateway-horizon-ready") for arg in command):
