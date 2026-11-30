@@ -96,10 +96,10 @@ final class OperationBudgetTable
         // The fixed work of the shard and of each of its batches and the measured case times, x 1.5, captured at admission
         // (ProofBatchPlan::budget). Basis of the fixed parts: shards of proof 14337 took 996 to 1,909 s for 3 to 8 batches.
         'proof.command' => 'run_budget_seconds',
-        // No run yet. Basis: the cases of firewall:allow on the author's own VM, with no provision and no destruction: 14 cases x 120 s,
-        // the restores before the first batch, between batches and after the last (about 16 s each), and a re-mint with its readiness check and
-        // the new `base` (about 150 s); about 1,900 s x 1.5, rounded up to five minutes. Replace with the 14-day p95 after the first success.
-        'proof.verify' => 3000,
+        // Each batch has its own deadline from its start, its reset included (`budget_seconds` in swamp/proof/batches.yaml), which bounds its
+        // runner step. The run must hold every batch of the command with the most: instance:destroy's fresh-fleet (4,200 s) and
+        // real-copy-shapes (3,000 s), plus the plan and the report; rounded up to five minutes. Its two batches took 51 minutes in one run.
+        'proof.verify' => 7500,
         // Five 900 s phases, roles up to 1,800 s, and 400 s for setup and results, plus the captured Tools phase.
         'node.converge' => 'run_budget_seconds',
         // The migrate path declares 4,830 s, including the 150 s pre-cutover Node preparation phase.

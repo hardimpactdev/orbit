@@ -630,12 +630,14 @@
   },
   "proof-fleet-verify": {
    "Check the main verdicts": "read-only",
+   "budgets": "read-only",
    "Name replay cases": "read-only",
    "Read runner capabilities": "read-only",
    "Read the nested checkout": "read-only",
    "Read the runner plan": "read-only",
    "Select replay cases": "read-only",
    "plan": "unreviewed",
+   "runner seconds": "read-only",
    "report": "read-only"
   },
   "proof-fleet-verify-batch": {

@@ -44,5 +44,36 @@ class DestroyCasesTest(unittest.TestCase):
         self.assertEqual([step.args['name'] for step in spec.case_steps(case) if step.name == 'clone_create'], ['sibling', 'ruled'])
 
 
+    def test_the_real_copy_shapes_run_as_their_own_batch(self):
+        cases = {case.id: case for case in spec.load(PROOF / 'instance' / 'destroy.cases.yaml', PROOF / 'batches.yaml').cases}
+        steps = lambda case_id: [(step.name, step.args) for step in spec.case_steps(cases[case_id])]  # noqa: E731
+        shaped = ['work-read-real-copy-shapes', 'legacy-rule-refused-before-stop', 'database-owning-clone', 'route-owners-shaped-as-real-copies']
+
+        # The shapes are their own batch; fresh-fleet keeps the cases it had, none of them shaped.
+        self.assertEqual([case_id for case_id, case in cases.items() if case.batch == 'real-copy-shapes'], shaped)
+        self.assertFalse([case_id for case_id, case in cases.items() if case.batch == 'fresh-fleet'
+                          and any(name in ('clone_shape', 'clone_database') or args.get('fault') == 'legacy-rule' for name, args in steps(case_id))])
+
+        shapes = steps('work-read-real-copy-shapes')
+        self.assertIn(('clone_shape', {'name': 'owned', 'shape': 'foreign-git'}), shapes)
+        self.assertIn(('clone_shape', {'name': 'hooked', 'shape': 'hooks'}), shapes)
+        self.assertIn(('clone_work_shapes', {'names': ['owned', 'hooked']}), shapes)
+        self.assertEqual([args for name, args in shapes if name == 'clone_conn_destroy'],
+                         [{'name': 'owned', 'sibling': 'sibling', 'reader': 'composed'}, {'name': 'hooked', 'sibling': 'sibling'}])
+
+        self.assertEqual([(args['name'], args.get('fault')) for name, args in steps('legacy-rule-refused-before-stop') if name == 'clone_destroy'],
+                         [('legacy', 'legacy-rule')])
+
+        owned = steps('database-owning-clone')
+        self.assertIn(('clone_database', {'name': 'owner'}), owned)
+        self.assertIn(('clone_destroy', {'name': 'owner', 'via': 'swamp', 'sibling': 'sibling'}), owned)
+
+        # The hooked Route owner's marker folder is read after its engine removal; the foreign-owned owner goes on Swamp.
+        route = [name for name, _args in steps('route-owners-shaped-as-real-copies')]
+        self.assertEqual(route[route.index('route_clone_destroy') + 1], 'clone_hooks_unrun')
+        self.assertIn(('clone_shape', {'name': 'owner', 'shape': 'hooks'}), steps('route-owners-shaped-as-real-copies'))
+        self.assertIn(('clone_shape', {'name': 'legacy', 'shape': 'foreign-git'}), steps('route-owners-shaped-as-real-copies'))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -54,6 +54,27 @@ class PlanLinesTest(unittest.TestCase):
         self.assertTrue(all(' ' not in case.id for case in spec.load(CASES, BATCHES).cases))
         self.assertTrue(all(len(line.split(' ', 2)) == 3 for line in lines))
 
+    def test_each_batch_runner_step_gets_what_its_own_deadline_leaves_after_the_reset_and_setup_bounds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            batches = yaml.safe_load(BATCHES.read_text())
+            batches['batches']['fresh-fleet']['budget_seconds'] = 2000
+            batches['batches']['dual-stack'].pop('budget_seconds', None)
+            path = Path(directory) / 'batches.yaml'
+            path.write_text(yaml.safe_dump(batches, sort_keys=False))
+            code, lines = call('plan', '--budgets', '--file', str(CASES), '--batches', str(path))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines, [f'fresh-fleet {2000 - spec.BATCH_START_SECONDS}', 'dual-stack 3600'])
+
+    def test_a_deadline_that_leaves_the_runner_step_nothing_is_refused(self):
+        for budget in (spec.BATCH_START_SECONDS, '4200', 4200.5):
+            with self.subTest(budget=budget), tempfile.TemporaryDirectory() as directory:
+                batches = yaml.safe_load(BATCHES.read_text())
+                batches['batches']['fresh-fleet']['budget_seconds'] = budget
+                path = Path(directory) / 'batches.yaml'
+                path.write_text(yaml.safe_dump(batches, sort_keys=False))
+                with self.assertRaisesRegex(spec.SpecError, 'budget_seconds must be a whole number'):
+                    spec.load(CASES, path)
+
     def test_the_default_plan_output_is_unchanged(self):
         _, lines = call('plan', '--file', str(CASES), '--batches', str(BATCHES))
         self.assertTrue(lines[0].startswith('firewall:allow  '))
