@@ -73,7 +73,7 @@ final readonly class CaddyfileGroups
                     $at = 'in site '.str_replace("\0", ' ', $piece['key']);
                 }
             }
-            self::conflict($node, 'still serves '.reset($kept).' '.$at.', which this Route did not write');
+            self::conflict($node, 'still serves a host of this Route outside the blocks it wrote', 'still serves '.reset($kept).' '.$at.', which this Route did not write');
         }
 
         return $composed;
@@ -196,8 +196,9 @@ final readonly class CaddyfileGroups
         return [trim($code), $bare];
     }
 
-    private static function conflict(int $node, string $why): never
+    /** `$why` is a fixed phrase; `$found` may name what the live file holds, and stays out of the recorded detail. */
+    private static function conflict(int $node, string $why, ?string $found = null): never
     {
-        throw new EngineStepRefusal('owned_revision_conflict', "The Caddyfile on Node {$node} {$why}.");
+        throw new EngineStepRefusal('owned_revision_conflict', "The Caddyfile on Node {$node} {$why}.", "The Caddyfile on Node {$node} ".($found ?? $why).'.');
     }
 }

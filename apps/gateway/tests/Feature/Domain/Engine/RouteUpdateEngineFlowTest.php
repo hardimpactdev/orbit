@@ -337,7 +337,10 @@ it('resumes a stored lasting Caddyfile only while the catalog still renders it f
 
     RouteUpdateEngineFlow::assertCurrent($resume($current));
     expect(fn () => RouteUpdateEngineFlow::assertCurrent($resume($current."sibling.orbit {\n}\n")))
-        ->toThrow(fn (EngineStepRefusal $exception) => expect($exception->errorCode)->toBe('route.publication_stale'));
+        ->toThrow(fn (EngineStepRefusal $exception) => expect($exception->errorCode)->toBe('route.publication_stale')
+            // The recorded detail is fixed: the forwarded exception's message stays out of it (Codex round 1).
+            ->and($exception->detail)->toBe('The recheck before any write refused the update (route.publication_stale).')
+            ->and($exception->getMessage())->toBe('A Route changed on this update\'s Nodes since its cutover; run the update again once it settles.'));
 });
 
 it('refuses a first attempt whose Node gained a sibling Route between admission and bind, from the real catalog', function (): void {

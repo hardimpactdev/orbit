@@ -523,7 +523,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             throw new LogicException('The fetch answered no mirror head.');
         }
 
-        return $output['commit'] ?? throw new EngineStepRefusal('tasks.default_branch_missing', 'the origin has no default branch', publicDetail: true);
+        return $output['commit'] ?? throw new EngineStepRefusal('tasks.default_branch_missing', 'the origin has no default branch');
     }
 
     /** @return array<string, mixed> */
@@ -542,9 +542,10 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         return is_array($answers) && array_is_list($answers) ? $answers : throw new LogicException("The read [{$step}] answered nothing.");
     }
 
-    private static function failed(string $detail): EngineStepRefusal
+    /** `$detail` is a fixed phrase; `$message` may name what the copy holds, and stays out of the recorded detail. */
+    private static function failed(string $detail, ?string $message = null): EngineStepRefusal
     {
-        return new EngineStepRefusal(self::Failed, $detail, publicDetail: true);
+        return new EngineStepRefusal(self::Failed, $detail, $message);
     }
 
     /**
@@ -563,7 +564,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         }
         $now = self::trimmed($kept['branch'] ?? null);
         if ($now !== $branch) {
-            throw self::failed("the workspace holds {$now}");
+            throw self::failed('the workspace holds another branch', "the workspace holds {$now}");
         }
         if (! self::commit($kept['head'] ?? null)) {
             throw self::failed('git rev-parse: HEAD names no commit');
@@ -613,7 +614,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             throw self::failed('git rev-parse: the remote ref is gone');
         }
         if ($answers[0] !== $head) {
-            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'the remote ref does not hold the head', publicDetail: true);
+            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'the remote ref does not hold the head');
         }
         if ($answers[1] === []) {
             throw self::failed('git cat-file: the copy lacks its start');
@@ -634,7 +635,7 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         $plan = self::plan($run);
         $move = $run->steps[self::Move] ?? null;
         if ($move !== null && $plan['changed'] && $move->output !== 'not needed' && (self::output($run, self::Move)['changes'] ?? null) === 0 && $move->sends <= 1) {
-            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'update-ref: another writer moved the remote ref', publicDetail: true);
+            throw new EngineStepRefusal('tasks.base_ref_mismatch', 'update-ref: another writer moved the remote ref');
         }
 
         return 'moved';
