@@ -593,7 +593,7 @@ ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) com
 5. Its `mnt` and `uts` namespaces must differ from the executor's own.
 6. Its `root`, opened through that same descriptor, is the root every path walks from.
 
-Incus names the payload cgroup `lxc.payload.<name>` in the `default` project and `lxc.payload.<project>_<name>` in any other. Anything that does not match fails before any action. The pid is read again at the end, and a pid that changed, or a process that ended, fails.
+Incus names the payload cgroup `lxc.payload.<name>` in the `default` project and `lxc.payload.<project>_<name>` in any other. Anything that does not match fails before any action. At the end the pid is read again, and the process is read through the `/proc/<pid>` descriptor opened at the verification. A pid that changed, a process that ended, or a process outside the payload cgroup fails. A process that ended answers nothing through that descriptor, even when its pid number now names another process.
 
 Every path inside walks from the root descriptor with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`. No link on the way is followed, inside the root or out of it, and no mount is crossed. `filesystem` alone crosses mounts, because the mount is what it reports. The entry itself is then read, linked or renamed through the descriptor of its parent:
 
@@ -664,7 +664,11 @@ Where the file differs, the new content is written as follows:
 
 Only the named entry is replaced. Another hard link of the old file, or what a link pointed to, is never written.
 
-The kernel name is read and, where it differs, set by a thread of its own that joins the init's UTS namespace with `setns` on `/proc/<pid>/ns/uts`, calls `sethostname` and ends. The executor's other threads keep the Node's namespace.
+The init's UTS namespace is opened once, at the verification, as `ns/uts` through the init's `/proc/<pid>` descriptor. It is never reopened by its pid number, so a pid that a Node process reuses cannot name the Node's namespace. A namespace with the device and inode of the executor's own `/proc/self/ns/uts` fails `hostname.ensure_failed`.
+
+Before each write, of the file or of the kernel name, the pid is read again and the pinned process must still be in the payload cgroup. The namespace must still differ from the executor's own. Otherwise the call fails `hostname.ensure_failed` before that write.
+
+The kernel name is read and, where it differs, set through that descriptor by a thread of its own. The thread checks again that the namespace is not the executor's own, joins it with `setns`, calls `sethostname` and ends. The executor's other threads keep the Node's namespace.
 
 Both are read back. The file's bytes, uid, gid and mode must all be the ones written, and the kernel name the one asked. The read-back opens the entry again without following it. A read-back that differs fails `hostname.not_converged`; a pid that changed, a failed write, rename or `sethostname` fails `hostname.ensure_failed`. It answers the number of the two that changed.
 

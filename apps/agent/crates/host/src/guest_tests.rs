@@ -13,6 +13,9 @@ use crate::{file_ensure, file_read, hostname_ensure, strings, Exit, System};
 
 const PID: u32 = 4242;
 
+/// What a test runs on one state query.
+type Hook = fn(&Box);
+
 struct Box {
     root: tempfile::TempDir,
     calls: RefCell<Vec<Vec<String>>>,
@@ -26,7 +29,11 @@ struct Box {
     /// The kernel name in the init's UTS namespace; `lost` drops a set.
     uts: RefCell<String>,
     lost: bool,
-    joined: RefCell<Vec<u32>>,
+    /// The inode of each UTS namespace descriptor the kernel name was read or set through.
+    joined: RefCell<Vec<u64>>,
+    /// The state queries so far, and what runs on the `n`th, before it answers.
+    states: std::cell::Cell<usize>,
+    hook: std::cell::Cell<Option<(usize, Hook)>>,
     policy: tempfile::NamedTempFile,
 }
 
@@ -43,6 +50,8 @@ impl Box {
             uts: RefCell::new("old".to_owned()),
             lost: false,
             joined: RefCell::default(),
+            states: std::cell::Cell::new(0),
+            hook: std::cell::Cell::new(None),
             policy: policy_file(POLICY),
         };
         for process in ["self", "4242", "5151"] {
@@ -95,13 +104,17 @@ impl System for Box {
         if argv != strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1/state?project=copies"]) {
             return Err(format!("unexpected {argv:?}"));
         }
+        self.states.set(self.states.get() + 1);
+        if let Some((_, hook)) = self.hook.get().filter(|(at, _)| *at == self.states.get()) {
+            hook(self);
+        }
         let mut pids = self.pids.borrow_mut();
         let pid = if pids.len() > 1 { pids.remove(0) } else { pids[0] };
         Ok(json!({"status": self.status, "pid": pid}).to_string())
     }
 
-    fn uts_hostname(&self, pid: u32, name: Option<&str>) -> Result<String, String> {
-        self.joined.borrow_mut().push(pid);
+    fn uts_hostname(&self, namespace: std::os::fd::BorrowedFd<'_>, name: Option<&str>) -> Result<String, String> {
+        self.joined.borrow_mut().push(rustix::fs::fstat(namespace).map_err(|error| error.to_string())?.st_ino);
         if let Some(name) = name.filter(|_| !self.lost) {
             name.clone_into(&mut self.uts.borrow_mut());
         }
@@ -378,7 +391,8 @@ fn hostname_at_writes_a_fresh_entry_renamed_over_etc_hostname_and_leaves_other_l
     assert_eq!(std::fs::metadata(&file).expect("meta").mode() & 0o7777, 0o640, "the mode is kept");
     assert_eq!(std::fs::read(made.guest("/srv/other-name")).expect("other"), b"old\n", "another hard link is never written");
     assert_eq!(*made.uts.borrow(), "copy-1");
-    assert!(made.joined.borrow().iter().all(|pid| *pid == PID));
+    let theirs = std::fs::metadata(made.path("/proc/4242/ns/uts")).expect("the init's namespace").ino();
+    assert!(made.joined.borrow().iter().all(|ino| *ino == theirs), "only through the init's pinned namespace");
     // Converged: nothing changes.
     assert_eq!(hostname(&made, "copy-1"), Ok(0));
     // A missing file is made with the owner of `/etc` and 0644; nothing is left under a temporary name.
@@ -428,6 +442,52 @@ fn hostname_at_refuses_an_etc_reached_through_a_link_and_fails_a_lost_kernel_nam
     assert_eq!(hostname(&changed, "copy-1"), Err("hostname.ensure_failed"));
 }
 
+/// Neither the file nor the kernel name changed: no write ran.
+fn unwritten(made: &Box) {
+    assert!(made.guest("/etc/hostname").symlink_metadata().is_err(), "/etc/hostname is not written");
+    assert_eq!(*made.uts.borrow(), "old", "the kernel name is not set");
+    // `ssl` and `systemd` are the folders `Box::new` makes for the link orders.
+    let left: Vec<_> = std::fs::read_dir(made.guest("/etc")).expect("etc").filter_map(Result::ok).map(|entry| entry.file_name()).filter(|name| name != "ssl" && name != "systemd").collect();
+    assert!(left.is_empty(), "nothing is staged: {left:?}");
+}
+
+/// The init's pid that changed between the verification and the first write, or a pinned process that left the payload
+/// cgroup, is refused before any write: the check runs before each write, through the pinned `/proc` folder.
+#[test]
+fn hostname_at_refuses_a_changed_pid_or_a_left_cgroup_before_any_write() {
+    // The first state query verifies the init; the second, before the first write, names another pid.
+    let changed = Box::new();
+    *changed.pids.borrow_mut() = vec![PID, 5151];
+    assert_eq!(hostname(&changed, "copy-1"), Err("hostname.ensure_failed"));
+    unwritten(&changed);
+    assert_eq!(changed.states.get(), 2, "refused at the check before the first write");
+    // The same pid, but the process the pinned folder names is no longer in the payload cgroup.
+    let moved = Box::new();
+    moved.hook.set(Some((2, |made: &Box| made.write("/proc/4242/cgroup", b"0::/system.slice/sshd.service\n"))));
+    assert_eq!(hostname(&moved, "copy-1"), Err("hostname.ensure_failed"));
+    unwritten(&moved);
+}
+
+/// A pinned UTS namespace that is the executor's own is refused before any `setns`: at the verification, before each write,
+/// and in the production thread itself.
+#[test]
+fn hostname_at_refuses_the_executor_s_own_uts_namespace_and_leaves_the_host_name() {
+    // The executor's namespace becomes the one the pinned descriptor names after the verification, before the first write.
+    let made = Box::new();
+    made.hook.set(Some((2, |made: &Box| {
+        std::fs::remove_file(made.path("/proc/self/ns/uts")).expect("rm");
+        std::fs::hard_link(made.path("/proc/4242/ns/uts"), made.path("/proc/self/ns/uts")).expect("the same namespace");
+    })));
+    assert_eq!(hostname(&made, "copy-1"), Err("hostname.ensure_failed"));
+    unwritten(&made);
+    // The production `setns` thread refuses the executor's own namespace before it joins it: the Node's name is unchanged.
+    let before = rustix::system::uname().nodename().to_owned();
+    let own = std::fs::File::open("/proc/self/ns/uts").expect("the executor's own namespace");
+    let refused = System::uts_hostname(&crate::NodeSystem::new("/nonexistent"), std::os::fd::AsFd::as_fd(&own), Some("renamed-node"));
+    assert_eq!(refused, Err("the UTS namespace is the executor's own".to_owned()));
+    assert_eq!(rustix::system::uname().nodename().to_owned(), before);
+}
+
 /// The staged entry is created exclusively: a name that is there, another hard link of a file or a link, fails and the file
 /// it names is never written.
 #[test]
@@ -447,16 +507,16 @@ fn a_staged_entry_never_reuses_a_name_that_is_there() {
 }
 
 /// Stops or runs `hook` at a step of a link order, in this test thread; the hook goes when the guard drops.
-struct Hook;
+struct LinkHook;
 
-impl Hook {
+impl LinkHook {
     fn set(hook: impl Fn(crate::file::LinkStep) -> bool + 'static) -> Self {
         crate::file::LINK_STEP.with(|step| *step.borrow_mut() = Some(std::boxed::Box::new(hook)));
         Self
     }
 }
 
-impl Drop for Hook {
+impl Drop for LinkHook {
     fn drop(&mut self) {
         crate::file::LINK_STEP.with(|step| *step.borrow_mut() = None);
     }
@@ -479,7 +539,7 @@ fn a_link_at_refuses_a_hard_link_substituted_at_the_staging_name_and_leaves_its_
     let before = std::fs::symlink_metadata(made.guest("/srv/victim")).expect("victim");
     let staging = made.guest(&format!("{certs}/.root-ca.pem.stage"));
     let victim = made.guest("/srv/victim");
-    let _hook = Hook::set(move |step| {
+    let _hook = LinkHook::set(move |step| {
         if step == crate::file::LinkStep::Staged {
             std::fs::remove_file(&staging).expect("the staged link");
             rustix::fs::linkat(rustix::fs::CWD, &victim, rustix::fs::CWD, &staging, rustix::fs::AtFlags::empty()).expect("a second name");
@@ -501,14 +561,14 @@ fn a_retry_of_an_interrupted_link_at_removes_the_staged_or_exchanged_link() {
     let wants = "/etc/systemd/system/sockets.target.wants";
     let path = format!("{wants}/mail.socket");
     {
-        let _hook = Hook::set(|step| step == crate::file::LinkStep::Staged);
+        let _hook = LinkHook::set(|step| step == crate::file::LinkStep::Staged);
         assert_eq!(ensure(&made, &link(&path, "/etc/systemd/system/mail.socket")), Err("file.ensure_failed"));
     }
     assert_eq!(names(&made, wants), [".mail.socket.stage"]);
     assert_eq!(ensure(&made, &link(&path, "/etc/systemd/system/mail.socket")), Ok(1));
     assert_eq!(names(&made, wants), ["mail.socket"]);
     {
-        let _hook = Hook::set(|step| step == crate::file::LinkStep::Exchanged);
+        let _hook = LinkHook::set(|step| step == crate::file::LinkStep::Exchanged);
         assert_eq!(ensure(&made, &link(&path, "../mail.socket")), Err("file.ensure_failed"));
     }
     assert_eq!(names(&made, wants), [".mail.socket.stage", "mail.socket"]);

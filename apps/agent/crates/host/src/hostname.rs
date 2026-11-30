@@ -106,8 +106,10 @@ pub(crate) fn valid(name: &str) -> bool {
 const HELD_BOUND: usize = 256;
 
 /// [`hostname_ensure`] inside a verified local container ([`At::guest`]): `/etc/hostname` through the descriptor of `/etc`,
-/// opened from the init's root with no link on the way and no mount crossed, and the kernel name in the init's UTS namespace;
-/// each changed only where it differs, both read back, and the init's pid read again after.
+/// opened from the init's root with no link on the way and no mount crossed, and the kernel name in the init's UTS namespace,
+/// whose descriptor is pinned at the verification through the init's `/proc` folder and never reopened by its pid; each
+/// changed only where it differs, both read back. Before each write the init's pid reads again unchanged, the pinned process
+/// is still in the payload cgroup, and the namespace is not the executor's own; the same checks run again after.
 ///
 /// The entry is read with [`crate::guest::read_plain`]: absent, or a regular file of at most 256 bytes; a link, folder,
 /// device or FIFO refuses `hostname.state_ambiguous` before any change. A changed file is written to a new entry in `/etc`,
@@ -124,7 +126,8 @@ fn inside(system: &impl System, at: &At, hostname: &str) -> Result<u32, Failure>
     let etc = guest.folder(folder).map_err(failed)?.ok_or_else(|| failed(format!("{folder} is missing")))?;
     let wanted = format!("{hostname}\n");
     let held = held_in(&etc, name)?;
-    let kernel = system.uts_hostname(guest.pid, None).map_err(failed)?;
+    // Every read and write of the kernel name goes through the namespace pinned at the verification, never the pid number.
+    let kernel = system.uts_hostname(guest.uts(), None).map_err(failed)?;
     let (uid, gid, mode) = if let Some(held) = &held {
         (held.uid, held.gid, held.mode)
     } else {
@@ -133,7 +136,13 @@ fn inside(system: &impl System, at: &At, hostname: &str) -> Result<u32, Failure>
     };
     let goal = Plain { bytes: wanted.clone().into_bytes(), uid, gid, mode };
     let mut changes = 0;
+    // Before each write: the init is still the verified one, in the payload cgroup, and its namespace is not the executor's.
+    let ready = || -> Result<(), Failure> {
+        at.still(system, &guest).map_err(failed)?;
+        crate::guest::foreign_uts(&guest.uts(), &system.path("/proc/self/ns/uts")).map_err(failed)
+    };
     if held.as_ref().map(|held| held.bytes.as_slice()) != Some(wanted.as_bytes()) {
+        ready()?;
         let temporary = crate::guest::temporary(name);
         crate::guest::stage(&etc, &temporary, wanted.as_bytes(), uid, gid, mode).map_err(failed)?;
         if let Err(error) = rustix::fs::renameat(&etc, temporary.as_str(), &etc, name) {
@@ -144,11 +153,12 @@ fn inside(system: &impl System, at: &At, hostname: &str) -> Result<u32, Failure>
         changes += 1;
     }
     if kernel != hostname {
-        system.uts_hostname(guest.pid, Some(hostname)).map_err(failed)?;
+        ready()?;
+        system.uts_hostname(guest.uts(), Some(hostname)).map_err(failed)?;
         changes += 1;
     }
     let file_back = held_in(&etc, name)?;
-    let kernel_back = system.uts_hostname(guest.pid, None).map_err(failed)?;
+    let kernel_back = system.uts_hostname(guest.uts(), None).map_err(failed)?;
     at.still(system, &guest).map_err(failed)?;
     if file_back.as_ref() != Some(&goal) || kernel_back != hostname {
         return Err(Failure::new("hostname.not_converged", "the host name read back differs"));
