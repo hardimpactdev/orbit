@@ -52,7 +52,7 @@ it('keeps the mode and the refusal off subtasks', function (string $column, mixe
         ->toThrow(TaskHierarchyException::class, "A subtask cannot set {$column}.");
 })->with([
     'pr_mode' => ['pr_mode', TaskPrMode::PrWhenDone],
-    'publish_refusal' => ['publish_refusal', ['code' => 'tasks.copy_publish_held', 'check_id' => 1, 'at' => '2026-11-14T00:00:00Z']],
+    'publish_refusal' => ['publish_refusal', ['code' => 'tasks.instance_not_running', 'check_id' => 1, 'at' => '2026-11-14T00:00:00Z']],
 ]);
 
 it('stores no mode on a new group or subtask, so both inherit', function (): void {

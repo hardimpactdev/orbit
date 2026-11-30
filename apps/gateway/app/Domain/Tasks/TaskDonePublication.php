@@ -26,6 +26,12 @@ final class TaskDonePublication
     /** A done group whose reviewer thread's newest turn sent no pull request text. */
     public const string TextMissingCode = 'tasks.pr_text_missing';
 
+    /**
+     * The code of the removed copy-publish hold. A refusal stored with it, by the old admission or by a former live Gateway during a release
+     * handover, is no refusal: the hold is gone, so the tick publishes the check and the publication shows no refusal.
+     */
+    private const string RetiredHoldCode = 'tasks.copy_publish_held';
+
     /** The limit of a pull request body that the publish request accepts. */
     public const int BodyLimit = 65536;
 
@@ -34,6 +40,17 @@ final class TaskDonePublication
 
     /** How many publishes of one done check may time out on a lock, the first and its retries, before the check shows as refused. */
     public const int LockTimeoutAttempts = 3;
+
+    /** The code of the refusal stored on the group for this check, or null when none counts. */
+    public static function refusal(Task $group, TaskCheck $check): ?string
+    {
+        $refusal = $group->publish_refusal;
+        if ($refusal === null || $refusal['check_id'] !== $check->id || $refusal['code'] === self::RetiredHoldCode) {
+            return null;
+        }
+
+        return $refusal['code'];
+    }
 
     /**
      * Every publish of the done check carries the reviewer's text: the first opens the pull request with it, a republish updates the open
