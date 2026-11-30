@@ -34,6 +34,17 @@ const MAIN_KEYS: [&str; 4] = ["url", "budget_ms", "contains", "lacks"];
 /// The members that are text when present: `null` or any other type refuses.
 const TEXTS: [&str; 4] = ["method", "body", "prefix", "answer"];
 const CURL: &str = "/usr/bin/curl";
+/// curl's first arguments on every probe: `-q` first, so no `.curlrc` is read, and only `http` and `https`, also on a
+/// redirect. curl runs with a clean environment, so no `HOME`, `CURL_HOME` or proxy variable reaches it.
+pub(crate) const CURL_FIRST: [&str; 5] = [
+    "-q",
+    "--proto",
+    "=http,https",
+    "--proto-redir",
+    "=http,https",
+];
+/// The largest body a request's curl reads: the most a body can be and still fit the output dispatch admits.
+const MAX_FILESIZE: usize = orbit_executor_core::relay::MAX_OUTPUT_BYTES;
 const NSENTER: &str = "/usr/bin/nsenter";
 const INCUS: &str = "/usr/bin/incus";
 /// The longest time one Incus state read gets, within what is left of the budget.
@@ -160,13 +171,14 @@ fn token(name: &str) -> bool {
 }
 
 /// Whether a header is data curl sends as given: a token name curl does not own, and a value that is not empty, has no
-/// leading or trailing white space and no CR, LF or NUL. curl reads an empty value as the removal of its own header.
+/// leading or trailing white space and no ASCII control byte (0x00 to 0x1F, tab included) or DEL. curl reads an empty value
+/// as the removal of its own header.
 fn header(header: &Header) -> bool {
     token(&header.name)
         && !CURL_OWNS.contains(&header.name.to_ascii_lowercase().as_str())
         && !header.value.is_empty()
         && header.value.trim() == header.value
-        && !header.value.contains(['\r', '\n', '\0'])
+        && !header.value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
 }
 
 /// Whether the URL, budget and expectation texts are admitted, in both shapes.
@@ -241,14 +253,17 @@ impl Request {
                 "--".to_owned(),
             ]);
         }
+        argv.push(CURL.to_owned());
+        argv.extend(strings(&CURL_FIRST));
         argv.extend(strings(&[
-            CURL,
             "--globoff",
             "--silent",
             "--show-error",
             "--fail",
             "--max-redirs",
             "0",
+            "--max-filesize",
+            &MAX_FILESIZE.to_string(),
             "--write-out",
             STATUS,
         ]));
@@ -339,7 +354,8 @@ pub fn probe(system: &impl System, input: &Value) -> Result<Probed, Failure> {
     probe_request(system, &request)
 }
 
-/// Main's probe, byte for byte: its decoding, its command line, its floor and its expectation on the lossy text.
+/// Main's probe: its decoding, its floor and its expectation on the lossy text. Its command line differs from main's only by
+/// `-q` and the `--proto` flags, run in the clean environment of every probe.
 fn probe_main(system: &impl System, input: &Value) -> Result<(), Failure> {
     let input: Main = parse(input)?;
     let texts: Vec<&String> = input.contains.iter().chain(&input.lacks).collect();
@@ -354,20 +370,24 @@ fn probe_main(system: &impl System, input: &Value) -> Result<(), Failure> {
         let outer = u32::try_from(limit.as_secs())
             .unwrap_or(u32::MAX)
             .saturating_add(2);
-        let last = match system.run(
-            outer,
-            &strings(&[
-                CURL,
-                "--globoff",
-                "--silent",
-                "--show-error",
-                "--fail",
-                "--max-time",
-                &seconds,
-                "--",
-                &input.url,
-            ]),
-        ) {
+        let mut argv = strings(&[CURL]);
+        argv.extend(strings(&CURL_FIRST));
+        argv.extend(strings(&[
+            "--globoff",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--max-time",
+            &seconds,
+            "--",
+            &input.url,
+        ]));
+        // Main's reading of the answer: a success is exit 0, its body the lossy text.
+        let read = match system.status_input(outer, &argv, None) {
+            Ok((Some(0), out)) => Ok(String::from_utf8_lossy(&out).into_owned()),
+            _ => Err(()),
+        };
+        let last = match read {
             // An answer that arrives after the budget meets nothing: the wait is bounded by the budget, not by curl's last read.
             Ok(_) if system.now() > deadline => unmet("the answer came after the budget"),
             Ok(body)
@@ -377,7 +397,7 @@ fn probe_main(system: &impl System, input: &Value) -> Result<(), Failure> {
                 return Ok(())
             }
             Ok(_) => unmet("the answer does not meet the expectation"),
-            Err(_) => unmet("no successful answer"),
+            Err(()) => unmet("no successful answer"),
         };
         if wait(system, deadline) {
             return Err(last);

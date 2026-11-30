@@ -184,6 +184,10 @@ impl System for Fake {
         }
     }
 
+    fn status_input(&self, seconds: u32, argv: &[String], _stdin: Option<&[u8]>) -> Result<(Option<i32>, Vec<u8>), String> {
+        Ok(self.run(seconds, argv).map_or((Some(22), Vec::new()), |out| (Some(0), out.into_bytes())))
+    }
+
     fn user(&self, name: &str) -> Result<u32, String> {
         if let Some((dest, source)) = self.relink.borrow_mut().take() {
             fs::remove_file(&dest).expect("remove the destination");
@@ -786,6 +790,11 @@ impl System for Late {
 
     fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
         self.run(u32::try_from(limit.as_secs()).unwrap_or(u32::MAX), argv)
+    }
+
+    fn status_input(&self, seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<(Option<i32>, Vec<u8>), String> {
+        *self.reads.borrow_mut() += 1;
+        self.fake.status_input(seconds, argv, stdin)
     }
 
     fn blob(&self, digest: &str) -> Result<Vec<u8>, String> {

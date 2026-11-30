@@ -60,6 +60,8 @@ mod at_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
+mod probe_curl_tests;
+#[cfg(test)]
 mod unit_tests;
 #[cfg(test)]
 mod unit_parity_tests;
@@ -133,24 +135,25 @@ pub trait System {
     /// A message when the command cannot start.
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String>;
 
-    /// Runs a command as [`System::status`] does, in the executor's own environment, with `stdin` on its standard input when
-    /// given, and returns its exit code, `None` when a signal ended it, and its standard output as the exact bytes.
+    /// Runs a command with a time limit, a clean environment that holds only a fixed `PATH` (no `HOME`, `CURL_HOME` or proxy
+    /// variable reaches it), and `stdin` on its standard input when given; returns its exit code, `None` when a signal ended
+    /// it, and its standard output as the exact bytes.
     ///
     /// # Errors
     ///
     /// A message when the command cannot start.
     fn status_input(&self, seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<(Option<i32>, Vec<u8>), String> {
         use std::io::Write as _;
-        let Some(stdin) = stdin else { return self.status(seconds, argv) };
-        let mut child = Command::new(TIMEOUT)
-            .arg(seconds.to_string())
-            .args(argv)
-            .stdin(std::process::Stdio::piped())
+        let mut command = Command::new(TIMEOUT);
+        command.arg(seconds.to_string()).args(argv);
+        clean(&mut command);
+        let mut child = command
+            .stdin(if stdin.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|error| error.to_string())?;
-        if let Some(mut input) = child.stdin.take() {
+        if let (Some(mut input), Some(stdin)) = (child.stdin.take(), stdin) {
             // A command that exits before it reads its input is judged by its exit, not by the broken pipe.
             let _ = input.write_all(stdin);
         }
@@ -341,6 +344,11 @@ pub trait System {
     fn path(&self, value: &str) -> PathBuf {
         self.root().join(value.trim_start_matches('/'))
     }
+}
+
+/// Clears a command's environment but for the fixed `PATH`.
+pub(crate) fn clean(command: &mut Command) -> &mut Command {
+    command.env_clear().env("PATH", CLEAN_PATH)
 }
 
 /// The Node's own system: real paths, `timeout`-bounded commands and the executor's blob cache.

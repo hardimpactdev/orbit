@@ -809,7 +809,9 @@ Deviation from main, for safety: a file with a PEM block openssl cannot read (en
 
 An order in main's shape runs main's `curl` command line and wait, byte for byte. Main's shape is a positional array `[url, budget_ms, contains, lacks]` of two to four members, or an object with only `url`, `budget_ms`, `contains` and `lacks`. The options exist only in the object form. Every name, header and body comes from the order.
 
-An object with any other member is a request. curl keeps `--fail`, and adds `--max-redirs 0` and `--write-out %{http_code}`. A request succeeds only on a 2xx final status, so a 3xx, a 304 or a status of 400 or above is a miss within the budget. One deadline covers the Incus state reads and each `curl` read, and `curl` gets only what is left of it as `--max-time`. An answer whose checks end after the deadline is a miss.
+Every `http.probe` call runs `curl` with `-q` as its first argument, so no `.curlrc` is read, and with `--proto =http,https --proto-redir =http,https`. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, so no `HOME`, `CURL_HOME` or proxy variable reaches it. For main's shape these three flags and the clean environment are the one intended difference from main, a security change; its timing and expectations stay main's.
+
+An object with any other member is a request. curl keeps `--fail`, and adds `--max-redirs 0`, `--max-filesize 61440` (the body cap below) and `--write-out %{http_code}`, so a larger body is no answer. A request succeeds only on a 2xx final status, so a 3xx, a 304 or a status of 400 or above is a miss within the budget. One deadline covers the Incus state reads and each `curl` read, and `curl` gets only what is left of it as `--max-time`. An answer whose checks end after the deadline is a miss.
 
 A request's members have one shape each. Only an omitted `at` selects the Node. `"at": null`, a positional array for `at` or `instance`, a header given as an array, an enum given as an object, and an explicit `null` for `method`, `body`, `prefix`, `answer`, `headers` or `insecure` fail `host.input_invalid` before any command runs.
 
@@ -819,7 +821,7 @@ The probe reads that state again after each read that would answer. When the ins
 
 `method`, `body`, `headers` and `insecure` (feature `http.probe.request`) shape the request. `method` is `GET`, the default, or `POST`. A `POST` sends `body`, at most 1 KiB of raw bytes, with `--data-binary @-` on curl's standard input, never on its command line. Without `body`, a `POST` sends an empty one. `body` with `GET` or without `method` refuses. An order with a 1 KiB body fits the 4096 bytes that `ExecutorOrderSigner` signs, which a Rust test checks; the `instance.fleet` flow sends `{}`.
 
-`headers` holds at most 8 `{"name", "value"}` pairs, each sent as `--header "<name>: <value>"`. The name is an RFC 9110 token. `Content-Length`, `Transfer-Encoding` and `Connection` refuse, because curl owns them. The value is not empty, has no leading or trailing white space, and holds no CR, LF or NUL. curl reads an empty value as the removal of its own header. `insecure: true` adds `--insecure`.
+`headers` holds at most 8 `{"name", "value"}` pairs, each sent as `--header "<name>: <value>"`. The name is an RFC 9110 token. `Content-Length`, `Transfer-Encoding` and `Connection` refuse, because curl owns them. The value is not empty, has no leading or trailing white space, and holds no ASCII control byte (0x00 to 0x1F, tab included) and no DEL (0x7F). curl reads an empty value as the removal of its own header. `insecure: true` adds `--insecure`.
 
 `prefix` (feature `http.probe.prefix`) is text the body must start with, beside `contains` and `lacks`. Each `prefix`, `contains` and `lacks` text must not be empty. A request matches them against the raw bytes of the body.
 
