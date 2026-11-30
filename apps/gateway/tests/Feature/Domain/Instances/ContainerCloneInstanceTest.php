@@ -2093,7 +2093,9 @@ describe('the agent instructions of a clone', function (): void {
 
         expect(containerRefusal(fn () => containerCreate($default->project, $node, 'feature')))->toBe('instance.default_seed_in_flight')
             ->and(Instance::query()->count())->toBe($before);
-        Queue::assertPushed(RefreshDefaultAgentInstructions::class, static fn (RefreshDefaultAgentInstructions $job): bool => $job->projectId === $default->project_id);
+        // Queued at once: the refusal rolls the admission back, so a job held for its commit would be lost.
+        Queue::assertPushed(RefreshDefaultAgentInstructions::class, static fn (RefreshDefaultAgentInstructions $job): bool => $job->projectId === $default->project_id
+            && $job->afterCommit === false);
 
         // The refresh's seed holds the new text: the clone is admitted.
         $default->runtime()->firstOrFail()->forceFill(['seed_agent_digest' => RefreshDefaultAgentInstructions::wanted($default->project)])->saveQuietly();

@@ -129,7 +129,8 @@ final readonly class DevelopmentInstanceCreateAdmission
         if ($agentDigest === null || $default->runtime?->seed_agent_digest === $agentDigest) {
             return;
         }
-        RefreshDefaultAgentInstructions::dispatch($default->project_id);
+        // The refusal rolls the admission transaction back: the refresh is queued at once, not after a commit that never comes.
+        RefreshDefaultAgentInstructions::dispatch($default->project_id)->beforeCommit();
         throw new ResourceOperationException('instance.default_seed_in_flight',
             'The Project\'s default is bringing its seed to the current agent instructions; create the clone when that refresh ends.', 409);
     }
