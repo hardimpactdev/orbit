@@ -68,6 +68,7 @@ pub struct CheckedOut {
 pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failure> {
     let input: CheckoutInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
+    crate::trustable(input.at.as_ref(), &tree)?;
     let wanted = branch(&input.branch)?;
     let start = input
         .start

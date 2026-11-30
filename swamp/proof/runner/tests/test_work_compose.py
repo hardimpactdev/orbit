@@ -136,11 +136,38 @@ class WorkComposeTest(unittest.TestCase):
             lane.restarts += 1
 
         lane.systemctl = systemctl
-        lane.helper = lambda *args: {'actions': ['instance.work_read', *CloneLane.COMPOSED] if lane.composed_state else ['instance.work_read']}
+        # Composed: the catalogue reads with `git.at_safe_directory` and no `instance.work_read`; old: `instance.work_read` alone.
+        lane.helper = lambda *args: ({'actions': list(CloneLane.COMPOSED), 'features': [CloneLane.SAFE_DIRECTORY]} if lane.composed_state
+                                     else {'actions': ['instance.work_read'], 'features': []})
         for enabled in (True, True, False, False, True):
             lane.set_composed(enabled)
         self.assertEqual(lane.restarts, 3)
         self.assertTrue(lane.cold)
+
+    def test_the_composed_switch_waits_for_a_report_without_work_read_and_with_the_safe_directory_feature(self):
+        reports = {
+            'instance.work_read still reported': {'actions': ['instance.work_read', *CloneLane.COMPOSED], 'features': [CloneLane.SAFE_DIRECTORY]},
+            'no git.at_safe_directory': {'actions': list(CloneLane.COMPOSED), 'features': []},
+            'a catalogue read missing': {'actions': list(CloneLane.COMPOSED[1:]), 'features': [CloneLane.SAFE_DIRECTORY]},
+        }
+        real_wait = clone_lifecycle.wait_for
+        for label, report in reports.items():
+            with self.subTest(label), mock.patch.object(clone_lifecycle, 'wait_for',
+                                                        lambda read, message, seconds: real_wait(read, message, 0.01, 0.001)):
+                lane = object.__new__(CloneLane)
+                lane.node, lane.node_id = 'app-dev', NODE
+                lane.put = lane.guest = lane.systemctl = lambda *args, **kwargs: None
+                lane.helper = lambda *args, report=report: report
+                with self.assertRaisesRegex(ProofFailure, r'did not advertise the composed read \(True\)'):
+                    lane.set_composed(True)
+        # The old mode takes instance.work_read alone.
+        with mock.patch.object(clone_lifecycle, 'wait_for', lambda read, message, seconds: real_wait(read, message, 0.01, 0.001)):
+            lane = object.__new__(CloneLane)
+            lane.node, lane.node_id = 'app-dev', NODE
+            lane.put = lane.guest = lane.systemctl = lambda *args, **kwargs: None
+            lane.helper = lambda *args: {'actions': ['instance.work_read', *CloneLane.COMPOSED], 'features': [CloneLane.SAFE_DIRECTORY]}
+            with self.assertRaisesRegex(ProofFailure, r'did not advertise the composed read \(False\)'):
+                lane.set_composed(False)
 
     def test_an_unknown_sibling_fails_before_any_comparison(self):
         with self.assertRaisesRegex(ProofFailure, 'before: the sibling read unknown/timeout in 1 orders'):
