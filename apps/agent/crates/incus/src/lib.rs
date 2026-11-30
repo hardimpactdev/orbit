@@ -1,7 +1,8 @@
 //! The incus family of the executor (ADR 0271 N3; docs/reference/executor.md#primitives): primitives on one Incus resource,
 //! through the Incus REST API over its unix socket. No primitive here runs the `incus` command.
 //!
-//! - [`instance_ensure`] (`incus.instance.ensure`): one Incus instance, copied from a snapshot, running, stopped or absent.
+//! - [`instance_ensure`] (`incus.instance.ensure`): one Incus instance, copied from a snapshot, running, stopped or absent;
+//!   with `unshift`, a copy's root shifted back by its source's id map before its first start.
 //! - [`instance_read`] (`incus.instance.read`): the state, configuration and snapshots of one Incus instance, and with
 //!   `expanded` its type, `ephemeral` and expanded disk devices, read only.
 //! - [`acl_ensure`] (`incus.acl.ensure`): one network ACL in one project, or its absence.
@@ -23,6 +24,7 @@ mod instance;
 mod list;
 mod pool;
 mod read;
+mod shift;
 mod volume;
 mod volume_read;
 
@@ -32,6 +34,8 @@ mod read_tests;
 mod resource_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unshift_tests;
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -174,6 +178,9 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `incus.instance.read` and `incus.instance.ensure` take `socket_root`: the socket resolved inside that folder. One family
         // enables both actions, so the feature is registered once.
         (9, "incus.instance.read", &["incus.socket_root"]),
+        // `incus.instance.ensure` takes `unshift`: a stopped copy's root is shifted back by its source's recorded id map
+        // before its start, on a btrfs pool.
+        (9, "incus.instance.ensure", &["incus.instance.unshift"]),
         // `incus.instance.ensure` takes `config` with `source`: keys set in the copy's create, converged on an existing copy.
         (9, "incus.instance.ensure", &["incus.instance.ensure_config"]),
         // `incus.instance.read` takes `devices: true`: the expanded configuration and every expanded device.

@@ -269,7 +269,9 @@ describe('a clone of the container default', function (): void {
             // A seed taken before the browser files lacks them: the copy gets them, and an empty linker cache that the stock
             // `ldconfig.service` rebuilds at its first start, before that start.
             ->and($clone['boot_files'])->toBe([
-                ...array_map(static fn (array $file): array => array_diff_key($file, ['existing' => true]), InstanceImage::shared()),
+                // All but the GitHub token's program, which the copy takes from its seed: the largest intent must stay one argument.
+                ...array_values(array_map(static fn (array $file): array => array_diff_key($file, ['existing' => true]),
+                    array_filter(InstanceImage::shared(), static fn (array $file): bool => $file['path'] !== InstanceImage::GitHubToken))),
                 ['path' => '/etc/ld.so.cache', 'content' => '', 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
                 // The Node's root CA: no content in the intent; the clone script reads the one allowed Node file.
                 ['source' => '/etc/orbit/agent/ca.pem', 'path' => '/usr/local/share/ca-certificates/orbit-managed-root-ca.crt',

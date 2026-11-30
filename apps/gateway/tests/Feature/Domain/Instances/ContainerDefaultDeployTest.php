@@ -18,6 +18,7 @@ use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Instances\Deployment\InstanceDeploymentRecorder;
 use App\Domain\Instances\Deployment\InstanceDeployProjection;
 use App\Domain\Instances\InstanceContainer;
+use App\Domain\Instances\InstanceImage;
 use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
@@ -1528,7 +1529,11 @@ it('gives a default\'s deployment the files every clone of it needs, and none th
         ->and($paths)->not->toContain('/etc/machine-info', InstanceContainer::ModelEnvironment, InstanceContainer::InstanceFile)
         ->and($kinds)->toMatchArray(['trust' => 1, 'nss' => 1, 'folder' => 1, 'link' => 4])
         // A task copy runs the Conn Server: the seed holds its drop-in.
-        ->and(collect($files)->firstWhere('file.path', InstanceContainer::ServerDropIn)['file']['content'])->toContain('conn-server serve');
+        ->and(collect($files)->firstWhere('file.path', InstanceContainer::ServerDropIn)['file']['content'])->toContain('conn-server serve')
+        // The GitHub token's program and units, each in a folder an older image may lack (docs/reference/development-containers.md#github-read-token).
+        ->and(collect($files)->firstWhere('file.path', InstanceImage::GitHubToken)['file'])->toMatchArray(['mode' => '0755', 'parents' => true])
+        ->and(collect($files)->firstWhere('file.path', '/etc/systemd/system/timers.target.d/90-orbit-github-token.conf')['file']['parents'])->toBeTrue()
+        ->and(collect($files)->filter(static fn (array $item): bool => isset($item['file']) && ($item['file']['parents'] ?? false) !== true)->all())->toBe([]);
 });
 
 it('reads what a deployment\'s checkout removed from the default\'s tree, names only', function (): void {

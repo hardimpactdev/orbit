@@ -156,6 +156,8 @@ function collection_access_outside_node_access(): array
         'agent:realtime', 'agent:workspaces', 'agent:watch', 'agent:log-streams',
         // routes/api/copy.php requires a task copy's own key from its own Node; it answers only that copy (docs/reference/development-containers.md#the-copy-key).
         'copy:whoami',
+        // routes/api/github-token.php requires a container's own GitHub key from its own Node; it answers only the public read token.
+        'github:token',
         // routes/api/gateway.php:14 and :16 are public bootstrap reads: Gateway status and the root CA certificate.
         'gateway:status', 'gateway:trust',
         // routes/api/gateway.php:19 lets any active WireGuard peer read what the fleet should run (ADR 0202).

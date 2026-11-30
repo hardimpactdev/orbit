@@ -452,8 +452,9 @@ final readonly class InstanceCreateEngineFlow implements EngineDefinition, Engin
                     'uid' => $file['uid'], 'gid' => $file['gid'], 'mode' => $file['mode']]],
                 isset($file['entry']) => ['nss' => array_intersect_key($file, array_flip(['home', 'directories', 'path', 'entry', 'uid', 'gid', 'mode',
                     'directory_mode', 'library', 'version']))],
+                // A boot file may sit in a folder an older seed lacks, such as `timers.target.d`.
                 default => ['file' => ['path' => $file['path'], 'uid' => $file['uid'], 'gid' => $file['gid'], 'mode' => $file['mode'],
-                    'content' => $blob(ValidatedData::string($file['content'] ?? ''))]],
+                    'content' => $blob(ValidatedData::string($file['content'] ?? '')), 'parents' => true]],
             };
         }
         $model = ValidatedData::object($clone['model_environment']);

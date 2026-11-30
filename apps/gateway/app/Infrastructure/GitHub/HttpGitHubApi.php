@@ -68,8 +68,19 @@ final readonly class HttpGitHubApi implements GitHubApi
     /** Anonymous access requires GitHub to positively identify this repository as public. */
     public function repositoryIsPublic(GitHubRepository $repository): bool
     {
-        $response = $this->send(fn (): Response => $this->request()->withoutRedirecting()->timeout(5)->connectTimeout(5)
-            ->get($this->repositoryPath($repository)));
+        return $this->publicFrom($this->send(fn (): Response => $this->request()->withoutRedirecting()->timeout(5)->connectTimeout(5)
+            ->get($this->repositoryPath($repository))), $repository);
+    }
+
+    /** The same check, authenticated with a token that reads the repository's metadata: it spends no anonymous budget. */
+    public function repositoryIsPublicWithToken(#[SensitiveParameter] string $token, GitHubRepository $repository): bool
+    {
+        return $this->publicFrom($this->send(fn (): Response => $this->request()->withToken($token)->withoutRedirecting()->timeout(5)->connectTimeout(5)
+            ->get($this->repositoryPath($repository))), $repository);
+    }
+
+    private function publicFrom(Response $response, GitHubRepository $repository): bool
+    {
         if ($response->status() === 404) {
             return false;
         }

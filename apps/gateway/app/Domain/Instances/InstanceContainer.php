@@ -511,6 +511,8 @@ final readonly class InstanceContainer
      * endpoint, as its own Antigravity driver would send a personal key there. It goes to the run
      * through the vault: the key is fixed, but it is still a key. A task copy also gets a new copy key and the origin of its Orbit
      * routes on the same forwarder (docs/reference/development-containers.md#the-copy-key); writing it replaces the copy's older key.
+     * Every clone also gets a new GitHub key and the origin of its one GitHub token route, which its refresher reads
+     * (docs/reference/development-containers.md#github-read-token); writing it replaces the container's older key.
      */
     public function modelEnvironment(InstanceRuntime $runtime, string $key): string
     {
@@ -519,9 +521,11 @@ final readonly class InstanceContainer
         $copy = Instance::query()->whereKey($runtime->instance_id)->value('task_workspace_owner_id') === null ? ''
             : 'ORBIT_COPY_KEY='.TaskKey::mint($runtime)."\nORBIT_COPY_API={$origin}".TaskKey::Path."\n";
 
+        $github = 'ORBIT_GITHUB_KEY='.InstanceGitHubKey::mint($runtime)."\nORBIT_GITHUB_API={$origin}".InstanceGitHubKey::Path."\n";
+
         $gemini = $runtime->container_server === ContainerServer::Conn ? "GOOGLE_GEMINI_BASE_URL={$origin}\n" : '';
 
-        return "ANTHROPIC_BASE_URL={$origin}\nANTHROPIC_AUTH_TOKEN={$key}\n{$gemini}ORBIT_MODEL_KEY={$key}\n{$copy}"
+        return "ANTHROPIC_BASE_URL={$origin}\nANTHROPIC_AUTH_TOKEN={$key}\n{$gemini}ORBIT_MODEL_KEY={$key}\n{$copy}{$github}"
             ."CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nDISABLE_TELEMETRY=1\nDISABLE_ERROR_REPORTING=1\n";
     }
 
@@ -654,9 +658,15 @@ final readonly class InstanceContainer
                 isset($file['source']) => ['trust' => array_intersect_key($file, array_flip(['source', 'path', 'hash_directory', 'uid', 'gid', 'mode']))],
                 isset($file['entry']) => ['nss' => array_intersect_key($file, array_flip(['home', 'directories', 'path', 'entry', 'uid', 'gid', 'mode',
                     'directory_mode', 'library', 'version']))],
-                default => ['file' => ['path' => $file['path'], 'uid' => $file['uid'], 'gid' => $file['gid'], 'mode' => $file['mode'], 'content' => $file['content']]],
+                // A seed of an older image may lack a boot file's folder, such as `timers.target.d`.
+                default => ['file' => ['path' => $file['path'], 'uid' => $file['uid'], 'gid' => $file['gid'], 'mode' => $file['mode'], 'content' => $file['content'],
+                    'parents' => true]],
             };
         }
+        // The GitHub token's program, which the boot files leave out for the clone intent's size; the seed passes it on to each copy.
+        $program = array_values(array_filter(InstanceImage::shared(), static fn (array $file): bool => $file['path'] === InstanceImage::GitHubToken))[0];
+        $items[] = ['file' => ['path' => $program['path'], 'uid' => $program['uid'], 'gid' => $program['gid'], 'mode' => $program['mode'],
+            'content' => $program['content'], 'parents' => true]];
         $items[] = ['file' => ['path' => '/home/agent/.codex/config.toml', 'uid' => $agent, 'gid' => $agent, 'mode' => '0600', 'content' => self::codexConfig($gateway),
             'parents' => true]];
         $conn = (new InstanceRuntime)->forceFill(['container_server' => ContainerServer::Conn]);
@@ -823,8 +833,10 @@ final readonly class InstanceContainer
         $browser = implode(' ', self::assignments(self::browserEnvironment($folders)));
 
         return [
+            // The GitHub token's refresher program would push the largest intent past one command argument; a copy takes it from its seed,
+            // which the image or the Node converge gave it, and an older seed has the units start nothing until its retake.
             ...array_map(static fn (array $file): array => ['path' => $file['path'], 'content' => $file['content'], 'uid' => $file['uid'],
-                'gid' => $file['gid'], 'mode' => $file['mode']], InstanceImage::shared()),
+                'gid' => $file['gid'], 'mode' => $file['mode']], array_filter(InstanceImage::shared(), static fn (array $file): bool => $file['path'] !== InstanceImage::GitHubToken)),
             ['path' => '/etc/ld.so.cache', 'content' => '', 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
             ['source' => InstanceHostIntent::TrustSource, 'path' => InstanceHostIntent::TrustFile, 'hash_directory' => InstanceHostIntent::TrustDirectory,
                 'uid' => 0, 'gid' => 0, 'mode' => '0644'],
