@@ -46,6 +46,9 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `instance.finalize` (engine-only; follows `instance.create`) | `fetch` (on branch switch), `names` | `instance.fetch_branch`, `instance.names` |
 | `tasks.sync` (task copies) | `fetch`, the import and work reads, `move`, `clear-*`, `clear_after_failure-*` | `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure`, `account.read` |
 
+
+Each flow declares what the engine needs of its kind beside its steps (`EngineDefinition`): whether it is `ReceiptBound`, its `RetiredActions`, and the `FencedSuccess` status of each fenced action it sends. The engine gathers them through `EngineKinds::Definitions`, so a new flow or action edits its own flow and no list in `Engine.php`.
+
 ### route.create
 
 The engine runs the admitted `route_create` plan as host catalogue primitives that the Gateway composes ([route create](/cli/route/create#proposed-executor-path)). The steps keep the Route holds and the waiting-create Caddyfile refresh. They run in this order:
@@ -133,6 +136,8 @@ The engine runs the admitted withdrawal plan (`route_lifecycle.plan`, the plan o
 8. `sibling-<node>`: The Gateway completes a TLS handshake with another private Route on that Node, as `route.create`'s probe does. A Node that serves no other Route needs no probe.
 
 Each read is its step's output, so a retry sends the same guard. A DNS file must still hold the bytes the Gateway rendered from at admission, unless its read already found the desired bytes. A file that another publisher changed after admission refuses with `owned_revision_conflict`, as on main.
+
+The guard reads the Node's executor report on a connection of its own, never the engine's shared one. While no report answers, it asks again for up to 8 seconds: a lost reply or a missing report says nothing about the feature. Still unanswered then, the guard fails with `route.withdraw_failed`, never `owned_revision_conflict`. Both this wait and the content read end by the guard's 30-second budget, counted from its first send, so a run of the guard again after a lost worker has only what is left.
 
 On a Node that reports `file.read_content`, the guard reads the Caddyfile's bytes with signed `file.read` orders in 32 KiB ranges (`CaddyfileContentRead`). Every range must report the same digest, and the joined bytes must hold it; a range of another file reads the file again from its start, within 20 seconds. Each range's order lives as long as its own request, at most 4 seconds. A range the executor fails, such as `file.read_failed` for a link or folder in the file's place, fails the guard with `route.withdraw_failed`, the code of main's failed site read; a missing file refuses `owned_revision_conflict`.
 
@@ -254,6 +259,8 @@ The removal can still be cancelled during order preparation, deadline scheduling
 
 The Gateway resends the same step with a fresh nonce only within the Node journal's guaranteed replay window. A repeat must expire by the first order's expiry minus the Node's 10-second acceptance window plus 24 hours of journal retention. After that, the Operation stops issuing orders and stays fenced pending a matching terminal receipt or authoritative recovery. An absent record after compaction does not settle the removal.
 
+A Gateway step that refuses (`EngineStepRefusal`) records its code and its detail as the step's `error_detail` and the Operation's `error.detail`. The detail is a fixed sentence with only numeric IDs, step names and fixed codes. A string read from a file, a Node's reply, an exception or user input stays in the exception's message, which nothing records.
+
 A terminal receipt, including the original result in a nonce replay, must match the Node, Operation step ID, action and target. A terminal failure keeps the removal intent for the existing retry rules and exposes a bounded, redacted diagnostic in `error.detail`. If no complete line fits in the tail, the error records that the diagnostic was omitted rather than exposing part of a line.
 
 ### process.start and process.stop
@@ -291,7 +298,7 @@ The production limit reads only the Gateway's records, never the agent version o
 
 A Node's own Process also needs its Node to have the app-dev role. A CI place puts only proof copies in development, so a CI-only Node keeps its own Processes on Swamp. Admitting app-prod is a separate change.
 
-[`process.restart`](#processrestart) takes the same admission. All three kinds are receipt-bound, as `instance.destroy` and `tasks.sync` are (`Engine::ReceiptBound`). The run, its steps and its lock (`process:<id>`, `Engine::fenceKey`) commit in one transaction before the start event. Binding also refuses `operation.target_busy` while another open Operation, on either engine, acts on the Process (`EngineTargetFence`). While the lock is held, Process admission refuses `operation.target_busy`, and so does every synchronous Process writer under the runtime lease (a direct start or restart, a bootstrap or reconverge, a direct removal), before it changes the row or the runtime.
+[`process.restart`](#processrestart) takes the same admission. All three kinds are receipt-bound, as `instance.destroy` and `tasks.sync` are (`EngineDefinition::ReceiptBound`, which each receipt-bound flow sets). The run, its steps and its lock (`process:<id>`, `Engine::fenceKey`) commit in one transaction before the start event. Binding also refuses `operation.target_busy` while another open Operation, on either engine, acts on the Process (`EngineTargetFence`). While the lock is held, Process admission refuses `operation.target_busy`, and so does every synchronous Process writer under the runtime lease (a direct start or restart, a bootstrap or reconverge, a direct removal), before it changes the row or the runtime.
 
 A collector of the AI router checks the lock before it writes or calls its Node again. A removal that would delete a fenced Process (an Instance, a Node, the analytics role, a database server) is refused `operation.target_busy` at admission, and a Process start or stop does not bind while such a removal is open. If a row is gone when the receipt arrives, the run still ends and frees its lock.
 
@@ -463,6 +470,8 @@ Two known limits stay. `head` can differ for a branch name that is not UTF-8, or
 ### Capability reporting
 
 An executor reports `{actions, node_targets, features, version, clock_synchronized}` to key `n<node>` in the `NODES` bucket when it connects and every minute after (`node_targets` lets actions like `instance.club_key` run beside `checkout` and `t3` under `<node>:<part>` targets, and `features` advertises optional action inputs such as `instance.t3_pairing`). Entries expire after five minutes, so a stopped executor stops receiving engine Operations. `EngineBus::client()` opens publish connections with `reconnect: false`, pings connections idle for 10 seconds, and replaces failed sockets immediately.
+
+A failed read of a report on that connection answers no report, as an absent one does. A Gateway step that branches on a feature therefore reads the report with `NodeReadBus::features`. It reads on a connection of its own by a deadline, and tells an unanswered or missing report (null) from one without the feature.
 
 If the Gateway cannot read the bucket (for example during a `nats-server` restart), Operations with Node steps routed through `StartSwampRun` fall back to Swamp and `instance.fleet` checks admit no wait. A zero-step `instance.complete` never reads `KV_NODES`, so with `instance.create` in `ORBIT_ENGINE_KINDS` it still selects the engine and fails through `StartSwampRun` if publishing its start event fails, with no Swamp fallback. An already-admitted `instance.finalize` also bypasses the bucket read and keeps nudging through its sweep until the bus recovers or `operation.timed_out`.
 

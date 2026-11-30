@@ -86,7 +86,7 @@ sequenceDiagram
   Note over N: T3 runs the turn<br/>provider instance · effort
   %%> What it does:
   %%> - the copy's T3 settings hold one `claudeAgent` provider instance per effort level, `claudeLow` to `claudeMax`, each with `CLAUDE_CODE_EFFORT_LEVEL` in its environment; the copy's create writes them
-  %%> - Claude Code takes that variable over the `--effort` T3 passes, so the thread runs at its recorded effort: verified with Claude Code 2.1.311 and T3 0.1.7
+  %%> - Claude Code takes that variable over the `--effort` T3 passes, so the thread runs at its recorded effort: verified with Claude Code 2.1.332 and T3 0.1.7
   Note over SW: result
   %%> What it does:
   %%> - maps the run's status: `completed` is done, `waiting` asks for input, any other status fails with `tasks.turn_failed`, a cut wait fails with `tasks.turn_timeout`, a start that T3 refused fails with `tasks.copy_turn_failed`, a thread to continue that T3 does not hold fails with `tasks.copy_thread_missing`, a stored answered request whose resolution is not confirmed fails before launch with `tasks.copy_question_unresolved`

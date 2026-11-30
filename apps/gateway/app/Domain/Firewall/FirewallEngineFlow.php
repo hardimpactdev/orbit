@@ -19,6 +19,13 @@ use LogicException;
  */
 final readonly class FirewallEngineFlow implements EngineDefinition
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        'firewall.allow' => self::class,
+        'firewall.deny' => self::class,
+        'firewall.remove' => self::class,
+    ];
+
     public function __construct(private FirewallIntentProjection $projection) {}
 
     public function steps(Operation $operation): array

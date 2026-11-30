@@ -333,6 +333,14 @@ Developers interact with a clone's T3 server directly through Conn; task copies 
 
 `operation-task-copy-turn` drives container T3 turns using `swamp/ansible/t3_copy_rpc.mjs`.
 
+#### Idle task copies
+
+A task copy runs Orbit's turns, and its user may also run turns of their own in it. When the Gateway builds a Node converge's input (`InstanceHostIntent`), it names in each copy's `t3_files` entry the runs that no Orbit turn owns any more: `abandoned` (`TaskTurn::abandoned`). Each comes from a `tasks.copy_turn` that ended unsettled, for example by a cancel, a failure or a timeout, and whose Swamp run has a recorded end.
+
+Each is named by identity only, the way the next turn's settle names the run it stops: its T3 thread and the run it recorded. A turn cut before it recorded its run names none, because no identity ties a run in the copy to it. The Conn Server keeps no message ID of Orbit's: `thread send` takes none and makes its own, so a message cannot name the turn either. The list holds no time and is sorted. It changes only when a turn ends that way or a later turn settles it.
+
+The converge's T3 restart ignores an open run only when its thread and run ID are on that list ([Skip a phase whose input did not change](/reference/node-provisioning#skip-a-phase-whose-input-did-not-change)). A run with the same text, or with a new ID on the same thread, is not the turn's run, and it defers.
+
 ### Turn model and effort
 
 Swamp passes the resolved `model` and `effort` ([Copy turn agents](/reference/tasks#copy-turn-agents)) on each turn request. Before checkout or launch, `task-copy-turn.yml` verifies the provider instance's driver in `settings.json` (`tasks.copy_turn_model_unverified` if unreadable or unknown). Claude and Codex check `model-manifest.json` (plus the Codex probe for uncatalogued Codex models). Because `agy` discovers models dynamically at runtime and T3's static cached `model-manifest.json` omits newer models such as `gemini-4-neon` and `gemini-4-hydrogen`, Antigravity validates the model and effort directly against Orbit's admitted Antigravity model map (`InstanceContainer::AntigravityModels`), failing unoffered models or efforts with `tasks.copy_turn_model_unoffered`.

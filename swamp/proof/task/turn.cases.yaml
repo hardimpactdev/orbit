@@ -1,0 +1,26 @@
+command: task:turn
+chart: task/copy-turn
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+cases:
+  - id: stale-run-holds-no-converge
+    batch: fresh-fleet
+    covers: ["path:stale-run"]
+    summary: A task copy whose one copy turn task:cancel ended keeps the run that turn recorded open in its Conn Server. A full node:converge of its Node with the copy's T3 restart due ignores exactly that run, by its thread and run ID, restarts the copy's server and defers nothing. A resend of the same text on the reused thread, with a new run and message ID, then still defers the restart and keeps the copy on the Node's restart list.
+    exclusive: true
+    fails_on_base: true
+    timeout: 2400
+    setup:
+      - stale_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+    act:
+      - stale_copy: {name: idle}
+      - cancelled_turn: {name: idle}
+      - stale_run: {name: idle, run: abandoned}
+      - stale_converge: {name: idle, expect: restarted}
+      - stale_run: {name: idle, run: live}
+      - stale_converge: {name: idle, expect: deferred}
+    expect:
+      - clone_cleanup: {}
+uncovered:
+  "path:stale-run": "The copy comes from task:start of a new external group on a disposable Project, as in task/cancel.cases.yaml. Stand-ins: the nested fleet has no AI router, so no copy turn can run. The case records one tasks.copy_turn of the group in the nested Gateway as task:cancel leaves a turn it cut, cancelled with its Swamp run ended and the run it recorded in its result, and writes that turn's open run, and then a resend with new IDs, into the copy's live Conn Server store (engine.sqlite). The converge, its input (InstanceHostIntent abandoned), the busy check and the restart are real. The cancel, timeout and park of a copy turn, and a copy with a turn open, are covered by apps/gateway/tests/Feature/Domain/Instances/InstanceHostIntentTest.php and swamp/tests/instance_container_files_gone_test.py."

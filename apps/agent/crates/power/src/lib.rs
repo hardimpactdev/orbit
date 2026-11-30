@@ -971,3 +971,14 @@ fn capture_reason(error: &io::Error) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+/// The optional inputs that this family's actions take, each with its block of the capability report and the wire name of the action that takes
+/// it: the report (`features`) names those of the enabled actions, block by block, and the Gateway sends an input only to a
+/// Node that names it.
+#[must_use]
+pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
+    &[
+        // `discard` is fenced, and takes `legacy: true`: the legacy power helper's discard runs first.
+        (2, "discard", &["discard.fenced", "discard.legacy"]),
+    ]
+}

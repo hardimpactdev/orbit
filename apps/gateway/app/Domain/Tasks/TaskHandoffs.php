@@ -134,7 +134,8 @@ final readonly class TaskHandoffs
     /**
      * Refuses to complete a subtask of a gated group, or to publish a check of it, unless the subtask's latest review row is an accepted
      * `approve` that came after its latest delivery row. A publish also needs that review to have judged the commit it publishes: another
-     * check of the same commit counts. A gated group without its copy yet has no review, so its subtask does not complete.
+     * check of the same commit counts. A gated group without its copy yet has no review, so its subtask does not complete. A carried
+     * approval of the check counts as that review ({@see self::carried()}).
      */
     public static function requireApproval(Task $group, Task $subtask, string $step, ?string $commit = null): void
     {
@@ -148,9 +149,30 @@ final readonly class TaskHandoffs
             && ! TaskHandoff::query()->where('task_id', $subtask->id)->where('type', TaskHandoffType::Delivery->value)->where('id', '>', $review->id)->exists()) {
             return;
         }
+        if (self::carried($group, $subtask, $commit)) {
+            return;
+        }
 
         throw new ResourceOperationException('tasks.handoff_required',
             "{$step} requires an accepted approving review of the subtask's latest delivery: a reviewer turn on its check comes first.", 409);
+    }
+
+    /**
+     * A carried approval stands for the review (docs/reference/tasks.md#a-carried-approval): the subtask's newest handoff check, or its
+     * newest check of the published commit, takes an approval that TaskApprovalCarry validates, and the subtask's latest delivery row is
+     * accepted for that check's commit, so the delivery gate still applies.
+     */
+    private static function carried(Task $group, Task $subtask, ?string $commit): bool
+    {
+        $check = TaskCheck::query()->where('task_id', $subtask->id)->where('kind', TaskCheckKind::Handoff->value)
+            ->when($commit !== null, static fn ($checks) => $checks->where('commit_sha', $commit))->orderByDesc('id')->first();
+        if (! $check instanceof TaskCheck || $check->commit_sha === null) {
+            return false;
+        }
+        $delivery = TaskHandoff::query()->where('task_id', $subtask->id)->where('type', TaskHandoffType::Delivery->value)->orderByDesc('id')->first();
+        $gated = $delivery?->task_check_id === null ? null : TaskCheck::query()->whereKey($delivery->task_check_id)->value('commit_sha');
+
+        return $delivery instanceof TaskHandoff && ! $delivery->rejected && $gated === $check->commit_sha && TaskApprovalCarry::source($group, $check) instanceof TaskCheck;
     }
 
     /**
