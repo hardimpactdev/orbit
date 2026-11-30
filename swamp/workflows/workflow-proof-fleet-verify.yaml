@@ -80,13 +80,11 @@ jobs:
         # A task copy: root on its Node runs `incus exec` into the copy and the runner as `agent` (docs/cli/proof/proof.mdx#the-run). A task VM: the SSH user runs it.
         sudo: '${{ "copy" in inputs.intent }}'
         argv: '${{ ("copy" in inputs.intent ? ["incus", "--project", inputs.intent.copy.project, "exec", "--disable-stdin", "--cwd", "/srv/workspace", inputs.intent.copy.name, "--", "/usr/sbin/runuser", "-u", "agent", "--"] : []) + ["python3", inputs.intent.checkout_path + "/swamp/proof/runner/runner.py", "plan", "--lines", "--file", inputs.intent.checkout_path + "/" + inputs.intent.file] }}'
-  # The nested Nodes run the agent and executor of the checkout (docs/cli/proof/proof.mdx#the-agent-under-test): once a run, the runner builds
-  # the agent source unless the pin is that build or its commit's build is cached. Each batch's setup installs it and fails when it is missing,
-  # so a failed build, or an older head's runner that has no `build`, does not stop the plan here.
+  # The nested Nodes run the agent and executor of the checkout (docs/cli/proof/proof.mdx#the-agent-under-test): once a run, the runner prepares
+  # the delivery of the agent source commit, the pin's artifacts or a build, unless its cache holds it. A failed preparation fails the run.
   - name: Build the agent under test
     dependsOn: [{step: Read the runner plan, condition: {type: succeeded}}]
     labels: {role: swamp}
-    allowFailure: true
     writes: true
     task:
       type: behavior
@@ -112,7 +110,7 @@ jobs:
         argv: '${{ ("copy" in inputs.intent ? ["incus", "--project", inputs.intent.copy.project, "exec", "--disable-stdin", "--cwd", "/srv/workspace", inputs.intent.copy.name, "--", "/usr/sbin/runuser", "-u", "agent", "--"] : []) + ["python3", inputs.intent.checkout_path + "/swamp/proof/runner/runner.py", "build"] }}'
   # Every later consumer reads this scoped plan, including flagged-case checks and missing-verdict reporting.
   - name: plan
-    dependsOn: [{step: Build the agent under test, condition: {type: always}}]
+    dependsOn: [{step: Build the agent under test, condition: {type: succeeded}}]
     labels: {role: swamp}
     task:
       type: behavior

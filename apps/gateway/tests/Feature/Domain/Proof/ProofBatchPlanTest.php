@@ -103,6 +103,10 @@ it('accounts for every assigned case and fails missing duplicate malformed and u
     // Proof 22900 (release 2084): a copy's batch adds its reset seconds; every case passed, and the run must pass.
     'complete with the reset line of a copy' => ["ROW{\"id\":\"a\",\"verdict\":\"passed\",\"secs\":1}\nROW{\"id\":\"b\",\"verdict\":\"passed\",\"secs\":1}\nROW{\"batch\": \"fresh\", \"reset\": {\"reset_seconds\": 16.2}}", true],
     'a reset line alone' => ['ROW{"batch": "fresh", "reset": {"reset_seconds": 16.2}}', false],
+    // A batch's setup names the executor it installed (ProofVerdictLines::executor): evidence, never an unrun or unassigned case.
+    'complete with the executor line of a batch' => ["ROW{\"id\":\"a\",\"verdict\":\"passed\",\"secs\":1}\nROW{\"id\":\"b\",\"verdict\":\"passed\",\"secs\":1}\nROW{\"batch\": \"fresh\", \"agent\": {\"commit\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"version\": \"0.57.0\", \"source\": \"build\", \"executor_sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\"}}", true],
+    'an unrecognized executor line is still no verdict' => ["ROW{\"id\":\"a\",\"verdict\":\"passed\",\"secs\":1}\nROW{\"id\":\"b\",\"verdict\":\"passed\",\"secs\":1}\nROW{\"batch\": \"fresh\", \"agent\": {}}", true],
+    'an executor line alone' => ['ROW{"batch": "fresh", "agent": {}}', false],
     'a verdict that also carries reset fields still counts' => ["ROW{\"batch\":\"fresh\",\"reset\":{\"reset_seconds\":1},\"id\":\"a\",\"verdict\":\"failed\",\"secs\":1}\nROW{\"id\":\"a\",\"verdict\":\"passed\",\"secs\":1}\nROW{\"id\":\"b\",\"verdict\":\"passed\",\"secs\":1}", false],
 ]);
 

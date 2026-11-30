@@ -75,17 +75,23 @@ it('keeps only measured nonnegative batch reset durations and never treats them 
     ])->and(ProofVerdictLines::parse($report))->toBe([]);
 });
 
-it('names the agent delivery the nested Nodes ran from the first valid setup line', function (): void {
+it('names the one executor every batch ran, and refuses an absent, unknown or conflicting one', function (): void {
+    $agent = static fn (string $batch, string $commit, string $sha, string $source = 'build'): string => json_encode(['batch' => $batch,
+        'agent' => ['commit' => $commit, 'version' => '0.57.0', 'source' => $source, 'executor_sha256' => $sha]], JSON_THROW_ON_ERROR);
     $commit = str_repeat('a', 40);
-    $report = implode("\n", [
-        '{"id":"one","verdict":"passed","secs":1}',
-        '{"batch":"cut","agent":{"commit":"abc","version":"0.57.0","source":"build"}}',
-        '{"batch":"odd","agent":{"commit":"'.$commit.'","version":"0.57.0","source":"elsewhere"}}',
-        '{"batch":"fresh-fleet","agent":{"commit":"'.$commit.'","version":"0.57.0","source":"build"}}',
-        '{"batch":"later","agent":{"commit":"'.str_repeat('b', 40).'","version":"0.56.0","source":"pin"}}',
-    ]);
+    $sha = str_repeat('1', 64);
+    $verdict = '{"id":"one","verdict":"passed","secs":1}';
 
-    expect(ProofVerdictLines::executor($report))->toBe(['commit' => $commit, 'version' => '0.57.0', 'source' => 'build'])
-        ->and(ProofVerdictLines::executor('{"id":"one","verdict":"passed","secs":1}'))->toBeNull()
-        ->and(ProofVerdictLines::parse($report))->toHaveCount(1);
+    expect(ProofVerdictLines::executor(implode("\n", [$verdict, $agent('one', $commit, $sha), $agent('two', $commit, $sha)])))
+        ->toBe(['executor' => ['commit' => $commit, 'version' => '0.57.0', 'source' => 'build', 'executor_sha256' => $sha], 'error' => null])
+        ->and(ProofVerdictLines::executor($verdict))->toBe(['executor' => null, 'error' => 'absent'])
+        ->and(ProofVerdictLines::executor($agent('one', $commit, $sha)."\n".'{"batch":"two","agent":{}}'))->toBe(['executor' => null, 'error' => 'unknown'])
+        ->and(ProofVerdictLines::executor($agent('one', 'abc', $sha)))->toBe(['executor' => null, 'error' => 'unknown'])
+        ->and(ProofVerdictLines::executor($agent('one', $commit, $sha, 'elsewhere')))->toBe(['executor' => null, 'error' => 'unknown'])
+        ->and(ProofVerdictLines::executor($agent('one', $commit, 'short')))->toBe(['executor' => null, 'error' => 'unknown'])
+        ->and(ProofVerdictLines::executor($agent('one', $commit, $sha)."\n".$agent('two', str_repeat('b', 40), $sha)))->toBe(['executor' => null, 'error' => 'conflicting'])
+        ->and(ProofVerdictLines::executor($agent('one', $commit, $sha)."\n".$agent('two', $commit, str_repeat('2', 64))))->toBe(['executor' => null, 'error' => 'conflicting'])
+        ->and(ProofVerdictLines::parse(implode("\n", [$verdict, $agent('one', $commit, $sha)])))->toHaveCount(1)
+        ->and(ProofVerdictLines::isAgent('{"batch":"two","agent":{}}'))->toBeTrue()
+        ->and(ProofVerdictLines::isAgent($verdict))->toBeFalse();
 });

@@ -8,8 +8,12 @@ use App\Domain\Executor\SignedExecutorOrder;
 use App\Infrastructure\Executor\ExecutorResults;
 use App\Infrastructure\Executor\ExecutorResultWait;
 use App\Infrastructure\Executor\ExecutorWaitResult;
+use App\Domain\Engine\NodeBusAccess;
+use App\Domain\Nodes\NodeExecutorInput;
+use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Models\Instance;
 use App\Models\Node;
+use App\Models\NodeRole;
 use Illuminate\Contracts\Console\Kernel;
 
 // Test support only. Runs inside the nested Gateway as its managed user, never installed in a release.
@@ -21,13 +25,15 @@ use Illuminate\Contracts\Console\Kernel;
 // security tests. `publish` sends orders over the observer's WebSocket through the Gateway's own signer and publisher.
 // `round_trip` and `lost_result` also wait for each result as a waiting request does. Every order published here belongs to a real
 // `executor.proof` Operation on the Node (docs/reference/executor.md#the-proof-operation): this script is the only caller of
-// ExecutorProofOperation. No key is ever committed, printed or leaves this Gateway.
+// ExecutorProofOperation. No key is ever committed, printed or leaves this Gateway. `install` plans the executor install of the batch
+// setup (docs/cli/proof/proof.mdx#the-agent-under-test): for each Node, what this Gateway's converge would install from its delivery,
+// keyed by the proof key's public half, which `key` pins in the Gateway when a case signs orders.
 
 /** An action no executor knows: no row of the order table (docs/reference/executor.md), so `unknown_action` can never run. */
 const PROOF_UNKNOWN_ACTION = 'proof.unknown';
 
-/** @return array{public_key: string, changed: bool} */
-function proofKey(string $secretPath, string $envPath): array
+/** Makes the proof key pair once; true when it made it. */
+function proofSecret(string $secretPath): bool
 {
     $changed = false;
     if (! is_file($secretPath)) {
@@ -43,6 +49,14 @@ function proofKey(string $secretPath, string $envPath): array
         $changed = true;
     }
     chmod($secretPath, 0o600);
+
+    return $changed;
+}
+
+/** @return array{public_key: string, changed: bool} */
+function proofKey(string $secretPath, string $envPath): array
+{
+    $changed = proofSecret($secretPath);
     $public = base64_encode(sodium_crypto_sign_publickey_from_secretkey(secret($secretPath)));
     $env = is_file($envPath) ? (string) file_get_contents($envPath) : '';
     $next = envLine(envLine($env, 'ORBIT_EXECUTOR_PUBLIC_KEYS', $public), 'ORBIT_EXECUTOR_SIGNING_KEY', base64_encode(secret($secretPath)));
@@ -52,6 +66,30 @@ function proofKey(string $secretPath, string $envPath): array
     }
 
     return ['public_key' => $public, 'changed' => $changed];
+}
+
+/**
+ * The executor install of each named Node (`{role: node id}`), as NodeExecutorInput plans a converge's, with no machine bus: null for a
+ * Node whose roles enable no family.
+ *
+ * @return array{nodes: array<string, array<string, mixed>|null>}
+ */
+function proofInstall(string $secretPath, array $input): array
+{
+    proofSecret($secretPath);
+    $public = base64_encode(sodium_crypto_sign_publickey_from_secretkey(secret($secretPath)));
+    $delivery = app(AgentDelivery::class);
+    $nodes = [];
+    foreach ((array) ($input['nodes'] ?? []) as $role => $id) {
+        $node = Node::query()->findOrFail((int) $id);
+        $roles = array_values($node->roles()->get()->map(static fn (NodeRole $assignment) => $assignment->role)->all());
+        $intent = NodeExecutorInput::intent((string) $node->id, $node->user, 'executor-'.AgentDelivery::key($node), $roles,
+            $delivery->artifacts(), [$public], $delivery->version());
+        $nodes[(string) $role] = $intent === null ? null : [...$intent, 'bus_url' => null, 'bus_path' => NodeBusAccess::Path,
+            'bus_guard' => null, 'bus_guard_path' => NodeBusAccess::GuardPath];
+    }
+
+    return ['nodes' => $nodes];
 }
 
 function envLine(string $env, string $name, string $value): string
@@ -266,6 +304,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
 
     $result = match ($input['mode'] ?? null) {
         'key' => proofKey($secretPath, base_path('.env')),
+        'install' => proofInstall($secretPath, $input),
         'order' => proofOrder($secretPath, $input),
         'publish' => proofPublish($secretPath, $input),
         'round_trip' => proofRoundTrip($input),

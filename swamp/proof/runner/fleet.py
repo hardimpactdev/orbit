@@ -1,9 +1,11 @@
 """The nested fleet as the runner sees it: shell on a Node and the real `orbit` CLI. Tests replace this class."""
+import hashlib
 import json
 import os
 import pwd
 import runpy
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -50,30 +52,34 @@ class FleetError(Exception):
 
 
 # The agent the nested Nodes run, executor included (docs/cli/proof/proof.mdx#the-agent-under-test). The nested Gateway gives its Nodes
-# the delivery that `apps/agent/delivery/manifest.json` of the checkout names (config `orbit.agent.delivery`), so a converge there installs
-# the executor of that delivery. The checkout's pin is that delivery while the agent source is the pinned commit; otherwise the run builds
-# the agent source of the checkout once, keyed by its commit, and every batch installs that build.
+# the delivery that `apps/agent/delivery/manifest.json` of the checkout names (config `orbit.agent.delivery`). While the agent source is
+# the pinned commit that delivery is the pin; otherwise the run builds the agent source of the checkout once, keyed by its commit. Either
+# way its Linux artifacts sit in one cache folder a commit, and every batch's setup installs that one executor and verifies it runs.
 AGENT_SOURCE = CHECKOUT / 'apps/agent'
 AGENT_PIN = CHECKOUT / 'apps/gateway/resources/agent/frozen-manifest.json'
 AGENT_DELIVERY = AGENT_SOURCE / 'delivery/manifest.json'
-GUEST_DELIVERY = '/var/cache/orbit-proof/agent'   # where each nested Node keeps the built artifacts that its converge downloads
+GUEST_DELIVERY = '/var/cache/orbit-proof/agent'   # where each nested Node keeps the artifacts that its converge installs
+EXECUTOR_KEY = 'executor-linux-x86_64'
+EXECUTOR_PATH = '/usr/local/libexec/orbit-executor'
+EXECUTOR_UNIT = 'orbit-executor.service'
 BUILD_SECONDS = 1500
 
 
 def delivery_cache():
-    """The built deliveries, one folder a commit, in the home of the user that runs the runner: they outlive the checkout's resets."""
+    """The deliveries, one folder a commit, in the home of the user that runs the runner: they outlive the checkout's resets."""
     return Path(outer_home()) / '.cache/orbit-proof/agent'
 
 
 def agent_source_commit():
-    """The last commit that changed the agent source. Uncommitted agent source is refused: the report names the commit it ran."""
-    commit = Fleet.must([str(AGENT_SOURCE / 'scripts/source-commit')], 'cannot read the agent source commit').stdout.strip()
+    """The last commit that changed the agent source, by the delivery's own pathspecs (`apps/agent/source-paths.json`, as
+    `scripts/source-commit` reads them). Agent source that is not committed, a tracked change or an untracked file alike, is refused:
+    the report names the commit whose executor ran."""
     paths = json.loads((AGENT_SOURCE / 'source-paths.json').read_text())
-    dirty = Fleet.must(['git', '-C', str(CHECKOUT), 'status', '--porcelain', '--', *(f'apps/agent/{path}' for path in paths)],
+    dirty = Fleet.must(['git', '-C', str(CHECKOUT), 'status', '--porcelain', '--untracked-files=all', '--', *paths],
                        'cannot read the agent source state').stdout.strip()
     if dirty:
-        raise FleetError('the agent source has uncommitted changes: commit them, so the proof builds and names the executor of a commit')
-    return commit
+        raise FleetError('the agent source has uncommitted or untracked changes: commit them, so the proof builds and names the executor of a commit')
+    return Fleet.must([str(AGENT_SOURCE / 'scripts/source-commit')], 'cannot read the agent source commit').stdout.strip()
 
 
 def build_env():
@@ -97,49 +103,80 @@ def rust_toolchain():
                'cannot add the static Linux target for the agent build', timeout=300)
 
 
+def file_sha256(path):
+    with open(path, 'rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def fetch_pin(pin, staged):
+    """The pin's Linux artifacts, each checked against its pinned digest, and the pin as the folder's manifest."""
+    staged.mkdir(parents=True)
+    for key, artifact in pin['artifacts'].items():
+        if key.endswith('linux-x86_64'):
+            target = staged / artifact['path']
+            Fleet.must(['curl', '--silent', '--show-error', '--fail', '--location', '--max-time', '180', '--output', str(target), artifact['url']],
+                       f'cannot fetch the pinned {key}', timeout=190)
+            if file_sha256(target) != artifact['sha256']:
+                raise FleetError(f'the pinned {key} does not match its digest')
+    (staged / 'manifest.json').write_text(json.dumps(pin, indent=2) + '\n')
+
+
+def build_delivery(commit, staged):
+    rust_toolchain()
+    try:
+        done = subprocess.run([str(AGENT_SOURCE / 'scripts/build-delivery'), str(staged), '--commit', commit], capture_output=True, text=True,
+                              timeout=BUILD_SECONDS, env=build_env(), cwd=str(AGENT_SOURCE), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise FleetError(f'cannot build the agent source {commit}: {type(error).__name__}') from error
+    if done.returncode != 0:
+        raise FleetError(f'cannot build the agent source {commit}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+
+
 def candidate_delivery(build=False):
-    """`(manifest, folder)`: the pin and no folder when the agent source is the pinned commit, else the cached build of the agent source
-    commit and its folder. Only `build` builds a missing one; a batch that finds none is an infrastructure failure that names the commit."""
-    pin = json.loads(AGENT_PIN.read_bytes())
+    """`(manifest, folder, source)`: the delivery of the agent source commit, `source` `pin` when that commit is the pinned one, else
+    `build`. The source must be clean before anything else is read. Only `build` fills a missing cache folder (a download of the pin's
+    artifacts, or a build); a batch that finds none is an infrastructure failure that names the commit. A failed fill leaves no folder."""
     commit = agent_source_commit()
-    if commit == pin['commit']:
-        return pin, None
+    pin = json.loads(AGENT_PIN.read_bytes())
+    source = 'pin' if commit == pin['commit'] else 'build'
     folder = delivery_cache() / commit
     if not (folder / 'manifest.json').is_file():
         if not build:
-            raise FleetError(f'no build of the agent source {commit}: the proof run builds it before its first batch')
-        rust_toolchain()
+            raise FleetError(f'no delivery of the agent source {commit}: the proof run prepares it before its first batch')
         staged = folder.with_name(f'.{commit}-{os.getpid()}')
+        shutil.rmtree(staged, ignore_errors=True)
         try:
-            done = subprocess.run([str(AGENT_SOURCE / 'scripts/build-delivery'), str(staged), '--commit', commit], capture_output=True, text=True,
-                                  timeout=BUILD_SECONDS, env=build_env(), cwd=str(AGENT_SOURCE), stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise FleetError(f'cannot build the agent source {commit}: {type(error).__name__}') from error
-        if done.returncode != 0:
-            raise FleetError(f'cannot build the agent source {commit}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
-        try:
-            staged.rename(folder)
-        except OSError:
-            if not (folder / 'manifest.json').is_file():   # another run of the same commit placed it first
-                raise
-    return json.loads((folder / 'manifest.json').read_bytes()), folder
+            if source == 'pin':
+                fetch_pin(pin, staged)
+            else:
+                build_delivery(commit, staged)
+            try:
+                staged.rename(folder)
+            except OSError:
+                if not (folder / 'manifest.json').is_file():   # another run of the same commit placed it first
+                    raise
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)   # a failed fill, or the loser of a race, leaves no partial artifacts
+    manifest = json.loads((folder / 'manifest.json').read_bytes())
+    if source == 'pin' and manifest != pin:
+        raise FleetError(f'the cached delivery of {commit} is not the pin')
+    return manifest, folder, source
 
 
 def place_delivery(manifest, folder, guests):
-    """Give the nested Nodes the candidate delivery: a build's Linux artifacts are pushed to each Node, where its URL names them, and
-    the nested Gateway's delivery manifest names the candidate. Returns the manifest that the observers install, and whether the
-    Gateway's manifest changed (its long-running workers then read it again)."""
-    if folder is not None:
-        artifacts = {}
-        for key, artifact in manifest['artifacts'].items():
-            if not key.endswith('linux-x86_64'):
-                continue
-            for guest in guests:
-                Fleet.must(['incus', 'file', 'push', '--create-dirs', '--mode', '0644', str(folder / artifact['path']),
-                            f'{guest}{GUEST_DELIVERY}/{artifact["path"]}'], f'cannot give {guest} the built agent')
-            # The nested Gateway reads `path` (AgentDelivery::localFile) and a converge downloads `url` on its Node: both are the pushed file.
-            artifacts[key] = {**artifact, 'path': f'{GUEST_DELIVERY}/{artifact["path"]}', 'url': f'file://{GUEST_DELIVERY}/{artifact["path"]}'}
-        manifest = {**manifest, 'artifacts': artifacts}
+    """Give the nested Nodes the delivery: its Linux artifacts are pushed to each Node, where its URL names them, and the nested
+    Gateway's delivery manifest names them. Returns the manifest that the observers install, and whether the Gateway's manifest changed
+    (its long-running workers then read it again)."""
+    artifacts = {}
+    for key, artifact in manifest['artifacts'].items():
+        if not key.endswith('linux-x86_64'):
+            continue
+        for guest in guests:
+            Fleet.must(['incus', 'file', 'push', '--create-dirs', '--mode', '0644', str(folder / artifact['path']),
+                        f'{guest}{GUEST_DELIVERY}/{artifact["path"]}'], f'cannot give {guest} the agent delivery')
+        # The nested Gateway reads `path` (AgentDelivery::localFile) and a converge downloads `url` on its Node: both are the pushed file.
+        artifacts[key] = {**artifact, 'path': f'{GUEST_DELIVERY}/{artifact["path"]}', 'url': f'file://{GUEST_DELIVERY}/{artifact["path"]}'}
+    manifest = {**manifest, 'artifacts': artifacts}
     body = json.dumps(manifest, indent=2) + '\n'
     if AGENT_DELIVERY.is_file() and AGENT_DELIVERY.read_text() == body:
         return manifest, False
@@ -150,6 +187,44 @@ def place_delivery(manifest, folder, guests):
     return manifest, True
 
 
+def executor_intents(node_ids):
+    """The executor install of each Node as the nested Gateway's converge plans it (NodeExecutorInput), keyed by the proof key's public
+    half: null for a Node whose roles enable no family."""
+    command = ['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'runuser', '-u', 'orbit', '--', 'env', 'HOME=' + NODE_HOME,
+               'ORBIT_HOME=' + NODE_HOME + '/.orbit', 'php', NODE_CHECKOUT + '/tools/swamp-proof-guest/executor-order.php']
+    try:
+        done = subprocess.run(command, input=json.dumps({'mode': 'install', 'nodes': node_ids}), capture_output=True, text=True, timeout=60)
+        intents = json.loads(done.stdout)['nodes']
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as error:
+        raise FleetError(f'cannot plan the executor install on the nested Gateway: {type(error).__name__}') from error
+    return intents
+
+
+def install_executors(fleet, manifest, controller, collections):
+    """Install and configure the delivery's executor on every nested Node whose roles enable a family, with the converge's own tasks
+    (`tasks/node-executor.yml`), then verify that the file on disk and the running process are that executor. `{role: sha256}`."""
+    want = manifest['artifacts'][EXECUTOR_KEY]['sha256']
+    intents = executor_intents({role: node['node_id'] for role, node in fleet.nodes.items()})
+    planned = {GUEST_PREFIX + role: intent for role, intent in intents.items() if intent is not None}
+    for host, intent in planned.items():
+        if intent.get('skip') is not None or intent.get('plan_error') is not None or intent.get('sha256') != want:
+            raise FleetError(f'{host}: the planned executor is not the delivery: {intent.get("skip") or intent.get("plan_error") or intent.get("sha256")}')
+    if not planned:
+        raise FleetError('no nested Node runs an executor family')
+    Fleet.must(['env', 'ANSIBLE_CONFIG=' + str(CHECKOUT / 'swamp/ansible/ansible.cfg'), 'ANSIBLE_COLLECTIONS_PATH=' + str(collections),
+                str(controller / 'ansible-playbook'), '-i', ','.join(planned) + ',', '-e', json.dumps({'proof_executor_intents': planned}),
+                str(CHECKOUT / 'swamp/ansible/proof-executors.yml')], 'cannot install the delivery executor on the proof fleet', timeout=240)
+    digests = {}
+    for host in planned:
+        role = host[len(GUEST_PREFIX):]
+        script = (f'pid=$(systemctl show -p MainPID --value {EXECUTOR_UNIT}); test "$pid" -gt 0 && '
+                  f'sha256sum {EXECUTOR_PATH} /proc/$pid/exe | cut -d" " -f1')
+        done = Fleet.must(['incus', 'exec', host, '--', 'sh', '-c', script], f'{host}: cannot read the running executor')
+        found = done.stdout.split()
+        if found != [want, want]:
+            raise FleetError(f'{host}: the installed and running executor are not the delivery: {found} != {want}')
+        digests[role] = want
+    return digests
 # The outer machine is the machine this runner runs on and that holds the nested containers. Its facts come from this
 # process alone: the user that runs it. Nothing here asks which kind of machine it is.
 def outer_home():
@@ -179,7 +254,8 @@ class Fleet:
 
     def __init__(self, nodes):
         self.nodes = nodes
-        self.agent = None   # the agent delivery the prepared Nodes run: {commit, version, source}
+        self.agent = None   # the agent delivery the prepared Nodes run: {commit, version, source, executor_sha256}
+        self.executor = None   # its executor on the outer machine, which fixtures install on a Node: {file, sha256}
         self._checkout_shift = None
 
     def sh(self, node, command, timeout=60, stdin_text=None):
@@ -432,7 +508,7 @@ def proof_controller():
 
 
 def prepare_observers():
-    built, folder = candidate_delivery()
+    built, folder, source = candidate_delivery()
     candidate, changed = place_delivery(built, folder, [GUEST_PREFIX + role for role in ROLES])
     # The guest's prerequisites are restored from base, but the checkout owns the callbacks, vault key patterns and proof release. Prepare through that
     # checkout's Ansible play before even the discovery CLI runs. A failed reload must stop the proof, including on a later retry
@@ -455,7 +531,11 @@ def prepare_observers():
                 str(CHECKOUT / 'swamp/ansible/proof-observers.yml')],
                'cannot prepare the candidate observers on the proof fleet', timeout=280)
     fleet = discover()
-    fleet.agent = {'commit': built['commit'], 'version': built['version'], 'source': 'pin' if folder is None else 'build'}
+    # Before any case: the delivery's executor, installed and configured as a converge does, and verified on disk and running.
+    install_executors(fleet, candidate, controller, collections)
+    executor = built['artifacts'][EXECUTOR_KEY]
+    fleet.agent = {'commit': built['commit'], 'version': built['version'], 'source': source, 'executor_sha256': executor['sha256']}
+    fleet.executor = {'file': str(folder / executor['path']), 'sha256': executor['sha256']}
     return fleet
 
 
@@ -467,6 +547,7 @@ def prepare():
         prepared = json.loads(done.stdout)
         fleet = Fleet(prepared['nodes'])
         fleet.agent = prepared['agent']
+        fleet.executor = prepared['executor']
         return fleet
     except (ValueError, TypeError, KeyError) as error:
         # Stray text comes before the fleet's line, so the start of the output names it.
@@ -485,7 +566,7 @@ def evidence_root(env=os.environ):
 if __name__ == '__main__':
     try:
         prepared = prepare_observers()
-        print(json.dumps({'nodes': prepared.nodes, 'agent': prepared.agent}))
+        print(json.dumps({'nodes': prepared.nodes, 'agent': prepared.agent, 'executor': prepared.executor}))
     except Exception as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

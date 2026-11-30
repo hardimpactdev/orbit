@@ -421,14 +421,15 @@ def command_setup(args):
 
 
 def command_build(args):
-    """Build the agent source of the checkout once for the run, unless the pin is that build or the cache holds it (fleet.candidate_delivery).
-    One JSON line that names the commit; exit 1 when the build fails."""
+    """Prepare the delivery of the checkout's agent source once for the run: the pin's artifacts, or a build, each cached by the commit
+    (fleet.candidate_delivery). One JSON line that names the commit; exit 1 when it fails, which fails the run."""
     try:
-        manifest, folder = fleet_module.candidate_delivery(build=True)
+        manifest, _folder, source = fleet_module.candidate_delivery(build=True)
     except fleet_module.FleetError as error:
         print(json.dumps({'build': 'failed', 'failed': [str(error)[:300]]}))
         return 1
-    print(json.dumps({'build': 'ok', 'agent': {'commit': manifest['commit'], 'version': manifest['version'], 'source': 'pin' if folder is None else 'build'}}))
+    print(json.dumps({'build': 'ok', 'agent': {'commit': manifest['commit'], 'version': manifest['version'], 'source': source,
+                                                'executor_sha256': manifest['artifacts'][fleet_module.EXECUTOR_KEY]['sha256']}}))
     return 0
 
 

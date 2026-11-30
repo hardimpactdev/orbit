@@ -252,8 +252,9 @@ class MandatoryPreparationTest(unittest.TestCase):
 class FleetPreparationTest(unittest.TestCase):
     def test_candidate_collections_and_grants_are_prepared_before_the_discovery_cli(self):
         calls = []
-        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, None)), \
+        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
                 patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
+                patch.object(fleet_module, 'install_executors', return_value={}), \
                 patch.object(fleet_module.Fleet, 'must', side_effect=lambda argv, why, **kwargs: calls.append(argv)), \
                 patch.object(fleet_module, 'discover', side_effect=lambda: calls.append('discover') or FakeFleet()):
             fleet_module.prepare_observers()
@@ -273,8 +274,9 @@ class FleetPreparationTest(unittest.TestCase):
         tasks = yaml.safe_load((PROOF.parent / 'ansible/tasks/gateway-swamp-grants.yml').read_text())
         wait = next(task['ansible.builtin.wait_for']['timeout'] for task in tasks if 'ansible.builtin.wait_for' in task)
         reload = next(task['ansible.builtin.command']['argv'] for task in tasks if task.get('register') == 'current_control_reload')
-        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, None)), \
+        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
                 patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
+                patch.object(fleet_module, 'install_executors', return_value={}), \
                 patch.object(fleet_module.subprocess, 'run') as run, patch.object(fleet_module, 'discover'):
             run.return_value.returncode = 0
             fleet_module.prepare_observers()
@@ -285,7 +287,7 @@ class FleetPreparationTest(unittest.TestCase):
         self.assertGreaterEqual(gateway.kwargs['timeout'], command_budget + 10)
 
     def test_preparation_has_one_hard_budget_including_discovery(self):
-        done = type('Done', (), {'stdout': '{"nodes": {"app-dev": {"node_id": 1}}, "agent": {}}'})()
+        done = type('Done', (), {'stdout': '{"nodes": {"app-dev": {"node_id": 1}}, "agent": {}, "executor": {}}'})()
         with patch.object(fleet_module.Fleet, 'must', return_value=done) as must:
             fleet = fleet_module.prepare()
         self.assertEqual(fleet.nodes, {'app-dev': {'node_id': 1}})
@@ -293,7 +295,7 @@ class FleetPreparationTest(unittest.TestCase):
         self.assertEqual(must.call_args.kwargs['timeout'], 340)
 
     def test_missing_or_invalid_candidate_pin_fails_before_preparation(self):
-        with tempfile.TemporaryDirectory() as directory, \
+        with tempfile.TemporaryDirectory() as directory, patch.object(fleet_module, 'agent_source_commit', return_value='a' * 40), \
                 patch.object(fleet_module, 'AGENT_PIN', Path(directory) / 'apps/gateway/resources/agent/frozen-manifest.json'):
             pin = Path(directory) / 'apps/gateway/resources/agent/frozen-manifest.json'
             pin.parent.mkdir(parents=True)
@@ -306,8 +308,9 @@ class FleetPreparationTest(unittest.TestCase):
                     must.assert_not_called()
 
     def test_failed_observer_preparation_stops_before_any_discovery_or_case(self):
-        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, None)), \
+        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
                 patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
+                patch.object(fleet_module, 'install_executors', return_value={}), \
                 patch.object(fleet_module.Fleet, 'must', side_effect=[None, None, fleet_module.FleetError('observer checksum refused')]), \
                 patch.object(fleet_module, 'discover') as discover:
             with self.assertRaisesRegex(fleet_module.FleetError, 'observer checksum refused'):

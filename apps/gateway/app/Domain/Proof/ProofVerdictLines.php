@@ -70,23 +70,47 @@ final class ProofVerdictLines
     }
 
     /**
-     * The agent delivery that the nested Nodes ran, executor included: the first `{"batch", "agent"}` line of a batch's setup
-     * (docs/cli/proof/proof.mdx#the-agent-under-test). `source` is `pin` when it is the checkout's pinned release, `build` when the
-     * run built the checkout's agent source. Evidence only, separate from case verdicts.
+     * The executor the nested Nodes ran (docs/cli/proof/proof.mdx#the-agent-under-test): every batch's report carries one
+     * `{"batch", "agent"}` line, the delivery its setup installed and verified on the Nodes, or a null `agent` when the setup verified
+     * none. `source` is `pin` or `build`; `commit` is the agent source commit and `executor_sha256` the digest that ran.
+     * `error` is `absent` when no batch line exists, `unknown` when a batch line is not a recognized delivery, and `conflicting` when
+     * two batches name different executors. Separate from case verdicts; the projection decides what an error does to the verdict.
      *
-     * @return array{commit:string,version:string,source:string}|null
+     * @return array{executor: array{commit:string,version:string,source:string,executor_sha256:string}|null, error: 'absent'|'unknown'|'conflicting'|null}
      */
-    public static function executor(string $report): ?array
+    public static function executor(string $report): array
     {
+        $found = [];
         foreach (explode("\n", $report) as $text) {
+            if (! self::isAgent($text)) {
+                continue;
+            }
             $line = json_decode(trim($text), true);
-            $agent = is_array($line) && is_string($line['batch'] ?? null) ? ($line['agent'] ?? null) : null;
-            if (is_array($agent) && is_string($agent['commit'] ?? null) && preg_match('/^[0-9a-f]{40}$/', $agent['commit']) === 1
-                && is_string($agent['version'] ?? null) && in_array($agent['source'] ?? null, ['pin', 'build'], true)) {
-                return ['commit' => $agent['commit'], 'version' => $agent['version'], 'source' => $agent['source']];
+            $agent = is_array($line) ? ($line['agent'] ?? null) : null;
+            if (! is_array($agent) || ! is_string($agent['commit'] ?? null) || preg_match('/^[0-9a-f]{40}$/', $agent['commit']) !== 1
+                || ! is_string($agent['version'] ?? null) || $agent['version'] === '' || ! in_array($agent['source'] ?? null, ['pin', 'build'], true)
+                || ! is_string($agent['executor_sha256'] ?? null) || preg_match('/^[0-9a-f]{64}$/', $agent['executor_sha256']) !== 1) {
+                return ['executor' => null, 'error' => 'unknown'];
+            }
+            $found[] = ['commit' => $agent['commit'], 'version' => $agent['version'], 'source' => $agent['source'], 'executor_sha256' => $agent['executor_sha256']];
+        }
+        if ($found === []) {
+            return ['executor' => null, 'error' => 'absent'];
+        }
+        foreach ($found as $agent) {
+            if ($agent !== $found[0]) {
+                return ['executor' => null, 'error' => 'conflicting'];
             }
         }
 
-        return null;
+        return ['executor' => $found[0], 'error' => null];
+    }
+
+    /** Whether the line is a batch's executor line (`{"batch", "agent"}`), recognized or not: never a verdict. */
+    public static function isAgent(string $line): bool
+    {
+        $decoded = json_decode(trim($line), true);
+
+        return is_array($decoded) && is_string($decoded['batch'] ?? null) && array_key_exists('agent', $decoded) && ! array_key_exists('id', $decoded);
     }
 }

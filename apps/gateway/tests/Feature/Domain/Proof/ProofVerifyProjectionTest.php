@@ -13,7 +13,9 @@ use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 uses(LazilyRefreshDatabase::class);
 
 const VERIFY_RUN_ID = '0f6a3a2e-5b0c-4b51-93a4-6f1d6c9d0a11';
-const VERIFY_PASSED = '{"id": "main", "verdict": "passed", "secs": 9.5}';
+// Every batch's setup names the executor it installed and verified (ProofVerdictLines::executor).
+const VERIFY_AGENT = '{"batch": "fresh-fleet", "agent": {"commit": "cccccccccccccccccccccccccccccccccccccccc", "version": "0.57.0", "source": "build", "executor_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}}';
+const VERIFY_PASSED = '{"id": "main", "verdict": "passed", "secs": 9.5}'."\n".VERIFY_AGENT;
 const VERIFY_FAILED = '{"id": "deny", "verdict": "failed", "cause": "assertion", "secs": 4, "failed": ["ufw"]}';
 const VERIFY_UNRUN = '{"id": "late", "verdict": "unrun", "cause": "infrastructure", "secs": 0, "failed": ["run stopped: the fleet or the batch setup did not succeed"]}';
 
@@ -110,9 +112,28 @@ it('exposes batch reset seconds as evidence without changing the verdict', funct
 });
 
 it('names the executor commit that the nested Nodes ran', function (): void {
-    $agent = '{"batch":"fresh-fleet","agent":{"commit":"'.str_repeat('c', 40).'","version":"0.57.0","source":"build"}}';
-    $projected = app(ProofVerifyProjection::class)->apply(verifyOperation(), verifyEnded('succeeded', VERIFY_PASSED."\n".$agent));
+    $projected = app(ProofVerifyProjection::class)->apply(verifyOperation(), verifyEnded('succeeded', VERIFY_PASSED));
 
     expect($projected->status)->toBe(OperationStatus::Succeeded)
-        ->and($projected->result['executor'])->toBe(['commit' => str_repeat('c', 40), 'version' => '0.57.0', 'source' => 'build']);
+        ->and($projected->result['executor'])->toBe(['commit' => str_repeat('c', 40), 'version' => '0.57.0', 'source' => 'build', 'executor_sha256' => str_repeat('d', 64)])
+        ->and($projected->result['executor_error'])->toBeNull();
+});
+
+it('fails passed cases whose executor is absent, unknown or conflicting', function (string $lines, string $error): void {
+    $projected = app(ProofVerifyProjection::class)->apply(verifyOperation(), verifyEnded('succeeded', '{"id": "main", "verdict": "passed", "secs": 9.5}'.$lines));
+
+    expect($projected->status)->toBe(OperationStatus::Failed)
+        ->and($projected->error_code)->toBe(ProofVerifyProjection::ExecutorUnknown)
+        ->and($projected->result['executor'])->toBeNull()
+        ->and($projected->result['executor_error'])->toBe($error);
+})->with([
+    'absent' => ['', 'absent'],
+    'unknown' => ["\n".'{"batch": "fresh-fleet", "agent": null}', 'unknown'],
+    'conflicting' => ["\n".VERIFY_AGENT."\n".str_replace('cccc', 'eeee', VERIFY_AGENT), 'conflicting'],
+]);
+
+it('keeps the run failure of a run whose cases never ran, with no executor', function (): void {
+    $projected = app(ProofVerifyProjection::class)->apply(verifyOperation(), verifyEnded('failed', VERIFY_UNRUN));
+
+    expect($projected->error_code)->toBe('proof.run_failed')->and($projected->result['executor_error'])->toBe('absent');
 });
