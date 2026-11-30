@@ -3283,6 +3283,14 @@ non_command_output:
   task: Name the cause
   field: ansible.builtin.set_fact.linux_failure
   reason: Maps Ansible failure metadata to a public error code; does not parse command output.
+- file: tool-release.yml
+  task: Name the cause
+  field: ansible.builtin.set_fact.release_failure
+  reason: Maps Ansible failure metadata to a public error code; does not parse command output.
+- file: tool-release.yml
+  task: Record the failure
+  field: ansible.builtin.set_fact.release_result.error_code
+  reason: Maps Ansible failure metadata to a public error code; does not parse command output.
 - file: operation-process-upgrade.yml
   task: Refuse a layout without a relative current link to a release
   field: ansible.builtin.assert.that[4]

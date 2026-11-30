@@ -14,5 +14,7 @@ final readonly class EnableAiRouterData
         public string $routerUrl,
         #[SensitiveParameter]
         public string $managementKey,
+        #[SensitiveParameter]
+        public ?string $clientKey = null,
     ) {}
 }

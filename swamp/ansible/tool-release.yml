@@ -1,0 +1,283 @@
+---
+# One release Tool on its Node (docs/decisions/0274-provision-routed-agent-clients-on-agent-nodes.md#release-tool-manager): the Gateway
+# admitted the pinned tarball's URL and its SHA-256 or SHA-512 checksum, the binary's name and its path in the tarball, the version folder root and the link.
+#   install or update: unless the link already points at the pinned version, download into staging, check the SHA-256 before anything
+#   is unpacked, unpack into a new version folder, check the binary, link it beside the link and move that onto the link with one
+#   rename, then read the link back. Any failure before the rename removes the new folder; the link stays as it was.
+#   remove: drop the link and the version folders.
+# It writes `result.json` in the run folder: `{"outcome", "installed_version", "error_code"}`, with outcome `installed`,
+# `unchanged`, `removed` or `failed`.
+- name: Address the Node
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags: [always]
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    run: "{{ lookup('ansible.builtin.env', 'ORBIT_RUN') }}"
+    intent: "{{ lookup('ansible.builtin.file', run ~ '/intent.json') | from_json }}"
+  tasks:
+    - name: Pin the host keys of the Node
+      ansible.builtin.known_hosts:
+        path: "{{ run }}/known_hosts"
+        name: "{{ intent.ssh.target.host if intent.ssh.target.port == 22 else '[' ~ intent.ssh.target.host ~ ']:' ~ intent.ssh.target.port }}"
+        key: "{{ intent.ssh.target.host if intent.ssh.target.port == 22 else '[' ~ intent.ssh.target.host ~ ']:' ~ intent.ssh.target.port }} {{ item }}"
+        state: present
+      loop: "{{ intent.ssh.target.host_keys }}"
+
+    - name: Address the Node
+      ansible.builtin.add_host:
+        name: "node-{{ intent.node_id }}"
+        groups: [release_nodes]
+        ansible_host: "{{ intent.ssh.target.host }}"
+        ansible_user: "{{ intent.ssh.target.user }}"
+        ansible_port: "{{ intent.ssh.target.port }}"
+        ansible_ssh_private_key_file: "{{ intent.ssh.identity_file }}"
+
+- name: Apply the release Tool
+  hosts: release_nodes
+  gather_facts: false
+  tags: [release]
+  vars:
+    run: "{{ lookup('ansible.builtin.env', 'ORBIT_RUN') }}"
+    run_id: "{{ lookup('ansible.builtin.env', 'ORBIT_RUN_ID') }}"
+    intent: "{{ lookup('ansible.builtin.file', run ~ '/intent.json') | from_json }}"
+    release: "{{ intent.release }}"
+    version: "{{ intent.desired_version | default('', true) }}"
+    release_folder: "{{ release.root }}/{{ version }}-{{ run_id }}"
+    release_stage: "{{ release.root }}/.stage-{{ run_id }}"
+    # The owner of the release folders and the link; root on a Node.
+    release_owner: root
+  tasks:
+    - name: Apply on the Node
+      block:
+        - name: Read the link
+          ansible.builtin.stat: { path: "{{ release.link }}", get_checksum: false }
+          register: release_link
+          become: true
+          timeout: 60
+
+        # The link points at a binary inside one version folder directly beneath the Tool's folder, such as
+        # `<root>/<version>-<run>/package/claude`. That folder holds Orbit's markers: `.orbit-version`, and `.orbit-binary`, the path of
+        # the binary the install linked, which an update to a pin whose binary moved still reads.
+        - name: Name the linked version folder
+          ansible.builtin.set_fact:
+            release_linked: >-
+              {%- set target = release_link.stat.lnk_source | default('') if release_link.stat.islnk | default(false) else '' -%}
+              {%- set inside = target[(release.root | length) + 1:] if target.startswith(release.root ~ '/') else '' -%}
+              {%- set parts = inside.split('/', 1) -%}
+              {{ {'folder': release.root ~ '/' ~ parts[0], 'binary': parts[1]} if parts | length == 2 and parts[0] != '' and parts[1] != '' else {} }}
+
+        - name: Read the linked version
+          when: release_linked.folder is defined
+          ansible.builtin.slurp: { src: "{{ release_linked.folder }}/.orbit-version" }
+          register: release_current
+          failed_when: false
+          become: true
+          timeout: 60
+
+        - name: Read the linked binary path
+          when: release_linked.folder is defined
+          ansible.builtin.slurp: { src: "{{ release_linked.folder }}/.orbit-binary" }
+          register: release_current_binary
+          failed_when: false
+          become: true
+          timeout: 60
+
+        # The link is the Tool's only when it points at the pinned binary, or at the one its install recorded, of a version folder that
+        # holds Orbit's marker: any other file there, a hand-made link or one elsewhere in the Tool's folder included, is not Orbit's.
+        - name: Refuse a destination the Tool does not own
+          ansible.builtin.assert:
+            that: >-
+              not release_link.stat.exists or (release_link.stat.islnk and release_linked.folder is defined and release_current.content is defined
+              and release_linked.binary in [release.source, (release_current_binary.content | default('') | b64decode | trim)])
+            fail_msg: tool.release_destination_unmanaged
+            quiet: true
+
+        - name: Name the linked version
+          ansible.builtin.set_fact:
+            release_installed: "{{ (release_current.content | default('') | b64decode | trim) if release_current.content is defined else '' }}"
+
+        - name: Remove the release
+          when: intent.verb == 'remove'
+          block:
+            # Only Orbit's version folders, the ones with its marker, go; anything else under the Tool's folder stays.
+            - name: Find the version folders Orbit made
+              ansible.builtin.find: { paths: "{{ release.root }}", patterns: ".orbit-version", hidden: true, recurse: true, depth: 2, file_type: file }
+              register: release_marked
+              become: true
+              timeout: 60
+
+            - name: Drop the link and Orbit's version folders
+              ansible.builtin.file: { path: "{{ item }}", state: absent }
+              loop: "{{ ([release.link] if release_link.stat.exists else []) + (release_marked.files | map(attribute='path') | map('dirname') | list) }}"
+              become: true
+              timeout: 60
+
+            - name: Drop the Tool's folder once it is empty
+              ansible.builtin.command: { argv: [rmdir, --ignore-fail-on-non-empty, --, "{{ release.root }}"] }
+              changed_when: true
+              failed_when: false
+              become: true
+              timeout: 60
+
+            - name: Record the removal
+              ansible.builtin.set_fact: { release_result: { outcome: removed, installed_version: null, error_code: null } }
+
+        - name: Keep the linked release
+          when: intent.verb != 'remove' and release_installed == version
+          ansible.builtin.set_fact: { release_result: { outcome: unchanged, installed_version: "{{ version }}", error_code: null } }
+
+        - name: Install the release
+          when: intent.verb != 'remove' and release_installed != version
+          block:
+            - name: Make the folders
+              ansible.builtin.file: { path: "{{ item }}", state: directory, owner: "{{ release_owner }}", mode: "0755" }
+              loop: ["{{ release.root }}", "{{ release.link | dirname }}", "{{ release_stage }}"]
+              become: true
+              timeout: 60
+
+            # get_url refuses a file whose digest differs, the pin's SHA-256 or SHA-512, before anything is unpacked.
+            - name: Download the tarball
+              ansible.builtin.get_url:
+                url: "{{ release.url }}"
+                dest: "{{ release_stage }}/release.tar.gz"
+                checksum: "{{ release.checksum }}"
+                mode: "0600"
+                timeout: 60
+              become: true
+              timeout: 900
+
+            - name: Make the version folder
+              ansible.builtin.file: { path: "{{ release_folder }}", state: directory, owner: "{{ release_owner }}", mode: "0755" }
+              become: true
+              timeout: 60
+
+            - name: Unpack the tarball
+              ansible.builtin.unarchive: { src: "{{ release_stage }}/release.tar.gz", dest: "{{ release_folder }}", remote_src: true }
+              become: true
+              timeout: 120
+
+            - name: Read the binary
+              ansible.builtin.stat: { path: "{{ release_folder }}/{{ release.source }}", get_checksum: false }
+              register: release_binary
+              become: true
+              timeout: 60
+
+            - name: Refuse a tarball without the binary
+              ansible.builtin.assert:
+                that: release_binary.stat.exists and release_binary.stat.executable
+                fail_msg: tool.release_layout_mismatch
+                quiet: true
+
+            - name: Record the version
+              ansible.builtin.copy: { dest: "{{ release_folder }}/.orbit-version", content: "{{ version }}\n", owner: "{{ release_owner }}", mode: "0644" }
+              become: true
+              timeout: 60
+
+            - name: Record the binary path
+              ansible.builtin.copy: { dest: "{{ release_folder }}/.orbit-binary", content: "{{ release.source }}\n", owner: "{{ release_owner }}", mode: "0644" }
+              become: true
+              timeout: 60
+
+            - name: Link the binary beside the link
+              ansible.builtin.file: { src: "{{ release_folder }}/{{ release.source }}", dest: "{{ release.link }}.next", state: link, force: true }
+              become: true
+              timeout: 60
+
+            - name: Mark the link switch
+              ansible.builtin.set_fact: { release_switched: false }
+
+            # One rename: a reader finds the old binary or the new one, never neither.
+            - name: Move the link onto the link
+              ansible.builtin.command: { argv: [mv, -T, "{{ release.link }}.next", "{{ release.link }}"] }
+              changed_when: true
+              become: true
+              timeout: 60
+
+            - name: Note the link switch
+              ansible.builtin.set_fact: { release_switched: true }
+
+            - name: Read the link back
+              ansible.builtin.stat: { path: "{{ release.link }}", get_checksum: false }
+              register: release_after
+              become: true
+              timeout: 60
+
+            - name: Check the link
+              ansible.builtin.assert:
+                that: release_after.stat.lnk_source | default('') == release_folder ~ '/' ~ release.source
+                fail_msg: tool.release_link_failed
+                quiet: true
+
+            - name: Record the install
+              ansible.builtin.set_fact: { release_result: { outcome: installed, installed_version: "{{ version }}", error_code: null } }
+          rescue:
+            - name: Name the cause
+              ansible.builtin.set_fact:
+                release_failure: >-
+                  {{ ansible_failed_result.msg if (ansible_failed_result.msg | default('') is match('^tool\.[a-z_]+$'))
+                     else ('tool.release_checksum_mismatch' if 'checksum' in (ansible_failed_result.msg | default('') | lower) else 'tool.release_download_failed')
+                     if ansible_failed_task.name == 'Download the tarball' else 'tool.release_failed' }}
+
+            # Whether the link moved is read from the link itself, never from the rename's status: a rename can complete and still
+            # report a failure. Once it points at the new folder, it goes back to the old binary first, if there was one.
+            - name: Read the link after the failure
+              ansible.builtin.stat: { path: "{{ release.link }}", get_checksum: false }
+              register: release_now
+              become: true
+              timeout: 60
+
+            - name: Point the link back at the old binary
+              when: >-
+                (release_switched | default(false) or (release_now.stat.lnk_source | default('')).startswith(release_folder ~ '/'))
+                and (release_link.stat.islnk | default(false))
+              ansible.builtin.file: { src: "{{ release_link.stat.lnk_source }}", dest: "{{ release.link }}", state: link, force: true }
+              failed_when: false
+              become: true
+              timeout: 60
+
+            - name: Read the link after the restore
+              ansible.builtin.stat: { path: "{{ release.link }}", get_checksum: false }
+              register: release_back
+              become: true
+              timeout: 60
+
+            # The new folder goes only when the link, as read now, does not point into it: the active binary is never removed.
+            - name: Remove the new version folder
+              when: not (release_back.stat.lnk_source | default('')).startswith(release_folder ~ '/')
+              ansible.builtin.file: { path: "{{ item }}", state: absent }
+              loop: ["{{ release_folder }}", "{{ release.link }}.next"]
+              become: true
+              timeout: 60
+
+            - name: Fail after the removal
+              ansible.builtin.assert:
+                that: false
+                fail_msg: "{{ release_failure }}"
+                quiet: true
+          always:
+            - name: Remove the staging folder
+              ansible.builtin.file: { path: "{{ release_stage }}", state: absent }
+              become: true
+              timeout: 60
+      rescue:
+        - name: Record the failure
+          ansible.builtin.set_fact:
+            release_result:
+              outcome: failed
+              installed_version: "{{ release_installed | default('', true) or none }}"
+              error_code: "{{ ansible_failed_result.msg if (ansible_failed_result.msg | default('') is match('^tool\\.[a-z_]+$')) else 'tool.release_failed' }}"
+      always:
+        - name: Write the result
+          delegate_to: localhost
+          ansible.builtin.copy: { dest: "{{ run }}/result.json", content: "{{ release_result | to_json }}", mode: "0600" }
+          vars:
+            ansible_connection: local
+            ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+        - name: Fail the phase on a failed release
+          ansible.builtin.assert:
+            that: release_result.outcome != 'failed'
+            fail_msg: "{{ release_result.error_code | default('tool.release_failed', true) }}"
+            quiet: true

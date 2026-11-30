@@ -73,6 +73,28 @@ final class OperationIdempotency
         }
     }
 
+    /**
+     * Admits under the request's key an Operation of another kind than the request names, such as the `tool.release` of a
+     * `tool.install` of a release Tool, and binds the request's own kind and key to it, so a repeat of the request replays it. The
+     * admitted kind keys it by the request's kind as well, so the same key on another request kind, such as the `tool.remove` of that
+     * Tool, admits its own Operation.
+     *
+     * @param  Closure(): Operation  $callback
+     */
+    public function as(string $kind, Closure $callback): Operation
+    {
+        if ($this->key === null || $this->kind === null || $this->kind === $kind) {
+            return $callback();
+        }
+        [$requested, $key, $fingerprint] = [$this->kind, $this->key, $this->fingerprint];
+        $operation = $this->swap($kind, $requested.':'.$key, $fingerprint, $callback, $this->parent);
+        if (! DB::table(self::Aliases)->where('kind', $requested)->where('key', $key)->exists()) {
+            DB::table(self::Aliases)->insert(['kind' => $requested, 'key' => $key, 'fingerprint' => $fingerprint, 'operation_id' => $operation->id]);
+        }
+
+        return $operation;
+    }
+
     /** Binds a caller's key to the returned receipt inside the same admission transaction. */
     public function bind(Operation $operation): Operation
     {

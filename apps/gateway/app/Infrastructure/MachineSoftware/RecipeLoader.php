@@ -400,7 +400,10 @@ final readonly class RecipeLoader
                 }
                 $this->object($part, $field, [...($programless ? ['version', 'artifacts'] : ['version', 'artifacts', 'bin']),
                     ...(property_exists($part, 'trust_module') ? ['trust_module'] : []), ...(property_exists($part, 'dev_only') ? ['dev_only'] : []),
+                    ...(property_exists($part, 'node_only') ? ['node_only'] : []),
                 ]);
+                // A CLI that only agent Nodes install, through its Tool: the container agent folder leaves it out.
+                $this->require(! property_exists($part, 'node_only') || ($part->node_only === true && $folder === 'agent'), "{$field}.node_only: expected true in the agent folder, or no field.");
                 // A development tool, such as a language server, that the production runtime folder leaves out.
                 $this->require(! property_exists($part, 'dev_only') || $part->dev_only === true, "{$field}.dev_only: expected true, or no field.");
                 $version = $this->text($part->version, "{$field}.version");
@@ -409,7 +412,7 @@ final readonly class RecipeLoader
                 $this->require(array_keys(get_object_vars($artifacts)) === $architectures, "{$field}.artifacts: expected exactly one amd64 pin.");
                 $artifact = $this->artifact($artifacts->{$architectures[0]}, "{$field}.artifacts.{$architectures[0]}", $name, 'artifact', $version);
                 $trustModule = property_exists($part, 'trust_module') ? $this->trustModule($part->trust_module, $folder, $artifact, $field) : null;
-                $parts[$name] = new FolderPin($version, $artifact, $bin, $trustModule, property_exists($part, 'dev_only'));
+                $parts[$name] = new FolderPin($version, $artifact, $bin, $trustModule, property_exists($part, 'dev_only'), property_exists($part, 'node_only'));
             }
             $this->require($parts !== [], "instances.{$folder}: expected at least one part.");
             // Chromium in every container loads the runtime folder's one trust module (docs/reference/development-containers.md#trust).

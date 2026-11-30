@@ -10,6 +10,7 @@ use App\Infrastructure\Tools\AptToolManager;
 use App\Infrastructure\Tools\ComposerToolManager;
 use App\Infrastructure\Tools\HomebrewCaskToolManager;
 use App\Infrastructure\Tools\HomebrewToolManager;
+use App\Infrastructure\Tools\ReleaseToolManager;
 use App\Infrastructure\Tools\ToolCommandBudget;
 use App\Infrastructure\Tools\VpToolManager;
 use Illuminate\Support\ServiceProvider;
@@ -32,6 +33,7 @@ final class ToolsServiceProvider extends ServiceProvider
                 app(HomebrewToolManager::class),
                 app(HomebrewCaskToolManager::class),
                 app(ConnServerToolManager::class),
+                app(ReleaseToolManager::class),
             ]),
         );
     }

@@ -10,7 +10,9 @@ use App\Domain\Settings\SettingScope;
 use App\Domain\Settings\SettingScopeType;
 use App\Domain\Settings\SettingValueProtection;
 use App\Domain\Shared\ResourceOperationException;
+use App\Models\Node;
 use Illuminate\Support\Facades\DB;
+use SensitiveParameter;
 
 final readonly class AiRouterState
 {
@@ -51,6 +53,30 @@ final readonly class AiRouterState
         return $this->settings->get($this->scope(), AiRouterSettings::RouterUrl);
     }
 
+    /**
+     * The router's origin as Nodes and the Gateway reach it: the scheme, host and port of its recorded URL, with no path. Setup may
+     * record a URL local to the collector, such as `http://127.0.0.1:8317`; a loopback host becomes the router Node's WireGuard address.
+     */
+    public function reachableOrigin(): string
+    {
+        $url = $this->routerUrl();
+        $parts = is_string($url) ? parse_url($url) : false;
+        if (! is_array($parts) || ! isset($parts['scheme'], $parts['host'])) {
+            throw new ResourceOperationException('ai_router.disabled', 'Set up the ai-router extension with ai-router:setup first.', 409);
+        }
+        // An IPv6 literal keeps its brackets: the authority needs them before a port.
+        $host = $parts['host'];
+        $bare = trim($host, '[]');
+        if ($bare === 'localhost' || $bare === '::1' || str_starts_with($bare, '127.')) {
+            $address = Node::query()->whereKey($this->nodeId())->value('wireguard_ip');
+            $address = is_string($address) ? $address
+                : throw new ResourceOperationException('ai_router.node_invalid', 'The router Node has no WireGuard address to reach its local router URL.', 409);
+            $host = str_contains($address, ':') ? '['.$address.']' : $address;
+        }
+
+        return $parts['scheme'].'://'.$host.(isset($parts['port']) ? ':'.$parts['port'] : '');
+    }
+
     public function managementKey(): ?string
     {
         return $this->settings->get($this->scope(), AiRouterSettings::ManagementKey);
@@ -73,8 +99,9 @@ final readonly class AiRouterState
         string $managementKey,
         string $readToken,
         string $controlToken,
+        #[SensitiveParameter] ?string $clientKey = null,
     ): void {
-        DB::transaction(function () use ($nodeId, $cacheConnection, $routerUrl, $managementKey, $readToken, $controlToken): void {
+        DB::transaction(function () use ($nodeId, $cacheConnection, $routerUrl, $managementKey, $readToken, $controlToken, $clientKey): void {
             app(ProcessOwnershipClaim::class)->forNode($nodeId, AiRouterProcess::NAME);
             $scope = $this->scope();
             $this->settings->put($scope, AiRouterSettings::Enabled, '1');
@@ -84,6 +111,10 @@ final readonly class AiRouterState
             $this->settings->put($scope, AiRouterSettings::ManagementKey, $managementKey, SettingValueProtection::Secret);
             $this->settings->put($scope, AiRouterSettings::ReadToken, $readToken, SettingValueProtection::Secret);
             $this->settings->put($scope, AiRouterSettings::ControlToken, $controlToken, SettingValueProtection::Secret);
+            // A setup without it keeps the one it stored before.
+            if ($clientKey !== null) {
+                $this->settings->put($scope, AiRouterSettings::ClientKey, $clientKey, SettingValueProtection::Secret);
+            }
         });
     }
 
@@ -94,6 +125,7 @@ final readonly class AiRouterState
         $this->settings->delete($scope, AiRouterSettings::ManagementKey);
         $this->settings->delete($scope, AiRouterSettings::ReadToken);
         $this->settings->delete($scope, AiRouterSettings::ControlToken);
+        $this->settings->delete($scope, AiRouterSettings::ClientKey);
     }
 
     private function scope(): SettingScope

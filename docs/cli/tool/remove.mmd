@@ -23,7 +23,12 @@ sequenceDiagram
     %%> - the recipe owns the package; removing it would break the role
     %%> - a Tool owns its package only when Orbit recorded it: a successful install, an adoption or a convergence that installed it; no failure, retry, cleanup or sibling changes that
     %%> - withdrawing a host Conn membership leaves the service running and excludes it from future release rollouts
+    %%> - removing a `release` Tool runs `tool.release`, its own phase (the `tool/release` chart), which drops its link and version folders
     GW-->>CLI: Tool removed<br/>package or service kept
+  else a `release` Tool
+    GW->>SW: Start run, release intent<br/>operation-tool-release
+    %%> What it does:
+    %%> - `tool.release` drops the Tool's link and version folders (the `tool/release` chart)
   else Orbit owns the package, or the Tool's apt repository needs a repin
     GW->>SW: Start run, full intent<br/>operation-tool-write
     GW-->>CLI: 202 Accepted<br/>task #5135

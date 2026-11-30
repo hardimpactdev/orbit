@@ -30,6 +30,7 @@ use App\Domain\Tools\ToolPackageProtection;
 use App\Domain\Tools\ToolPolicy;
 use App\Domain\Tools\ToolStatus;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
+use App\Infrastructure\Tools\ReleaseToolManager;
 use App\Models\AptRepository;
 use App\Models\Node;
 use App\Models\Operation;
@@ -83,7 +84,11 @@ final readonly class StartToolOperationAction
 
                 return $operation;
             }
-            $operation = $this->operations->execute('tool.'.$verb, 'node_tools', $nodeId, $nodeId, $input, 'operator', $requestId, lockKey: $manager->name()->scope()->operationLockKey($nodeId));
+            // A release Tool runs its own phase, which checks and unpacks the pinned tarball (ReleaseToolManager).
+            $operation = $manager instanceof ReleaseToolManager
+                ? app(OperationIdempotency::class)->as(ReleaseToolManager::Kind, fn (): Operation => $this->operations->execute(ReleaseToolManager::Kind, 'node_tools', $nodeId, $nodeId,
+                    [...$input, 'verb' => $verb, 'release' => $manager->artifact($package)], 'operator', $requestId, lockKey: $manager->name()->scope()->operationLockKey($nodeId)))
+                : $this->operations->execute('tool.'.$verb, 'node_tools', $nodeId, $nodeId, $input, 'operator', $requestId, lockKey: $manager->name()->scope()->operationLockKey($nodeId));
             if ($verb !== 'remove' && $operation->wasRecentlyCreated) {
                 $tool?->update(['desired_version' => $definition->version, 'version_constraint' => $definition->constraint, 'apt_repository_id' => $repositoryRecord?->id]);
             }
@@ -157,6 +162,7 @@ final readonly class StartToolOperationAction
             // Only physical work needs the native SSH target and manager setup.
             $input['ssh'] = app(SwampSshExecutionInput::class)->forNode($node);
             $input['setup'] = $verb === 'install' ? app(ToolManagerIntent::class)->nativeInput($node, $manager->name()) : null;
+
         }
 
         return $input;
