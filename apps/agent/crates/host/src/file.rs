@@ -2,7 +2,8 @@
 //! and `replace` of the route family. A file's content is a blob, or the bytes of another plain file on the same host.
 //!
 //! With `at`, the path is inside one Incus instance on the Node, reached through `incus file` alone ([`crate::at`]): a file
-//! with a numeric owner and content from a blob or a plain file on the Node (`node_file`), a folder, or the absence of either.
+//! with a numeric owner and content from a blob or a plain file on the Node (`node_file`), a folder, a link, or the absence of
+//! any of them.
 
 use std::fs as stdfs;
 use std::io::Read as _;
@@ -48,6 +49,17 @@ enum Input {
     },
 }
 
+impl Input {
+    /// `Ok` unless the Node path the order acts on, or below it for a recursive removal, is the executor's own configuration
+    /// ([`crate::own`]).
+    fn outside_own(&self, system: &impl System) -> Result<(), Failure> {
+        match self {
+            Self::File { path, .. } | Self::Directory { path, .. } | Self::Link { path, .. } | Self::Absent { path, recursive: false } => crate::own::outside(system, path, crate::own::Reach::Path),
+            Self::Absent { path, recursive: true } => crate::own::outside(system, path, crate::own::Reach::Below),
+        }
+    }
+}
+
 /// What an order with `at` asks for inside the instance.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
@@ -58,6 +70,9 @@ enum InInput {
     /// A folder, made with the owner and mode when missing; its parent must be a folder. A folder that is there answers 0
     /// without an owner or mode check.
     Directory { at: At, path: String, owner: Ids },
+    /// A link to `target`, made with `incus file create --type=symlink --force` when nothing is there or a link there points
+    /// elsewhere; its parent must be a folder. A file or a folder in its place fails, and nothing changes.
+    Link { at: At, path: String, target: String },
     /// Nothing at the path. A folder goes with its tree only when `recursive` is set.
     Absent {
         at: At,
@@ -94,6 +109,7 @@ pub fn file_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
         return file_in(system, input);
     }
     let input: Input = parse(input)?;
+    input.outside_own(system)?;
     let failed = |detail: String| Failure::new("file.ensure_failed", detail);
     match input {
         Input::File { path, content, source_path, source_sha256, owner, from_sha256 } => {
@@ -270,6 +286,16 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             }
             Ok(1)
         }
+        InInput::Link { at, path, target } => {
+            if !at.valid() || !crate::bounded(&path) || !link_target(&target) {
+                return Err(invalid("link"));
+            }
+            // Only a destination the Node's link policy names: a missing or unsafe policy admits none.
+            if !crate::policy::admits(system, &path).map_err(failed)? {
+                return Err(invalid("link: a destination the Node's link policy does not name"));
+            }
+            link_in(system, &at, &path, &target).map_err(failed)
+        }
         InInput::Absent { at, path, recursive } => {
             if !at.valid() || !absolute(&path) {
                 return Err(invalid("absent"));
@@ -286,6 +312,111 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             Ok(1)
         }
     }
+}
+
+/// The steps of [`link_in`] after which a test can stop the order as a crash would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkStep {
+    /// The new link is at the staging name.
+    Staged,
+    /// The exchange put the old link at the staging name.
+    Exchanged,
+}
+
+/// What a test runs at a step of [`link_in`]; `true` stops the order there and leaves every entry as it is.
+#[cfg(test)]
+pub(crate) type StepHook = std::boxed::Box<dyn Fn(LinkStep) -> bool>;
+
+#[cfg(test)]
+thread_local! {
+    /// The [`StepHook`] of this test thread.
+    pub(crate) static LINK_STEP: std::cell::RefCell<Option<StepHook>> = std::cell::RefCell::new(None);
+}
+
+/// Whether a test stops the order at `step`; never outside the tests.
+fn stopped(step: LinkStep) -> bool {
+    #[cfg(test)]
+    if LINK_STEP.with(|hook| hook.borrow().as_ref().is_some_and(|hook| hook(step))) {
+        return true;
+    }
+    let _ = step;
+    false
+}
+
+/// Converges the link at `path` inside a verified local container ([`At::guest`]) to `target`, and answers 1 for a change and
+/// 0 when it already points there. Its parent opens from the init's root with no link on the way, the parent itself included,
+/// and no mount crossed, so the folder is the one `path` names. Through that folder's descriptor, before anything else, a
+/// link at the one staging name of `path` ([`crate::guest::staging`]) is removed: what an interrupted order left there. The
+/// entry itself is then read with `readlinkat`, and anything but a link or nothing there fails and nothing changes.
+///
+/// The new link is made at the staging name with `symlinkat`, which fails for a name that is there. That entry is opened
+/// `O_PATH | O_NOFOLLOW` and must be the link just made ([`crate::guest::own_link`]); it takes the owner of the container's
+/// `/`, its root as `incus file` made links, through that descriptor (`fchownat(AT_EMPTY_PATH)`), never by name. It moves into
+/// place with `renameat2`: `RENAME_NOREPLACE` where nothing was, else `RENAME_EXCHANGE`, after which the entry it took the
+/// place of, now at the staging name, must be a link, or the exchange is undone and the call fails. The old link goes, the
+/// folder is synced, the target is read back as bytes, and the init's pid is read again.
+fn link_in(system: &impl System, at: &At, path: &str, target: &str) -> Result<u32, String> {
+    use rustix::fs::{AtFlags, RenameFlags};
+    let (parent, leaf) = crate::guest::split(path).ok_or_else(|| format!("{path} has no parent"))?;
+    let guest = at.guest(system)?;
+    let folder = guest.folder(parent)?.ok_or_else(|| format!("the parent of {path} is not there"))?;
+    let staging = crate::guest::staging(leaf);
+    crate::guest::clear_link(&folder, &staging)?;
+    let changed = match crate::guest::read_link(&folder, leaf)? {
+        Err(kind) => return Err(format!("{path} is a {kind}, not a link")),
+        Ok(Some(held)) if held == target.as_bytes() => 0,
+        Ok(held) => {
+            let (uid, gid) = guest.root_owner()?;
+            rustix::fs::symlinkat(target, &folder, staging.as_str()).map_err(|error| format!("{staging}: {error}"))?;
+            if stopped(LinkStep::Staged) {
+                return Err(format!("{path}: stopped after the link was staged"));
+            }
+            // Only a link goes: a second name of another link put in its place loses that name alone.
+            let undo = |error: String| {
+                let _ = crate::guest::clear_link(&folder, &staging);
+                error
+            };
+            let staged = crate::guest::own_link(&folder, &staging, target).map_err(undo)?;
+            rustix::fs::chownat(&staged, "", Some(rustix::fs::Uid::from_raw(uid)), Some(rustix::fs::Gid::from_raw(gid)), AtFlags::EMPTY_PATH)
+                .map_err(|error| undo(format!("{staging}: {error}")))?;
+            let flags = if held.is_some() { RenameFlags::EXCHANGE } else { RenameFlags::NOREPLACE };
+            rustix::fs::renameat_with(&folder, staging.as_str(), &folder, leaf, flags).map_err(|error| undo(format!("{path}: {error}")))?;
+            if stopped(LinkStep::Exchanged) {
+                return Err(format!("{path}: stopped after the exchange"));
+            }
+            if held.is_some() {
+                // The entry now at the staging name is the one replaced: it must still be a link.
+                if !matches!(crate::guest::read_link(&folder, &staging), Ok(Ok(Some(_)))) {
+                    let _ = rustix::fs::renameat_with(&folder, staging.as_str(), &folder, leaf, RenameFlags::EXCHANGE);
+                    let _ = crate::guest::clear_link(&folder, &staging);
+                    return Err(format!("{path} changed during the call and is not a link"));
+                }
+                crate::guest::clear_link(&folder, &staging)?;
+            }
+            crate::guest::sync(&folder)?;
+            1
+        }
+    };
+    let back = crate::guest::read_link(&folder, leaf)?;
+    at.still(system, &guest)?;
+    if back != Ok(Some(target.as_bytes().to_vec())) {
+        return Err(format!("{path} read-back"));
+    }
+    Ok(changed)
+}
+
+/// Whether `incus file create` keeps `target` as it is spelled: 1 to 4095 bytes, no NUL or line break, no leading `-`, and in
+/// its clean form, so the client's path cleaning changes nothing: no empty or `.` component, no trailing `/`, and `..` only
+/// as the leading components of a relative target.
+fn link_target(target: &str) -> bool {
+    let relative = !target.starts_with('/');
+    let parts: Vec<&str> = target.split('/').skip(usize::from(!relative)).collect();
+    let leading = parts.iter().take_while(|part| **part == "..").count();
+    (1..=4095).contains(&target.len())
+        && !target.contains(['\0', '\n'])
+        && !target.starts_with('-')
+        && parts.iter().all(|part| !part.is_empty() && *part != ".")
+        && parts.iter().skip(if relative { leading } else { 0 }).all(|part| *part != "..")
 }
 
 /// The bytes and identity of the plain file at `source`, opened without following a link. A source that cannot be read

@@ -163,6 +163,10 @@ Clone preparation installs the Orbit root CA from `/etc/orbit/agent/ca.pem` into
 
 `InstanceAgentInstructions` renders up to 32 files (32 KiB total) into the container's instruction folder owned by root, alongside an empty `.skills` directory.
 
+### Link destinations
+
+The executor makes a link inside a container only at a destination that the Node's link policy names ([Row 2 options](/reference/executor#row-2-options)). The Gateway renders the policy in `NodeExecutorInput::linkDestinations`, and the Node's converge writes it to `/etc/orbit/executor/link-destinations` as `root:root 0644`. It names the four agent instruction links from `InstanceAgentInstructions::links()`, a mail `.socket` unit in `/etc/systemd/system/sockets.target.wants`, and the two trust names in `/etc/ssl/certs`. An order cannot change it.
+
 ### The machine name
 
 Each container writes its presented machine name into `/etc/hostname`, `/etc/machine-info`, and `/etc/hosts` (`127.0.1.1`).

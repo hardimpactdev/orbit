@@ -29,6 +29,16 @@ it('pins the binary digest, the keys, the Node id and the role allowlist for app
     ]);
 });
 
+it('renders the link policy: the four agent instruction links, mail sockets and the two trust names', function () use ($artifacts): void {
+    $hex = str_repeat('[0-9a-f]', 8);
+
+    expect(NodeExecutorInput::intent('7', 'orbit', 'executor-linux-x86_64', [RoleName::AppDev], $artifacts, ['k'], '0.15.0')['link_destinations'] ?? null)
+        ->toBe("# The destinations file.ensure link with at may make a link at, rendered by the Gateway.\n"
+            ."/home/agent/.claude/CLAUDE.md\n/home/agent/.codex/AGENTS.md\n/home/agent/.claude/skills\n/home/agent/.agents/skills\n"
+            ."/etc/systemd/system/sockets.target.wants/*.socket\n/etc/ssl/certs/*.pem\n"
+            ."/etc/ssl/certs/{$hex}.[0-9]\n/etc/ssl/certs/{$hex}.[0-9][0-9]\n");
+});
+
 it('runs the executor from a plain service that only starts and restarts it', function (): void {
     expect(NodeExecutorInput::unit())->toContain("ExecStart=/usr/local/libexec/orbit-executor serve\n", "Restart=always\n", "LimitNOFILE=1048576\n", "WantedBy=multi-user.target\n")
         ->not->toContain('ExecStartPre')->not->toContain('Type=oneshot')->not->toContain('.path')->not->toContain('.socket');

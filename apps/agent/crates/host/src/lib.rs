@@ -34,6 +34,8 @@ mod account_ensure;
 mod acl;
 mod at;
 mod guest;
+mod own;
+mod policy;
 mod conn;
 mod config;
 mod dotenv;
@@ -63,6 +65,8 @@ mod account_tests;
 mod at_tests;
 #[cfg(test)]
 mod guest_tests;
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
@@ -361,6 +365,17 @@ pub trait System {
         orbit_executor_incus::Inner::open(socket_root, socket).map(|inner| -> Box<dyn InnerIncus> { Box::new(inner) }).map_err(|failure| failure.detail)
     }
 
+    /// Where the Node's link policy is, if this system has one ([`crate::policy`]).
+    fn link_policy(&self) -> Option<&Path> {
+        None
+    }
+
+    /// The executor's own configuration folder, where the link policy lives, if this system has one: no Node file order acts
+    /// on it ([`crate::own`]).
+    fn own_config(&self) -> Option<&Path> {
+        None
+    }
+
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
     fn root_ids(&self) -> (u32, u32) {
         (0, 0)
@@ -400,18 +415,42 @@ pub(crate) fn clean(command: &mut Command) -> &mut Command {
 #[derive(Debug, Clone)]
 pub struct NodeSystem {
     blobs: PathBuf,
+    links: Option<PathBuf>,
+    own: Option<PathBuf>,
 }
 
 impl NodeSystem {
     /// A system that reads blobs from `blobs`, the executor's content cache.
     pub fn new(blobs: impl Into<PathBuf>) -> Self {
-        Self { blobs: blobs.into() }
+        Self { blobs: blobs.into(), links: None, own: None }
+    }
+
+    /// The system with the Node's link policy at `path`: the destinations `file.ensure` `link` with `at` admits.
+    #[must_use]
+    pub fn with_link_policy(mut self, path: impl Into<PathBuf>) -> Self {
+        self.links = Some(path.into());
+        self
+    }
+
+    /// The system with the executor's own configuration folder at `path`, which no Node file order may act on.
+    #[must_use]
+    pub fn with_own_config(mut self, path: impl Into<PathBuf>) -> Self {
+        self.own = Some(path.into());
+        self
     }
 }
 
 impl System for NodeSystem {
     fn root(&self) -> &Path {
         Path::new("/")
+    }
+
+    fn link_policy(&self) -> Option<&Path> {
+        self.links.as_deref()
+    }
+
+    fn own_config(&self) -> Option<&Path> {
+        self.own.as_deref()
     }
 
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
@@ -647,6 +686,9 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in
         // its init's UTS namespace.
         (5, "hostname.ensure", &["hostname.ensure_at"]),
+        // `file.ensure` takes `state: "link"` with `at`: a link inside one Incus instance, read with `incus file pull --archive`
+        // and replaced with `incus file create --type=symlink --force` when its target differs.
+        (5, "file.ensure", &["file.ensure_at_link"]),
         // `systemd.unit.restart` takes `at: {instance, socket_root, socket}`: the unit inside an instance of an inner Incus,
         // restarted through that Incus's exec API.
         (5, "systemd.unit.restart", &["systemd.unit.restart_at_nested"]),
