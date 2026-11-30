@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\AiRouter\Domain;
 
+use App\Domain\Instances\InstanceGitHubKey;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Tasks\TaskKey;
@@ -50,16 +51,21 @@ final readonly class AiRouterModelForwarder
     }
 
     /**
-     * Every path goes to the guard, but the two Orbit routes of a task copy (/reference/ai-router#orbit-routes-for-task-copies): each
-     * exact path goes to its one fixed Gateway path, over HTTPS to the Gateway's WireGuard address, trusting only the Orbit root
-     * certificate the Node agent holds. No other path of the Gateway API is reachable. The copy's own key decides at the Gateway.
+     * Every path goes to the guard, but the Orbit routes of a task copy (/reference/ai-router#orbit-routes-for-task-copies) and every
+     * container's GitHub token route: each exact path goes to its one fixed Gateway path, over HTTPS to the Gateway's WireGuard address,
+     * trusting only the Orbit root certificate the Node agent holds. No other path of the Gateway API is reachable. The copy's own key,
+     * or the container's GitHub key, decides at the Gateway.
      */
     public function caddyfile(string $address, string $guardOrigin, string $gatewayAddress): string
     {
         $port = self::Port;
+        // Each task copy route, and every container's public GitHub read token route (/reference/development-containers#github-read-token).
+        $paths = [...array_combine(array_map(static fn (string $route): string => TaskKey::Path.'/'.$route, self::OrbitRoutes),
+            array_map(static fn (string $route): string => '/api/v1/copy/'.$route, self::OrbitRoutes)),
+            InstanceGitHubKey::Path.'/token' => '/api/v1/github/token'];
         $routes = '';
-        foreach (self::OrbitRoutes as $route) {
-            $routes .= "\thandle ".TaskKey::Path."/{$route} {\n\t\trewrite * /api/v1/copy/{$route}\n"
+        foreach ($paths as $path => $target) {
+            $routes .= "\thandle {$path} {\n\t\trewrite * {$target}\n"
                 ."\t\treverse_proxy https://{$gatewayAddress} {\n\t\t\theader_up Host {$gatewayAddress}\n"
                 ."\t\t\ttransport http {\n\t\t\t\ttls_trust_pool file ".NodeAgentFootprint::CertificatePath."\n\t\t\t}\n\t\t}\n\t}\n";
         }

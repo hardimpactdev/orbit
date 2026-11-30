@@ -152,7 +152,9 @@ it('admits the Node at the guard and records a forwarder with no key, as one run
             ."\t\t\ttransport http {\n\t\t\t\ttls_trust_pool file /etc/orbit/agent/ca.pem\n")
         ->toContain("\thandle /orbit/v1/copy/pull-request {\n\t\trewrite * /api/v1/copy/pull-request\n")
         ->toContain("\thandle /orbit/v1/copy/handoff {\n\t\trewrite * /api/v1/copy/handoff\n")
-        ->and(substr_count($intent['forwarder']['caddyfile'], 'reverse_proxy https://'))->toBe(3)
+        // Every container's public GitHub read token route, the same way.
+        ->toContain("\thandle /orbit/v1/github/token {\n\t\trewrite * /api/v1/github/token\n\t\treverse_proxy https://10.6.0.2 {\n")
+        ->and(substr_count($intent['forwarder']['caddyfile'], 'reverse_proxy https://'))->toBe(4)
         ->and($intent['forwarder']['firewall'])->toBe(['desired' => [
             ['ufw', 'allow', 'in', 'on', 'orbitc0', 'proto', 'tcp', 'from', 'any', 'to', '10.251.33.1', 'port', '8319', 'comment', 'orbit:ai-router-forwarder'],
         ], 'remove' => []])
@@ -418,6 +420,8 @@ it('sends exactly the two Orbit routes to their fixed Gateway paths, and every o
         expect($send('GET', '/orbit/v1/copy/whoami'))->toBe('gateway GET host=10.6.0.2 uri=/api/v1/copy/whoami auth=Bearer copy-key')
             ->and($send('POST', '/orbit/v1/copy/pull-request'))->toBe('gateway POST host=10.6.0.2 uri=/api/v1/copy/pull-request auth=Bearer copy-key')
             ->and($send('POST', '/orbit/v1/copy/handoff'))->toBe('gateway POST host=10.6.0.2 uri=/api/v1/copy/handoff auth=Bearer copy-key')
+            ->and($send('GET', '/orbit/v1/github/token'))->toBe('gateway GET host=10.6.0.2 uri=/api/v1/github/token auth=Bearer copy-key')
+            ->and($send('GET', '/orbit/v1/github/token/x'))->toBe('guard uri=/orbit/v1/github/token/x')
             // Nothing else of the Gateway API: a near path, an encoded escape and the API path itself all go to the guard.
             ->and($send('GET', '/orbit/v1/copy/whoami/x'))->toBe('guard uri=/orbit/v1/copy/whoami/x')
             ->and($send('GET', '/orbit/v1/copy/whoami%2F..%2F..%2Ftasks'))->toStartWith('guard ')

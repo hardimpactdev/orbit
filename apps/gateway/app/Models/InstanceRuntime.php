@@ -44,6 +44,7 @@ use LogicException;
  * @property bool $fleet_start_pending
  * @property int|null $idmap_size
  * @property string|null $agent_key_hash the SHA-256 hash of a task copy's key for Orbit (TaskKey); null for every other container
+ * @property string|null $github_key_hash the SHA-256 hash of the container's key for the public GitHub read token (InstanceGitHubKey)
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  * @property-read Instance $instance
@@ -81,7 +82,7 @@ final class InstanceRuntime extends Model
 
     /** @var list<string> */
     #[\Override]
-    protected $hidden = ['agent_key_hash'];
+    protected $hidden = ['agent_key_hash', 'github_key_hash'];
 
     /** A container gets a guest address of its Node's bridge; the bridge keeps the first usable address. */
     protected static function booted(): void
