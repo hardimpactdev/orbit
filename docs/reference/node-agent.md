@@ -23,7 +23,7 @@ The agent binary also serves signed executor orders in a separate service mode. 
 - **Command mode (`orbit-agent command <name>`):** Runs one typed Node action over pinned SSH (or locally on the Gateway Node) and exits.
 - **Service entry points (`orbit-agent service <name>`):** Fixed systemd helpers such as `schedules-run <uuid>` and `schedules-complete <uuid>` ([Schedules](/reference/schedules#node-timers)).
 
-Recent agent versions changed the executor as follows.
+Recent agent versions changed the executor as follows. This tree builds agent `0.55.0` before the pin moves.
 
 - **Process restart:** Agent `0.33.0` adds `process.read_instance` and `process.restart`, the signed Process restart. ADR 0271 row 5 deletes them with `process.ensure_state` and `schedule.ensure_timer` ([the process family](/reference/executor#the-process-family)).
 - **Route update:** Agent `0.34.0` keeps the Gateway's Route update fenced until `tls.ensure_csr` and `route.publish_site` return, and `route.publish_site` reads its installed Caddyfile back ([route.update](/reference/gateway-engine#routeupdate)).
@@ -71,6 +71,8 @@ Agent `0.52.0` adds `content` to `file.read`: a byte range of the file (1 to 327
 Agent `0.53.0` gives `ufw.ensure_rule` a full tuple owned by its exact comment (feature `ufw.ensure_rule_tuple`) and a receipt fence (feature `ufw.ensure_rule_fenced`), and adds the read-only `ufw.rule.list`. Both are in the known firewall family, so family gates are unchanged.
 
 Agent `0.54.0` gives `git.history.read`'s `reachable` query `not_remotes` (feature `git.history.reachable_not_remotes`), `skip` paging with `next_skip` (feature `git.history.reachable_skip`), and `tips_refs` with blob lists for `tips` and `not` (feature `git.history.reachable_sets`). All are in the known git family, so family gates are unchanged.
+
+Agent `0.55.0` gives `incus.instance.read` a `ready` wait (feature `incus.instance.read_ready`) and `incus.instance.read` and `incus.instance.ensure` a `socket_root` (feature `incus.socket_root`); gives `http.probe` `at`, `request`, `prefix` and `body` (features `http.probe.at`, `http.probe.request`, `http.probe.prefix`, `http.probe.body`); gives `file.read` and `systemd.unit` reads and restarts an instance `at` (features `file.read_at`, `systemd.unit.read_at`, `systemd.unit.restart_at`) and restart `reset_failed` (feature `systemd.unit.restart_reset_failed`); and deletes `instance.destroy`, which the Gateway now composes from catalogue primitives. All are in the known incus, host and instance families, so family gates are unchanged.
 
 Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.ensure` to the [incus family](/reference/executor#the-incus-family) on app-dev. They speak the Incus API over its socket.
 

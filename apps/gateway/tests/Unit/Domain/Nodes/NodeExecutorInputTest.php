@@ -300,3 +300,20 @@ it('keeps the enabled families at agent 0.54.0, which adds reachable paging and 
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.53.0')['enabled'] ?? null);
     }
 });
+
+it('keeps the enabled families at agent 0.55.0, which adds incus, probe and host features and removes instance.destroy', function () use ($artifacts): void {
+    // Agent 0.55.0 adds incus readiness and socket_root (#4367), http.probe at/request/prefix/body (#4366) and host file.read and
+    // systemd.unit instance targeting with reset_failed (#4370), and drops the instance.destroy action (#4361). Each input is
+    // advertised as a feature, never as a family; the incus, host and instance families stay known at their versions.
+    foreach (['incus.instance.read_ready', 'incus.socket_root', 'http.probe', 'file.read_at', 'systemd.unit'] as $notFamily) {
+        expect(NodeExecutorInput::FamilySince)->not->toHaveKey($notFamily);
+    }
+    expect(NodeExecutorInput::FamilySince['incus'])->toBe('0.39.0')
+        ->and(NodeExecutorInput::FamilySince['host'])->toBe('0.36.0')
+        ->and(NodeExecutorInput::FamilySince['instance'])->toBe('0.19.0');
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.55.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.54.0')['enabled'] ?? null);
+    }
+});
