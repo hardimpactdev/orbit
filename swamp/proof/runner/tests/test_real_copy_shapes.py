@@ -32,7 +32,8 @@ class Lane(CloneLane):
     """Conn answers by the reader the Node reports and the workspace's phase; the bus records the orders each reader sends. A Conn
     destroy POST sends the read `post_read` names; the removal then succeeds on the engine."""
 
-    def __init__(self, disagree=None, changes=None, post_read='instance.work_read', post_state='clean', markers=()):
+    def __init__(self, disagree=None, changes=None, post_read='instance.work_read', post_state='clean', markers=(), folder='readable',
+                 read_of=COPY, features=CloneLane.GIT_FEATURES):
         self.node, self.prefix = 'app-dev', 'proof-clones-test'
         shaped = {'git_owner': 'orbit 1000', 'foreign_in_git': [], 'hook_markers': []}
         self.clones = {'owned': {'instance': COPY, 'shape': {'shape': 'foreign-git', 'state': shaped}},
@@ -41,6 +42,7 @@ class Lane(CloneLane):
         self.conn_before, self.via, self.phase, self.disagree, self.changes, self.reads = None, None, 'clean', disagree, changes, 0
         self.capability = self.composed_state = None
         self.post_read, self.post_state, self.markers, self.removed, self.guests, self.rows = post_read, post_state, list(markers), False, [], []
+        self.folder, self.read_of, self.features, self.puts, self.restarts = folder, read_of, list(features), [], []
 
     def api(self, method, path, body=None, key=None):
         return 200, {'conn': True}, {}
@@ -57,9 +59,17 @@ class Lane(CloneLane):
     def switch_reader(self, via):
         self.via = via
 
-    def set_composed_removal(self):
+    def put(self, node, path, content):
+        self.puts.append((node, path, content))
         self.via = 'composed'
-        return {'actions': list(self.COMPOSED)}
+
+    def systemctl(self, node, *args):
+        self.restarts.append(args)
+        return ''
+
+    def helper(self, *args):
+        """The executor's capability report after the switch wrote the composed families with the removal's."""
+        return {'actions': [*self.COMPOSED, *self.REMOVAL_ALSO], 'features': self.features}
 
     def set_capability(self, enabled):
         self.via = 'work_read'
@@ -81,22 +91,26 @@ class Lane(CloneLane):
         self.phase = 'dirty' if 'orbit-proof-untracked' in script and 'rm ' not in script else 'clean'
 
     def order(self, action, state=None):
+        # A git read targets the Node and names the container it reads; `instance.work_read` targets the Instance.
+        target = str(self.read_of) if action == 'instance.work_read' else str(NODE)
+        at = f'instance-{self.read_of}' if action.startswith('git.') else None
         with self.bus_lock:
             send = len(self.bus) + 1
-            self.bus.append({'event': 'order', 'send': send, 'target': str(NODE), 'action': action, 'at_ms': int(time.time() * 1000)})
+            self.bus.append({'event': 'order', 'send': send, 'target': target, 'action': action, 'at': at, 'at_ms': int(time.time() * 1000)})
             self.bus.append({'event': 'reply', 'send': send, 'status': 'output', 'state': state, 'at_ms': int(time.time() * 1000)})
 
     def conn(self, method, path, body=None, key=None):
         time.sleep(0.003)
         if method == 'POST':
-            if self.post_read:
-                self.order(self.post_read, self.post_state if self.post_read == 'instance.work_read' else None)
+            for action in ([self.post_read] if isinstance(self.post_read, str) else self.post_read or []):
+                self.order(action, self.post_state if action == 'instance.work_read' else None)
             time.sleep(0.003)
             if self.post_state != 'clean':
                 return 409, None, {'code': 'instance.unsaved_work'}, 9
             self.removed = True
             return 202, {'id': OPERATION}, {}, 9
-        for action in {'composed': ['git.worktree.read', 'incus.instance.read'], 'work_read': ['instance.work_read'], 'ssh': []}[self.via]:
+        composed = self.post_read if isinstance(self.post_read, list) else ['git.worktree.read', 'incus.instance.read']
+        for action in {'composed': composed, 'work_read': ['instance.work_read'], 'ssh': []}[self.via]:
             self.order(action)
         time.sleep(0.003)
         self.reads += 1
@@ -125,6 +139,8 @@ class Lane(CloneLane):
 
     def guest(self, node, *argv, stdin=None, timeout=45):
         self.guests.append(argv)
+        if argv[0] == 'sh' and 'test -d' in argv[2]:
+            return '\n'.join([self.folder, *(self.markers if self.folder == 'readable' else [])])
         return 'proof hook ran' if argv[0] == 'cat' else ''
 
     def node_has(self, path):
@@ -177,10 +193,37 @@ class RealCopyShapesTest(unittest.TestCase):
                          ('work_read', ['clean'], 'clean', 'engine'))
         self.assertEqual(lane.records['hooked-hooks-after-removal']['markers'], [])
 
-    def test_the_composed_conn_destroy_must_be_read_by_the_composed_reader(self):
+    def test_the_composed_conn_destroy_runs_the_real_switch_and_is_read_by_the_composed_reader(self):
         lane = Lane(post_read='git.worktree.read')
         lane.conn_destroy('owned', 'sibling', reader='composed')
+
         self.assertEqual(lane.records['owned-conn-destroy']['read']['reader'], 'composed')
+        self.assertEqual(lane.puts, [('app-dev', '/etc/orbit/executor/enabled', CloneLane.COMPOSED_FAMILIES + 'firewall\n' + CloneLane.FAMILIES)])
+        self.assertIn(('restart', clone_lifecycle.EXECUTOR_UNIT), lane.restarts)
+        self.assertEqual(lane.records['owned-conn-destroy']['advertisement']['features'], list(CloneLane.GIT_FEATURES))
+
+    def test_the_removal_switch_waits_for_every_git_feature(self):
+        wait = clone_lifecycle.wait_for
+        clone_lifecycle.wait_for = lambda read, message, seconds, interval=0.25: wait(read, message, 0.05, 0.01)
+        try:
+            with self.assertRaisesRegex(ProofFailure, 'did not advertise the composed read with the removal primitives'):
+                Lane(features=CloneLane.GIT_FEATURES[:1]).set_composed_removal()
+        finally:
+            clone_lifecycle.wait_for = wait
+
+    def test_a_file_read_alone_is_no_fresh_read_of_the_target(self):
+        with self.assertRaisesRegex(ProofFailure, 'did not send its own answered work read by the composed reader'):
+            Lane(post_read=['file.read']).conn_destroy('owned', 'sibling', reader='composed')
+        with self.assertRaisesRegex(ProofFailure, 'owned clean: the composed read sent'):
+            Lane(post_read=['file.read', 'incus.instance.read']).work_shapes(['owned'])
+
+    def test_a_read_of_another_clone_is_no_fresh_read_of_the_target(self):
+        with self.assertRaisesRegex(ProofFailure, 'did not send its own answered work read by the composed reader'):
+            Lane(post_read='git.worktree.read', read_of=SIBLING).conn_destroy('owned', 'sibling', reader='composed')
+        with self.assertRaisesRegex(ProofFailure, 'did not send its own answered work read by the default reader'):
+            Lane(read_of=SIBLING).conn_destroy('owned', 'sibling')
+        with self.assertRaisesRegex(ProofFailure, 'owned clean: the composed read sent'):
+            Lane(read_of=SIBLING).work_shapes(['owned'])
 
         with self.assertRaisesRegex(ProofFailure, 'did not send its own answered work read by the composed reader'):
             Lane(post_read='instance.work_read').conn_destroy('owned', 'sibling', reader='composed')
@@ -198,6 +241,13 @@ class RealCopyShapesTest(unittest.TestCase):
         with self.assertRaisesRegex(ProofFailure, 'a hook ran for hooked through its removal'):
             lane.conn_destroy('hooked', 'sibling')
         self.assertEqual(lane.records['hooked-hooks-after-removal']['content'], 'proof hook ran')
+
+    def test_a_hook_folder_gone_or_unreadable_after_the_removal_fails_the_case(self):
+        for folder in ('missing', 'unreadable'):
+            lane = Lane(folder=folder)
+            with self.assertRaisesRegex(ProofFailure, f'is {folder} after its removal'):
+                lane.conn_destroy('hooked', 'sibling')
+            self.assertEqual(lane.records['hooked-hooks-after-removal']['folder_status'], folder)
 
     def test_the_owned_sqlite_file_is_recorded_beneath_the_node_visible_checkout(self):
         lane = Lane()

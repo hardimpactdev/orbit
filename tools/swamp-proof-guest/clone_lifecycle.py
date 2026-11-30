@@ -907,13 +907,19 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         self.record(name + '-shape', {'instance': instance, **self.clones[name]['shape']})
 
     def hooks_unrun(self, name):
-        """After a hooked clone's removal: its hook folder on the Node, which outlives the clone, holds no marker."""
+        """After a hooked clone's removal: its armed hook folder on the Node, which outlives the clone, still exists, can be read and
+        holds no marker. A folder that is gone or cannot be read proves nothing, so it fails the case."""
         instance = self.clones[name]['instance']
         require(self.clones[name].get('shape', {}).get('shape') == 'hooks', f'{name} is not a hooked clone')
         require(self.runtime(instance) is None, f'{name} is not removed yet')
-        markers = self.hook_markers(instance)
-        content = self.guest(self.node, 'cat', f'{self.hook_dir(instance)}/{HOOK_MARKER}') if markers else ''
-        self.record(name + '-hooks-after-removal', {'instance': instance, 'folder': self.hook_dir(instance), 'markers': markers, 'content': content})
+        folder = self.hook_dir(instance)
+        status, *markers = (self.guest(self.node, 'sh', '-c', 'if ! test -d "$1"; then echo missing; '
+                                       'elif ! found=$(find "$1" -type f -printf "%P\\n"); then echo unreadable; '
+                                       'else echo readable; printf "%s" "$found"; fi', 'sh', folder) or 'missing').splitlines()
+        content = self.guest(self.node, 'cat', f'{folder}/{HOOK_MARKER}') if status == 'readable' and markers else ''
+        self.record(name + '-hooks-after-removal', {'instance': instance, 'folder': folder, 'folder_status': status, 'markers': markers,
+                                                    'content': content})
+        require(status == 'readable', f'the hook folder {folder} of {name} is {status} after its removal, so it proves no hook unrun')
         require(not markers, f'a hook ran for {name} through its removal: {content}')
         return markers
 
@@ -935,7 +941,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             found = self.helper('capabilities', self.node_id)
             actions, features = found['actions'], found.get('features', [])
             return found if ('instance.work_read' not in actions and all(action in actions for action in (*self.COMPOSED, *self.REMOVAL_ALSO))
-                             and self.SAFE_DIRECTORY in features) else None
+                             and all(feature in features for feature in self.GIT_FEATURES)) else None
 
         return wait_for(advertised, 'executor did not advertise the composed read with the removal primitives', 15)
 
@@ -975,10 +981,12 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                         code, answer, error, wall = self.conn('GET', f'instances/{instance}/work')
                         ended = int(time.time() * 1000)
                         require(code == 200 and answer['instance_id'] == instance, f'{name} {label} via {via}: HTTP {code} {error.get("code")}')
-                        orders, _replies = self.reads_between(instance, started, ended)
+                        orders, replies = self.reads_between(instance, started, ended)
                         actions = sorted({order['action'] for order in orders})
+                        fresh = self.fresh_read(instance, orders, replies)
                         held = (actions == [] if via == 'ssh' else actions == ['instance.work_read'] if via == 'work_read'
-                                else bool(actions) and set(actions) <= set(self.COMPOSED))
+                                else set(actions) <= set(self.COMPOSED))
+                        held = held and (via == 'ssh' or (fresh or {}).get('reader') == via)
                         require(held, f'{name} {label}: the {via} read sent {actions}')
                         reads[name][via] = {'answer': {key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')},
                                             'actions': actions, 'wall_ms': wall, 'duration_ms': answer['duration_ms']}
@@ -1007,16 +1015,18 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             replies = [event for event in self.bus if event['event'] == 'reply' and event['send'] in sends]
         return orders, replies
 
-    def admission_read(self, orders, replies):
-        """Which signed reader the destroy POST's own read took, from the bus: the composed read sends `git.worktree.read`, the
-        predating one `instance.work_read`; every order of it must be answered. None when no signed read was sent."""
+    def fresh_read(self, instance, orders, replies):
+        """Which signed reader read the clone afresh, from the bus: an answered `git.worktree.read` that names the clone's container
+        (the composed read) or an answered `instance.work_read` for the clone (the predating read). A `file.read` alone, or a read of
+        another clone, is no fresh read of this one. None when neither was sent and answered."""
         answered = {reply['send'] for reply in replies if reply.get('status') == 'output'}
-        for reader, actions in (('composed', set(self.COMPOSED) - {'incus.instance.read'}), ('work_read', {'instance.work_read'})):
-            mine = [order for order in orders if order['action'] in actions]
+        for reader, action, own in (('composed', 'git.worktree.read', lambda order: order.get('at') == f'instance-{instance}'),
+                                    ('work_read', 'instance.work_read', lambda order: order['target'] == str(instance))):
+            mine = [order for order in orders if order['action'] == action and own(order) and order['send'] in answered]
             if mine:
-                states = [reply.get('state') for reply in replies if reply['send'] in {order['send'] for order in mine} and reply.get('state')]
-                return {'reader': reader, 'orders': [order['action'] for order in mine], 'answered': all(order['send'] in answered for order in mine),
-                        'reply_states': states}
+                sends = {order['send'] for order in mine}
+                return {'reader': reader, 'orders': [order['action'] for order in mine], 'answered': True,
+                        'reply_states': [reply['state'] for reply in replies if reply['send'] in sends and reply.get('state')]}
         return None
 
     def conn_destroy(self, name, sibling, reader='default'):
@@ -1044,7 +1054,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             orders, replies = self.reads_between(instance, started_ms, int(time.time() * 1000))
         finally:
             self.stop_watch()
-        read = self.admission_read(orders, replies)
+        read = self.fresh_read(instance, orders, replies)
         self.record(name + '-conn-destroy-read', {'instance': instance, 'reader_asked': reader, 'http': code, 'error': error, 'read': read,
                                                   'orders': [{'action': order['action'], 'target': order['target']} for order in orders]})
         require(read and read['answered'] and (reader != 'composed' or read['reader'] == 'composed')
