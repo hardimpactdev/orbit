@@ -684,98 +684,25 @@ mod tests {
 
     const FAMILIES: [&str; 11] = ["proof", "power", "firewall", "route", "dns", "instance", "process", "host", "git", "incus", "docker"];
 
-    /// The family's own report names each feature; a report of every other family names none of them.
-    fn family_reports(family: &str, features: &[&str]) {
-        let on = report(family);
-        if features.is_empty() {
-            assert_eq!(on["features"], serde_json::json!([]), "{family} reports no feature");
-        }
-        let off = report(&FAMILIES.iter().filter(|other| **other != family).copied().collect::<Vec<_>>().join("\n"));
-        for feature in features {
-            assert!(names(&on, "features", feature), "{family} reports {feature}");
-            assert!(!names(&off, "features", feature), "only {family} reports {feature}");
-        }
-    }
-
-    /// Whether `serde_json` keeps a map's insertion order (its `preserve_order` feature, which a build with the observer turns on)
-    /// or sorts its keys.
-    fn preserve_order() -> bool {
-        serde_json::json!({"b": 1, "a": 2}).to_string().starts_with("{\"b\"")
-    }
-
-    /// The capability report of no family, of each family alone, and of every family at once, one per line as `<families>\t<report>`,
-    /// with `version` and `clock_synchronized` set to fixed values so the text depends on the features alone.
-    fn capability_fixture() -> String {
-        use std::fmt::Write as _;
-
-        let mut sets = vec![String::new()];
-        sets.extend(FAMILIES.iter().map(|family| (*family).to_string()));
-        sets.push(FAMILIES.join("\n"));
-        let mut text = String::new();
-        for families in &sets {
-            let mut report = report(families);
-            report["version"] = serde_json::json!("<version>");
-            report["clock_synchronized"] = serde_json::json!(null);
-            writeln!(text, "{}\t{report}", families.replace('\n', "+")).expect("a String takes any text");
-        }
-        text
-    }
-
-    /// The report, byte for byte, as main d50bc693d3 wrote it in each serde mode. To regenerate both fixtures on a base commit
-    /// that has this test, from `apps/agent`: `cargo test --locked -p orbit-executor --lib write_the_capability_fixtures -- --ignored`
-    /// (sorted keys), then `cargo test --locked -p orbit-executor -p orbit-agent --lib write_the_capability_fixtures -- --ignored`
-    /// (`preserve_order`). Regenerate them on main, never on a branch: the fixture is what main reports.
-    #[test]
-    fn the_capability_report_is_byte_identical_to_mains_fixture() {
-        let expected = if preserve_order() {
-            include_str!("../tests/fixtures/capability-report-preserve-order.txt")
-        } else {
-            include_str!("../tests/fixtures/capability-report-sorted.txt")
-        };
-        assert_eq!(capability_fixture(), expected, "the capability report differs from main's");
-    }
-
-    #[test]
-    #[ignore = "writes the fixture of this commit's report; run it on main only"]
-    fn write_the_capability_fixtures() {
-        let name = if preserve_order() { "capability-report-preserve-order.txt" } else { "capability-report-sorted.txt" };
-        std::fs::write(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name), capability_fixture()).expect("fixture written");
-    }
-
-    #[test]
-    fn the_instance_family_reports_its_features() {
-        family_reports("instance", &[
+    /// Every feature the report can list, block by block in the report's order (`FEATURES`), each block with the family that
+    /// enables it, and each family's features in its own order. The git family has two blocks. A new feature is one line here.
+    const BLOCKS: [(&str, &[&str]); 9] = [
+        ("instance", &[
             "instance.t3_pairing",
             "instance.fetch_seed",
-        ]);
-    }
-
-    #[test]
-    fn the_power_family_reports_its_features() {
-        family_reports("power", &[
+        ]),
+        ("power", &[
             "discard.fenced",
             "discard.legacy",
-        ]);
-    }
-
-    #[test]
-    fn the_route_family_reports_its_features() {
-        family_reports("route", &[
+        ]),
+        ("route", &[
             "tls.csr_input",
-        ]);
-    }
-
-    #[test]
-    fn the_firewall_family_reports_its_features() {
-        family_reports("firewall", &[
+        ]),
+        ("firewall", &[
             "ufw.ensure_rule_tuple",
             "ufw.ensure_rule_fenced",
-        ]);
-    }
-
-    #[test]
-    fn the_host_family_reports_its_features() {
-        family_reports("host", &[
+        ]),
+        ("host", &[
             "posix.acl.tree",
             "posix.acl.tree_options",
             "posix.acl.tree_hard_links",
@@ -792,18 +719,21 @@ mod tests {
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",
-        ]);
-    }
-
-    #[test]
-    fn the_git_family_reports_its_features() {
-        family_reports("git", &[
+        ]),
+        ("git", &[
             "git.worktree.renames",
             "git.worktree.counts_only",
             "git.worktree.lossy_names",
             "git.worktree.untracked_except",
             "git.worktree.heads_bound",
             "git.worktree.stashes_except",
+        ]),
+        ("docker", &[
+            "docker.container.parity",
+            "docker.container.restart_parity",
+            "docker.container.read_replay",
+        ]),
+        ("git", &[
             "git.history.ref",
             "git.history.common_paths",
             "git.history.count_set",
@@ -813,21 +743,8 @@ mod tests {
             "git.history.reachable_sets",
             "git.fetch.objects_only",
             "git.at_safe_directory",
-        ]);
-    }
-
-    #[test]
-    fn the_docker_family_reports_its_features() {
-        family_reports("docker", &[
-            "docker.container.parity",
-            "docker.container.restart_parity",
-            "docker.container.read_replay",
-        ]);
-    }
-
-    #[test]
-    fn the_incus_family_reports_its_features() {
-        family_reports("incus", &[
+        ]),
+        ("incus", &[
             "incus.acl.ensure_fenced",
             "incus.device.ensure_fenced",
             "incus.volume.ensure_fenced",
@@ -836,22 +753,146 @@ mod tests {
             "incus.volume.absent_snapshots",
             "incus.instance.read_ready",
             "incus.socket_root",
-        ]);
+        ]),
+    ];
+
+    /// The features of the families named one per line in `families`, in the report's order.
+    fn declared(families: &str) -> Vec<&'static str> {
+        BLOCKS
+            .iter()
+            .filter(|(family, _)| families.lines().any(|on| on == *family))
+            .flat_map(|(_, features)| features.iter().copied())
+            .collect()
+    }
+
+    /// The family's own report names its features in `BLOCKS` order; a report of every other family names none of them.
+    fn family_reports(family: &str) {
+        let features = declared(family);
+        assert_eq!(report(family)["features"], serde_json::json!(features), "{family} reports its features in order");
+        let off = report(&FAMILIES.iter().filter(|other| **other != family).copied().collect::<Vec<_>>().join("\n"));
+        for feature in &features {
+            assert!(!names(&off, "features", feature), "only {family} reports {feature}");
+        }
+    }
+
+    /// Whether `serde_json` keeps a map's insertion order (its `preserve_order` feature, which a build with the observer turns on)
+    /// or sorts its keys.
+    fn preserve_order() -> bool {
+        serde_json::json!({"b": 1, "a": 2}).to_string().starts_with("{\"b\"")
+    }
+
+    /// The report of `families` as the executor writes it, with `version` and `clock_synchronized` set to fixed values so the
+    /// text depends on the families alone.
+    fn written_report(families: &str) -> String {
+        let mut report = report(families);
+        report["version"] = serde_json::json!("<version>");
+        report["clock_synchronized"] = serde_json::json!(null);
+        report.to_string()
+    }
+
+    /// The text `written_report` must give, generated without `serde_json` from the sources of truth: the action table, whose
+    /// enabled actions the report lists in wire-name order (`node_targets` the ones that take a Node target), and `BLOCKS`.
+    /// The keys come in the report's insertion order under `preserve_order`, and sorted otherwise.
+    fn expected_report(families: &str) -> String {
+        use orbit_executor_core::action::{Action, Enabled, TargetKind};
+
+        let enabled = Enabled::parse(families).expect("families");
+        let mut actions: Vec<Action> = Action::ALL.iter().copied().filter(|action| enabled.allows(*action)).collect();
+        actions.sort_by_key(|action| action.name());
+        let node_targets: Vec<&str> = actions.iter().filter(|action| action.target_kind() == TargetKind::Node).map(|action| action.name()).collect();
+        let actions: Vec<&str> = actions.iter().map(|action| action.name()).collect();
+        // A wire name needs no JSON escape, so each one is written as it is.
+        let list = |names: &[&str]| {
+            for name in names {
+                assert!(name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"._".contains(&byte)), "{name} is a wire name");
+            }
+            format!("[{}]", names.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(","))
+        };
+        let mut fields = [
+            ("actions", list(&actions)),
+            ("node_targets", list(&node_targets)),
+            ("features", list(&declared(families))),
+            ("version", "\"<version>\"".to_string()),
+            ("clock_synchronized", "null".to_string()),
+        ];
+        if !preserve_order() {
+            fields.sort_by_key(|(key, _)| *key);
+        }
+        format!("{{{}}}", fields.iter().map(|(key, value)| format!("\"{key}\":{value}")).collect::<Vec<_>>().join(","))
+    }
+
+    /// The report keeps its shape, order and serialisation, byte for byte, in the serde mode of the build: run
+    /// `cargo test --locked -p orbit-executor` (sorted keys) and `cargo test --locked -p orbit-executor -p orbit-agent`
+    /// (`preserve_order`). The expected text is generated at test time from `expected_report`'s sources of truth, so nothing is
+    /// regenerated or committed: a new action is its table row, a new feature its line in `BLOCKS`.
+    #[test]
+    fn the_capability_report_is_byte_identical_to_its_generated_text() {
+        let mut every: Vec<&str> = BLOCKS.iter().flat_map(|(_, features)| features.iter().copied()).collect();
+        every.sort_unstable();
+        every.dedup();
+        assert_eq!(every.len(), BLOCKS.iter().map(|(_, features)| features.len()).sum::<usize>(), "BLOCKS declares each feature once");
+
+        let mut sets = vec![String::new()];
+        sets.extend(FAMILIES.iter().map(|family| (*family).to_string()));
+        sets.push(FAMILIES.join("\n"));
+        for families in &sets {
+            assert_eq!(written_report(families), expected_report(families), "the report of {:?}", families.replace('\n', "+"));
+        }
+    }
+
+    #[test]
+    fn the_instance_family_reports_its_features() {
+        family_reports("instance");
+    }
+
+    #[test]
+    fn the_power_family_reports_its_features() {
+        family_reports("power");
+    }
+
+    #[test]
+    fn the_route_family_reports_its_features() {
+        family_reports("route");
+    }
+
+    #[test]
+    fn the_firewall_family_reports_its_features() {
+        family_reports("firewall");
+    }
+
+    #[test]
+    fn the_host_family_reports_its_features() {
+        family_reports("host");
+    }
+
+    #[test]
+    fn the_git_family_reports_its_features() {
+        family_reports("git");
+    }
+
+    #[test]
+    fn the_docker_family_reports_its_features() {
+        family_reports("docker");
+    }
+
+    #[test]
+    fn the_incus_family_reports_its_features() {
+        family_reports("incus");
     }
 
     #[test]
     fn the_proof_family_reports_no_feature() {
-        family_reports("proof", &[]);
+        family_reports("proof");
     }
 
     #[test]
     fn the_dns_family_reports_no_feature() {
-        family_reports("dns", &[]);
+        family_reports("dns");
     }
 
     #[test]
     fn the_process_family_reports_no_feature() {
-        family_reports("process", &[]);
+        family_reports("process");
     }
 
     #[test]
