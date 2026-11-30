@@ -309,6 +309,7 @@ final readonly class DocsImpact
                 $directory = dirname($directory);
             }
         }
+        $trackedPaths = array_map(strval(...), array_keys($trackedSet));
         $documents = glob($this->root.'/docs/{reference,cli,cli/*,solutions}/*.{md,mdx}', GLOB_BRACE) ?: [];
         $findings = [];
         $historicalRatchet = $this->ratchetPages ?? $this->committedRatchetPages();
@@ -348,7 +349,7 @@ final readonly class DocsImpact
                 $pattern = $this->coveragePattern($rawPattern);
                 if ($pattern === null) {
                     $findings[] = ['page' => $page, 'pattern' => $rawPattern, 'message' => 'covers: must be a safe repository-relative glob.'];
-                } elseif (! $this->matchesAny($trackedSet, $pattern)) {
+                } elseif (! $this->matchesAny($trackedPaths, $pattern)) {
                     $findings[] = ['page' => $page, 'pattern' => $pattern, 'message' => 'covers: pattern does not match a tracked path.'];
                 } else {
                     $patterns[] = $pattern;
@@ -1625,14 +1626,11 @@ final readonly class DocsImpact
             || preg_match('#^packages/php-sdk/src/(Requests|Responses)/#', $path) === 1;
     }
 
-    /** @param array<string, true> $tracked */
-    private function matchesAny(array $tracked, string $pattern): bool
+    /** @param list<string> $paths */
+    private function matchesAny(array $paths, string $pattern): bool
     {
-        foreach ($tracked as $path => $_) {
-            if ($this->matches($path, $pattern)) {
-                return true;
-            }
-            if (str_ends_with($pattern, '/**') && str_starts_with($path, substr($pattern, 0, -3).'/')) {
+        foreach ($this->patternRegexes($pattern) as $regex) {
+            if (preg_grep($regex, $paths) !== []) {
                 return true;
             }
         }
@@ -1642,16 +1640,26 @@ final readonly class DocsImpact
 
     private function matches(string $path, string $pattern): bool
     {
-        foreach ($this->expandBraces($pattern) as $alternative) {
-            $regex = preg_quote($alternative, '#');
-            $regex = str_replace(['\\*\\*', '\\*'], ['.*', '[^/]*'], $regex);
-
-            if (preg_match('#^'.$regex.'$#', $path) === 1 || (str_ends_with($alternative, '/**') && str_starts_with($path, substr($alternative, 0, -3).'/'))) {
+        foreach ($this->patternRegexes($pattern) as $regex) {
+            if (preg_match($regex, $path) === 1) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * One expression per brace alternative: `**` crosses folders, `*` stays within one, and `a/**` matches every path below `a`.
+     *
+     * @return list<string>
+     */
+    private function patternRegexes(string $pattern): array
+    {
+        return array_map(
+            static fn (string $alternative): string => '#^'.str_replace(['\\*\\*', '\\*'], ['.*', '[^/]*'], preg_quote($alternative, '#')).'$#s',
+            $this->expandBraces($pattern),
+        );
     }
 
     /** @return list<string> */
