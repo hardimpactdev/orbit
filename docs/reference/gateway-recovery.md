@@ -123,32 +123,37 @@ If Horizon fails to start on the selected container, Orbit keeps the outgoing wo
 
 ### The scheduler in release containers
 
-A container Gateway runs its Laravel scheduler as a systemd timer in the live container. `orbit-gateway-scheduler.timer` fires every minute on the minute and starts the oneshot `orbit-gateway-scheduler.service`, which runs `php artisan schedule:run` once as `orbit` with the runtime folder's PHP and the Gateway's environment. The timer uses `OnCalendar=*-*-* *:*:00`, `AccuracySec=1s` and `Persistent=false`, so a stopped or paused timer catches up no missed minute. A run stays up until the end of its minute for the schedule's sub-minute entries. A tick that finds the run still active starts no second one. Preparation installs both units disabled, and only live enables the timer. No release starts `schedule:work` in a container Gateway.
+A container Gateway runs its Laravel scheduler as a systemd timer in the live container. `orbit-gateway-scheduler.timer` fires every minute on the minute and starts the oneshot `orbit-gateway-scheduler.service`, which runs `php artisan schedule:run` once as `orbit` with the runtime folder's PHP and the Gateway's environment. The timer uses `OnCalendar=*-*-* *:*:00`, `AccuracySec=1s` and `Persistent=false`, so a stopped or paused timer catches up no missed minute. A run stays up until the end of its minute for the schedule's sub-minute entries. A tick that finds the run still active starts no second one.
+
+Preparation installs both units and enables neither. Outside live, `systemctl is-enabled` reports `disabled` for the timer; in live it reports `enabled`. The oneshot service has no install section, so it always reports `static` and starts only from the timer or the handover. Releases start no `schedule:work` in a container Gateway, with one exception: the hand-back described below.
 
 Before each run, `orbit-gateway-scheduler-claim` locks `gateway-scheduler.minute` in `ORBIT_HOME`, the Gateway state that every release container mounts, and records the current UTC minute there. The claim decides the run:
 
-- A minute that is already recorded is skipped, so each minute runs once, whichever container, tick, retry or `--recover` starts it.
+- A start whose UTC minute is already recorded is skipped.
+- Starts that claim the same minute from any container, tick, retry or `--recover` therefore run it once.
 - A run that would start in the last 2 seconds of a minute is skipped, since that is too late for `schedule:run` to start in the minute.
 - A claim that cannot read or write its state fails the run instead of skipping it.
 
-Its `check` mode only proves that the claim works as `orbit`. The handover runs it in the candidate and starts the timer only when it passes.
+The claim records the minute the condition saw, not the minute PHP evaluates the schedule in. A run that starts at the end of one minute can still evaluate the next one. Its `check` mode only proves that the claim works as `orbit`.
 
 #### Hand the scheduler over
 
-Retire moves the scheduler stop-then-start with the other exclusive background units. Forward releases, rollbacks and `--recover` replay the same steps:
+Retire moves the scheduler stop-then-start with the other exclusive background units. The workflow performs this handover first in its quiesce phase and replays it in retire; forward releases, rollbacks and `--recover` replay the same steps:
 
-1. Disable and stop the timer in the former live. Wait up to 75 seconds for a run that is still going there, then stop it. Both units must read inactive and the timer not enabled.
-2. Disable and stop every service in the former owner that runs the Gateway's `schedule:work`, confirmed the same way. No `schedule:work` process may remain.
-3. Give the candidate the same stop and check.
-4. Check the claim in the candidate.
-5. Enable and start the timer in the new live.
-6. Start one catch-up run in the new live, outside the first and last 2 seconds of a minute.
+1. Disable and stop the timer in the former live. Wait up to 75 seconds for a run that is still going there, then stop it.
+2. Confirm the stop: the timer reads `inactive` or `failed` and not `enabled`. The run reads `inactive` or `failed`.
+3. Disable and stop every service in the former owner that runs the Gateway's `schedule:work`, confirmed the same way. No `schedule:work` process may remain.
+4. Record the current minute as claimed, provided the former owner has any unit that runs `schedule:work`.
+5. Check the claim in the candidate as `orbit`.
+6. Disable and stop every unit in the candidate that runs `schedule:work`, with the same process check.
+7. Enable and start the timer in the new live.
+8. Check the clock, wait out the first and last 2 seconds of a minute, then start one catch-up run in the new live.
 
-Through its claim, the catch-up run never repeats a minute that either side ran.
+The catch-up run claims the current minute, so it runs only when no earlier start claimed that minute. A former live kept as `old` has its timer disabled, so a rollback starts it without a scheduler until its own handover enables the timer.
 
-A former live kept as `old` has its timer disabled, so a rollback starts it without a scheduler until its own handover enables the timer.
+A claim that does not work in step 5, a failed stop in step 6, or a run that systemd rejects in step 8 fails the phase with the handover open. After step 3 no scheduler runs until `--recover` finishes the handover.
 
-When the timer does not start in the new live, Orbit stops it again, confirmed, and a running former live container schedules again with the units it ran. The release then fails with the handover open, and its message says whether the former live schedules again or no scheduler runs. A claim that does not work in step 4, or a run that systemd rejects in step 6, also fails the phase with the handover open. The open handover refuses builds and rollbacks: fix the cause, then run `sudo /usr/local/libexec/orbit-gateway-rollback --recover` to finish it.
+When the timer does not start in step 7, Orbit stops it again, confirmed, and hands the scheduler back to a running former live container. It enables and starts again the timer or the `schedule:work` units that were active there at the switch; a `schedule:work` unit that was only enabled stays stopped. This hand-back is the one case in which a release starts `schedule:work`. The release then fails with the handover open, and its message says whether the former live schedules again or no scheduler runs. The open handover refuses builds and rollbacks: fix the cause, then run `sudo /usr/local/libexec/orbit-gateway-rollback --recover` to finish it.
 
 #### The first release with the timer
 
@@ -157,20 +162,34 @@ At the switch, before traffic moves, Orbit reads the former live's timer and its
 | Former live | Switch |
 | --- | --- |
 | Timer loaded | A normal handover |
-| Timer not found, and a unit that runs `schedule:work` is active or enabled | Takes the scheduler over from `schedule:work` |
+| Timer not found, and a unit that runs `schedule:work` is `active`, `activating` or `reloading`, or its unit file is `enabled` | Takes the scheduler over from `schedule:work` |
 | Timer not found, and every such unit is installed, disabled and stopped | Refuses: the former live has neither scheduler |
 | Timer masked, in `bad-setting`, or in another load state | Refuses: repair the timer before a release |
 
-A refused switch changes nothing, and the former live keeps serving as before. The takeover stops `schedule:work` in step 2. Since `schedule:work` claims no minute, Orbit then records the minute it stopped in as claimed, and the catch-up run in step 6 skips that minute. Like the [first engine takeover](#handover-retire-and-preparation), the takeover keeps no release from before the timer as `old` and deletes them, so there is no rollback target until the next forward release. A failure after `schedule:work` stopped fails the release with the handover open: the hand-back starts `schedule:work` again in the former live when the timer does not start, and otherwise `--recover` finishes the handover.
+A refused switch changes nothing, and the former live keeps serving as before. The takeover stops `schedule:work` in step 3 and records the minute it stopped in, since `schedule:work` claims no minute.
+
+Like the [first engine takeover](#handover-retire-and-preparation), the takeover keeps no release from before the timer as `old`. Once retire has started the timer and its catch-up run, it deletes them all and records no `old`, also when the release then fails:
+
+- **Failed public check.** Retire still deletes the earlier releases, closes the handover and fails. `--recover` reruns the public check and settles once the Gateway answers over HTTP again.
+- **Failed background unit other than the timer.** Retire completes the handover, closes it and fails with `a background service needs a corrective deployment`. `--recover` then reports no interrupted handover.
+- **Timer that does not start, or an earlier failed step.** Retire deletes nothing yet and keeps the handover open. A timer that does not start also hands the scheduler back.
+
+So after the first release from `schedule:work` there is no rollback target, even when that release reports a failure. The way back is a corrective forward release.
 
 On the move from the host, Orbit selects the Gateway's `schedule:work` by what it runs, whatever its user: a command with the Gateway checkout's absolute `artisan` path, or a relative `artisan` whose working directory is the checkout. Other applications' schedulers on the host stay untouched.
 
 #### Limits and the schedule-work Process
 
-- In a boundary race, one handover can run at most one minute twice or lose one minute.
+The owner accepts one lost or doubled minute in a boundary race of one handover. Two causes produce it:
+
+- PHP can evaluate the schedule in the minute after the one the claim recorded. That run can repeat the next minute or leave its own minute unrun.
+- Step 4 also records the minute for a dormant `schedule:work` unit. No callback may have run in that minute.
+
+These rules also hold:
+
 - When the bounded wait in step 1 stops the run that claimed a minute, the rest of that minute's sub-minute work is lost.
-- A host Gateway, such as the Gateway of a nested fleet or a fresh bootstrap before its move, keeps `schedule:work` as its `schedule-work` Process or `orbit-gateway-schedule.service`.
-- The `schedule-work` Process record stays, and the move still requires its name. On a container Gateway no release starts its unit.
+- A host Gateway keeps `schedule:work` as its `schedule-work` Process or `orbit-gateway-schedule.service`. Nested fleets and a fresh bootstrap before the move run one.
+- The `schedule-work` Process record stays, and the move still requires its name. On a container Gateway only the hand-back starts its unit.
 - Starting that record by hand with `process:start` on a container Gateway runs a second scheduler in live. It claims no minute and runs until the next release stops it.
 
 #### Inspect the scheduler
@@ -494,7 +513,7 @@ Each Node runs three Ansible phases (`drain`, `reboot`, `check`) from the Swamp 
 | `reboot` | Reboots the Node and waits up to 10 minutes for SSH and a new boot. The `swamp` Node schedules `orbit-planned-reboot` to drain serve and workers afterward |
 | `check` | Waits up to 5 minutes for a new boot ID, newest kernel, cleared `/var/run/reboot-required`, no newly failed units, and active `orbit-agent` |
 
-On a container Gateway, `drain` stops the scheduler timer and a running `schedule:run` in live. The timer stays enabled, so live starts it at boot, and `check` waits for it to be active.
+On a container Gateway, `drain` stops the scheduler timer and a running `schedule:run` in live. The timer stays enabled, so live starts it at boot, and `check` waits for it to be active. A host Gateway drains and checks its `schedule-work` Process unit, or `orbit-gateway-schedule.service` when that Process does not exist. When the pass undoes a drain, it starts the serving container's timer again before it resumes Horizon, so a Horizon that fails to resume leaves the scheduler running.
 
 A failed or unreachable Node (`fleet.node_unreachable`, `fleet.reboot_old_kernel`, `fleet.reboot_units_failed`, `fleet.reboot_lost`, or `fleet.reboot_check_failed`) halts later Nodes and raises `reboot_halted`. If the root run is interrupted without Node evidence, unrecorded Nodes report `unknown` (`run_interrupted`), fail the pass, and require manual verification of stopped runners or scheduled Swamp reboots.
 

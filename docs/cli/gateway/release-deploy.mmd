@@ -107,6 +107,9 @@ sequenceDiagram
       AC->>GN: Quiesce the previous live<br/>drain HTTP and Horizon
       AC->>GN: Wait for queued responses<br/>Ansible retries · bounded
       AC->>GN: Retire the previous live<br/>stop it as old
+      %%> - the first release from schedule:work keeps no old: it deletes the earlier releases, also when it then fails
+      %%> On failure:
+      %%> - a scheduler timer that does not start hands the scheduler back to the previous live and leaves the handover open for `--recover`
       AC->>GN: Recreate preparation<br/>clone · promote
       AC->>GN: Record eligible versions<br/>file cleanup Tasks
     end
