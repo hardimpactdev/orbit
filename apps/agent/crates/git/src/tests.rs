@@ -1442,17 +1442,7 @@ fn with_at_a_repository_its_user_does_not_own_reads_as_on_the_node() {
             && String::from_utf8_lossy(&refused.stderr).contains("dubious ownership"),
         "{refused:?}"
     );
-    let mut guest = NodeSystem::new("/nonexistent");
-    guest.script = Some(Script {
-        rules: vec![(
-            "incus query".to_owned(),
-            Some(0),
-            RUNNING.to_owned(),
-            String::new(),
-        )],
-        real: Some(vec![FOREIGN.to_owned()]),
-        ..Script::default()
-    });
+    let guest = foreign_guest();
     let input = json!({"worktree": path, "budget_ms": 5000});
     let node =
         serde_json::to_value(worktree_read(&s.system, &input).expect("node read")).expect("json");
@@ -1487,6 +1477,108 @@ fn with_at_a_repository_its_user_does_not_own_reads_as_on_the_node() {
             .collect();
         assert_eq!(trusted, [format!("safe.directory={path}")], "{argv:?}");
     }
+}
+
+/// A guest whose calls run for real on the Node, as a repository another account owns reads for the order's user.
+fn foreign_guest() -> NodeSystem {
+    let mut guest = NodeSystem::new("/nonexistent");
+    guest.script = Some(Script {
+        rules: vec![(
+            "incus query".to_owned(),
+            Some(0),
+            RUNNING.to_owned(),
+            String::new(),
+        )],
+        real: Some(vec![FOREIGN.to_owned()]),
+        ..Script::default()
+    });
+    guest
+}
+
+#[test]
+fn with_at_one_find_and_one_rev_parse_set_a_read_up_and_answer_as_on_the_node() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    let bare = s.at("bare.git");
+    git(
+        &s.at(""),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            tree.to_str().expect("UTF-8"),
+            bare.to_str().expect("UTF-8"),
+        ],
+    );
+    std::fs::write(s.at("file"), "not a repository\n").expect("file");
+    let queries = json!([{"ref": "refs/heads/main"}, {"count_set": {"tips": [second], "not": [], "not_remotes": false, "ignore_missing": true}}]);
+    let answer = |system: &NodeSystem, repository: &Path, at: Option<serde_json::Value>| {
+        let mut input = json!({"repository": repository, "budget_ms": 5000, "queries": queries});
+        if let Some(at) = at {
+            input["at"] = at;
+        }
+        history_read(system, &input)
+            .map(|read| serde_json::to_value(read).expect("json"))
+            .map_err(|failure| failure.code)
+    };
+    for repository in [tree.clone(), bare, s.at("missing"), s.at("file")] {
+        let guest = foreign_guest();
+        assert_eq!(
+            answer(&guest, &repository, Some(at())),
+            answer(&s.system, &repository, None),
+            "{}",
+            repository.display()
+        );
+    }
+    // A work tree: the state query, one `find`, the configuration, one `rev-parse`, then only the queries' own calls.
+    let guest = foreign_guest();
+    answer(&guest, &tree, Some(at())).expect("read");
+    let setup: Vec<String> = calls(&guest)
+        .iter()
+        .map(|argv| {
+            let tool = argv
+                .iter()
+                .position(|part| part == "/usr/bin/git" || part == "/usr/bin/find")
+                .map_or("incus query", |at| argv[at].as_str());
+            let operand = argv
+                .iter()
+                .position(|part| part == "-C")
+                .map_or("", |at| argv[at + 2].as_str());
+            format!("{tool} {operand}").trim().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        setup[..4],
+        [
+            "incus query",
+            "/usr/bin/find",
+            "/usr/bin/git config",
+            "/usr/bin/git rev-parse"
+        ],
+        "{setup:?}"
+    );
+    assert!(
+        !setup[4..]
+            .iter()
+            .any(|call| call.ends_with("rev-parse") || call.ends_with("find")),
+        "{setup:?}"
+    );
+    // A work tree read: one `rev-parse` answers both the top folder and the Git folder.
+    let guest = foreign_guest();
+    worktree_read(
+        &guest,
+        &json!({"worktree": tree, "at": at(), "budget_ms": 5000}),
+    )
+    .expect("tree");
+    let parses = calls(&guest)
+        .iter()
+        .filter(|argv| {
+            argv.windows(2)
+                .any(|pair| pair[0] == "-C" && pair[1].ends_with("work"))
+                && argv.iter().any(|part| part == "rev-parse")
+        })
+        .count();
+    assert_eq!(parses, 1);
 }
 
 #[test]
@@ -4052,6 +4144,15 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
 fn with_at_ref_and_common_paths_run_inside_the_instance_after_the_configuration_read() {
     let system = recording(&[
         ("incus query", Some(0), RUNNING, ""),
+        // One `find` reads the repository folder and which of `HEAD` and `.git` it holds.
+        ("-maxdepth 1 ( -path /srv/workspace -o -name HEAD -o -name .git ) -printf %d %y %f\\0", Some(0), "0 d workspace\0\x31 d .git\0", ""),
+        // One `rev-parse` answers the identity check and the object format.
+        (
+            "rev-parse --is-bare-repository --show-object-format --absolute-git-dir --show-toplevel",
+            Some(0),
+            "false\nsha1\n/srv/workspace/.git\n/srv/workspace\n",
+            "",
+        ),
         ("-maxdepth 0 -printf %y%Y", Some(0), "dd", ""),
         ("--show-object-format", Some(0), "sha1\n", ""),
         ("--is-bare-repository", Some(0), "false\n", ""),

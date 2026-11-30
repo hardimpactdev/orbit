@@ -7,8 +7,7 @@ use serde_json::Value;
 
 use crate::read::{embedded, fill, Listed, ANSWER_BYTES};
 use crate::{
-    commit, entries, full_ref, invalid, parse, path, require_repository, resolve, BlobRef, Failure,
-    NodeSystem,
+    commit, entries, full_ref, invalid, parse, path, resolve, BlobRef, Failure, NodeSystem,
 };
 
 const CODE: &str = "git.read_failed";
@@ -334,14 +333,17 @@ fn read(
             repository.display().to_string(),
         ));
     }
-    require_repository(system, CODE, &repository, crate::Kind::Root)?;
+    let identity = crate::identified(system, CODE, &repository, crate::Kind::Root)?;
     let width = if input.queries.iter().any(|query| {
         matches!(
             query,
             Query::CommonPaths { .. } | Query::CountSet { .. } | Query::Reached { .. }
         ) || query.set_form()
     }) {
-        width(system, &repository)?
+        match identity.format {
+            Some(format) => width_of(&format)?,
+            None => width(system, &repository)?,
+        }
     } else {
         0
     };
@@ -436,10 +438,12 @@ fn fill_lists(history: &mut History, mut pending: Vec<(usize, Vec<String>)>, mut
 
 /// How many hex digits a full object id has in the repository's object format.
 fn width(system: &NodeSystem, repository: &Path) -> Result<usize, Failure> {
-    match system
-        .text(CODE, repository, &["rev-parse", "--show-object-format"])?
-        .trim()
-    {
+    width_of(&system.text(CODE, repository, &["rev-parse", "--show-object-format"])?)
+}
+
+/// How many hex digits a full object id has in the object format `rev-parse --show-object-format` printed.
+fn width_of(format: &str) -> Result<usize, Failure> {
+    match format.trim() {
         "sha1" => Ok(40),
         "sha256" => Ok(64),
         other => Err(Failure::new(CODE, format!("object format {other}"))),
@@ -479,6 +483,10 @@ impl Query {
 /// `HEAD` nor its `.git` entry is, each looked up without following a final link, so a `HEAD` that links to an unborn
 /// branch is a repository. Any other lookup failure fails `git.read_failed`.
 fn present(system: &NodeSystem, repository: &Path) -> Result<bool, Failure> {
+    // Inside an instance one `find` of the folder answers all three lookups, when it can.
+    if let Some(children) = system.children(repository, &["HEAD", ".git"])? {
+        return Ok(matches!(children, crate::Children::Folder(held) if !held.is_empty()));
+    }
     let missing = |path: &Path| -> Result<bool, Failure> {
         Ok(system.probe(CODE, path)?.0 == crate::Entry::Missing)
     };

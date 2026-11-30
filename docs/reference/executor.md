@@ -1108,6 +1108,16 @@ Inside the instance, `/usr/bin/git` is the guest's own binary (driver decision (
 
 The checks that read the disk run there too, as the same user, through the guest's `/usr/bin/find` with a fixed argument list, from `/`. Like `/usr/bin/git`, it is the guest's own binary, and the driver holds it to be targeting under decision (a). Each runs under the same `timeout` bound as Git. One call answers what a path is, without following a final link, and whether it resolves.
 
+Each `incus exec` costs about 110 to 150 ms on a loaded Node. So an order's setup inside an instance asks as few calls as it can. Its answers and failure codes are those of one call per question; only the failure detail differs.
+
+`git.history.read` reads whether its repository is there with one `find <path> -maxdepth 1 ( -path <path> -o -name HEAD -o -name .git ) -printf '%d %y %f\0'`. That call reads only the folder itself. Its answer stands when `find` read a real folder in full, or found nothing at the path. A link, a file, an unreadable folder or any other answer is asked again path by path, one `find -maxdepth 0` each.
+
+The configuration read still runs first. Then one `rev-parse --is-bare-repository --show-object-format --absolute-git-dir --show-toplevel` checks a `git.history.read` repository's own folder and gives its object format. `--show-toplevel` comes last: in a bare repository only it fails, after the other three printed, and the Git folder is compared. An answer of any other shape is asked again flag by flag.
+
+`git.worktree.read` and `git.checkout` check the work tree with one `rev-parse --show-toplevel --absolute-git-dir`. `git.worktree.read` takes its Git folder from that call for the `sharedindex.*` check. `git.fetch` and `git.ref.ensure` keep one `rev-parse` per flag.
+
+So a history order inside an instance sets up with 3 `incus exec` calls instead of 7, and a work tree read with 4 instead of 5.
+
 For `git.checkout`, another call lists every entry below the work tree for its collision and nested repository guards; it prunes the work tree's own `.git` (`-path <tree>/.git -prune`), so that folder is never read. Any Git command that reads a split index freshens the shared index, so inside an instance `git.worktree.read` refuses `git.repository_refused` when the Git folder holds any `sharedindex.*` file, which `find` alone finds, before any command reads the index.
 
 The refused configuration keys apply inside an instance exactly as on the Node (driver decision (c), rewritten 2026-11-28 after the executor merge gate). Inside a copy, a repository's own configuration would otherwise be a command channel: `url.*.insteadOf` could rewrite the order's URL to `ext::` and run a helper, and a checkout would run smudge filters, as the order's user. So a guest repository whose configuration sets a refused key answers `git.repository_refused`, before any other Git call.

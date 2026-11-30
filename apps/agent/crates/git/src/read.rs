@@ -1,14 +1,14 @@
 //! `git.worktree.read`: the state of one work tree, read only.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    entries, full_ref, head_branch, head_branch_decoded, parse, path, require_repository, resolve,
-    BlobRef, Decoding, Failure, NodeSystem,
+    entries, full_ref, head_branch, head_branch_decoded, parse, path, resolve, BlobRef, Decoding,
+    Failure, NodeSystem,
 };
 
 const CODE: &str = "git.read_failed";
@@ -221,8 +221,8 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     if system.probe(CODE, &tree)?.0 == crate::Entry::Missing {
         return Ok(Worktree::Absent);
     }
-    require_repository(system, CODE, &tree, crate::Kind::WorkTree)?;
-    if split_index(system, &tree)? {
+    let identity = crate::identified(system, CODE, &tree, crate::Kind::WorkTree)?;
+    if split_index(system, &tree, identity.git_dir)? {
         return Err(Failure::new(
             "git.repository_refused",
             "the work tree uses a split index",
@@ -610,12 +610,21 @@ fn decoded(path: &[u8], decoding: Decoding) -> Result<String, Failure> {
 /// Whether the work tree's index is split: its `link` extension names a shared index by a non-null id. It reads the index
 /// file's header and extensions in Rust, so the check runs no Git command that could touch the repository. A missing index
 /// is not split, and on the Node a leftover `sharedindex.*` file beside an ordinary index does not count.
-fn split_index(system: &NodeSystem, tree: &Path) -> Result<bool, Failure> {
+fn split_index(
+    system: &NodeSystem,
+    tree: &Path,
+    git_dir: Option<PathBuf>,
+) -> Result<bool, Failure> {
     if system.in_guest() {
         // The guest's index is not on the Node's disk, and any Git command that reads a split index freshens the shared
-        // one. So inside an instance a `sharedindex.*` file in the Git folder refuses, found by `find` alone.
-        let folder =
-            crate::line_path(&system.bytes(CODE, tree, &["rev-parse", "--absolute-git-dir"])?);
+        // one. So inside an instance a `sharedindex.*` file in the Git folder refuses, found by `find` alone. The identity
+        // check already read the Git folder.
+        let folder = match git_dir {
+            Some(folder) => folder,
+            None => {
+                crate::line_path(&system.bytes(CODE, tree, &["rev-parse", "--absolute-git-dir"])?)
+            }
+        };
         return system.shared_index(CODE, &folder);
     }
     let folder = system.text(CODE, tree, &["rev-parse", "--absolute-git-dir"])?;
