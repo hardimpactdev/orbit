@@ -474,7 +474,7 @@ The workspace unsaved-work read (`ContainerWorkspaceRead`) is no kind. Conn's Re
 | `instance.work_read` without all of the above | The predating signed read |
 | Neither, or a Gateway without a bus | The SSH reader, exactly as before |
 
-The features are `git.at_safe_directory` (guest Git reads a `.git` that `agent` does not own, as in ordinary copies, only with `safe.directory` for the order's path; ORB-6591), `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.counts_only`, `git.worktree.heads_bound`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_sets` and `git.history.reachable_skip`. The composed read keeps main's answer, field for field, and its reasons:
+The features are `git.at_safe_directory` (guest Git reads a `.git` that `agent` does not own, as in ordinary copies, only with `safe.directory` for the order's path), `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.counts_only`, `git.worktree.heads_bound`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_sets` and `git.history.reachable_skip`. The composed read keeps main's answer, field for field, and its reasons:
 
 | Step | Read | Failure |
 | --- | --- | --- |
