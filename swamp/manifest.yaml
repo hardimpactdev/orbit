@@ -12,6 +12,7 @@ additionalFiles:
   - scripts/instance_clone_launch.py
   - scripts/instance_clone_guest.py
   - ansible/proof-gateway.yml
+  - ansible/proof-executors.yml
   - ansible/proof-observers.yml
   - ansible/proof-observer-facts.php
   - ansible/tasks/incus-install.yml

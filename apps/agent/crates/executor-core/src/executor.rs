@@ -979,6 +979,8 @@ mod tests {
         assert!(reads(Action::HttpProbe), "HttpProbe reads only");
         assert!(reads(Action::IncusInstanceRead), "IncusInstanceRead reads only");
         assert!(reads(Action::IncusVolumeList), "IncusVolumeList reads only");
+        assert!(reads(Action::IncusPoolRead), "IncusPoolRead reads only");
+        assert!(reads(Action::IncusVolumeRead), "IncusVolumeRead reads only");
         assert!(reads(Action::InstanceWorkRead), "InstanceWorkRead reads only");
         assert!(reads(Action::UfwRuleList), "UfwRuleList reads only");
     }

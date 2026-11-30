@@ -21,6 +21,8 @@ from fakes import FakeFleet
 PROOF = Path(__file__).resolve().parents[2]
 CASES = Path(__file__).resolve().parent / 'fixtures' / 'allow.cases.yaml'
 BATCHES = PROOF / 'batches.yaml'
+# The pinned release, which the nested Nodes run while the agent source is the pinned commit (fleet.candidate_delivery).
+PIN_RELEASE = json.loads((PROOF.parents[1] / 'apps/gateway/resources/agent/frozen-manifest.json').read_bytes())
 
 
 def call(*argv):
@@ -102,7 +104,8 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(order, ['fingerprint', 'setup'])
         expected = {'doctor_healthy': True, 'pending_migrations': 0, 'nodes': 4, 'access_grants': 3, 'firewall_rules': 6, 'instances': 0,
                     'unended_operations': 0}
-        self.assertEqual([json.loads(line) for line in lines[1:]], [{'batch': 'fresh-fleet', 'fingerprint': expected}])
+        self.assertEqual([json.loads(line) for line in lines[1:]], [{'batch': 'fresh-fleet', 'fingerprint': expected},
+                                                                   {'batch': 'fresh-fleet', 'agent': FakeFleet().agent}])
         written = json.loads((Path(self.directory.name) / 'batch-fresh-fleet' / 'fingerprint.json').read_text())
         self.assertEqual({key: value for key, value in written.items() if key != 'at'}, {'batch': 'fresh-fleet', **expected})
         # The counts come from one read-only call in the nested Gateway, as its managed user.
@@ -249,8 +252,11 @@ class MandatoryPreparationTest(unittest.TestCase):
 class FleetPreparationTest(unittest.TestCase):
     def test_candidate_collections_and_grants_are_prepared_before_the_discovery_cli(self):
         calls = []
-        with patch.object(fleet_module.Fleet, 'must', side_effect=lambda argv, why, **kwargs: calls.append(argv)), \
-                patch.object(fleet_module, 'discover', side_effect=lambda: calls.append('discover') or 'fleet'):
+        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
+                patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
+                patch.object(fleet_module, 'install_executors', return_value={}), \
+                patch.object(fleet_module.Fleet, 'must', side_effect=lambda argv, why, **kwargs: calls.append(argv)), \
+                patch.object(fleet_module, 'discover', side_effect=lambda: calls.append('discover') or FakeFleet()):
             fleet_module.prepare_observers()
 
         self.assertEqual(calls[0], ['incus', 'exec', 'nested-gateway', '--', 'timeout', '180', 'env',
@@ -268,7 +274,10 @@ class FleetPreparationTest(unittest.TestCase):
         tasks = yaml.safe_load((PROOF.parent / 'ansible/tasks/gateway-swamp-grants.yml').read_text())
         wait = next(task['ansible.builtin.wait_for']['timeout'] for task in tasks if 'ansible.builtin.wait_for' in task)
         reload = next(task['ansible.builtin.command']['argv'] for task in tasks if task.get('register') == 'current_control_reload')
-        with patch.object(fleet_module.subprocess, 'run') as run, patch.object(fleet_module, 'discover'):
+        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
+                patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
+                patch.object(fleet_module, 'install_executors', return_value={}), \
+                patch.object(fleet_module.subprocess, 'run') as run, patch.object(fleet_module, 'discover'):
             run.return_value.returncode = 0
             fleet_module.prepare_observers()
         gateway = run.call_args_list[0]
@@ -278,7 +287,7 @@ class FleetPreparationTest(unittest.TestCase):
         self.assertGreaterEqual(gateway.kwargs['timeout'], command_budget + 10)
 
     def test_preparation_has_one_hard_budget_including_discovery(self):
-        done = type('Done', (), {'stdout': '{"app-dev": {"node_id": 1}}'})()
+        done = type('Done', (), {'stdout': '{"nodes": {"app-dev": {"node_id": 1}}, "agent": {}, "executor": {}}'})()
         with patch.object(fleet_module.Fleet, 'must', return_value=done) as must:
             fleet = fleet_module.prepare()
         self.assertEqual(fleet.nodes, {'app-dev': {'node_id': 1}})
@@ -286,7 +295,8 @@ class FleetPreparationTest(unittest.TestCase):
         self.assertEqual(must.call_args.kwargs['timeout'], 340)
 
     def test_missing_or_invalid_candidate_pin_fails_before_preparation(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(fleet_module, 'CHECKOUT', Path(directory)):
+        with tempfile.TemporaryDirectory() as directory, patch.object(fleet_module, 'agent_source_commit', return_value='a' * 40), \
+                patch.object(fleet_module, 'AGENT_PIN', Path(directory) / 'apps/gateway/resources/agent/frozen-manifest.json'):
             pin = Path(directory) / 'apps/gateway/resources/agent/frozen-manifest.json'
             pin.parent.mkdir(parents=True)
             for content in (None, 'invalid json'):
@@ -298,7 +308,10 @@ class FleetPreparationTest(unittest.TestCase):
                     must.assert_not_called()
 
     def test_failed_observer_preparation_stops_before_any_discovery_or_case(self):
-        with patch.object(fleet_module.Fleet, 'must', side_effect=[None, None, fleet_module.FleetError('observer checksum refused')]), \
+        with patch.object(fleet_module, 'candidate_delivery', return_value=(PIN_RELEASE, Path('/cache/pin'), 'pin')), \
+                patch.object(fleet_module, 'place_delivery', return_value=(PIN_RELEASE, False)), \
+                patch.object(fleet_module, 'install_executors', return_value={}), \
+                patch.object(fleet_module.Fleet, 'must', side_effect=[None, None, fleet_module.FleetError('observer checksum refused')]), \
                 patch.object(fleet_module, 'discover') as discover:
             with self.assertRaisesRegex(fleet_module.FleetError, 'observer checksum refused'):
                 fleet_module.prepare_observers()

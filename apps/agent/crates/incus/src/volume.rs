@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::read::encode;
 use crate::NodeSystem as Client;
 use crate::{connect, input, not_converged, plain, Failure, State, NAME};
 
@@ -32,6 +33,10 @@ struct Input {
     /// With `absent`: delete the volume with its snapshots and backups, as Incus's `DELETE` does.
     #[serde(default)]
     with_snapshots: bool,
+    /// With `present`: a volume of the same pool and project that a missing `name` takes by a rename when it records the
+    /// same source.
+    #[serde(default, deserialize_with = "crate::instance::given")]
+    take_from: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,11 +79,11 @@ pub fn volume_ensure(raw: &Value) -> Result<u32, Failure> {
         input.pool, input.name, input.project
     );
     match (input.state, &input.source) {
-        (State::Absent, None) if input.config.is_empty() => absent(&input, &path),
+        (State::Absent, None) if input.config.is_empty() && input.take_from.is_none() => absent(&input, &path),
         (State::Present, Some(source)) if !input.with_snapshots => present(&input, source, &path),
         _ => Err(Failure::new(
             "incus.input_invalid",
-            "present takes a source; absent takes no source and no config; only absent takes with_snapshots",
+            "present takes a source; absent takes no source, no config and no take_from; only absent takes with_snapshots",
         )),
     }
 }
@@ -138,8 +143,15 @@ fn present(input: &Input, source: &Source, path: &str) -> Result<u32, Failure> {
     if project == input.project && source.pool == input.pool && source.volume == input.name {
         return Err(Failure::new("incus.input_invalid", "a volume cannot be its own source"));
     }
+    if let Some(take) = &input.take_from {
+        crate::resources(&[take])?;
+        if *take == input.name || (project == input.project && source.pool == input.pool && source.volume == *take) {
+            return Err(Failure::new("incus.input_invalid", "take_from names the volume itself or its source"));
+        }
+    }
     owns_storage(&client, &input.project)?;
-    if project != input.project {
+    // With `take_from`, the source's project is read only when a copy is needed (`took`).
+    if project != input.project && input.take_from.is_none() {
         owns_storage(&client, project)?;
     }
     let record = match &source.snapshot {
@@ -159,39 +171,15 @@ fn present(input: &Input, source: &Source, path: &str) -> Result<u32, Failure> {
             ));
         }
     }
-    // A complete destination with this provenance is done once its source is gone: a seed deleted since must not fail a
-    // repeat, and the order changes nothing, a drifted key included. Any other destination is copied from the source, so a
-    // missing one refuses before any write.
-    let complete = existing.as_ref().is_some_and(|(found, _)| found["config"].get(COPYING_KEY).is_none());
-    let settings = checked_source(&client, source, project, &record)?;
-    if settings.is_none() {
-        return if complete { Ok(0) } else { Err(Failure::new("incus.volume_source_missing", record)) };
-    }
-    if let Some((found, _)) = existing {
-        if found["config"].get(COPYING_KEY).is_some() {
-            // No order saw this copy succeed. Wait for the project's running copies, then a volume still marked is an
-            // incomplete copy that this primitive made: delete it and copy again.
-            settle(&client, &input.project, &input.name)?;
-            if let Some((found, _)) = client.get(path)? {
-                if found["config"].get(COPYING_KEY).is_some() {
-                    discard(&client, input, path, &found)?;
-                    changes += 1;
-                }
-            }
+    let (found, etag) = if let Some(take) = &input.take_from {
+        let found = took(&client, input, (source, project, &record), path, take, existing.as_ref(), &mut changes)?;
+        if found.0["name"] != json!(input.name) {
+            return Err(not_converged(&input.name));
         }
-    }
-    let (found, etag) = if let Some(found) = client.get(path)? {
         found
     } else {
-        copy(&client, input, source, project, &record, path, settings.as_ref().unwrap_or(&Value::Null)).map_err(|failure| {
-            if changes > 0 && failure.code == crate::api::TIMEOUT {
-                Failure::new("incus.copy_incomplete", format!("{}: the copy again did not finish within the deadline", input.name))
-            } else {
-                failure
-            }
-        })?;
-        changes += 1;
-        client.get(path)?.ok_or_else(|| not_converged(&input.name))?
+        let Some(found) = copied(&client, input, source, project, &record, path, existing, &mut changes)? else { return Ok(0) };
+        found
     };
     if found["config"].get(COPYING_KEY).is_some() || found["config"][SOURCE_KEY] != json!(record) {
         return Err(not_converged(&input.name));
@@ -210,6 +198,142 @@ fn present(input: &Input, source: &Source, path: &str) -> Result<u32, Failure> {
         Err(not_converged(&input.name))
     }
 }
+
+/// The destination after its copy from the checked source, unless it already is a complete copy of it: the present path
+/// without `take_from`, as it always was. Answers `None` for a complete destination whose source is gone.
+#[expect(clippy::too_many_arguments, reason = "the present path as it was, with its state passed in")]
+fn copied(
+    client: &Client,
+    input: &Input,
+    source: &Source,
+    project: &str,
+    record: &str,
+    path: &str,
+    existing: Option<(Value, Option<String>)>,
+    changes: &mut u32,
+) -> Result<Option<(Value, Option<String>)>, Failure> {
+    // A complete destination with this provenance is done once its source is gone: a seed deleted since must not fail a
+    // repeat, and the order changes nothing, a drifted key included. Any other destination is copied from the source, so a
+    // missing one refuses before any write.
+    let complete = existing.as_ref().is_some_and(|(found, _)| found["config"].get(COPYING_KEY).is_none());
+    let settings = checked_source(client, source, project, record)?;
+    if settings.is_none() {
+        return if complete { Ok(None) } else { Err(Failure::new("incus.volume_source_missing", record.to_owned())) };
+    }
+    if let Some((found, _)) = existing {
+        if found["config"].get(COPYING_KEY).is_some() {
+            // No order saw this copy succeed. Wait for the project's running copies, then a volume still marked is an
+            // incomplete copy that this primitive made: delete it and copy again.
+            settle(client, &input.project, &input.name)?;
+            if let Some((found, _)) = client.get(path)? {
+                if found["config"].get(COPYING_KEY).is_some() {
+                    discard(client, input, path, &found)?;
+                    *changes += 1;
+                }
+            }
+        }
+    }
+    let (found, etag) = if let Some(found) = client.get(path)? {
+        found
+    } else {
+        copy(client, input, source, project, record, path, settings.as_ref().unwrap_or(&Value::Null)).map_err(|failure| {
+            if *changes > 0 && failure.code == crate::api::TIMEOUT {
+                Failure::new("incus.copy_incomplete", format!("{}: the copy again did not finish within the deadline", input.name))
+            } else {
+                failure
+            }
+        })?;
+        *changes += 1;
+        client.get(path)?.ok_or_else(|| not_converged(&input.name))?
+    };
+    Ok(Some((found, etag)))
+}
+
+/// The destination with `take_from`, before its keys are converged. A complete destination with this provenance is taken as
+/// it is, whatever the source's state, so a repeat after an interrupted rename finishes its keys. A missing one takes `take`
+/// by a rename, and must then read back complete with this provenance. Only when a copy is needed, because nothing was
+/// renamed, is the source read: so a marked or ISO source refuses on every run that copies, and on no run that does not.
+fn took(
+    client: &Client,
+    input: &Input,
+    (source, project, record): (&Source, &str, &str),
+    path: &str,
+    take: &str,
+    existing: Option<&(Value, Option<String>)>,
+    changes: &mut u32,
+) -> Result<(Value, Option<String>), Failure> {
+    let complete = |found: &Value| found["config"].get(COPYING_KEY).is_none();
+    if let Some(found) = existing.filter(|(found, _)| complete(found)) {
+        return Ok(found.clone());
+    }
+    if existing.is_none() && taken(client, input, path, take, record)? {
+        *changes += 1;
+        // The read-back after it, as after a copy, must find it complete, with this provenance and name.
+        return client.get(path)?.ok_or_else(|| not_converged(&input.name));
+    }
+    // A copy is needed. Another order may have placed the destination since the first read: read it again first.
+    let now = client.get(path)?;
+    if let Some((found, _)) = &now {
+        refuse_unsupported(found, &input.name)?;
+        if found["config"][SOURCE_KEY] != json!(record) {
+            return Err(Failure::new("incus.volume_source_conflict", format!("{} records source {} instead of {record}", input.name, found["config"][SOURCE_KEY])));
+        }
+        if complete(found) {
+            return Ok(now.unwrap_or_default());
+        }
+    }
+    // Only a copy depends on the source's project: it must exist and own its storage.
+    if project != input.project {
+        owns_storage(client, project)?;
+    }
+    copied(client, input, source, project, record, path, now, changes)?.ok_or_else(|| Failure::new("incus.volume_source_missing", record.to_owned()))
+}
+
+/// Renames `take` to the order's volume when `take` is a complete, unused custom volume that records the same source, and
+/// answers whether it did. Any other `take`, or none, answers `false` and changes nothing, so the order copies instead.
+fn taken(client: &Client, input: &Input, path: &str, take: &str, record: &str) -> Result<bool, Failure> {
+    let from = format!("/1.0/storage-pools/{}/volumes/custom/{}?project={}", encode(&input.pool), encode(take), encode(&input.project));
+    let qualifies = |found: &Value| {
+        found["content_type"] != "iso"
+            && found["config"][SOURCE_KEY] == json!(record)
+            && found["config"].get(COPYING_KEY).is_none()
+            && found["used_by"].as_array().is_some_and(Vec::is_empty)
+    };
+    match client.get(&from)? {
+        Some((found, _)) if qualifies(&found) => {}
+        _ => return Ok(false),
+    }
+    loop {
+        // A rename that fails, a dropped request or an Incus error alike, may still have landed: the state decides. Only a
+        // rename still running at the deadline fails at once.
+        let failure = match client.change("POST", &from, Some(&json!({"name": input.name})), None) {
+            Ok(()) => return Ok(true),
+            Err(failure) if failure.code == crate::api::API_FAILED => failure,
+            Err(failure) => return Err(failure),
+        };
+        match client.get(path)? {
+            // The destination holds the spare's provenance: the rename landed.
+            Some((found, _)) if found["config"][SOURCE_KEY] == json!(record) => return Ok(true),
+            // Another volume holds the name: the caller refuses it.
+            Some(_) => return Ok(false),
+            None => {}
+        }
+        match client.get(&from)? {
+            // The spare still qualifies: never copy its seed instead. Rename again within the deadline, else fail.
+            Some((found, _)) if qualifies(&found) => {
+                if client.remaining().is_none_or(|left| left <= RENAME_RETRY) {
+                    return Err(failure);
+                }
+                std::thread::sleep(RENAME_RETRY);
+            }
+            // Gone, or no longer a spare of this source, such as one another order took: the copy is left to do.
+            _ => return Ok(false),
+        }
+    }
+}
+
+/// The pause before a rename is sent again.
+const RENAME_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Writes the volume's configuration as read, with its own `volatile.` keys, without the copy mark and with the given keys
 /// set, and keeps its description. A PUT replaces the writable state, so it carries it whole, under the `ETag` read.

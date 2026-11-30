@@ -1,5 +1,4 @@
 """Disposable clone fixtures and the bounded receipts read by the shared runner."""
-import contextlib
 import hashlib
 import json
 import os
@@ -21,15 +20,14 @@ GATEWAY_DB = '/home/orbit/.orbit/gateway.sqlite'
 GUEST_STATE = '/run/orbit-proof-clones'
 EXECUTOR = '/usr/local/libexec/orbit-executor'
 EXECUTOR_UNIT = 'orbit-executor.service'
+# On a Node, the executor settings of the batch setup while a fixture changes them; its cleanup puts them back.
+EXECUTOR_BATCH = '/run/orbit-proof-executor-batch'
 ENGINE_UNIT = 'orbit-gateway-engine.service'
 NATS_UNIT = 'nats-server.service'
 POOL = 'orbit-instances'
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'interrupted'}
 CREATE_STEPS = {'clone', 'fetch', 'prepare', 'start', 'checkout', 't3'}
 APP_SERVICES = ('php8.5-fpm', 'orbit-gateway-horizon', 'orbit-gateway-schedule')
-RUSTUP = 'https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init'
-RUSTUP_SHA256 = 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55'
-PROOF_RUST = '1.100.0'
 WORK_SAMPLES = 12
 # The least executor CPU a signed read spends (its Git and incus children); an SSH read spends none there.
 WORK_CPU_MS = 5
@@ -84,68 +82,6 @@ def download(url, sha256, path):
     fetched = subprocess.run(['curl', '--silent', '--show-error', '--fail', '--location', '--max-time', '90', '--output', str(path), url],
                              capture_output=True, timeout=95)
     require(fetched.returncode == 0 and digest(path) == sha256, f'could not fetch the pinned {path.name} artifact')
-
-
-def cargo_env(directory):
-    if shutil.which('cargo') and shutil.which('rustc'):
-        return os.environ.copy()
-    installer = directory / 'rustup-init'
-    download(RUSTUP, RUSTUP_SHA256, installer)
-    installer.chmod(0o700)
-    cargo = directory / 'cargo'
-    environment = {**os.environ, 'CARGO_HOME': str(cargo), 'RUSTUP_HOME': str(directory / 'rustup'),
-                   'PATH': str(cargo / 'bin') + os.pathsep + os.environ['PATH']}
-    result = subprocess.run([str(installer), '-y', '--profile', 'minimal', '--no-modify-path', '--default-toolchain', PROOF_RUST],
-                            env=environment, capture_output=True, timeout=150)
-    require(result.returncode == 0, f'could not install the pinned Rust {PROOF_RUST} toolchain in the proof copy')
-    return environment
-
-
-def installed_packages():
-    return set(subprocess.check_output(['dpkg-query', '-W', '-f', '${Package}\\n'], text=True, timeout=30).split())
-
-
-@contextlib.contextmanager
-def build_linker():
-    """Cargo links build scripts and the executor with the system C linker. A task copy has none: install gcc for the build only,
-    then purge exactly the packages the install added, so the copy ends as it began."""
-    if shutil.which('cc'):
-        yield {'linker': 'present'}
-        return
-    before = installed_packages()
-    environment = {**os.environ, 'DEBIAN_FRONTEND': 'noninteractive'}
-    result = subprocess.run(['sudo', '-n', '-E', 'apt-get', 'install', '-y', '-q', '--no-install-recommends', 'gcc', 'libc6-dev'],
-                            env=environment, capture_output=True, timeout=300)
-    require(result.returncode == 0 and shutil.which('cc'), 'could not install the C linker the executor build needs')
-    added = sorted(installed_packages() - before)
-    try:
-        yield {'linker': 'installed for the build', 'packages': added}
-    finally:
-        removed = subprocess.run(['sudo', '-n', '-E', 'apt-get', 'purge', '-y', '-q', *added], env=environment, capture_output=True, timeout=300)
-        require(removed.returncode == 0 and not (installed_packages() & set(added)), 'could not remove the build-only C linker')
-
-
-def stage_executor(log=False):
-    require(not git('status', '--porcelain', '--', 'apps/agent'), 'stage from a clean apps/agent tree')
-    head = git('rev-parse', 'HEAD')
-    source = git('rev-parse', 'HEAD:apps/agent')
-    STAGED.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='orbit-proof-build-') as build, build_linker() as linker:
-        environment = {**cargo_env(Path(build)), 'CARGO_TARGET_DIR': str(Path(build) / 'target')}
-        result = subprocess.run(['cargo', 'build', '--locked', '--release', '-p', 'orbit-executor'], cwd=CHECKOUT / 'apps/agent',
-                                env=environment, capture_output=not log, timeout=180)
-        require(result.returncode == 0, 'the locked executor build failed; run python3 tools/swamp-proof-guest/clone_lifecycle.py for build diagnostics')
-        require(git('rev-parse', 'HEAD') == head and not git('status', '--porcelain', '--', 'apps/agent'),
-                'the executor source changed during its build')
-        staged = STAGED / 'orbit-executor'
-        shutil.copyfile(Path(build) / 'target' / 'release' / 'orbit-executor', staged)
-        compiler = subprocess.check_output(['rustc', '--version'], text=True, env=environment, timeout=15).strip()
-    version = tomllib.loads((CHECKOUT / 'apps/agent/crates/executor/Cargo.toml').read_text())['package']['version']
-    delivery = tomllib.loads((CHECKOUT / 'apps/agent/Cargo.toml').read_text())['package']['version']
-    manifest = {'build_head': head, 'agent_tree': source, 'executor_sha256': digest(staged), 'executor_version': version,
-                'agent_delivery_version': delivery, 'rustc': compiler, 'build_linker': linker}
-    (STAGED / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    return manifest
 
 
 def parsed(source, text):
@@ -219,6 +155,7 @@ class CloneLane:
         self.anonymous_source = False
         self.installed = False
         self.closed = False
+        self.taken = []   # the Nodes whose batch executor this fixture configures (take_executor)
         self.firewall_added = False
         self.conn_before = None
         self.watcher = None
@@ -287,19 +224,21 @@ class CloneLane:
         for role, address in (('gateway', self.gateway_address), (self.node, self.node_ip)):
             require(f'inet {address}/' in self.guest(role, 'ip', '-4', 'address', 'show', 'dev', 'orbit'),
                     f'{role}: not the nested proof WireGuard address')
-        staged, manifest = STAGED / 'orbit-executor', STAGED / 'manifest.json'
-        artifact = json.loads(manifest.read_text()) if manifest.is_file() else {}
-        if artifact.get('agent_tree') != git('rev-parse', 'HEAD:apps/agent') or not staged.is_file() or digest(staged) != artifact.get('executor_sha256'):
-            artifact = stage_executor()
-        self.install(staged)
+        # The batch setup installed the proof's one executor delivery on the Nodes (docs/cli/proof/proof.mdx#the-agent-under-test):
+        # every fixture configures that one, and builds none of its own.
+        agent = self.run.fleet.agent
+        selected = self.run.fleet.executor
+        require(isinstance(agent, dict) and isinstance(selected, dict) and selected.get('sha256') == agent.get('executor_sha256'),
+                'the batch setup named no executor')
+        version = tomllib.loads((CHECKOUT / 'apps/agent/crates/executor/Cargo.toml').read_text())['package']['version']
+        artifact = {'agent_commit': agent['commit'], 'agent_source': agent['source'], 'executor_sha256': selected['sha256'],
+                    'executor_version': version, 'agent_tree': git('rev-parse', 'HEAD:apps/agent')}
+        self.install()
         live = self.set_capability(True)
         require(live['version'] == artifact['executor_version'], 'the advertised executor version does not match the build')
         gateway_cwd = self.systemctl('gateway', 'show', '-p', 'WorkingDirectory', '--value', ENGINE_UNIT)
         require(gateway_cwd == self.gateway_app, 'the engine service does not run the mounted Gateway source')
-        running = self.systemctl(self.node, 'show', '-p', 'MainPID', '--value', EXECUTOR_UNIT)
-        executor_hashes = [line.split()[0] for line in self.guest(self.node, 'sha256sum', EXECUTOR, f'/proc/{int(running)}/exe').splitlines()]
-        require(executor_hashes == [artifact['executor_sha256']] * 2, 'the staged, on-disk and running executor differ')
-        require(artifact.get('agent_tree') == git('rev-parse', 'HEAD:apps/agent'), 'the executor was not built from the agent tree under review')
+        executor_hashes = self.executor_digests(self.node)
         self.record('identity', {**artifact, 'head': head, 'gateway_head': gateway_head, 'gateway_working_directory': gateway_cwd,
                                 # The commit under review's own agent tree, which the reused or new build's `agent_tree` must equal.
                                 'head_agent_tree': git('rev-parse', 'HEAD:apps/agent'),
@@ -307,20 +246,54 @@ class CloneLane:
                                 'node': self.node_id, 'installed_executor_sha256': executor_hashes[0], 'running_executor_sha256': executor_hashes[1],
                                 'nats': self.nats_identity, 'routes': self.routes, 'advertisement': live})
 
-    def install(self, staged):
+    def executor_digests(self, node):
+        """The installed and the running executor on `node`, which must be the batch setup's delivery."""
+        running = self.systemctl(node, 'show', '-p', 'MainPID', '--value', EXECUTOR_UNIT)
+        hashes = [line.split()[0] for line in self.guest(node, 'sha256sum', EXECUTOR, f'/proc/{int(running)}/exe').splitlines()]
+        require(hashes == [self.run.fleet.executor['sha256']] * 2, f'{node}: the installed and running executor are not the batch setup\'s')
+        return hashes
+
+    def take_executor(self, node):
+        """Take the executor the batch setup installed and configured on `node` for this fixture: it must run the delivery, and its
+        settings are kept aside for `give_back_executor`."""
+        self.executor_digests(node)
+        self.guest(node, 'sh', '-eu', '-c', '''
+            test ! -e "$1"
+            test ! -e /etc/orbit/executor/nats.json
+            if nft list table inet orbit_bus_guard >/dev/null 2>&1; then exit 1; fi
+            install -d -m 0700 "$1"
+            cp -a /etc/orbit/executor "$1/executor"
+            cp -a /etc/systemd/system/orbit-executor.service "$1/unit"
+        ''', 'sh', EXECUTOR_BATCH)
+        self.taken.append(node)
+
+    def give_back_executor(self, node):
+        """Put back the batch setup's executor settings on `node` and run it again, as the next case of the batch expects."""
+        self.guest(node, 'sh', '-eu', '-c', '''
+            systemctl stop orbit-executor.service 2>/dev/null || :
+            nft delete table inet orbit_bus_guard 2>/dev/null || :
+            rm -rf /etc/orbit/executor
+            cp -a "$1/executor" /etc/orbit/executor
+            cp -a "$1/unit" /etc/systemd/system/orbit-executor.service
+            rm -rf "$1"
+            systemctl daemon-reload
+            systemctl reset-failed orbit-executor.service 2>/dev/null || :
+            systemctl start orbit-executor.service
+        ''', 'sh', EXECUTOR_BATCH)
+        self.taken.remove(node)
+
+    def install(self):
         gateway_paths = (GUEST_STATE, '/etc/nats', '/usr/local/bin/nats-server', '/var/lib/nats',
                          '/etc/systemd/system/' + NATS_UNIT, '/etc/systemd/system/' + ENGINE_UNIT)
-        node_paths = ('/etc/orbit/executor', '/var/lib/orbit/executor', EXECUTOR, '/etc/systemd/system/' + EXECUTOR_UNIT)
-        for node, paths, user in (('gateway', gateway_paths, 'nats'), (self.node, node_paths, 'orbit-executor-relay')):
-            self.guest(node, 'sh', '-eu', '-c', 'user=$1; shift; if getent passwd "$user" >/dev/null; then exit 1; fi; for path; do test ! -e "$path"; done',
-                       'sh', user, *paths)
-        self.guest(self.node, 'sh', '-c', 'if nft list table inet orbit_bus_guard >/dev/null 2>&1; then exit 1; fi')
+        self.guest('gateway', 'sh', '-eu', '-c', 'user=$1; shift; if getent passwd "$user" >/dev/null; then exit 1; fi; for path; do test ! -e "$path"; done',
+                   'sh', 'nats', *gateway_paths)
         self.guest('gateway', 'sh', '-eu', '-c', '''
             if grep -qE '^ORBIT_(NATS_SEED|ENGINE_KINDS|EXECUTOR_(PUBLIC_KEYS|SIGNING_KEY)|INSTANCES_DEFAULT_DESTROY_PROJECTS)=' "$1"; then exit 1; fi
             install -d -m 0711 "$2"
             install -m 0600 "$1" "$2/gateway-env"
         ''', 'sh', self.gateway_app + '/.env', GUEST_STATE)
         self.installed = True
+        self.take_executor(self.node)
         self.guest('gateway', 'sh', '-eu', '-c', '''
             cd "$1"
             printf '\n' >> .env
@@ -332,8 +305,7 @@ class CloneLane:
         settings = self.helper('configuration')
         self.routes = settings['routes']
         require(set(self.routes) == set(self.KINDS), 'incorrect proof engine routes')
-        for node, user in (('gateway', 'nats'), (self.node, 'orbit-executor-relay')):
-            self.guest(node, 'useradd', '--system', '--home-dir=/nonexistent', '--shell=/usr/sbin/nologin', user)
+        self.guest('gateway', 'useradd', '--system', '--home-dir=/nonexistent', '--shell=/usr/sbin/nologin', 'nats')
         with tempfile.TemporaryDirectory(prefix='orbit-proof-nats-') as directory:
             archive = Path(directory) / 'nats.tar.gz'
             artifact = settings['nats_artifact']
@@ -346,9 +318,7 @@ class CloneLane:
             self.push('gateway', server, '/usr/local/bin/nats-server')
             self.nats_identity = {'version': self.guest('gateway', '/usr/local/bin/nats-server', '--version'),
                                   'binary_sha256': digest(server), 'archive_sha256': artifact['sha256']}
-        self.push(self.node, staged, EXECUTOR)
         self.guest('gateway', 'install', '-d', '/etc/nats')
-        self.guest(self.node, 'install', '-d', '/etc/orbit/executor')
         for node, directory, files in (
             ('gateway', '/etc/nats', {'nats.conf': settings['nats']}),
             ('gateway', '/etc/systemd/system', {NATS_UNIT: settings['nats_unit'], ENGINE_UNIT: settings['engine_unit']}),
@@ -1271,13 +1241,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                                 'clones_absent': [clone['instance'] for clone in self.clones.values()], 'temporary_services_removed': True})
 
     def uninstall(self):
-        self.guest(self.node, 'sh', '-c', '''
-            systemctl stop orbit-executor.service 2>/dev/null || :
-            nft delete table inet orbit_bus_guard 2>/dev/null || :
-            rm -rf /etc/orbit/executor /var/lib/orbit/executor /usr/local/libexec/orbit-executor /etc/systemd/system/orbit-executor.service
-            userdel orbit-executor-relay 2>/dev/null || :
-            systemctl daemon-reload
-        ''')
+        for node in list(self.taken):
+            self.give_back_executor(node)
         if self.firewall_added:
             self.guest('gateway', 'ufw', '--force', 'delete', 'allow', 'in', 'on', 'orbit', 'from', self.node_ip,
                        'to', self.gateway_address, 'port', 4222, 'proto', 'tcp')
@@ -2036,6 +2001,3 @@ class CancelLane(SyncLane):
                 and after['status'] == 'cancelled' and after['taskable_id'] is None,
                 f'the second cancel {again} did not succeed with its destroy and remove the copy')
 
-
-if __name__ == '__main__':
-    print(json.dumps(stage_executor(log=True)))

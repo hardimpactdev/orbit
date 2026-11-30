@@ -761,6 +761,9 @@ mod tests {
             "incus.volume.absent_snapshots",
             "incus.instance.read_ready",
             "incus.socket_root",
+            "incus.instance.ensure_config",
+            "incus.instance.read_devices",
+            "incus.volume.ensure_take",
         ]),
         ("proof", &[
         ]),
@@ -932,5 +935,10 @@ mod tests {
         assert!(names(&incus, "actions", "incus.volume.list"));
         assert!(names(&incus, "node_targets", "incus.volume.list"));
         assert!(!names(&report("host\ngit"), "actions", "incus.volume.list"));
+        for read in ["incus.pool.read", "incus.volume.read"] {
+            assert!(names(&incus, "actions", read), "{read}");
+            assert!(names(&incus, "node_targets", read), "{read}");
+            assert!(!names(&report("host\ngit"), "actions", read), "{read}");
+        }
     }
 }

@@ -163,9 +163,13 @@ describe('native proof interruption', function (): void {
             ['command' => 'firewall:allow', 'file' => $file, 'batch' => 'two', 'cases' => ['main']]];
         $run->update(['input' => [...$run->input, 'assignments' => $batches]]);
         $proof->update(['input' => [...$proof->input, 'batches' => $batches, 'selected_commands' => ['firewall:allow']]]);
-        app(ProofBatchProjection::class)->applyChild($run, ['intent' => $batches[0]], ['report' => PROOF_FAILED]);
+        // Each batch's setup names the executor it installed: that line is evidence, never a case, in the saved and the final report.
+        $agent = '{"batch": "one", "agent": {"commit": "'.str_repeat('a', 40).'", "version": "0.57.0", "source": "build", "executor_sha256": "'.str_repeat('1', 64).'"}}';
+        app(ProofBatchProjection::class)->applyChild($run, ['intent' => $batches[0]], ['report' => PROOF_FAILED."\n".$agent]);
         $report = match ($finalReport) {
             'complete' => "firewall:allow\t{$file}\tone\t".PROOF_FAILED."\nfirewall:allow\t{$file}\ttwo\t".PROOF_PASSED,
+            'complete with executor lines' => "firewall:allow\t{$file}\tone\t".PROOF_FAILED."\nfirewall:allow\t{$file}\tone\t{$agent}\nfirewall:allow\t{$file}\ttwo\t".PROOF_PASSED
+                ."\nfirewall:allow\t{$file}\ttwo\t".str_replace('"one"', '"two"', $agent),
             'partial' => "firewall:allow\t{$file}\ttwo\t".PROOF_PASSED,
             default => '',
         };
@@ -184,7 +188,7 @@ describe('native proof interruption', function (): void {
         expect($proof->refresh()->status)->toBe(OperationStatus::Failed)->and($proof->result['outcome'])->toBe('failed')
             ->and($proof->error_code)->toBe('proof.cases_failed');
         Queue::assertPushed(CancelProofGroup::class, static fn (CancelProofGroup $job): bool => $job->operationId === $run->id);
-    })->with(['absent', 'partial', 'complete']);
+    })->with(['absent', 'partial', 'complete', 'complete with executor lines']);
 
     it('settles completed interrupted proof evidence through only the reconcile job', function (bool $batchOnly): void {
         Queue::fake();
