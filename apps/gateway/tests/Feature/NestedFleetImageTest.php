@@ -37,10 +37,12 @@ it('pins the normal image definition and its complete digest', function (): void
     // The app-account script belongs to both definitions. Its repair of an older nested firewall's global reset changes both
     // aliases, including the normal image's, from orbit-instance-89a1010b15e0 and orbit-instance-nested-2321a5d7292b.
     // The release must announce both new aliases; only an approved Node converge builds them. `bind9-dnsutils` (dig) changed them
-    // again from orbit-instance-0139a556d054 and orbit-instance-nested-0ef94d86a37f.
-    expect($normal['alias'])->toBe('orbit-instance-eb38ba07f824')
+    // again from orbit-instance-0139a556d054 and orbit-instance-nested-0ef94d86a37f. The GitHub read token's refresher changed them from
+    // orbit-instance-eb38ba07f824 and orbit-instance-nested-44da5f4b694f, and its stand-down on a linked auth.json changed them from
+    // orbit-instance-e5c0db9c1824 and orbit-instance-nested-365c1d35964a.
+    expect($normal['alias'])->toBe('orbit-instance-25768013a3b6')
         ->and(hash('sha256', json_encode($normal, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)))
-        ->toBe('c3247c4ab1e542cb0b76ecd84efccdf77c534173515acccece312cbcd3495138');
+        ->toBe('3cfbd6fbcf4c26f15a42d6076c226b7a9831b844538af7fd3eaa40b22ce20e25');
 });
 
 it('names the runtime folder\'s trust module in agent\'s NSS store of both images, so Chromium trusts the Orbit root CA', function (): void {
@@ -68,7 +70,7 @@ it('names the runtime folder\'s trust module in agent\'s NSS store of both image
 
 it('pins the nested image definition for a planned Node converge', function (): void {
     // The script repair is also in the nested image. This pins the definition a later approved Node converge must build.
-    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-44da5f4b694f');
+    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-b2927fc86ebb');
 });
 
 it('gives a Node without the switch the same host intent members as before, and a switched-on Node only the nested image more', function (): void {

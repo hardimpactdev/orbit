@@ -750,6 +750,9 @@ mod tests {
             "git.history.reachable_sets",
             "git.fetch.objects_only",
             "git.at_safe_directory",
+            "git.checkout.recreate",
+            "git.checkout.clean_excludes",
+            "git.worktree.excludes_file",
             "git.at_overridden_keys",
         ]),
         ("incus", &[
@@ -761,6 +764,7 @@ mod tests {
             "incus.volume.absent_snapshots",
             "incus.instance.read_ready",
             "incus.socket_root",
+            "incus.instance.unshift",
             "incus.instance.ensure_config",
             "incus.instance.read_devices",
             "incus.volume.ensure_take",

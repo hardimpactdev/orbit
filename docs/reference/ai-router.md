@@ -126,13 +126,14 @@ Containers point `ANTHROPIC_BASE_URL` to `http://<bridge-ip>:8319` and Codex `ba
 
 ### Orbit routes for task copies
 
-The forwarder also proxies three exact paths from task copies to the Gateway API over HTTPS (verifying `/etc/orbit/agent/ca.pem` and requiring the copy's [copy key](/reference/development-containers#the-copy-key)):
+The forwarder also proxies four exact paths from containers to the Gateway API over HTTPS (verifying `/etc/orbit/agent/ca.pem`). The three copy paths require the copy's [copy key](/reference/development-containers#the-copy-key), and the GitHub path requires the container's own GitHub key:
 
 | Container path | Gateway path |
 | --- | --- |
 | `GET /orbit/v1/copy/whoami` | `/api/v1/copy/whoami` |
 | `POST /orbit/v1/copy/pull-request` | `/api/v1/copy/pull-request` |
 | `POST /orbit/v1/copy/handoff` | `/api/v1/copy/handoff` |
+| `GET /orbit/v1/github/token` | `/api/v1/github/token`, with a clone's [GitHub key](/reference/development-containers#github-read-token) |
 
 All other paths forward to the guard on port `8318`. Re-apply the forwarder on each agent Node if the Gateway's WireGuard IP changes.
 

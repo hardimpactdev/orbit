@@ -98,6 +98,11 @@ impl NodeSystem {
         &self.socket
     }
 
+    /// The order's deadline.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     pub(crate) fn remaining(&self) -> Option<Duration> {
         self.deadline
             .checked_duration_since(Instant::now())

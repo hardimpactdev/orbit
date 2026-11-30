@@ -55,6 +55,18 @@ class SeedFilesTest(unittest.TestCase):
                          {'files': {'AGENTS.md': digest('# Note\n'), '.skills/one/SKILL.md': digest('skill\n')}, 'skills': True})
         self.assertEqual(manifest['links'], {self.path('home/.claude/CLAUDE.md'): self.path('agent/AGENTS.md')})
 
+    def test_a_seed_of_an_older_image_gets_the_github_token_units_in_the_folder_it_lacks(self):
+        # An image before the GitHub read token has /etc/systemd/system but no timers.target.d.
+        os.makedirs(self.path('etc/systemd/system'))
+        drop_in = self.path('etc/systemd/system/timers.target.d/90-orbit-github-token.conf')
+        item = {'file': {'path': drop_in, 'uid': UID, 'gid': GID, 'mode': '0644',
+                         'content': '[Unit]\nWants=orbit-github-token.timer\n', 'parents': True}}
+
+        seed.place(item, '')
+
+        self.assertEqual(Path(drop_in).read_text(), '[Unit]\nWants=orbit-github-token.timer\n')
+        self.assertEqual(os.stat(os.path.dirname(drop_in)).st_mode & 0o777, 0o755 if UID == 0 else 0o700)
+
     def test_the_manifest_records_the_services_digest_the_default_holds(self):
         manifest_path = self.path('etc/orbit/seed-manifest.json')
         stdin = io.StringIO(json.dumps({'items': [], 'ca': '', 'workspace': self.root, 'services_digest': 'd' * 64}))

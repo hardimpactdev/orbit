@@ -143,6 +143,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
+| `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
@@ -151,7 +152,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`); through a socket inside a root (feature `incus.socket_root`); with `config` (feature `incus.instance.ensure_config`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
 | `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
@@ -175,7 +176,7 @@ Three notes apply to every row.
 | Note | Rule |
 | --- | --- |
 | Where it acts | The input names the machine and the user: the Node, or one Incus instance on it. An Incus primitive can also address the Incus server inside an instance. |
-| Starting and removing an instance | The id-map shift belongs to `incus.instance.ensure` and joins it in the `instance.clone` rewrite group, before any flow uses it. The ZFS dataset repair of a refused delete has [no primitive](#no-zfs-dataset-repair). |
+| Starting and removing an instance | The id-map shift belongs to `incus.instance.ensure`: its `unshift` option ([The id-map shift](#the-id-map-shift)). The ZFS dataset repair of a refused delete has [no primitive](#no-zfs-dataset-repair). |
 | Programs with their own interface | ufw, Incus, Docker, Git and the Conn Server are programs on the host, so each has typed primitives. A record that only the Gateway holds has none. |
 
 A rewrite may refine a planned primitive's input. It may not weaken the five conditions.
@@ -903,18 +904,19 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 
 ### The git family
 
-The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree or one ref on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` and `git.history.read` read only, outside the journal, on the signed-read path, and the four others are receipt-fenced like the actions they replace.
+The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree, one ref or one configuration file on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` and `git.history.read` read only, outside the journal, on the signed-read path, and the five others are receipt-fenced like the actions they replace.
 
 | Action | Input | Answer |
 | --- | --- | --- |
 | `git.fetch` | `repository`, `ref`, optional `into` (left out: feature `git.fetch.objects_only`), `source`, `create` | `{"commit", "changes"}` |
-| `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
+| `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive`, `recreate`, `excludes_file` (features `git.checkout.recreate`, `git.checkout.clean_excludes`) | `{"branch", "head", "changes"}` |
+| `git.config.ensure` | `scope` (`global`), `key`, `state`, `values`, the required `at`, optional `keep_existing` | `{"values", "changes"}`, and `"reason"` on a `keep_existing` no-op |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
-| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
+| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`), `excludes_file` (feature `git.worktree.excludes_file`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached`, and `reachable`'s `not_remotes`, `skip`, and `tips_refs` with blob lists need `git.history.reachable_not_remotes`, `git.history.reachable_skip` and `git.history.reachable_sets` | `{"answers"}` |
 
-`git.fetch`, `git.checkout`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
+`git.fetch`, `git.checkout`, `git.config.ensure`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
 An executor with the git family reports the `git.history.ref`, `git.history.common_paths`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_skip`, `git.history.reachable_sets` `git.fetch.objects_only` and `git.at_safe_directory` features. Earlier agents do not report them, and refuse `reachable`'s `not_remotes`, `skip`, `tips_refs` and blob lists with `git.input_invalid`. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
 
@@ -945,7 +947,55 @@ Paths that only share a folder are no collision.
 
 Before any switch, reset or clean, `git.checkout` walks the whole work tree on disk, tracked, untracked and ignored paths alike. It refuses `git.nested_repository` when any folder below the root holds a `.git` entry of any type, or a plain `HEAD` with `objects` and `refs` folders, as a bare repository does. The walk never follows a link, skips only the root's own `.git`, and refuses a tree of more than 1,000,000 entries. So no step removes or overwrites another repository.
 
-A reset or clean also refuses a work tree with assume-unchanged or skip-worktree entries. The check before a reset, the reset and the read-back measure the same tracked state: `status --untracked-files=no --ignore-submodules=all`. A supported repeat answers 0 changes.
+These differences from main's `checkout -B` remain for every switch:
+
+- another repository below the work tree, in a tracked, untracked or ignored folder, refuses `git.nested_repository` where main went on;
+- a case or Unicode collision refuses;
+- a submodule refuses;
+- a tree of more than 1,000,000 entries refuses;
+- a switch never removes anything.
+
+A Project whose copies hold nested repositories keeps the predating `instance.checkout`.
+
+`recreate: true` (feature `git.checkout.recreate`) needs `start` and takes no `rename_from`, else `git.input_invalid`. Before anything changes it reads `refs/heads/<branch>`, whichever branch is current: a symbolic destination, dangling or not, refuses `git.ref_symbolic`. It peels `start` with `rev-parse --verify --quiet --end-of-options <start>^{commit}`, so an annotated tag names its commit; a start that names no ref or no commit fails `git.checkout_failed`. A `reset` to another commit than that refuses `git.input_invalid`.
+
+It then makes `branch` at `start` with `switch --quiet --no-guess --force-create <branch> --end-of-options <start>`, as main's `checkout -B`, also when the branch exists. It passes no `--no-track`, so a remote-tracking start sets the upstream as Git's default does, and no `--discard-changes`, so a local change carries over or Git refuses (`git.checkout_failed`) and nothing moves. The target tree is checked against the disk first, as for any switch. `HEAD` on `branch` at the peeled commit is a repeat and answers 0.
+
+`git.checkout` takes no `budget_ms`: a deadline that fired during a Git write would strand the repository. It keeps main's bounds, the walk's entry cap and the executor's own order handling.
+
+`excludes_file` (feature `git.checkout.clean_excludes`), an absolute path, goes only with `clean`, else `git.input_invalid`. Every call of the order then adds `-c core.excludesFile=<path>` after the fixed settings, so the clean keeps, and its count leaves out, what that file hides. `git.worktree.read` takes the same `excludes_file` (feature `git.worktree.excludes_file`) for every call of the read. Without it neither action adds a setting.
+
+A reset or clean also refuses a work tree with assume-unchanged or skip-worktree entries. The check before a reset, the reset and the read-back measure the same tracked state: `status --untracked-files=no --ignore-submodules=all`. A supported repeat answers 0 changes. No option clears those marks, so the composed create's task-copy clean refuses such a copy, and that copy stays on the predating create.
+
+`git.config.ensure` puts one key of the `at` user's global Git configuration inside an instance into its state. `at` is required. `scope` is exactly `global`, and the order names no file: Git itself picks the user's global file. `key` is exactly `safe.directory`, `user.name` or `user.email`; any other key fails `git.input_invalid`.
+
+`values` holds one or more paths for `safe.directory`, and exactly one value for `user.name` or `user.email`, with either state. `keep_existing: true` goes only with `present` and an identity key. Any other shape fails `git.input_invalid` before anything runs.
+
+Each value is checked before anything runs, and a refused value fails `git.input_invalid`. A `safe.directory` value is an absolute, normal path with no `*` anywhere. So `*`, `/srv/*`, a relative path and an empty value refuse, as Git reads `*` and a final `/*` as trusting every repository. A `user.name` or `user.email` value holds at most 256 bytes and no control byte. A leading `-` stays literal data.
+
+The user's home directory is what the guest's own `getent passwd -- <user>` answers, run as the order's user; it must be an absolute, normal path. Git may write `$HOME/.gitconfig` or `$HOME/.config/git/config`. The action runs Git with no `XDG_CONFIG_HOME`, so those are the only global files.
+
+Before any write, a fixed `find` reads every component from the home directory down to each file, never following a link. The home directory must be a folder, `.config` and `git` must be folders, and each file a plain file. A link anywhere on those paths fails `git.config_link`, even when the final file is missing. So a write never goes through a link. A missing component ends that path's walk.
+
+Git reads each `safe.directory` value through `real_pathdup`, and a canonical path that ends in `/*` trusts every repository below it. A lexical check is therefore not enough: a value with no `*` that reaches a folder named `*` through a link would trust that folder's siblings.
+
+So with `present`, before any write, the same `find` reads every component of every value from `/` down as the order's user, never following a link. Each component must be a folder. A link anywhere, a missing path or a component that is no folder fails `git.input_invalid`. Then the guest's `realpath -e -z -- <path>` must answer the value itself, or it fails `git.input_invalid`. A refused value refuses the whole order before any value is written. `absent` resolves nothing, as it only removes the exact value.
+
+Every Git call then runs as the order's user with `HOME` set to that directory and no `GIT_CONFIG_GLOBAL`. A read is `config --includes --show-scope --null --get-all -- <key>` at `/`, with the system file off, keeping only the `global` values. That is the key as Git reads it: both global files and their includes, in Git's order. `config --global` alone reads only the one file it writes. Each answer splits at NUL, so an empty value stays a value.
+
+`safe.directory` never removes an entry it was not given. `present` adds each value with `config --global --add -- safe.directory <path>`. It skips a value that Git already trusts, one that comes after the list's last empty entry. An empty entry cancels every entry before it, an inherited `*` included.
+
+So an empty entry and every other entry survive, and a value held only before the empty entry is added after it. `absent` removes only the exact value, with `config --global --unset-all --fixed-value -- safe.directory <path>`. Git exits 5 when the file it writes holds no such value; that is 0 changes. `values` reads back every entry in order.
+
+An identity key's effective value is the last one Git reads. `present` makes no write when that value is the given one. With `keep_existing`, any effective value, an empty one included, makes zero writes, so a user's identity from either global file or through an include stays.
+
+Git reads each `includeIf` condition (`gitdir`, `gitdir/i`, `onbranch`, `hasconfig:remote.*.url`) against the repository it runs in, and `/` is none. So a missing value at `/` does not prove the identity missing in a work tree. Before a `keep_existing` write, one `config --includes --show-scope --null --get-regexp -- '^includeif\.'` at `/` reads both global files and their includes. Any `global` `includeIf` section makes zero writes and answers `"reason": "include_if"`, so an identity such a section may set is never overwritten. Without an `includeIf` section, the effective-value check decides. Otherwise one `config --global --replace-all -- <key> <value>` sets it, and the effective value must read back as the given one. `absent` removes only the exact value, as for `safe.directory`. `values` reads back the effective value, or none.
+
+Each write is Git's own, under Git's lockfile, so another Git writer's edit of another key is never lost. Git writes `$HOME/.gitconfig`, or the XDG file when only that one exists. The file's owner and mode are what Git's own config write gives them. A value that Git reads only from a file it does not write, such as an include, fails `git.config_failed` on `absent`, as the read-back still holds it.
+
+Each run reads first and writes only what is missing, so a run after an interruption completes the set and a repeat answers 0. `changes` counts the writes. A held lock or a failed write leaves the file as Git left it, and the next run completes it.
+
+The intended differences from main's writes, which were also global, are two. The action has no repository-file target and no `file` input. Main's `safe.directory` write was `--replace-all`, which dropped every other entry, an empty cancel entry included. `git.config.ensure` keeps every entry it was not given.
 
 `git.ref.ensure` takes `state` `present` with `commit`, or `absent`. `expect` is the object id the ref must hold first, or `null` for a ref that must not exist. Every object id must be 40 or 64 lowercase hex digits and is never the null id, so only `absent` deletes. A ref that already holds the desired state answers 0 changes.
 
@@ -1243,6 +1293,9 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 | `git.history.reachable_skip` | `git.history.read` | `skip` in the `reachable` query |
 | `git.history.reachable_sets` | `git.history.read` | `tips_refs` and blob lists in the `reachable` query |
 | `git.fetch.objects_only` | `git.fetch` | A bundle source without `into` |
+| `git.checkout.recreate` | `git.checkout` | `recreate` |
+| `git.checkout.clean_excludes` | `git.checkout` | `excludes_file` with `clean` |
+| `git.worktree.excludes_file` | `git.worktree.read` | `excludes_file` |
 
 ### The incus family
 
@@ -1250,7 +1303,7 @@ The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` and `config`, `force`, `socket` and `socket_root` | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
+| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` and `config`, `force`, `socket`, `socket_root`, and `unshift` (`project`, `instance`) | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
 | `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket`, `socket_root`, `expanded`, `devices` and `ready` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` its type, `ephemeral` and disks; with `devices` its expanded configuration and devices; with `ready` it first waits for Incus. Reads only. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
@@ -1297,7 +1350,7 @@ A repeat changes nothing and answers 0. `absent` succeeds only when the final re
 
 The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it, so an answer that arrives in slow fragments still fails at the deadline. Each background operation is awaited with `GET /1.0/operations/<uuid>/wait?timeout=<seconds left>`. An operation still running at the deadline fails `incus.operation_timeout` and is left to Incus. A failed or cancelled operation fails `incus.operation_failed`. An Incus error, an unreachable socket or an answer that is not an Incus envelope fails `incus.api_failed`. A final read that is not the ordered state fails `incus.readback_mismatch`.
 
-It does not hold the id-map shift of the root filesystem yet. That joins it in the `instance.clone` rewrite group, before any flow uses it ([the catalogue's notes](#the-catalogue)). It holds no ZFS dataset repair: see [No ZFS dataset repair](#no-zfs-dataset-repair).
+It holds the id-map shift of a copy's root behind its own option: see [The id-map shift](#the-id-map-shift). It holds no ZFS dataset repair: see [No ZFS dataset repair](#no-zfs-dataset-repair).
 
 #### Instance configuration
 
@@ -1337,6 +1390,51 @@ It meets the [five conditions](#what-a-primitive-may-be). It acts on one Incus i
 An executor reports it in its actions from agent 0.39.0, so the Gateway admits a flow that uses it only on Nodes that report it.
 
 An executor whose `incus.instance.ensure` stops a frozen instance reports the feature `incus.instance.stop_frozen`. An earlier one refuses that order with `incus.instance_state_unsupported` and changes nothing. So the Gateway sends a forced stop that may find the instance frozen, such as the stop of a sleeping Instance in `instance.destroy`, only to a Node that reports it. The feature has no version gate.
+
+#### The id-map shift
+
+`incus.instance.ensure` takes `unshift: {project, instance}` (feature `incus.instance.unshift`), only with `running`. It names the source whose recorded id map applies, the instance the copy's snapshot belongs to. The order sends no path.
+
+- With `source`, `unshift` must name the same project and instance.
+- `null`, another state, a name Incus would not admit, or an unknown field fails `incus.input_invalid` before any request.
+- With `socket`, `null` included, or `socket_root` it fails `incus.idmap_unshift_unsupported` before any request.
+
+On a Node without idmapped mounts, Incus shifts a container's files on disk to its map at its first start and records that map in `volatile.last_state.idmap`. A copy holds those shifted files, but Incus drops the copy's record, so the copy's first start would shift them again from the wrong base. So when the order starts a `Stopped` copy, the primitive first gives the files back their namespace ids. It reads the copy and keeps the read's `ETag`:
+
+1. A copy that records a map already ran: nothing to do.
+2. Its `user.source_snapshot`, which the ensure's copy writes, must name the `unshift` project and instance, else `incus.source_conflict`.
+3. Its `user.idmap_unshift_started` must not hold its own `volatile.uuid`, else `incus.idmap_unshift_failed`. A copy takes the key over from its source with another uuid, which does not count.
+
+It reads the source, `GET /1.0/instances/<instance>?project=<project>`. A source that records no map, such as one on idmapped mounts, has unshifted files: nothing to do.
+
+It finds the root from Incus's own layout, as `instance.start` does:
+
+- The pool is the one of the copy's single expanded disk mounted at `/`, whatever its name. It reads `GET /1.0/storage-pools/<pool>`.
+- Only btrfs keeps the source's files as they are in the copy. Another driver fails `incus.idmap_unshift_unsupported`.
+- The root is `<config.source>/containers/<project>_<name>/rootfs`, or `<name>` alone in the `default` project. These are Incus's layout, not Orbit's.
+- It opens the root with `openat2` and `RESOLVE_NO_SYMLINKS`, so a link on any part of the path refuses.
+
+A missing copy, source, root disk or pool, a pool without a plain absolute source, a map that does not parse, a root that does not open, or a copy read without an `ETag` fails `incus.idmap_unshift_failed`. A kernel without `openat2` fails `incus.idmap_unshift_unsupported`. Every refusal so far comes before any change and leaves the instance as it is.
+
+Then it claims the copy: it writes `user.idmap_unshift_started: <volatile.uuid>` with a `PATCH` under `If-Match` and the `ETag` of the read that found no marker and no map. When another walk claimed the copy since, Incus answers 412, and the order fails `incus.idmap_unshift_failed` with no change. Of two overlapping orders, exactly one walks. Then it walks the root. An id outside the map's ranges stays. For each inode it shifts back:
+
+- the owner and the group, to their namespace ids, then restores the mode that the `chown` clears;
+- the root id of a version 3 file capability;
+- the named users and groups of the POSIX ACLs.
+
+The walk opens each entry relative to its folder's descriptor with `openat2`, `O_PATH`, `O_NOFOLLOW` and `RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH`, and changes it through that descriptor. A link is changed itself and never followed, so the walk never leaves the root. An entry that is a mount point, a bind mount of a folder or a single file from the same file system included, fails the walk with `incus.idmap_unshift_failed` before that entry changes; a mount is never skipped. An inode with several links is shifted once.
+
+The walk checks the order's deadline before each entry, also in the middle of a folder, and fails `incus.operation_timeout` at it. Any other walk failure fails `incus.idmap_unshift_failed`. A walk that stopped is never resumed: the marker stays and the copy records no map, so the next order refuses with `incus.idmap_unshift_failed`. The primitive never deletes anything. The flow deletes such a copy with `incus.instance.ensure` `absent` and `force`, and copies again. It maps both codes to `instance.clone_idmap_unshift_failed` and `instance.clone_idmap_unshift_unsupported`, the codes of `instance.start`.
+
+A completed walk is followed by the start, at which Incus records the copy's map, so a repeat changes nothing. The marker and the walk count as one change.
+
+With `config` too, the config converges first, under the `ETag` of the ensure's first read; the unshift then reads the copy again and claims it under that read's `ETag`, and the start comes last.
+
+Its limit: the walk acts in the executor's own mount namespace, on the ids the Node's own Incus sees, so `unshift` always reaches that Incus at its default socket and takes no `socket` or `socket_root`. `instance.start` on main shifts only through the Node's own Incus, so this is its limit too.
+
+A version 3 file capability goes back to the namespace root, which the nested Node reads as a version 2 capability, as the seed's own guest reads it. On 30 November 2026, Incus 7.0.2's first-start shift on a nested Node dropped it (`gst-ptp-helper` in the nested fleet's seed); owners, modes, set-id bits and ACLs came through. `instance.start` on main runs the same per-file rewrite and loses it the same way, so this is a parity limit.
+
+Without `unshift`, every request, body and answer is byte-identical to an executor without the feature. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports `incus.instance.unshift`. The feature has no version gate.
 
 #### incus.instance.read
 
@@ -1552,6 +1650,7 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 | `incus.volume.absent_snapshots` | `incus.volume.ensure` | `with_snapshots` on `absent` |
 | `incus.instance.read_ready` | `incus.instance.read` | `ready: true` |
 | `incus.socket_root` | `incus.instance.read` and `incus.instance.ensure` | `socket_root` |
+| `incus.instance.unshift` | `incus.instance.ensure` | `unshift` |
 | `incus.instance.ensure_config` | `incus.instance.ensure` | `config` with `source` |
 | `incus.instance.read_devices` | `incus.instance.read` | `devices: true` |
 | `incus.volume.ensure_take` | `incus.volume.ensure` | `take_from` on `present` |
