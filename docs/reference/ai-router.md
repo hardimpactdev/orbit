@@ -133,7 +133,7 @@ The forwarder also proxies four exact paths from containers to the Gateway API o
 | `GET /orbit/v1/copy/whoami` | `/api/v1/copy/whoami` |
 | `POST /orbit/v1/copy/pull-request` | `/api/v1/copy/pull-request` |
 | `POST /orbit/v1/copy/handoff` | `/api/v1/copy/handoff` |
-| `GET /orbit/v1/github/token` | `/api/v1/github/token`, with any container's [GitHub key](/reference/development-containers#github-read-token) |
+| `GET /orbit/v1/github/token` | `/api/v1/github/token`, with a clone's [GitHub key](/reference/development-containers#github-read-token) |
 
 All other paths forward to the guard on port `8318`. Re-apply the forwarder on each agent Node if the Gateway's WireGuard IP changes.
 

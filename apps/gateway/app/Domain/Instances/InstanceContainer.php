@@ -511,7 +511,7 @@ final readonly class InstanceContainer
      * endpoint, as its own Antigravity driver would send a personal key there. It goes to the run
      * through the vault: the key is fixed, but it is still a key. A task copy also gets a new copy key and the origin of its Orbit
      * routes on the same forwarder (docs/reference/development-containers.md#the-copy-key); writing it replaces the copy's older key.
-     * Every container also gets a new GitHub key and the origin of its one GitHub token route, which its refresher reads
+     * Every clone also gets a new GitHub key and the origin of its one GitHub token route, which its refresher reads
      * (docs/reference/development-containers.md#github-read-token); writing it replaces the container's older key.
      */
     public function modelEnvironment(InstanceRuntime $runtime, string $key): string

@@ -187,7 +187,7 @@ Every container on a Node leaves through the Node's one egress address. Composer
 
 #### The GitHub key
 
-Every container's model environment (`~/.config/orbit/model.env`) holds `ORBIT_GITHUB_KEY` and `ORBIT_GITHUB_API`. Each create, clone and migrate writes a new key. The key opens only the token route; a task copy's [copy key](#the-copy-key) stays apart. The Gateway keeps only its SHA-256 hash on the runtime, and a destroy deletes it.
+A clone's model environment (`~/.config/orbit/model.env`) holds `ORBIT_GITHUB_KEY` and `ORBIT_GITHUB_API`. Clones are every task copy and dev Instance. Each create, clone and migrate of one writes a new key. The key opens only the token route; a task copy's [copy key](#the-copy-key) stays apart. The Gateway keeps only its SHA-256 hash on the runtime, and a destroy deletes it.
 
 #### The token route
 
@@ -206,6 +206,8 @@ The refresher keeps the token it wrote last and its expiry in `~/.local/state/or
 - Only `agent`'s Composer gets the token. Composer that runs as `www-data` or `orbit`, such as a deployment's, stays anonymous.
 - A Composer run in the first seconds after boot, before the first refresh, may be anonymous.
 - A nested fleet's guests get no token, and their Composer reads GitHub anonymously.
+- A Project's default gets no key: it runs no agent, so it has no model environment and no reader of the token.
+- A clone created before this release gets its key at its next migrate or recreate. Until then its refresher finds no key and leaves Composer anonymous.
 
 The image and the Node converge write the program and its units, and a seed retake writes them into the seed. A clone gets the units with its boot files, and the program from its seed. A container that was running at the converge starts the timer at its next boot.
 

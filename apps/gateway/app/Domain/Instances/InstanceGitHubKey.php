@@ -8,7 +8,8 @@ use App\Models\InstanceRuntime;
 
 /**
  * A development container's own key for the public GitHub read token (docs/reference/development-containers.md#github-read-token):
- * every container, a task copy or not, gets one in its model environment. It opens only that one route; a task copy's copy key stays
+ * every clone, a task copy or a dev Instance, gets one in its model environment at its create, clone and migrate. A default runs no agent
+ * and gets none. It opens only that one route; a task copy's copy key stays
  * apart. The Gateway keeps only its SHA-256 hash on the runtime, a new key replaces the hash, and the container's destroy deletes the
  * runtime and the key with it.
  */
