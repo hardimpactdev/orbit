@@ -679,3 +679,162 @@ fn refuses_a_forced_stop_of_a_frozen_ephemeral_instance() {
     assert!(fake.changing().is_empty(), "no stop runs: {:?}", fake.changing());
     assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Frozen"));
 }
+
+/// Moves the fake's socket to `<root>/var/lib/incus/unix.socket`, Incus's own layout inside an instance's root.
+fn socket_into_root(fake: &Fake) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a root");
+    std::fs::create_dir_all(root.path().join("var/lib/incus")).expect("the folders");
+    std::fs::rename(&fake.socket, root.path().join("var/lib/incus/unix.socket"))
+        .expect("the socket moved");
+    root
+}
+
+#[test]
+fn socket_root_converges_through_the_socket_inside_the_root_as_a_plain_socket_does() {
+    let plain = Fake::new();
+    plain.with("throwaway", "copy-1", "Stopped", None);
+    assert_eq!(
+        instance_ensure(&plain.order(&json!({"state": "running"}))),
+        Ok(1)
+    );
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", None);
+    let root = socket_into_root(&fake);
+    let order = fake.order(&json!({"state": "running", "socket_root": root.path().display().to_string(), "socket": "/var/lib/incus/unix.socket"}));
+    assert_eq!(instance_ensure(&order), Ok(1));
+    assert_eq!(
+        fake.status("throwaway", "copy-1").as_deref(),
+        Some("Running")
+    );
+    assert_eq!(
+        parsed(&fake),
+        parsed(&plain),
+        "the same requests as through a plain socket"
+    );
+    assert_eq!(instance_ensure(&order), Ok(0));
+}
+
+/// Each request the fake received as its method, its target and its body as JSON.
+fn parsed(fake: &Fake) -> Vec<(String, String, Value)> {
+    fake.state
+        .lock()
+        .expect("state")
+        .requests
+        .iter()
+        .map(|request| {
+            let mut parts = request.splitn(3, ' ');
+            let method = parts.next().expect("a method").to_owned();
+            let target = parts.next().expect("a target").to_owned();
+            let body = serde_json::from_str(parts.next().expect("a body")).expect("a JSON body");
+            (method, target, body)
+        })
+        .collect()
+}
+
+#[test]
+fn socket_root_without_socket_takes_the_default_socket_inside_the_root() {
+    let plain = Fake::new();
+    plain.with("throwaway", "copy-1", "Stopped", None);
+    assert_eq!(
+        instance_ensure(&plain.order(&json!({"state": "running"}))),
+        Ok(1)
+    );
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", None);
+    let root = socket_into_root(&fake);
+    let mut order =
+        fake.order(&json!({"state": "running", "socket_root": root.path().display().to_string()}));
+    order.as_object_mut().expect("an object").remove("socket");
+    assert_eq!(instance_ensure(&order), Ok(1));
+    assert_eq!(
+        fake.status("throwaway", "copy-1").as_deref(),
+        Some("Running")
+    );
+    assert_eq!(parsed(&fake), parsed(&plain));
+}
+
+#[test]
+fn a_null_socket_without_socket_root_is_still_the_default_socket() {
+    // Main took `"socket": null` as the default socket; only a root makes it a refusal. Nothing connects: the order passes its
+    // socket check and stops at a budget of 0, and the selection is read from the client without a request.
+    let order = json!({"socket": null, "project": "throwaway", "name": "copy-1", "state": "running", "timeout_seconds": 0});
+    let failure = instance_ensure(&order).expect_err("the budget refuses");
+    assert_eq!(
+        (failure.code, failure.detail.as_str()),
+        ("incus.input_invalid", "timeout_seconds")
+    );
+    let socket = super::instance::rooted_socket(&super::instance::Socket::Null, None)
+        .expect("a null socket without a root");
+    let client = super::instance::client(socket, None, 1).expect("a client");
+    assert_eq!(client.socket(), std::path::Path::new(super::DEFAULT_SOCKET));
+}
+
+#[test]
+#[should_panic(expected = "a test reached the default socket")]
+fn no_test_can_reach_the_default_socket() {
+    let client = super::instance::client(None, None, 1).expect("a client");
+    let _ = client.request("GET", "/1.0", None);
+}
+
+#[test]
+fn socket_root_never_follows_a_link_out_of_the_root() {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", None);
+    let outside = socket_into_root(&fake);
+    let root = tempfile::tempdir().expect("a root");
+    std::fs::create_dir_all(root.path().join("var/lib")).expect("the folders");
+    std::os::unix::fs::symlink(
+        outside.path().join("var/lib/incus"),
+        root.path().join("var/lib/incus"),
+    )
+    .expect("the link");
+    let order = fake.order(&json!({"state": "running", "socket_root": root.path().display().to_string(), "socket": "/var/lib/incus/unix.socket"}));
+    assert_eq!(
+        instance_ensure(&order).expect_err("refused").code,
+        "incus.api_failed"
+    );
+    assert!(
+        fake.state.lock().expect("state").requests.is_empty(),
+        "nothing reached the socket outside the root"
+    );
+    assert_eq!(
+        fake.status("throwaway", "copy-1").as_deref(),
+        Some("Stopped")
+    );
+}
+
+#[test]
+fn socket_root_refuses_a_path_that_is_not_plain_or_not_a_folder() {
+    let fake = Fake::new();
+    let base = fake.order(&json!({"state": "running"}));
+    for case in [
+        json!({"socket_root": "relative"}),
+        json!({"socket_root": "/a/../b"}),
+        json!({"socket_root": "/a/.."}),
+        json!({"socket_root": ["/a"]}),
+        json!({"socket_root": null}),
+        json!({"socket_root": 7}),
+        json!({"socket_root": "/a", "socket": null}),
+        json!({"socket_root": "/a", "socket": "/a//unix.socket"}),
+    ] {
+        let mut order = base.clone();
+        for (key, value) in case.as_object().expect("an object") {
+            order[key] = value.clone();
+        }
+        assert_eq!(
+            instance_ensure(&order).expect_err("refused").code,
+            "incus.input_invalid",
+            "{case}"
+        );
+    }
+    let mut order = base;
+    order["socket_root"] = json!("/nonexistent-root-of-this-test");
+    assert_eq!(
+        instance_ensure(&order).expect_err("refused").code,
+        "incus.api_failed"
+    );
+    assert!(
+        fake.state.lock().expect("state").requests.is_empty(),
+        "a refused input sends nothing"
+    );
+}

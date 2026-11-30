@@ -1777,6 +1777,7 @@ name = "orbit-executor-incus"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
