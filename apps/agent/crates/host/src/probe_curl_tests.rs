@@ -270,46 +270,94 @@ fn the_probe_reads_no_file_url_and_follows_no_redirect_to_one() {
     );
 }
 
+/// Serves `responses` in turn, the last one to every later connection, and counts the requests.
+fn serve_counted(responses: Vec<Vec<u8>>) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::Ordering;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let port = listener.local_addr().expect("an address").port();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served = std::sync::Arc::clone(&count);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let index = served
+                .fetch_add(1, Ordering::SeqCst)
+                .min(responses.len() - 1);
+            let _ = stream.write_all(&responses[index]);
+        }
+    });
+    (port, count)
+}
+
+/// A 200 whose body has no `Content-Length`: chunked, in chunks of 4 KiB.
+fn chunked(body: &[u8]) -> Vec<u8> {
+    let mut response =
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+    for part in body.chunks(4096) {
+        response.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+        response.extend_from_slice(part);
+        response.extend_from_slice(b"\r\n");
+    }
+    response.extend_from_slice(b"0\r\n\r\n");
+    response
+}
+
 #[test]
-fn max_filesize_stops_a_body_above_the_cap() {
+fn max_filesize_ends_a_request_with_too_large_after_one_read() {
+    use std::sync::atomic::Ordering;
     let cap = orbit_executor_core::relay::MAX_OUTPUT_BYTES;
-    let port = serve(ok(&vec![b'a'; cap + 1]));
-    let url = format!("http://127.0.0.1:{port}/");
     let system = NodeSystem::new("/nonexistent");
-    // curl stops at the cap (exit 63), so no answer arrives: the request misses within its budget.
-    assert_eq!(
-        probe(
-            &system,
-            &json!({"url": url, "budget_ms": 600, "answer": "body"})
-        )
-        .expect_err("stopped")
-        .code,
-        "http.probe_unmet"
-    );
-    assert_eq!(
-        probe(
-            &system,
-            &json!({"url": url, "budget_ms": 600, "prefix": "a"})
-        )
-        .expect_err("stopped")
-        .code,
-        "http.probe_unmet"
-    );
+    // With and without a `Content-Length`, curl stops at the cap (exit 63): the probe ends at once with
+    // `http.probe_too_large`, and the smaller body a second request would get is never read.
+    for (shape, large) in [
+        ("content-length", ok(&vec![b'a'; cap + 1])),
+        ("chunked", chunked(&vec![b'a'; cap + 1])),
+    ] {
+        for input in [json!({"answer": "body"}), json!({"prefix": "a"})] {
+            let (port, count) = serve_counted(vec![large.clone(), ok(b"a small body")]);
+            let mut order = json!({"url": format!("http://127.0.0.1:{port}/"), "budget_ms": 3000});
+            order
+                .as_object_mut()
+                .expect("an object")
+                .extend(input.as_object().expect("an object").clone());
+            assert_eq!(
+                probe(&system, &order).expect_err("too large").code,
+                "http.probe_too_large",
+                "{shape} {input}"
+            );
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                1,
+                "{shape} {input}: exactly one request"
+            );
+        }
+    }
     // Main's shape keeps main's reading: no cap.
+    let port = serve(ok(&vec![b'a'; cap + 1]));
     assert_eq!(
         probe(
             &system,
-            &json!({"url": url, "budget_ms": 3000, "contains": ["aaa"]})
+            &json!({"url": format!("http://127.0.0.1:{port}/"), "budget_ms": 3000, "contains": ["aaa"]})
         ),
         Ok(Probed { output: None })
     );
-    // At the cap, curl reads it.
-    let port = serve(ok(&vec![b'a'; cap]));
-    assert_eq!(
-        probe(
-            &system,
-            &json!({"url": format!("http://127.0.0.1:{port}/"), "budget_ms": 3000, "prefix": "a"})
-        ),
-        Ok(Probed { output: None })
-    );
+    // At the cap, curl reads it, chunked too.
+    for body in [ok(&vec![b'a'; cap]), chunked(&vec![b'a'; cap])] {
+        let port = serve(body);
+        assert_eq!(
+            probe(
+                &system,
+                &json!({"url": format!("http://127.0.0.1:{port}/"), "budget_ms": 3000, "prefix": "a"})
+            ),
+            Ok(Probed { output: None })
+        );
+    }
 }

@@ -426,6 +426,8 @@ fn probe_request(system: &impl System, request: &Request) -> Result<Probed, Fail
                 })
             }
             Ok(_) => return Ok(Probed { output: None }),
+            // A body above the cap ends the probe: the same URL answers the same way again.
+            Err(failure) if failure.code == "http.probe_too_large" => return Err(failure),
             Err(miss) => miss,
         };
         if wait(system, deadline) {
@@ -456,6 +458,13 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
     let (code, mut out) = system
         .status_input(outer, &request.argv(pid, &seconds), stdin)
         .map_err(|_| unmet("no successful answer"))?;
+    // curl's exit 63: `--max-filesize` stopped the body, with or without a `Content-Length`.
+    if code == Some(CURL_FILESIZE_EXCEEDED) {
+        return Err(Failure::new(
+            "http.probe_too_large",
+            format!("the body passed {MAX_FILESIZE} bytes"),
+        ));
+    }
     if code != Some(0) || out.len() < STATUS_DIGITS {
         return Err(unmet("no successful answer"));
     }
@@ -480,6 +489,9 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
     }
     Ok(out)
 }
+
+/// curl's exit code when `--max-filesize` stops a transfer.
+const CURL_FILESIZE_EXCEEDED: i32 = 63;
 
 /// The digits `--write-out %{http_code}` appends.
 const STATUS_DIGITS: usize = 3;

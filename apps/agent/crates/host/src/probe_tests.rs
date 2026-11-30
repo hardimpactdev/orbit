@@ -750,3 +750,30 @@ fn a_request_refuses_inputs_outside_their_one_shape() {
         Ok(Probed { output: None })
     );
 }
+
+#[test]
+fn a_body_past_max_filesize_ends_the_request_without_another_read() {
+    // curl's exit 63, then a body that would meet the expectation: it is never read.
+    for input in [
+        json!({"url": URL, "budget_ms": 2000, "answer": "body"}),
+        json!({"url": URL, "budget_ms": 2000, "prefix": "ok", "at": at()}),
+    ] {
+        let script = Script::new(vec![Ok((Some(63), Vec::new())), ok("ok")]).states(&[running(9)]);
+        assert_eq!(
+            probe(&script, &input).expect_err("too large").code,
+            "http.probe_too_large",
+            "{input}"
+        );
+        assert_eq!(script.curls().len(), 1, "{input}");
+    }
+    // In main's shape, exit 63 is an unsuccessful answer as on main, and the next read answers.
+    let script = Script::new(vec![
+        Ok((Some(63), Vec::new())),
+        Ok((Some(0), b"ok".to_vec())),
+    ]);
+    assert_eq!(
+        probe(&script, &json!([URL, 2000, ["ok"]])),
+        Ok(Probed { output: None })
+    );
+    assert_eq!(script.curls().len(), 2);
+}

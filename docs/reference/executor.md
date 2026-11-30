@@ -807,11 +807,11 @@ Deviation from main, for safety: a file with a PEM block openssl cannot read (en
 
 #### `http.probe`'s options
 
-An order in main's shape runs main's `curl` command line and wait, byte for byte. Main's shape is a positional array `[url, budget_ms, contains, lacks]` of two to four members, or an object with only `url`, `budget_ms`, `contains` and `lacks`. The options exist only in the object form. Every name, header and body comes from the order.
+An order in main's shape runs main's `curl` command line and wait, byte for byte, but for one exception the next paragraph describes: `-q`, `--proto` and `--proto-redir` on its command line, and a cleared environment. Main's shape is a positional array `[url, budget_ms, contains, lacks]` of two to four members, or an object with only `url`, `budget_ms`, `contains` and `lacks`. The options exist only in the object form. Every name, header and body comes from the order.
 
 Every `http.probe` call runs `curl` with `-q` as its first argument, so no `.curlrc` is read, and with `--proto =http,https --proto-redir =http,https`. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, so no `HOME`, `CURL_HOME` or proxy variable reaches it. For main's shape these three flags and the clean environment are the one intended difference from main, a security change; its timing and expectations stay main's.
 
-An object with any other member is a request. curl keeps `--fail`, and adds `--max-redirs 0`, `--max-filesize 61440` (the body cap below) and `--write-out %{http_code}`, so a larger body is no answer. A request succeeds only on a 2xx final status, so a 3xx, a 304 or a status of 400 or above is a miss within the budget. One deadline covers the Incus state reads and each `curl` read, and `curl` gets only what is left of it as `--max-time`. An answer whose checks end after the deadline is a miss.
+An object with any other member is a request. curl keeps `--fail`, and adds `--max-redirs 0`, `--max-filesize 61440` (the body cap below) and `--write-out %{http_code}`, so a larger body ends the probe with `http.probe_too_large` on that read, without another. A request succeeds only on a 2xx final status, so a 3xx, a 304 or a status of 400 or above is a miss within the budget. One deadline covers the Incus state reads and each `curl` read, and `curl` gets only what is left of it as `--max-time`. An answer whose checks end after the deadline is a miss.
 
 A request's members have one shape each. Only an omitted `at` selects the Node. `"at": null`, a positional array for `at` or `instance`, a header given as an array, an enum given as an object, and an explicit `null` for `method`, `body`, `prefix`, `answer`, `headers` or `insecure` fail `host.input_invalid` before any command runs.
 
@@ -833,7 +833,7 @@ The probe reads that state again after each read that would answer. When the ins
 | --- | --- |
 | `host.input_invalid` | The input is outside its shape, before any command runs |
 | `http.probe_unmet` | No answer within the budget met the expectation |
-| `http.probe_too_large` | With `answer: "body"`, the encoded body does not fit 61,440 bytes |
+| `http.probe_too_large` | A request's body passes `--max-filesize` (curl's exit 63), on that read and without another; or with `answer: "body"`, the encoded body does not fit 61,440 bytes |
 | `http.probe_body_invalid` | With `answer: "body"`, the body is not UTF-8; it is never converted |
 
 #### Features of the host family
