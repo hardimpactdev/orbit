@@ -403,7 +403,6 @@ final readonly class StartDevelopmentInstanceCreateAction
         return [true, null];
     }
 
-
     private function assertContainerProject(Project $project): void
     {
         app(InstanceContainer::class)->assertPhp($project);
@@ -447,6 +446,7 @@ final readonly class StartDevelopmentInstanceCreateAction
         if (! $source instanceof Instance && ($index = PhpSymbolIndex::intent($instance)) !== null) {
             $intent['php_index'] = $index;
         }
+
         return $intent;
     }
 

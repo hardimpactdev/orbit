@@ -76,7 +76,7 @@ final class RefreshDefaultAgentInstructions implements ShouldBeUnique, ShouldQue
     /**
      * The agent folder item that the default's newest finished seed run placed: a deployment, or a PHP index run, that succeeded.
      *
-     * @return array<string, mixed>|null
+     * @return array<mixed>|null
      */
     public static function seeded(Instance $default): ?array
     {
@@ -84,8 +84,12 @@ final class RefreshDefaultAgentInstructions implements ShouldBeUnique, ShouldQue
             ->whereIn('kind', [OperationKinds::InstanceDeploy, PhpSymbolIndexRefresh::Kind])->where('status', OperationStatus::Succeeded->value)
             ->orderByDesc('id')->first();
         $items = $run === null ? null : Arr::get($run->input, $run->kind === PhpSymbolIndexRefresh::Kind ? 'container.seed_files' : 'deployment.container.seed_files');
+        foreach (is_array($items) ? $items : [] as $item) {
+            if (is_array($item) && is_array($item['folder'] ?? null) && ($item['folder']['path'] ?? null) === InstanceAgentInstructions::Folder) {
+                return $item;
+            }
+        }
 
-        return collect(is_array($items) ? $items : [])->first(static fn (mixed $item): bool => is_array($item)
-            && (($item['folder']['path'] ?? null) === InstanceAgentInstructions::Folder));
+        return null;
     }
 }

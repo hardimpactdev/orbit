@@ -9,8 +9,8 @@ use App\Domain\Gateway\ExactRequestBody;
 use App\Domain\GatewayReleases\GatewayReleaseCleanup;
 use App\Domain\Projects\ProjectAgentInstructionSource;
 use App\Domain\Projects\ProjectRemovalHook;
-use App\Providers\ExtensionServiceProvider;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
+use App\Providers\ExtensionServiceProvider;
 use Illuminate\Console\Events\CommandFinished;
 use Illuminate\Console\Events\CommandStarting;
 use Illuminate\Console\Scheduling\Schedule;
@@ -29,11 +29,11 @@ use Orbit\Extensions\Documents\Infrastructure\CleanupGate;
 use Orbit\Extensions\Documents\Infrastructure\CleanupSchedulerSession;
 use Orbit\Extensions\Documents\Infrastructure\DocumentsActivityInputRedaction;
 use Orbit\Extensions\Documents\Infrastructure\DocumentsAgentInstructions;
-use Orbit\Extensions\Documents\Models\ProjectDocumentEntry;
 use Orbit\Extensions\Documents\Infrastructure\DocumentsExactRequestBody;
 use Orbit\Extensions\Documents\Infrastructure\DocumentsFilesystem;
 use Orbit\Extensions\Documents\Infrastructure\DocumentsProjectRemoval;
 use Orbit\Extensions\Documents\Infrastructure\DocumentsReleaseCleanup;
+use Orbit\Extensions\Documents\Models\ProjectDocumentEntry;
 
 /** The documents extension: Project folders and versioned files ([Project Documents](/reference/project-documents)). */
 final class DocumentsServiceProvider extends ExtensionServiceProvider

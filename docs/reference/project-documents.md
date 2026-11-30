@@ -28,9 +28,9 @@ Every action is shared across the API, CLI, SDK, MCP, and web app. Documents do 
 
 ## Agent instructions
 
-The root folder named `agent` is reserved for Project-level [agent instructions](/reference/development-containers#agent-instructions): `agent/AGENTS.md` and `agent/.skills/<skill>/SKILL.md` (with sibling files). Every new clone of the Project's container default receives them at creation.
+The root folder named `agent` is reserved for Project-level [agent instructions](/reference/development-containers#agent-instructions): `agent/AGENTS.md` and `agent/.skills/<skill>/SKILL.md` (with sibling files). The Project's container default holds them before its seed, and every new clone inherits them. A change to them deploys the default again and retakes its seed.
 
-Edit them with standard document commands (such as `project:document:write <project> <entry> --from=AGENTS.md` or MCP `project-document-write`) and roll back with `project:document:restore-version`. [`project:show`](/cli/project/show) reports what new clones will read. The `agent/` folder holds at most 32 files and 32 KiB of UTF-8 text, with no control characters other than tabs and line breaks.
+Edit them with standard document commands (such as `project:document:write <project> <entry> --from=AGENTS.md` or MCP `project-document-write`) and roll back with `project:document:restore-version`. [`project:show`](/cli/project/show) reports what the default's next seed holds. The `agent/` folder holds at most 32 files and 32 KiB of UTF-8 text, with no control characters other than tabs and line breaks.
 
 ## Ownership and fields
 
