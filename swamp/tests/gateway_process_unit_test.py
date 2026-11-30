@@ -41,7 +41,9 @@ class GatewayUnitTest(unittest.TestCase):
         return unit.live_command(self.sha, action, self.name)
 
     def test_the_scheduler_is_a_timer_and_no_schedule_work_process_is_controlled_or_replayed(self):
-        for name in ("orbit-process-7-schedule-work.service", "orbit-gateway-schedule.service", "orbit-gateway-scheduler.service"):
+        # The reboot pass reaches the scheduler timer through Incus: this helper, installed once on the host, knows no timer.
+        for name in ("orbit-process-7-schedule-work.service", "orbit-gateway-schedule.service", "orbit-gateway-scheduler.service",
+                     "orbit-gateway-scheduler.timer"):
             with self.assertRaisesRegex(ValueError, "invalid Gateway unit target"):
                 unit.live_command(self.sha, "start", name)
         # A record a release from before the timer left stays for that release's controller; no replay installs it.
@@ -49,10 +51,6 @@ class GatewayUnitTest(unittest.TestCase):
         (self.state / "orbit-process-8-schedule-work.service.json").write_text(json.dumps({"desired": "running"}))
         unit.replay("apply-candidate", ["4", self.sha])
         self.guest.assert_not_called()
-        # The reboot drain stops the timer, then the run that may still be going.
-        self.assertEqual(unit.live_command(self.sha, "drain", "orbit-gateway-scheduler.timer"), 0)
-        self.guest.assert_called_once_with("gateway-" + self.sha[:12], "systemctl", "stop", "--", "orbit-gateway-scheduler.timer",
-                                           "orbit-gateway-scheduler.service", check=False)
 
     def test_failure_to_match_revision_or_acquire_lock_never_controls_a_unit(self):
         with self.assertRaisesRegex(ValueError, "serving Gateway changed"):

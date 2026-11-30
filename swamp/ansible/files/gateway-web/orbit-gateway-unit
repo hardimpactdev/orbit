@@ -15,8 +15,7 @@ STATE = Path("/var/lib/orbit/gateway-processes")
 INCUS = ["incus", "--force-local", "--project", "orbit-releases"]
 SHA = re.compile("[0-9a-f]{40}")
 PROCESS = re.compile(r"orbit-process-([1-9][0-9]*)-(horizon)\.service")
-SYSTEM = re.compile(r"orbit-gateway-(?:(?:horizon|web)\.service|scheduler\.timer)")
-SCHEDULER_RUN = "orbit-gateway-scheduler.service"
+SYSTEM = re.compile(r"orbit-gateway-(horizon|web)\.service")
 # Atomic replacement also avoids following a systemd unit's existing mask symlink.
 INSTALL = """set -eu
 mkdir -p -- "${1%/*}"
@@ -166,9 +165,6 @@ def live_command(revision, action, unit, *parameters):
                 if action == "fleet-check":
                     return int(guest(name, "systemctl", "is-active", "--quiet", "--", unit, check=False) == 0)
                 return 0
-            if action == "drain" and unit.endswith(".timer"):
-                # The scheduler: no tick starts a run once the timer stops; the run that may still be going stops too.
-                return guest(name, "systemctl", "stop", "--", unit, SCHEDULER_RUN, check=False)
             return guest(name, "systemctl", {"drain": "stop", "resume": "start", "fleet-check": "is-active"}[action], "--", unit, check=False)
         if not PROCESS.fullmatch(unit):
             raise ValueError("invalid managed Gateway Process")

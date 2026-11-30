@@ -5,10 +5,13 @@
 - name: Stop the Gateway scheduler
   when: target.gateway.release is not defined
   ansible.builtin.systemd_service: { name: "{{ target.gateway.scheduler }}", state: stopped }
+# The serving container's scheduler is a timer and its minute's run. The host's installed orbit-gateway-unit predates the
+# timer, and nothing updates it on a moved Gateway: stop both through Incus. The timer stays enabled, so live starts it at boot.
 - name: Stop the serving container's scheduler
   when: target.gateway.release is defined
   ansible.builtin.command:
-    argv: [/usr/local/libexec/orbit-gateway-unit, "{{ target.gateway.release }}", drain, "{{ target.gateway.scheduler }}"]
+    argv: [incus, --force-local, --project, orbit-releases, exec, "gateway-{{ target.gateway.release[:12] }}", --,
+           systemctl, stop, "{{ target.gateway.scheduler }}", "{{ target.gateway.scheduler | replace('.timer', '.service') }}"]
   changed_when: true
 - name: Drain Horizon within the budget
   ansible.builtin.command:

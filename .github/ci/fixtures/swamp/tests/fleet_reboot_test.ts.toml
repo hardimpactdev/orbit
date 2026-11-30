@@ -29,6 +29,7 @@ cases = [
   "the drain rescue preserves main recovery after Gateway already stopped fails",
   "the drain rescue preserves main recovery after Gateway Horizon already stopped fails",
   "the drain rescue preserves main recovery after Gateway timeout fails",
+  "a moved Gateway's scheduler timer drains, starts again and is checked through Incus, never through the installed helper",
 ]
 file = "swamp/tests/fleet_reboot_test.ts"
 # ESTIMATE: slowest of six interleaved slices, local 21.674s x 2.1, rounded up, plus 1s.
