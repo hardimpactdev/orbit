@@ -50,7 +50,7 @@ impl Box {
         for process in ["4242", "5151"] {
             made.write(&format!("/proc/{process}/cgroup"), b"0::/lxc.payload.copies_copy-1/init.scope\n");
         }
-        for folder in ["etc/systemd/system/sockets.target.wants", "etc/ssl/certs", "home/agent/.claude", "home/agent/.codex", "home/agent/.agents", "run/key", "srv"] {
+        for folder in ["etc", "run/key", "srv"] {
             std::fs::create_dir_all(made.guest(&format!("/{folder}"))).expect("a folder");
         }
         made
@@ -123,10 +123,6 @@ impl System for Box {
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         Err(format!("no blob {sha256}"))
-    }
-
-    fn root_ids(&self) -> (u32, u32) {
-        (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw())
     }
 }
 

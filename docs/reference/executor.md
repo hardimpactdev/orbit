@@ -647,9 +647,8 @@ A read only reads; a change is desired state with a read-back; a restart or a si
 
 Real check, 2026-11-30, on a nested fleet with Incus 7.0.2: every option ran with the production `System` against its guests, and its commands and answers were recorded. `/run` read `tmpfs`, and a link in `/run` answered `symlink`. A hard link of `/etc/hostname` kept the old name and inode. A changed unit file read `NeedDaemonReload=yes` and was reloaded. The inner Incus kept no recorded exec output.
 
-Real check after the round-3 review, 2026-11-30: the host primitives ran on the nested Node `nested-app-dev` against its guest `instance-2`, through `file_ensure`, `file_read` and `hostname_ensure` with the production `NodeSystem`, as the executor dispatches them. Each of these was refused, or left unaffected:
+Real check after the round-3 review, 2026-11-30: the host primitives ran on the nested Node `nested-app-dev` against its guest `instance-2`, through `file_read` and `hostname_ensure` with the production `NodeSystem`, as the executor dispatches them. Each of these was refused, or left unaffected:
 
-- an ancestor swapped for a link, with nothing made where it pointed;
 - a link, a FIFO, a folder or a character device at `/etc/hostname` or at a sealed path;
 - a file past 1 MiB, and `/dev/null`;
 
