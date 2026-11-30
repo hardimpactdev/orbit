@@ -12,6 +12,7 @@ use App\Domain\InstanceMigration\InstanceMigration;
 use App\Domain\InstanceMigration\InstanceMigrationRoute;
 use App\Domain\InstanceMigration\MigratedProcessDefinitions;
 use App\Domain\InstanceMigration\MigrateSchedules;
+use App\Domain\Instances\DefaultInstanceName;
 use App\Domain\Instances\ContainerProcesses;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceEgress;
@@ -59,12 +60,17 @@ final readonly class StartInstanceMigrateAction
             return $replay;
         }
 
-        return $this->admit($instance, $caller, $requestId);
+        // A default's first seed holds the agent folder and its links: the Project's instructions are read here, before the transaction
+        // (docs/reference/development-containers.md#agent-instructions).
+        $agentFolder = $instance->name === DefaultInstanceName::Name ? $this->containers->seedAgentFolder($instance->project()->firstOrFail()) : null;
+
+        return $this->admit($instance, $caller, $requestId, $agentFolder);
     }
 
-    private function admit(Instance $instance, ?string $caller, ?string $requestId): Operation
+    /** @param  list<array<string, mixed>>|null  $agentFolder  The default's agent folder item (InstanceContainer::seedAgentFolder). */
+    private function admit(Instance $instance, ?string $caller, ?string $requestId, ?array $agentFolder = null): Operation
     {
-        return DB::transaction(function () use ($instance, $caller, $requestId): Operation {
+        return DB::transaction(function () use ($instance, $caller, $requestId, $agentFolder): Operation {
             $instance = Instance::query()->with(['project', 'node'])->lockForUpdate()->findOrFail($instance->id);
             // A nested-fleet Project has only containers that create makes; migration reads a host checkout.
             InstancePlacement::checkout($instance->project);
@@ -114,7 +120,9 @@ final readonly class StartInstanceMigrateAction
             // The Node's mirror fetches the branch from the checkout itself: commits that were never pushed come along, and it needs no token.
             $container = [...$this->containers->intent($instance, $runtime, $databases['servers'][0] ?? null, $branch, $route === null ? null : 'https://'.$route->domain),
                 'processes' => app(ContainerProcesses::class)->units($instance, migrate: true),
-                'repository' => $instance->checkout_path, 'protocols' => ['file'], 'steps' => []];
+                'repository' => $instance->checkout_path, 'protocols' => ['file'], 'steps' => [],
+                // A migrated default's first seed holds the clone files, the agent folder, its skills and its four links among them.
+                ...($instance->name === DefaultInstanceName::Name ? ['seed_files' => $this->containers->seedFiles($instance, $runtime, $agentFolder ?? [])] : [])];
             $endpoints = $container['bridge_endpoints'];
             if (! is_array($endpoints)) {
                 throw new LogicException('The container access plan must expose its endpoints.');

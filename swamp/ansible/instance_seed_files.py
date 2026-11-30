@@ -109,6 +109,23 @@ def installed(package):
     return None
 
 
+def folder_held(value):
+    """Whether the folder holds exactly these files with this content, its `.skills` folder and no link: a seed run then leaves it
+    as it is."""
+    base = value["path"]
+    if os.path.islink(base) or not os.path.isdir(base) or not os.path.isdir(base + "/.skills"):
+        return False
+    held = {}
+    for top, dirs, names in os.walk(base):
+        for name in dirs + names:
+            if os.path.islink(os.path.join(top, name)):
+                return False
+        for name in names:
+            full = os.path.join(top, name)
+            held[os.path.relpath(full, base)] = open(full, "rb").read()
+    return held == {entry["path"]: entry["content"].encode() for entry in value["files"]}
+
+
 def place(item, ca):
     (kind, value), = item.items()
     if kind == "file":
@@ -121,6 +138,8 @@ def place(item, ca):
             parents(value["path"], owner["uid"], owner["gid"])
         link(value["path"], value["target"])
     elif kind == "folder":
+        if folder_held(value):
+            return
         shutil.rmtree(value["path"], ignore_errors=True)
         for entry in value["files"]:
             path = value["path"] + "/" + entry["path"]

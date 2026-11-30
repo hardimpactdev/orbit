@@ -101,6 +101,16 @@ class SeedFilesTest(unittest.TestCase):
         self.assertEqual(seed.agent_digest(items), digest(canonical))
         self.assertIsNone(seed.agent_digest(items[1:]))
 
+    def test_an_unchanged_agent_folder_is_left_alone_and_a_changed_one_is_made_again(self):
+        item = {'folder': {'path': self.path('agent'), 'files': [{'path': 'AGENTS.md', 'content': 'x\n'}]}}
+        seed.place(item, '')
+        before = os.stat(self.path('agent/AGENTS.md')).st_ino
+        seed.place(item, '')
+        self.assertEqual(os.stat(self.path('agent/AGENTS.md')).st_ino, before)
+        item['folder']['files'][0]['content'] = 'y\n'
+        seed.place(item, '')
+        self.assertEqual(Path(self.path('agent/AGENTS.md')).read_text(), 'y\n')
+
     def test_a_seed_of_an_older_image_gets_the_github_token_units_in_the_folder_it_lacks(self):
         # An image before the GitHub read token has /etc/systemd/system but no timers.target.d.
         os.makedirs(self.path('etc/systemd/system'))

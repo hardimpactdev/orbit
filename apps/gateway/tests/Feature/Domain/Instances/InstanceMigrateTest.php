@@ -385,7 +385,10 @@ describe('the admission of a move', function (): void {
                     'proxy_policy' => ['private_v4' => InstanceEgress::PrivateV4, 'private_domains' => ['orbit']]],
                 'databases' => [], 'processes' => [], 'schedules' => [], 'firewall_prefix' => 'orbit:instance-'.$default->id.'-',
                 'retire' => [['path' => '/home/orbit/apps/tool/default', 'mirror' => '/var/lib/orbit/instance-repositories/'.$default->id.'.git']]])
-            ->and($operation->node_id)->toBe($node->id);
+            ->and($operation->node_id)->toBe($node->id)
+            // The first seed holds the agent folder, its skills and its four links (development-containers.md#agent-instructions).
+            ->and(collect($container['seed_files'])->firstWhere('folder.path', '/home/agent/.config/orbit/agent'))->not->toBeNull()
+            ->and(collect($container['seed_files'])->pluck('link.path')->filter()->values()->all())->toContain('/home/agent/.claude/CLAUDE.md', '/home/agent/.codex/AGENTS.md');
     });
 
     it('keeps a default\'s checkout while another checkout Instance of its Project is left on the Node', function (): void {
