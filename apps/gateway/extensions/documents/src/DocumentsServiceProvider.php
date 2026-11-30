@@ -82,11 +82,16 @@ final class DocumentsServiceProvider extends ExtensionServiceProvider
 
         Storage::extend('documents', fn (): AwsS3V3Adapter => app(DocumentsFilesystem::class)->current());
         Event::listen(CommandStarting::class, static function (CommandStarting $event): void {
-            if ($event->command === 'schedule:run' && app(CleanupSchedulerSession::class)->isRecurringTick()) {
+            $session = app(CleanupSchedulerSession::class);
+            if ($event->command === 'schedule:run' && ($session->isRecurringTick() || $session->isRecurringTimerTick())) {
                 return;
             }
             if (in_array($event->command, ['schedule:run', 'schedule:work', 'queue:work', 'queue:listen'], true)) {
                 app(CleanupGate::class)->invalidate();
+            }
+            if ($event->command === 'schedule:run') {
+                // The timer's first run is its scheduler's start; the following runs are its ticks.
+                $session->markTimerTick();
             }
             if ($event->command === 'schedule:work') {
                 app(CleanupSchedulerSession::class)->start();
