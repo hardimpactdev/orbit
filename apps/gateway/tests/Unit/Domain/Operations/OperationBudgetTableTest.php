@@ -7,6 +7,7 @@ use App\Domain\Proof\ProofBatchPlan;
 use App\Domain\Proof\ProofChangedFile;
 use App\Domain\Proof\ProofChangedFiles;
 use App\Domain\Proof\ProofSelection;
+use Symfony\Component\Yaml\Yaml;
 
 it('gives each kind a fixed number of seconds or the captured admission field', function (): void {
     foreach (OperationBudgetTable::SecondsByKind as $kind => $budget) {
@@ -36,4 +37,16 @@ it('selects no proof for a budget-only change even when budgeted commands have c
 it('lets serve run the longest proof shard, whose budget the table does not hold', function (): void {
     // A proof shard captures its budget at admission, so the serve cap does not see it.
     expect(OperationBudgetTable::longestFixedSeconds())->toBeGreaterThanOrEqual(ProofBatchPlan::MaxShardSeconds);
+});
+
+it('holds every batch of instance:destroy at its own deadline within one proof.verify run', function (): void {
+    $root = dirname(base_path(), 2);
+    $batches = Yaml::parseFile($root.'/swamp/proof/batches.yaml')['batches'];
+    $cases = Yaml::parseFile($root.'/swamp/proof/instance/destroy.cases.yaml')['cases'];
+    $used = array_values(array_unique(array_column($cases, 'batch')));
+    $deadlines = array_sum(array_map(static fn (string $batch): int => $batches[$batch]['budget_seconds'] ?? 4680,
+        array_filter($used, static fn (string $batch): bool => $batch !== 'fleet-deferred')));
+
+    expect($used)->toContain('fresh-fleet', 'real-copy-shapes')
+        ->and(OperationBudgetTable::SecondsByKind['proof.verify'])->toBeGreaterThan($deadlines);
 });
