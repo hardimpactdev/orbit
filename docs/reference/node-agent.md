@@ -76,6 +76,8 @@ Agent `0.55.0` gives `incus.instance.read` a `ready` wait (feature `incus.instan
 
 Agent `0.56.0` makes every git family call with `at` trust the order's own path (`safe.directory=<path>`, never `*`), so `agent` reads a copy whose `.git` another account owns (feature `git.at_safe_directory`), and sets up `git.history.read`, `git.worktree.read` and `git.checkout` inside an instance with fewer `incus exec` calls. Both are in the known git family, so family gates are unchanged.
 
+The next agent pin adds the row 2 incus primitives in one batch: `incus.pool.read` and `incus.volume.read`, `config` on `incus.instance.ensure` (feature `incus.instance.ensure_config`), `devices` on `incus.instance.read` (feature `incus.instance.read_devices`) and `take_from` on `incus.volume.ensure` (feature `incus.volume.ensure_take`). All are in the known incus family, so family gates are unchanged.
+
 Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.ensure` to the [incus family](/reference/executor#the-incus-family) on app-dev. They speak the Incus API over its socket.
 
 The pinned executor has the host catalogue primitives `config.apply`, `file.ensure` (with a host-side `source_path`), `dotenv.ensure`, `posix.acl.ensure`, `ca.trust.ensure`, `systemd.unit.ensure` and `http.probe`.
