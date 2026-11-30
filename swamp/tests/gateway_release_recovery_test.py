@@ -88,12 +88,15 @@ def stub(name, args):
         else:
             return subprocess.call(command)
     elif name == "pgrep":
-        # The host's processes: a schedule:work the Gateway user still runs, or none.
+        # The schedule:work processes still running on this machine, one "pid command" line each, or none.
         if not any("schedule:work" in arg for arg in args):
             return 1
         if (state / f"broken-pgrep-{machine}").exists():
             return 2
-        return 0 if (state / f"{machine}-schedule-work-process").exists() else 1
+        found = sorted(state.glob(f"{machine}-schedule-work-process*"))
+        for process in found:
+            print(process.read_text().strip() or "4242 /usr/bin/php8.5 artisan schedule:work")
+        return 0 if found else 1
     elif name == "sync":
         event(f"sync quiet={(root / 'var/gateway-release-switch/quiet').exists()}")
     elif name == "orbit-gateway-environment":
@@ -157,7 +160,8 @@ def stub(name, args):
             user = state / f"{machine}-{unit}.user"
             print(user.read_text().strip() if user.exists() else "orbit")
         elif action == "show" and "WorkingDirectory" in args:
-            print(root / "home/orbit/apps/gateway")
+            directory = state / f"{machine}-{unit}.wd"
+            print(directory.read_text().strip() if directory.exists() else root / "home/orbit/apps/gateway")
         elif action == "list-units" and "--state=active,activating,deactivating" in args:
             prefix = f"{machine}-"
             for service in sorted(state.glob(f"{prefix}*horizon.service")):
@@ -285,6 +289,9 @@ def stub(name, args):
                 return 0
             elif command[0] == "/bin/sh" and any("NRestarts" in arg for arg in command) and (state / "broken-probe").exists():
                 return 1
+            elif command[0] == "runuser" and any(arg.endswith("orbit-gateway-scheduler-claim") for arg in command):
+                # The minute claim runs for real against the shared state of the fixture.
+                return subprocess.call(command, env=env)
             elif command[0] == "pgrep":
                 if (state / f"broken-pgrep-{machine}").exists():
                     return 2
@@ -447,6 +454,8 @@ class GatewayReleaseFixture(unittest.TestCase):
         self.phase = self.libexec / "orbit-gateway-release-phase"
         self.install_phase()
         self.copy("swamp/scripts/gateway-release-drain.sh", self.checkout / "swamp/scripts/gateway-release-drain.sh")
+        claim = "swamp/ansible/files/gateway-web/orbit-gateway-scheduler-claim"
+        self.copy(claim, self.checkout / claim)
 
     def install_phase(self, revision=None):
         # Stub preparation work only after the installed phase has checked the

@@ -21,6 +21,7 @@ runtime=/opt/orbit-runtime/current
 engine=orbit-gateway-engine.service
 # The scheduler: a timer that starts one schedule:run each minute, and that run (ADR 0269, part 3).
 scheduler=(orbit-gateway-scheduler.timer orbit-gateway-scheduler.service)
+claim=$checkout/swamp/ansible/files/gateway-web/orbit-gateway-scheduler-claim
 incus_cli=(incus --force-local --project "$project")
 fail() { echo "gateway.release_container_failed: $*" >&2; exit 1; }
 src() { git -c safe.directory="$mirror" -C "$mirror" show "$sha:$1"; }
@@ -294,21 +295,16 @@ run_on() {
   if [[ $target == host ]]; then "$@"; else enter "$target" "$@"; fi
 }
 remember_background() {
-  local machine=$1 user=''
-  if [[ $machine == host ]]; then user=orbit; fi
-  # Save only units that were running. A unit that runs schedule:work, found by its command (on the host, the Gateway
-  # user's), is a release from before the scheduler timer: it stops, and the timer, which every switch adds, takes its place.
+  local machine=$1
+  # Save only units that were running. A running unit that runs the Gateway's schedule:work is a release from before the
+  # scheduler timer: it stops, and the timer, which every switch adds, takes its place.
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
   run_on "$machine" bash -euc '
     for unit in orbit-agent-view.service orbit-runtime-hibernator.timer orbit-gateway-engine.service orbit-gateway-scheduler.timer; do
       if systemctl is-active --quiet "$unit"; then echo "$unit"; fi
-    done
-    for unit in $(systemctl list-units --state=active --type=service --plain --no-legend | awk "{print \$1}"); do
-      cmd=$(systemctl show -p ExecStart --value "$unit")
-      [[ $cmd == *schedule:work* ]] || continue
-      if [[ -z $1 || $(systemctl show -p User --value "$unit") == "$1" ]]; then echo "$unit"; fi
-    done' remember "$user"
+    done' </dev/null
+  schedule_work_units "$machine" active
 }
 unit_wanted() {
   local definition=/var/lib/orbit/gateway-processes/$1.json
@@ -434,33 +430,60 @@ stop_scheduler_run() {
 # The former scheduler stops by what runs, not by unit names: every service that executes schedule:work, whatever its
 # PHP, flags, path or working directory, is disabled and stopped, confirmed, and no schedule:work process may remain.
 # A release from before the timer runs one; a later one has none. A failed query stops the phase.
-# On the host only the Gateway user's units and processes count: other projects there run their own schedulers.
+# A release container runs only the Gateway. On the host, only what runs the Gateway's own artisan counts, whatever its
+# user: an absolute path to this checkout's artisan, or a relative artisan from its directory. Other applications'
+# schedulers there are never touched.
+gateway_artisan() { if [[ $1 == host ]]; then printf '%s\n%s\n' "$app" "$(readlink -m -- "$app")"; else printf '\n\n'; fi; }
+# The units that run the Gateway's schedule:work: all of them, or only the running ones. A failed query fails.
 schedule_work_units() {
-  local machine=$1 user=''
-  if [[ $machine == host ]]; then user=orbit; fi
+  local machine=$1 mode=${2:-all} dirs
+  dirs=$(gateway_artisan "$machine")
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
   run_on "$machine" bash -euo pipefail -c '
-    { systemctl list-unit-files --type=service --plain --no-legend; systemctl list-units --all --type=service --plain --no-legend; } |
-      awk "{print \$1}" | grep -v "@\.service$" | sort -u | while IFS= read -r unit; do
+    { if [ "$1" = active ]; then systemctl list-units --state=active --type=service --plain --no-legend
+      else systemctl list-unit-files --type=service --plain --no-legend; systemctl list-units --all --type=service --plain --no-legend; fi; } |
+      awk "\$1 !~ /@\\.service$/ {print \$1}" | sort -u | while IFS= read -r unit; do
         command=$(systemctl show -p ExecStart --value -- "$unit")
         case $command in *schedule:work*) ;; *) continue ;; esac
-        if [ -z "$1" ] || [ "$(systemctl show -p User --value -- "$unit")" = "$1" ]; then echo "$unit"; fi
-      done' schedule-work "$user" </dev/null
+        if [ -n "$2" ]; then
+          dir=$(readlink -m -- "$(systemctl show -p WorkingDirectory --value -- "$unit")")
+          case $command in
+            *"$2/artisan"* | *"$3/artisan"*) ;;
+            *" artisan "* | *" ./artisan "*) [ "$dir" = "$3" ] || continue ;;
+            *) continue ;;
+          esac
+        fi
+        echo "$unit"
+      done' schedule-work "$mode" "$(sed -n 1p <<< "$dirs")" "$(sed -n 2p <<< "$dirs")" </dev/null
 }
 stop_schedule_work() {
-  local machine=$1 units rc=0
-  local -a owner=()
+  local machine=$1 units dirs left
   units=$(schedule_work_units "$machine") || fail "cannot list the units on $machine; schedule:work may still run"
   printf '%s\n' "$units" > "$journal/schedule-work"
   stop_background "$machine" "$journal/schedule-work"
-  if [[ $machine == host ]]; then owner=(-u orbit); fi
-  run_on "$machine" pgrep "${owner[@]}" -f -- '(^|[/ ])artisan( [^ ]+)* schedule:work( |$)' </dev/null >/dev/null || rc=$?
-  case $rc in
-    1) ;;
-    0) fail "a schedule:work process still runs on $machine" ;;
-    *) fail "cannot read the processes on $machine; schedule:work may still run" ;;
-  esac
+  dirs=$(gateway_artisan "$machine")
+  # The processes of the Gateway's schedule:work, by command line and working directory. pgrep finds none: exit 1.
+  # The child interpreter expands this program.
+  # shellcheck disable=SC2016
+  left=$(run_on "$machine" bash -euo pipefail -c '
+    rc=0
+    found=$(pgrep -a -f -- "(^|[/ ])artisan( [^ ]+)* sched""ule:work( |\$)") || rc=$?
+    [ "$rc" -le 1 ] || exit 2
+    printf "%s\n" "$found" | while read -r pid command; do
+      [ -n "$pid" ] || continue
+      if [ -n "$1" ]; then
+        cwd=$(readlink -m -- "/proc/$pid/cwd")
+        case $command in
+          *"$1/artisan"* | *"$2/artisan"*) ;;
+          *" artisan "* | *" ./artisan "*) [ "$cwd" = "$2" ] || continue ;;
+          *) continue ;;
+        esac
+      fi
+      echo "$pid"
+    done' processes "$(sed -n 1p <<< "$dirs")" "$(sed -n 2p <<< "$dirs")" </dev/null) ||
+    fail "cannot read the processes on $machine; schedule:work may still run"
+  [[ -z $left ]] || fail "a schedule:work process still runs on $machine"
 }
 # The Gateway's configured machine bus decides whether it runs an engine consumer at all (ADR 0271): yes or no.
 bus_state() {
@@ -670,7 +693,14 @@ finish_forward() {
   if [[ $prev == host ]] || [[ $running == true ]]; then
     stop_background "$prev"
     stop_schedule_work "$prev"
+    # A schedule:work claims no minute: the minute it stopped in counts as run, so the catch-up skips it.
+    if [[ -s $journal/schedule-work-owner ]]; then
+      user "$candidate" "$claim" record </dev/null || fail "cannot record the minute schedule:work stopped in"
+    fi
   fi
+  # A run whose claim fails runs nothing: the claim must work before the timer starts.
+  user "$candidate" "$claim" check </dev/null ||
+    fail "the scheduler's minute claim does not work in $candidate; the handover stays open: fix the claim state and run --recover"
   # No schedule:work runs or is enabled where the timer starts.
   stop_schedule_work "$candidate"
   # The first release with the engine in live takes the consumer an earlier release left on the host.
@@ -980,7 +1010,15 @@ case "$action" in
         case $timer_state in
           loaded) ;;
           not-found)
-            [[ -s $journal/schedule-work-owner ]] || fail "$prev has neither the scheduler timer nor a schedule:work unit"
+            # An installed, disabled and stopped schedule:work unit is no owner: a timer release keeps one.
+            owner=false
+            while IFS= read -r unit; do
+              [[ -n $unit ]] || continue
+              unit_state=$(enter "$prev" systemctl show -p ActiveState -p UnitFileState -- "$unit" </dev/null) ||
+                fail "cannot read $unit on $prev"
+              case $unit_state in *ActiveState=active*|*ActiveState=activating*|*ActiveState=reloading*|*UnitFileState=enabled*) owner=true ;; esac
+            done < "$journal/schedule-work-owner"
+            [[ $owner == true ]] || fail "$prev has neither the scheduler timer nor a running or enabled schedule:work unit"
             touch "$journal/scheduler-takeover" ;;
           *) fail "the scheduler timer of $prev is $timer_state; repair it before a release" ;;
         esac

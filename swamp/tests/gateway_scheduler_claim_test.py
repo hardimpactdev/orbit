@@ -27,8 +27,11 @@ class SchedulerClaim(unittest.TestCase):
                     "CLAIM_NOW": str(self.now)}
 
     def claim(self, now):
+        return self.claim_mode(None, now)
+
+    def claim_mode(self, mode, now):
         self.now.write_text(now + "\n")
-        return subprocess.run([str(CLAIM)], env=self.env, check=False, timeout=10).returncode
+        return subprocess.run([str(CLAIM), *([mode] if mode else [])], env=self.env, check=False, timeout=10).returncode
 
     def test_a_minute_runs_once_whoever_starts_its_run(self):
         # The former live's timer ticks minute M at :00; a delayed handover's catch-up in the candidate is in M too.
@@ -60,6 +63,21 @@ class SchedulerClaim(unittest.TestCase):
         if os.geteuid() == 0:
             self.skipTest("root writes everywhere")
         self.assertEqual(self.claim("20261130120000"), 255)
+
+    def test_check_proves_the_claim_works_and_claims_nothing(self):
+        self.assertEqual(self.claim_mode("check", "20261130120000"), 0)
+        self.assertEqual(self.claim("20261130120000"), 0)
+        (self.home / "gateway-scheduler.minute").chmod(0o444)
+        self.addCleanup((self.home / "gateway-scheduler.minute").chmod, 0o644)
+        if os.geteuid() != 0:
+            self.assertEqual(self.claim_mode("check", "20261130120100"), 255)
+
+    def test_record_claims_the_minute_a_schedule_work_stopped_in(self):
+        # Also in a minute's last 2 s, and again without harm.
+        self.assertEqual(self.claim_mode("record", "20261130141059"), 0)
+        self.assertEqual(self.claim_mode("record", "20261130141059"), 0)
+        self.assertEqual(self.claim("20261130141030"), 1)
+        self.assertEqual(self.claim("20261130141102"), 0)
 
     def test_racing_runs_of_one_minute_run_once(self):
         self.now.write_text("20261130120000\n")
