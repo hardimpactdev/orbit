@@ -44,6 +44,13 @@ interface EngineDefinition
     public const array RetiredActions = [];
 
     /**
+     * Whether a retired step that was published before its release keeps its fence: it is never resent, and only its own receipt
+     * or its drain time, its first order's expiry plus its budget, ends it (`Engine::retire`). Otherwise a retired step fails
+     * while pending or sent.
+     */
+    public const bool DrainsRetired = false;
+
+    /**
      * The one successful receipt status of each fenced action the flow sends, unless its step names another
      * (`StepSpec::success`). The engine gathers every flow's; flows that send one action agree on it.
      *

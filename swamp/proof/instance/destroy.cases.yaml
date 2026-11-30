@@ -7,7 +7,10 @@ cases:
   - id: signed-and-swamp-clone-lifecycle
     batch: fresh-fleet
     covers: ["path:admitted", "path:default-unavailable", "path:force-required", "path:removal-failed", "path:succeeded"]
-    summary: Create ready disposable clones, remove them through both engines, and recover a dropped signed receipt without repeating deletion or releasing the fence early.
+    summary: >-
+      Remove a plain dev clone with its ufw rules beside a live sibling on the engine (catalogue primitives only), recover a dropped
+      receipt of its held discard without repeating it or releasing the fence, stop at a held inner volume keeping what main kept,
+      remove a clone whose create really failed, and remove one on Swamp, the production path; each records its POST-to-202 time.
     exclusive: true
     fails_on_base: true
     timeout: 600
@@ -21,6 +24,9 @@ cases:
       - clone_destroy: {name: interrupted, via: engine, sibling: sibling, fault: receipt}
       - clone_create: {name: retry, via: engine}
       - clone_destroy: {name: retry, via: engine, sibling: sibling, fault: held-volume}
+      # A destroy after a create that really failed: the copy found no seed snapshot, and the Instance stayed for its removal.
+      - clone_create_failed: {name: broken}
+      - clone_destroy: {name: broken, via: engine, sibling: sibling, fault: failed-create}
       - clone_create: {name: fallback, via: swamp}
       - clone_destroy: {name: fallback, via: swamp, sibling: sibling}
     expect:

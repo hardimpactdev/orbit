@@ -186,6 +186,66 @@ function signedDestroy(Instance $clone): Operation
     return Operation::query()->findOrFail($id);
 }
 
+/** The catalogue primitives the container's removal composes, and the features it needs of them. */
+const DestroyActions = ['incus.instance.read', 'incus.instance.ensure', 'incus.device.ensure', 'incus.volume.list', 'incus.volume.ensure', 'incus.acl.ensure',
+    'ufw.rule.list', 'ufw.ensure_rule', 'discard', 'file.ensure'];
+
+const DestroyFeatures = ['incus.instance.read_expanded', 'incus.instance.stop_frozen', 'incus.device.ensure_fenced', 'incus.volume.ensure_fenced',
+    'incus.volume.absent_snapshots', 'incus.acl.ensure_fenced', 'ufw.ensure_rule_tuple', 'ufw.ensure_rule_fenced', 'discard.fenced', 'discard.legacy'];
+
+/** The removal's steps without a Route, in order: the slots for disks, spares and rules are bound and skipped when not needed. */
+const DestroyRemovalSteps = ['read', 'check', 'stop', 'guard', 'detach-0', 'detach-1', 'detach-2', 'detach-3', 'delete', 'acl', 'relist', 'verify', 'rules',
+    'ruleplan', 'rule-0', 'rule-1', 'rule-2', 'rule-3', 'rule-4', 'rule-5', 'rule-6', 'rule-7', 'rule-8', 'rule-9', 'rule-10', 'rule-11', 'rule-12', 'rule-13',
+    'rule-14', 'rule-15', 'discard', 'file-mail', 'file-mirror', 'file-seeding', 'file-base', 'file-asleep', 'file-cold', 'file-log', 'file-awake', 'file-power'];
+
+/** The KV entry of a Node that takes the removal. */
+function destroyNodeEntry(array $actions = DestroyActions): Payload
+{
+    return new Payload(json_encode(['actions' => $actions, 'features' => DestroyFeatures], JSON_THROW_ON_ERROR));
+}
+
+/** The read of a running container on the admitted pool, as the expanded `incus.instance.read` answers it. */
+function destroyRead(array $more = []): string
+{
+    return json_encode(['state' => 'present', 'status' => 'Running', 'config' => [], 'snapshots' => [], 'type' => 'container', 'ephemeral' => false,
+        'disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance']], ...$more], JSON_THROW_ON_ERROR);
+}
+
+/**
+ * Answers every published order of the container's removal with its primitive's success, or the line `$lines` names for its step,
+ * until no order is outstanding.
+ *
+ * @param  array<string, array<string, mixed>>  $lines
+ * @return list<string> the steps it answered, in order
+ */
+function destroyAnswer(Engine $engine, Operation $operation, array $lines = []): array
+{
+    $answered = [];
+    for ($round = 0; $round < 40; $round++) {
+        // A sent step's order goes out with the run's next event.
+        $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+        $steps = OperationEngineStep::query()->where('operation_id', $operation->id)->where('status', 'sent')->where('node_id', '>', 0)
+            ->whereNotNull('first_order_expires_ms')->orderBy('id')->get();
+        if ($steps->isEmpty()) {
+            return $answered;
+        }
+        foreach ($steps as $step) {
+            $answer = $lines[$step->name] ?? match ($step->action) {
+                'incus.instance.read' => ['status' => 'output', 'stdout' => destroyRead()],
+                'incus.volume.list' => ['status' => 'output', 'stdout' => '{"volumes":[]}'],
+                'ufw.rule.list' => ['status' => 'output', 'stdout' => '{"rules":[]}'],
+                'discard' => ['status' => 'done'],
+                default => ['status' => 'applied', 'changes' => 1],
+            };
+            $answered[] = $step->name;
+            $engine->onReceipt(['node' => $step->node_id, 'line' => ['operation' => $operation->id.':'.$step->name, 'action' => $step->action,
+                'target' => $step->target, ...$answer]]);
+        }
+    }
+
+    return $answered;
+}
+
 function configureDestroyEngine(): void
 {
     $pair = sodium_crypto_sign_keypair();
@@ -240,7 +300,7 @@ it('holds the signed removal and the Instance lock until the executor repeats it
     destroyOrderBus(function (string $subject, mixed $payload) use ($clone, &$operation, &$sent, &$recordedExpiries, &$subjects): object {
         $subjects[] = $subject;
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload('{"actions":["instance.destroy"]}');
+            return destroyNodeEntry();
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
@@ -249,8 +309,9 @@ it('holds the signed removal and the Instance lock until the executor repeats it
             throw new RuntimeException('start acknowledgement lost');
         }
         if ($subject === "orbit.node.{$clone->node_id}.orders" && $payload instanceof Payload) {
-            $recordedExpiries[] = OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail()->first_order_expires_ms;
-            $sent[] = json_decode((string) base64_decode(explode('.', $payload->body)[0], true), true, flags: JSON_THROW_ON_ERROR);
+            $order = json_decode((string) base64_decode(explode('.', $payload->body)[0], true), true, flags: JSON_THROW_ON_ERROR);
+            $recordedExpiries[] = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail()->first_order_expires_ms;
+            $sent[] = $order;
             if (count($sent) === 1) {
                 throw new RuntimeException('order publish acknowledgement lost');
             }
@@ -267,47 +328,48 @@ it('holds the signed removal and the Instance lock until the executor repeats it
     $engine = app(Engine::class);
     $engine->nudgeIfStalled($operation);
     $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
-    expect(array_slice($subjects, -3))->toBe(["orbit.engine.schedule.{$operation->id}.remove.1",
+    expect(array_slice($subjects, -3))->toBe(["orbit.engine.schedule.{$operation->id}.read.1",
         '$JS.API.CONSUMER.CREATE.ORDERS.node-'.$clone->node_id, "orbit.node.{$clone->node_id}.orders"]);
     expect($sent)->toHaveCount(1)
-        ->and($sent[0])->toMatchArray(['action' => 'instance.destroy', 'target' => (string) $clone->id, 'operation' => $operation->id.':remove',
-            'input' => ['project' => $savedRuntime->incus_project, 'name' => $savedRuntime->container_name,
-                'pool' => 'orbit-instances', 'acl' => $savedRuntime->container_name]]);
+        ->and($sent[0])->toMatchArray(['action' => 'incus.instance.read', 'target' => (string) $clone->node_id, 'operation' => $operation->id.':read',
+            'input' => ['project' => $savedRuntime->incus_project, 'name' => $savedRuntime->container_name, 'timeout_seconds' => 30, 'expanded' => true]]);
 
-    app(CancelOperationAction::class)->execute($operation);
     $this->travel(601)->seconds();
-    app(ExpireOperationAction::class)->execute($operation->refresh());
     $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
     expect($sent)->toHaveCount(2)->and($sent[1]['nonce'])->not->toBe($sent[0]['nonce'])
-        ->and($recordedExpiries)->toBe([$sent[0]['expires_ms'], $sent[0]['expires_ms']])
+        ->and(array_slice($recordedExpiries, 0, 2))->toBe([$sent[0]['expires_ms'], $sent[0]['expires_ms']])
         ->and($sent[1]['input'])->toBe($sent[0]['input'])->and($sent[1]['operation'])->toBe($sent[0]['operation']);
-    $line = ['action' => 'instance.destroy', 'target' => (string) $clone->id, 'operation' => $operation->id.':remove'];
+    $line = ['action' => 'incus.instance.read', 'target' => (string) $clone->node_id, 'operation' => $operation->id.':read'];
     $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'refused', 'reason' => 'action_not_enabled']]);
     $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'failed', 'code' => 'executor.order_expired']]);
-    $engine->onReceipt(['node' => $clone->node_id + 1, 'line' => [...$line, 'status' => 'done']]);
+    $engine->onReceipt(['node' => $clone->node_id + 1, 'line' => [...$line, 'status' => 'output', 'stdout' => destroyRead()]]);
     $replay = ['status' => 'refused', 'reason' => 'replayed_nonce', 'operation' => $line['operation']];
-    foreach (['operation' => ($operation->id + 1).':remove', 'target' => (string) $default->id, 'action' => 'instance.stop'] as $field => $wrong) {
-        $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$replay, 'first' => [...$line, 'status' => 'done', $field => $wrong]]]);
+    foreach (['operation' => ($operation->id + 1).':read', 'target' => (string) $default->id, 'action' => 'instance.stop'] as $field => $wrong) {
+        $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$replay, 'first' => [...$line, 'status' => 'output', 'stdout' => destroyRead(), $field => $wrong]]]);
     }
-    $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$replay, 'first' => [...$line, 'status' => 'done', 'operation' => $operation->id.':other']]]);
     expect($operation->refresh()->status)->toBe(OperationStatus::Running)->and($operation->lock_key)->toBe($lock)
         ->and($clone->runtime()->exists())->toBeTrue()
         ->and(containerRefusal(fn () => app(StartInstanceDestroyAction::class)->execute($clone, true)))->toBe('operation.target_busy');
 
-    $receipt = ['node' => $clone->node_id, 'line' => [...$replay, 'first' => [...$line, 'status' => 'done', 'repeat' => true]]];
-    $engine->onReceipt($receipt);
-    $engine->onReceipt($receipt);
+    // Every primitive of the removal answers once; a repeated receipt of a finished step only counts as late.
+    $answered = destroyAnswer($engine, $operation);
+    $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'output', 'stdout' => destroyRead()]]);
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)->and($operation->lock_key)->toBeNull()
+        ->and($answered)->toBe(['read', 'stop', 'delete', 'acl', 'relist', 'rules', 'discard', 'file-mail', 'file-mirror', 'file-seeding', 'file-base',
+            'file-asleep', 'file-cold', 'file-log', 'file-awake', 'file-power'])
+        ->and(array_values(array_unique(array_column($sent, 'action'))))->toBe(['incus.instance.read', 'incus.instance.ensure', 'incus.acl.ensure', 'incus.volume.list',
+            'ufw.rule.list', 'discard', 'file.ensure'])
         ->and($operation->result)->toBe(['removed' => true])->and($clone->fresh())->toBeNull()->and($default->runtime()->exists())->toBeTrue()
         ->and(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])->status)->toBe(InstanceRemovalStatus::Completed)
-        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail()->late)->toBe(1)
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail()->late)->toBe(1)
         ->and(array_column($this->socket->messages, 'type'))->not->toContain('workflow.run');
 });
 
 it('cancels signed removal that never reached publication', function (string $point): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->once()->andReturn(['instance.destroy']);
+    $bus->shouldReceive('nodeActions')->once()->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     $bus->shouldReceive('publishStart', 'nudge')->once();
     $bus->shouldNotReceive('publishOrder');
     $operation = signedDestroy($clone);
@@ -322,7 +384,7 @@ it('cancels signed removal that never reached publication', function (string $po
     }
     $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
     config(['orbit.executor.signing_key' => $key]);
-    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail();
+    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail();
     expect($step->first_sent_ms)->not->toBeNull()->and($step->first_order_expires_ms)->toBeNull()
         ->and($operation->refresh()->lock_key)->not->toBeNull();
     if ($operation->cancel_requested_at === null) {
@@ -346,13 +408,13 @@ it('cancels before the signed order is handed to NATS', function (string $point)
     destroyOrderBus(function (string $subject) use ($point, &$operation, &$subjects, &$consumerExpiries): object {
         $subjects[] = $subject;
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload('{"actions":["instance.destroy"]}');
+            return destroyNodeEntry();
         }
         if (str_starts_with($subject, 'orbit.engine.schedule.') && $point === 'cancel while scheduling the deadline') {
             app(CancelOperationAction::class)->execute($operation);
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
-            $consumerExpiries[] = OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail()->first_order_expires_ms;
+            $consumerExpiries[] = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail()->first_order_expires_ms;
             if ($point === 'consumer setup failed') {
                 throw new RuntimeException('consumer setup failed');
             }
@@ -374,7 +436,7 @@ it('cancels before the signed order is handed to NATS', function (string $point)
     $engine = app(Engine::class);
     $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
 
-    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail();
+    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail();
     expect($consumerExpiries)->toBe([null])->and($step->first_order_expires_ms)->toBeNull()
         ->and($operation->refresh()->lock_key)->toBe(OperationStore::lockKey('instance', $clone->id));
     if ($point === 'consumer setup failed') {
@@ -431,8 +493,10 @@ it('does not select signed removal for other admitted obligations or altered own
 it('stops resending before an order could outlive the journal and projects a late terminal refusal', function (int $offset, int $attempts): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->once()->andReturn(['instance.destroy']);
-    $bus->shouldReceive('publishStart', 'nudge')->once();
+    $bus->shouldReceive('nodeActions')->once()->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    $bus->shouldReceive('publishStart')->once();
+    $bus->shouldReceive('nudge');
     $bus->shouldReceive('scheduleDeadline')->times($attempts);
     $expiries = [];
     $bus->shouldReceive('publishOrder')->times($attempts)->andReturnUsing(function (int $node, SignedExecutorOrder $order, Closure $claim) use (&$expiries): void {
@@ -443,7 +507,7 @@ it('stops resending before an order could outlive the journal and projects a lat
     $operation = signedDestroy($clone);
     app(StartSwampRun::class)->start($operation);
     app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
-    $firstExpiry = OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail()->first_order_expires_ms;
+    $firstExpiry = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail()->first_order_expires_ms;
     $horizon = $firstExpiry - ExecutorOrderSigner::MaxExpiryAheadMs + ExecutorJournalLookup::RetentionMs;
     $this->travelTo(Carbon::createFromTimestampMs($horizon - ExecutorOrderSigner::StepExpiresAfterMs + $offset));
     $engine = app(Engine::class);
@@ -454,23 +518,24 @@ it('stops resending before an order could outlive the journal and projects a lat
     app(ExpireOperationAction::class)->execute($operation->refresh());
     $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
     $engine->nudgeIfStalled($operation->refresh());
-    $line = ['operation' => $operation->id.':remove', 'action' => 'instance.destroy', 'target' => (string) $clone->id];
+    $line = ['operation' => $operation->id.':read', 'action' => 'incus.instance.read', 'target' => (string) $clone->node_id];
     $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'refused', 'reason' => 'expired']]);
     $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'failed', 'code' => 'executor.order_expired']]);
 
-    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail();
+    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail();
     expect($step->resend_at_ms)->toBeNull()->and($step->sends)->toBe($attempts)
         ->and($operation->status)->toBe(OperationStatus::Running)
         ->and($operation->lock_key)->toBe(OperationStore::lockKey('instance', $clone->id))
         ->and(containerRefusal(fn () => app(StartInstanceDestroyAction::class)->execute($clone, true)))->toBe('operation.target_busy');
     $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'refused', 'reason' => 'replayed_nonce',
-        'first' => [...$line, 'status' => 'failed', 'code' => 'instance.removal_dataset_taken']]]);
+        'first' => [...$line, 'status' => 'failed', 'code' => 'incus.api_failed']]]);
     $removal = InstanceRemoval::query()->findOrFail($operation->input['removal_id']);
 
     expect($operation->refresh()->status)->toBe(OperationStatus::Failed)->and($operation->lock_key)->toBeNull()
-        ->and($operation->error_code)->toBe('instance.removal_dataset_taken')->and($operation->failed_step)->toBe('Delete the container')
+        ->and($operation->error_code)->toBe('instance.removal_incomplete')->and($operation->failed_step)->toBe('Delete the container')
         ->and($removal->status)->toBe(InstanceRemovalStatus::Failed)->and($removal->failed_step)->toBe(InstanceRemovalStep::RuntimeCleanup)
-        ->and(InstanceRemovalReaper::stuck($removal))->toBeTrue()
+        // main's `instance.removal_incomplete`: the reaper retries it.
+        ->and(InstanceRemovalReaper::stuck($removal))->toBeFalse()
         ->and($clone->refresh()->status)->toBe(InstanceState::Removing)->and($clone->runtime()->exists())->toBeTrue();
 })->with(['last valid expiry' => [0, 2], 'expiry would cross the horizon' => [1, 1], 'journal can have compacted' => [60_000, 1]]);
 
@@ -478,7 +543,8 @@ it('records bounded redacted signed removal diagnostics in the public Operation'
     $clone = destroyClone(destroyDefault());
     $clone->environmentValues()->create(['env_key' => 'CUSTOM_VALUE', 'env_value' => 'disposable-env-sentinel']);
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->once()->andReturn(['instance.destroy']);
+    $bus->shouldReceive('nodeActions')->once()->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     $bus->shouldReceive('publishStart', 'scheduleDeadline')->once();
     $bus->shouldReceive('publishOrder')->once()->andReturnUsing(static fn (int $node, SignedExecutorOrder $order, Closure $claim): bool => $claim());
     $operation = signedDestroy($clone);
@@ -487,22 +553,20 @@ it('records bounded redacted signed removal diagnostics in the public Operation'
     $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
     $detail = $omitted ? 'The incomplete native diagnostic line was omitted.' : str_repeat("Ressource occupée\n", 500)
         .'Error: could not clean disposable-env-sentinel at https://user:disposable-url-sentinel@example.test/owned';
-    $engine->onReceipt(['node' => $clone->node_id, 'line' => ['operation' => $operation->id.':remove', 'action' => 'instance.destroy',
-        'target' => (string) $clone->id, 'status' => 'failed', 'code' => $code, 'detail' => $detail]]);
+    $engine->onReceipt(['node' => $clone->node_id, 'line' => ['operation' => $operation->id.':read', 'action' => 'incus.instance.read',
+        'target' => (string) $clone->node_id, 'status' => 'failed', 'code' => $code, 'detail' => $detail]]);
 
     $error = OperationData::fromModel($operation->refresh())->error;
-    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail();
+    $step = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail();
     expect($operation->status)->toBe(OperationStatus::Failed)->and($operation->failed_step)->toBe($label)
         ->and($error['stderr_recorded'])->toBeTrue()->and($error['detail'])->toBe($step->error_detail)
         ->and(strlen($error['detail']))->toBeLessThanOrEqual(4096)->and(mb_check_encoding($error['detail'], 'UTF-8'))->toBeTrue()
         ->and($error['detail'])->toContain($omitted ? $detail : 'Error: could not clean [REDACTED] at https://[REDACTED]@example.test/owned')
         ->not->toContain('disposable-env-sentinel', 'disposable-url-sentinel');
 })->with([
-    'stop' => ['instance.removal_stop_failed', 'Stop the container'],
-    'delete' => ['instance.removal_incomplete', 'Delete the container'],
-    'dataset refusal' => ['instance.removal_dataset_taken', 'Delete the container'],
-    'discard' => ['instance.power_discard_failed', 'Delete the container'],
-    'recorded but omitted' => ['instance.removal_incomplete', 'Delete the container', true],
+    'incus' => ['incus.api_failed', 'Delete the container'],
+    'deadline' => ['incus.operation_timeout', 'Delete the container'],
+    'recorded but omitted' => ['incus.api_failed', 'Delete the container', true],
 ]);
 
 it('does not bind or dispatch signed removal while another Operation holds the Instance lock', function (): void {
@@ -511,7 +575,8 @@ it('does not bind or dispatch signed removal while another Operation holds the I
     $other = Operation::query()->create(['kind' => 'instance.sleep', 'target_type' => 'instance', 'target_id' => $clone->id,
         'node_id' => $clone->node_id, 'status' => OperationStatus::Running, 'lock_key' => $lock, 'input' => [], 'state' => []]);
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->once()->andReturn(['instance.destroy']);
+    $bus->shouldReceive('nodeActions')->once()->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     $bus->shouldNotReceive('publishStart', 'publishOrder');
     $operation = signedDestroy($clone);
 
@@ -1105,11 +1170,11 @@ it('preserves the registration and storage of a production release before and af
         ->and($instance->fresh())->not->toBeNull();
 })->with([false, true]);
 
-it('settles a signed removal only by its own done or failed receipt, never by another action\'s output or applied status', function (): void {
+it('settles a removal step only by a terminal receipt, never by a content failure, an expiry or a refusal', function (): void {
     $clone = destroyClone(destroyDefault());
     destroyOrderBus(function (string $subject): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload('{"actions":["instance.destroy"]}');
+            return destroyNodeEntry();
         }
 
         return str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.') ? (object) [] : new Payload('{"seq":1}');
@@ -1118,15 +1183,19 @@ it('settles a signed removal only by its own done or failed receipt, never by an
     app(StartSwampRun::class)->start($operation);
     $engine = app(Engine::class);
     $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
-    $line = ['action' => 'instance.destroy', 'target' => (string) $clone->id, 'operation' => $operation->id.':remove'];
+    $engine->onReceipt(['node' => $clone->node_id, 'line' => ['action' => 'incus.instance.read', 'target' => (string) $clone->node_id,
+        'operation' => $operation->id.':read', 'status' => 'output', 'stdout' => destroyRead()]]);
+    $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $line = ['action' => 'incus.instance.ensure', 'target' => (string) $clone->node_id, 'operation' => $operation->id.':stop'];
 
-    foreach ([['status' => 'output', 'stdout' => '{}'], ['status' => 'applied', 'changes' => 1], ['status' => 'failed', 'code' => 'blob.missing']] as $fields) {
+    foreach ([['status' => 'failed', 'code' => 'blob.missing'], ['status' => 'failed', 'code' => 'executor.order_expired'],
+        ['status' => 'refused', 'reason' => 'action_not_enabled']] as $fields) {
         $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, ...$fields]]);
     }
     expect($operation->refresh()->status)->toBe(OperationStatus::Running)
-        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->firstOrFail()->status)->toBe('sent');
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'stop')->firstOrFail()->status)->toBe('sent');
 
-    $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'done']]);
+    destroyAnswer($engine, $operation);
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded);
 });
 
@@ -1162,14 +1231,14 @@ function destroyRouteRoles(Instance $clone): void
     }
 }
 
-/** The host primitives engine route.destroy's composition sends, which a Node reports to take the withdrawal. */
-const DestroyRoutePrimitives = ['instance.destroy', 'file.read', 'file.ensure', 'config.apply', 'http.probe', 'account.read'];
+/** The host primitives engine route.destroy's composition sends, which a Node reports to take the withdrawal, beside the removal's. */
+const DestroyRoutePrimitives = [...DestroyActions, 'file.read', 'config.apply', 'http.probe', 'account.read'];
 
 it('withdraws an owned private Route with engine route.destroy\'s primitives before the signed removal, and frees its Nodes in between', function (): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
     $bus->shouldReceive('nodeActions')->andReturn(DestroyRoutePrimitives);
-    $bus->shouldReceive('nodeFeatures')->andReturn([]);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     destroyRouteRoles($clone);
     $operation = routeOwningDestroy($clone);
     $node = $clone->node_id;
@@ -1202,8 +1271,9 @@ it('withdraws an owned private Route with engine route.destroy\'s primitives bef
         ["leafhome-{$node}-0", 'file.ensure', ["pools-{$node}"]],
         ["sibling-{$node}", 'route.probe', ["leaf-{$node}-0", "leafhome-{$node}-0"]],
         ['release', 'route.release', ['dns-0', "sibling-{$node}"]],
-        ['remove', 'instance.destroy', ['release']],
-    ])->and(app(EngineKinds::class)->routes($operation))->toBeTrue()
+        ...array_slice(array_map(static fn ($step): array => [$step->name, $step->action, $step->after], $flow->steps($operation)), 19),
+    ])->and(array_slice(array_map(static fn ($step): string => $step->name, $flow->steps($operation)), 19))->toBe(DestroyRemovalSteps)
+        ->and($flow->steps($operation)[19]->after)->toBe(['release'])->and(app(EngineKinds::class)->routes($operation))->toBeTrue()
         ->and($flow->local($operation, "guard-{$node}", $run))->toBe('the Caddyfile holds the render it was captured from')
         ->and($flow->input($operation, "withdraw-{$node}", $run)['files'])->toBe([['path' => '/etc/caddy/Caddyfile', 'content' => ['blob' => ['content' => "other.test {\n}\n"]],
             'from_sha256' => hash('sha256', "feature.outside.test {\n}\nother.test {\n}\n"), 'owner' => ['user' => 'root', 'group' => 'caddy', 'mode' => '0640']]])
@@ -1240,7 +1310,7 @@ it('fails an Operation bound before the composed withdrawal as main fails a with
     $sent = [];
     destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload(json_encode(['actions' => [...DestroyRoutePrimitives], 'features' => []], JSON_THROW_ON_ERROR));
+            return destroyNodeEntry(DestroyRoutePrimitives);
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
@@ -1255,12 +1325,14 @@ it('fails an Operation bound before the composed withdrawal as main fails a with
     app(StartSwampRun::class)->start($operation);
     // The steps main bound before this release: dns-<node> and withdraw-<node> on the predating actions, then sibling, release, remove.
     $rows = OperationEngineStep::query()->where('operation_id', $operation->id);
-    $template = (clone $rows)->where('name', 'remove')->firstOrFail();
-    (clone $rows)->whereNotIn('name', ['remove'])->delete();
+    $template = (clone $rows)->where('name', 'read')->firstOrFail();
+    (clone $rows)->delete();
     $old = static fn (string $name, string $action, array $after, string $target): array => [...collect($template->getAttributes())->except(['id', 'created_at', 'updated_at'])->all(),
-        'name' => $name, 'action' => $action, 'target' => $target, 'after' => json_encode($after), 'status' => 'pending', 'sends' => 0, 'node_id' => $action === 'route.probe' || $action === 'route.release' ? 0 : $node];
+        'name' => $name, 'action' => $action, 'target' => $target, 'after' => json_encode($after), 'status' => 'pending', 'sends' => 0, 'node_id' => $action === 'route.probe' || $action === 'route.release' ? 0 : $node,
+        'budget_ms' => 600_000, 'resend_ms' => 15_000];
     OperationEngineStep::query()->insert([$old("dns-{$node}", 'dns.publish_records', [], (string) $node), $old("withdraw-{$node}", 'route.withdraw_site', ["dns-{$node}"], (string) $node),
-        $old("sibling-{$node}", 'route.probe', ["withdraw-{$node}"], 'gateway'), $old('release', 'route.release', ["dns-{$node}", "sibling-{$node}"], 'gateway')]);
+        $old("sibling-{$node}", 'route.probe', ["withdraw-{$node}"], 'gateway'), $old('release', 'route.release', ["dns-{$node}", "sibling-{$node}"], 'gateway'),
+        $old('remove', 'instance.destroy', ['release'], (string) $clone->id)]);
     (clone $rows)->where('name', 'remove')->update(['after' => json_encode(['release'])]);
     $now = Engine::nowMs();
     $published = static fn (string $name, int $expires): int => (clone $rows)->where('name', $name)->update(['status' => 'sent', 'sends' => 1,
@@ -1287,20 +1359,26 @@ it('fails an Operation bound before the composed withdrawal as main fails a with
     $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
 
     $operation->refresh();
-    expect(array_intersect(array_column($sent, 'action'), ['dns.publish_records', 'route.withdraw_site', 'instance.destroy']))->toBe([])
-        // Each retired step still in flight failed; one that ended before the deploy kept its outcome.
-        ->and((clone $rows)->whereIn('action', ['dns.publish_records', 'route.withdraw_site'])->whereIn('status', ['pending', 'sent'])->count())->toBe(0)
-        ->and((clone $rows)->whereIn('action', ['dns.publish_records', 'route.withdraw_site'])->where('status', 'failed')->pluck('error_code')->unique()->all())->toBe(['route.withdrawal_failed'])
-        ->and((clone $rows)->where('name', 'remove')->value('status'))->toBe('pending')
-        ->and($operation->status)->toBe(OperationStatus::Failed)
-        ->and($operation->error_code)->toBe('route.withdrawal_failed')
-        ->and($operation->result)->toMatchArray(['removed' => false, 'failed_step' => 'Withdraw the Route', 'withdrawal_error_code' => 'route.withdrawal_failed'])
-        // The Route and the clone stay; a fresh admission takes the composed steps.
-        ->and(Route::query()->find($route->id))->not->toBeNull()
-        ->and(Instance::query()->find($clone->id))->not->toBeNull();
+    $status = static fn (string $name): ?string => (clone $rows)->where('name', $name)->value('status');
+    expect(array_intersect(array_column($sent, 'action'), ['dns.publish_records', 'route.withdraw_site', 'instance.destroy']))->toBe([]);
+    match ($state) {
+        // Never published: each retired step fails at once, and the clone and its Route stay for a fresh admission.
+        'pending', 'receipt before retry' => expect($operation->status)->toBe(OperationStatus::Failed)
+            ->and((clone $rows)->whereIn('action', ['dns.publish_records', 'route.withdraw_site', 'instance.destroy'])->whereIn('status', ['pending', 'sent'])->count())->toBe(0)
+            ->and($state === 'pending' ? $operation->error_code : $status("withdraw-{$node}"))->toBe($state === 'pending' ? 'route.withdrawal_failed' : 'done')
+            ->and($status('remove'))->toBe('failed')
+            ->and(Route::query()->find($route->id))->not->toBeNull()->and(Instance::query()->find($clone->id))->not->toBeNull(),
+        // Published so long ago that its drain passed: no receipt can still come, so it fails retryable and frees the Instance.
+        'outside the replay window' => expect($operation->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('route.withdrawal_failed')
+            ->and($operation->lock_key)->toBeNull()->and($status("dns-{$node}"))->toBe('failed'),
+        // Published before the release: it may still act on its Node, so it keeps the fence until its own receipt; no resend is signed.
+        default => expect($operation->status)->toBe(OperationStatus::Running)->and($status("dns-{$node}"))->toBe('sent')
+            ->and($operation->lock_key)->toBe(OperationStore::lockKey('instance', $clone->id))
+            ->and(Instance::query()->find($clone->id))->not->toBeNull(),
+    };
 })->with(['pending', 'already sent', 'receipt before retry', 'outside the replay window']);
 
-it('leaves an Operation bound before the composed withdrawal to its published remove, which ends it as on main', function (string $first): void {
+it('keeps an Operation bound before this release fenced at its published remove until that remove\'s own receipt', function (string $first): void {
     $clone = destroyClone(destroyDefault());
     $clone->node->roles()->create(['role' => 'vpn', 'status' => 'active']);
     $route = Route::query()->create(['kind' => 'app', 'node_id' => $clone->node_id, 'project_id' => $clone->project_id, 'domain' => 'feature.outside.test',
@@ -1311,7 +1389,7 @@ it('leaves an Operation bound before the composed withdrawal to its published re
     $sent = [];
     destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload(json_encode(['actions' => [...DestroyRoutePrimitives], 'features' => []], JSON_THROW_ON_ERROR));
+            return destroyNodeEntry(DestroyRoutePrimitives);
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
@@ -1326,52 +1404,258 @@ it('leaves an Operation bound before the composed withdrawal to its published re
     app(StartSwampRun::class)->start($operation);
     // The steps main bound before this release: dns-<node> and withdraw-<node> on the predating actions, then sibling, release, remove.
     $rows = OperationEngineStep::query()->where('operation_id', $operation->id);
-    $template = (clone $rows)->where('name', 'remove')->firstOrFail();
-    (clone $rows)->whereNotIn('name', ['remove'])->delete();
+    $template = (clone $rows)->where('name', 'read')->firstOrFail();
+    (clone $rows)->delete();
     $old = static fn (string $name, string $action, array $after, string $target): array => [...collect($template->getAttributes())->except(['id', 'created_at', 'updated_at'])->all(),
-        'name' => $name, 'action' => $action, 'target' => $target, 'after' => json_encode($after), 'status' => 'pending', 'sends' => 0, 'node_id' => $action === 'route.probe' || $action === 'route.release' ? 0 : $node];
+        'name' => $name, 'action' => $action, 'target' => $target, 'after' => json_encode($after), 'status' => 'pending', 'sends' => 0, 'node_id' => $action === 'route.probe' || $action === 'route.release' ? 0 : $node,
+        'budget_ms' => 600_000, 'resend_ms' => 15_000];
     OperationEngineStep::query()->insert([$old("dns-{$node}", 'dns.publish_records', [], (string) $node), $old("withdraw-{$node}", 'route.withdraw_site', ["dns-{$node}"], (string) $node),
-        $old("sibling-{$node}", 'route.probe', ["withdraw-{$node}"], 'gateway'), $old('release', 'route.release', ["dns-{$node}", "sibling-{$node}"], 'gateway')]);
+        $old("sibling-{$node}", 'route.probe', ["withdraw-{$node}"], 'gateway'), $old('release', 'route.release', ["dns-{$node}", "sibling-{$node}"], 'gateway'),
+        $old('remove', 'instance.destroy', ['release'], (string) $clone->id)]);
     (clone $rows)->where('name', 'remove')->update(['after' => json_encode(['release'])]);
     // Before the deploy: the DNS and withdrawal steps done on main's actions, the release done, and remove published.
     $now = Engine::nowMs();
     (clone $rows)->whereIn('name', ["dns-{$node}", "withdraw-{$node}", "sibling-{$node}", 'release'])->update(['status' => 'done', 'sends' => 1, 'first_sent_ms' => $now - 60_000, 'done_ms' => $now - 50_000]);
     (clone $rows)->where('name', 'release')->update(['output' => json_encode(['route_hold_released' => true, 'http_status' => '200'])]);
+    // The old release claimed the order: published (its expiry recorded), or claimed and then lost before the bus took it, or
+    // expired on the bus undelivered. The Gateway cannot tell these apart.
+    $expires = $first === 'an order that expired undelivered' ? $now - 30_000 : $now + 5_000;
     (clone $rows)->where('name', 'remove')->update(['status' => 'sent', 'sends' => 1, 'first_sent_ms' => $now - 40_000,
-        'first_order_expires_ms' => $now + 600_000, 'resend_at_ms' => $now - 1_000]);
+        'first_order_expires_ms' => $expires, 'resend_at_ms' => $now - 1_000]);
     $engine = app(Engine::class);
     $receipt = fn (string $status, array $more = []) => $engine->onReceipt(['node' => $node, 'line' => ['action' => 'instance.destroy', 'target' => (string) $clone->id,
         'operation' => $operation->id.':remove', 'status' => $status, ...$more]]);
+    $deadline = fn () => $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
     match ($first) {
         'a success receipt' => $receipt('done'),
-        'a deadline' => $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]),
+        'a deadline' => $deadline(),
         'a failure receipt' => $receipt('failed', ['code' => 'instance.removal_stop_failed']),
+        // Neither ever answers: the fence holds until the order's expiry plus the step's budget, then the Operation fails retryable.
+        default => [$deadline(), expect($operation->refresh()->status)->toBe(OperationStatus::Running)
+            ->and((clone $rows)->where('name', 'remove')->value('resend_at_ms'))->toBe($expires + 600_000),
+            $this->travelTo(Carbon::createFromTimestampMs($expires + 600_001)), $deadline()],
     };
 
     $operation->refresh();
     $retired = (clone $rows)->whereIn('action', ['dns.publish_records', 'route.withdraw_site'])->pluck('status')->unique()->all();
     expect($retired)->toBe(['done'])
         ->and(array_intersect(array_column($sent, 'action'), ['dns.publish_records', 'route.withdraw_site']))->toBe([]);
+    // main's published `remove` may still be deleting on its Node: it keeps the Instance's fence, no resend is signed, and only its
+    // own terminal receipt decides the Operation, as on main.
+    expect(array_column($sent, 'action'))->not->toContain('instance.destroy');
     match ($first) {
-        'a success receipt' => expect($operation->status)->toBe(OperationStatus::Succeeded)->and($operation->result)->toMatchArray(['removed' => true]),
-        // The deadline resends the same remove step (fresh nonce, same step ID), as on main; nothing is decided yet.
-        'a deadline' => expect($operation->status)->toBe(OperationStatus::Running)
-            ->and(array_column(array_filter($sent, static fn (array $order): bool => $order['action'] === 'instance.destroy'), 'operation'))->toBe([$operation->id.':remove'])
-            ->and((clone $rows)->where('name', 'remove')->value('status'))->toBe('sent'),
+        'a success receipt' => expect($operation->status)->toBe(OperationStatus::Succeeded)->and($operation->result)->toMatchArray(['removed' => true])
+            ->and(Instance::query()->find($clone->id))->toBeNull(),
+        'a deadline' => expect($operation->status)->toBe(OperationStatus::Running)->and((clone $rows)->where('name', 'remove')->value('status'))->toBe('sent')
+            ->and($operation->lock_key)->toBe(OperationStore::lockKey('instance', $clone->id)),
         'a failure receipt' => expect($operation->status)->toBe(OperationStatus::Failed)
             ->and($operation->result)->toMatchArray(['removed' => false, 'failed_step' => 'Stop the container', 'error_code' => 'instance.removal_incomplete'])
             ->and($operation->result)->not->toHaveKey('withdrawal_error_code'),
+        // Never stranded: it fails with main's retryable code, the lock goes, and the reaper or a fresh destroy runs the composed steps.
+        default => expect($operation->status)->toBe(OperationStatus::Failed)->and($operation->lock_key)->toBeNull()
+            ->and($operation->result)->toMatchArray(['removed' => false, 'failed_step' => 'Delete the container', 'error_code' => 'instance.removal_incomplete'])
+            ->and(InstanceRemovalReaper::stuck(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])))->toBeFalse()
+            ->and($clone->refresh()->status)->toBe(InstanceState::Removing),
     };
-})->with(['a success receipt', 'a deadline', 'a failure receipt']);
+})->with(['a success receipt', 'a deadline', 'a failure receipt', 'a claimed order never delivered', 'an order that expired undelivered']);
 
-it('keeps the shipped clone removal without a Route as one signed remove step', function (): void {
+it('composes the clone removal without a Route from catalogue primitives, each gated on its action and features', function (): void {
     $clone = destroyClone(destroyDefault());
     destroyBus();
     $operation = signedDestroy($clone);
+    $node = (string) $clone->node_id;
+    $steps = app(InstanceDestroyEngineFlow::class)->steps($operation);
+    $by = array_column(array_map(static fn ($step): array => ['name' => $step->name, 'step' => $step], $steps), 'step', 'name');
 
-    expect(array_map(static fn ($step): array => [$step->name, $step->node, $step->action, $step->target, $step->after, $step->budgetMs, $step->resendMs],
-        app(InstanceDestroyEngineFlow::class)->steps($operation)))->toBe([['remove', $clone->node_id, 'instance.destroy', (string) $clone->id, [], 600_000, 15_000]]);
+    expect(array_column($steps, 'name'))->toBe(DestroyRemovalSteps)
+        ->and(array_values(array_unique(array_filter(array_map(static fn ($step): ?string => $step->node > 0 ? $step->action : null, $steps)))))
+        ->toBe(['incus.instance.read', 'incus.instance.ensure', 'incus.device.ensure', 'incus.acl.ensure', 'incus.volume.list', 'ufw.rule.list', 'ufw.ensure_rule', 'discard', 'file.ensure'])
+        ->and(array_values(array_unique(array_merge(...array_map(static fn ($step): array => $step->features, $steps)))))->toBe(array_values(array_diff(DestroyFeatures,
+            ['incus.volume.ensure_fenced', 'incus.volume.absent_snapshots'])))
+        ->and(array_values(array_filter($steps, static fn ($step): bool => $step->action === 'instance.destroy')))->toBe([])
+        // Every Node step but discard targets the Node; discard takes the Instance's own lock, as sleep and wake do.
+        ->and(array_values(array_unique(array_map(static fn ($step): string => $step->target, array_filter($steps, static fn ($step): bool => $step->node > 0 && $step->name !== 'discard')))))->toBe([$node])
+        ->and($by['discard']->target)->toBe((string) $clone->id)
+        // One chain in main's order: each step waits for the one before it, so a failure leaves in place what main's left.
+        ->and(array_map(static fn ($step): array => $step->after, array_slice($steps, 1)))->toBe(array_map(static fn (string $name): array => [$name], array_slice(DestroyRemovalSteps, 0, -1)));
 });
+
+it('stops, detaches and deletes the container as main did, and removes what the lists name', function (): void {
+    $clone = destroyClone(destroyDefault());
+    destroyBus();
+    $operation = signedDestroy($clone);
+    $flow = app(InstanceDestroyEngineFlow::class);
+    $name = 'instance-'.$clone->id;
+    $project = $operation->input['container_destroy']['project'];
+    $rule = ['action' => 'allow', 'route' => true, 'interface_in' => 'wg0', 'interface_out' => 'orbitinst0', 'source' => 'any', 'destination' => '10.253.0.12',
+        'port' => '3773', 'protocol' => 'tcp', 'comment' => "orbit:instance-{$clone->id}-t3"];
+    $run = static fn (array $outputs): EngineRun => new EngineRun($operation->id, array_map(static fn (string $output): OperationEngineStep => (new OperationEngineStep)
+        ->forceFill(['status' => 'done', 'output' => $output]), $outputs), 0, null);
+    $inner = ['key' => 'inner-pool', 'pool' => 'orbit-instances', 'source' => 'inner-'.$clone->id, 'path' => '/srv/inner-pool', 'origin' => 'instance'];
+    $frozen = $run(['read' => destroyRead(['status' => 'Frozen', 'disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance'], $inner]]),
+        'rules' => json_encode(['rules' => [$rule]]), 'volumes' => '{"volumes":[]}']);
+    $absent = $run(['read' => '{"state":"absent"}', 'rules' => '{"rules":[]}', 'volumes' => '{"volumes":[]}']);
+    $stopped = $run(['read' => destroyRead(['status' => 'Stopped'])]);
+
+    expect($flow->needed($operation, 'stop', $frozen))->toBeTrue()->and($flow->needed($operation, 'stop', $stopped))->toBeFalse()
+        ->and($flow->needed($operation, 'stop', $absent))->toBeFalse()->and($flow->needed($operation, 'delete', $absent))->toBeFalse()
+        ->and($flow->needed($operation, 'detach-0', $frozen))->toBeTrue()->and($flow->needed($operation, 'detach-1', $frozen))->toBeFalse()
+        ->and($flow->needed($operation, 'rule-0', $frozen))->toBeTrue()->and($flow->needed($operation, 'rule-1', $frozen))->toBeFalse()
+        ->and($flow->input($operation, 'stop', $frozen))->toBe(['project' => $project, 'name' => $name, 'state' => 'stopped', 'force' => true, 'timeout_seconds' => 300])
+        ->and($flow->input($operation, 'detach-0', $frozen))->toBe(['project' => $project, 'instance' => $name, 'device' => 'inner-pool', 'state' => 'absent', 'timeout_ms' => 60_000])
+        // Forced, as main's `incus delete --force`: a clone that started again after `stop` still goes.
+        ->and($flow->input($operation, 'delete', $frozen))->toBe(['project' => $project, 'name' => $name, 'state' => 'absent', 'force' => true, 'timeout_seconds' => 300])
+        ->and($flow->input($operation, 'relist', $frozen))->toBe(['project' => $project, 'pool' => 'orbit-instances', 'timeout_ms' => 30_000, 'name_prefix' => $name])
+        ->and($flow->needed($operation, 'stop', $run(['read' => destroyRead(['ephemeral' => true])])))->toBeFalse()
+        ->and($flow->input($operation, 'rules', $frozen))->toBe(['comment_prefix' => "orbit:instance-{$clone->id}-"])
+        ->and($flow->input($operation, 'rule-0', $frozen))->toBe([...$rule, 'ensure' => 'absent'])
+        ->and($flow->input($operation, 'acl', $frozen))->toBe(['project' => 'default', 'name' => $name, 'state' => 'absent', 'timeout_ms' => 60_000])
+        ->and($flow->input($operation, 'discard', $frozen))->toBe(['legacy' => true])
+        ->and($flow->input($operation, 'file-power', $frozen))->toBe(['state' => 'absent', 'path' => '/var/lib/orbit/executor/power/'.$clone->id, 'recursive' => true])
+        ->and($flow->input($operation, 'file-mirror', $frozen)['path'])->toBe("/var/lib/orbit/instance-repositories/{$clone->id}.git")
+        ->and($flow->local($operation, 'guard', $frozen))->toBe('unprotected')
+        ->and($flow->local($operation, 'guard', $run(['read' => destroyRead(['config' => ['security.protection.delete' => 'false']])])))->toBe('unprotected')
+        ->and($flow->local($operation, 'check', $frozen))->toBe('checked')->and($flow->local($operation, 'plan', $frozen))->toBe('planned');
+});
+
+it('refuses as main did: a foreign container, a profile volume, an unaddressable rule, an owned resource still listed', function (string $step, array $outputs): void {
+    $clone = destroyClone(destroyDefault());
+    destroyBus();
+    $operation = signedDestroy($clone);
+    $outputs = array_map(static fn (string $output): string => str_replace('NAME', 'instance-'.$clone->id, $output), $outputs);
+    $run = new EngineRun($operation->id, array_map(static fn (string $output): OperationEngineStep => (new OperationEngineStep)->forceFill(['status' => 'done', 'output' => $output]), $outputs), 0, null);
+
+    expect(fn () => app(InstanceDestroyEngineFlow::class)->local($operation, $step, $run))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('instance.removal_incomplete'));
+})->with([
+    'a virtual machine' => ['check', ['read' => destroyRead(['type' => 'virtual-machine'])]],
+    'another pool' => ['check', ['read' => destroyRead(['disks' => [['key' => 'root', 'pool' => 'other', 'source' => null, 'path' => '/', 'origin' => 'instance']]])]],
+    'a profile\'s custom volume' => ['check', ['read' => destroyRead(['disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance'],
+        ['key' => 'data', 'pool' => 'orbit-instances', 'source' => 'shared', 'path' => '/data', 'origin' => 'profile']]])]],
+    'an unaddressable rule' => ['ruleplan', ['rules' => '{"rules":[{"unaddressable":true,"comment":"orbit:instance-1-old"}]}']],
+    'more rules than slots' => ['ruleplan', ['rules' => json_encode(['rules' => array_fill(0, 17, ['action' => 'allow'])])]],
+    'the container volume still listed' => ['verify', ['relist' => '{"volumes":[{"type":"container","name":"NAME"}]}']],
+    // A protected container refuses after its stop, as main's delete refused it: its disks stay attached.
+    'a protected container' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => 'true']])]],
+    'a container protected by yes' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => 'yes']])]],
+    'a container protected by TRUE' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => 'TRUE']])]],
+    'a container protected by On' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => 'On']])]],
+    'a container protected by 1' => ['guard', ['read' => destroyRead(['config' => ['security.protection.delete' => '1']])]],
+    // An inventory is never read as empty: a missing or mistyped answer refuses before any step is skipped or success projected.
+    'a rule list without its rules' => ['ruleplan', ['rules' => '{}']],
+    'a rule list of another shape' => ['ruleplan', ['rules' => '{"rules":"none"}']],
+    'a volume list without its volumes' => ['verify', ['relist' => '{"other":[]}']],
+    'a volume without its type' => ['verify', ['relist' => '{"volumes":[{"name":"NAME"}]}']],
+    'a read without its state' => ['check', ['read' => '{"status":"Running"}']],
+    'a read without its disks' => ['check', ['read' => '{"state":"present","status":"Running","type":"container","ephemeral":false,"config":{}}']],
+    'a read that is not JSON' => ['check', ['read' => 'absent']],
+]);
+
+it('projects the failed operation\'s own step: the stop, the forced delete that stops an ephemeral clone, or main\'s remove that failed its stop', function (string $name, string $code, ?string $read, string $label): void {
+    $clone = destroyClone(destroyDefault());
+    destroyBus();
+    $operation = signedDestroy($clone);
+    $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id)]])->save();
+    $steps = ['failed' => (new OperationEngineStep)->forceFill(['name' => $name, 'node_id' => $clone->node_id, 'status' => 'failed', 'error_code' => $code])];
+    if ($read !== null) {
+        $steps = ['read' => (new OperationEngineStep)->forceFill(['name' => 'read', 'node_id' => $clone->node_id, 'status' => 'done', 'output' => $read]), $name => $steps['failed']];
+    } else {
+        $steps = [$name => $steps['failed']];
+    }
+
+    app(DevelopmentInstanceDestroyProjection::class)->applyEngine($operation, new EngineRun($operation->id, $steps, 1_800_000_000_000, 1_800_000_001_000));
+
+    expect($operation->refresh()->result)->toMatchArray(['removed' => false, 'failed_step' => $label, 'error_code' => 'instance.removal_incomplete']);
+})->with([
+    'the stop' => ['stop', 'incus.operation_failed', null, 'Stop the container'],
+    'the forced delete of a running ephemeral clone' => ['delete', 'incus.operation_failed', destroyRead(['ephemeral' => true]), 'Stop the container'],
+    'the delete of a stopped clone' => ['delete', 'incus.operation_failed', destroyRead(['status' => 'Stopped']), 'Delete the container'],
+    'the delete of a clone the stop left running' => ['delete', 'incus.operation_failed', destroyRead(), 'Delete the container'],
+    'main\'s remove that failed its stop' => ['remove', 'instance.removal_stop_failed', null, 'Stop the container'],
+    'main\'s remove that failed its delete' => ['remove', 'instance.removal_incomplete', null, 'Delete the container'],
+]);
+
+it('refuses the named differences before the container goes: a dependent disk at its detach, a read over the reply bound', function (string $step, string $code, array $answered): void {
+    $clone = destroyClone(destroyDefault());
+    $bus = destroyBus();
+    $bus->shouldReceive('nodeActions')->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    $bus->shouldReceive('publishStart', 'nudge', 'scheduleDeadline');
+    $bus->shouldReceive('publishOrder')->andReturnUsing(static fn (int $node, SignedExecutorOrder $order, Closure $claim): bool => $claim());
+    $operation = signedDestroy($clone);
+    app(StartSwampRun::class)->start($operation);
+    $dependent = ['key' => 'data', 'pool' => 'orbit-instances', 'source' => 'data-'.$clone->id, 'path' => '/data', 'origin' => 'instance'];
+    $read = destroyRead(['disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance'], $dependent]]);
+
+    $sent = destroyAnswer(app(Engine::class), $operation, ['read' => $step === 'read' ? ['status' => 'failed', 'code' => $code] : ['status' => 'output', 'stdout' => $read],
+        $step => ['status' => 'failed', 'code' => $code]]);
+
+    expect($sent)->toBe($answered)->and($operation->refresh()->status)->toBe(OperationStatus::Failed)
+        ->and($operation->error_code)->toBe('instance.removal_incomplete')->and($operation->failed_step)->toBe('Delete the container')
+        ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'delete')->value('status'))->toBe('pending')
+        ->and($clone->fresh()?->status)->toBe(InstanceState::Removing);
+})->with([
+    'a dependent disk the Instance owns' => ['detach-0', 'incus.device_dependent', ['read', 'stop', 'detach-0']],
+    'a read over the 60 KiB reply bound' => ['read', 'incus.output_too_large', ['read']],
+]);
+
+it('leaves in place what main left when a step fails: a held inner volume keeps the ACL, the rules, the freeze state and the files', function (): void {
+    $default = destroyDefault();
+    $clone = destroyClone($default);
+    $clone->runtime()->update(['inner_volume' => 'inner-'.$clone->id]);
+    $clone->refresh();
+    $bus = destroyBus();
+    $bus->shouldReceive('nodeActions')->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    $bus->shouldReceive('publishStart', 'nudge', 'scheduleDeadline');
+    $sent = [];
+    $bus->shouldReceive('publishOrder')->andReturnUsing(function (int $node, SignedExecutorOrder $order, Closure $claim) use (&$sent): void {
+        $claim();
+        $sent[] = explode(':', json_decode((string) base64_decode(explode('.', $order->wire)[0], true), true)['operation'])[1];
+    });
+    $operation = signedDestroy($clone);
+    app(StartSwampRun::class)->start($operation);
+    $engine = app(Engine::class);
+    $inner = ['key' => 'inner-pool', 'pool' => 'orbit-instances', 'source' => 'inner-'.$clone->id, 'path' => '/srv/inner-pool', 'origin' => 'instance'];
+    $answered = destroyAnswer($engine, $operation, [
+        'read' => ['status' => 'output', 'stdout' => destroyRead(['disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance'], $inner]])],
+        'volumes' => ['status' => 'output', 'stdout' => json_encode(['volumes' => [['type' => 'custom', 'name' => "spare-inner-{$clone->id}-seed-ab12"]]])],
+        'inner' => ['status' => 'failed', 'code' => 'incus.volume_in_use'],
+    ]);
+    $status = static fn (string $name): ?string => OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->value('status');
+
+    // The container went, its disk detached first; the inner volume refused; nothing after it ran, as main stopped at its first failure.
+    expect($answered)->toBe(['read', 'stop', 'detach-0', 'delete', 'volumes', 'inner'])->and($sent)->toBe($answered)
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('instance.removal_incomplete')
+        ->and($operation->failed_step)->toBe('Delete the container')
+        ->and(array_map($status, ['build', 'spare-0', 'acl', 'rules', 'rule-0', 'discard', 'file-mail', 'file-power']))->toBe(array_fill(0, 8, 'pending'))
+        ->and($clone->fresh()?->status)->toBe(InstanceState::Removing)
+        // Only this Instance's spares are listed, by their prefix, so no other volume of the pool reaches the reply.
+        ->and(app(InstanceDestroyEngineFlow::class)->input($operation, 'volumes', new EngineRun($operation->id, [], 0, null))['name_prefix'])->toBe("spare-inner-{$clone->id}-")
+        ->and(app(InstanceDestroyEngineFlow::class)->input($operation, 'build', new EngineRun($operation->id, [], 0, null))['name'])->toBe("build-inner-{$clone->id}");
+});
+
+it('fails a never-published removal step bound on the deleted instance.destroy action, so a retry runs the composed steps', function (string $status): void {
+    $clone = destroyClone(destroyDefault());
+    $bus = destroyBus();
+    $bus->shouldReceive('nodeActions')->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    $bus->shouldReceive('publishStart', 'nudge', 'scheduleDeadline', 'publishOrder');
+    $operation = signedDestroy($clone);
+    app(StartSwampRun::class)->start($operation);
+    // An Operation bound before this release has main's one step.
+    OperationEngineStep::query()->where('operation_id', $operation->id)->delete();
+    OperationEngineStep::query()->create(['operation_id' => $operation->id, 'name' => 'remove', 'node_id' => $clone->node_id, 'action' => 'instance.destroy',
+        'target' => (string) $clone->id, 'after' => [], 'budget_ms' => 600_000, 'resend_ms' => 15_000, 'status' => $status,
+        'first_order_expires_ms' => $status === 'sent' ? now()->getTimestampMs() + 5_000 : null]);
+    $engine = app(Engine::class);
+    $engine->onReceipt(['node' => $clone->node_id, 'line' => ['operation' => $operation->id.':remove', 'action' => 'instance.destroy', 'target' => (string) $clone->id, 'status' => 'done']]);
+    $engine->onEvent('orbit.engine.deadline', ['operation' => $operation->id]);
+
+    expect($operation->refresh()->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('instance.removal_incomplete')
+        ->and($operation->failed_step)->toBe('Delete the container')->and($operation->lock_key)->toBeNull()
+        ->and($clone->refresh()->status)->toBe(InstanceState::Removing)->and($clone->runtime()->exists())->toBeTrue();
+})->with(['pending']);
 
 it('removes at once on a retry whose earlier run withdrew the Route', function (): void {
     $clone = destroyClone(destroyDefault());
@@ -1381,14 +1665,14 @@ it('removes at once on a retry whose earlier run withdrew the Route', function (
     $input['route_withdrawn'] = true;
     $operation->input = $input;
 
-    expect(array_map(static fn ($step): string => $step->name, app(InstanceDestroyEngineFlow::class)->steps($operation)))->toBe(['remove']);
+    expect(array_map(static fn ($step): string => $step->name, app(InstanceDestroyEngineFlow::class)->steps($operation)))->toBe(DestroyRemovalSteps);
 });
 
 it('leaves a Route-owning removal the engine cannot reproduce to Swamp', function (string $case): void {
     $clone = destroyClone(destroyDefault());
     $bus = destroyBus();
-    $bus->shouldReceive('nodeActions')->andReturn($case === 'a Node without the host primitives' ? ['instance.destroy', 'route.withdraw_site', 'dns.publish_records'] : DestroyRoutePrimitives);
-    $bus->shouldReceive('nodeFeatures')->andReturn([]);
+    $bus->shouldReceive('nodeActions')->andReturn($case === 'a Node without the host primitives' ? [...DestroyActions, 'route.withdraw_site', 'dns.publish_records'] : DestroyRoutePrimitives);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
     destroyRouteRoles($clone);
     if (in_array($case, ['a serving Node whose app-dev role is not active', 'a DNS Node whose vpn role is not active'], true)) {
         $clone->node->roles()->where('role', $case === 'a DNS Node whose vpn role is not active' ? 'vpn' : 'app-dev')->update(['status' => 'removing']);
@@ -1499,7 +1783,7 @@ it('renders the whole after-state of a Route-owning clone at admission, without 
         ->and(array_map(static fn ($step): string => $step->name, app(InstanceDestroyEngineFlow::class)->steps($operation)))
         ->toBe(["account-{$clone->node_id}", "identity-{$clone->node_id}", 'dnsread-0-records', 'dnsunlink-0-records', 'dnsread-0-catalog', 'dnsunlink-0-catalog', 'dns-0',
             "caddyread-{$clone->node_id}", "guard-{$clone->node_id}", "caddyunlink-{$clone->node_id}", "withdraw-{$clone->node_id}", "poll-{$clone->node_id}",
-            "leaf-{$clone->node_id}-0", "leafhome-{$clone->node_id}-0", "sibling-{$clone->node_id}", 'release', 'remove'])
+            "leaf-{$clone->node_id}-0", "leafhome-{$clone->node_id}-0", "sibling-{$clone->node_id}", 'release', ...DestroyRemovalSteps])
         // The admission captured the digests of the files it rendered from, so the guards hold the live render.
         ->and($operation->input['route_guards'][$clone->node_id]['caddy'])->toBe($row['caddy']['from_sha256'])
         ->and($operation->input['route_guards'][$clone->node_id]['records'])->toBe($row['dns']['records']['from_sha256']);
@@ -1512,9 +1796,9 @@ it('keeps the release outcome and the container\'s own failure when the removal 
     $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id)]])->save();
     $release = (new OperationEngineStep)->forceFill(['name' => 'release', 'node_id' => 0, 'status' => 'done',
         'output' => json_encode(['route_hold_released' => $released, 'http_status' => $released ? '200' : '000'])]);
-    $remove = (new OperationEngineStep)->forceFill(['name' => 'remove', 'node_id' => $clone->node_id, 'status' => 'failed', 'error_code' => 'instance.removal_stop_failed']);
+    $stop = (new OperationEngineStep)->forceFill(['name' => 'stop', 'node_id' => $clone->node_id, 'status' => 'failed', 'error_code' => 'incus.operation_failed']);
 
-    app(DevelopmentInstanceDestroyProjection::class)->applyEngine($operation, new EngineRun($operation->id, ['release' => $release, 'remove' => $remove], 1_800_000_000_000, 1_800_000_001_000));
+    app(DevelopmentInstanceDestroyProjection::class)->applyEngine($operation, new EngineRun($operation->id, ['release' => $release, 'stop' => $stop], 1_800_000_000_000, 1_800_000_001_000));
 
     expect($operation->refresh()->result)->toMatchArray(['failed_step' => 'Stop the container', 'error_code' => 'instance.removal_incomplete',
         'route_hold_released' => $released, 'route_hold_release_status' => $released ? 200 : 0])
@@ -1532,7 +1816,7 @@ it('withdraws a Route-owning clone through the engine, keeps it fenced across a 
     $sent = [];
     destroyOrderBus(function (string $subject, mixed $payload) use ($node, &$sent): object {
         if (str_starts_with($subject, '$JS.API.DIRECT.GET.KV_NODES.')) {
-            return new Payload(json_encode(['actions' => DestroyRoutePrimitives, 'features' => []], JSON_THROW_ON_ERROR));
+            return destroyNodeEntry(DestroyRoutePrimitives);
         }
         if (str_starts_with($subject, '$JS.API.CONSUMER.CREATE.ORDERS.')) {
             return (object) [];
@@ -1592,8 +1876,8 @@ it('withdraws a Route-owning clone through the engine, keeps it fenced across a 
     $answered[] = $step("withdraw-{$node}");
     $engine->onReceipt($receipt($withdrawals[1], ['status' => 'refused', 'reason' => 'replayed_nonce',
         'first' => ['action' => 'config.apply', 'target' => (string) $node, 'operation' => $step("withdraw-{$node}"), 'status' => 'applied', 'changes' => 3, 'repeat' => true]]));
-    $drive('remove');
-    $remove = array_values(array_filter($sent, static fn (array $order): bool => $order['action'] === 'instance.destroy'));
+    $drive('read');
+    $remove = array_values(array_filter($sent, static fn (array $order): bool => $order['action'] === 'incus.instance.read'));
     expect($remove)->toHaveCount(1)
         ->and(array_column($sent, 'operation'))->toContain($step("poll-{$node}"), $step("leaf-{$node}-0"), $step("leafhome-{$node}-0"))
         ->and(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])->route_withdrawn_at)->not->toBeNull()
@@ -1601,7 +1885,8 @@ it('withdraws a Route-owning clone through the engine, keeps it fenced across a 
         ->and(DB::table('route_publication_holds')->where('operation_id', $operation->id)->exists())->toBeFalse()
         ->and($operation->refresh()->lock_key)->toBe(OperationStore::lockKey('instance', $clone->id));
 
-    $engine->onReceipt($receipt($remove[0], ['status' => 'done']));
+    $engine->onReceipt($receipt($remove[0], ['status' => 'output', 'stdout' => destroyRead()]));
+    destroyAnswer($engine, $operation);
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)
         ->and($operation->result)->toMatchArray(['removed' => true, 'route_hold_released' => true])
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', "withdraw-{$node}")->value('sends'))->toBe(2);

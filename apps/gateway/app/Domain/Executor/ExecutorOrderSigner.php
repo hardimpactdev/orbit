@@ -52,7 +52,6 @@ final readonly class ExecutorOrderSigner
         'instance.clone',
         'instance.club_key',
         'instance.copy_volume',
-        'instance.destroy',
         'instance.fetch_branch',
         'instance.fleet_ready',
         'instance.names',

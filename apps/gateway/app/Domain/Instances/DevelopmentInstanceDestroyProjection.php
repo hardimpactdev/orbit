@@ -136,7 +136,7 @@ final readonly class DevelopmentInstanceDestroyProjection implements DirectOpera
         $release = self::holdRelease($run->output('release'));
         $label = match (true) {
             $withdrawal => 'Withdraw the Route',
-            $failure === 'instance.removal_stop_failed' => 'Stop the container',
+            InstanceDestroyEngineFlow::failedStopping($run) => 'Stop the container',
             default => 'Delete the container',
         };
         $code = match (true) {

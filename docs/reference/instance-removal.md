@@ -63,7 +63,7 @@ A database held open by an external client fails with `database.in_use`, `databa
 
 Run budgets are 60 seconds (host) or 600 seconds (container), plus up to 540 seconds for teardown, 330 seconds per withdrawn Route, and 180 seconds for databases.
 
-A failed or cancelled removal keeps its intent and `removing` status. Start a fresh `instance:destroy` with a new idempotency key to converge; retries skip an already-completed Route withdrawal and treat already-deleted parts as done. Failed container steps record up to 4 KiB of redacted stderr in `error.detail`.
+A failed or cancelled removal keeps its intent and `removing` status. Start a fresh `instance:destroy` with a new idempotency key to converge; retries skip an already-completed Route withdrawal and treat already-deleted parts as done. Failed container steps on Swamp record up to 4 KiB of redacted stderr in `error.detail`. On the engine, the container's removal composes catalogue primitives, which keep their detail in the Node's log, so `error.detail` usually holds a fixed sentence ([Gateway engine](/reference/gateway-engine#instancedestroy)).
 
 If Incus refuses to delete a container or inner volume whose underlying ZFS dataset is already missing, Orbit creates an empty placeholder dataset matching the recorded pool and name so Incus can delete the record (never running `zfs destroy`). If another dataset already occupies that name, Orbit refuses with `instance.removal_dataset_taken` for manual inspection.
 
