@@ -19,6 +19,9 @@ final readonly class ProofVerifyProjection implements DirectOperationProjection
     /** The code of a run whose cases all passed but whose workflow failed after them. */
     public const string RestoreFailed = 'proof.restore_failed';
 
+    /** Cases ran, but the report does not name one recognized executor for every batch (ProofVerdictLines::executor). */
+    public const string ExecutorUnknown = 'proof.executor_unknown';
+
     /** The inputs of the workflow: the intent as admitted. */
     public function input(Operation $operation): array
     {
@@ -37,22 +40,28 @@ final readonly class ProofVerifyProjection implements DirectOperationProjection
             $input = ValidatedData::object($operation->input);
             $status = ValidatedData::string($data['status']);
 
-            $steps = $native['steps'] ?? null;
-            $report = is_array($steps) && is_array($steps['report'] ?? null) && is_string($steps['report']['stdout'] ?? null) ? $steps['report']['stdout'] : '';
+            // The full stdout of the `report` step, as the kind captures it: a step's stdout in the native summary is cut at
+            // NativeRunResult::MaximumStdoutBytes, and verdicts or an executor line past that cut would be lost.
+            $report = is_string($native['report'] ?? null) ? $native['report'] : '';
             $verdicts = ProofVerdicts::rows(ValidatedData::string($input['command']), ValidatedData::string($input['file']), $report);
+            $executor = ProofVerdictLines::executor($report);
             if (in_array($status, ['succeeded', 'failed'], true)) {
                 $allPassed = ProofVerdicts::passed($verdicts['cases']);
-                $passed = $status === 'succeeded' && $allPassed;
+                // Cases that ran on an absent, unknown or conflicting executor prove nothing about the branch's executor.
+                $known = ! $verdicts['ran'] || $executor['error'] === null;
+                $passed = $status === 'succeeded' && $allPassed && $known;
                 $data['status'] = $passed ? 'succeeded' : 'failed';
                 $data['error_code'] = $passed ? null : match (true) {
                     ! $verdicts['ran'] => ProofCommandProjection::RunFailed,
+                    $allPassed && ! $known => self::ExecutorUnknown,
                     $allPassed => self::RestoreFailed,
                     default => 'proof.cases_failed',
                 };
             }
 
             return app(DirectOperation::class)->project($operation, $data, ['command' => $input['command'], 'file' => $input['file'],
-                'outcome' => ($data['status'] ?? null) === 'succeeded' ? 'passed' : 'failed', 'cases' => $verdicts['cases'], 'batches' => ProofVerdictLines::batches($report)]);
+                'outcome' => ($data['status'] ?? null) === 'succeeded' ? 'passed' : 'failed', 'cases' => $verdicts['cases'], 'batches' => ProofVerdictLines::batches($report),
+                'executor' => $executor['executor'], 'executor_error' => $executor['error']]);
         });
     }
 }

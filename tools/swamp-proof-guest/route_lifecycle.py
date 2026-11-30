@@ -14,7 +14,6 @@ import traceback
 from pathlib import Path
 
 from clone_lifecycle import (
-    EXECUTOR,
     EXECUTOR_UNIT,
     GATEWAY_DB,
     POOL,
@@ -175,18 +174,13 @@ class RouteLane(CloneLane):
         self.dns = None
         self.gateway_executor = False
 
-    def install(self, staged):
-        gateway_paths = ('/etc/orbit/executor', '/var/lib/orbit/executor', EXECUTOR, '/etc/systemd/system/' + EXECUTOR_UNIT)
-        self.guest('gateway', 'sh', '-eu', '-c', 'if getent passwd orbit-executor-relay >/dev/null; then exit 1; fi; for path; do test ! -e "$path"; done',
-                   'sh', *gateway_paths)
-        # Uninstall deletes the guard table: it must be the proof's own.
-        self.guest('gateway', 'sh', '-c', 'if nft list table inet orbit_bus_guard >/dev/null 2>&1; then exit 1; fi')
-        super().install(staged)
+    def install(self):
+        super().install()
+        # The batch setup installed the delivery's executor on the Gateway's Node too (its `gateway` role enables `proof`): the VPN Node's
+        # executor is that one, configured here and put back at the cleanup.
+        self.take_executor('gateway')
         settings = self.helper('configuration')
         self.gateway_executor = True
-        self.guest('gateway', 'useradd', '--system', '--home-dir=/nonexistent', '--shell=/usr/sbin/nologin', 'orbit-executor-relay')
-        self.push('gateway', staged, EXECUTOR)
-        self.guest('gateway', 'install', '-d', '/etc/orbit/executor')
         self.put('gateway', '/etc/systemd/system/' + EXECUTOR_UNIT, settings['executor_unit'])
         for name, content in {'gateway.pub': settings['executor_keys'], 'node': f'{VPN_NODE}\n', 'nats.json': settings['executor_bus'],
                               'bus-guard.nft': settings['executor_guard_gateway'], 'restore-threads': '32\n'}.items():
@@ -227,14 +221,7 @@ class RouteLane(CloneLane):
             raise
 
     def uninstall(self):
-        if self.gateway_executor:
-            self.guest('gateway', 'sh', '-c', '''
-                systemctl stop orbit-executor.service 2>/dev/null || :
-                nft delete table inet orbit_bus_guard 2>/dev/null || :
-                rm -rf /etc/orbit/executor /var/lib/orbit/executor /usr/local/libexec/orbit-executor /etc/systemd/system/orbit-executor.service
-                userdel orbit-executor-relay 2>/dev/null || :
-                systemctl daemon-reload
-            ''')
+        # CloneLane.uninstall gives back every Node this fixture took, the Gateway's among them.
         super().uninstall()
 
     def domain(self, name):

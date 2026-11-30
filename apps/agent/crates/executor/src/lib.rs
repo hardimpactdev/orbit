@@ -98,8 +98,10 @@ impl Run for Families {
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
             Action::IncusInstanceRead => incus_read(order, orbit_executor_incus::instance_read),
+            Action::IncusPoolRead => incus_read(order, orbit_executor_incus::pool_read),
             Action::IncusVolumeEnsure => incus(order, orbit_executor_incus::volume_ensure),
             Action::IncusVolumeList => incus_read(order, orbit_executor_incus::volume_list),
+            Action::IncusVolumeRead => incus_read(order, orbit_executor_incus::volume_read),
             Action::InstanceCheckout => instance(order, orbit_executor_instance::checkout, output),
             Action::InstanceClone => instance(order, orbit_executor_instance::clone, output),
             Action::InstanceClubKey => instance(order, orbit_executor_instance::club_key, output),
@@ -533,7 +535,7 @@ fn docker_failed(order: &VerifiedOrder, failure: &orbit_executor_docker::Failure
     Outcome::failed(failure.code)
 }
 
-/// A read of the incus family, `incus.instance.read` or `incus.volume.list`: what it read as JSON in the receipt's output,
+/// A read of the incus family, `incus.instance.read`, `incus.pool.read`, `incus.volume.list` or `incus.volume.read`: what it read as JSON in the receipt's output,
 /// only when it fits one reply. It changes nothing.
 fn incus_read<T: serde::Serialize>(order: &VerifiedOrder, read: fn(&serde_json::Value) -> Result<T, orbit_executor_incus::Failure>) -> Outcome {
     read(order.input()).map_or_else(
