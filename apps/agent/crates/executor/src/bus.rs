@@ -829,6 +829,8 @@ mod tests {
             "incus.instance.read_expanded",
             "incus.instance.stop_frozen",
             "incus.volume.absent_snapshots",
+            "incus.instance.read_ready",
+            "incus.socket_root",
         ]);
     }
 

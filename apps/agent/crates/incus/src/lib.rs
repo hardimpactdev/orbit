@@ -10,7 +10,8 @@
 //! - [`volume_list`] (`incus.volume.list`): the type and name of each storage volume of one pool in one project, read only.
 //!
 //! The Gateway sends every project, instance, snapshot and profile name. The socket is the Incus default unless the input
-//! names another one.
+//! names another one. `incus.instance.ensure` and `incus.instance.read` also take `socket_root`: the socket is then resolved
+//! inside that folder, so no link under it reaches a socket outside it.
 
 mod acl;
 mod api;
@@ -144,5 +145,10 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (9, "incus.instance.ensure", &["incus.instance.stop_frozen"]),
         // `incus.volume.ensure` takes `with_snapshots` on `absent`: the delete takes the volume's snapshots and backups with it.
         (9, "incus.volume.ensure", &["incus.volume.absent_snapshots"]),
+        // `incus.instance.read` takes `ready: true`: it waits for `GET /internal/ready` before it reads.
+        (9, "incus.instance.read", &["incus.instance.read_ready"]),
+        // `incus.instance.read` and `incus.instance.ensure` take `socket_root`: the socket resolved inside that folder. One family
+        // enables both actions, so the feature is registered once.
+        (9, "incus.instance.read", &["incus.socket_root"]),
     ]
 }

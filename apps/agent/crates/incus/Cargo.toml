@@ -7,6 +7,7 @@ description = "Incus primitives of the Orbit executor through the Incus REST API
 
 [dependencies]
 regex = "1"
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

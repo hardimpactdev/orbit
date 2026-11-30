@@ -2,10 +2,13 @@
 //! chunked and ends when Incus closes the connection.
 
 use std::io::{Read as _, Write as _};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{Mode, OFlags, ResolveFlags};
 use serde_json::Value;
 
 use crate::Failure;
@@ -16,11 +19,15 @@ pub(crate) const API_FAILED: &str = "incus.api_failed";
 pub(crate) const TIMEOUT: &str = "incus.operation_timeout";
 /// The largest answer read from Incus.
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
+/// How often the ready wait asks again, as `incus admin waitready` does.
+const READY_POLL: Duration = Duration::from_millis(500);
 
 /// The Incus server behind one unix socket, reached within one deadline.
 #[derive(Debug, Clone)]
 pub struct NodeSystem {
     socket: PathBuf,
+    /// The folder, opened `O_PATH`, under which `socket` is resolved at each connect, or `None` for a Node path.
+    root: Option<Arc<OwnedFd>>,
     deadline: Instant,
 }
 
@@ -40,8 +47,55 @@ impl NodeSystem {
     pub fn new(socket: impl Into<PathBuf>, deadline: Instant) -> Self {
         Self {
             socket: socket.into(),
+            root: None,
             deadline,
         }
+    }
+
+    /// The same server, its socket resolved inside `root` at each connect: `root` is opened once as an `O_PATH` folder, here.
+    pub(crate) fn in_root(mut self, root: &str) -> Result<Self, Failure> {
+        let folder = rustix::fs::open(
+            root,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| Failure::new(API_FAILED, format!("socket_root {root}: {error}")))?;
+        self.root = Some(Arc::new(folder));
+        Ok(self)
+    }
+
+    /// Waits until Incus answers `GET /internal/ready` with HTTP 200, as `incus admin waitready` does: the answer is read to its end, and its body is not parsed.
+    /// The connect and the request are tried again every 500 ms, whatever failed, until the deadline.
+    pub(crate) fn wait_ready(&self) -> Result<(), Failure> {
+        loop {
+            if self
+                .exchange("GET", "/internal/ready", None, None)
+                .is_ok_and(|raw| status(&raw) == Some(200))
+            {
+                return Ok(());
+            }
+            let left = self.remaining().ok_or_else(|| {
+                Failure::new(TIMEOUT, "GET /internal/ready: not ready at the deadline")
+            })?;
+            std::thread::sleep(left.min(READY_POLL));
+        }
+    }
+
+    /// No test reaches a real Incus: a test names a socket it owns, or a root it made. A connect to the default socket outside a
+    /// root panics before it opens anything.
+    #[cfg(test)]
+    fn never_the_default_socket(&self) {
+        assert!(
+            self.root.is_some() || self.socket != Path::new(crate::DEFAULT_SOCKET),
+            "a test reached the default socket {}",
+            self.socket.display()
+        );
+    }
+
+    /// The socket path the server is reached at, as the order selected it.
+    #[cfg(test)]
+    pub(crate) fn socket(&self) -> &Path {
+        &self.socket
     }
 
     fn remaining(&self) -> Option<Duration> {
@@ -63,6 +117,18 @@ impl NodeSystem {
 
     /// Sends one request, with `If-Match` when an `ETag` is given, and answers Incus's envelope and the answer's `ETag`.
     pub(crate) fn send(&self, method: &str, path: &str, body: Option<&Value>, if_match: Option<&str>) -> Result<(Answer, Option<String>), Failure> {
+        let raw = self.exchange(method, path, body, if_match)?;
+        parse(&raw).map_err(|detail| Failure::new(API_FAILED, format!("{method} {path}: {detail}")))
+    }
+
+    /// Sends one request and answers the raw HTTP answer, within the deadline.
+    fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        if_match: Option<&str>,
+    ) -> Result<Vec<u8>, Failure> {
         let late = || Failure::new(TIMEOUT, format!("{method} {path}: past the deadline"));
         let io = |error: std::io::Error| {
             let code = if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) { TIMEOUT } else { API_FAILED };
@@ -102,20 +168,50 @@ impl NodeSystem {
         if self.remaining().is_none() {
             return Err(late());
         }
-        parse(&raw).map_err(|detail| Failure::new(API_FAILED, format!("{method} {path}: {detail}")))
+        Ok(raw)
     }
 
     /// Connects within the time left. A unix connect blocks while the server's backlog is full, so it runs on its own thread,
     /// which ends with the connect.
     fn connect(&self) -> std::io::Result<UnixStream> {
+        #[cfg(test)]
+        self.never_the_default_socket();
         let left = self.remaining().ok_or(std::io::ErrorKind::TimedOut)?;
         let (sender, receiver) = std::sync::mpsc::channel();
         let socket = self.socket.clone();
+        let root = self.root.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(UnixStream::connect(socket));
+            let _ = sender.send(match root {
+                None => UnixStream::connect(socket),
+                Some(root) => connect_in_root(&root, &socket),
+            });
         });
         receiver.recv_timeout(left).map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
     }
+}
+
+/// Resolves `socket` inside `root` with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, so every link, absolute or with
+/// `..`, stays under `root`, and a `/proc` magic link fails. It connects through `/proc/self/fd/<fd>` of what it resolved.
+fn connect_in_root(root: &OwnedFd, socket: &Path) -> std::io::Result<UnixStream> {
+    let resolved = rustix::fs::openat2(
+        root,
+        socket,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    )?;
+    UnixStream::connect(format!("/proc/self/fd/{}", resolved.as_raw_fd()))
+}
+
+/// The status code of one HTTP answer's status line, such as 200 in `HTTP/1.0 200 OK`.
+fn status(raw: &[u8]) -> Option<u16> {
+    let line = raw.split(|byte| *byte == b'\n').next()?;
+    let line = std::str::from_utf8(line).ok()?;
+    let mut parts = line.trim_end_matches('\r').split(' ');
+    parts
+        .next()
+        .filter(|version| version.starts_with("HTTP/"))?;
+    parts.next()?.parse().ok()
 }
 
 /// Parses one HTTP answer that holds an Incus envelope, and its `ETag`.
