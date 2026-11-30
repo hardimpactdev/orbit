@@ -658,7 +658,7 @@ it('answers stopped and asleep without reading Git, and not_a_repository for a f
     expect($main['reason'])->toBe('not_a_repository')->and($composed)->toBe($main);
 });
 
-it('composes only on a Node that reports every catalogue read and feature, else sends instance.work_read, decided on each read', function (): void {
+it('composes only on a Node that reports every catalogue read and feature and not instance.work_read, else sends instance.work_read, decided on each read', function (): void {
     composedRecord($this->clone);
     // `at_safe_directory`: without it the copy's Git, run as `agent`, refuses the work tree `orbit` owns (`not_a_repository`).
     // `at_overridden_keys`: without it the git family refuses a work tree whose configuration sets `core.hooksPath` (Vite+'s hooks).
@@ -675,8 +675,12 @@ it('composes only on a Node that reports every catalogue read and feature, else 
         app(ContainerWorkspaceRead::class)->read($this->clone);
         expect(array_column($executor->orders, 'action'))->toBe([ContainerWorkspaceRead::ReadAction]);
     }
-    // The next read on the same copy, once the Node reports the composition, sends catalogue reads only.
+    // Temporary fallback: a Node that reports the composition and the predating read still gets the predating read.
     $executor = composedExecutor($all);
+    app(ContainerWorkspaceRead::class)->read($this->clone);
+    expect(array_column($executor->orders, 'action'))->toBe([ContainerWorkspaceRead::ReadAction]);
+    // The next read on the same copy, once the Node reports the composition without the predating read, sends catalogue reads only.
+    $executor = composedExecutor();
     expect(app(ContainerWorkspaceRead::class)->read($this->clone)['state'])->toBe('clean')
         ->and(array_column($executor->orders, 'action'))->not->toContain(ContainerWorkspaceRead::ReadAction)->toBe(['git.worktree.read']);
 });
