@@ -1012,6 +1012,11 @@ def main():
                             changes.append("incus")
                 for item in boot:
                     if "link" in item:
+                        # A link the seed holds with this target stays as it is: only a missing or different one is written.
+                        held = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
+                                    + "&path=" + urllib.parse.quote(item["link"])], check=False)
+                        if held.returncode == 0 and held.stdout.rstrip("\n") == item["target"]:
+                            continue
                         change(project + ["file", "create", "--type=symlink", "--force", name + item["link"], item["target"]])
                         continue
                     if "entry" in item:

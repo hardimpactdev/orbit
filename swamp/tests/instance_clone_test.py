@@ -424,6 +424,10 @@ class CloneTest(unittest.TestCase):
                     held = held if isinstance(held, dict) else {"content": held}
                     headers = {"type": "file", "uid": "0", "gid": "0", "mode": "0644", **held}
                     return subprocess.CompletedProcess(argv, 0, held["content"], "200 {type} {uid} {gid} {mode}".format(**headers))
+                if argv[:3] == ["incus", "query", "--raw"] and "/files?" in argv[3]:
+                    # A link the copy holds, as the seed left it (`fixture_links`): the files API answers its target.
+                    target = container.get("fixture_links", {}).get(urllib.parse.unquote(argv[3].split("&path=", 1)[1]))
+                    return subprocess.CompletedProcess(argv, 0 if target else 1, target or "", "" if target else "Error: Not Found")
                 if argv[0] == "curl" and "--retry" in argv:
                     # The wait for Incus or the seed: curl's exit only, which the copy does not read. `fixture_wait_stalls`: curl
                     # outlives its bound. A wait for the API brings a restarted Incus back, unless it stays down past the bound.
@@ -1165,6 +1169,15 @@ class CloneTest(unittest.TestCase):
         ])
         start = calls.index(["incus", "--project", "orbit-instances", "start", "instance-7"])
         self.assertTrue(all(calls.index(call) < start for call in pushes + [c for c in calls if c[3:5] == ["file", "create"]]))
+
+    def test_a_trust_link_the_seed_holds_with_its_target_is_not_written_again(self):
+        pem, digest = self.certificate("Orbit Test Root")
+        held = {"/etc/ssl/certs/orbit-managed-root-ca.pem": "/usr/local/share/ca-certificates/orbit-managed-root-ca.crt",
+                f"/etc/ssl/certs/{digest}.0": "/etc/ssl/certs/other.pem"}
+        calls, _, error = self.clone_trusting(pem, {"boot_files": [self.TRUST]}, overrides={"fixture_links": held})
+        self.assertEqual(error, "")
+        # The correct link stays; only the one with another target is written.
+        self.assertEqual([call[-2] for call in calls if call[3:5] == ["file", "create"]], [f"instance-7/etc/ssl/certs/{digest}.0"])
 
     def test_an_intent_cannot_smuggle_a_delete_through_a_plain_boot_file(self):
         calls, _, error = self.clone_with({"boot_files": [{"path": "/etc/x", "content": "x", "uid": 0, "gid": 0, "mode": "0644",
