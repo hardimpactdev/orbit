@@ -6,9 +6,10 @@ cases = [
   "test_an_nss_entry_is_appended_once_and_the_manifest_keeps_the_stores_lines",
   "test_a_clone_keeps_the_operator_tunnels_boot_unit_and_loses_the_defaults_other_orbit_units",
   "test_the_bundle_records_each_certificate_by_the_digest_of_its_body",
+  "test_the_manifest_records_the_mail_sockets_wants_links",
 ]
 file = "swamp/tests/instance_seed_files_test.py"
-cost = 6
+cost = 7
 # The default's clone files and its seed's manifest.
 inputs = [
   "swamp/ansible/instance_seed_files.py",
@@ -20,3 +21,4 @@ inputs = [
 "test_the_bundle_records_each_certificate_by_the_digest_of_its_body" = 1
 "test_the_manifest_records_the_services_digest_the_default_holds" = 1
 "test_a_seed_of_an_older_image_gets_the_github_token_units_in_the_folder_it_lacks" = 1
+"test_the_manifest_records_the_mail_sockets_wants_links" = 1
