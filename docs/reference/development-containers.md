@@ -165,11 +165,19 @@ Clone preparation installs the Orbit root CA from `/etc/orbit/agent/ca.pem` into
 
 The container default holds the folder and the four links of Claude Code and Codex (`~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to its `AGENTS.md`, `~/.claude/skills` and `~/.agents/skills` to its `.skills`). Its seed phase places them before the snapshot, and the [seed manifest](#the-seed-manifest) records them. A clone inherits them from the seed: its create carries no folder content and no instruction link, and its prepare writes, rewrites or links no instruction file.
 
-`RefreshDefaultAgentInstructions` keeps the seed on the current Documents. A Document change or removal, an extension switch, a default's first seed and a sweep every 30 minutes queue it. It compares the digest of the folder and links that the Documents render now with `seed_agent_digest`, which the run that took the current seed snapshot records. A deployment, a first create and a seed refresh record it.
+A default's first create places the folder, its skills and the four links before its first seed, as every later seed run does.
 
-When they differ, it starts the seed refresh: `instance.php_index` with `seed_refresh` (`triggered_by` `agent-instructions`), at the seed's commit. That run places the clone files, stops the Processes, [retakes the seed](#a-retake-keeps-the-seed) and starts them again; it runs no fetch, checkout, clean or deploy step.
+A clone is admitted only from a seed that holds the instructions as they render now. The create reads them before its transaction, and admission compares their digest with `seed_agent_digest`. When they differ, the create waits with `instance.default_seed_in_flight` (409) and the refresh is queued at once. Instructions that break a limit admit the last good seed.
+
+`seed_agent_digest` is the digest that the promoted seed's own manifest holds: the seed placement reads the folder and the links into it from disk (`agent_digest` in the [seed manifest](#the-seed-manifest)). The play reads it right before the snapshot and reports it only when that snapshot becomes the seed. A run that promotes no seed records nothing, and a run that started before the current seed was taken never overwrites it.
+
+`RefreshDefaultAgentInstructions` keeps the seed on the current Documents. A Document change or removal, an extension switch, a default's first seed and a sweep every 30 minutes queue it. It compares the digest of the folder and links that the Documents render now with `seed_agent_digest`.
+
+When they differ, it starts the seed refresh: `instance.php_index` with `seed_refresh` (`triggered_by` `agent-instructions`), at the seed's commit. That run never builds the PHP index. It places the clone files, stops the Processes, [retakes the seed](#a-retake-keeps-the-seed) and starts them again; it runs no fetch, checkout, clean or deploy step.
 
 The job checks again a minute later and stops only when the digests are equal. A busy default, a failed refresh and a store that does not answer wait and try again, for up to six hours per pass. Instructions that break a limit keep the last good seed. A create admitted before this rule still names the four links; both clone paths skip any link into the agent folder.
+
+Every link writer keeps a correct link: the seed placement on the default and the Swamp clone compare the resolved target, so a relative and an absolute form of the same file are equal. They write only a missing or different link, and a failed inspection fails the run instead of counting as a missing link. The manifest records resolved targets.
 
 ### The machine name
 
