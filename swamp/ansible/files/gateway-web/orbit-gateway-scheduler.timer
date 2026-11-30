@@ -1,0 +1,13 @@
+[Unit]
+Description=Orbit Gateway scheduler
+
+[Timer]
+# Every minute on the minute. A paused or stopped timer catches up no missed minute.
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=orbit-gateway-scheduler.service
+
+[Install]
+WantedBy=timers.target

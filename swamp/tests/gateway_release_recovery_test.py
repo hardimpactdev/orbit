@@ -87,6 +87,16 @@ def stub(name, args):
             print('{"generations":[]}' if "gateway:release:cleanup" in command else (state / "receipt").read_text())
         else:
             return subprocess.call(command)
+    elif name == "pgrep":
+        # The schedule:work processes still running on this machine, one "pid command" line each, or none.
+        if not any("schedule:work" in arg for arg in args):
+            return 1
+        if (state / f"broken-pgrep-{machine}").exists():
+            return 2
+        found = sorted(state.glob(f"{machine}-schedule-work-process*"))
+        for process in found:
+            print(process.read_text().strip() or "4242 /usr/bin/php8.5 artisan schedule:work")
+        return 0 if found else 1
     elif name == "sync":
         event(f"sync quiet={(root / 'var/gateway-release-switch/quiet').exists()}")
     elif name == "orbit-gateway-environment":
@@ -125,7 +135,34 @@ def stub(name, args):
                 return 1
             print("ssh.service enabled enabled\norbit-gateway-web.service enabled enabled")
             return 0
-        if action == "list-units" and "--state=active,activating,deactivating" in args:
+        if action == "list-units" and "--all" in args:
+            # Every service unit the container has, running or not.
+            if (state / f"broken-unit-list-{machine}").exists():
+                return 1
+            prefix = f"{machine}-"
+            names = {path.name.removeprefix(prefix).removesuffix(".unit").removesuffix(".execstart")
+                     for path in state.glob(f"{prefix}*.service*")}
+            for unit_name in sorted(names):
+                if unit_name.endswith(".service"):
+                    print(f"{unit_name} loaded inactive dead")
+        elif action == "list-units" and "--state=active" in args:
+            # The running services that execute schedule:work: only those matter here.
+            prefix = f"{machine}-"
+            for service in sorted(state.glob(f"{prefix}*.service")):
+                command = state / f"{service.name}.execstart"
+                if "schedule-work" in service.name or (command.exists() and "schedule:work" in command.read_text()):
+                    print(f"{service.name.removeprefix(prefix)} loaded active running")
+        elif action == "show" and "ExecStart" in args:
+            command = state / f"{machine}-{unit}.execstart"
+            print(command.read_text() if command.exists() else
+                  "{ path=/usr/bin/php8.5 ; argv[]=/usr/bin/php8.5 artisan schedule:work ; }" if "schedule-work" in unit else "")
+        elif action == "show" and "User" in args:
+            user = state / f"{machine}-{unit}.user"
+            print(user.read_text().strip() if user.exists() else "orbit")
+        elif action == "show" and "WorkingDirectory" in args:
+            directory = state / f"{machine}-{unit}.wd"
+            print(directory.read_text().strip() if directory.exists() else root / "home/orbit/apps/gateway")
+        elif action == "list-units" and "--state=active,activating,deactivating" in args:
             prefix = f"{machine}-"
             for service in sorted(state.glob(f"{prefix}*horizon.service")):
                 print(f"{service.name.removeprefix(prefix)} loaded active running")
@@ -163,7 +200,12 @@ def stub(name, args):
         elif action == "cat":
             return 0 if active.exists() or (state / f"{machine}-{unit}.unit").exists() else 1
         elif action == "show" and "LoadState" in args:
-            print("loaded" if active.exists() or (state / f"{machine}-{unit}.unit").exists() else "not-found")
+            # A unit file systemd cannot use reports its own state: masked, bad-setting.
+            if (state / f"broken-loadstate-{machine}").exists():
+                return 1
+            override = state / f"{machine}-{unit}.loadstate"
+            print(override.read_text().strip() if override.exists() else
+                  "loaded" if active.exists() or (state / f"{machine}-{unit}.unit").exists() else "not-found")
         elif action == "show" and "NRestarts" in args:
             print("3" if (state / f"crashloop-{machine}").exists() else "0")
         elif action == "show" and "MainPID" in args:
@@ -187,6 +229,10 @@ def stub(name, args):
             event(f"start {machine} {unit}")
         elif action in ("stop", "disable") and (action == "stop" or "--now" in args):
             active.unlink(missing_ok=True)
+            command = state / f"{machine}-{unit}.execstart"
+            if "schedule-work" in unit or (command.exists() and "schedule:work" in command.read_text()):
+                # Its schedule:work process ends with the unit.
+                (state / f"{machine}-schedule-work-process").unlink(missing_ok=True)
             if action == "disable":
                 (state / f"{machine}-{unit}.enabled").unlink(missing_ok=True)
             event(f"stop {machine} {unit}")
@@ -243,6 +289,22 @@ def stub(name, args):
                 return 0
             elif command[0] == "/bin/sh" and any("NRestarts" in arg for arg in command) and (state / "broken-probe").exists():
                 return 1
+            elif command[0] == "runuser" and any(arg.endswith("orbit-gateway-scheduler-claim") for arg in command):
+                # The minute claim runs for real against the shared state of the fixture.
+                return subprocess.call(command, env=env)
+            elif command[0] == "pgrep":
+                if (state / f"broken-pgrep-{machine}").exists():
+                    return 2
+                return 0 if (state / f"{machine}-schedule-work-process").exists() else 1
+            elif command[0] == "timeout" and command[2] == "tail":
+                # Waiting for a schedule:run that is still going: one that ends within its minute ends here.
+                run = state / f"{machine}-orbit-gateway-scheduler.service"
+                event(f"wait run {machine} {command[3]}")
+                if (state / f"{machine}-orbit-gateway-scheduler.service.ends").exists():
+                    run.unlink(missing_ok=True)
+                    event(f"run ends {machine}")
+                    return 0
+                return 124
             elif command[0] in ("systemctl", "/bin/sh", "bash"):
                 return subprocess.call(command, env=env)
             if any(arg.endswith("/bin/gateway-horizon-ready") for arg in command):
@@ -381,7 +443,7 @@ class GatewayReleaseFixture(unittest.TestCase):
         self.env.pop("ORBIT_GATEWAY_RELEASE_LOCK_HELD", None)
         self.env.pop("ORBIT_RELEASE_BASE", None)
 
-        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install", "sync"):
+        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install", "sync", "pgrep"):
             self.make_stub(self.stubs / name)
         for name in ("orbit-gateway-site", "orbit-gateway-unit", "orbit-gateway-environment"):
             self.make_stub(self.libexec / name)
@@ -392,6 +454,8 @@ class GatewayReleaseFixture(unittest.TestCase):
         self.phase = self.libexec / "orbit-gateway-release-phase"
         self.install_phase()
         self.copy("swamp/scripts/gateway-release-drain.sh", self.checkout / "swamp/scripts/gateway-release-drain.sh")
+        claim = "swamp/ansible/files/gateway-web/orbit-gateway-scheduler-claim"
+        self.copy(claim, self.checkout / claim)
 
     def install_phase(self, revision=None):
         # Stub preparation work only after the installed phase has checked the
@@ -487,6 +551,8 @@ esac
         (self.state / f"{self.retained}-boot").write_text("true")
         for service in (HORIZON, "orbit-gateway-web.service"):
             (self.state / f"{self.retained}-{service}").touch()
+        # A release with the scheduler timer: its file, enabled only while it serves.
+        (self.state / f"{self.retained}-orbit-gateway-scheduler.timer.unit").touch()
 
     def switch(self, **kwargs):
         return self.run_script(self.phase, "switch", self.sha, OPERATION, self.old[:12], HORIZON, **kwargs)

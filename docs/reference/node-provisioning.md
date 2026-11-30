@@ -251,7 +251,7 @@ Preparing a fresh Gateway uses the local `gateway-bootstrap` workflow (`swamp/wo
 | Job | Work |
 | --- | --- |
 | `app` | Installs packages (PHP, Composer, Caddy, `jq`), writes `.env`, installs Composer dependencies, creates SQLite and `APP_KEY`, runs migrations, and runs `orbit:bootstrap` (`--operator-ip` registers an `operator` Node) |
-| `control` | Installs Swamp serve and three workers (`a`, `b`, `c`), mints local tokens, creates `orbit-control-inputs`, issues `swamp.orbit` and Gateway certificates, starts the WireGuard hub, configures dnsmasq and firewall rules, and starts Horizon and the scheduler |
+| `control` | Installs Swamp serve and three workers (`a`, `b`, `c`), mints local tokens, creates `orbit-control-inputs`, issues `swamp.orbit` and Gateway certificates, starts the WireGuard hub, configures dnsmasq and firewall rules, and starts Horizon and the host scheduler, `schedule:work` |
 
 Internal bootstrap commands `orbit:role-add`, `orbit:node-add`, `orbit:node-converge`, and `orbit:node-converge-digest --base` let a newly bootstrapped Gateway admit its own roles and converges locally.
 

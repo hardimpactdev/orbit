@@ -31,6 +31,8 @@
     "the drain rescue preserves main recovery after CI stop-list read fails": 7.660391336999994,
     "the drain rescue preserves main recovery after Gateway already stopped fails": 6.192465865000005,
     "the drain rescue preserves main recovery after Gateway Horizon already stopped fails": 6.752721378999995,
-    "the drain rescue preserves main recovery after Gateway timeout fails": 5.655710566000009
+    "the drain rescue preserves main recovery after Gateway timeout fails": 5.655710566000009,
+    "a moved Gateway's scheduler timer drains, starts again and is checked through Incus, never through the installed helper": 2.2,
+    "a failed drain whose Horizon also fails to resume still starts the serving container's scheduler again": 2.2
   }
 }

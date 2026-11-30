@@ -230,7 +230,13 @@ All commands return `cleanup_state` (`paused` or `running`), `cleanup_generation
 
 `/run/orbit/project-documents/` is mode `0700` with mode `0600` files owned by the Gateway user. Because `/run/orbit` lives on tmpfs, the `gateway` role installs `/etc/tmpfiles.d/orbit-gateway.conf` (`d /run/orbit 0755 orbit orbit -`) so systemd recreates it on boot before services start.
 
-Starting `schedule:work`, `queue:work`, `queue:listen`, or standalone `schedule:run` invalidates the cleanup permit and starts a fresh generation. Run recurring cleanup under supervised `schedule:work`, which holds an exclusive lock on `scheduler.session` and passes `ORBIT_DOCUMENT_SCHEDULER_SESSION` to its minute ticks so ticks preserve a valid permit without treating each tick as a restart. [Laravel Horizon](/reference/gateway-queue) does not touch the document cleanup permit.
+Starting a scheduler, `queue:work` or `queue:listen`, or a standalone `schedule:run`, invalidates the cleanup permit and starts a fresh generation. A scheduler's minute ticks keep a valid permit without counting as restarts.
+
+In a release container the scheduler is `orbit-gateway-scheduler.timer`. It starts one `schedule:run` a minute in `orbit-gateway-scheduler.service`, and each run in that unit records its start in `scheduler.timer-tick`. A run counts as a tick when the previous one started at most 180 seconds before, in the same container and boot. Any other run is the scheduler's start. The release's `Resume document cleanup` step waits up to 90 seconds for the generation that the first run starts, then reconciles and resumes.
+
+On a host Gateway, supervised `schedule:work` holds an exclusive lock on `scheduler.session` and passes `ORBIT_DOCUMENT_SCHEDULER_SESSION` to its minute ticks.
+
+A pause removes the permit and no tick writes one, so cleanup stays paused until a resume. [Laravel Horizon](/reference/gateway-queue) does not touch the document cleanup permit.
 
 ### Private reconciliation reports
 

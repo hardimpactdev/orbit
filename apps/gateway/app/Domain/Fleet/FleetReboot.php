@@ -163,7 +163,8 @@ final readonly class FleetReboot
         $engine = GatewayBus::enabled() && GatewayReleaseHost::inventory($node)?->engineInContainer === true;
 
         return [...($target === null ? [] : ['release' => $target['release'], ...($engine ? ['engine' => 'orbit-gateway-engine.service'] : [])]), 'horizon' => $unit('horizon', GatewayQueueRedis::configured() ? 'orbit-gateway-horizon.service' : ''),
-            'scheduler' => $unit('schedule-work', 'orbit-gateway-schedule.service')];
+            // The serving container's scheduler is its timer; a host Gateway runs schedule:work.
+            'scheduler' => $target === null ? $unit('schedule-work', 'orbit-gateway-schedule.service') : 'orbit-gateway-scheduler.timer'];
     }
 
     /** The Node whose Route serves the Swamp address (`swamp.orbit`), the Gateway's way to Swamp serve. */
