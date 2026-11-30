@@ -10,6 +10,7 @@ use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Instances\InstanceCreateEngineFlow;
 use App\Domain\Operations\OperationStatus;
+use App\Domain\Routes\CaddyfileGroups;
 use App\Domain\Tasks\TaskLifecycle;
 use App\Models\Node;
 use App\Models\Operation;
@@ -133,6 +134,30 @@ final class FailureStepDefinition implements EngineDefinition
             $operation->forceFill(['result' => ['runtime' => 'written']])->save();
         });
     }
+}
+
+/** One Gateway step that refuses, as route.destroy's guard refuses a live Caddyfile whose marker holds a credential. */
+final class RefusingGuardDefinition implements EngineDefinition
+{
+    public function steps(Operation $operation): array
+    {
+        return [new StepSpec('guard-3', 0, 'route.guard', 'gateway', budgetMs: 30_000)];
+    }
+
+    public function input(Operation $operation, string $step, EngineRun $run): array
+    {
+        throw new LogicException('no Node step');
+    }
+
+    public function local(Operation $operation, string $step, EngineRun $run): string
+    {
+        $header = "# Managed by Orbit: Node Caddy build\n{\n\tadmin localhost:2019\n}\n";
+        CaddyfileGroups::withdraw($header."\n# orbit: app-dev shop\nshop.orbit {\n}\n", $header, $header."\n# orbit: app-dev token=sk_live_SYNTHETIC0123456789\nshop.orbit {\n}\n", 3);
+
+        return 'withdrawn';
+    }
+
+    public function finish(Operation $operation, EngineRun $run): void {}
 }
 
 beforeEach(function (): void {
@@ -304,4 +329,16 @@ it('runs a projection\'s network read outside any transaction, so it holds no wr
 
     expect($levels)->toBe([$outside])
         ->and($this->operation->refresh()->status)->toBe(OperationStatus::Succeeded);
+});
+
+it('records a Gateway step\'s refusal with its code and its fixed detail, never a string it read (Codex round 1)', function (): void {
+    $this->app->instance(InstanceCreateEngineFlow::class, new RefusingGuardDefinition);
+    $operation = Operation::query()->forceCreate(['kind' => 'instance.create', 'status' => OperationStatus::Running, 'target_type' => 'instance',
+        'target_id' => 8, 'node_id' => $this->node->id, 'input' => []]);
+    $operation->forceFill(['state' => ['swamp_run_id' => 'engine-'.$operation->id]])->save();
+    app(Engine::class)->start($operation);
+    app(Engine::class)->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+
+    expect(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'guard-3')->firstOrFail()->only(['status', 'error_code', 'error_detail']))
+        ->toBe(['status' => 'failed', 'error_code' => 'owned_revision_conflict', 'error_detail' => 'The Caddyfile on Node 3 still serves a host of this Route outside the blocks it wrote.']);
 });

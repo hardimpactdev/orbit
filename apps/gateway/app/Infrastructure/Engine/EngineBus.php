@@ -184,6 +184,22 @@ final class EngineBus implements MachineBus, NodeReadBus
         return is_array($report) && is_array($report['actions'] ?? null) ? array_values(array_filter($report['actions'], is_string(...))) : [];
     }
 
+    public function features(int $node, float $deadline): ?array
+    {
+        try {
+            $body = $this->deadlineRequest("\$JS.API.DIRECT.GET.KV_NODES.\$KV.NODES.n{$node}", '', $deadline);
+        } catch (Throwable) {
+            return null;
+        }
+        // No report under five minutes old answers a `404` with no body; a lost reply is null.
+        $report = json_decode($body ?? '', true);
+        if (! is_array($report) || ! is_array($report['actions'] ?? null)) {
+            return null;
+        }
+
+        return is_array($report['features'] ?? null) ? array_values(array_filter($report['features'], is_string(...))) : [];
+    }
+
     public function content(int $node, string $content, float $deadline): ?array
     {
         $digest = hash('sha256', $content);

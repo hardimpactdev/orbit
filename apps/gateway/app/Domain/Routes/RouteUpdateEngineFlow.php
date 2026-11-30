@@ -293,7 +293,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
             // A refused recheck sent no order and changed no Route: the Operation ends with the refusal's code, and no Route
             // projection runs, so neither Route nor any field it stores is written from this attempt's stale plan.
             app(DirectOperation::class)->project($operation, [...$run->times(), 'status' => 'failed', 'error_code' => $failed->error_code,
-                'failure' => ['failed_step' => self::Labels['current'], 'stderr_recorded' => false]],
+                'failure' => RouteEngineFlow::failure(self::Labels['current'], $failed)],
                 ['error_code' => $failed->error_code, 'failed_step' => self::Labels['current']]);
 
             return;
@@ -303,7 +303,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
         }
         $data = match (true) {
             $failed !== null => ['status' => 'failed', 'error_code' => $failed->error_code,
-                'failure' => ['failed_step' => self::chartStep($failed->name, self::committed($operation, $run)), 'stderr_recorded' => false]],
+                'failure' => RouteEngineFlow::failure(self::chartStep($failed->name, self::committed($operation, $run)), $failed)],
             $run->succeeded() => ['status' => 'succeeded', 'error_code' => null],
             default => ['status' => 'cancelled', 'error_code' => 'operation.cancelled', 'result' => []],
         };
@@ -443,7 +443,7 @@ final readonly class RouteUpdateEngineFlow implements EngineAdmission, EngineDef
         try {
             $resumed === null ? self::assertPlanCurrent($operation) : self::assertLastingCurrent($resumed);
         } catch (ResourceOperationException $exception) {
-            throw new EngineStepRefusal($exception->errorCode, $exception->getMessage(), $exception);
+            throw new EngineStepRefusal($exception->errorCode, "The recheck before any write refused the update ({$exception->errorCode}).", $exception->getMessage(), $exception);
         }
 
         return 'current';

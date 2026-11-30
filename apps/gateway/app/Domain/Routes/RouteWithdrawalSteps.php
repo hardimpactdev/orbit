@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Domain\Routes;
 
+use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
@@ -57,8 +58,14 @@ final readonly class RouteWithdrawalSteps
 
     public const int AdminBudgetMs = 5_000;
 
+    /** The guard's budget, from its first send: a run of it again after a lost worker has only what is left. */
+    public const int GuardBudgetMs = 30_000;
+
     /** The part of the guard's 30 s budget its content read may take. */
     public const float ContentReadSeconds = 20.0;
+
+    /** The part of the guard's 30 s budget the wait for a readable executor report may take. */
+    public const float ReportReadSeconds = 8.0;
 
     /** The most scopes a shared pool may hold on the engine: each scope's group has two forms, so the guard renders 2^n files. */
     public const int PoolFormScopes = 8;
@@ -115,7 +122,7 @@ final readonly class RouteWithdrawalSteps
             foreach (array_keys($pools) as $index) {
                 $steps[] = new StepSpec($reads[] = "poolread-{$node}-{$index}", $node, 'file.read', (string) $node, $after, budgetMs: 60_000, resendMs: 10_000);
             }
-            $steps[] = new StepSpec("guard-{$node}", 0, 'route.guard', 'gateway', $reads, budgetMs: 30_000);
+            $steps[] = new StepSpec("guard-{$node}", 0, 'route.guard', 'gateway', $reads, budgetMs: self::GuardBudgetMs);
             $steps[] = new StepSpec("caddyunlink-{$node}", $node, 'file.ensure', (string) $node, ["guard-{$node}"], budgetMs: 60_000, resendMs: 10_000);
             $steps[] = new StepSpec("withdraw-{$node}", $node, 'config.apply', (string) $node, ["caddyunlink-{$node}"], budgetMs: 600_000, resendMs: 30_000);
             $steps[] = new StepSpec($last = "poll-{$node}", $node, 'http.probe', (string) $node, ["withdraw-{$node}"], budgetMs: 60_000, resendMs: 10_000);
@@ -290,9 +297,12 @@ final readonly class RouteWithdrawalSteps
             return 'a link in the Caddyfile\'s place, removed before the write';
         }
         $content = app(CaddyfileContentRead::class);
-        if ($read['kind'] === 'file' && $content->available($node)) {
+        // Each wait ends by the step's budget, counted from its first send, so a run of the step again gets no fresh one.
+        $step = $run->steps["guard-{$node}"] ?? null;
+        $end = hrtime(true) / 1e9 + (($step->first_sent_ms ?? Engine::nowMs()) + ($step->budget_ms ?? self::GuardBudgetMs) - Engine::nowMs()) / 1000;
+        if ($read['kind'] === 'file' && $content->available($node, min($end, hrtime(true) / 1e9 + self::ReportReadSeconds))) {
             // The bytes may be newer than the digest read: a writer that replaced the file since is read whole, as it is now.
-            $live = $content->read($node, hrtime(true) / 1e9 + self::ContentReadSeconds);
+            $live = $content->read($node, min($end, hrtime(true) / 1e9 + self::ContentReadSeconds));
             if ($live['kind'] !== 'file') {
                 throw new EngineStepRefusal('owned_revision_conflict', "The Caddyfile on Node {$node} changed outside this Route.");
             }
@@ -397,7 +407,7 @@ final readonly class RouteWithdrawalSteps
     {
         $read = self::read($run, self::readOf($step));
         if ($read['kind'] !== 'link') {
-            throw new EngineStepRefusal('owned_revision_conflict', "Step [{$step}] found a {$read['kind']} in the file's place.");
+            throw new EngineStepRefusal('owned_revision_conflict', "Step [{$step}] found no file or link in the file's place.", "Step [{$step}] found a {$read['kind']} in the file's place.");
         }
         $parts = explode('-', $step);
 
@@ -439,7 +449,7 @@ final readonly class RouteWithdrawalSteps
         foreach ($withdrawal->pools($node) as $index => $pool) {
             $read = $run === null ? ['kind' => 'absent', 'sha256' => null] : self::read($run, "poolread-{$node}-{$index}");
             if ($read['kind'] !== 'absent' && $read['kind'] !== 'file') {
-                throw new EngineStepRefusal('owned_revision_conflict', "A {$read['kind']} is in the place of {$pool['path']}.");
+                throw new EngineStepRefusal('owned_revision_conflict', "Pool {$index} on Node {$node} is neither a file nor absent.", "A {$read['kind']} is in the place of {$pool['path']}.");
             }
             if ($pool['from'] !== null) {
                 if ($read['kind'] === 'absent') {
@@ -452,7 +462,7 @@ final readonly class RouteWithdrawalSteps
                     }
                 }
                 if (! isset($known[(string) $read['sha256']])) {
-                    throw new EngineStepRefusal('owned_revision_conflict', "{$pool['path']} changed outside this Route.");
+                    throw new EngineStepRefusal('owned_revision_conflict', "Pool {$index} on Node {$node} changed outside this Route.", "{$pool['path']} changed outside this Route.");
                 }
             }
             $files[] = ['path' => $pool['path'], 'content' => ['blob' => ['content' => $render($pool['content'], (string) $identity['gid'])]],

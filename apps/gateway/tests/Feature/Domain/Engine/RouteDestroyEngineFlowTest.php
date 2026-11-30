@@ -8,6 +8,7 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\MachineBus;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Nodes\RoleName;
 use App\Domain\Routes\RouteDestroyEngineFlow;
@@ -17,6 +18,7 @@ use App\Models\Node;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Tests\Support\ReportedNodeReads;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -24,6 +26,8 @@ const DestroyBefore = "shop.orbit {\n}\nother.orbit {\n}\n";
 const DestroyAfter = "other.orbit {\n}\n";
 
 beforeEach(function (): void {
+    // The guard reads each Node's report as readable, with the features the test's bus reports.
+    app()->instance(NodeReadBus::class, new ReportedNodeReads);
     foreach ([1 => RoleName::Vpn, 3 => RoleName::AppDev] as $id => $role) {
         Node::withoutEvents(fn (): Node => Node::query()->forceCreate(['id' => $id, 'name' => "node-{$id}", 'status' => 'active', 'platform' => 'linux',
             'wireguard_ip' => "10.44.0.{$id}", 'public_ssh_host' => "10.44.0.{$id}", 'user' => 'orbit']))->roles()->create(['role' => $role, 'status' => 'active']);

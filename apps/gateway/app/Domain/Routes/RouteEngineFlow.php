@@ -19,6 +19,7 @@ use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Nodes\RoleName;
 use App\Models\Node;
 use App\Models\Operation;
+use App\Models\OperationEngineStep;
 use App\Models\Route;
 use App\Support\ValidatedData;
 use LogicException;
@@ -419,11 +420,23 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         }
         $data = match (true) {
             $failed !== null => ['status' => 'failed', 'error_code' => $failed->error_code,
-                'failure' => ['failed_step' => self::chartStep($failed->name), 'stderr_recorded' => false]],
+                'failure' => self::failure(self::chartStep($failed->name), $failed)],
             $run->succeeded() => ['status' => 'succeeded', 'error_code' => null],
             default => ['status' => 'cancelled', 'error_code' => 'operation.cancelled', 'result' => []],
         };
         $this->projection->apply($operation, [...$data, ...$run->times()]);
+    }
+
+    /**
+     * A failed run's `failure` at `$failedStep`: the failed step's recorded detail, such as a Gateway step's refusal message, is the
+     * Operation's public `error.detail`.
+     *
+     * @return array{failed_step: string, detail?: string, stderr_recorded: bool}
+     */
+    public static function failure(string $failedStep, OperationEngineStep $failed): array
+    {
+        return ['failed_step' => $failedStep, ...($failed->error_detail === null ? [] : ['detail' => $failed->error_detail]),
+            'stderr_recorded' => $failed->error_detail !== null];
     }
 
     /** A step's name as the chart's iteration, such as `site-3` → `Install cert, publish site-3`, for NativeFailedStep. */
@@ -539,11 +552,12 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
             try {
                 [$group, , , $canonical] = self::owner($run->output("{$prefix}-{$node}-account-{$index}"));
             } catch (RuntimeException $failure) {
-                throw new EngineStepRefusal($failure->getMessage(), "Account {$user} on Node {$node} is not resolvable.", $failure);
+                throw new EngineStepRefusal($failure->getMessage(), "Account {$index} on Node {$node} is not resolvable.", "Account {$user} on Node {$node} is not resolvable.", $failure);
             }
             // The names NSS answered go to `file.ensure` as owners: one outside its pattern refuses here, before any request.
             if (preg_match(self::Name, $canonical) !== 1 || preg_match(self::Name, $group) !== 1) {
-                throw new EngineStepRefusal('route.account_invalid', "Account {$user} on Node {$node} resolves to a name the host primitives refuse.");
+                throw new EngineStepRefusal('route.account_invalid', "Account {$index} on Node {$node} resolves to a name the host primitives refuse.",
+                    "Account {$user} on Node {$node} resolves to a name the host primitives refuse.");
             }
         }
 
@@ -567,7 +581,7 @@ final readonly class RouteEngineFlow implements EngineAdmission, EngineDefinitio
         foreach ($orders as $index) {
             $refusal = RouteHostSteps::refusal($run->output("site-{$node}-acl-{$index}"), $which === 'all' ? RouteHostSteps::MainChanges : RouteHostSteps::MainFails);
             if ($refusal !== null) {
-                throw new EngineStepRefusal('route.publish_failed', "site-{$node}-acl-{$index}: {$refusal}");
+                throw new EngineStepRefusal('route.publish_failed', "Step [site-{$node}-acl-{$index}] left out paths the access command changes.", "site-{$node}-acl-{$index}: {$refusal}");
             }
         }
 
