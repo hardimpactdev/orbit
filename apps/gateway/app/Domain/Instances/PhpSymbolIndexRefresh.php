@@ -65,7 +65,8 @@ final readonly class PhpSymbolIndexRefresh implements DirectOperationProjection
             // A default in the nested project, a nested-fleet default or the proof default (whose intent has `fleet` or `seed_hold`): its
             // seed holds an inner fleet or is held against seed copies, and only its deployment keeps those rules (the fleet check, the
             // Club key refusal, the seed hold and `seed_taken_at`), so this run takes no such seed.
-            if ($runtime->incus_project === InstancePlacement::NestedProject) {
+            // The seed refresh of the agent instructions takes it too: it holds the proof seed first and seeds the fleet as it is.
+            if ($runtime->incus_project === InstancePlacement::NestedProject && ! $seedRefresh) {
                 throw new ResourceOperationException('instance.php_index_unsupported',
                     'A nested-fleet or proof default prepares its PHP symbol index only in its deployment.', 409);
             }

@@ -76,6 +76,9 @@ final readonly class ProofSeeds
      */
     public const string HoldState = 'seed_hold';
 
+    /** The runs that retake the default's seed under the seed hold: its deployment and its seed refresh of the agent instructions. */
+    public const array SeedWriters = ['instance.deploy', 'instance.php_index'];
+
     public const string Waiting = 'waiting';
 
     public const string Holding = 'held';
@@ -332,7 +335,7 @@ final readonly class ProofSeeds
      */
     public static function claimFreed(Operation $before, Operation $after): bool
     {
-        return $after->kind === 'instance.deploy' && isset($after->state[self::HoldState]) && $after->status->terminal()
+        return in_array($after->kind, self::SeedWriters, true) && isset($after->state[self::HoldState]) && $after->status->terminal()
             && $after->lock_key === null && (! $before->status->terminal() || $before->lock_key !== null);
     }
 
@@ -340,7 +343,7 @@ final readonly class ProofSeeds
     private static function claimedByDeployment(int $defaultId): bool
     {
         // An open deployment of a container holds the Instance lock; the terminal status frees it, and the seed with it.
-        return Operation::query()->where('lock_key', OperationStore::lockKey('instance', $defaultId))->where('kind', 'instance.deploy')
+        return Operation::query()->where('lock_key', OperationStore::lockKey('instance', $defaultId))->whereIn('kind', self::SeedWriters)
             ->whereIn('state->'.self::HoldState, [self::Waiting, self::Holding])->exists();
     }
 

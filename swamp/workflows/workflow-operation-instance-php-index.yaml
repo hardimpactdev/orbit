@@ -29,12 +29,30 @@ jobs:
           inputs:
             intent: '${{ inputs.intent }}'
             path: '${{ "/tmp/orbit-ansible-" + run.id + "/intent.json" }}'
+      - name: Hold the seed
+        # Only an instruction refresh of the proof Project's default, whose seed a seed copy sends (its container intent has `seed_hold`):
+        # the run asks the Gateway for the seed hold and waits while a seed copy holds it, then holds the seed to its end
+        # (docs/reference/development-containers.md#the-seed-hold), as a deployment of that default does.
+        labels: {role: swamp}
+        writes: true
+        dependsOn: [{step: input, condition: {type: succeeded}}]
+        guard: ${{ !("seed_hold" in inputs.intent.container) || !("seed_refresh" in inputs.intent) }}
+        task:
+          type: behavior
+          behaviorType: command/shell
+          behaviorName: ${{ "seed-hold-acquire" }}
+          methodName: execute
+          inputs:
+            run: "timeout 1810 curl --fail --silent --show-error --proto =https --max-time 30 --retry 2000 --retry-all-errors --retry-delay 1 --retry-max-time 1800 \\\n  --cacert /usr/local/share/ca-certificates/orbit-managed-root-ca.crt \\\n  --header 'Content-Type: application/json' --header 'Accept: application/json' \\\n  --data \"$ORBIT_HOLD_REQUEST\" \"$ORBIT_HOLD_URL\"\n"
+            env:
+              ORBIT_HOLD_URL: ${{ "https://gateway.orbit/api/v1/direct-operations/" + string(inputs.operation_id) + "/seed-hold" }}
+              ORBIT_HOLD_REQUEST: '${{ "{\"run_id\":\"" + run.id + "\"}" }}'
       - name: Index and seed
         # The container's `php_index` and `seed` phases in one play (docs/reference/development-containers.md#prepare-the-index-of-a-running-default):
         # 630 s for the index and its exec, 120 s for the seed. The seed is retaken only when the index changed; nothing touches the tree.
         labels: {role: swamp}
         writes: true
-        dependsOn: [{step: input, condition: {type: succeeded}}]
+        dependsOn: [{step: input, condition: {type: succeeded}}, {step: Hold the seed, condition: {type: or, conditions: [{type: succeeded}, {type: skipped}]}}]
         task:
           type: behavior
           behaviorType: command/shell

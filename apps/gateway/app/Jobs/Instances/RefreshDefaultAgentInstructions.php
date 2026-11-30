@@ -7,7 +7,10 @@ namespace App\Jobs\Instances;
 use App\Domain\Gateway\GatewayQueue;
 use App\Domain\Instances\DefaultInstanceName;
 use App\Domain\Instances\InstanceAgentInstructions;
+use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\PhpSymbolIndexRefresh;
+use App\Domain\Instances\Power\InstanceSleep;
+use App\Domain\Instances\Power\InstanceWake;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Models\Instance;
@@ -84,6 +87,13 @@ final class RefreshDefaultAgentInstructions implements ShouldQueue
         // A default without a seed yet, or one busy with another lifecycle run: check again after it settles.
         if ($runtime->seed_commit === null || Operation::query()->where('target_type', 'instance')->where('target_id', $default->id)
             ->whereNotIn('status', OperationStatus::terminalValues())->exists()) {
+            $this->release(self::RecheckSeconds);
+
+            return;
+        }
+        // A sleeping default supplies copies from its seed too: the refresh wakes it through the wake path and checks again once it runs.
+        if ($runtime->power_state !== InstanceRuntimePowerState::Running && InstanceSleep::asleep($default, $runtime) !== null) {
+            app(InstanceWake::class)->start($default, self::Trigger, null);
             $this->release(self::RecheckSeconds);
 
             return;

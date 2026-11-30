@@ -165,7 +165,7 @@ Clone preparation installs the Orbit root CA from `/etc/orbit/agent/ca.pem` into
 
 The container default holds the folder and the four links of Claude Code and Codex (`~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to its `AGENTS.md`, `~/.claude/skills` and `~/.agents/skills` to its `.skills`). Its seed phase places them before the snapshot, and the [seed manifest](#the-seed-manifest) records them. A clone inherits them from the seed: its create carries no folder content and no instruction link, and its prepare writes, rewrites or links no instruction file.
 
-A default's first create places the folder, its skills and the four links before its first seed, as every later seed run does.
+A default's first create and its first migrate place the folder, its skills and the four links before its first seed, as every later seed run does. A seed run leaves an unchanged folder as it is.
 
 A clone is admitted only from a seed that holds the instructions as they render now. The create reads them before its transaction, and admission compares their digest with `seed_agent_digest`. When they differ, the create waits with `instance.default_seed_in_flight` (409) and the refresh is queued at once. Instructions that break a limit admit the last good seed.
 
@@ -175,9 +175,13 @@ A clone is admitted only from a seed that holds the instructions as they render 
 
 When they differ, it starts the seed refresh: `instance.php_index` with `seed_refresh` (`triggered_by` `agent-instructions`), at the seed's commit. That run never builds the PHP index. It places the clone files, stops the Processes, [retakes the seed](#a-retake-keeps-the-seed) and starts them again; it runs no fetch, checkout, clean or deploy step.
 
-The job checks again a minute later and stops only when the digests are equal. A busy default, a failed refresh and a store that does not answer wait and try again, for up to six hours per pass. Instructions that break a limit keep the last good seed. A create admitted before this rule still names the four links; both clone paths skip any link into the agent folder.
+The job checks again a minute later and stops only when the digests are equal. A busy default, a failed refresh and a store that does not answer wait and try again, for up to six hours per pass.
 
-Every link writer keeps a correct link: the seed placement on the default and the Swamp clone compare the resolved target, so a relative and an absolute form of the same file are equal. They write only a missing or different link, and a failed inspection fails the run instead of counting as a missing link. The manifest records resolved targets.
+A sleeping default is woken through the wake path (`instance.wake`), and the refresh follows once it runs. A nested-fleet or proof default takes the refresh too: the run asks for the [seed hold](#the-seed-hold) as its deployment does, and seeds the fleet as it is. Instructions that break a limit keep the last good seed. A create admitted before this rule still names the four links; both clone paths skip any link into the agent folder.
+
+The cutover rule: the Gateway release that carries this rule starts only when no `instance.create` or `tasks.start` create work is in flight, with no queued Swamp create and no issued `instance.prepare` order. Such work was packaged with the agent folder and its links. The executor refuses an older order that still names the folder (`instance.prepare_input_invalid`), but a queued Swamp guest would still write it. The release owner's drain gate checks this before each release.
+
+Every link writer keeps a correct link: the seed placement on the default, the Swamp clone and the executor's `instance.prepare` compare the resolved target, so a relative and an absolute form of the same file are equal. They write only a missing or different link, and a failed inspection fails the run instead of counting as a missing link. The manifest records resolved targets.
 
 ### The machine name
 

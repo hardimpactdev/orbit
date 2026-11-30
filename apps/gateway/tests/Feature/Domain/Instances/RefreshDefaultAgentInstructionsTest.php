@@ -4,7 +4,13 @@ declare(strict_types=1);
 
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\InstanceAgentInstructions;
+use App\Domain\Instances\Power\InstanceSleep;
+use App\Domain\Instances\Power\InstanceWake;
+use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\PhpSymbolIndexRefresh;
+use App\Domain\Shared\ResourceOperationException;
+use App\Domain\Proof\ProofSeeds;
+use App\Domain\Instances\InstancePlacement;
 use App\Domain\Operations\OperationStatus;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
@@ -176,4 +182,38 @@ it('never builds the PHP index in an instruction refresh', function (): void {
     refreshPass($default);
 
     expect(Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->sole()->input['container'])->not->toHaveKey('php_index');
+});
+
+it('wakes a sleeping default through the wake path before it refreshes the seed', function (): void {
+    $default = instructedDefault();
+    instructedDocument($this, $default->project_id, 'agent/AGENTS.md', "First.\n");
+    $default->runtime()->firstOrFail()->forceFill(['power_state' => InstanceRuntimePowerState::Stopped])->saveQuietly();
+    Operation::query()->create(['kind' => InstanceSleep::Kind, 'target_type' => 'instance', 'target_id' => $default->id, 'status' => 'succeeded',
+        'node_id' => $default->node_id, 'input' => []]);
+
+    refreshPass($default);
+
+    expect(Operation::query()->where('kind', InstanceWake::Kind)->where('target_id', $default->id)->sole()->triggered_by)->toBe(RefreshDefaultAgentInstructions::Trigger)
+        ->and(Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->exists())->toBeFalse();
+});
+
+it('refreshes a nested-fleet default\'s seed too, under the seed hold that its proof seed needs', function (): void {
+    $default = instructedDefault();
+    instructedDocument($this, $default->project_id, 'agent/AGENTS.md', "First.\n");
+    // A runtime keeps its project, so the nested default's record is its own (PhpSymbolIndexTest).
+    $runtime = $default->runtime()->firstOrFail();
+    $runtime->delete();
+    InstanceRuntime::query()->create(['instance_id' => $default->id, 'node_id' => $default->node_id, 'incus_project' => InstancePlacement::NestedProject,
+        'container_name' => $runtime->container_name, 'bridge_address' => $runtime->bridge_address, 'runtime_version' => $runtime->runtime_version,
+        'agent_version' => $runtime->agent_version, 'power_state' => InstanceRuntimePowerState::Running, 'seed_commit' => str_repeat('c', 40),
+        'idmap_size' => 101000000, 'seed_agent_digest' => 'an older seed']);
+
+    refreshPass($default);
+
+    $refresh = Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->sole();
+    expect($refresh->input['seed_refresh'])->toBeTrue()
+        // The seed-hold machinery counts the refresh as a seed writer, as a deployment.
+        ->and(ProofSeeds::SeedWriters)->toContain(PhpSymbolIndexRefresh::Kind);
+    // An index run on that default stays refused: only the deployment and the instruction refresh take its seed.
+    expect(fn () => app(PhpSymbolIndexRefresh::class)->start($default->refresh(), null, null))->toThrow(ResourceOperationException::class);
 });
