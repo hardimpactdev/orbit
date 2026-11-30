@@ -319,6 +319,20 @@ class BootstrapTest(unittest.TestCase):
         self.assertTrue(all(unit.startswith(prefixes) for unit in units))
         self.assertFalse(any(unit.startswith(prefixes) for unit in ("orbit-agent-view.service", "orbit-runtime-hibernator.service")))
 
+    def test_each_preparation_gets_the_engine_unit_installed_but_never_enabled(self):
+        unit = (ROOT / "swamp/ansible/files/gateway-web/orbit-gateway-engine.service").read_text()
+        # The container has no bus server: the consumer reaches the host's over the bridge, so nothing orders it after one.
+        self.assertNotIn("nats-server", unit)
+        self.assertIn("WorkingDirectory=/home/orbit/orbit/apps/gateway\n", unit)
+        self.assertIn("/home/orbit/orbit/apps/gateway/artisan orbit:engine-consume\n", unit)
+        script = (ROOT / "swamp/scripts/gateway-release-container.sh").read_text()
+        prepare = script[script.index("orbit-gateway-web.service\" /etc/systemd/system/"):script.index("cache_config \"$prep\"")]
+        self.assertIn('gateway-web/orbit-gateway-engine.service" /etc/systemd/system/orbit-gateway-engine.service', prepare)
+        build = script[script.index("  build)"):script.index("  web)")]
+        self.assertNotRegex(build, r"(enable|start)[^\n]*(\$engine|orbit-gateway-engine)")
+        # The prefix drop-in gives it the published proxy settings like the other Gateway units.
+        self.assertTrue("orbit-gateway-engine.service".startswith("orbit-gateway-"))
+
     def test_each_release_gives_the_containers_php_cli_the_host_clis_limits_and_leaves_the_web_its_own(self):
         source = ROOT / "swamp/ansible/files/gateway-web/php-cli.ini"
         script = (ROOT / "swamp/scripts/gateway-release-container.sh").read_text()

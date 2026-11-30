@@ -603,6 +603,8 @@ The Gateway creates a Node's `node-<node>` consumer before publishing its first 
 
 `orbit-gateway-engine.service` runs `php artisan orbit:engine-consume` to process receipts, engine events, and auth callout requests. Each message handler returns one verdict: acknowledge on completion, negatively acknowledge with a 1-second delay on exception, or terminate an unreadable message.
 
+Once its durable consumers exist and its subscriptions were sent, the command sends systemd a ready notice when systemd asked for one. The release container's notify unit uses it, so a start succeeds only once the consumer consumes ([handover](/reference/gateway-recovery#move-the-gateway-to-release-containers)).
+
 Because the PHP client only answers server pings while reading, `EngineBus::client()` pings any connection idle for 10 seconds and replaces it if the ping fails.
 
 ## Authentication

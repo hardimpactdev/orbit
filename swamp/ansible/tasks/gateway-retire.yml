@@ -33,3 +33,14 @@
 - name: Stop and disable the release timer
   when: release_units.results[0].stat.exists
   ansible.builtin.systemd: { name: "{{ rt.gateway.release_units[0] }}", state: stopped, enabled: false }
+# The engine and fleet converge units of a host-retired Gateway: the release handover already stopped the host engine.
+- name: Read the retired host units
+  ansible.builtin.stat: { path: "{{ item.path }}" }
+  loop: "{{ rt.files | selectattr('ensure', 'equalto', 'absent') | selectattr('path', 'in', rt.gateway.retired_host_units | default([])) | list }}"
+  loop_control: { label: "{{ item.path }}" }
+  register: retired_host_units
+- name: Stop and disable the retired host units
+  when: item.stat.exists
+  ansible.builtin.systemd: { name: "{{ item.item.path | basename }}", state: stopped, enabled: false }
+  loop: "{{ retired_host_units.results }}"
+  loop_control: { label: "{{ item.item.path }}" }

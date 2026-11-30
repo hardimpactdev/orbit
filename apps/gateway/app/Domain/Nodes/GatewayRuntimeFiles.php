@@ -45,6 +45,13 @@ final readonly class GatewayRuntimeFiles
     public const array ReleaseUnits = ['orbit-gateway-release.timer', 'orbit-gateway-release.service', 'orbit-gateway-release-run@.service'];
 
     /**
+     * Host units a container Gateway no longer runs: the fleet converge timer ran from the host checkout, and the engine
+     * consumer once a release handover moved it into the live container. The gateway role stops and disables them before
+     * their files go.
+     */
+    public const array RetiredHostUnits = ['orbit-gateway-engine.service', 'orbit-fleet-converge.service', 'orbit-fleet-converge.timer'];
+
+    /**
      * The scheduler and Horizon run as the Gateway Node's Processes `schedule-work` and `horizon` where an operator made them. A
      * Gateway without those Processes gets the units here, so its role is all it needs to record finished runs. Horizon runs
      * only when a queue is configured. Both find `/run/orbit` through the tmpfiles rule {@see self::RuntimeTmpfiles}.
@@ -78,7 +85,11 @@ final readonly class GatewayRuntimeFiles
                 ->where('runtime', 'systemd')->whereIn('name', GatewayReleaseHost::Processes)->get() as $process) {
                 $files[] = $file('/etc/systemd/system/'.app(SystemdProcessRenderer::class)->unitName($process), '', 'absent');
             }
-            foreach (['orbit-runtime-hibernator.service', 'orbit-runtime-hibernator.timer', 'orbit-agent-view.service', 'orbit-gateway-schedule.service', 'orbit-gateway-horizon.service'] as $unit) {
+            foreach (['orbit-runtime-hibernator.service', 'orbit-runtime-hibernator.timer', 'orbit-agent-view.service', 'orbit-gateway-schedule.service', 'orbit-gateway-horizon.service', ...self::RetiredHostUnits] as $unit) {
+                // Until a handover moved the engine, the host consumer is the Gateway's only one.
+                if ($unit === 'orbit-gateway-engine.service' && ! $inventory->engineInContainer) {
+                    continue;
+                }
                 $files[] = $file('/etc/systemd/system/'.$unit, '', 'absent');
             }
         }
@@ -100,7 +111,8 @@ final readonly class GatewayRuntimeFiles
                 $file('/etc/orbit/php-fpm-start-hooks', '', 'absent'),
                 ...($bus === null ? [] : [$file(GatewayBus::ConfigPath, $bus)]),
             ],
-            'units' => $inventory !== null ? [] : [
+            // The bus server stays on the host in both modes; the release containers reach it over the bridge.
+            'units' => $inventory !== null ? ($bus === null ? [] : [['name' => 'nats-server.service', 'unit' => GatewayBus::serverUnit($bus)]]) : [
                 ['name' => 'orbit-agent-view.service', 'unit' => $this->service('Orbit agent view subscriber', 'simple', 'orbit:agent-view',
                     "Restart=always\nRestartSec=2\nMemoryMax=256M\n\n[Install]\nWantedBy=multi-user.target\n")],
                 ...$this->recorder($node),
