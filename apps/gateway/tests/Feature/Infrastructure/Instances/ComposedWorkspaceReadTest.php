@@ -184,6 +184,12 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
 
         private bool $joint = false;
 
+        /** @var array<string, int> replies to withhold, by `<action> <container>`, as replies the bus lost */
+        public array $withheld = [];
+
+        /** @var list<float> seconds each joint wait was given, from its call: a lost reply holds the real wait that long */
+        public array $waits = [];
+
         public function __construct(public array $actions, public array $features, public int $page) {}
 
         public function capabilities(int $node, float $deadline): array
@@ -201,10 +207,23 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
         public function readAll(int $node, array $orders, float $deadline): array
         {
             $this->rounds[] = count($orders);
+            $this->waits[] = $deadline - hrtime(true) / 1e9;
             usleep((int) ($this->latency * 1e6));
             $this->joint = true;
             try {
-                return array_map(fn (SignedExecutorOrder $order): ?array => $this->read($node, $order, $deadline), $orders);
+                $lines = array_map(function (SignedExecutorOrder $order) use ($node, $deadline): ?array {
+                    $payload = json_decode((string) base64_decode(explode('.', $order->wire)[0], true), true, flags: JSON_THROW_ON_ERROR);
+                    $key = $payload['action'].' '.($payload['input']['at']['instance']['name'] ?? '');
+                    $line = $this->read($node, $order, $deadline);
+                    if (($this->withheld[$key] ?? 0) > 0) {
+                        $this->withheld[$key]--;
+
+                        return null;
+                    }
+
+                    return $line;
+                }, $orders);
+                return $lines;
             } finally {
                 $this->joint = false;
             }
@@ -812,4 +831,17 @@ it('reads the 5,000-lost-commit shape with no baseline in two round trips, insid
         ->and($executor->rounds)->toBe([2, 1])
         ->and(collect($executor->orders)->where('action', 'git.history.read')->flatMap(fn (array $order): array => $order['input']['queries'])
             ->filter(fn (array $query): bool => isset($query['reachable'])))->toBeEmpty();
+});
+
+it('keeps the replies that came when one of the reads sent together is lost, and reads that one again inside the 4 s', function (): void {
+    $default = $this->default->runtime()->firstOrFail()->container_name;
+    composedCommit($this->folder.'/clone', 'own.txt', "own\n");
+    [$main, $composed, $executor] = composedBoth($this->clone, setup: fn (object $executor) => $executor->withheld = ["git.worktree.read {$default}" => 1]);
+    $trees = collect($executor->orders)->where('action', 'git.worktree.read')->values();
+    // The joint wait is the first send's: 2 s on the Node and 0.5 s for the reply, so a lost reply leaves 1.5 s of the 4 s for
+    // its fresh send, which reads the default alone.
+    expect($main['baseline'])->toBe('default_now')->and($composed)->toBe($main)
+        ->and($trees)->toHaveCount(3)->and($trees[2]['input']['at']['instance']['name'])->toBe($default)
+        ->and($executor->rounds[0])->toBe(2)->and($executor->rounds[1])->toBe(1)
+        ->and($executor->waits[0])->toBeLessThanOrEqual(2.5)->and($executor->waits[0])->toBeGreaterThan(2.4);
 });

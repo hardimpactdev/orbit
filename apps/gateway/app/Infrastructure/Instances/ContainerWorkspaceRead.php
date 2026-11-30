@@ -868,8 +868,9 @@ final readonly class ContainerWorkspaceRead
 
     /**
      * Reads that do not depend on each other, sent together on one connection so the executor runs them at once: each read's
-     * output, or its `WorkspaceReadUnknown` as `call` would throw it, in the reads' order. A reply missing at the joint wait is
-     * read once more alone, with what is left of the budget.
+     * output, or its `WorkspaceReadUnknown` as `call` would throw it, in the reads' order. The joint send takes the predating
+     * read's first send: a Node budget of at most `BudgetSeconds` and a wait that ends `ReplySeconds` after it, so a reply missing
+     * then is signed once more alone, with a fresh nonce, in what is left of the request. The replies that came are kept.
      *
      * @param  list<array{string, callable(int): array<string, mixed>, string}>  $reads  action, input and failure, as `call` takes them
      * @return list<array<string, mixed>|WorkspaceReadUnknown>
@@ -883,9 +884,10 @@ final readonly class ContainerWorkspaceRead
         if (($left = $deadline - $now()) > self::ReplySeconds) {
             try {
                 $signer = ExecutorOrderSigner::fromConfig();
-                $budget = max(1, (int) floor(($left - self::ReplySeconds) * 1000));
-                $orders = array_map(static fn (array $read): SignedExecutorOrder => $signer->signRead($node, $read[0], $target, ($read[1])($budget), (int) ceil($left * 1000)), $reads);
-                foreach ($this->reads->readAll($node, $orders, $deadline) as $index => $line) {
+                $budget = min(self::BudgetSeconds, $left - self::ReplySeconds);
+                $orders = array_map(static fn (array $read): SignedExecutorOrder => $signer->signRead($node, $read[0], $target,
+                    ($read[1])(max(1, (int) floor($budget * 1000))), (int) ceil($left * 1000)), $reads);
+                foreach ($this->reads->readAll($node, $orders, min($deadline, $now() + $budget + self::ReplySeconds)) as $index => $line) {
                     $replies[$index] = $line === null ? null : self::answer($line, $orders[$index]->operation, $target, $reads[$index][0]);
                 }
             } catch (Throwable $error) {
