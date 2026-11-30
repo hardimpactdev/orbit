@@ -70,8 +70,12 @@ final readonly class ContainerWorkspaceRead
     /** The catalogue reads the composed read sends. */
     public const array ComposedActions = ['file.read', 'git.history.read', 'git.worktree.read', 'incus.instance.read'];
 
-    /** The options of those reads it uses, each behind its own feature. */
-    public const array ComposedFeatures = ['git.history.count_set', 'git.history.reachable_not_remotes', 'git.history.reachable_sets',
+    /**
+     * The options of those reads it uses, each behind its own feature. `git.at_safe_directory` (ORB-6591) is required because guest
+     * Git refuses a `.git` that `agent` does not own, as in ordinary copies, without `safe.directory` for the order's own path; until a
+     * Node reports it, that Node uses the predating `instance.work_read`.
+     */
+    public const array ComposedFeatures = ['git.at_safe_directory', 'git.history.count_set', 'git.history.reachable_not_remotes', 'git.history.reachable_sets',
         'git.history.reachable_skip', 'git.history.reached', 'git.worktree.counts_only', 'git.worktree.heads_bound', 'git.worktree.lossy_names',
         'git.worktree.untracked_except'];
 
