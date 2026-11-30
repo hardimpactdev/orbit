@@ -86,6 +86,15 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
     /** Every git call with `at` trusts the copy's own work tree (`safe.directory`), which `agent` reads but `orbit` owns. */
     public const string SafeDirectoryFeature = 'git.at_safe_directory';
 
+    /**
+     * Every git call reads a work tree whose configuration sets a key its fixed settings override, such as the `core.hooksPath` of
+     * Vite+'s hooks in the copy's own workspace, instead of refusing it.
+     */
+    public const string OverriddenKeysFeature = 'git.at_overridden_keys';
+
+    /** What every git step with `at` needs to read the copy's own work tree. */
+    public const array GuestFeatures = [self::SafeDirectoryFeature, self::OverriddenKeysFeature];
+
     /** Unicode White_Space, which Rust's `str::trim` removed from main's Git answers before it compared them. */
     private const string Space = '[\x{0009}-\x{000D}\x{0020}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]';
 
@@ -292,8 +301,8 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
         return [
             new StepSpec(self::Fetch, $node, 'instance.fetch_branch', "{$node}:fetch-{$instance}", budgetMs: 200_000, resendMs: 60_000, features: [self::SeedFeature]),
             $local(self::Head, [self::Fetch]),
-            $step(self::ReadRef, 'git.history.read', $copy, [self::Head], [self::RefFeature, self::SafeDirectoryFeature]),
-            $step(self::Kept, 'git.worktree.read', $copy, [self::Head], [self::RenamesFeature, self::CountsFeature, self::SafeDirectoryFeature]),
+            $step(self::ReadRef, 'git.history.read', $copy, [self::Head], [self::RefFeature, ...self::GuestFeatures]),
+            $step(self::Kept, 'git.worktree.read', $copy, [self::Head], [self::RenamesFeature, self::CountsFeature, ...self::GuestFeatures]),
             $local(self::Plan, [self::ReadRef, self::Kept]),
             $step(self::ScratchAbsent, 'file.ensure', $copy, [self::Plan]),
             $step(self::Scratch, 'file.ensure', $copy, [self::ScratchAbsent]),
@@ -304,18 +313,18 @@ final readonly class TaskSyncEngineFlow implements EngineAdmission, EngineDefini
             $step(self::GuestAbsent, 'file.ensure', $copy, [self::Plan]),
             $step(self::Guest, 'file.ensure', $copy, [self::GuestAbsent]),
             $step(self::Push, 'file.ensure', $copy, [self::Bundle, self::Gid, self::Guest], budget: 300_000),
-            $step(self::Import, 'git.fetch', $copy, [self::Push], [self::ObjectsFeature, self::SafeDirectoryFeature], 300_000),
+            $step(self::Import, 'git.fetch', $copy, [self::Push], [self::ObjectsFeature, ...self::GuestFeatures], 300_000),
             $local(self::Imported, [self::Import]),
             // The import's scratch goes before the ref moves, as main cleared it right after the bundle, under the import's label.
             ...self::clearing(self::Drop, [self::Imported], $step, $copy),
-            $step(self::Move, 'git.ref.ensure', $copy, [self::Drop.'-guest'], [self::SafeDirectoryFeature]),
+            $step(self::Move, 'git.ref.ensure', $copy, [self::Drop.'-guest'], self::GuestFeatures),
             $local(self::Moved, [self::Move]),
-            $step(self::Facts, 'git.history.read', $copy, [self::Moved], [self::RefFeature, self::SafeDirectoryFeature]),
-            $step(self::KeptAfter, 'git.worktree.read', $copy, [self::Moved], [self::RenamesFeature, self::CountsFeature, self::SafeDirectoryFeature]),
+            $step(self::Facts, 'git.history.read', $copy, [self::Moved], [self::RefFeature, ...self::GuestFeatures]),
+            $step(self::KeptAfter, 'git.worktree.read', $copy, [self::Moved], [self::RenamesFeature, self::CountsFeature, ...self::GuestFeatures]),
             $local(self::Base, [self::Facts]),
             new StepSpec(self::Approved, $node, 'git.history.read', $copy, [self::Base], budgetMs: 60_000, resendMs: 30_000, optional: true,
-                features: [self::SafeDirectoryFeature]),
-            $step(self::Paths, 'git.history.read', $copy, [self::Base], [self::PathsFeature, self::SafeDirectoryFeature]),
+                features: self::GuestFeatures),
+            $step(self::Paths, 'git.history.read', $copy, [self::Base], [self::PathsFeature, ...self::GuestFeatures]),
             $local(self::Sync, [self::Paths, self::KeptAfter, self::Approved]),
             ...self::clearing(self::Clear, [self::Sync], $step, $copy),
             // What a failed or cancelled fetch or import left goes too, as the Swamp cleanup job runs after either.
