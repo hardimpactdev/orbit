@@ -72,6 +72,8 @@ Agent `0.53.0` gives `ufw.ensure_rule` a full tuple owned by its exact comment (
 
 Agent `0.54.0` gives `git.history.read`'s `reachable` query `not_remotes` (feature `git.history.reachable_not_remotes`), `skip` paging with `next_skip` (feature `git.history.reachable_skip`), and `tips_refs` with blob lists for `tips` and `not` (feature `git.history.reachable_sets`). All are in the known git family, so family gates are unchanged.
 
+With `at`, every git family call also trusts the order's own path (`safe.directory=<path>`), so `agent` reads a copy whose `.git` another account owns. The agent reports `git.at_safe_directory`, with no version change and in the known git family.
+
 Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.ensure` to the [incus family](/reference/executor#the-incus-family) on app-dev. They speak the Incus API over its socket.
 
 The pinned executor has the host catalogue primitives `config.apply`, `file.ensure` (with a host-side `source_path`), `dotenv.ensure`, `posix.acl.ensure`, `ca.trust.ensure`, `systemd.unit.ensure` and `http.probe`.

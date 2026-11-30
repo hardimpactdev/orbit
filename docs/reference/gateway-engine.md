@@ -384,7 +384,7 @@ While the run holds its lock, any admission for that Schedule, a create's reserv
 
 The engine runs `task:sync` of a [task copy](/reference/tasks#bring-main-into-a-copy) (an intent with `copy`) as the chart `docs/cli/task/engine/sync.mmd` draws it. After `instance.fetch_branch` it composes [catalogue primitives](/reference/executor#primitives) alone, on the Node or in the copy (`at`, user `agent`).
 
-The copy's Node must report these actions: `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`. It must also report the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only`, `git.worktree.renames` and `git.worktree.counts_only`. An executor without one of the git features, such as the 0.44.0 pin, runs the whole sync on Swamp. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
+The copy's Node must report these actions: `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`. It must also report the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only`, `git.worktree.renames`, `git.worktree.counts_only` and `git.at_safe_directory`, which every git step with `at` needs to read the copy's work tree as `agent`. An executor without one of the git features, such as the 0.44.0 pin, runs the whole sync on Swamp. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
 
 | Step | After | What it does |
 | --- | --- | --- |
@@ -474,7 +474,7 @@ The workspace unsaved-work read (`ContainerWorkspaceRead`) is no kind. Conn's Re
 | `instance.work_read` without all of the above | The predating signed read |
 | Neither, or a Gateway without a bus | The SSH reader, exactly as before |
 
-The features are `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.counts_only`, `git.worktree.heads_bound`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_sets` and `git.history.reachable_skip`. The composed read keeps main's answer, field for field, and its reasons:
+The features are `git.at_safe_directory`, `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.counts_only`, `git.worktree.heads_bound`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_sets` and `git.history.reachable_skip`. `git.at_safe_directory` is needed because a copy's `.git` belongs to `orbit` while the read runs as `agent`: without it the copy's Git refuses the work tree, and every running copy would read `not_a_repository`. The composed read keeps main's answer, field for field, and its reasons:
 
 | Step | Read | Failure |
 | --- | --- | --- |

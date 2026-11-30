@@ -450,11 +450,18 @@ impl NodeSystem {
             git.push(KILL.to_owned());
         }
         git.extend([bound, GIT.to_owned(), "--no-optional-locks".to_owned()]);
+        // Inside an instance the order's user need not own the repository, and no system or global configuration is read
+        // there: the one folder the call runs in, the order's own path, is trusted on the command line, never `*`.
+        let trusted = self
+            .guest
+            .as_ref()
+            .map(|_| format!("safe.directory={}", at.display()));
         // Every call has `protocol.allow=never`; only a fetch adds the one transport its order names, so no other call, such
         // as a checkout that would fetch a promisor's missing objects, reaches any transport.
         for setting in FIXED
             .iter()
             .map(|setting| (*setting).to_owned())
+            .chain(trusted)
             .chain(settings.iter().cloned())
         {
             git.push("-c".to_owned());
@@ -1337,5 +1344,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (8, "git.history.read", &["git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets"]),
         // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
         (8, "git.fetch", &["git.fetch.objects_only"]),
+        // Every Git call of the family with `at` trusts the folder it runs in (`safe.directory`), so a repository the order's
+        // user does not own reads as it does on the Node.
+        (8, "git.worktree.read", &["git.at_safe_directory"]),
     ]
 }

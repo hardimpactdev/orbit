@@ -1345,6 +1345,9 @@ fn the_split_index_check_reads_the_index_header_and_writes_nothing() {
 pub(crate) struct Script {
     pub(crate) calls: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
     pub(crate) rules: Vec<(String, Option<i32>, String, String)>,
+    /// When set, a call inside the instance that no rule matches runs for real on the Node: its `incus exec … runuser -u
+    /// <user> --` dropped, its `env -i` and fixed environment kept, these entries added to it.
+    pub(crate) real: Option<Vec<String>>,
 }
 
 impl Script {
@@ -1364,6 +1367,22 @@ impl Script {
                 });
             }
         }
+        if let (Some(extra), Some(env)) = (
+            &self.real,
+            argv.iter().position(|part| part == "/usr/bin/env"),
+        ) {
+            let ran = Command::new(&argv[env])
+                .arg("-i")
+                .args(extra)
+                .args(&argv[env + 2..])
+                .output()
+                .expect("the call runs");
+            return Ok(Ran {
+                code: ran.status.code(),
+                stdout: ran.stdout,
+                stderr: String::from_utf8_lossy(&ran.stderr).into_owned(),
+            });
+        }
         Err(Failure::new(
             "git.run_failed",
             format!("no rule for {joined}"),
@@ -1375,6 +1394,7 @@ fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
     let mut system = NodeSystem::new("/nonexistent");
     system.script = Some(Script {
         calls: std::sync::Arc::default(),
+        real: None,
         rules: rules
             .iter()
             .map(|(needle, code, stdout, stderr)| {
@@ -1395,6 +1415,97 @@ fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
             .collect(),
     });
     system
+}
+
+/// Git's own switch that reads every repository as another user's, as a guest's `.git` that another account owns reads for
+/// the order's user.
+const FOREIGN: &str = "GIT_TEST_ASSUME_DIFFERENT_OWNER=1";
+
+#[test]
+fn with_at_a_repository_its_user_does_not_own_reads_as_on_the_node() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    std::fs::write(tree.join("a.txt"), "three\n").expect("file");
+    std::fs::write(tree.join("new.txt"), "new\n").expect("file");
+    let path = tree.to_str().expect("UTF-8 path").to_owned();
+    // Under the switch, plain Git refuses the repository, as the guest's Git refused it before `safe.directory`.
+    let refused = Command::new(GIT)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .args(["-C", &path, "rev-parse", "HEAD"])
+        .output()
+        .expect("git");
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("dubious ownership"),
+        "{refused:?}"
+    );
+    let mut guest = NodeSystem::new("/nonexistent");
+    guest.script = Some(Script {
+        rules: vec![(
+            "incus query".to_owned(),
+            Some(0),
+            RUNNING.to_owned(),
+            String::new(),
+        )],
+        real: Some(vec![FOREIGN.to_owned()]),
+        ..Script::default()
+    });
+    let input = json!({"worktree": path, "budget_ms": 5000});
+    let node =
+        serde_json::to_value(worktree_read(&s.system, &input).expect("node read")).expect("json");
+    let mut inside = input;
+    inside["at"] = at();
+    let read =
+        serde_json::to_value(worktree_read(&guest, &inside).expect("guest read")).expect("json");
+    assert_eq!(read, node);
+    assert_eq!(read["branch"], "main");
+    assert_eq!(read["untracked"]["paths"], json!(["new.txt"]));
+    assert_eq!(read["modified"]["paths"], json!(["a.txt"]));
+    let history = history_read(
+        &guest,
+        &json!({"repository": path, "at": at(), "budget_ms": 5000,
+            "queries": [{"ref": "refs/heads/main"}, {"count": {"from": second, "to": "refs/heads/main"}}]}),
+    )
+    .expect("history read");
+    assert_eq!(
+        serde_json::to_value(history).expect("json")["answers"],
+        json!([second, 0])
+    );
+    // Every Git call trusts the order's own path, and only it.
+    let gits: Vec<Vec<String>> = calls(&guest)
+        .into_iter()
+        .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .collect();
+    assert!(gits.len() > 3, "{gits:?}");
+    for argv in &gits {
+        let trusted: Vec<String> = settings_of(argv)
+            .into_iter()
+            .filter(|setting| setting.starts_with("safe.directory="))
+            .collect();
+        assert_eq!(trusted, [format!("safe.directory={path}")], "{argv:?}");
+    }
+}
+
+#[test]
+fn without_at_no_call_trusts_a_directory() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let system = recording(&[]);
+    let _ = history_read(
+        &system,
+        &json!({"repository": tree, "budget_ms": 5000, "queries": [{"ref": "refs/heads/main"}]}),
+    );
+    let recorded = calls(&system);
+    assert_ne!(recorded, Vec::<Vec<String>>::new());
+    for argv in &recorded {
+        assert!(
+            !argv.iter().any(|part| part.starts_with("safe.directory")),
+            "{argv:?}"
+        );
+    }
 }
 
 fn calls(system: &NodeSystem) -> Vec<Vec<String>> {
@@ -2582,7 +2693,7 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
                 "--includes".to_owned()
             ]));
             // The listing reaches no transport: `protocol.allow=never` and no protocol allowed after it.
-            assert_eq!(settings_of(gits[0]), fixed(&[]), "{name} with {key}");
+            assert_eq!(settings_of(gits[0]), trusted(&[]), "{name} with {key}");
         }
     }
 }
@@ -2922,10 +3033,12 @@ fn settings_of(argv: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The fixed settings every Git call takes, then a call's own.
-fn fixed(extra: &[&str]) -> Vec<String> {
+/// The fixed settings every Git call with `at` takes, the order's own `/srv/workspace` trusted among them, then a call's
+/// own.
+fn trusted(extra: &[&str]) -> Vec<String> {
     FIXED
         .iter()
+        .chain(&["safe.directory=/srv/workspace"])
         .chain(extra)
         .map(|setting| (*setting).to_owned())
         .collect()
@@ -3007,9 +3120,9 @@ fn only_a_fetch_reaches_a_transport_and_only_the_one_its_order_names() {
                 || argv.windows(2).any(|pair| pair == ["fetch", "--quiet"]);
             // A fetch's calls also turn every bundle URI off.
             let expected = if remote {
-                fixed(&["transfer.bundleURI=false", "fetch.bundleURI=", transport])
+                trusted(&["transfer.bundleURI=false", "fetch.bundleURI=", transport])
             } else {
-                fixed(&[])
+                trusted(&[])
             };
             assert_eq!(settings_of(argv), expected, "{argv:?}");
         }
@@ -3824,7 +3937,7 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
         .expect("fetch");
     assert_eq!(
         settings_of(fetch_call),
-        fixed(&[
+        trusted(&[
             "transfer.bundleURI=false",
             "fetch.bundleURI=",
             "protocol.file.allow=always",
@@ -3872,7 +3985,7 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
                 || pair == ["bundle", "verify"]
         })
     }) {
-        assert_eq!(settings_of(argv), fixed(&[]), "{argv:?}");
+        assert_eq!(settings_of(argv), trusted(&[]), "{argv:?}");
     }
 
     let lacking = recording(&[
@@ -3992,7 +4105,7 @@ fn with_at_ref_and_common_paths_run_inside_the_instance_after_the_configuration_
             argv[..4],
             ["/usr/bin/incus", "--project", "orbit-instances", "exec"]
         );
-        assert_eq!(settings_of(argv), fixed(&[]), "{argv:?}");
+        assert_eq!(settings_of(argv), trusted(&[]), "{argv:?}");
     }
     let held = gits
         .iter()
@@ -4084,7 +4197,7 @@ fn a_fetch_without_into_verifies_prerequisites_before_every_answer() {
     assert!(verify.ends_with(&["--".to_owned(), "/var/tmp/b.bundle".to_owned()]));
     assert_eq!(
         settings_of(verify),
-        fixed(&[
+        trusted(&[
             "transfer.bundleURI=false",
             "fetch.bundleURI=",
             "protocol.file.allow=always"
@@ -4990,7 +5103,7 @@ fn with_at_renames_runs_after_the_configuration_read_with_only_the_fixed_setting
             status[..4],
             ["/usr/bin/incus", "--project", "orbit-instances", "exec"]
         );
-        assert_eq!(settings_of(status), fixed(&[]), "only the fixed settings");
+        assert_eq!(settings_of(status), trusted(&[]), "only the fixed settings");
         assert!(
             !calls
                 .iter()
@@ -5351,7 +5464,7 @@ fn with_at_counts_only_reads_the_configuration_first_and_lists_no_branch() {
         .iter()
         .find(|argv| argv.iter().any(|part| part == "status"))
         .expect("status");
-    assert_eq!(settings_of(status), fixed(&[]), "only the fixed settings");
+    assert_eq!(settings_of(status), trusted(&[]), "only the fixed settings");
     assert!(
         !status.iter().any(|part| part == "--no-renames"),
         "renames is honoured"
@@ -6012,7 +6125,7 @@ fn with_at_the_new_options_read_the_configuration_first_and_take_only_the_fixed_
             .expect("the call ran");
         assert_eq!(
             settings_of(argv),
-            fixed(&[]),
+            trusted(&[]),
             "{call}: only the fixed settings"
         );
     }

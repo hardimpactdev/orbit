@@ -70,8 +70,8 @@ final readonly class ContainerWorkspaceRead
     /** The catalogue reads the composed read sends. */
     public const array ComposedActions = ['file.read', 'git.history.read', 'git.worktree.read', 'incus.instance.read'];
 
-    /** The options of those reads it uses, each behind its own feature. */
-    public const array ComposedFeatures = ['git.history.count_set', 'git.history.reachable_not_remotes', 'git.history.reachable_sets',
+    /** The options of those reads it uses, each behind its own feature, and `at_safe_directory`: `agent` reads a work tree `orbit` owns. */
+    public const array ComposedFeatures = ['git.at_safe_directory', 'git.history.count_set', 'git.history.reachable_not_remotes', 'git.history.reachable_sets',
         'git.history.reachable_skip', 'git.history.reached', 'git.worktree.counts_only', 'git.worktree.heads_bound', 'git.worktree.lossy_names',
         'git.worktree.untracked_except'];
 
