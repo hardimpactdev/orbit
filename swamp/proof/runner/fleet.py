@@ -49,6 +49,107 @@ class FleetError(Exception):
     pass
 
 
+# The agent the nested Nodes run, executor included (docs/cli/proof/proof.mdx#the-agent-under-test). The nested Gateway gives its Nodes
+# the delivery that `apps/agent/delivery/manifest.json` of the checkout names (config `orbit.agent.delivery`), so a converge there installs
+# the executor of that delivery. The checkout's pin is that delivery while the agent source is the pinned commit; otherwise the run builds
+# the agent source of the checkout once, keyed by its commit, and every batch installs that build.
+AGENT_SOURCE = CHECKOUT / 'apps/agent'
+AGENT_PIN = CHECKOUT / 'apps/gateway/resources/agent/frozen-manifest.json'
+AGENT_DELIVERY = AGENT_SOURCE / 'delivery/manifest.json'
+GUEST_DELIVERY = '/var/cache/orbit-proof/agent'   # where each nested Node keeps the built artifacts that its converge downloads
+BUILD_SECONDS = 1500
+
+
+def delivery_cache():
+    """The built deliveries, one folder a commit, in the home of the user that runs the runner: they outlive the checkout's resets."""
+    return Path(outer_home()) / '.cache/orbit-proof/agent'
+
+
+def agent_source_commit():
+    """The last commit that changed the agent source. Uncommitted agent source is refused: the report names the commit it ran."""
+    commit = Fleet.must([str(AGENT_SOURCE / 'scripts/source-commit')], 'cannot read the agent source commit').stdout.strip()
+    paths = json.loads((AGENT_SOURCE / 'source-paths.json').read_text())
+    dirty = Fleet.must(['git', '-C', str(CHECKOUT), 'status', '--porcelain', '--', *(f'apps/agent/{path}' for path in paths)],
+                       'cannot read the agent source state').stdout.strip()
+    if dirty:
+        raise FleetError('the agent source has uncommitted changes: commit them, so the proof builds and names the executor of a commit')
+    return commit
+
+
+def build_env():
+    home = outer_home()
+    return {'PATH': f'{home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin', 'HOME': home,
+            **{key: os.environ[key] for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy') if key in os.environ}}
+
+
+def rust_toolchain():
+    """The Rust toolchain of the user that runs the runner, with the static Linux target that `build-delivery` builds by default. A copy whose
+    image lacks it gets it once, as the runner builds the pinned Ansible controller: the C linkers from the distribution, Rust from rustup."""
+    env = build_env()
+    cargo = Path(outer_home()) / '.cargo/bin/cargo'
+    if not (os.access(cargo, os.X_OK) and os.access('/usr/bin/musl-gcc', os.X_OK) and os.access('/usr/bin/cc', os.X_OK)):
+        Fleet.must(['sudo', '-n', 'env', *(f'{key}={value}' for key, value in env.items() if 'proxy' in key.lower()), 'DEBIAN_FRONTEND=noninteractive',
+                    'apt-get', 'install', '-y', '-q', 'build-essential', 'musl-tools'], 'cannot install the C linkers for the agent build', timeout=600)
+        if not os.access(cargo, os.X_OK):
+            Fleet.must(['sh', '-c', 'curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal',
+                        ], 'cannot install Rust for the agent build', timeout=600)
+    Fleet.must([str(Path(outer_home()) / '.cargo/bin/rustup'), 'target', 'add', 'x86_64-unknown-linux-musl'],
+               'cannot add the static Linux target for the agent build', timeout=300)
+
+
+def candidate_delivery(build=False):
+    """`(manifest, folder)`: the pin and no folder when the agent source is the pinned commit, else the cached build of the agent source
+    commit and its folder. Only `build` builds a missing one; a batch that finds none is an infrastructure failure that names the commit."""
+    pin = json.loads(AGENT_PIN.read_bytes())
+    commit = agent_source_commit()
+    if commit == pin['commit']:
+        return pin, None
+    folder = delivery_cache() / commit
+    if not (folder / 'manifest.json').is_file():
+        if not build:
+            raise FleetError(f'no build of the agent source {commit}: the proof run builds it before its first batch')
+        rust_toolchain()
+        staged = folder.with_name(f'.{commit}-{os.getpid()}')
+        try:
+            done = subprocess.run([str(AGENT_SOURCE / 'scripts/build-delivery'), str(staged), '--commit', commit], capture_output=True, text=True,
+                                  timeout=BUILD_SECONDS, env=build_env(), cwd=str(AGENT_SOURCE), stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise FleetError(f'cannot build the agent source {commit}: {type(error).__name__}') from error
+        if done.returncode != 0:
+            raise FleetError(f'cannot build the agent source {commit}: exit {done.returncode}, {(done.stderr or done.stdout).strip()[-200:]}')
+        try:
+            staged.rename(folder)
+        except OSError:
+            if not (folder / 'manifest.json').is_file():   # another run of the same commit placed it first
+                raise
+    return json.loads((folder / 'manifest.json').read_bytes()), folder
+
+
+def place_delivery(manifest, folder, guests):
+    """Give the nested Nodes the candidate delivery: a build's Linux artifacts are pushed to each Node, where its URL names them, and
+    the nested Gateway's delivery manifest names the candidate. Returns the manifest that the observers install, and whether the
+    Gateway's manifest changed (its long-running workers then read it again)."""
+    if folder is not None:
+        artifacts = {}
+        for key, artifact in manifest['artifacts'].items():
+            if not key.endswith('linux-x86_64'):
+                continue
+            for guest in guests:
+                Fleet.must(['incus', 'file', 'push', '--create-dirs', '--mode', '0644', str(folder / artifact['path']),
+                            f'{guest}{GUEST_DELIVERY}/{artifact["path"]}'], f'cannot give {guest} the built agent')
+            # The nested Gateway reads `path` (AgentDelivery::localFile) and a converge downloads `url` on its Node: both are the pushed file.
+            artifacts[key] = {**artifact, 'path': f'{GUEST_DELIVERY}/{artifact["path"]}', 'url': f'file://{GUEST_DELIVERY}/{artifact["path"]}'}
+        manifest = {**manifest, 'artifacts': artifacts}
+    body = json.dumps(manifest, indent=2) + '\n'
+    if AGENT_DELIVERY.is_file() and AGENT_DELIVERY.read_text() == body:
+        return manifest, False
+    staged = AGENT_DELIVERY.with_name(f'.manifest-{os.getpid()}.json')
+    staged.write_text(body)
+    staged.chmod(0o444)
+    staged.replace(AGENT_DELIVERY)
+    return manifest, True
+
+
 # The outer machine is the machine this runner runs on and that holds the nested containers. Its facts come from this
 # process alone: the user that runs it. Nothing here asks which kind of machine it is.
 def outer_home():
@@ -78,6 +179,7 @@ class Fleet:
 
     def __init__(self, nodes):
         self.nodes = nodes
+        self.agent = None   # the agent delivery the prepared Nodes run: {commit, version, source}
         self._checkout_shift = None
 
     def sh(self, node, command, timeout=60, stdin_text=None):
@@ -330,7 +432,8 @@ def proof_controller():
 
 
 def prepare_observers():
-    pinned = json.loads((CHECKOUT / 'apps/gateway/resources/agent/frozen-manifest.json').read_bytes())
+    built, folder = candidate_delivery()
+    candidate, changed = place_delivery(built, folder, [GUEST_PREFIX + role for role in ROLES])
     # The guest's prerequisites are restored from base, but the checkout owns the callbacks, vault key patterns and proof release. Prepare through that
     # checkout's Ansible play before even the discovery CLI runs. A failed reload must stop the proof, including on a later retry
     # whose grant files already match the checkout.
@@ -339,16 +442,21 @@ def prepare_observers():
                 '/opt/orbit/ansible/venv/bin/ansible-playbook', '-i', 'localhost,', '-e', '@/opt/orbit/bootstrap/control.yml',
                 NODE_CHECKOUT + '/swamp/ansible/proof-gateway.yml'],
                'cannot prepare the nested Gateway prerequisites from the tested checkout', timeout=190)
+    if changed:
+        Fleet.must(['incus', 'exec', GUEST_PREFIX + 'gateway', '--', 'systemctl', 'restart', 'orbit-gateway-horizon.service'],
+                   'cannot make the nested Gateway read the candidate agent delivery')
     controller, collections = proof_controller()
     Fleet.must([str(controller / 'ansible-galaxy'), 'collection', 'install', '-r', str(CHECKOUT / 'swamp/ansible/requirements.yml'),
                 '-p', str(collections)], 'cannot prepare the proof controller collections')
     Fleet.must(['env', 'ANSIBLE_CONFIG=' + str(CHECKOUT / 'swamp/ansible/ansible.cfg'),
                 'ANSIBLE_COLLECTIONS_PATH=' + str(collections),
                 str(controller / 'ansible-playbook'), '-i', ','.join(GUEST_PREFIX + role for role in ROLES) + ',',
-                '-e', json.dumps({'proof_observer_release': pinned}),
+                '-e', json.dumps({'proof_observer_release': candidate}),
                 str(CHECKOUT / 'swamp/ansible/proof-observers.yml')],
                'cannot prepare the candidate observers on the proof fleet', timeout=280)
-    return discover()
+    fleet = discover()
+    fleet.agent = {'commit': built['commit'], 'version': built['version'], 'source': 'pin' if folder is None else 'build'}
+    return fleet
 
 
 def prepare():
@@ -356,8 +464,11 @@ def prepare():
     done = Fleet.must(['timeout', '330', sys.executable, str(Path(__file__).resolve())],
                       'cannot prepare the proof fleet', timeout=340)
     try:
-        return Fleet(json.loads(done.stdout))
-    except ValueError as error:
+        prepared = json.loads(done.stdout)
+        fleet = Fleet(prepared['nodes'])
+        fleet.agent = prepared['agent']
+        return fleet
+    except (ValueError, TypeError, KeyError) as error:
         # Stray text comes before the fleet's line, so the start of the output names it.
         raise FleetError('cannot prepare the proof fleet: its output is not the fleet: ' + done.stdout.strip()[:200]) from error
 
@@ -373,7 +484,8 @@ def evidence_root(env=os.environ):
 
 if __name__ == '__main__':
     try:
-        print(json.dumps(prepare_observers().nodes))
+        prepared = prepare_observers()
+        print(json.dumps({'nodes': prepared.nodes, 'agent': prepared.agent}))
     except Exception as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)

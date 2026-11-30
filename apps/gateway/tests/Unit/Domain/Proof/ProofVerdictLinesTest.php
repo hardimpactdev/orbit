@@ -74,3 +74,18 @@ it('keeps only measured nonnegative batch reset durations and never treats them 
         ['batch' => 'dual-stack', 'reset_seconds' => 0],
     ])->and(ProofVerdictLines::parse($report))->toBe([]);
 });
+
+it('names the agent delivery the nested Nodes ran from the first valid setup line', function (): void {
+    $commit = str_repeat('a', 40);
+    $report = implode("\n", [
+        '{"id":"one","verdict":"passed","secs":1}',
+        '{"batch":"cut","agent":{"commit":"abc","version":"0.57.0","source":"build"}}',
+        '{"batch":"odd","agent":{"commit":"'.$commit.'","version":"0.57.0","source":"elsewhere"}}',
+        '{"batch":"fresh-fleet","agent":{"commit":"'.$commit.'","version":"0.57.0","source":"build"}}',
+        '{"batch":"later","agent":{"commit":"'.str_repeat('b', 40).'","version":"0.56.0","source":"pin"}}',
+    ]);
+
+    expect(ProofVerdictLines::executor($report))->toBe(['commit' => $commit, 'version' => '0.57.0', 'source' => 'build'])
+        ->and(ProofVerdictLines::executor('{"id":"one","verdict":"passed","secs":1}'))->toBeNull()
+        ->and(ProofVerdictLines::parse($report))->toHaveCount(1);
+});

@@ -108,3 +108,11 @@ it('exposes batch reset seconds as evidence without changing the verdict', funct
         ->and($projected->result['cases'])->toHaveCount(1)
         ->and($projected->result['batches'])->toBe([['batch' => 'fresh-fleet', 'reset_seconds' => 70.2]]);
 });
+
+it('names the executor commit that the nested Nodes ran', function (): void {
+    $agent = '{"batch":"fresh-fleet","agent":{"commit":"'.str_repeat('c', 40).'","version":"0.57.0","source":"build"}}';
+    $projected = app(ProofVerifyProjection::class)->apply(verifyOperation(), verifyEnded('succeeded', VERIFY_PASSED."\n".$agent));
+
+    expect($projected->status)->toBe(OperationStatus::Succeeded)
+        ->and($projected->result['executor'])->toBe(['commit' => str_repeat('c', 40), 'version' => '0.57.0', 'source' => 'build']);
+});

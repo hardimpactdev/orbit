@@ -68,4 +68,25 @@ final class ProofVerdictLines
 
         return $rows;
     }
+
+    /**
+     * The agent delivery that the nested Nodes ran, executor included: the first `{"batch", "agent"}` line of a batch's setup
+     * (docs/cli/proof/proof.mdx#the-agent-under-test). `source` is `pin` when it is the checkout's pinned release, `build` when the
+     * run built the checkout's agent source. Evidence only, separate from case verdicts.
+     *
+     * @return array{commit:string,version:string,source:string}|null
+     */
+    public static function executor(string $report): ?array
+    {
+        foreach (explode("\n", $report) as $text) {
+            $line = json_decode(trim($text), true);
+            $agent = is_array($line) && is_string($line['batch'] ?? null) ? ($line['agent'] ?? null) : null;
+            if (is_array($agent) && is_string($agent['commit'] ?? null) && preg_match('/^[0-9a-f]{40}$/', $agent['commit']) === 1
+                && is_string($agent['version'] ?? null) && in_array($agent['source'] ?? null, ['pin', 'build'], true)) {
+                return ['commit' => $agent['commit'], 'version' => $agent['version'], 'source' => $agent['source']];
+            }
+        }
+
+        return null;
+    }
 }

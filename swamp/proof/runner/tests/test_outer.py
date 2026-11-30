@@ -130,15 +130,23 @@ class PrepareTest(unittest.TestCase):
 
     def test_output_that_is_not_the_fleet_is_a_fleet_error_with_its_text(self):
         fleet = {role: {'instance': 'nested-' + role, 'node_id': number, 'bridge': f'10.232.2.{10 + number}'} for number, role in enumerate(('gateway', 'app-dev', 'app-prod'), 1)}
-        printed = 'Installing the pinned shape tools into /home/agent/.cache/orbit-shape-gate/venv-0123\n' + json.dumps(fleet) + '\n'
+        printed = 'Installing the pinned shape tools into /home/agent/.cache/orbit-shape-gate/venv-0123\n' + json.dumps({'nodes': fleet, 'agent': {}}) + '\n'
         with patch.object(fleet_module.Fleet, 'must', return_value=completed(out=printed)):
             with self.assertRaises(fleet_module.FleetError) as caught:
                 fleet_module.prepare()
         self.assertIn('Installing the pinned shape tools', str(caught.exception))
 
-    def test_the_printed_fleet_is_the_fleet(self):
+    def test_the_printed_fleet_is_the_fleet_and_the_agent_it_runs(self):
+        agent = {'commit': 'a' * 40, 'version': '0.57.0', 'source': 'build'}
+        printed = json.dumps({'nodes': {'app-prod': {'instance': 'nested-app-prod'}}, 'agent': agent}) + '\n'
+        with patch.object(fleet_module.Fleet, 'must', return_value=completed(out=printed)):
+            prepared = fleet_module.prepare()
+        self.assertEqual((prepared.nodes, prepared.agent), ({'app-prod': {'instance': 'nested-app-prod'}}, agent))
+
+    def test_a_printed_fleet_without_its_agent_is_a_fleet_error(self):
         with patch.object(fleet_module.Fleet, 'must', return_value=completed(out='{"app-prod": {"instance": "nested-app-prod"}}\n')):
-            self.assertEqual(fleet_module.prepare().nodes, {'app-prod': {'instance': 'nested-app-prod'}})
+            with self.assertRaises(fleet_module.FleetError):
+                fleet_module.prepare()
 
 
 class ControllerTest(unittest.TestCase):
