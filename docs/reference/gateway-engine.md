@@ -41,7 +41,7 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `process.start`, `process.stop` | `converge` on the Process's Node | `systemd.unit.ensure` (strict, with `systemd.unit.strict` and `systemd.unit.strict_parity`) for a unit; `docker.container.ensure` (parity, with `docker.container.parity`) for a container |
 | `process.restart` | `read`, then `restart`, on the Process's Node | `systemd.unit.read` (`replay: first`, with `systemd.unit.read_replay`), then `systemd.unit.restart` (parity, with `systemd.unit.restart_parity`) for a unit; `docker.container.read` (`replay: first`, with `docker.container.read_replay`), then `docker.container.restart` (parity, with `docker.container.restart_parity`) for a container |
 | `schedule.enable` | `timer` on the Schedule's Node | `systemd.unit.ensure` (strict, `report`, with `systemd.unit.strict` and `systemd.unit.strict_parity`) |
-| `instance.fleet` (engine-only; follows `instance.create`) | `fleet_ready` | `instance.fleet_ready` |
+| `instance.fleet` (engine-only; follows `instance.create`) | `ready-<guest>`, `start-<guest>`, `link`, `unit`, `tunnel`, `restart`, `doctor`, `nodes`, `fleet` | `incus.instance.read`, `incus.instance.ensure`, `file.read`, `systemd.unit.read`, `systemd.unit.restart`, `http.probe` |
 | `instance.complete` (follows `instance.create`) | zero steps (when nothing remains on the Node) | none |
 | `instance.finalize` (engine-only; follows `instance.create`) | `fetch` (on branch switch), `names` | `instance.fetch_branch`, `instance.names` |
 | `tasks.sync` (task copies) | `fetch`, the import and work reads, `move`, `clear-*`, `clear_after_failure-*` | `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure`, `account.read` |
@@ -454,7 +454,22 @@ A cancel sends no new step. It waits for each published order's receipt, then ru
 
 ### instance.fleet
 
-`instance.fleet` waits for the inner fleet of a nested-fleet clone (`instance.fleet_ready`) in the background alongside `instance.complete`, updating `fleet_ready_at`, `fleet_failed_at`, and `fleet_error_code` on the Instance without holding an Operation lock ([A clone starts its fleet](/reference/development-containers#a-clone-starts-its-fleet)).
+`instance.fleet` waits for the inner fleet of a nested-fleet clone in the background alongside `instance.complete`, updating `fleet_ready_at`, `fleet_failed_at`, and `fleet_error_code` on the Instance without holding an Operation lock ([A clone starts its fleet](/reference/development-containers#a-clone-starts-its-fleet)). `InstanceFleetEngineFlow` composes it from catalogue primitives, each on the Node's part for the copy (`<node>:fleet-<id>`). It keeps the checks of the retired `instance.fleet_ready` one for one:
+
+| Step | Primitive and input | Polls |
+| --- | --- | --- |
+| `ready-<guest>`, one per nested guest | `incus.instance.read` of the guest in project `default`, through the copy's inner Incus: `socket` `/var/lib/incus/unix.socket` under `socket_root` `/var/lib/incus/containers/<project>_<name>/rootfs`, with `ready`, which waits as `incus admin waitready` does; 90 s | |
+| `start-<guest>` | `incus.instance.ensure` `running` through the same socket, 120 s; only for a guest that does not run (`EngineSkip`) | |
+| `link`, `unit` | `file.read` with `at`: the unit's wants link, and the unit with `content` for Orbit's marker | Every 1 s for up to 30 s, until the link is a link and the unit holds the marker |
+| `tunnel` | `systemd.unit.read` of `orbit-inner-fleet-tunnel.service` with `at`, 15 s | Every 250 ms until `active` or `failed` |
+| `restart` | `systemd.unit.restart` with `at` and `reset_failed`, only for a unit that read `failed`; it waits for the new run | |
+| `doctor` | `http.probe` with `at`: `POST` `{}` to `https://<hub>/api/v1/doctor` with `Host: gateway.orbit`, `insecure` and `prefix` `{"data":{"healthy":true` | Every 250 ms after each miss (`http.probe_unmet`) |
+| `nodes` | `http.probe` with `at`: `GET` `https://<hub>/api/v1/nodes` with `answer: "body"`, once | |
+| `fleet` | Gateway step: the verdict `{"fleet": "ready"\|"seed_without_tunnel", "started": [...]}` | |
+
+One deadline, 300 s from the run's start, bounds every order's budget and every poll ([Repeated steps](#repeated-steps)). A missing link or marker, and a unit whose restart answers `unit.restart_failed`, answers `seed_without_tunnel`, which fails the wait with `instance.fleet_tunnel_failed`. The verdict checks that every nested Node's agent is online and that the nested Gateway knows the operator's key. Any other failure is `instance.container_fleet_resume_failed` with the failed step `fleet`, as on main; an engine or executor code stays its own. Admission needs every action and every feature these orders use: `incus.instance.read_ready`, `incus.socket_root`, `file.read_at`, `file.read_content`, `systemd.unit.read_at`, `systemd.unit.restart_at`, `systemd.unit.restart_reset_failed`, `http.probe.at`, `http.probe.request`, `http.probe.prefix` and `http.probe.body`. A Node without one admits no wait, and the completion runs `clone-fleet`.
+
+A ready fleet takes 8 orders in 5 rounds: the three reads together, the two file reads together, then the unit, Doctor and the Nodes. A stopped guest adds one start, and a failed unit one restart. Each poll is one more order. A seed without the unit takes up to about 60 file reads in its 30 s. The worst case, a unit or Doctor that never answers, polls every 250 ms plus one round trip until the deadline: up to about 1,200 orders. `instance.fleet_ready` is retired (`RetiredActions`): a wait still bound to it fails as `instance.container_fleet_resume_failed`, so its fallback starts the fleet.
 
 ### instance.complete
 
@@ -576,6 +591,10 @@ Every minute, the reconciler sends an immediate deadline nudge to any unfinished
 A kind that implements `EngineWait` names the time before which a Gateway step must not run, from the steps as recorded. When such a step is ready before that time, the engine marks it sent, keeps the time as its `resend_at_ms`, and schedules its deadline for it. No process sleeps through the wait. The deadline, or the reconciler's nudge if the deadline was lost, runs the step once the time has passed; an earlier event runs nothing. A cancel during the wait sends nothing more, because the step published no order.
 
 `route.destroy` and `route.update` wait their DNS grace this way. A forward retry of `route.update` times it from the receipts of the attempt that committed the cutover.
+
+### Repeated steps
+
+A kind that implements `EngineRepeat` polls a Node read. After each receipt that settles the step, the flow names the time at which the step is sent again, or none. With a time, the engine puts the step back to sent, keeps the time as its `resend_at_ms` and schedules its deadline. The deadline, or the reconciler's nudge, sends the next order. No process waits between two polls, and each poll is one order. Without a time, the receipt settles the step as recorded. The step's own budget runs from its first send, so it bounds every repeat, and the flow owns any shorter deadline. A cancel or a receipt-bound run repeats nothing. Only a read repeats: a read-only primitive runs outside the executor's journal, so a resend of the same step reads again. `instance.fleet` polls its unit files, the tunnel unit and Doctor this way.
 
 ### Unneeded steps
 

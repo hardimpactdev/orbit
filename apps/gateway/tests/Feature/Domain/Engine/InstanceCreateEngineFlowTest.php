@@ -262,8 +262,10 @@ it('ends a failed create with the step Swamp names, the step\'s own code and the
 it('starts a nested clone\'s fleet in the background only from a seed with Orbit\'s tunnel unit, and only when the engine runs its wait', function (): void {
     $bus = Mockery::mock(MachineBus::class);
     $bus->shouldReceive('nodeActions')->andReturnUsing(fn (): array => $this->actions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(['incus.instance.read_ready', 'incus.socket_root', 'file.read_at', 'file.read_content', 'systemd.unit.read_at',
+        'systemd.unit.restart_at', 'systemd.unit.restart_reset_failed', 'http.probe.at', 'http.probe.request', 'http.probe.prefix', 'http.probe.body']);
     app()->instance(MachineBus::class, $bus);
-    $this->actions = ['instance.fleet_ready'];
+    $this->actions = ['incus.instance.read', 'incus.instance.ensure', 'file.read', 'systemd.unit.read', 'systemd.unit.restart', 'http.probe'];
     config(['orbit.engine.kinds' => ['instance.create']]);
     $nested = engineCloneOperation(static function (array $input): array {
         $input['direct_provisioning']['container']['clone']['fleet'] = true;
@@ -283,6 +285,7 @@ it('starts a nested clone\'s fleet in the background only from a seed with Orbit
     $this->actions = [];
     expect($background($nested, true))->toBeFalse();
     $this->actions = ['instance.fleet_ready'];
+    expect($background($nested, true))->toBeFalse();
     config(['orbit.engine.kinds' => []]);
     expect($background($nested, true))->toBeFalse();
 });

@@ -26,7 +26,7 @@ use Throwable;
 
 /**
  * `instance.fleet`: the wait for a nested-fleet clone's inner fleet, after its create (docs/reference/development-containers.md#a-clone-starts-its-fleet).
- * The create ends as soon as the clone's Conn Server answers; this Operation runs `instance.fleet_ready` on the engine beside the
+ * The create ends as soon as the clone's Conn Server answers; this Operation waits for it on the engine, in catalogue primitives ({@see InstanceFleetEngineFlow}), beside the
  * completion and records the fleet's ready time, or its failure, on the Instance's runtime. It holds no lock, so the completion, a
  * destroy and a sleep never wait for it. A destroy or a sleep of the Instance cancels it, and its end writes nothing to an Instance
  * that a removal owns or that is gone.
@@ -57,7 +57,7 @@ final readonly class InstanceFleetOperation implements OperationRecordCoordinato
 
     public function __construct(private OperationStore $operations) {}
 
-    /** Whether a clone's fleet can wait on the engine: the engine runs this kind and its Node reports `instance.fleet_ready`. */
+    /** Whether a clone's fleet can wait on the engine: the engine runs this kind and its Node reports every primitive and feature of the wait. */
     public static function runs(Operation $create): bool
     {
         return app(EngineKinds::class)->routes(self::draft($create));

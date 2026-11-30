@@ -104,7 +104,8 @@ final readonly class Engine
             return; // Not an engine order's receipt.
         }
         $operationId = (int) $match[1];
-        DB::transaction(function () use ($operationId, $match, $node, $line): void {
+        $repeat = null;
+        DB::transaction(function () use ($operationId, $match, $node, $line, &$repeat): void {
             $operation = Operation::query()->whereKey($operationId)->lockForUpdate()->first();
             if ($operation === null || ! self::owns($operation)) {
                 return;
@@ -115,10 +116,44 @@ final readonly class Engine
             }
             // A receipt for a retired step still in flight settles nothing: the step fails as retired (retire).
             if (! self::retire($operation, $step, self::nowMs())) {
+                $open = in_array($step->status, ['pending', 'sent'], true);
                 self::record($step, $line, self::requiresReceipt($operation) ? $operation : null);
+                $repeat = $open ? $this->repeat($operation, $step, $line) : null;
             }
         });
+        if ($repeat !== null) {
+            try {
+                $this->bus->scheduleDeadline($operationId, $match[2], $repeat[0], $repeat[1]);
+            } catch (Throwable $exception) {
+                // The step keeps its time: the reconciler's nudge sends it once that time has passed.
+                report($exception);
+            }
+        }
         $this->advance($operationId);
+    }
+
+    /**
+     * Sends a polling Node step again (EngineRepeat): when the receipt just settled it and the flow names a time, the step goes back
+     * to sent with that time as its resend, so its deadline sends the next order. A cancel or a receipt-bound run repeats nothing.
+     * Answers the step's send count and the time to schedule, or null.
+     *
+     * @param  array<string, mixed>  $line
+     * @return array{int, int}|null
+     */
+    private function repeat(Operation $operation, OperationEngineStep $step, array $line): ?array
+    {
+        $definition = $this->kinds->definition($operation->kind);
+        if (! $definition instanceof EngineRepeat || $step->node_id === 0 || ! in_array($step->status, ['done', 'failed'], true)
+            || $operation->cancel_requested_at !== null || self::requiresReceipt($operation)) {
+            return null;
+        }
+        $at = $definition->againAtMs($operation, $step->name, $line, $this->run($operation->id));
+        if ($at === null) {
+            return null;
+        }
+        $step->update(['status' => 'sent', 'done_ms' => null, 'output' => null, 'error_code' => null, 'error_detail' => null, 'resend_at_ms' => $at]);
+
+        return [$step->sends, $at];
     }
 
     /**
