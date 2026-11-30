@@ -1025,8 +1025,10 @@ A repository's own configuration can name keys that no fixed setting covers for 
 - `remote.*.uploadpack`, `receivepack` or `proxy`, and `uploadpack.*`;
 - a partial clone: `extensions.partialClone`, `remote.*.promisor` or `remote.*.partialCloneFilter`;
 - a bundle URI or list: `fetch.bundleURI` or any `bundle.*` key, and `promisor.acceptFromServer` or `core.alternateRefsCommand`;
-- `core.fsmonitor`, `hooksPath`, `sshCommand`, `askPass`, `gitProxy` or `worktree`;
+- `core.gitProxy` or `core.worktree`;
 - an `include` or `includeIf`.
+
+A repository may set `core.hooksPath`, `core.fsmonitor`, `core.sshCommand` and `core.askPass`, in any case. Every call sets each of them on the command line, and Git takes the command line's value over the repository's, so the repository's hooks, filesystem monitor, SSH command and askpass program never run. An executor that reads such a repository reports the `git.at_overridden_keys` feature. An earlier one refuses it with `git.repository_refused`, on the Node and inside an instance alike, as it refuses a work tree with Vite+'s hooks (`core.hooksPath=.vite-hooks/_`). So the Gateway sends a git order with `at` only to a Node that reports the feature.
 
 Every operand is checked before anything runs or changes. Paths are absolute and normal. A ref is a full name under `refs/` that `check-ref-format` accepts, and a branch is a name that cannot start with `-`. A URL is `https://` with a host and no user information, query, fragment, percent sign, space or control byte. Operands follow `--` or `--end-of-options`. An unknown field fails `git.input_invalid`, and the message never echoes a value from the input.
 

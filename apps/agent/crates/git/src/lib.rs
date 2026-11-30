@@ -13,7 +13,8 @@
 //! Every path, ref, URL and credential reference comes from the order; none is an Orbit name. Git runs as
 //! `/usr/bin/git` with an argument list fixed here, never through a shell, in a cleared environment, and with `--` or
 //! `--end-of-options` before each operand where Git takes it. Every operand is checked first, so none can read as an option.
-//! A repository whose own configuration could redirect a transport or run a program is refused before anything runs.
+//! A repository whose own configuration could redirect a transport or run a program is refused before anything runs, unless
+//! a fixed setting of the same key overrides that configuration on every call.
 
 mod bundle;
 mod checkout;
@@ -1143,7 +1144,10 @@ pub(crate) enum Kind {
 /// Configuration a repository may not hold, by lowercase key prefix and suffix: each can redirect a transport, start a
 /// program, or make a read write. Git applies the repository's own value where no fixed `-c` covers every name (a
 /// `protocol.<name>.allow`, a `url.<base>.insteadOf`, a filter or merge driver), so such a repository is refused instead.
-const REFUSED: [(&str, &str); 22] = [
+/// A key that a [`FIXED`] setting of the same key overrides on every call takes no effect, because Git takes the command
+/// line's value last, so it is not refused: `core.hooksPath`, `core.fsmonitor`, `core.sshCommand` and `core.askPass`
+/// (feature `git.at_overridden_keys`).
+const REFUSED: [(&str, &str); 18] = [
     ("url.", ".insteadof"),
     ("url.", ".pushinsteadof"),
     ("protocol.", ""),
@@ -1157,10 +1161,6 @@ const REFUSED: [(&str, &str); 22] = [
     ("remote.", ".uploadpack"),
     ("remote.", ".receivepack"),
     ("remote.", ".proxy"),
-    ("core.fsmonitor", ""),
-    ("core.hookspath", ""),
-    ("core.sshcommand", ""),
-    ("core.askpass", ""),
     ("core.gitproxy", ""),
     ("core.worktree", ""),
     ("include", ""),
@@ -1532,5 +1532,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // Every Git call of the family with `at` trusts the folder it runs in (`safe.directory`), so a repository the order's
         // user does not own reads as it does on the Node.
         (8, "git.worktree.read", &["git.at_safe_directory"]),
+        // Every Git call of the family reads a repository whose configuration sets a key that a fixed setting overrides on
+        // every call (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`) instead of refusing it.
+        (8, "git.worktree.read", &["git.at_overridden_keys"]),
     ]
 }

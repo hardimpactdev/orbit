@@ -73,9 +73,10 @@ final readonly class ContainerWorkspaceRead
     /**
      * The options of those reads it uses, each behind its own feature. `git.at_safe_directory` (ORB-6591) is required because guest
      * Git refuses a `.git` that `agent` does not own, as in ordinary copies, without `safe.directory` for the order's own path; until a
-     * Node reports it, that Node uses the predating `instance.work_read`.
+     * Node reports it, that Node uses the predating `instance.work_read`. `git.at_overridden_keys` is required because without it guest
+     * Git refuses a work tree whose configuration sets `core.hooksPath`, as Vite+'s hooks do, though every call overrides that key.
      */
-    public const array ComposedFeatures = ['git.at_safe_directory', 'git.history.count_set', 'git.history.reachable_not_remotes', 'git.history.reachable_sets',
+    public const array ComposedFeatures = ['git.at_overridden_keys', 'git.at_safe_directory', 'git.history.count_set', 'git.history.reachable_not_remotes', 'git.history.reachable_sets',
         'git.history.reachable_skip', 'git.history.reached', 'git.worktree.counts_only', 'git.worktree.heads_bound', 'git.worktree.lossy_names',
         'git.worktree.untracked_except'];
 
