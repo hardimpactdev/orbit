@@ -1,0 +1,41 @@
+file = "swamp/tests/gateway_release_scheduler_test.py"
+cost = 90
+inputs = [
+  "bin/gateway-container-move",
+  "bin/gateway-horizon-ready",
+  "bin/gateway-container-rollback",
+  "bin/gateway-container-site",
+  "bin/gateway-release-check",
+  "bin/gateway-release-phase",
+  "bin/gateway-rollback",
+  "swamp/scripts/gateway-release-container.sh",
+  "swamp/scripts/gateway-release-drain.sh",
+  "swamp/scripts/gateway-release-host-check.py",
+  "swamp/scripts/gateway-release-horizons.py",
+  "swamp/scripts/gateway-release-switch.sh",
+  "swamp/workflows/workflow-production-release-activate.yaml",
+  "swamp/tests/gateway_release_recovery_test.py",
+  "swamp/ansible/files/gateway-web/orbit-gateway-scheduler.service",
+  "swamp/ansible/files/gateway-web/orbit-gateway-scheduler.timer",
+]
+cases = [
+  "test_a_forward_release_stops_the_former_timer_before_starting_the_candidate",
+  "test_a_run_still_going_at_the_handover_finishes_before_the_candidate_timer_starts",
+  "test_a_run_that_outlasts_the_bound_is_stopped_before_the_candidate_timer_starts",
+  "test_the_first_release_with_the_timer_takes_over_from_schedule_work",
+  "test_a_timer_whose_unit_file_is_gone_still_stops_before_the_candidate_starts",
+  "test_a_failed_candidate_start_leaves_none_running_and_fails_the_release",
+  "test_a_former_live_kept_as_old_has_its_timer_not_enabled",
+  "test_a_rollback_target_that_kept_its_timer_enabled_starts_it_only_after_live_stopped",
+  "test_recover_completes_an_interrupted_scheduler_handover_with_one_scheduler",
+]
+[case_costs]
+"test_a_forward_release_stops_the_former_timer_before_starting_the_candidate" = 10
+"test_a_run_still_going_at_the_handover_finishes_before_the_candidate_timer_starts" = 10
+"test_a_run_that_outlasts_the_bound_is_stopped_before_the_candidate_timer_starts" = 10
+"test_the_first_release_with_the_timer_takes_over_from_schedule_work" = 10
+"test_a_timer_whose_unit_file_is_gone_still_stops_before_the_candidate_starts" = 10
+"test_a_failed_candidate_start_leaves_none_running_and_fails_the_release" = 10
+"test_a_former_live_kept_as_old_has_its_timer_not_enabled" = 10
+"test_a_rollback_target_that_kept_its_timer_enabled_starts_it_only_after_live_stopped" = 10
+"test_recover_completes_an_interrupted_scheduler_handover_with_one_scheduler" = 10
