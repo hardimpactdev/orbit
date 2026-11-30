@@ -139,9 +139,9 @@ def stub(name, args):
             prefix = f"{machine}-"
             names = {path.name.removeprefix(prefix).removesuffix(".unit").removesuffix(".execstart")
                      for path in state.glob(f"{prefix}*.service*")}
-            for name in sorted(names):
-                if name.endswith(".service"):
-                    print(f"{name} loaded inactive dead")
+            for unit_name in sorted(names):
+                if unit_name.endswith(".service"):
+                    print(f"{unit_name} loaded inactive dead")
         elif action == "list-units" and "--state=active" in args:
             # The running services that execute schedule:work: only those matter here.
             prefix = f"{machine}-"

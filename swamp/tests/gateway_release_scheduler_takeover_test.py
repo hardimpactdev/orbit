@@ -7,7 +7,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gateway_release_recovery_test import OPERATION
-from gateway_release_scheduler_test import ABSOLUTE, CUSTOM, LEGACY, RUN, TIMER, SchedulerFixture
+from gateway_release_scheduler_test import (
+    ABSOLUTE,
+    CUSTOM,
+    LEGACY,
+    RUN,
+    TIMER,
+    SchedulerFixture,
+)
 
 
 class GatewayReleaseSchedulerTakeover(SchedulerFixture):
