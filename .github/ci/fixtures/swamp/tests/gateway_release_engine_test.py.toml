@@ -1,5 +1,5 @@
 file = "swamp/tests/gateway_release_engine_test.py"
-cost = 160
+cost = 144
 inputs = [
   "bin/gateway-container-move",
   "bin/gateway-horizon-ready",
@@ -36,19 +36,19 @@ cases = [
   "test_without_the_bus_no_engine_moves",
 ]
 [case_costs]
-"test_a_forward_release_stops_the_former_live_consumer_before_starting_the_candidate" = 10
-"test_a_rollback_to_a_release_with_the_fix_stops_live_then_starts_the_target" = 10
-"test_the_first_release_with_the_fix_takes_the_host_consumer_over_and_keeps_no_engineless_old" = 10
-"test_a_failed_stop_lookup_keeps_the_candidate_consumer_stopped" = 10
-"test_a_candidate_without_an_engine_unit_is_refused_before_the_switch" = 10
-"test_a_failed_start_on_the_first_takeover_gives_the_engine_back_to_the_host_and_never_verifies" = 10
-"test_a_failed_start_on_a_forward_release_gives_the_engine_back_to_the_former_live" = 10
-"test_a_failed_start_on_the_move_gives_the_engine_back_to_the_host" = 10
-"test_the_move_stops_the_host_consumer_before_starting_the_candidate" = 10
-"test_a_crash_looping_consumer_is_not_ready" = 10
-"test_a_consumer_at_another_commit_is_not_ready" = 10
-"test_an_interrupted_drain_then_reboot_never_keeps_a_former_live_whose_engine_is_still_enabled" = 10
-"test_a_kept_former_live_has_its_engine_stopped_and_disabled" = 10
-"test_recover_after_a_deferred_public_failure_never_verifies_without_a_consumer" = 10
-"test_a_failed_public_check_on_the_takeover_with_an_old_release_leaves_a_recoverable_gateway" = 10
-"test_without_the_bus_no_engine_moves" = 10
+"test_a_forward_release_stops_the_former_live_consumer_before_starting_the_candidate" = 9
+"test_a_rollback_to_a_release_with_the_fix_stops_live_then_starts_the_target" = 9
+"test_the_first_release_with_the_fix_takes_the_host_consumer_over_and_keeps_no_engineless_old" = 9
+"test_a_failed_stop_lookup_keeps_the_candidate_consumer_stopped" = 9
+"test_a_candidate_without_an_engine_unit_is_refused_before_the_switch" = 9
+"test_a_failed_start_on_the_first_takeover_gives_the_engine_back_to_the_host_and_never_verifies" = 9
+"test_a_failed_start_on_a_forward_release_gives_the_engine_back_to_the_former_live" = 9
+"test_a_failed_start_on_the_move_gives_the_engine_back_to_the_host" = 9
+"test_the_move_stops_the_host_consumer_before_starting_the_candidate" = 9
+"test_a_crash_looping_consumer_is_not_ready" = 9
+"test_a_consumer_at_another_commit_is_not_ready" = 9
+"test_an_interrupted_drain_then_reboot_never_keeps_a_former_live_whose_engine_is_still_enabled" = 9
+"test_a_kept_former_live_has_its_engine_stopped_and_disabled" = 9
+"test_recover_after_a_deferred_public_failure_never_verifies_without_a_consumer" = 9
+"test_a_failed_public_check_on_the_takeover_with_an_old_release_leaves_a_recoverable_gateway" = 9
+"test_without_the_bus_no_engine_moves" = 9
