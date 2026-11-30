@@ -57,6 +57,8 @@ impl Host {
             for kind in ["mnt", "uts"] {
                 self.write(&format!("/proc/{process}/ns/{kind}"), process.as_bytes());
             }
+            self.write(&format!("/proc/{process}/cgroup"), b"0::/lxc.payload.copies_copy-1/init.scope\n");
+            std::fs::create_dir_all(self.path(&format!("/proc/{process}/root"))).expect("a root");
         }
         self
     }
@@ -76,7 +78,10 @@ impl System for Host {
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
         self.calls.borrow_mut().push(argv.to_vec());
         if argv == strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1?project=copies"]) {
-            return Ok(json!({"type": self.kind, "status": self.status}).to_string());
+            return Ok(json!({"type": self.kind, "status": self.status, "location": "none"}).to_string());
+        }
+        if argv == strings(&["/usr/bin/incus", "query", "/1.0"]) {
+            return Ok(json!({"environment": {"server_name": "beast", "server_clustered": false}}).to_string());
         }
         if argv != strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1/state?project=copies"]) {
             return Err(format!("unexpected {argv:?}"));
@@ -162,8 +167,15 @@ fn secret() -> SecretKey {
     SecretKey::from([7; 32])
 }
 
-fn recipient() -> String {
+pub(super) fn recipient() -> String {
     STANDARD.encode(secret().public_key().as_bytes())
+}
+
+/// The bytes a sealed answer holds, opened with the test's key.
+pub(super) fn open(answer: &str) -> Vec<u8> {
+    let value: Value = serde_json::from_str(answer).expect("JSON");
+    let sealed = STANDARD.decode(value["content"]["sealed"].as_str().expect("sealed")).expect("base64");
+    secret().unseal(&sealed).expect("opens with the Gateway's key")
 }
 
 fn answer(host: &Host, input: &Value) -> Result<String, &'static str> {
@@ -286,10 +298,10 @@ fn file_read_filesystem_at_resolves_under_the_init_root_and_keeps_every_link_ins
     let at = json!({"instance": {"project": "copies", "name": "copy-1"}});
     let expected = named(magic(host.root.path()));
     assert_eq!(answer(&host, &json!({"path": "/run/key", "filesystem": true, "at": at})), Ok(format!(r#"{{"state":"present","filesystem":"{expected}"}}"#)));
-    // A link that climbs out stays inside the root: the Node's `/etc` is not reached, so nothing is there.
-    assert_eq!(answer(&host, &json!({"path": "/run/up/passwd", "filesystem": true, "at": at})), Ok(json!({"state": "absent"}).to_string()));
+    // A link on the way is never followed, inside the root or out of it: the read fails.
+    assert_eq!(answer(&host, &json!({"path": "/run/up/passwd", "filesystem": true, "at": at})), Err("file.read_failed"));
     let query = strings(&["/usr/bin/incus", "query", "/1.0/instances/copy-1/state?project=copies"]);
-    assert_eq!(host.calls.borrow().iter().filter(|argv| **argv == query).count(), 4, "one query before and one after each read");
+    assert_eq!(host.calls.borrow().iter().filter(|argv| **argv == query).count(), 3, "one query before and one after the read, and one before the read that a link on the way fails");
     // An init that changed during the read fails it; a stopped instance fails before any open.
     *host.pids.borrow_mut() = vec![4242, 5151];
     assert_eq!(answer(&host, &json!({"path": "/run/key", "filesystem": true, "at": at})), Err("file.read_failed"));

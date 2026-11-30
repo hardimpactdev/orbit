@@ -278,18 +278,7 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             if !at.valid() || !crate::bounded(&path) || !link_scope(&path) || !link_target(&target) {
                 return Err(invalid("link"));
             }
-            // The parent must read as a folder, itself, for a new link as for a replaced one.
-            parent(&at, &path)?;
-            match at.kind(system, &path).map_err(failed)? {
-                Some(Kind::Link) if at.link_target(system, &path).map_err(failed)?.as_deref() == Some(target.as_bytes()) => return Ok(0),
-                Some(Kind::Link) | None => {}
-                Some(kind) => return Err(failed(format!("{path} is a {kind:?}, not a link"))),
-            }
-            at.symlink(system, &path, &target).map_err(failed)?;
-            if at.kind(system, &path).map_err(failed)? != Some(Kind::Link) || at.link_target(system, &path).map_err(failed)?.as_deref() != Some(target.as_bytes()) {
-                return Err(failed(format!("{path} read-back")));
-            }
-            Ok(1)
+            link_in(system, &at, &path, &target).map_err(failed)
         }
         InInput::Absent { at, path, recursive } => {
             if !at.valid() || !absolute(&path) {
@@ -309,20 +298,74 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
     }
 }
 
-/// Where a link inside an instance may be: a unit's `.wants` or `.requires` folder of `/etc/systemd/system`, the system trust
-/// folder `/etc/ssl/certs`, or a dot folder of a home (`/root/.<name>/…`, `/home/<user>/.<name>/…`); never a path with a `.git`
-/// or `hooks` component.
+/// The only places a link inside an instance may be, the destinations row 2 links into (ORB-6605's parity rows), each matched
+/// whole: the four agent instruction links of the clone's account, a `.socket` unit in `sockets.target.wants`, and the two
+/// trust links that `update-ca-certificates` makes in `/etc/ssl/certs`, a `.pem` name and its `<8 hex>.<n>` hash name. Every
+/// other path is refused.
 fn link_scope(path: &str) -> bool {
-    let parts: Vec<&str> = path.split('/').skip(1).collect();
-    if parts.iter().any(|part| *part == ".git" || *part == "hooks") {
-        return false;
+    const EXACT: &[&str] = &["/home/agent/.claude/CLAUDE.md", "/home/agent/.codex/AGENTS.md", "/home/agent/.claude/skills", "/home/agent/.agents/skills"];
+    let name = |name: &str, suffix: &str| {
+        name.strip_suffix(suffix).is_some_and(|stem| !stem.is_empty() && !stem.starts_with(['.', '-']) && stem.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.@:".contains(&byte)))
+    };
+    let hash = |leaf: &str| leaf.split_once('.').is_some_and(|(hash, n)| hash.len() == 8 && hash.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) && (1..=2).contains(&n.len()) && n.bytes().all(|byte| byte.is_ascii_digit()));
+    if EXACT.contains(&path) {
+        return true;
     }
-    match parts.as_slice() {
-        ["etc", "systemd", "system", wants, _] => std::path::Path::new(wants).extension().is_some_and(|extension| extension == "wants" || extension == "requires"),
-        ["etc", "ssl", "certs", _] => true,
-        ["root", dot, _, ..] | ["home", _, dot, _, ..] => dot.len() > 1 && dot.starts_with('.') && *dot != "..",
+    match path.rsplit_once('/') {
+        Some(("/etc/systemd/system/sockets.target.wants", leaf)) => name(leaf, ".socket"),
+        Some(("/etc/ssl/certs", leaf)) => name(leaf, ".pem") || hash(leaf),
         _ => false,
     }
+}
+
+/// Converges the link at `path` inside a verified local container ([`At::guest`]) to `target`, and answers 1 for a change and
+/// 0 when it already points there. Its parent opens from the init's root with no link on the way, the parent itself included,
+/// and no mount crossed, so the folder is the one `path` names; the entry itself is read with `readlinkat` in it, and anything
+/// but a link or nothing there fails and nothing changes.
+///
+/// The new link is made under a name of its own in that folder with `symlinkat`, which fails for a name that is there,
+/// takes the owner of the container's `/`, its root as `incus file` made links (`AT_SYMLINK_NOFOLLOW`), and moves into place with `renameat2`: `RENAME_NOREPLACE` where nothing
+/// was, else `RENAME_EXCHANGE`, after which the entry it took the place of must be a link, or the exchange is undone and the
+/// call fails. The old link goes, the folder is synced, the target is read back as bytes, and the init's pid is read again.
+fn link_in(system: &impl System, at: &At, path: &str, target: &str) -> Result<u32, String> {
+    use rustix::fs::{AtFlags, RenameFlags};
+    let (parent, leaf) = crate::guest::split(path).ok_or_else(|| format!("{path} has no parent"))?;
+    let guest = at.guest(system)?;
+    let folder = guest.folder(parent)?.ok_or_else(|| format!("the parent of {path} is not there"))?;
+    let changed = match crate::guest::read_link(&folder, leaf)? {
+        Err(kind) => return Err(format!("{path} is a {kind}, not a link")),
+        Ok(Some(held)) if held == target.as_bytes() => 0,
+        Ok(held) => {
+            let (uid, gid) = guest.root_owner()?;
+            let temporary = crate::guest::temporary(leaf);
+            rustix::fs::symlinkat(target, &folder, temporary.as_str()).map_err(|error| format!("{temporary}: {error}"))?;
+            let undo = |error: String| {
+                let _ = rustix::fs::unlinkat(&folder, temporary.as_str(), AtFlags::empty());
+                error
+            };
+            rustix::fs::chownat(&folder, temporary.as_str(), Some(rustix::fs::Uid::from_raw(uid)), Some(rustix::fs::Gid::from_raw(gid)), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| undo(format!("{temporary}: {error}")))?;
+            let flags = if held.is_some() { RenameFlags::EXCHANGE } else { RenameFlags::NOREPLACE };
+            rustix::fs::renameat_with(&folder, temporary.as_str(), &folder, leaf, flags).map_err(|error| undo(format!("{path}: {error}")))?;
+            if held.is_some() {
+                // The entry now under the temporary name is the one replaced: it must still be a link.
+                if !matches!(crate::guest::read_link(&folder, &temporary), Ok(Ok(Some(_)))) {
+                    let _ = rustix::fs::renameat_with(&folder, temporary.as_str(), &folder, leaf, RenameFlags::EXCHANGE);
+                    let _ = rustix::fs::unlinkat(&folder, temporary.as_str(), AtFlags::empty());
+                    return Err(format!("{path} changed during the call and is not a link"));
+                }
+                rustix::fs::unlinkat(&folder, temporary.as_str(), AtFlags::empty()).map_err(|error| format!("{temporary}: {error}"))?;
+            }
+            crate::guest::sync(&folder)?;
+            1
+        }
+    };
+    let back = crate::guest::read_link(&folder, leaf)?;
+    at.still(system, &guest)?;
+    if back != Ok(Some(target.as_bytes().to_vec())) {
+        return Err(format!("{path} read-back"));
+    }
+    Ok(changed)
 }
 
 /// Whether `incus file create` keeps `target` as it is spelled: 1 to 4095 bytes, no NUL or line break, no leading `-`, and in

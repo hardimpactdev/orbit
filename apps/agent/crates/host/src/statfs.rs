@@ -1,15 +1,14 @@
 //! `file.read` with `filesystem: true`: the type of the file system that holds one path, read with `fstatfs` on a descriptor
 //! of the path itself, opened `O_PATH | O_NOFOLLOW`, so nothing is read and a final link is not followed.
 //!
-//! With `at`, the path is inside one running Incus instance: it resolves under `/proc/<init pid>/root` with
-//! `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, so every link stays inside the instance's root and its mounts are those
-//! of the instance. The pid is the instance's init from the Incus API's `/1.0/instances/<name>/state`, read again after the
-//! read: a pid that changed or ended between the two fails the read. The instance must be a container whose init has a mount
-//! namespace of its own ([`At::container_pid`]). Nothing runs inside the instance.
+//! With `at`, the path is inside one verified local container ([`At::guest`]): it resolves from the descriptor of its init's
+//! root with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, so no link on the way is followed and the mounts crossed are
+//! those of the container, whose types are what the option reports. The init's pid is read again after the read: a pid that
+//! changed or ended between the two fails the read. Nothing runs inside the instance.
 
 use std::os::fd::OwnedFd;
 
-use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::fs::{Mode, OFlags};
 
 use crate::at::At;
 use crate::read::Read;
@@ -32,8 +31,8 @@ const NAMES: &[(u64, &str)] = &[
 ];
 
 /// `{"state": "present", "filesystem"}`, `{"state": "present", "type": "symlink"}` for a final link, which is never reported
-/// through, or `absent` when nothing is at the path. With `at`, the instance must be a local container whose init does not
-/// share the executor's mount namespace.
+/// through, or `absent` when nothing is at the path. With `at`, the instance must be a verified local container, and a link
+/// on the way fails.
 ///
 /// # Errors
 ///
@@ -44,14 +43,13 @@ pub(crate) fn filesystem(system: &impl System, at: Option<&At>, shown: &str) -> 
     let opened = match at {
         None => rustix::fs::open(system.path(shown), OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()),
         Some(at) => {
-            let pid = at.container_pid(system, &["mnt"]).map_err(failed)?;
-            let root = rustix::fs::open(system.path(&format!("/proc/{pid}/root")), OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
-                .map_err(|error| failed(format!("the instance's root: {error}")))?;
-            let opened = rustix::fs::openat2(&root, shown, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS);
-            if at.container_pid(system, &["mnt"]).map_err(failed)? != pid {
-                return Err(failed("the instance's init changed during the read".to_owned()));
+            let guest = at.guest(system).map_err(failed)?;
+            let entry = guest.entry_across_mounts(shown).map_err(failed)?;
+            at.still(system, &guest).map_err(failed)?;
+            match entry {
+                Some(entry) => Ok(entry),
+                None => Err(rustix::io::Errno::NOENT),
             }
-            opened
         }
     };
     let fd: OwnedFd = match opened {

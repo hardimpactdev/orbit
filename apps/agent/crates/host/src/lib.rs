@@ -33,6 +33,7 @@ mod account;
 mod account_ensure;
 mod acl;
 mod at;
+mod guest;
 mod conn;
 mod config;
 mod dotenv;
@@ -60,6 +61,8 @@ mod tests;
 mod account_tests;
 #[cfg(test)]
 mod at_tests;
+#[cfg(test)]
+mod guest_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
@@ -356,33 +359,6 @@ pub trait System {
     /// Why the root or the paths are refused.
     fn inner_incus(&self, socket_root: &str, socket: &str) -> Result<Box<dyn InnerIncus>, String> {
         orbit_executor_incus::Inner::open(socket_root, socket).map(|inner| -> Box<dyn InnerIncus> { Box::new(inner) }).map_err(|failure| failure.detail)
-    }
-
-    /// The inode of namespace `kind` (`mnt`, `uts`) of process `pid`, or of the executor itself for `None`.
-    ///
-    /// # Errors
-    ///
-    /// The system error of the `stat`.
-    fn namespace(&self, pid: Option<u32>, kind: &str) -> Result<u64, String> {
-        use std::os::unix::fs::MetadataExt as _;
-        let process = pid.map_or_else(|| "self".to_owned(), |pid| pid.to_string());
-        let path = self.path(&format!("/proc/{process}/ns/{kind}"));
-        std::fs::metadata(&path).map(|meta| meta.ino()).map_err(|error| format!("{}: {error}", path.display()))
-    }
-
-    /// Renames the entry `from` to `to` in the folder `folder` inside the root of process `pid`: the folder resolves under
-    /// `/proc/<pid>/root` with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` and its final link refused, and `renameat`
-    /// replaces the named entry itself, never what a link or another name of it points to.
-    ///
-    /// # Errors
-    ///
-    /// The system error of an open or of the rename.
-    fn rename_in_root(&self, pid: u32, folder: &str, from: &str, to: &str) -> Result<(), String> {
-        use rustix::fs::{Mode, OFlags, ResolveFlags};
-        let root = rustix::fs::open(self.path(&format!("/proc/{pid}/root")), OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("the root: {error}"))?;
-        let folder = rustix::fs::openat2(&root, folder, OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS)
-            .map_err(|error| format!("{folder}: {error}"))?;
-        rustix::fs::renameat(&folder, from, &folder, to).map_err(|error| format!("rename: {error}"))
     }
 
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.

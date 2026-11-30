@@ -1,0 +1,280 @@
+//! A verified local container, reached through its init's root on this host: what `file.ensure` `link`, `file.read`
+//! `filesystem` and `seal_to`, and `hostname.ensure` with `at` act inside. No `incus file` call reads or writes the entry, so no
+//! probe is ever separate from the act: every path walks from one descriptor of the container's root with `openat2`, and the
+//! entry itself is opened, read, linked or renamed through the descriptor of its verified parent.
+//!
+//! [`At::guest`] establishes the container before any action:
+//! - `incus query /1.0/instances/<name>` reads `type: container`, and its `location` is this host's own Incus server name
+//!   (`/1.0`'s `environment.server_name`), unless that server is not clustered;
+//! - its state reads `Running` with an init pid above 1;
+//! - `/proc/<pid>`, opened once, names the instance's payload cgroup in its `cgroup` (`lxc.payload.<name>`, or
+//!   `lxc.payload.<project>_<name>` outside the `default` project, as the first component of the cgroup v2 path), and its
+//!   `mnt` and `uts` namespaces differ from the executor's own;
+//! - its `root`, opened through that same `/proc/<pid>` descriptor, is the root every walk starts from.
+//!
+//! [`At::still`] reads the pid again at the end, and a pid that changed, or a process that ended, fails.
+
+use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
+
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::io::Errno;
+use serde_json::Value;
+
+use crate::at::At;
+use crate::System;
+
+/// How every path inside the container resolves: beneath its root, through no link at all and on the root's own mount.
+pub(crate) const WALK: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS).union(ResolveFlags::NO_XDEV);
+
+/// The most of `/proc/<pid>/cgroup` that is read.
+const CGROUP_BOUND: usize = 4096;
+
+/// The time limit of one `incus query`.
+const QUERY_SECONDS: u32 = 10;
+
+/// A local container whose init has been verified, with the descriptors of its `/proc` folder and of its root.
+pub(crate) struct Guest {
+    pub(crate) pid: u32,
+    process: OwnedFd,
+    root: OwnedFd,
+}
+
+/// A plain file inside the container, read whole: its bytes, numeric owner and permission bits as this host sees them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Plain {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mode: u32,
+}
+
+/// What a bounded read of an entry found.
+#[derive(Debug)]
+pub(crate) enum Found {
+    Absent,
+    Plain(Plain),
+    /// Anything but a plain file: a link, a folder, a device, a FIFO or a socket, by its name.
+    Other(&'static str),
+}
+
+/// The name of an entry's type.
+pub(crate) fn kind_name(kind: FileType) -> &'static str {
+    match kind {
+        FileType::RegularFile => "file",
+        FileType::Directory => "directory",
+        FileType::Symlink => "symlink",
+        FileType::Fifo => "fifo",
+        FileType::Socket => "socket",
+        FileType::CharacterDevice => "char_device",
+        FileType::BlockDevice => "block_device",
+        FileType::Unknown => "unknown",
+    }
+}
+
+/// `path` as `openat2(RESOLVE_BENEATH)` takes it: relative to the root, `.` for the root itself.
+fn relative(path: &str) -> &str {
+    match path.trim_start_matches('/') {
+        "" => ".",
+        rest => rest,
+    }
+}
+
+/// The parent folder and the final name of an absolute path; `None` for `/`.
+pub(crate) fn split(path: &str) -> Option<(&str, &str)> {
+    path.rsplit_once('/').filter(|(_, leaf)| !leaf.is_empty()).map(|(parent, leaf)| (if parent.is_empty() { "/" } else { parent }, leaf))
+}
+
+/// A name of its own for a new entry in a folder: `.<leaf>.<executor pid>-<nanoseconds>`. Created exclusively, so a name that
+/// is there fails rather than being reused.
+pub(crate) fn temporary(leaf: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.subsec_nanos());
+    format!(".{leaf}.{}-{nanos}", std::process::id())
+}
+
+impl At {
+    /// The container, verified as [the module](self) describes, before any action; else why not.
+    pub(crate) fn guest(&self, system: &impl System) -> Result<Guest, String> {
+        let name = self.name();
+        let info: Value = serde_json::from_str(&system.run(QUERY_SECONDS, &self.info())?).map_err(|error| format!("{name}: {error}"))?;
+        match info.get("type").and_then(Value::as_str) {
+            Some("container") => {}
+            other => return Err(format!("{name} is not a container: {}", other.unwrap_or("no type"))),
+        }
+        let server: Value = serde_json::from_str(&system.run(QUERY_SECONDS, &Self::server())?).map_err(|error| format!("the server: {error}"))?;
+        let environment = server.get("environment");
+        let clustered = environment.and_then(|environment| environment.get("server_clustered")).and_then(Value::as_bool).ok_or("the server does not say whether it is clustered")?;
+        if clustered {
+            let own = environment.and_then(|environment| environment.get("server_name")).and_then(Value::as_str).filter(|own| !own.is_empty()).ok_or("the server has no name")?;
+            if info.get("location").and_then(Value::as_str) != Some(own) {
+                return Err(format!("{name} is not on this server"));
+            }
+        }
+        let pid = self.pid(system)?;
+        let process = rustix::fs::open(system.path(&format!("/proc/{pid}")), OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("/proc/{pid}: {error}"))?;
+        let cgroup = self.payload();
+        if !payload_cgroup(&bounded_read(&process, "cgroup", CGROUP_BOUND)?, &cgroup) {
+            return Err(format!("{name}'s init is not in {cgroup}"));
+        }
+        for kind in ["mnt", "uts"] {
+            let theirs = rustix::fs::statat(&process, format!("ns/{kind}"), AtFlags::empty()).map_err(|error| format!("ns/{kind}: {error}"))?;
+            let ours = rustix::fs::stat(system.path(&format!("/proc/self/ns/{kind}"))).map_err(|error| format!("ns/{kind}: {error}"))?;
+            if (theirs.st_dev, theirs.st_ino) == (ours.st_dev, ours.st_ino) {
+                return Err(format!("{name} shares the executor's {kind} namespace"));
+            }
+        }
+        let root = rustix::fs::openat(&process, "root", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("the root: {error}"))?;
+        Ok(Guest { pid, process, root })
+    }
+
+    /// That the container's init is still the verified one: its pid reads again unchanged, and its `/proc` folder still answers.
+    pub(crate) fn still(&self, system: &impl System, guest: &Guest) -> Result<(), String> {
+        if self.pid(system)? != guest.pid || rustix::fs::statat(&guest.process, "cgroup", AtFlags::empty()).is_err() {
+            return Err("the instance's init changed during the call".to_owned());
+        }
+        Ok(())
+    }
+
+    /// The init's pid from the instance's state, which must read `Running`.
+    fn pid(&self, system: &impl System) -> Result<u32, String> {
+        let answer = system.run(QUERY_SECONDS, &self.state())?;
+        self.running(&answer)?;
+        let state: Value = serde_json::from_str(&answer).map_err(|error| error.to_string())?;
+        state.get("pid").and_then(Value::as_u64).and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 1).ok_or_else(|| "the state holds no init pid".to_owned())
+    }
+}
+
+/// Whether a `/proc/<pid>/cgroup` names `payload` as the first component of its cgroup v2 path.
+pub(crate) fn payload_cgroup(text: &[u8], payload: &str) -> bool {
+    let text = String::from_utf8_lossy(text);
+    text.lines().filter_map(|line| line.strip_prefix("0::/")).any(|path| path.split('/').next() == Some(payload))
+}
+
+/// Up to `bound` bytes of `name` in `folder`; more fails.
+fn bounded_read(folder: &OwnedFd, name: &str, bound: usize) -> Result<Vec<u8>, String> {
+    let file = rustix::fs::openat(folder, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("{name}: {error}"))?;
+    read_up_to(&file, bound).map_err(|error| format!("{name}: {error}"))?.ok_or_else(|| format!("{name} is larger than {bound} bytes"))
+}
+
+/// Every byte of `file`, or `None` past `bound`: at most `bound` and one bytes are read.
+fn read_up_to(file: &OwnedFd, bound: usize) -> Result<Option<Vec<u8>>, Errno> {
+    let mut bytes = vec![0; bound + 1];
+    let mut at = 0;
+    loop {
+        let read = rustix::io::read(file, &mut bytes[at..])?;
+        if read == 0 {
+            bytes.truncate(at);
+            return Ok(Some(bytes));
+        }
+        at += read;
+        if at > bound {
+            return Ok(None);
+        }
+    }
+}
+
+impl Guest {
+    /// The folder at `path`, opened for reading from the root with [`WALK`]: no link anywhere on the way, the folder itself
+    /// included, and no mount crossed. `None` when a component is missing.
+    pub(crate) fn folder(&self, path: &str) -> Result<Option<OwnedFd>, String> {
+        match rustix::fs::openat2(&self.root, relative(path), OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), WALK) {
+            Ok(folder) => Ok(Some(folder)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(Errno::LOOP) => Err(format!("{path}: a link is on the way")),
+            Err(Errno::XDEV) => Err(format!("{path}: another mount is on the way")),
+            Err(error) => Err(format!("{path}: {error}")),
+        }
+    }
+
+    /// The owner of the container's own `/` as this host sees it: the container's root, through its id map.
+    pub(crate) fn root_owner(&self) -> Result<(u32, u32), String> {
+        let stat = rustix::fs::fstat(&self.root).map_err(|error| format!("the root: {error}"))?;
+        Ok((stat.st_uid, stat.st_gid))
+    }
+
+    /// The entry at `path` itself, opened `O_PATH | O_NOFOLLOW` from the root with `openat2(RESOLVE_BENEATH |
+    /// RESOLVE_NO_SYMLINKS)`: no link on the way, a final link opened as itself, and mounts crossed, so the file system that
+    /// holds the entry is the one it is on. `None` when it is missing.
+    pub(crate) fn entry_across_mounts(&self, path: &str) -> Result<Option<OwnedFd>, String> {
+        match rustix::fs::openat2(&self.root, relative(path), OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(Errno::LOOP) => Err(format!("{path}: a link is on the way")),
+            Err(error) => Err(format!("{path}: {error}")),
+        }
+    }
+}
+
+/// The plain file `leaf` in `folder`, read whole up to `bound` bytes. The entry opens `O_PATH | O_NOFOLLOW`, so nothing is
+/// read and a link is never followed; only when `fstat` reports a regular file is that same inode opened for reading, through
+/// the executor's own `/proc/self/fd/<n>`, and checked again. A device, FIFO, socket, folder or link is never opened for
+/// reading. A file larger than `bound` fails.
+pub(crate) fn read_plain(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<Found, String> {
+    let entry = match rustix::fs::openat(folder, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+        Ok(entry) => entry,
+        Err(Errno::NOENT) => return Ok(Found::Absent),
+        Err(error) => return Err(format!("{leaf}: {error}")),
+    };
+    let stat = rustix::fs::fstat(&entry).map_err(|error| format!("{leaf}: {error}"))?;
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind != FileType::RegularFile {
+        return Ok(Found::Other(kind_name(kind)));
+    }
+    // The descriptor's own magic link names exactly the inode just looked at, so it is followed, once.
+    let file = rustix::fs::open(format!("/proc/self/fd/{}", entry.as_raw_fd()), OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|error| format!("{leaf}: {error}"))?;
+    let again = rustix::fs::fstat(&file).map_err(|error| format!("{leaf}: {error}"))?;
+    if (again.st_dev, again.st_ino) != (stat.st_dev, stat.st_ino) || FileType::from_raw_mode(again.st_mode) != FileType::RegularFile {
+        return Err(format!("{leaf} changed during the read"));
+    }
+    let bytes = read_up_to(&file, bound).map_err(|error| format!("{leaf}: {error}"))?.ok_or_else(|| format!("{leaf} is larger than the read bound"))?;
+    Ok(Found::Plain(Plain { bytes, uid: again.st_uid, gid: again.st_gid, mode: again.st_mode & 0o7777 }))
+}
+
+/// The target of the link `leaf` in `folder` as its bytes, read with `readlinkat`; `Ok(None)` when nothing is there, and the
+/// type of any other entry.
+pub(crate) fn read_link(folder: &OwnedFd, leaf: &str) -> Result<Result<Option<Vec<u8>>, &'static str>, String> {
+    match rustix::fs::readlinkat(folder, leaf, Vec::new()) {
+        Ok(target) => Ok(Ok(Some(target.into_bytes()))),
+        Err(Errno::NOENT) => Ok(Ok(None)),
+        Err(Errno::INVAL) => {
+            let stat = stat_of(folder, leaf)?;
+            Ok(Err(stat.map_or("absent", |stat| kind_name(FileType::from_raw_mode(stat.st_mode)))))
+        }
+        Err(error) => Err(format!("{leaf}: {error}")),
+    }
+}
+
+/// The entry `leaf` in `folder` itself, `None` when it is missing.
+pub(crate) fn stat_of(folder: &OwnedFd, leaf: &str) -> Result<Option<Stat>, String> {
+    match rustix::fs::statat(folder, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(format!("{leaf}: {error}")),
+    }
+}
+
+/// Writes `bytes` to a new entry `temporary` in `folder` (`O_CREAT | O_EXCL | O_NOFOLLOW`, so a name that is there, a link or
+/// another hard link included, fails), sets its owner and mode on the descriptor, and syncs it.
+pub(crate) fn stage(folder: &OwnedFd, temporary: &str, bytes: &[u8], uid: u32, gid: u32, mode: u32) -> Result<(), String> {
+    let failed = |error: Errno| format!("{temporary}: {error}");
+    let file = rustix::fs::openat(folder, temporary, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)).map_err(failed)?;
+    let written = (|| {
+        let mut at = 0;
+        while at < bytes.len() {
+            at += rustix::io::write(&file, &bytes[at..])?;
+        }
+        rustix::fs::fchown(&file, Some(rustix::fs::Uid::from_raw(uid)), Some(rustix::fs::Gid::from_raw(gid)))?;
+        rustix::fs::fchmod(&file, Mode::from_raw_mode(mode))?;
+        rustix::fs::fsync(&file)
+    })();
+    if let Err(error) = written {
+        let _ = rustix::fs::unlinkat(folder, temporary, AtFlags::empty());
+        return Err(failed(error));
+    }
+    Ok(())
+}
+
+/// Syncs a folder's entries, so a rename in it survives a crash.
+pub(crate) fn sync(folder: &impl AsFd) -> Result<(), String> {
+    rustix::fs::fsync(folder).map_err(|error| format!("sync: {error}"))
+}

@@ -25,6 +25,8 @@ const NOATIME: i32 = 0o1_000_000;
 const MOST: u32 = 32 * 1024;
 /// With `at`, the most bytes one `incus file pull` may write on the Node: 1 MiB, and one byte more that marks a larger entry.
 const STAGED: u64 = 1024 * 1024 + 1;
+/// The most bytes a sealed read inside a container reads: 1 MiB.
+const SEALED_BOUND: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,17 +188,23 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     seal(read, &key).map_err(sealed_failure("the seal"))
 }
 
-/// A sealed range inside the instance: what the entry is, then the plain file's bytes from one `incus file pull` without
-/// `--archive`, which refuses a folder, bounded to [`STAGED`] bytes for the whole transfer. It answers no owner or mode.
+/// A sealed range inside a verified local container ([`At::guest`]): the parent folder opens from the init's root with no
+/// link on the way and no mount crossed, and the entry itself is read with [`crate::guest::read_plain`], never followed and
+/// only as a regular file of at most 1 MiB, so a link, device, FIFO or folder at the path is refused and nothing else is read.
+/// It answers no owner or mode.
 fn read_sealed_in(system: &impl System, at: &At, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
     let failed = |detail: String| Failure::new("file.read_failed", format!("{shown}: {detail}"));
-    match at.kind_within(system, shown, Some(STAGED)).map_err(failed)? {
-        None => return Ok(Read::Absent),
-        Some(Kind::File) => {}
-        Some(kind) => return Err(failed(format!("content of a {kind:?}"))),
-    }
-    let Some(bytes) = at.bytes_within(system, shown, STAGED).map_err(failed)? else {
-        return Ok(Read::Absent);
+    let (parent, leaf) = crate::guest::split(shown).ok_or_else(|| failed("not a file".to_owned()))?;
+    let guest = at.guest(system).map_err(failed)?;
+    let found = match guest.folder(parent).map_err(failed)? {
+        None => crate::guest::Found::Absent,
+        Some(folder) => crate::guest::read_plain(&folder, leaf, SEALED_BOUND).map_err(failed)?,
+    };
+    at.still(system, &guest).map_err(failed)?;
+    let bytes = match found {
+        crate::guest::Found::Absent => return Ok(Read::Absent),
+        crate::guest::Found::Other(kind) => return Err(failed(format!("content of a {kind}"))),
+        crate::guest::Found::Plain(plain) => plain.bytes,
     };
     let (sha256, content, size) = pass(&mut bytes.as_slice(), range).map_err(|error| failed(error.to_string()))?;
     Ok(Read::Inside { kind: "file", sha256: Some(sha256), uid: None, gid: None, mode: None, content, size })
