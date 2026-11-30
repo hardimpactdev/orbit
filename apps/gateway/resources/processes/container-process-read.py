@@ -24,7 +24,7 @@ def read_command(project, container, unit, lines=None):
             return ["sudo", "-n", "--", "/usr/local/libexec/orbit-instance-release-control", *owner.groups(),
                     "process", "logs" if lines else "status", unit] + ([lines] if lines else [])
         if not re.fullmatch(r"[0-9a-f]{40}", container) or not re.fullmatch(
-            r"orbit-process-[1-9][0-9]*-horizon\.service", unit
+            r"orbit-process-[1-9][0-9]*-(?:schedule-work|horizon)\.service", unit
         ):
             raise ValueError("invalid serving Gateway Process")
         return ["sudo", "-n", "--", "/usr/local/libexec/orbit-gateway-unit", container, "logs" if lines else "status", unit] + ([lines] if lines else [])

@@ -200,8 +200,8 @@ Deno.test("a failed drain starts what it stopped, and the drain stops no task gu
     const rescue = plays.find((p) => p.name === "Drain the Node")!.tasks.find((t) => t.name === "Drain the Node")!.rescue as Task[];
     assertEquals(rescue.map((t) => t["ansible.builtin.import_tasks"]), ["tasks/fleet-reboot-drain-undo.yml", "tasks/fleet-reboot-failed.yml"]);
     const undo = parse(await Deno.readTextFile(`${ansible}tasks/fleet-reboot-drain-undo.yml`)) as Task[];
-    assertEquals(undo.map((t) => t.name), ["Start the stopped runners again", "Start the Gateway scheduler and Horizon again", "Start the drained units in the serving Gateway",
-        "Start the serving container's scheduler again"]);
+    assertEquals(undo.map((t) => t.name), ["Start the stopped runners again", "Start the Gateway scheduler and Horizon again", "Start the serving container's scheduler again",
+        "Start the drained units in the serving Gateway"]);
     assertEquals(undo[1].when, "target.gateway.release is not defined");
     assertEquals(undo[2].when, "target.gateway.release is defined");
     assertEquals(undo[3].when, "target.gateway.release is defined");
@@ -484,8 +484,8 @@ Deno.test("a moved Gateway's scheduler timer drains, starts again and is checked
         const check = plays.flatMap((p) => p.tasks).flatMap((t) => (t.block as Task[] | undefined) ?? [t]);
         const tasks = local([
             fromFile("fleet-reboot-drain-gateway.yml", "Stop the serving container's scheduler"),
-            fromFile("fleet-reboot-drain-undo.yml", "Start the drained units in the serving Gateway"),
             fromFile("fleet-reboot-drain-undo.yml", "Start the serving container's scheduler again"),
+            fromFile("fleet-reboot-drain-undo.yml", "Start the drained units in the serving Gateway"),
             check.find((t) => t.name === "Wait for the serving Gateway's services")!,
             check.find((t) => t.name === "Wait for the scheduler timer in the serving Gateway container")!,
         ]);
@@ -496,11 +496,36 @@ Deno.test("a moved Gateway's scheduler timer drains, starts again and is checked
         const exec = `incus --force-local --project orbit-releases exec gateway-${release.slice(0, 12)} -- systemctl`;
         assertEquals((await Deno.readTextFile(`${folder}/calls`)).trim().split("\n"), [
             `${exec} stop orbit-gateway-scheduler.timer orbit-gateway-scheduler.service`,
-            `helper ${release} resume orbit-process-7-horizon.service`,
             `${exec} start orbit-gateway-scheduler.timer`,
+            `helper ${release} resume orbit-process-7-horizon.service`,
             `helper ${release} fleet-check orbit-gateway-web.service`,
             `helper ${release} fleet-check orbit-process-7-horizon.service`,
             `${exec} is-active --quiet orbit-gateway-scheduler.timer`,
+        ]);
+    } finally { await Deno.remove(folder, { recursive: true }); }
+});
+
+Deno.test("a failed drain whose Horizon also fails to resume still starts the serving container's scheduler again", async () => {
+    const folder = await Deno.makeTempDir();
+    try {
+        await Deno.mkdir(`${folder}/bin`);
+        // Horizon neither drained nor resumes: the helper fails every call.
+        await Deno.writeTextFile(`${folder}/bin/orbit-gateway-unit`, `#!/bin/sh\necho "helper $*" >> '${folder}/calls'\nexit 1\n`);
+        await Deno.writeTextFile(`${folder}/bin/incus`, `#!/bin/sh\necho "incus $*" >> '${folder}/calls'\nexit 0\n`);
+        for (const tool of ["orbit-gateway-unit", "incus"]) await Deno.chmod(`${folder}/bin/${tool}`, 0o755);
+        // The serving container's tasks of the rescue, in the rescue's order.
+        const undo = (parse(Deno.readTextFileSync(`${ansible}tasks/fleet-reboot-drain-undo.yml`)) as Task[])
+            .filter((task) => task.when === "target.gateway.release is defined").map((task) =>
+            JSON.parse(JSON.stringify(task).replaceAll("/usr/local/libexec/orbit-gateway-unit", `${folder}/bin/orbit-gateway-unit`)));
+        const release = "b".repeat(40);
+        const result = await play(folder, { target: { ci_project: null, gateway: { release, scheduler: "orbit-gateway-scheduler.timer",
+            horizon: "orbit-process-7-horizon.service" } } }, [{ name: "Rescue", block: [{ name: "Fail", "ansible.builtin.fail": { msg: "drain" } }],
+            rescue: undo }], { PATH: `${folder}/bin:${Deno.env.get("PATH")}` });
+        assertNotEquals(result.code, 0, result.output);
+        const calls = (await Deno.readTextFile(`${folder}/calls`)).trim().split("\n");
+        assertEquals(calls, [
+            `incus --force-local --project orbit-releases exec gateway-${release.slice(0, 12)} -- systemctl start orbit-gateway-scheduler.timer`,
+            `helper ${release} resume orbit-process-7-horizon.service`,
         ]);
     } finally { await Deno.remove(folder, { recursive: true }); }
 });

@@ -149,7 +149,7 @@ Creating or starting a Process requires an active Instance and Node (`process.ta
 
 `process.start` and `process.stop` of a host systemd unit or a host Docker container can run on the Gateway engine as one signed order: the strict catalogue primitive `systemd.unit.ensure` for a unit, and the parity `docker.container.ensure` for a container. The projection is the same as on Swamp. A cancelled engine run records no error code, as on Swamp. Dev-server, production release, Instance-container, Gateway release-container and a Node's host Horizon units keep the Swamp workflow. So does every Process on an app-prod Node, or on a Node the Gateway's roles do not place in development, whatever its agent reports ([process.start and process.stop](/reference/gateway-engine#processstart-and-processstop)).
 
-The Gateway Node's only release-container Process is `horizon`; its scheduler is not a Process ([Gateway recovery](/reference/gateway-recovery#move-the-gateway-to-release-containers)).
+A Gateway release container runs the Gateway's scheduler as a timer, not as its `schedule-work` Process ([Gateway recovery](/reference/gateway-recovery#move-the-gateway-to-release-containers)).
 
 `process.restart` of the same shapes runs as two orders: a read of the run in place (`systemd.unit.read`, `docker.container.read`, whose first answer the executor journals and replays), then the parity restart bound to that run (`systemd.unit.restart`, `docker.container.restart`). A lost receipt never restarts the Process twice. A Node whose agent does not report both actions, the read's replay feature and the restart's parity feature keeps the Swamp workflow ([process.restart](/reference/gateway-engine#processrestart)).
 

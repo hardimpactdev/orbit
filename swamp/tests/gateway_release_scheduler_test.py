@@ -12,7 +12,37 @@ RUN = "orbit-gateway-scheduler.service"
 LEGACY = "orbit-process-7-schedule-work.service"
 
 
-class GatewayReleaseScheduler(GatewayReleaseFixture):
+CLOCK = """#!/bin/sh
+f="$FIXTURE_ROOT/state/clock"
+if [ "$1" = "+%s" ] && [ -s "$f" ]; then
+  head -n 1 "$f"
+  tail -n +2 "$f" > "$f.next"
+  if [ -s "$f.next" ]; then mv "$f.next" "$f"; else rm -f "$f" "$f.next"; fi
+  exit 0
+fi
+if [ "$1" = "-u" ] && [ "$2" = "+%S" ]; then echo 30; exit 0; fi
+exec /bin/date "$@"
+"""
+
+
+class SchedulerFixture(GatewayReleaseFixture):
+    def setUp(self):
+        super().setUp()
+        # The minute the former scheduler stopped in, then the minute the candidate's timer starts in.
+        (self.stubs / "date").write_text(CLOCK)
+        (self.stubs / "date").chmod(0o755)
+        self.clock(600_030, 600_035)
+
+    def clock(self, *seconds):
+        (self.state / "clock").write_text("".join(f"{second}\n" for second in seconds))
+
+    def legacy_former(self):
+        """Today's Node 14: the former live predates the timer and runs the Gateway Process schedule-work."""
+        self.serving_former()
+        (self.state / f"{self.retained}-{TIMER}.unit").unlink()
+        self.scheduling(self.retained, LEGACY)
+        (self.state / f"{self.retained}-schedule-work-process").touch()
+
     def scheduling(self, machine, unit=TIMER):
         (self.state / f"{machine}-{unit}").touch()
         (self.state / f"{machine}-{unit}.enabled").touch()
@@ -39,6 +69,8 @@ class GatewayReleaseScheduler(GatewayReleaseFixture):
             self.assertFalse(self.running(self.retained, unit), unit)
             self.assertFalse(self.enabled(self.retained, unit), unit)
 
+
+class GatewayReleaseScheduler(SchedulerFixture):
     def test_a_forward_release_stops_the_former_timer_before_starting_the_candidate(self):
         self.serving_former()
         self.scheduling(self.retained)
@@ -70,16 +102,22 @@ class GatewayReleaseScheduler(GatewayReleaseFixture):
                                                    f"start {self.candidate} {TIMER}"])
         self.assert_one_scheduler_in_live()
 
-    def test_the_first_release_with_the_timer_takes_over_from_schedule_work(self):
-        # Today's Node 14: the former live runs the Gateway Process schedule-work.
+    def test_a_handover_that_crosses_a_minute_runs_that_minute_once_in_the_candidate(self):
         self.serving_former()
-        self.scheduling(self.retained, LEGACY)
+        self.scheduling(self.retained)
+        # The former stopped in minute 10000; the wait for its run ended in minute 10001, after that minute's tick.
+        self.clock(600_030, 600_062)
         self.assert_ok(self.release())
-        # The former live has no timer; its stop is a no-op. The schedule:work unit stops, confirmed, before the timer starts.
-        self.assertEqual(self.scheduler_events(), [f"stop {self.retained} {TIMER}", f"stop {self.retained} {LEGACY}",
-                                                   f"start {self.candidate} {TIMER}"])
-        self.assertFalse(self.running(self.candidate, LEGACY))
+        self.assertEqual(self.scheduler_events(), [f"stop {self.retained} {TIMER}", f"start {self.candidate} {TIMER}",
+                                                   f"start {self.candidate} {RUN}"])
         self.assert_one_scheduler_in_live()
+
+    def test_a_handover_within_one_minute_starts_no_extra_run(self):
+        self.serving_former()
+        self.scheduling(self.retained)
+        self.clock(600_030, 600_059)
+        self.assert_ok(self.release())
+        self.assertNotIn(f"start {self.candidate} {RUN}", self.scheduler_events())
 
     def test_a_timer_whose_unit_file_is_gone_still_stops_before_the_candidate_starts(self):
         self.serving_former()
@@ -87,37 +125,6 @@ class GatewayReleaseScheduler(GatewayReleaseFixture):
         (self.state / f"fragment-removed-{self.retained}").touch()
         self.assert_ok(self.release())
         self.assertEqual(self.scheduler_events()[0], f"stop {self.retained} {TIMER}")
-        self.assertFalse(self.running(self.retained))
-
-    def test_a_candidate_timer_that_does_not_start_hands_the_scheduler_back_to_the_former_live(self):
-        self.serving_former()
-        self.scheduling(self.retained)
-        (self.state / f"{self.retained}-{TIMER}.unit").touch()
-        (self.state / f"broken-start-{TIMER}").touch()
-        result = self.release()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{self.retained} schedules again", result.stderr)
-        # Exactly one scheduler: the former live's, enabled again; the candidate's is stopped and the handover stays open.
-        self.assertTrue(self.running(self.retained) and self.enabled(self.retained))
-        self.assertFalse(self.running(self.candidate) or self.enabled(self.candidate))
-        self.assertTrue((self.journal / "operation").exists())
-        self.assertEqual(self.scheduler_events(), [f"stop {self.retained} {TIMER}", f"stop {self.candidate} {TIMER}",
-                                                   f"start {self.retained} {TIMER}"])
-        # Once the cause is fixed, --recover hands it over again.
-        (self.state / f"broken-start-{TIMER}").unlink()
-        self.assert_ok(self.run_script(self.phase, "recover", self.sha, OPERATION))
-        self.assert_one_scheduler_in_live()
-
-    def test_the_first_release_hands_schedule_work_back_when_the_candidate_timer_does_not_start(self):
-        self.serving_former()
-        self.scheduling(self.retained, LEGACY)
-        (self.state / f"{self.retained}-{LEGACY}.unit").touch()
-        (self.state / f"broken-start-{TIMER}").touch()
-        result = self.release()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{self.retained} schedules again", result.stderr)
-        self.assertTrue(self.running(self.retained, LEGACY) and self.enabled(self.retained, LEGACY))
-        self.assertFalse(self.running(self.candidate))
         self.assertFalse(self.running(self.retained))
 
     def test_a_former_live_kept_as_old_has_its_timer_not_enabled(self):
@@ -128,23 +135,17 @@ class GatewayReleaseScheduler(GatewayReleaseFixture):
         self.assertFalse(self.enabled(self.retained))
         self.assertEqual(json.loads(self.inventory.read_text())["old"], self.old)
 
-    def test_a_rollback_target_that_kept_its_timer_enabled_starts_it_only_after_live_stopped(self):
-        # A controller from before the timer left the old release with its timer enabled: its boot starts it.
+    def test_a_rollback_between_timer_releases_hands_the_timer_over_and_the_old_one_ticks_again(self):
+        # The target is the stopped old a timer release left: its timer installed and disabled.
         self.serving_former()
         self.scheduling(self.retained)
-        self.scheduling(self.candidate)
+        (self.state / f"{self.candidate}-{TIMER}.unit").touch()
         self.inventory.write_text(json.dumps({**json.loads(self.inventory.read_text()), "old": self.sha,
                                               "verified": [self.old, self.sha]}))
-        (self.journal / "scheduler-unit").write_text(TIMER + "\n")
-        # The rollback build's step, then the handover.
-        self.assert_ok(self.run_script(self.mirror / "swamp/scripts/gateway-release-container.sh", "build", self.sha,
-                                       OPERATION, "false", "{}", "true"))
-        self.assertFalse(self.running(self.candidate))
-        self.assertFalse(self.enabled(self.candidate))
         self.assert_ok(self.release())
-        self.assertEqual(self.scheduler_events(), [f"stop {self.candidate} {TIMER}", f"stop {self.retained} {TIMER}",
-                                                   f"start {self.candidate} {TIMER}"])
+        self.assertEqual(self.scheduler_events(), [f"stop {self.retained} {TIMER}", f"start {self.candidate} {TIMER}"])
         self.assert_one_scheduler_in_live()
+        self.assertEqual(json.loads(self.inventory.read_text())["old"], self.old)
 
     def test_recover_completes_an_interrupted_scheduler_handover_with_one_scheduler(self):
         self.serving_former()

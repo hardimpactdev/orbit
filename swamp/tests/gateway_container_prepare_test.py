@@ -313,8 +313,8 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn('gateway-web/orbit-fleet-proxy.conf" "/etc/systemd/system/$dropin/50-orbit-fleet-proxy.conf"', prepare)
         self.assertLess(prepare.index("orbit-fleet-proxy.conf"), prepare.index("systemctl daemon-reload"))
         # The prefixes cover every unit the release container runs for the Gateway, and nothing else of Orbit's.
-        units = ["orbit-gateway-web.service", "orbit-gateway-horizon.service", "orbit-gateway-scheduler.service",
-                 "orbit-process-7-horizon.service"]
+        units = ["orbit-gateway-web.service", "orbit-gateway-horizon.service", "orbit-gateway-schedule.service",
+                 "orbit-gateway-scheduler.service", "orbit-process-7-horizon.service", "orbit-process-7-schedule-work.service"]
         prefixes = ("orbit-gateway-", "orbit-process-")
         self.assertTrue(all(unit.startswith(prefixes) for unit in units))
         self.assertFalse(any(unit.startswith(prefixes) for unit in ("orbit-agent-view.service", "orbit-runtime-hibernator.service")))
@@ -337,10 +337,8 @@ class BootstrapTest(unittest.TestCase):
         for line in ("User=orbit\n", "WorkingDirectory=/home/orbit/orbit/apps/gateway\n", "Environment=ORBIT_HOME=/home/orbit/.orbit\n"):
             self.assertIn(line, service)
             self.assertIn(line, engine)
-        # The release kept as old runs nothing, also with a timer an older controller left enabled.
-        self.assertIn("ExecCondition=/bin/sh -c 'test ! -e /home/orbit/.orbit/gateway-containers.json || test "
-                      "\"$$(jq -r \".old // empty\" /home/orbit/.orbit/gateway-containers.json)\" != "
-                      "\"$$(cat /home/orbit/orbit/REVISION 2>/dev/null)\"'\n", service)
+        # Every run runs: only live has the timer enabled, and no release kept as old predates the timer.
+        self.assertNotIn("ExecCondition", service)
 
     def test_each_preparation_gets_the_engine_unit_installed_but_never_enabled(self):
         unit = (ROOT / "swamp/ansible/files/gateway-web/orbit-gateway-engine.service").read_text()

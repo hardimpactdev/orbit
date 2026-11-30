@@ -93,10 +93,11 @@ it('runs the scheduler and, with a queue, Horizon as units unless the Node has t
         ->and($units['orbit-gateway-schedule.service']['unit'])->toContain('"schedule:work"')->not->toContain('KillMode')->not->toContain('RuntimeDirectory')
         ->and($units['orbit-gateway-horizon.service']['unit'])->not->toContain('RuntimeDirectory');
 
-    Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => 'horizon', 'runtime' => 'systemd', 'runtime_config' => ['command' => ['true']]]);
+    foreach (['horizon', 'schedule-work'] as $name) {
+        Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => $name, 'runtime' => 'systemd', 'runtime_config' => ['command' => ['true']]]);
+    }
 
-    // The scheduler is never a Process: the host keeps its unit.
-    expect($names())->toBe(['orbit-agent-view.service', 'orbit-gateway-schedule.service', 'orbit-runtime-hibernator.timer']);
+    expect($names())->toBe(['orbit-agent-view.service', 'orbit-runtime-hibernator.timer']);
 });
 
 it('captures the shared local DNS listener and Gateway catalog before resolver routing', function (?LifecycleStatus $vpnStatus): void {
@@ -316,8 +317,8 @@ it('moves only the serving Gateway runtime and keeps FPM through its first host 
     $node = Node::withoutEvents(static fn (): Node => Node::query()->create(['name' => 'gateway', 'public_ssh_host' => '192.0.2.2', 'wireguard_ip' => '10.44.0.2',
         'user' => 'orbit', 'status' => LifecycleStatus::Active, 'platform' => 'linux', 'architecture' => 'x86_64']));
     $node->roles()->create(['role' => RoleName::Gateway, 'status' => LifecycleStatus::Active]);
-    $process = Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => 'horizon', 'runtime' => 'systemd',
-        'desired_state' => 'running', 'working_directory' => '/home/orbit/orbit/apps/gateway', 'runtime_config' => ['command' => ['php', 'artisan', 'horizon']]]);
+    $process = Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => 'schedule-work', 'runtime' => 'systemd',
+        'desired_state' => 'running', 'working_directory' => '/home/orbit/orbit/apps/gateway', 'runtime_config' => ['command' => ['php', 'artisan', 'schedule:work']]]);
     $other = $node->replicate()->forceFill(['name' => 'other', 'wireguard_ip' => '10.44.0.3', 'public_ssh_host' => '192.0.2.3']);
     $other->saveQuietly();
     $write = fn (?string $old, bool $retired = false) => file_put_contents($base.'/.orbit/gateway-containers.json', json_encode(
@@ -338,8 +339,7 @@ it('moves only the serving Gateway runtime and keeps FPM through its first host 
         ->and($vpnPackages())->toContain('php8.5-fpm');
     $write(str_repeat('b', 40), true);
     expect($files()[GatewayRuntimeFiles::Pool])->toBe('absent')
-        ->and($files()['/etc/systemd/system/orbit-process-'.$process->id.'-horizon.service'])->toBe('absent')
-        ->and($files()['/etc/systemd/system/orbit-gateway-schedule.service'])->toBe('absent')
+        ->and($files()['/etc/systemd/system/orbit-process-'.$process->id.'-schedule-work.service'])->toBe('absent')
         ->and(GatewayReleaseHost::retiredFpm($node))->toBeTrue()
         ->and($vpnPackages())->not->toContain('php8.5-fpm');
     // The fleet converge units go. The host engine consumer stays until a release handover moved it into live.
@@ -368,15 +368,6 @@ it('refuses unsupported Gateway workload names and stale Horizon receipts before
     $node->roles()->create(['role' => RoleName::Gateway, 'status' => LifecycleStatus::Active]);
     $process = Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => 'custom-worker', 'runtime' => 'systemd',
         'desired_state' => 'stopped', 'working_directory' => $checkout, 'runtime_config' => ['command' => ['/usr/bin/php8.5', 'artisan', $command]]]);
-    if ($name === 'schedule-work') {
-        // The container scheduler is the release's timer: a Process that runs schedule:work blocks the move under any name.
-        foreach (['custom-worker', 'schedule-work'] as $each) {
-            $process->update(['name' => $each]);
-            expect(GatewayReleaseHost::initialWorkloadProblem())->toContain("Process {$process->id} [{$each}] runs schedule:work", 'destroy the Process');
-        }
-
-        return;
-    }
     expect(GatewayReleaseHost::initialWorkloadProblem())->toContain("Process {$process->id} [custom-worker]", "Recreate it as [{$name}]");
     $process->update(['name' => $name]);
     $current = $name === 'horizon' ? "orbit-process-{$process->id}-horizon.service" : '';

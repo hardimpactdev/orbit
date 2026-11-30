@@ -7,8 +7,6 @@ Wants=network-online.target
 # One schedule:run per timer tick. It stays up to the end of its minute for the sub-minute entries. While it is
 # active, a tick of orbit-gateway-scheduler.timer finds the unit already started and starts no second run.
 Type=oneshot
-# The release kept for rollback runs nothing, also when a controller from before this unit left its timer enabled.
-ExecCondition=/bin/sh -c 'test ! -e /home/orbit/.orbit/gateway-containers.json || test "$$(jq -r ".old // empty" /home/orbit/.orbit/gateway-containers.json)" != "$$(cat /home/orbit/orbit/REVISION 2>/dev/null)"'
 User=orbit
 WorkingDirectory=/home/orbit/orbit/apps/gateway
 Environment=ORBIT_HOME=/home/orbit/.orbit

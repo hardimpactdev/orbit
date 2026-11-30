@@ -5,7 +5,7 @@ covers:
   - apps/gateway/app/{Domain,Infrastructure}/Releases/**
   - apps/gateway/config/{app,logging,retention}.php
   - apps/gateway/app/{Infrastructure/Logging/**,Infrastructure/Database/**,Providers/Domains/DatabaseServiceProvider.php}
-  - apps/gateway/{app/Domain/Gateway/GatewayCacheStore.php,database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,database/migrations/*add_release_inputs_to_nodes.php,database/migrations/*remove_gateway_schedule_work_processes.php,resources/sigstore/trusted_root.json}
+  - apps/gateway/{app/Domain/Gateway/GatewayCacheStore.php,database/migrations/2026_12_03_000000_allow_cold_recipe_image_rebuilds.php,database/migrations/*add_release_inputs_to_nodes.php,resources/sigstore/trusted_root.json}
   - "{apps/gateway/app/Actions/Fleet/*Rollout*.php,apps/gateway/app/Actions/Fleet/AdmitFleetCliAction.php,apps/gateway/app/Actions/Fleet/ContinueReleaseFleetAction.php}"
   - apps/gateway/app/**/GatewayReleases/**
   - apps/gateway/app/**/*GatewayRelease*.php
@@ -86,7 +86,7 @@ The admitted commit pins PHP, FrankenPHP, and Composer into an immutable host di
 
 The static PHP reads `/etc/orbit/php/php-cli.ini` for its CLI only, so Horizon, the scheduler, release-phase `artisan` calls, and `incus exec ... php artisan` run with `memory_limit = -1` and errors logged rather than displayed, as the host's PHP CLI did. FrankenPHP's web workers keep the `php_ini` limits of the gateway-web Caddyfile, including `memory_limit 128M`.
 
-The Gateway requires its Horizon Process to be named `horizon`. The scheduler is not a Process: the host runs the role's `orbit-gateway-schedule.service`, a release container its `orbit-gateway-scheduler.timer`, and a Process that runs `schedule:work` blocks the move. A migration removes a Gateway Node Process `schedule-work` that ran `schedule:work`; the host keeps its definition record for a rollback to a release that still starts it. Follow these steps for the initial host-to-container move:
+The Gateway requires its Horizon and scheduler Processes to be named `horizon` and `schedule-work`. A release container runs the scheduler as `orbit-gateway-scheduler.timer` instead and starts no `schedule-work` unit, so on a container Gateway that record describes a unit no release starts. Follow these steps for the initial host-to-container move:
 
 1. Run `orbit gateway:auto-release:disable` and wait for active releases to finish.
 2. Deploy the container tooling through the host release flow and note its verified Operation ID, full commit SHA, and web archive.

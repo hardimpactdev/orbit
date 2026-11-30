@@ -52,9 +52,9 @@ final readonly class GatewayRuntimeFiles
     public const array RetiredHostUnits = ['orbit-gateway-engine.service', 'orbit-fleet-converge.service', 'orbit-fleet-converge.timer'];
 
     /**
-     * A Gateway that runs on its host gets its scheduler and, where no `horizon` Process of the Node runs it, Horizon as the units
-     * here, so its role is all it needs to record finished runs. A container Gateway's scheduler is the release's own timer
-     * (`swamp/ansible/files/gateway-web/orbit-gateway-scheduler.timer`). Horizon runs only when a queue is configured. Both find `/run/orbit` through the tmpfiles rule {@see self::RuntimeTmpfiles}.
+     * The scheduler and Horizon run as the Gateway Node's Processes `schedule-work` and `horizon` where an operator made them. A
+     * Gateway without those Processes gets the units here, so its role is all it needs to record finished runs. Horizon runs
+     * only when a queue is configured. Both find `/run/orbit` through the tmpfiles rule {@see self::RuntimeTmpfiles}.
      *
      * @return array{directories: list<array<string, string>>, files: list<array<string, string>>, units: list<array{name: string, unit: string}>}
      */
@@ -128,7 +128,7 @@ final readonly class GatewayRuntimeFiles
     }
 
     /**
-     * The host scheduler and, where no Process of the Node runs it, Horizon, which record finished runs. The bootstrap of a new
+     * The scheduler and Horizon, which record finished runs, where no Process of the Node runs them. The bootstrap of a new
      * Gateway starts the same units before its first run (docs/reference/node-provisioning.md, "The Swamp control plane"), so that run is recorded before
      * the role converges; the role then finds them unchanged.
      *
@@ -143,7 +143,7 @@ final readonly class GatewayRuntimeFiles
             'unit' => $this->service($description, 'simple', $artisan, "Restart=always\nRestartSec=2\n{$stop}\n[Install]\nWantedBy=multi-user.target\n", ...$after)];
 
         return [
-            $longRunning('schedule', 'Orbit Gateway scheduler', 'schedule:work'),
+            ...in_array('schedule-work', $owned, true) ? [] : [$longRunning('schedule', 'Orbit Gateway scheduler', 'schedule:work')],
             ...in_array('horizon', $owned, true) || ! GatewayQueueRedis::configured() ? [] : [$longRunning('horizon', 'Orbit Gateway queue', 'horizon', implode("\n", [...GatewayHorizon::stopDirectives(), '']), 'valkey-server.service')],
         ];
     }

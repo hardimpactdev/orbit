@@ -132,8 +132,7 @@ def install_units():
     required = {"orbit-agent-view.service", "orbit-runtime-hibernator.service", "orbit-runtime-hibernator.timer"}
     if not required.issubset(units):
         raise ValueError("converge the host Gateway runtime services before preparing the container")
-    # The scheduler timer and its run come from the release's checkout at build, as the web and engine units do.
-    managed = re.compile(r"orbit-(?:process-[1-9][0-9]*-|gateway-)horizon\.service")
+    managed = re.compile(r"orbit-(?:process-[1-9][0-9]*-(?:horizon|schedule-work)|gateway-(?:schedule|horizon))\.service")
     for unit in sorted(required | {name for name in units if managed.fullmatch(name)}):
         fragment = systemctl("show", "-p", "FragmentPath", "--value", unit)
         if not fragment.startswith("/etc/systemd/system/") or Path(fragment).name != unit or not Path(fragment).is_file():

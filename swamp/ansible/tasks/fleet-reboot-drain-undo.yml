@@ -8,15 +8,16 @@
   when: target.gateway.release is not defined
   ansible.builtin.systemd_service: { name: "{{ item }}", state: started }
   loop: "{{ [target.gateway.scheduler, target.gateway.horizon] | select | list if target.gateway is not none else [] }}"
-- name: Start the drained units in the serving Gateway
-  when: target.gateway.release is defined
-  ansible.builtin.command: { argv: [/usr/local/libexec/orbit-gateway-unit, "{{ target.gateway.release }}", resume, "{{ item }}"] }
-  loop: "{{ [target.gateway.horizon] | select | list if target.gateway is not none else [] }}"
-  changed_when: true
-# The scheduler timer through Incus, as the drain stopped it.
+# The scheduler timer through Incus, as the drain stopped it. It comes first: a Horizon that fails to resume must not
+# leave live without its scheduler.
 - name: Start the serving container's scheduler again
   when: target.gateway.release is defined
   ansible.builtin.command:
     argv: [incus, --force-local, --project, orbit-releases, exec, "gateway-{{ target.gateway.release[:12] }}", --,
            systemctl, start, "{{ target.gateway.scheduler }}"]
+  changed_when: true
+- name: Start the drained units in the serving Gateway
+  when: target.gateway.release is defined
+  ansible.builtin.command: { argv: [/usr/local/libexec/orbit-gateway-unit, "{{ target.gateway.release }}", resume, "{{ item }}"] }
+  loop: "{{ [target.gateway.horizon] | select | list if target.gateway is not none else [] }}"
   changed_when: true
