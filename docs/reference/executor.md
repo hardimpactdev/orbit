@@ -597,13 +597,24 @@ Every path inside walks from the root descriptor with `openat2(RESOLVE_BENEATH |
 
 **Path bounds.** The path of a link with `at`, of `filesystem` and of `seal_to` is absolute in its one spelling, each component at most 255 bytes and at most 4096 bytes in all. Anything else fails `host.input_invalid` before any I/O.
 
-**`file.ensure` `state: "link"` with `at`** (feature `file.ensure_at_link`): `{"state": "link", "at", "path", "target"}`. The path must be one of the destinations that row 2 links into, matched whole:
+**`file.ensure` `state: "link"` with `at`** (feature `file.ensure_at_link`): `{"state": "link", "at", "path", "target"}`. The path must be a destination that the Node's link policy names. The Rust code holds no destination. The executor reads the policy from `link-destinations` in its configuration folder, beside `enabled`, which is `/etc/orbit/executor/link-destinations` on a Node. The Gateway renders the file (`NodeExecutorInput::linkDestinations`), and the Node's converge writes it as `root:root 0644` with the executor's other files. No order can change it.
+
+The file is opened `O_NOFOLLOW` on every order. It must be a regular file owned by root, writable by no group or other user, and at most 64 KiB. Each line is blank, a `#` comment, or one absolute destination:
+
+- Its parent folder is exact, with no `*`, `?` or `[`, and no empty, `.` or `..` component.
+- Its leaf name is exact, or a pattern.
+- In a pattern, `*` matches one or more bytes.
+- In a pattern, `[…]` matches one byte of a set such as `[0-9a-f]`.
+- A pattern never matches a name that starts with `.`, unless the pattern itself does.
+
+A missing, unreadable or unsafe file, or a line outside this grammar, admits no destination: the order fails `file.ensure_failed` before any call. A destination the policy does not name fails `host.input_invalid`. The match runs on the leaf name, and the parent is the verified folder that the walk opens, so a link on the way cannot move the destination elsewhere.
+
+The Gateway renders exactly the destinations that `instance.create` links into:
 
 - the four agent instruction links: `/home/agent/.claude/CLAUDE.md`, `/home/agent/.codex/AGENTS.md`, `/home/agent/.claude/skills` and `/home/agent/.agents/skills`;
-- a mail socket, `/etc/systemd/system/sockets.target.wants/<name>.socket`;
-- the two trust links in `/etc/ssl/certs`: `<name>.pem`, and the hash name `<8 lower-case hex>.<n>`.
-
-A `<name>` holds letters, digits and `-_.@:`, and starts with neither `.` nor `-`. Every other path fails `host.input_invalid` before any call. The rule runs on the leaf name, and the parent is the verified folder that the walk opens, so a link on the way cannot move the destination elsewhere.
+- a mail socket, `/etc/systemd/system/sockets.target.wants/*.socket`;
+- the trust name `/etc/ssl/certs/*.pem`;
+- the trust hash name in `/etc/ssl/certs`: `[0-9a-f]` eight times, then `.[0-9]` or `.[0-9][0-9]`.
 
 The target is 1 to 4095 bytes in the spelling the Incus client keeps. It has no leading `-`, NUL or line break, no empty or `.` component and no trailing `/`, and `..` only as the leading components of a relative target. Any other target fails `host.input_invalid` before any call.
 
@@ -661,7 +672,7 @@ Incus names the records `exec_<operation id>.stdout` and `.stderr`. The executor
 
 The answers, codes and limits are those of the restart with `at`; it is at most once per order, and takes no `parity`. `instance.create`'s `club_key` step restarts the nested Gateway's serve unit this way, and the Gateway maps any failure to `changed_serve_pending`, as main does.
 
-They meet the [five conditions](#what-a-primitive-may-be). Each acts on one resource: one link, one path's file system, one file's range, one machine's host name, or one unit. Every name and path comes in the order. The Rust code holds `/etc/hostname`, part of every Linux host, and the fixed `incus`, `env`, `timeout` and `systemctl` paths. It also holds the link destinations above, which a review ruling fixes to the destinations row 2 links into, and Incus's own `lxc.payload.` cgroup prefix.
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one resource: one link, one path's file system, one file's range, one machine's host name, or one unit. Every name and path comes in the order. The Rust code holds `/etc/hostname`, part of every Linux host, and the fixed `incus`, `env`, `timeout` and `systemctl` paths. It also holds Incus's own `lxc.payload.` cgroup prefix. The link destinations come from the Node's link policy, which the Gateway renders.
 
 A read only reads; a change is desired state with a read-back; a restart or a signal is once per order. The input is typed with `deny_unknown_fields`, and no order carries a command or an argument list.
 

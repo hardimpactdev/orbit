@@ -26,6 +26,9 @@ const NODE_PATH: &str = "/etc/orbit/executor/node";
 const JOURNAL_PATH: &str = "/var/lib/orbit/executor/journal";
 const RELAY_USER: &str = "orbit-executor-relay";
 /// The restore pool's size, which the role writes (ADR 0266: one pool per Node, sized by the swap device, floor 16).
+/// The Node's link policy, beside the allowlist in the executor's configuration folder: the destinations `file.ensure` `link`
+/// with `at` admits (docs/reference/executor.md#row-2-options).
+const LINK_POLICY: &str = "link-destinations";
 const POOL_PATH: &str = "/etc/orbit/executor/restore-threads";
 /// The wake input's `web.ready_seconds`, within 1..=120 s. An order without it gets the power family's default (30 s).
 fn ready_bound(input: &serde_json::Value) -> Option<std::time::Duration> {
@@ -466,7 +469,7 @@ fn host<T>(
     primitive: fn(&orbit_executor_host::NodeSystem, &serde_json::Value) -> Result<T, orbit_executor_host::Failure>,
     answer: fn(T) -> Outcome,
 ) -> Outcome {
-    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH).with_link_policy(Path::new(ENABLED_PATH).with_file_name(LINK_POLICY));
     primitive(&system, order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));

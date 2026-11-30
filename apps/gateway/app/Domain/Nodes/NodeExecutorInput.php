@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Domain\Nodes;
 
 use App\Domain\Engine\NodeBusAccess;
+use App\Domain\Instances\InstanceAgentInstructions;
+use App\Domain\Instances\InstanceHostIntent;
 use App\Infrastructure\AgentCommands\AgentDelivery;
 use App\Models\Node;
 use App\Models\NodeRole;
@@ -145,10 +147,33 @@ final readonly class NodeExecutorInput
             'node' => $nodeId."\n",
             'enabled' => implode("\n", $families)."\n",
             'restore_threads' => self::RestoreThreads."\n",
+            'link_destinations' => self::linkDestinations(),
             'gateway_keys' => implode("\n", $keys)."\n",
             'unit' => self::unit(),
             'sudoers' => "{$user} ALL=(".self::RelayUser.') NOPASSWD: '.self::Binary." relay\n",
         ];
+    }
+
+    /**
+     * The Node's link policy (docs/reference/executor.md#row-2-options): the only destinations where `file.ensure` `link` with
+     * `at` may make a link inside an instance. The executor holds no destination; it matches each order against this file. They
+     * are the destinations instance.create links into: the four agent instruction links, a mail `.socket` unit in
+     * `sockets.target.wants`, and the two names `update-ca-certificates` gives the trust root in its folder, `<name>.pem` and the
+     * hash name `<8 hex>.<n>`.
+     */
+    public static function linkDestinations(): string
+    {
+        $hex = str_repeat('[0-9a-f]', 8);
+        $trust = InstanceHostIntent::TrustDirectory;
+        $lines = [
+            ...array_map(static fn (array $link): string => $link['path'], InstanceAgentInstructions::links()),
+            '/etc/systemd/system/sockets.target.wants/*.socket',
+            $trust.'/*.pem',
+            $trust.'/'.$hex.'.[0-9]',
+            $trust.'/'.$hex.'.[0-9][0-9]',
+        ];
+
+        return "# The destinations file.ensure link with at may make a link at, rendered by the Gateway.\n".implode("\n", $lines)."\n";
     }
 
     /**

@@ -275,8 +275,12 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             Ok(1)
         }
         InInput::Link { at, path, target } => {
-            if !at.valid() || !crate::bounded(&path) || !link_scope(&path) || !link_target(&target) {
+            if !at.valid() || !crate::bounded(&path) || !link_target(&target) {
                 return Err(invalid("link"));
+            }
+            // Only a destination the Node's link policy names: a missing or unsafe policy admits none.
+            if !crate::policy::admits(system, &path).map_err(failed)? {
+                return Err(invalid("link: a destination the Node's link policy does not name"));
             }
             link_in(system, &at, &path, &target).map_err(failed)
         }
@@ -295,26 +299,6 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             }
             Ok(1)
         }
-    }
-}
-
-/// The only places a link inside an instance may be, the destinations row 2 links into (ORB-6605's parity rows), each matched
-/// whole: the four agent instruction links of the clone's account, a `.socket` unit in `sockets.target.wants`, and the two
-/// trust links that `update-ca-certificates` makes in `/etc/ssl/certs`, a `.pem` name and its `<8 hex>.<n>` hash name. Every
-/// other path is refused.
-fn link_scope(path: &str) -> bool {
-    const EXACT: &[&str] = &["/home/agent/.claude/CLAUDE.md", "/home/agent/.codex/AGENTS.md", "/home/agent/.claude/skills", "/home/agent/.agents/skills"];
-    let name = |name: &str, suffix: &str| {
-        name.strip_suffix(suffix).is_some_and(|stem| !stem.is_empty() && !stem.starts_with(['.', '-']) && stem.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.@:".contains(&byte)))
-    };
-    let hash = |leaf: &str| leaf.split_once('.').is_some_and(|(hash, n)| hash.len() == 8 && hash.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) && (1..=2).contains(&n.len()) && n.bytes().all(|byte| byte.is_ascii_digit()));
-    if EXACT.contains(&path) {
-        return true;
-    }
-    match path.rsplit_once('/') {
-        Some(("/etc/systemd/system/sockets.target.wants", leaf)) => name(leaf, ".socket"),
-        Some(("/etc/ssl/certs", leaf)) => name(leaf, ".pem") || hash(leaf),
-        _ => false,
     }
 }
 

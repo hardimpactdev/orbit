@@ -34,6 +34,7 @@ mod account_ensure;
 mod acl;
 mod at;
 mod guest;
+mod policy;
 mod conn;
 mod config;
 mod dotenv;
@@ -63,6 +64,8 @@ mod account_tests;
 mod at_tests;
 #[cfg(test)]
 mod guest_tests;
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
@@ -361,6 +364,11 @@ pub trait System {
         orbit_executor_incus::Inner::open(socket_root, socket).map(|inner| -> Box<dyn InnerIncus> { Box::new(inner) }).map_err(|failure| failure.detail)
     }
 
+    /// Where the Node's link policy is, if this system has one ([`crate::policy`]).
+    fn link_policy(&self) -> Option<&Path> {
+        None
+    }
+
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
     fn root_ids(&self) -> (u32, u32) {
         (0, 0)
@@ -400,18 +408,30 @@ pub(crate) fn clean(command: &mut Command) -> &mut Command {
 #[derive(Debug, Clone)]
 pub struct NodeSystem {
     blobs: PathBuf,
+    links: Option<PathBuf>,
 }
 
 impl NodeSystem {
     /// A system that reads blobs from `blobs`, the executor's content cache.
     pub fn new(blobs: impl Into<PathBuf>) -> Self {
-        Self { blobs: blobs.into() }
+        Self { blobs: blobs.into(), links: None }
+    }
+
+    /// The system with the Node's link policy at `path`: the destinations `file.ensure` `link` with `at` admits.
+    #[must_use]
+    pub fn with_link_policy(mut self, path: impl Into<PathBuf>) -> Self {
+        self.links = Some(path.into());
+        self
     }
 }
 
 impl System for NodeSystem {
     fn root(&self) -> &Path {
         Path::new("/")
+    }
+
+    fn link_policy(&self) -> Option<&Path> {
+        self.links.as_deref()
     }
 
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {

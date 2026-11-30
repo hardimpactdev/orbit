@@ -27,6 +27,7 @@ struct Box {
     uts: RefCell<String>,
     lost: bool,
     joined: RefCell<Vec<u32>>,
+    policy: tempfile::NamedTempFile,
 }
 
 impl Box {
@@ -42,6 +43,7 @@ impl Box {
             uts: RefCell::new("old".to_owned()),
             lost: false,
             joined: RefCell::default(),
+            policy: policy_file(POLICY),
         };
         for process in ["self", "4242", "5151"] {
             for kind in ["mnt", "uts"] {
@@ -125,6 +127,25 @@ impl System for Box {
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
         Err(format!("no blob {sha256}"))
     }
+
+    fn link_policy(&self) -> Option<&Path> {
+        Some(self.policy.path())
+    }
+
+    fn root_ids(&self) -> (u32, u32) {
+        (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw())
+    }
+}
+
+/// The policy the Gateway renders for row 2, as the Node's converge writes it.
+pub(super) const POLICY: &str = "# the link destinations\n/home/agent/.claude/CLAUDE.md\n/home/agent/.codex/AGENTS.md\n/home/agent/.claude/skills\n/home/agent/.agents/skills\n/etc/systemd/system/sockets.target.wants/*.socket\n/etc/ssl/certs/*.pem\n/etc/ssl/certs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].[0-9]\n/etc/ssl/certs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].[0-9][0-9]\n";
+
+/// A policy file with `text`, `0644`.
+pub(super) fn policy_file(text: &str) -> tempfile::NamedTempFile {
+    let file = tempfile::NamedTempFile::new().expect("a policy");
+    std::fs::write(file.path(), text).expect("write");
+    std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).expect("mode");
+    file
 }
 
 fn at() -> Value {
