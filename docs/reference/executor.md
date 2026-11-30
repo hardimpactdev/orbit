@@ -234,7 +234,7 @@ On the bus, the executor reports `{actions, node_targets, features, version, clo
 
 A feature names an optional input that an action takes. An older executor refuses an input it does not know, so the Gateway sends one only to a Node that reports its feature. Each family's crate registers its features in one function, each under its block of the report; the report gathers them block by block, so its order stays fixed (`FEATURES` in `apps/agent/crates/executor/src/bus.rs`). Each family's section lists them in its own table: [proof](#features-of-the-proof-family), [dns](#features-of-the-dns-family), [power](#features-of-the-power-family), [route](#features-of-the-route-family), [firewall](#features-of-the-firewall-family), [host](#features-of-the-host-family), [git](#features-of-the-git-family), [incus](#features-of-the-incus-family), [docker](#features-of-the-docker-family), [instance](#features-of-the-instance-family) and [process](#features-of-the-process-family).
 
-A new feature is one line in its family's function, one line in its family's test in `apps/agent/crates/executor/src/bus.rs`, and one row in its family's table, so two pull requests that add features to different families touch no shared line.
+A new feature is one line in its family's function, one line in its family's block of `BLOCKS`, and one row in its family's table. `BLOCKS` is a test list in `apps/agent/crates/executor/src/bus.rs`. So two pull requests that add features to different families touch no shared line. A test builds the report's expected text at test time from the action table and `BLOCKS`. It compares the report with that text byte for byte, with sorted keys and with `preserve_order`, so no fixture of the report is committed.
 
 ### Action primitives
 
