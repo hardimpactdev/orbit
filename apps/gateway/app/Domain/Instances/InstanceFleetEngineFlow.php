@@ -161,7 +161,7 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
         $output = is_string($line['stdout'] ?? null) ? json_decode($line['stdout'], true) : null;
         $output = is_array($output) ? $output : [];
         $failed = ($line['status'] ?? null) !== 'output';
-        $first = ($run->steps[$step] ?? null)?->first_sent_ms ?? $now;
+        $first = isset($run->steps[$step]) ? $run->steps[$step]->first_sent_ms ?? $now : $now;
 
         return match ($step) {
             // Right after the start, the copy's `incus file` may not answer yet, and a file the copy is still writing has no marker.
@@ -201,7 +201,8 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
         $rows = is_array($nodes) && is_array($nodes['data'] ?? null) ? array_values(array_filter($nodes['data'], is_array(...))) : [];
         $named = static fn (string $name): ?array => array_find($rows, static fn (array $row): bool => ($row['name'] ?? null) === $name);
         foreach (array_keys(NestedFleetLayout::Guests) as $node) {
-            if (($named($node)['agent']['state'] ?? null) !== 'online') {
+            $agent = $named($node)['agent'] ?? null;
+            if (! is_array($agent) || ($agent['state'] ?? null) !== 'online') {
                 throw self::check('agents');
             }
         }
@@ -285,7 +286,9 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
     /** @param  array<string, mixed>  $read A plain file's first range, which holds the whole unit. */
     private static function marked(array $read): bool
     {
-        $bytes = ($read['type'] ?? null) === 'file' && is_string($read['content']['base64'] ?? null) ? base64_decode($read['content']['base64'], true) : false;
+        $content = $read['content'] ?? null;
+        $base64 = is_array($content) ? $content['base64'] ?? null : null;
+        $bytes = ($read['type'] ?? null) === 'file' && is_string($base64) ? base64_decode($base64, true) : false;
 
         return is_string($bytes) && str_contains($bytes, self::Marker);
     }

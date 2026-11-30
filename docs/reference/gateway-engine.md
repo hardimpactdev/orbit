@@ -454,7 +454,7 @@ A cancel sends no new step. It waits for each published order's receipt, then ru
 
 ### instance.fleet
 
-`instance.fleet` waits for the inner fleet of a nested-fleet clone in the background alongside `instance.complete`, updating `fleet_ready_at`, `fleet_failed_at`, and `fleet_error_code` on the Instance without holding an Operation lock ([A clone starts its fleet](/reference/development-containers#a-clone-starts-its-fleet)). `InstanceFleetEngineFlow` composes it from catalogue primitives, each on the Node's part for the copy (`<node>:fleet-<id>`). It keeps the checks of the retired `instance.fleet_ready` one for one:
+`instance.fleet` waits for the inner fleet of a nested-fleet clone in the background alongside `instance.complete`, updating `fleet_ready_at`, `fleet_failed_at`, and `fleet_error_code` on the Instance without holding an Operation lock ([A clone starts its fleet](/reference/development-containers#a-clone-starts-its-fleet)). `InstanceFleetEngineFlow` composes it from catalogue primitives, each on the Node's part for the copy (`<node>:fleet-<id>`). It keeps the checks of `instance.fleet_ready`, the action it replaces, one for one:
 
 | Step | Primitive and input | Polls |
 | --- | --- | --- |
@@ -469,7 +469,7 @@ A cancel sends no new step. It waits for each published order's receipt, then ru
 
 One deadline, 300 s from the run's start, bounds every order's budget and every poll ([Repeated steps](#repeated-steps)). A missing link or marker, and a unit whose restart answers `unit.restart_failed`, answers `seed_without_tunnel`, which fails the wait with `instance.fleet_tunnel_failed`. The verdict checks that every nested Node's agent is online and that the nested Gateway knows the operator's key. Any other failure is `instance.container_fleet_resume_failed` with the failed step `fleet`, as on main; an engine or executor code stays its own. Admission needs every action and every feature these orders use: `incus.instance.read_ready`, `incus.socket_root`, `file.read_at`, `file.read_content`, `systemd.unit.read_at`, `systemd.unit.restart_at`, `systemd.unit.restart_reset_failed`, `http.probe.at`, `http.probe.request`, `http.probe.prefix` and `http.probe.body`. A Node without one admits no wait, and the completion runs `clone-fleet`.
 
-A ready fleet takes 8 orders in 5 rounds: the three reads together, the two file reads together, then the unit, Doctor and the Nodes. A stopped guest adds one start, and a failed unit one restart. Each poll is one more order. A seed without the unit takes up to about 60 file reads in its 30 s. The worst case, a unit or Doctor that never answers, polls every 250 ms plus one round trip until the deadline: up to about 1,200 orders. `instance.fleet_ready` is retired (`RetiredActions`): a wait still bound to it fails as `instance.container_fleet_resume_failed`, so its fallback starts the fleet.
+A ready fleet takes 8 orders in 5 rounds: the three reads together, the two file reads together, then the unit, Doctor and the Nodes. A stopped guest adds one start, and a failed unit one restart. Each poll is one more order. A seed without the unit takes up to about 60 file reads in its 30 s. The worst case, a unit or Doctor that never answers, polls every 250 ms plus one round trip until the deadline: up to about 1,200 orders. The flow no longer sends `instance.fleet_ready` (`RetiredActions`). A wait whose step still names it fails as `instance.container_fleet_resume_failed`, so its fallback starts the fleet.
 
 ### instance.complete
 
@@ -594,7 +594,9 @@ A kind that implements `EngineWait` names the time before which a Gateway step m
 
 ### Repeated steps
 
-A kind that implements `EngineRepeat` polls a Node read. After each receipt that settles the step, the flow names the time at which the step is sent again, or none. With a time, the engine puts the step back to sent, keeps the time as its `resend_at_ms` and schedules its deadline. The deadline, or the reconciler's nudge, sends the next order. No process waits between two polls, and each poll is one order. Without a time, the receipt settles the step as recorded. The step's own budget runs from its first send, so it bounds every repeat, and the flow owns any shorter deadline. A cancel or a receipt-bound run repeats nothing. Only a read repeats: a read-only primitive runs outside the executor's journal, so a resend of the same step reads again. `instance.fleet` polls its unit files, the tunnel unit and Doctor this way.
+A kind that implements `EngineRepeat` polls a Node read. After each receipt that settles the step, the flow names the time at which the step is sent again, or none. With a time, the engine puts the step back to sent, keeps the time as its `resend_at_ms` and schedules its deadline. The deadline, or the reconciler's nudge, sends the next order. No process waits between two polls, and each poll is one order. Without a time, the receipt settles the step as recorded.
+
+The step's own budget runs from its first send, so it bounds every repeat, and the flow owns any shorter deadline. A cancel or a receipt-bound run repeats nothing. Only a read repeats: a read-only primitive runs outside the executor's journal, so a resend of the same step reads again. `instance.fleet` polls its unit files, the tunnel unit and Doctor this way.
 
 ### Unneeded steps
 
