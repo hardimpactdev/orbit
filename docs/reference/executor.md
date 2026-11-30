@@ -143,6 +143,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `file.read` | The digest, type, owner and mode of one path, read only; content only when asked, by range (feature `file.read_content`) | Built | The unguarded Caddyfile, pool and dnsmasq catalog writes of `route.publish_site` and `dns.publish_records`: it reads the live digest that `config.apply` takes as `from_sha256` |
 | `git.bundle.ensure` | One bundle file of one ref, written from one repository on the Node | Built ([the git family](#the-git-family)) | The bundle export of `instance.sync_base` |
 | `git.checkout` | The branch of one work tree: checked out, renamed, reset or cleaned | Built | `instance.checkout`, the branch rename of `instance.names` |
+| `git.config.ensure` | One key of a user's global Git configuration, present with its values or absent | Built ([the git family](#the-git-family)) | The global `safe.directory` and the missing `user.name` and `user.email` of `instance.create`'s checkout |
 | `git.fetch` | One ref fetched into one repository, from an https remote or a bundle file | Built ([the git family](#the-git-family)) | `instance.fetch_branch`; the bundle transfer of `instance.checkout` and `instance.sync_base` |
 | `git.history.read` | Answers about one repository's commit graph, read only | Built ([the git family](#the-git-family)) | The graph reads of `instance.sync_base` and `instance.work_read` |
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
@@ -903,18 +904,19 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 
 ### The git family
 
-The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree or one ref on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` and `git.history.read` read only, outside the journal, on the signed-read path, and the four others are receipt-fenced like the actions they replace.
+The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primitives of the [catalogue](#the-catalogue). Each acts on one repository, one work tree, one ref or one configuration file on the Node, and every path, ref, URL and credential reference comes from the order. Each answers JSON in the receipt's `output`; `git.worktree.read` and `git.history.read` read only, outside the journal, on the signed-read path, and the five others are receipt-fenced like the actions they replace.
 
 | Action | Input | Answer |
 | --- | --- | --- |
 | `git.fetch` | `repository`, `ref`, optional `into` (left out: feature `git.fetch.objects_only`), `source`, `create` | `{"commit", "changes"}` |
-| `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive` | `{"branch", "head", "changes"}` |
+| `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive`, `recreate`, `excludes_file` (features `git.checkout.recreate`, `git.checkout.clean_excludes`) | `{"branch", "head", "changes"}` |
+| `git.config.ensure` | `scope` (`global`), `key`, `state`, `values`, the required `at`, optional `keep_existing` | `{"values", "changes"}`, and `"reason"` on a `keep_existing` no-op |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
-| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
+| `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`), `excludes_file` (feature `git.worktree.excludes_file`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
 | `git.bundle.ensure` | `repository`, `ref`, `exclude`, `path`, `mode` | `{"path", "sha256", "bytes", "heads", "prerequisites", "changes"}` |
 | `git.history.read` | `repository`, `budget_ms`, `queries`; the `ref`, `common_paths`, `count_set` and `reached` queries need features `git.history.ref`, `git.history.common_paths`, `git.history.count_set` and `git.history.reached`, and `reachable`'s `not_remotes`, `skip`, and `tips_refs` with blob lists need `git.history.reachable_not_remotes`, `git.history.reachable_skip` and `git.history.reachable_sets` | `{"answers"}` |
 
-`git.fetch`, `git.checkout`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
+`git.fetch`, `git.checkout`, `git.config.ensure`, `git.ref.ensure`, `git.worktree.read` and `git.history.read` also take an optional `at`, described in [Git inside an instance](#git-inside-an-instance).
 
 An executor with the git family reports the `git.history.ref`, `git.history.common_paths`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_skip`, `git.history.reachable_sets` `git.fetch.objects_only` and `git.at_safe_directory` features. Earlier agents do not report them, and refuse `reachable`'s `not_remotes`, `skip`, `tips_refs` and blob lists with `git.input_invalid`. An agent whose `git.fetch` requires `into` answers `git.input_invalid` for a fetch without it, and an agent without `git.history.read` answers `unknown_action`. So the Gateway sends such a query or fetch only to a Node that reports the feature.
 
@@ -945,7 +947,55 @@ Paths that only share a folder are no collision.
 
 Before any switch, reset or clean, `git.checkout` walks the whole work tree on disk, tracked, untracked and ignored paths alike. It refuses `git.nested_repository` when any folder below the root holds a `.git` entry of any type, or a plain `HEAD` with `objects` and `refs` folders, as a bare repository does. The walk never follows a link, skips only the root's own `.git`, and refuses a tree of more than 1,000,000 entries. So no step removes or overwrites another repository.
 
-A reset or clean also refuses a work tree with assume-unchanged or skip-worktree entries. The check before a reset, the reset and the read-back measure the same tracked state: `status --untracked-files=no --ignore-submodules=all`. A supported repeat answers 0 changes.
+These differences from main's `checkout -B` remain for every switch:
+
+- another repository below the work tree, in a tracked, untracked or ignored folder, refuses `git.nested_repository` where main went on;
+- a case or Unicode collision refuses;
+- a submodule refuses;
+- a tree of more than 1,000,000 entries refuses;
+- a switch never removes anything.
+
+A Project whose copies hold nested repositories keeps the predating `instance.checkout`.
+
+`recreate: true` (feature `git.checkout.recreate`) needs `start` and takes no `rename_from`, else `git.input_invalid`. Before anything changes it reads `refs/heads/<branch>`, whichever branch is current: a symbolic destination, dangling or not, refuses `git.ref_symbolic`. It peels `start` with `rev-parse --verify --quiet --end-of-options <start>^{commit}`, so an annotated tag names its commit; a start that names no ref or no commit fails `git.checkout_failed`. A `reset` to another commit than that refuses `git.input_invalid`.
+
+It then makes `branch` at `start` with `switch --quiet --no-guess --force-create <branch> --end-of-options <start>`, as main's `checkout -B`, also when the branch exists. It passes no `--no-track`, so a remote-tracking start sets the upstream as Git's default does, and no `--discard-changes`, so a local change carries over or Git refuses (`git.checkout_failed`) and nothing moves. The target tree is checked against the disk first, as for any switch. `HEAD` on `branch` at the peeled commit is a repeat and answers 0.
+
+`git.checkout` takes no `budget_ms`: a deadline that fired during a Git write would strand the repository. It keeps main's bounds, the walk's entry cap and the executor's own order handling.
+
+`excludes_file` (feature `git.checkout.clean_excludes`), an absolute path, goes only with `clean`, else `git.input_invalid`. Every call of the order then adds `-c core.excludesFile=<path>` after the fixed settings, so the clean keeps, and its count leaves out, what that file hides. `git.worktree.read` takes the same `excludes_file` (feature `git.worktree.excludes_file`) for every call of the read. Without it neither action adds a setting.
+
+A reset or clean also refuses a work tree with assume-unchanged or skip-worktree entries. The check before a reset, the reset and the read-back measure the same tracked state: `status --untracked-files=no --ignore-submodules=all`. A supported repeat answers 0 changes. No option clears those marks, so the composed create's task-copy clean refuses such a copy, and that copy stays on the predating create.
+
+`git.config.ensure` puts one key of the `at` user's global Git configuration inside an instance into its state. `at` is required. `scope` is exactly `global`, and the order names no file: Git itself picks the user's global file. `key` is exactly `safe.directory`, `user.name` or `user.email`; any other key fails `git.input_invalid`.
+
+`values` holds one or more paths for `safe.directory`, and exactly one value for `user.name` or `user.email`, with either state. `keep_existing: true` goes only with `present` and an identity key. Any other shape fails `git.input_invalid` before anything runs.
+
+Each value is checked before anything runs, and a refused value fails `git.input_invalid`. A `safe.directory` value is an absolute, normal path with no `*` anywhere. So `*`, `/srv/*`, a relative path and an empty value refuse, as Git reads `*` and a final `/*` as trusting every repository. A `user.name` or `user.email` value holds at most 256 bytes and no control byte. A leading `-` stays literal data.
+
+The user's home directory is what the guest's own `getent passwd -- <user>` answers, run as the order's user; it must be an absolute, normal path. Git may write `$HOME/.gitconfig` or `$HOME/.config/git/config`. The action runs Git with no `XDG_CONFIG_HOME`, so those are the only global files.
+
+Before any write, a fixed `find` reads every component from the home directory down to each file, never following a link. The home directory must be a folder, `.config` and `git` must be folders, and each file a plain file. A link anywhere on those paths fails `git.config_link`, even when the final file is missing. So a write never goes through a link. A missing component ends that path's walk.
+
+Git reads each `safe.directory` value through `real_pathdup`, and a canonical path that ends in `/*` trusts every repository below it. A lexical check is therefore not enough: a value with no `*` that reaches a folder named `*` through a link would trust that folder's siblings.
+
+So with `present`, before any write, the same `find` reads every component of every value from `/` down as the order's user, never following a link. Each component must be a folder. A link anywhere, a missing path or a component that is no folder fails `git.input_invalid`. Then the guest's `realpath -e -z -- <path>` must answer the value itself, or it fails `git.input_invalid`. A refused value refuses the whole order before any value is written. `absent` resolves nothing, as it only removes the exact value.
+
+Every Git call then runs as the order's user with `HOME` set to that directory and no `GIT_CONFIG_GLOBAL`. A read is `config --includes --show-scope --null --get-all -- <key>` at `/`, with the system file off, keeping only the `global` values. That is the key as Git reads it: both global files and their includes, in Git's order. `config --global` alone reads only the one file it writes. Each answer splits at NUL, so an empty value stays a value.
+
+`safe.directory` never removes an entry it was not given. `present` adds each value with `config --global --add -- safe.directory <path>`. It skips a value that Git already trusts, one that comes after the list's last empty entry. An empty entry cancels every entry before it, an inherited `*` included.
+
+So an empty entry and every other entry survive, and a value held only before the empty entry is added after it. `absent` removes only the exact value, with `config --global --unset-all --fixed-value -- safe.directory <path>`. Git exits 5 when the file it writes holds no such value; that is 0 changes. `values` reads back every entry in order.
+
+An identity key's effective value is the last one Git reads. `present` makes no write when that value is the given one. With `keep_existing`, any effective value, an empty one included, makes zero writes, so a user's identity from either global file or through an include stays.
+
+Git reads each `includeIf` condition (`gitdir`, `gitdir/i`, `onbranch`, `hasconfig:remote.*.url`) against the repository it runs in, and `/` is none. So a missing value at `/` does not prove the identity missing in a work tree. Before a `keep_existing` write, one `config --includes --show-scope --null --get-regexp -- '^includeif\.'` at `/` reads both global files and their includes. Any `global` `includeIf` section makes zero writes and answers `"reason": "include_if"`, so an identity such a section may set is never overwritten. Without an `includeIf` section, the effective-value check decides. Otherwise one `config --global --replace-all -- <key> <value>` sets it, and the effective value must read back as the given one. `absent` removes only the exact value, as for `safe.directory`. `values` reads back the effective value, or none.
+
+Each write is Git's own, under Git's lockfile, so another Git writer's edit of another key is never lost. Git writes `$HOME/.gitconfig`, or the XDG file when only that one exists. The file's owner and mode are what Git's own config write gives them. A value that Git reads only from a file it does not write, such as an include, fails `git.config_failed` on `absent`, as the read-back still holds it.
+
+Each run reads first and writes only what is missing, so a run after an interruption completes the set and a repeat answers 0. `changes` counts the writes. A held lock or a failed write leaves the file as Git left it, and the next run completes it.
+
+The intended differences from main's writes, which were also global, are two. The action has no repository-file target and no `file` input. Main's `safe.directory` write was `--replace-all`, which dropped every other entry, an empty cancel entry included. `git.config.ensure` keeps every entry it was not given.
 
 `git.ref.ensure` takes `state` `present` with `commit`, or `absent`. `expect` is the object id the ref must hold first, or `null` for a ref that must not exist. Every object id must be 40 or 64 lowercase hex digits and is never the null id, so only `absent` deletes. A ref that already holds the desired state answers 0 changes.
 
@@ -1243,6 +1293,9 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 | `git.history.reachable_skip` | `git.history.read` | `skip` in the `reachable` query |
 | `git.history.reachable_sets` | `git.history.read` | `tips_refs` and blob lists in the `reachable` query |
 | `git.fetch.objects_only` | `git.fetch` | A bundle source without `into` |
+| `git.checkout.recreate` | `git.checkout` | `recreate` |
+| `git.checkout.clean_excludes` | `git.checkout` | `excludes_file` with `clean` |
+| `git.worktree.excludes_file` | `git.worktree.read` | `excludes_file` |
 
 ### The incus family
 

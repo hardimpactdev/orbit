@@ -1,0 +1,357 @@
+//! `git.config.ensure`: one key of the `at` user's global Git configuration inside an instance, as desired state.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{invalid, parse, path, Entry, Failure, NodeSystem, LOCAL_SECONDS};
+
+const CODE: &str = "git.config_failed";
+
+/// The longest `user.name` or `user.email` value, in bytes.
+const IDENTITY_BYTES: usize = 256;
+
+/// The components below the home directory of each global file Git may write for a user with no `XDG_CONFIG_HOME`.
+const GLOBAL_PATHS: [&[&str]; 2] = [&[".gitconfig"], &[".config", "git", "config"]];
+
+/// The keys this action writes: the trusted work tree and the identity of commits.
+const SAFE_DIRECTORY: &str = "safe.directory";
+const KEYS: [&str; 3] = [SAFE_DIRECTORY, "user.name", "user.email"];
+
+/// `git config`'s exit when the value to unset is not in the file it writes.
+const NOTHING_TO_UNSET: i32 = 5;
+
+/// The `reason` of a `keep_existing` no-op: a global file has an `includeIf` section, whose condition a work tree may
+/// meet, so the identity cannot be proved missing from `/`.
+pub(crate) const CONDITIONAL_INCLUDE: &str = "include_if";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigInput {
+    /// The configuration Git writes: only the user's global one, which Git itself locates.
+    scope: Scope,
+    /// One of `safe.directory`, `user.name` and `user.email`.
+    key: String,
+    /// The values, as literal data: exactly one for an identity key, one or more for `safe.directory`.
+    #[serde(default)]
+    values: Vec<String>,
+    state: State,
+    /// With `present` and an identity key: a key that holds any effective value keeps it, and only a missing key is
+    /// written.
+    #[serde(default)]
+    keep_existing: bool,
+    /// The instance and user Git runs as: required, as the file is a guest's.
+    at: crate::At,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Scope {
+    Global,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Present,
+    Absent,
+}
+
+/// What `git.config.ensure` answers: the values the key holds afterwards and the writes that changed something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Configured {
+    /// Read back as Git reads the key, both global files and their includes: every `safe.directory` entry in order, or
+    /// the one effective identity value, or none.
+    pub values: Vec<String>,
+    /// The `git config` writes this run made: 0 on a repeat.
+    pub changes: u32,
+    /// Why a `keep_existing` write was not made, when it was not: only [`CONDITIONAL_INCLUDE`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+/// Puts one key of the `at` user's global Git configuration inside an instance into its desired state through Git's own
+/// `git config --global` writes, each under Git's lockfile, run as that user with the home directory the guest's
+/// `getent passwd` names. Before any write, every component from the home directory to each global file Git may write
+/// is read without following a link; a link anywhere on those paths, the final file included and even when it is
+/// missing, refuses `git.config_link`.
+///
+/// `safe.directory` `present` adds each value Git does not trust yet (one after the list's last empty entry) with
+/// `--add`, and `absent` removes only the exact value with `--unset-all --fixed-value`: no other entry, an empty one
+/// that cancels an inherited `*` included, is ever removed. An identity key's `present` sets its one value with
+/// `--replace-all` unless Git's effective value is it already, or, with `keep_existing`, any value; `absent` removes
+/// only the exact value. With `keep_existing`, a missing identity is written only when no global file, include
+/// included, has an `includeIf` section: such a section may set it in a work tree, so the run writes nothing and
+/// answers the reason. Each run reads the key as Git does, both global files and their includes, writes only what is
+/// missing, and reads it back, so a repeat answers 0.
+///
+/// # Errors
+///
+/// `git.input_invalid`, `git.config_link`, `git.config_failed`, or the instance failures.
+pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, Failure> {
+    let input: ConfigInput = parse(input)?;
+    let Scope::Global = input.scope;
+    let key = input.key.as_str();
+    if !KEYS.contains(&key) {
+        return Err(invalid(
+            "key is not safe.directory, user.name or user.email",
+        ));
+    }
+    for value in &input.values {
+        checked(key, value, &input.at)?;
+    }
+    let identity = key != SAFE_DIRECTORY;
+    if input.values.is_empty() || identity && input.values.len() != 1 {
+        return Err(invalid(
+            "an identity key takes exactly one value, safe.directory one or more",
+        ));
+    }
+    if input.keep_existing && (input.state == State::Absent || !identity) {
+        return Err(invalid(
+            "keep_existing goes only with present and an identity key",
+        ));
+    }
+    let guest = system.targeted(Some(&input.at), None)?;
+    let home = guest.home()?;
+    unlinked(&guest, &home)?;
+    if !identity && input.state == State::Present {
+        for value in &input.values {
+            real_folder(&guest, Path::new(value))?;
+        }
+    }
+    let system = &guest.with_home(&home);
+    let mut changes = 0;
+    let mut reason = None;
+    if identity {
+        let value = &input.values[0];
+        let before = effective(system, key)?;
+        match input.state {
+            State::Present if before.as_ref() == Some(value) => {}
+            State::Present if input.keep_existing && before.is_some() => {}
+            State::Present if input.keep_existing && conditional(system)? => {
+                reason = Some(CONDITIONAL_INCLUDE);
+            }
+            State::Present => {
+                write(system, &["--replace-all", "--", key, value])?;
+                changes += 1;
+                if effective(system, key)?.as_ref() != Some(value) {
+                    return Err(Failure::new(CODE, "the key does not read back as asked"));
+                }
+            }
+            State::Absent => {
+                if all(system, key)?.contains(value) {
+                    changes += unset(system, key, value)?;
+                }
+                if all(system, key)?.contains(value) {
+                    return Err(Failure::new(CODE, "the key does not read back as asked"));
+                }
+            }
+        }
+        return Ok(Configured {
+            values: effective(system, key)?.into_iter().collect(),
+            changes,
+            reason,
+        });
+    }
+    let mut held = all(system, key)?;
+    for value in &input.values {
+        match input.state {
+            State::Present if !trusted(&held).contains(&value) => {
+                write(system, &["--add", "--", key, value])?;
+                changes += 1;
+                held.push(value.clone());
+            }
+            State::Absent if held.contains(value) => {
+                changes += unset(system, key, value)?;
+                held.retain(|entry| entry != value);
+            }
+            _ => {}
+        }
+    }
+    let after = all(system, key)?;
+    let held = trusted(&after);
+    if input
+        .values
+        .iter()
+        .any(|value| held.contains(&value) != (input.state == State::Present))
+    {
+        return Err(Failure::new(CODE, "the key does not read back as asked"));
+    }
+    Ok(Configured {
+        values: after,
+        changes,
+        reason,
+    })
+}
+
+/// One value for its key, refused (`git.input_invalid`) before anything runs. A `safe.directory` value is an absolute,
+/// normal path with no `*` anywhere, as `*` and a final `/*` trust every repository. A `user.name` or `user.email` value
+/// holds no control byte and at most 256 bytes.
+fn checked(key: &str, value: &str, at: &crate::At) -> Result<(), Failure> {
+    if key == SAFE_DIRECTORY {
+        let trusted = path(value, "a safe.directory value")?;
+        crate::trustable(Some(at), &trusted)?;
+        if value.contains('*') {
+            return Err(invalid("a safe.directory value holds no `*`"));
+        }
+    } else if value.len() > IDENTITY_BYTES || value.chars().any(char::is_control) {
+        return Err(invalid(
+            "an identity value holds at most 256 bytes and no control byte",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses (`git.input_invalid`) a `safe.directory` value to trust that is not a real folder by its own path. Git reads
+/// each value through `real_pathdup`, and a canonical path that ends in `/*` trusts every repository below it, so a
+/// value with no `*` that reached a folder named `*` through a link would trust its siblings. Every component from `/`
+/// down is read without following a link and must be a folder, so no link, missing path or file passes; then the
+/// guest's `realpath` of the value must be the value itself. `checked` already refused any `*` in it.
+fn real_folder(guest: &NodeSystem, value: &Path) -> Result<(), Failure> {
+    let mut at = PathBuf::from("/");
+    for component in value.components().skip(1) {
+        at.push(component);
+        if guest.probe(CODE, &at)?.0 != Entry::Folder {
+            return Err(invalid(format!(
+                "a safe.directory value is a real folder, and {} is a link, missing or no folder",
+                at.display()
+            )));
+        }
+    }
+    if guest.canonical(CODE, value)? != value {
+        return Err(invalid("a safe.directory value is its own real path"));
+    }
+    Ok(())
+}
+
+/// Refuses `git.config_link` when the home directory is no folder, or any component below it on the way to a global
+/// file is a link: each folder must be a folder and each file a plain file, read without following a link. A missing
+/// component ends that path's walk, as Git makes what is missing itself.
+fn unlinked(guest: &NodeSystem, home: &Path) -> Result<(), Failure> {
+    let refused = |at: &Path, what: &str| {
+        Failure::new(
+            "git.config_link",
+            format!("{} is a link or no {what}", at.display()),
+        )
+    };
+    if guest.probe(CODE, home)?.0 != Entry::Folder {
+        return Err(refused(home, "folder"));
+    }
+    for components in GLOBAL_PATHS {
+        let mut at = home.to_path_buf();
+        for (index, component) in components.iter().enumerate() {
+            at.push(component);
+            let file = index + 1 == components.len();
+            match guest.probe(CODE, &at)?.0 {
+                Entry::Missing => break,
+                Entry::Folder if !file => {}
+                Entry::File if file => {}
+                _ => return Err(refused(&at, if file { "plain file" } else { "folder" })),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The `safe.directory` values Git trusts from this list: those after its last empty entry, which cancels every
+/// entry before it, an inherited `*` included.
+fn trusted(values: &[String]) -> Vec<&String> {
+    let start = values
+        .iter()
+        .rposition(String::is_empty)
+        .map_or(0, |reset| reset + 1);
+    values[start..].iter().collect()
+}
+
+/// One write of the user's global file, under Git's lockfile.
+fn write(system: &NodeSystem, operands: &[&str]) -> Result<(), Failure> {
+    let mut argv = vec!["config", "--global"];
+    argv.extend_from_slice(operands);
+    system.bytes(CODE, Path::new("/"), &argv).map(drop)
+}
+
+/// Removes every line of the key whose value is exactly `value` from the file Git writes: 1 when it removed one, 0 when
+/// that file holds none.
+fn unset(system: &NodeSystem, key: &str, value: &str) -> Result<u32, Failure> {
+    let ran = system.git(
+        LOCAL_SECONDS,
+        Path::new("/"),
+        &[
+            "config",
+            "--global",
+            "--unset-all",
+            "--fixed-value",
+            "--",
+            key,
+            value,
+        ],
+    )?;
+    match ran.code {
+        Some(0) => Ok(1),
+        Some(NOTHING_TO_UNSET) => Ok(0),
+        _ => Err(Failure::new(
+            CODE,
+            format!("git config: {}", ran.stderr.trim()),
+        )),
+    }
+}
+
+/// Git's effective value of the key, the last one it reads from both global files and their includes, or none.
+fn effective(system: &NodeSystem, key: &str) -> Result<Option<String>, Failure> {
+    Ok(all(system, key)?.pop())
+}
+
+/// Every value of the key in the user's global configuration as Git reads it, in order: both global files and their
+/// includes, as `git config --global` reads only the one file it writes. An empty value stays a value.
+fn all(system: &NodeSystem, key: &str) -> Result<Vec<String>, Failure> {
+    global(system, &["--get-all", "--", key])?
+        .into_iter()
+        .map(|value| {
+            String::from_utf8(value).map_err(|_| Failure::new(CODE, "a value is not UTF-8"))
+        })
+        .collect()
+}
+
+/// Whether any global file, or a file it includes, has an `includeIf` section: Git reads each one's condition (`gitdir`,
+/// `gitdir/i`, `onbranch`, `hasconfig:remote.*.url`) against the repository it runs in, which `/` is not.
+fn conditional(system: &NodeSystem) -> Result<bool, Failure> {
+    Ok(!global(system, &["--get-regexp", "--", r"^includeif\."])?.is_empty())
+}
+
+/// The answers of one scoped read of every file Git reads, with the system file off and no repository at `/`, that come
+/// from the `global` scope, in order; none when Git finds nothing. With `--null`, each answer is the scope and the
+/// value, or the name, a newline and the value, each ended by NUL.
+fn global(system: &NodeSystem, operands: &[&str]) -> Result<Vec<Vec<u8>>, Failure> {
+    let mut argv = vec!["config", "--includes", "--show-scope", "--null"];
+    argv.extend_from_slice(operands);
+    let ran = system.git(LOCAL_SECONDS, Path::new("/"), &argv)?;
+    match ran.code {
+        Some(0) => {
+            let mut fields = Vec::new();
+            let mut rest = ran.stdout.as_slice();
+            while let Some(end) = rest.iter().position(|byte| *byte == 0) {
+                fields.push(rest[..end].to_vec());
+                rest = &rest[end + 1..];
+            }
+            if !rest.is_empty() || fields.len() % 2 != 0 {
+                return Err(Failure::new(
+                    CODE,
+                    "git config answered an unterminated value",
+                ));
+            }
+            Ok(fields
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|[scope, _]| scope == b"global")
+                .map(|[_, value]| value.clone())
+                .collect())
+        }
+        Some(1) => Ok(Vec::new()),
+        _ => Err(Failure::new(
+            CODE,
+            format!("git config: {}", ran.stderr.trim()),
+        )),
+    }
+}
