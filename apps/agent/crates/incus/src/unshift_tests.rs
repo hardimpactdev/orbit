@@ -4,11 +4,12 @@
 //! An unprivileged test cannot chown to another user, so each root holds a file whose POSIX ACL names shifted ids: the
 //! owner may set those, and the walk rewrites them as it rewrites owners.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use super::instance::{walk, UNSHIFT_KEY};
+use super::instance::{walk, TEST_DEFAULT_SOCKET, UNSHIFT_KEY};
 use super::instance_ensure;
 use super::shift::{self, Range};
 use super::tests::{copy_order, Fake};
@@ -86,17 +87,35 @@ impl Pool {
     }
 }
 
+/// A fake that stands in for the Node's own Incus on this thread: an `unshift` takes no `socket`.
+fn local() -> Fake {
+    let fake = Fake::new();
+    TEST_DEFAULT_SOCKET.with(|socket| *socket.borrow_mut() = Some(fake.socket.clone()));
+    fake
+}
+
+/// An order without `socket`, which reaches the fake [`local`] made.
+fn without_socket(mut order: Value) -> Value {
+    order.as_object_mut().expect("an object").remove("socket");
+    order
+}
+
 /// A fake whose seed records `recorded()`, whose copy gets `UUID`, and whose `default` pool is btrfs at `pool`.
 fn fake(pool: &Pool) -> Fake {
-    let fake = Fake::new();
+    fake_at(&pool.source())
+}
+
+/// [`fake`] with its `default` pool at `source`.
+fn fake_at(source: &str) -> Fake {
+    let fake = local();
     fake.config("seed", &recorded());
     fake.config("copy-1", &json!({"volatile.uuid": UUID}));
-    fake.pool("default", &json!({"name": "default", "driver": "btrfs", "config": {"source": pool.source()}}));
+    fake.pool("default", &json!({"name": "default", "driver": "btrfs", "config": {"source": source}}));
     fake
 }
 
 fn unshift_order(fake: &Fake) -> Value {
-    let mut order = copy_order(fake, "running");
+    let mut order = without_socket(copy_order(fake, "running"));
     order["unshift"] = json!({"project": "seeds", "instance": "seed"});
     order
 }
@@ -104,7 +123,7 @@ fn unshift_order(fake: &Fake) -> Value {
 /// An order for an existing stopped copy of `seeds/seed/base`.
 fn existing(fake: &Fake) -> Value {
     fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/base"));
-    let mut order = fake.order(&json!({"state": "running"}));
+    let mut order = without_socket(fake.order(&json!({"state": "running"})));
     order["unshift"] = json!({"project": "seeds", "instance": "seed"});
     order
 }
@@ -238,7 +257,7 @@ fn the_default_project_has_no_prefix_in_its_root_folder() {
     let fake = fake(&pool);
     fake.with("default", "copy-1", "Stopped", Some("seeds/seed/base"));
     std::fs::rename(pool.root().parent().expect("the folder"), pool.dir.path().join("containers/copy-1")).expect("a move");
-    let mut order = fake.order(&json!({"state": "running", "project": "default", "unshift": {"project": "seeds", "instance": "seed"}}));
+    let mut order = without_socket(fake.order(&json!({"state": "running", "project": "default", "unshift": {"project": "seeds", "instance": "seed"}})));
     order["project"] = json!("default");
 
     assert_eq!(instance_ensure(&order), Ok(2));
@@ -259,10 +278,13 @@ fn refuses_a_root_pool_that_is_not_btrfs_or_another_incus_before_any_change() {
     assert!(!patched(&fake));
     assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Stopped"), "the copy is kept and not started");
 
-    let fake = Fake::new();
-    let mut order = unshift_order(&fake);
-    order["socket_root"] = json!("/");
-    assert_eq!(instance_ensure(&order).map_err(|failure| failure.code), Err("incus.idmap_unshift_unsupported"));
+    // The walk acts in the executor's own namespace: another Incus, by `socket`, `null` included, or by `socket_root`, refuses.
+    let fake = local();
+    for (key, value) in [("socket_root", json!("/")), ("socket", json!(fake.socket)), ("socket", Value::Null)] {
+        let mut order = unshift_order(&fake);
+        order[key] = value;
+        assert_eq!(instance_ensure(&order).map_err(|failure| failure.code), Err("incus.idmap_unshift_unsupported"), "{key}");
+    }
     assert_eq!(fake.requests(), Vec::<String>::new(), "refused before any request");
 }
 
@@ -400,7 +422,7 @@ fn the_deadline_stops_the_walk_in_the_middle_of_a_folder() {
 
 #[test]
 fn refuses_unshift_input_outside_its_shape_before_any_request() {
-    let fake = Fake::new();
+    let fake = local();
     let base = unshift_order(&fake);
     let with = |key: &str, value: Value| {
         let mut order = base.clone();
@@ -421,8 +443,130 @@ fn refuses_unshift_input_outside_its_shape_before_any_request() {
     ] {
         assert_eq!(instance_ensure(&order).map_err(|failure| failure.code), Err("incus.input_invalid"), "{order}");
     }
-    let mut absent = fake.order(&json!({"state": "absent", "unshift": {"project": "seeds", "instance": "seed"}}));
+    let mut absent = without_socket(fake.order(&json!({"state": "absent", "unshift": {"project": "seeds", "instance": "seed"}})));
     absent["force"] = json!(true);
     assert_eq!(instance_ensure(&absent).map_err(|failure| failure.code), Err("incus.input_invalid"));
     assert_eq!(fake.requests(), Vec::<String>::new());
+}
+
+#[test]
+fn of_two_overlapping_calls_exactly_one_walks_and_the_other_refuses() {
+    let pool = Pool::new();
+    // Host 100000 to namespace 0 over 1000000 ids: 200005 goes to 100005, which a second walk would take to 5.
+    let file = pool.root().join("etc/twice");
+    shifted_file(&file, 200_005, 200_006);
+    let fake = fake(&pool);
+    fake.config("seed", &json!({"volatile.last_state.idmap":
+        r#"[{"Isuid":true,"Isgid":false,"Hostid":100000,"Nsid":0,"Maprange":1000000},{"Isuid":false,"Isgid":true,"Hostid":100000,"Nsid":0,"Maprange":1000000}]"#}));
+    let order = existing(&fake);
+    // Each call reads the copy, then waits at the pool's read for the other: both read the copy before either claims it.
+    fake.barrier("GET /1.0/storage-pools/default", 2);
+
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    TEST_DEFAULT_SOCKET.with(|socket| *socket.borrow_mut() = Some(fake.socket.clone()));
+                    instance_ensure(&order)
+                })
+            })
+            .collect();
+        calls.into_iter().map(|call| call.join().expect("a call")).collect()
+    });
+
+    let walked: Vec<_> = answers.iter().filter(|answer| **answer == Ok(2)).collect();
+    let refused: Vec<_> = answers.iter().filter_map(|answer| answer.as_ref().err()).collect();
+    assert_eq!((walked.len(), refused.len()), (1, 1), "{answers:?}");
+    assert_eq!(refused[0].code, "incus.idmap_unshift_failed");
+    assert!(refused[0].detail.contains("another walk claimed the copy"), "{}", refused[0].detail);
+    assert_eq!(named(&file), (100_005, 100_006), "shifted once");
+    assert_eq!(targets(&fake).iter().filter(|target| target.starts_with("PATCH")).count(), 2, "both claim, one claim holds");
+    assert_eq!(targets(&fake).iter().filter(|target| target.starts_with("PUT")).count(), 1, "only the walker starts the copy");
+    assert_eq!(fake.config_of("copy-1")[UNSHIFT_KEY], UUID);
+    assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Running"));
+}
+
+#[test]
+fn a_copy_read_without_an_etag_is_not_claimed() {
+    let pool = Pool::new();
+    let fake = fake(&pool);
+    let order = existing(&fake);
+    fake.no_etags();
+
+    let failure = instance_ensure(&order).expect_err("no claim");
+
+    assert_eq!(failure.code, "incus.idmap_unshift_failed");
+    assert!(failure.detail.contains("ETag"), "{}", failure.detail);
+    assert!(pool.untouched());
+    assert!(fake.changing().is_empty(), "{:?}", fake.changing());
+}
+
+#[test]
+fn an_unavailable_openat2_is_unsupported_and_other_walk_errors_fail() {
+    let unsupported = std::io::Error::new(std::io::ErrorKind::Unsupported, "openat2 is unavailable");
+    assert_eq!(super::instance::walk_failure("rootfs", &unsupported).code, "incus.idmap_unshift_unsupported");
+    assert_eq!(super::instance::walk_failure("rootfs", &std::io::Error::other("a mount point inside the root")).code, "incus.idmap_unshift_failed");
+    assert_eq!(super::instance::walk_failure("rootfs", &std::io::Error::from(std::io::ErrorKind::TimedOut)).code, "incus.operation_timeout");
+}
+
+/// Runs [`mounts_in_a_namespace`] in a new mount namespace, where its bind mounts never reach the host: first in a user
+/// namespace too, where a bind mount needs no privilege, else as root through `sudo -n`, as the CI's runner grants. A host
+/// with neither fails the test: the mount proof is never skipped. The fixture is made here, outside the namespace, whose
+/// map holds only the test's own user, and the targets outside the root are checked here after it.
+#[test]
+fn a_bind_mount_inside_the_root_fails_the_walk_and_its_target_is_unchanged() {
+    let pool = Pool::new();
+    let outside = tempfile::tempdir().expect("an outside folder");
+    std::fs::create_dir(outside.path().join("folder")).expect("a folder");
+    shifted_file(&outside.path().join("folder/file"), BASE + 5, BASE + 6);
+    shifted_file(&outside.path().join("file"), BASE + 5, BASE + 6);
+    std::fs::create_dir(pool.root().join("etc/mnt")).expect("a folder mount point");
+    std::fs::write(pool.root().join("etc/bound"), "").expect("a file mount point");
+    let test = std::env::current_exe().expect("the test binary");
+    let inner = ["--exact", "unshift_tests::mounts_in_a_namespace", "--ignored", "--nocapture", "--test-threads=1"];
+    let mut tried = String::new();
+    let mut proven = false;
+    for launcher in [&["unshare", "--user", "--map-root-user", "--mount", "--"][..], &["sudo", "-n", "--preserve-env=UNSHIFT_POOL,UNSHIFT_OUTSIDE", "unshare", "--mount", "--propagation", "private", "--"][..]] {
+        let held = std::process::Command::new(launcher[0])
+            .args(&launcher[1..])
+            .arg(&test)
+            .args(inner)
+            .env("UNSHIFT_POOL", pool.source())
+            .env("UNSHIFT_OUTSIDE", outside.path())
+            .output()
+            .expect("a launcher");
+        let (out, err) = (String::from_utf8_lossy(&held.stdout), String::from_utf8_lossy(&held.stderr));
+        if out.contains("bind mounts made") {
+            assert!(held.status.success() && out.contains("1 passed"), "{launcher:?}: {out}{err}");
+            proven = true;
+            break;
+        }
+        let _ = writeln!(tried, "{launcher:?}: {out}{err}");
+    }
+    assert!(proven, "no launcher could make the bind mounts:\n{tried}");
+    for target in [outside.path().join("folder/file"), outside.path().join("file")] {
+        assert_eq!(named(&target), (BASE + 5, BASE + 6), "{} is unchanged", target.display());
+    }
+}
+
+/// A folder, then a single file, bind-mounted inside the root: each fails the walk with `incus.idmap_unshift_failed`.
+#[test]
+#[ignore = "runs inside the namespace that a_bind_mount_inside_the_root_fails_the_walk_and_its_target_is_unchanged makes"]
+fn mounts_in_a_namespace() {
+    let pool = std::env::var("UNSHIFT_POOL").expect("the pool");
+    let outside = PathBuf::from(std::env::var("UNSHIFT_OUTSIDE").expect("the outside folder"));
+    let root = Path::new(&pool).join("containers/throwaway_copy-1/rootfs");
+    for (source, point) in [(outside.join("folder"), root.join("etc/mnt")), (outside.join("file"), root.join("etc/bound"))] {
+        assert!(std::process::Command::new("mount").arg("--bind").arg(&source).arg(&point).status().expect("mount").success(), "{}", point.display());
+        println!("bind mounts made");
+        let fake = fake_at(&pool);
+        let order = existing(&fake);
+
+        let failure = instance_ensure(&order).expect_err("a mount crossing");
+
+        assert_eq!(failure.code, "incus.idmap_unshift_failed", "{}: {failure:?}", point.display());
+        assert!(failure.detail.contains("a mount point inside the root"), "{}", failure.detail);
+        assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Stopped"), "the copy is not started");
+        assert!(std::process::Command::new("umount").arg(&point).status().expect("umount").success(), "{}", point.display());
+    }
 }

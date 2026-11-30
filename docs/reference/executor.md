@@ -1311,9 +1311,9 @@ An executor whose `incus.instance.ensure` stops a frozen instance reports the fe
 
 - With `source`, `unshift` must name the same project and instance.
 - `null`, another state, a name Incus would not admit, or an unknown field fails `incus.input_invalid` before any request.
-- With `socket_root` it fails `incus.idmap_unshift_unsupported` before any request.
+- With `socket`, `null` included, or `socket_root` it fails `incus.idmap_unshift_unsupported` before any request.
 
-On a Node without idmapped mounts, Incus shifts a container's files on disk to its map at its first start and records that map in `volatile.last_state.idmap`. A copy holds those shifted files, but Incus drops the copy's record, so the copy's first start would shift them again from the wrong base. So when the order starts a `Stopped` copy, the primitive first gives the files back their namespace ids. It reads the copy:
+On a Node without idmapped mounts, Incus shifts a container's files on disk to its map at its first start and records that map in `volatile.last_state.idmap`. A copy holds those shifted files, but Incus drops the copy's record, so the copy's first start would shift them again from the wrong base. So when the order starts a `Stopped` copy, the primitive first gives the files back their namespace ids. It reads the copy and keeps the read's `ETag`:
 
 1. A copy that records a map already ran: nothing to do.
 2. Its `user.source_snapshot`, which the ensure's copy writes, must name the `unshift` project and instance, else `incus.source_conflict`.
@@ -1328,21 +1328,21 @@ It finds the root from Incus's own layout, as `instance.start` does:
 - The root is `<config.source>/containers/<project>_<name>/rootfs`, or `<name>` alone in the `default` project. These are Incus's layout, not Orbit's.
 - It opens the root with `openat2` and `RESOLVE_NO_SYMLINKS`, so a link on any part of the path refuses.
 
-A missing copy, source, root disk or pool, a pool without a plain absolute source, a map that does not parse, or a root that does not open fails `incus.idmap_unshift_failed`. Every refusal so far comes before any change and leaves the instance as it is.
+A missing copy, source, root disk or pool, a pool without a plain absolute source, a map that does not parse, a root that does not open, or a copy read without an `ETag` fails `incus.idmap_unshift_failed`. A kernel without `openat2` fails `incus.idmap_unshift_unsupported`. Every refusal so far comes before any change and leaves the instance as it is.
 
-Then it writes `user.idmap_unshift_started: <volatile.uuid>` on the copy with a `PATCH`, and walks the root. An id outside the map's ranges stays. For each inode it shifts back:
+Then it claims the copy: it writes `user.idmap_unshift_started: <volatile.uuid>` with a `PATCH` under `If-Match` and the `ETag` of the read that found no marker and no map. When another walk claimed the copy since, Incus answers 412, and the order fails `incus.idmap_unshift_failed` with no change. Of two overlapping orders, exactly one walks. Then it walks the root. An id outside the map's ranges stays. For each inode it shifts back:
 
 - the owner and the group, to their namespace ids, then restores the mode that the `chown` clears;
 - the root id of a version 3 file capability;
 - the named users and groups of the POSIX ACLs.
 
-The walk opens each entry relative to its folder's descriptor with `O_PATH` and `O_NOFOLLOW`, and changes it through that descriptor. A link is changed itself and never followed, so the walk never leaves the root. An inode with several links is shifted once.
+The walk opens each entry relative to its folder's descriptor with `openat2`, `O_PATH`, `O_NOFOLLOW` and `RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH`, and changes it through that descriptor. A link is changed itself and never followed, so the walk never leaves the root. An entry that is a mount point, a bind mount of a folder or a single file from the same file system included, fails the walk with `incus.idmap_unshift_failed` before that entry changes; a mount is never skipped. An inode with several links is shifted once.
 
 The walk checks the order's deadline before each entry, also in the middle of a folder, and fails `incus.operation_timeout` at it. Any other walk failure fails `incus.idmap_unshift_failed`. A walk that stopped is never resumed: the marker stays and the copy records no map, so the next order refuses with `incus.idmap_unshift_failed`. The primitive never deletes anything. The flow deletes such a copy with `incus.instance.ensure` `absent` and `force`, and copies again. It maps both codes to `instance.clone_idmap_unshift_failed` and `instance.clone_idmap_unshift_unsupported`, the codes of `instance.start`.
 
 A completed walk is followed by the start, at which Incus records the copy's map, so a repeat changes nothing. The marker and the walk count as one change.
 
-The walk sees the ids as the executor's own Incus does, so `unshift` takes no `socket_root`. `instance.start` on main shifts only through the Node's own Incus, so this is its limit too.
+Its limit: the walk acts in the executor's own mount namespace, on the ids the Node's own Incus sees, so `unshift` always reaches that Incus at its default socket and takes no `socket` or `socket_root`. `instance.start` on main shifts only through the Node's own Incus, so this is its limit too.
 
 A version 3 file capability goes back to the namespace root, which the nested Node reads as a version 2 capability, as the seed's own guest reads it. On 30 November 2026, Incus 7.0.2's first-start shift on a nested Node dropped it (`gst-ptp-helper` in the nested fleet's seed); owners, modes, set-id bits and ACLs came through. `instance.start` on main runs the same per-file rewrite and loses it the same way, so this is a parity limit.
 

@@ -42,6 +42,10 @@ struct State {
     pools: BTreeMap<String, Value>,
     /// An instance name and the number of its reads still answered: the read after them finds it gone.
     vanish: Option<(String, usize)>,
+    /// A method and path prefix whose requests wait for each other: each answers once the barrier's parties all arrived.
+    barrier: Option<(String, Arc<std::sync::Barrier>)>,
+    /// Whether an instance's read carries its `ETag`, as Incus's does.
+    etags: bool,
 }
 
 /// What a background operation does to the fake when it finishes.
@@ -76,12 +80,15 @@ impl Fake {
             config: BTreeMap::new(),
             pools: BTreeMap::new(),
             vanish: None,
+            barrier: None,
+            etags: true,
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
-                serve(stream, &shared);
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || serve(stream, &shared));
             }
         });
         Self {
@@ -143,6 +150,16 @@ impl Fake {
         self.state.lock().expect("state").devices.insert(name.to_owned(), devices.clone());
     }
 
+    /// Holds each request that starts with `prefix` until `parties` of them arrived.
+    pub(super) fn barrier(&self, prefix: &str, parties: usize) {
+        self.state.lock().expect("state").barrier = Some((prefix.to_owned(), Arc::new(std::sync::Barrier::new(parties))));
+    }
+
+    /// Drops the `ETag` from every instance's read.
+    pub(super) fn no_etags(&self) {
+        self.state.lock().expect("state").etags = false;
+    }
+
     /// Adds a storage pool.
     pub(super) fn pool(&self, name: &str, metadata: &Value) {
         self.state.lock().expect("state").pools.insert(name.to_owned(), metadata.clone());
@@ -198,11 +215,20 @@ fn serve(mut stream: UnixStream, state: &Mutex<State>) {
     } else {
         serde_json::from_str(&body).expect("a JSON body")
     };
-    let (code, envelope) = answer(&mut state.lock().expect("state"), method, target, &body);
+    let if_match = head.lines().find_map(|line| line.strip_prefix("If-Match: ")).map(str::to_owned);
+    let waits = state.lock().expect("state").barrier.as_ref().filter(|(prefix, _)| format!("{method} {target}").starts_with(prefix.as_str())).map(|(_, barrier)| Arc::clone(barrier));
+    if let Some(barrier) = waits {
+        barrier.wait();
+    }
+    let (code, envelope) = answer(&mut state.lock().expect("state"), method, target, &body, if_match.as_deref());
+    // An instance's read carries the `ETag` of its config, as Incus's does of its writable fields.
+    let etags = state.lock().expect("state").etags;
+    let etag = (etags && method == "GET" && code == 200).then(|| envelope.pointer("/metadata/config").filter(|_| envelope.pointer("/metadata/expanded_devices").is_some()).map(etag)).flatten();
+    let etag = etag.map(|etag| format!("ETag: {etag}\r\n")).unwrap_or_default();
     let slow = state.lock().expect("state").slow.as_ref().is_some_and(|slow| format!("{method} {target}").starts_with(slow.as_str()));
     let text = envelope.to_string();
     let reply = format!(
-        "HTTP/1.0 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+        "HTTP/1.0 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{etag}\r\n{text}",
         text.len()
     );
     if slow {
@@ -232,14 +258,37 @@ fn error(code: u16, message: &str) -> (u16, Value) {
     )
 }
 
-/// A refused request, a config patch, or a read that finds a vanishing instance gone.
-fn before(state: &mut State, method: &str, target: &str, body: &Value) -> Option<(u16, Value)> {
+/// The `ETag` of an instance's config.
+fn etag(config: &Value) -> String {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    config.to_string().hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
+}
+
+/// The config an instance's read carries: its recorded source and the keys the test added.
+fn instance_config(state: &State, source: Option<&String>, name: &str) -> Value {
+    let mut config = source.map_or_else(|| json!({}), |source| json!({SOURCE_KEY: source}));
+    for (key, value) in state.config.get(name).and_then(Value::as_object).into_iter().flatten() {
+        config[key] = value.clone();
+    }
+    config
+}
+
+/// A refused request, a config patch, which an `If-Match` that is not the instance's `ETag` fails with 412, or a read that
+/// finds a vanishing instance gone.
+fn before(state: &mut State, method: &str, target: &str, body: &Value, if_match: Option<&str>) -> Option<(u16, Value)> {
     if state.refuse.as_ref().is_some_and(|refused| format!("{method} {target}").starts_with(refused.as_str())) {
         return Some(error(500, "refused"));
     }
     let path = target.split_once('?').map_or(target, |(path, _)| path);
     let name = path.strip_prefix("/1.0/instances/").filter(|name| !name.contains('/'))?.to_owned();
     if method == "PATCH" {
+        let project = target.split_once("?project=").map_or("default", |(_, project)| project).to_owned();
+        let source = state.instances.get(&(project, name.clone())).and_then(|found| found.1.clone());
+        if if_match.is_some_and(|tag| tag != etag(&instance_config(state, source.as_ref(), &name))) {
+            return Some(error(412, "Precondition Failed"));
+        }
         let config = state.config.entry(name).or_insert_with(|| json!({}));
         for (key, value) in body["config"].as_object().into_iter().flatten() {
             config[key] = value.clone();
@@ -257,9 +306,9 @@ fn before(state: &mut State, method: &str, target: &str, body: &Value) -> Option
     None
 }
 
-fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, Value) {
+fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match: Option<&str>) -> (u16, Value) {
     state.requests.push(format!("{method} {target} {body}"));
-    if let Some(reply) = before(state, method, target, body) {
+    if let Some(reply) = before(state, method, target, body, if_match) {
         return reply;
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -295,12 +344,7 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, 
         ("GET", ["instances", _, "snapshots", _]) => error(404, "Not Found"),
         ("GET", ["instances", name]) => match state.instances.get(&(project, (*name).to_owned())) {
             Some((status, source)) => {
-                let mut config = source
-                    .as_ref()
-                    .map_or_else(|| json!({}), |source| json!({SOURCE_KEY: source}));
-                for (key, value) in state.config.get(*name).and_then(Value::as_object).into_iter().flatten() {
-                    config[key] = value.clone();
-                }
+                let config = instance_config(state, source.as_ref(), name);
                 let ephemeral = state.ephemeral.contains(*name);
                 let devices = state.devices.get(*name).cloned().unwrap_or_else(|| json!({"root": {"type": "disk", "path": "/", "pool": "default"}}));
                 sync(&json!({"name": name, "type": "container", "status": status, "config": config, "ephemeral": ephemeral, "expanded_devices": devices}))

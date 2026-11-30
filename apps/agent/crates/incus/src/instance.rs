@@ -17,7 +17,8 @@ pub(crate) const DEFAULT_SOCKET: &str = "/var/lib/incus/unix.socket";
 pub(crate) const SOURCE_KEY: &str = "user.source_snapshot";
 /// The code for a root the walk could not shift back.
 const UNSHIFT_FAILED: &str = "incus.idmap_unshift_failed";
-/// The code for an unshift this executor cannot do: a root pool that is not btrfs, or another Incus than the Node's own.
+/// The code for an unshift this executor cannot do: a root pool that is not btrfs, another Incus than the Node's own, or a
+/// kernel without `openat2`.
 const UNSHIFT_UNSUPPORTED: &str = "incus.idmap_unshift_unsupported";
 /// The instance key the unshift writes before its first change: the copy's own `volatile.uuid`, so a key that a copy takes
 /// over from its source names another instance and does not count.
@@ -112,10 +113,11 @@ struct Found {
 /// with `force`; `incus.api_failed` for a request Incus
 /// refuses or answers unexpectedly, or a `socket_root` that is not a folder it can open; `incus.operation_failed` for a background operation that fails;
 /// `incus.operation_timeout` for one, or the walk of an `unshift`, that outlasts the budget; `incus.idmap_unshift_unsupported`
-/// for an `unshift` through `socket_root` or of a copy whose root pool is not btrfs; `incus.source_conflict` for an
-/// `unshift` of a copy whose `user.source_snapshot` names another instance; `incus.idmap_unshift_failed` for a copy whose
-/// earlier walk began and did not end, a source, root disk or pool Incus lacks or answers unexpectedly, a recorded map that
-/// does not parse, or a root the walk cannot open or shift, and no unshift failure deletes anything;
+/// for an `unshift` with `socket` or `socket_root`, of a copy whose root pool is not btrfs, or on a kernel without `openat2`;
+/// `incus.source_conflict` for an `unshift` of a copy whose `user.source_snapshot` names another instance;
+/// `incus.idmap_unshift_failed` for a copy whose earlier walk began and did not end, a copy another walk claimed after this
+/// one read it, a source, root disk or pool Incus lacks or answers unexpectedly, a recorded map that does not parse, or a
+/// root the walk cannot open or shift, a mount point inside it included, and no unshift failure deletes anything;
 /// `incus.readback_mismatch` when the instance does not read back as ordered.
 pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
     let input: Input =
@@ -325,13 +327,30 @@ pub(crate) fn client(
     timeout_seconds: u64,
 ) -> Result<NodeSystem, Failure> {
     let incus = NodeSystem::new(
-        socket.unwrap_or(DEFAULT_SOCKET),
+        socket.map_or_else(default_socket, std::path::PathBuf::from),
         Instant::now() + Duration::from_secs(timeout_seconds),
     );
     match socket_root {
         None => Ok(incus),
         Some(root) => incus.in_root(&root_path(root)?),
     }
+}
+
+/// The Node's own Incus socket.
+#[cfg(not(test))]
+fn default_socket() -> std::path::PathBuf {
+    DEFAULT_SOCKET.into()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's fake in place of the default socket, on the thread that sets it: an order without `socket` reaches it.
+    pub(crate) static TEST_DEFAULT_SOCKET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn default_socket() -> std::path::PathBuf {
+    TEST_DEFAULT_SOCKET.with(|socket| socket.borrow().clone()).unwrap_or_else(|| DEFAULT_SOCKET.to_owned()).into()
 }
 
 fn validate(input: &Input) -> Result<(), Failure> {
@@ -347,9 +366,9 @@ fn validate(input: &Input) -> Result<(), Failure> {
         if input.state != State::Running || !NAME.is_match(&unshift.project) || !INSTANCE.is_match(&unshift.instance) || !copied {
             return Err(invalid("unshift"));
         }
-        if input.socket_root.is_some() {
-            // Main's start shifts only through the Node's own Incus, whose ids are the executor's.
-            return Err(Failure::new(UNSHIFT_UNSUPPORTED, "unshift through socket_root"));
+        if input.socket_root.is_some() || !matches!(input.socket, Socket::Omitted) {
+            // The walk acts in the executor's own namespace, so it reaches only the Node's own Incus at its default socket.
+            return Err(Failure::new(UNSHIFT_UNSUPPORTED, "unshift through socket or socket_root"));
         }
     }
     match (&input.source, &input.profiles) {
@@ -396,10 +415,15 @@ fn metadata(incus: &NodeSystem, url: &str) -> Result<Option<Value>, Failure> {
 /// the copy's `user.source_snapshot` must name the source, and an earlier walk on the copy must not have begun: a walk that
 /// stopped cannot be resumed, so the flow deletes such a copy and copies again. The root is Incus's own layout under the
 /// pool of the disk mounted at `/`, which must be btrfs: `<config.source>/containers/<project>_<name>/rootfs`, or
-/// `<name>` alone in the `default` project. The marker goes on the copy before the walk's first change.
+/// `<name>` alone in the `default` project. The marker goes on the copy before the walk's first change, by a `PATCH` with
+/// `If-Match` and the `ETag` of the read that found no marker and no map: when another walk claimed the copy since, Incus
+/// answers 412 and nothing changes. The walk stops at a mount point inside the root before that entry changes.
+///
+/// Its limit: the walk acts in the executor's own mount namespace, on the Incus behind the default socket, so an order
+/// with `socket` or `socket_root` refuses.
 fn unshift(incus: &NodeSystem, input: &Input, url: &str, source: &Unshift) -> Result<bool, Failure> {
     let failed = |detail: String| Failure::new(UNSHIFT_FAILED, detail);
-    let copy = metadata(incus, url)?.ok_or_else(|| failed(format!("{url} is missing")))?;
+    let (copy, etag) = incus.get(url)?.ok_or_else(|| failed(format!("{url} is missing")))?;
     if !recorded_map(&copy)?.is_empty() {
         return Ok(false);
     }
@@ -431,19 +455,30 @@ fn unshift(incus: &NodeSystem, input: &Input, url: &str, source: &Unshift) -> Re
     let base = pool.pointer("/config/source").and_then(Value::as_str).filter(|base| plain_path(base)).ok_or_else(|| failed(format!("{pool_url} has no plain source")))?;
     let folder = if input.project == "default" { input.name.clone() } else { format!("{}_{}", input.project, input.name) };
     let rootfs = format!("{}/containers/{folder}/rootfs", base.trim_end_matches('/'));
-    let root = crate::shift::open_root(&rootfs).map_err(|error| failed(format!("{rootfs}: {error}")))?;
+    let root = crate::shift::open_root(&rootfs).map_err(|error| walk_failure(&rootfs, &error))?;
+    let etag = etag.ok_or_else(|| failed(format!("{url} answered no ETag to claim the walk with")))?;
     let mark = json!({"config": {UNSHIFT_KEY: uuid}});
-    settle(incus, incus.request("PATCH", url, Some(&mark))?, url)?;
+    match incus.send("PATCH", url, Some(&mark), Some(&etag))? {
+        (Answer::Error(412, _), _) => return Err(failed(format!("{url} changed since its read: another walk claimed the copy"))),
+        (answer, _) => settle(incus, answer, url)?,
+    }
     walk(&root, &rootfs, &ranges, &mut || Instant::now() >= incus.deadline())?;
     Ok(true)
 }
 
 /// Walks the copy's root until `expired`; see [`unshift`].
 pub(crate) fn walk(root: &std::os::fd::OwnedFd, rootfs: &str, ranges: &[Range], expired: &mut dyn FnMut() -> bool) -> Result<bool, Failure> {
-    crate::shift::back(root, ranges, expired).map_err(|error| {
-        let code = if error.kind() == std::io::ErrorKind::TimedOut { TIMEOUT } else { UNSHIFT_FAILED };
-        Failure::new(code, format!("{rootfs}: {error}"))
-    })
+    crate::shift::back(root, ranges, expired).map_err(|error| walk_failure(rootfs, &error))
+}
+
+/// A failed open or walk of the root: the deadline is a timeout, no `openat2` is unsupported, and anything else fails.
+pub(crate) fn walk_failure(rootfs: &str, error: &std::io::Error) -> Failure {
+    let code = match error.kind() {
+        std::io::ErrorKind::TimedOut => TIMEOUT,
+        std::io::ErrorKind::Unsupported => UNSHIFT_UNSUPPORTED,
+        _ => UNSHIFT_FAILED,
+    };
+    Failure::new(code, format!("{rootfs}: {error}"))
 }
 
 /// The instance, or `None` when Incus does not hold it.

@@ -2,7 +2,9 @@
 //! ids to its namespace ids, within the root and once per inode.
 //!
 //! The root opens with no symbolic link on any part of its path. Below it, every entry opens relative to its folder's
-//! descriptor without following a link, and every change acts on that descriptor, so the walk never leaves the root.
+//! descriptor with `openat2` and `RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH`, and every change acts on that
+//! descriptor, so the walk never leaves the root: an entry that is a mount point, a bind mount of the same file system
+//! included, fails the walk before that entry changes. A kernel without `openat2` fails it as [`io::ErrorKind::Unsupported`].
 
 use std::collections::HashSet;
 use std::io;
@@ -40,16 +42,36 @@ const ACL_GROUP: u16 = 0x08;
 ///
 /// # Errors
 ///
-/// A path with a link on it, or one that is not a folder this process can read.
+/// A path with a link on it, or one that is not a folder this process can read; [`io::ErrorKind::Unsupported`] without
+/// `openat2`.
 pub(crate) fn open_root(path: &str) -> io::Result<OwnedFd> {
-    rustix::fs::openat2(
+    opened(rustix::fs::openat2(
         CWD,
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
-    )
-    .map_err(io::Error::from)
+    ))
+}
+
+/// Opens one entry of `parent`, or `parent` itself as `.`, never through a link or onto another mount.
+fn child(parent: impl AsFd, name: &std::ffi::CStr, flags: OFlags) -> io::Result<OwnedFd> {
+    opened(rustix::fs::openat2(
+        parent,
+        name,
+        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
+    ))
+}
+
+/// An `openat2` answer as the walk reports it: no `openat2` is [`io::ErrorKind::Unsupported`], and a mount crossing says so.
+fn opened(answer: rustix::io::Result<OwnedFd>) -> io::Result<OwnedFd> {
+    answer.map_err(|errno| match errno {
+        rustix::io::Errno::NOSYS => io::Error::new(io::ErrorKind::Unsupported, "openat2 is unavailable"),
+        rustix::io::Errno::XDEV => io::Error::other("a mount point inside the root"),
+        errno => errno.into(),
+    })
 }
 
 /// Shifts every file under `root`, and `root` itself, back by `ranges`: user ranges for owners, group ranges for groups.
@@ -84,12 +106,11 @@ pub(crate) fn back(root: &OwnedFd, ranges: &[Range], expired: &mut dyn FnMut() -
         if name == c"." || name == c".." {
             continue;
         }
-        let parent = folder.fd()?;
-        let file = rustix::fs::openat(parent, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+        let file = child(folder.fd()?, name, OFlags::PATH).map_err(|error| io::Error::new(error.kind(), format!("{name:?}: {error}")))?;
         let stat = rustix::fs::fstat(&file)?;
         changed |= walk.one(&file, &stat)?;
         if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
-            let inner = rustix::fs::openat(&file, c".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+            let inner = child(&file, c".", OFlags::RDONLY | OFlags::DIRECTORY)?;
             folders.push(Dir::read_from(&inner)?);
         }
     }
@@ -206,6 +227,14 @@ mod tests {
 
     fn map(hostid: u32, nsid: u32, maprange: u32) -> Range {
         Range { isuid: true, isgid: true, hostid, nsid, maprange }
+    }
+
+    #[test]
+    fn no_openat2_is_unsupported_and_a_mount_crossing_names_itself() {
+        let kind = |errno| opened(Err(errno)).map_err(|error| (error.kind(), error.to_string())).expect_err("an error");
+        assert_eq!(kind(rustix::io::Errno::NOSYS).0, io::ErrorKind::Unsupported);
+        assert_eq!(kind(rustix::io::Errno::XDEV).1, "a mount point inside the root");
+        assert_ne!(kind(rustix::io::Errno::ACCESS).0, io::ErrorKind::Unsupported);
     }
 
     #[test]
