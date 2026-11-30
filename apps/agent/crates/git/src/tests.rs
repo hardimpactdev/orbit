@@ -1345,14 +1345,13 @@ fn the_split_index_check_reads_the_index_header_and_writes_nothing() {
 pub(crate) struct Script {
     pub(crate) calls: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
     pub(crate) rules: Vec<(String, Option<i32>, String, String)>,
+    /// When set, a call inside the instance that no rule matches runs for real on the Node: its `incus exec … runuser -u
+    /// <user> --` dropped, its `env -i` and fixed environment kept, these entries added to it.
+    pub(crate) real: Option<Vec<String>>,
 }
 
 impl Script {
-    pub(crate) fn answer(
-        &self,
-        argv: &[String],
-        _env: &[(String, String)],
-    ) -> Result<Ran, Failure> {
+    pub(crate) fn answer(&self, argv: &[String], env: &[(String, String)]) -> Result<Ran, Failure> {
         self.calls.lock().expect("calls").push(argv.to_vec());
         let joined = argv.join(" ");
         for (needle, code, stdout, stderr) in &self.rules {
@@ -1363,6 +1362,39 @@ impl Script {
                     stderr: stderr.clone(),
                 });
             }
+        }
+        // On the Node a call runs as the system runs it: its argv, in a cleared environment plus its own.
+        if self.real.is_some() && argv.first().map(String::as_str) == Some("/usr/bin/timeout") {
+            let ran = Command::new(&argv[0])
+                .args(&argv[1..])
+                .env_clear()
+                .envs(
+                    env.iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )
+                .output()
+                .expect("the call runs");
+            return Ok(Ran {
+                code: ran.status.code(),
+                stdout: ran.stdout,
+                stderr: String::from_utf8_lossy(&ran.stderr).into_owned(),
+            });
+        }
+        if let (Some(extra), Some(start)) = (
+            &self.real,
+            argv.iter().position(|part| part == "/usr/bin/env"),
+        ) {
+            let ran = Command::new(&argv[start])
+                .arg("-i")
+                .args(extra)
+                .args(&argv[start + 2..])
+                .output()
+                .expect("the call runs");
+            return Ok(Ran {
+                code: ran.status.code(),
+                stdout: ran.stdout,
+                stderr: String::from_utf8_lossy(&ran.stderr).into_owned(),
+            });
         }
         Err(Failure::new(
             "git.run_failed",
@@ -1375,6 +1407,7 @@ fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
     let mut system = NodeSystem::new("/nonexistent");
     system.script = Some(Script {
         calls: std::sync::Arc::default(),
+        real: None,
         rules: rules
             .iter()
             .map(|(needle, code, stdout, stderr)| {
@@ -1395,6 +1428,417 @@ fn recording(rules: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
             .collect(),
     });
     system
+}
+
+/// Git's own switch that reads every repository as another user's, as a guest's `.git` that another account owns reads for
+/// the order's user.
+const FOREIGN: &str = "GIT_TEST_ASSUME_DIFFERENT_OWNER=1";
+
+#[test]
+fn with_at_a_repository_its_user_does_not_own_reads_as_on_the_node() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    std::fs::write(tree.join("a.txt"), "three\n").expect("file");
+    std::fs::write(tree.join("new.txt"), "new\n").expect("file");
+    let path = tree.to_str().expect("UTF-8 path").to_owned();
+    // Under the switch, plain Git refuses the repository, as the guest's Git refused it before `safe.directory`.
+    let refused = Command::new(GIT)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+        .args(["-C", &path, "rev-parse", "HEAD"])
+        .output()
+        .expect("git");
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("dubious ownership"),
+        "{refused:?}"
+    );
+    let guest = foreign_guest();
+    let input = json!({"worktree": path, "budget_ms": 5000});
+    let node =
+        serde_json::to_value(worktree_read(&s.system, &input).expect("node read")).expect("json");
+    let mut inside = input;
+    inside["at"] = at();
+    let read =
+        serde_json::to_value(worktree_read(&guest, &inside).expect("guest read")).expect("json");
+    assert_eq!(read, node);
+    assert_eq!(read["branch"], "main");
+    assert_eq!(read["untracked"]["paths"], json!(["new.txt"]));
+    assert_eq!(read["modified"]["paths"], json!(["a.txt"]));
+    let history = history_read(
+        &guest,
+        &json!({"repository": path, "at": at(), "budget_ms": 5000,
+            "queries": [{"ref": "refs/heads/main"}, {"count": {"from": second, "to": "refs/heads/main"}}]}),
+    )
+    .expect("history read");
+    assert_eq!(
+        serde_json::to_value(history).expect("json")["answers"],
+        json!([second, 0])
+    );
+    // Every Git call trusts the order's own path, and only it.
+    let gits: Vec<Vec<String>> = calls(&guest)
+        .into_iter()
+        .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .collect();
+    assert!(gits.len() > 3, "{gits:?}");
+    for argv in &gits {
+        let trusted: Vec<String> = settings_of(argv)
+            .into_iter()
+            .filter(|setting| setting.starts_with("safe.directory="))
+            .collect();
+        assert_eq!(trusted, [format!("safe.directory={path}")], "{argv:?}");
+    }
+}
+
+/// A guest whose calls run for real on the Node, as a repository another account owns reads for the order's user.
+fn foreign_guest() -> NodeSystem {
+    let mut guest = NodeSystem::new("/nonexistent");
+    guest.script = Some(Script {
+        rules: vec![(
+            "incus query".to_owned(),
+            Some(0),
+            RUNNING.to_owned(),
+            String::new(),
+        )],
+        real: Some(vec![FOREIGN.to_owned()]),
+        ..Script::default()
+    });
+    guest
+}
+
+#[test]
+fn with_at_one_find_and_one_rev_parse_set_a_read_up_and_answer_as_on_the_node() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    let bare = s.at("bare.git");
+    git(
+        &s.at(""),
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            tree.to_str().expect("UTF-8"),
+            bare.to_str().expect("UTF-8"),
+        ],
+    );
+    std::fs::write(s.at("file"), "not a repository\n").expect("file");
+    let queries = json!([{"ref": "refs/heads/main"}, {"count_set": {"tips": [second], "not": [], "not_remotes": false, "ignore_missing": true}}]);
+    let answer = |system: &NodeSystem, repository: &Path, at: Option<serde_json::Value>| {
+        let mut input = json!({"repository": repository, "budget_ms": 5000, "queries": queries});
+        if let Some(at) = at {
+            input["at"] = at;
+        }
+        history_read(system, &input)
+            .map(|read| serde_json::to_value(read).expect("json"))
+            .map_err(|failure| failure.code)
+    };
+    for repository in [tree.clone(), bare, s.at("missing"), s.at("file")] {
+        let guest = foreign_guest();
+        assert_eq!(
+            answer(&guest, &repository, Some(at())),
+            answer(&s.system, &repository, None),
+            "{}",
+            repository.display()
+        );
+    }
+    // A work tree: the state query, one `find`, the configuration, one `rev-parse`, then only the queries' own calls.
+    let guest = foreign_guest();
+    answer(&guest, &tree, Some(at())).expect("read");
+    let setup: Vec<String> = calls(&guest)
+        .iter()
+        .map(|argv| {
+            let tool = argv
+                .iter()
+                .position(|part| part == "/usr/bin/git" || part == "/usr/bin/find")
+                .map_or("incus query", |at| argv[at].as_str());
+            let operand = argv
+                .iter()
+                .position(|part| part == "-C")
+                .map_or("", |at| argv[at + 2].as_str());
+            format!("{tool} {operand}").trim().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        setup[..4],
+        [
+            "incus query",
+            "/usr/bin/find",
+            "/usr/bin/git config",
+            "/usr/bin/git rev-parse"
+        ],
+        "{setup:?}"
+    );
+    assert!(
+        !setup[4..]
+            .iter()
+            .any(|call| call.ends_with("rev-parse") || call.ends_with("find")),
+        "{setup:?}"
+    );
+    // A work tree read: one `rev-parse` answers both the top folder and the Git folder.
+    let guest = foreign_guest();
+    worktree_read(
+        &guest,
+        &json!({"worktree": tree, "at": at(), "budget_ms": 5000}),
+    )
+    .expect("tree");
+    let parses = calls(&guest)
+        .iter()
+        .filter(|argv| {
+            argv.windows(2)
+                .any(|pair| pair[0] == "-C" && pair[1].ends_with("work"))
+                && argv.iter().any(|part| part == "rev-parse")
+        })
+        .count();
+    assert_eq!(parses, 1);
+}
+
+/// Main's argv of one Git call (before `git.at_safe_directory`), `bound` being `timeout`'s: on the Node, or inside
+/// `instance-12` as `agent`; then the one `-c safe.directory=<path>` this group adds inside an instance.
+/// Where a Git call runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Node,
+    Instance,
+}
+
+fn mains_git_argv(path: &str, place: Place, bound: &str, operands: &[String]) -> Vec<String> {
+    let mut expected: Vec<String> = Vec::new();
+    if place == Place::Instance {
+        expected.extend(
+            [
+                "/usr/bin/incus",
+                "--project",
+                "orbit-instances",
+                "exec",
+                "--disable-stdin",
+                "--cwd",
+                path,
+                "instance-12",
+                "--",
+                "/usr/sbin/runuser",
+                "-u",
+                "agent",
+                "--",
+                "/usr/bin/env",
+                "-i",
+                "PATH=/usr/bin:/bin",
+                "HOME=/nonexistent",
+                "LC_ALL=C",
+                "GIT_CONFIG_NOSYSTEM=1",
+                "GIT_CONFIG_GLOBAL=/dev/null",
+                "GIT_TERMINAL_PROMPT=0",
+                "GIT_ASKPASS=/bin/false",
+            ]
+            .map(str::to_owned),
+        );
+        expected.push(format!(
+            "GIT_CEILING_DIRECTORIES={}",
+            Path::new(path).parent().expect("parent").display()
+        ));
+    }
+    expected.extend(
+        [
+            "/usr/bin/timeout",
+            "--signal=KILL",
+            bound,
+            "/usr/bin/git",
+            "--no-optional-locks",
+        ]
+        .map(str::to_owned),
+    );
+    for setting in FIXED {
+        expected.extend(["-c".to_owned(), setting.to_owned()]);
+    }
+    expected.extend(["-C".to_owned(), path.to_owned()]);
+    expected.extend(operands.iter().cloned());
+    expected
+}
+
+/// Every Git call of `system`, checked whole: main's argv, plus exactly `-c safe.directory=<path>` after the fixed settings
+/// inside an instance, and nothing more on the Node.
+fn assert_git_calls_are_mains(system: &NodeSystem, path: &str, place: Place) -> usize {
+    let gits: Vec<Vec<String>> = calls(system)
+        .into_iter()
+        .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .collect();
+    for argv in &gits {
+        let git = argv
+            .iter()
+            .position(|part| part == "/usr/bin/git")
+            .expect("git");
+        let tail = argv.iter().position(|part| part == "-C").expect("-C");
+        let mut expected = mains_git_argv(path, place, &argv[git - 1], &argv[tail + 2..]);
+        if place == Place::Instance {
+            let at = expected.iter().position(|part| part == "-C").expect("-C");
+            expected.splice(at..at, ["-c".to_owned(), format!("safe.directory={path}")]);
+        }
+        assert_eq!(argv, &expected);
+    }
+    gits.len()
+}
+
+#[test]
+fn without_at_every_call_and_answer_is_mains_and_with_at_only_safe_directory_is_added() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    std::fs::write(tree.join("new.txt"), "new\n").expect("file");
+    let path = tree.to_str().expect("UTF-8 path").to_owned();
+    let tree_input = json!({"worktree": path, "budget_ms": 5000, "lossy_names": true});
+    let history_input = json!({"repository": path, "budget_ms": 5000, "queries": [{"ref": "refs/heads/main"},
+        {"count_set": {"tips": [second], "not": [], "not_remotes": true, "ignore_missing": true}}, {"holds": [second]}]});
+    // On the Node: the recorded calls run for real, each argv is main's, and the answer bytes are the system's own.
+    let mut node = NodeSystem::new("/nonexistent");
+    node.script = Some(Script {
+        real: Some(Vec::new()),
+        ..Script::default()
+    });
+    let tree_node = serde_json::to_string(&worktree_read(&node, &tree_input).expect("node tree"))
+        .expect("json");
+    let history_node =
+        serde_json::to_string(&history_read(&node, &history_input).expect("node history"))
+            .expect("json");
+    assert!(assert_git_calls_are_mains(&node, &path, Place::Node) > 5);
+    assert_eq!(
+        tree_node,
+        serde_json::to_string(&worktree_read(&s.system, &tree_input).expect("tree")).expect("json")
+    );
+    assert_eq!(
+        history_node,
+        serde_json::to_string(&history_read(&s.system, &history_input).expect("history"))
+            .expect("json")
+    );
+    // The Node's failure codes stay: a missing path, a folder that holds no repository, a file.
+    std::fs::create_dir(s.at("plain")).expect("plain");
+    std::fs::write(s.at("file"), "not a repository\n").expect("file");
+    for (missing, expected) in [
+        (s.at("missing"), "git.repository_missing"),
+        (s.at("plain"), "git.repository_missing"),
+        (s.at("file"), "git.read_failed"),
+    ] {
+        let input = json!({"repository": missing, "budget_ms": 5000, "queries": [{"ref": "refs/heads/main"}]});
+        assert_eq!(
+            code(history_read(&s.system, &input)),
+            expected,
+            "{}",
+            missing.display()
+        );
+    }
+    // Inside an instance, as a user who does not own the `.git`: main's argv plus the one setting, the same answers.
+    for (input, answer) in [(tree_input, tree_node), (history_input, history_node)] {
+        let guest = foreign_guest();
+        let mut inside = input.clone();
+        inside["at"] = at();
+        let read = if input.get("worktree").is_some() {
+            serde_json::to_string(&worktree_read(&guest, &inside).expect("guest tree"))
+                .expect("json")
+        } else {
+            serde_json::to_string(&history_read(&guest, &inside).expect("guest history"))
+                .expect("json")
+        };
+        assert_eq!(read, answer);
+        assert!(assert_git_calls_are_mains(&guest, &path, Place::Instance) > 3);
+    }
+}
+
+#[test]
+fn with_at_a_folder_reached_through_a_link_whose_name_holds_a_line_break_refuses() {
+    let s = scratch();
+    // `w` links to `w\nX`, whose top folder Git prints as `<scratch>/w`, a line break, `X`: its first line is the order's path.
+    let real = s.at("w\nX");
+    std::fs::create_dir(&real).expect("folder");
+    git(&real, &["init", "--quiet"]);
+    std::fs::write(real.join("a.txt"), "one\n").expect("file");
+    git(&real, &["add", "a.txt"]);
+    git(&real, &["commit", "--quiet", "-m", "one"]);
+    let link = s.at("w");
+    std::os::unix::fs::symlink(&real, &link).expect("link");
+    let path = link.to_str().expect("UTF-8 path").to_owned();
+    let tree = foreign_guest();
+    assert_eq!(
+        code(worktree_read(
+            &tree,
+            &json!({"worktree": path, "at": at(), "budget_ms": 5000})
+        )),
+        "git.read_failed"
+    );
+    let checked = foreign_guest();
+    assert_eq!(
+        code(checkout(
+            &checked,
+            &json!({"worktree": path, "branch": "main", "at": at()})
+        )),
+        "git.checkout_failed"
+    );
+    let history = foreign_guest();
+    assert_eq!(
+        code(history_read(
+            &history,
+            &json!({"repository": path, "at": at(), "budget_ms": 5000,
+            "queries": [{"ref": "refs/heads/main"}]})
+        )),
+        "git.read_failed"
+    );
+    // Each refused at its identity check: no status, checkout or ref read ran.
+    for system in [&tree, &checked, &history] {
+        assert!(!calls(system).iter().any(|argv| argv
+            .iter()
+            .any(|part| matches!(part.as_str(), "status" | "checkout" | "show-ref" | "switch"))));
+    }
+}
+
+#[test]
+fn with_at_a_path_with_a_star_component_refuses_before_anything_runs() {
+    for path in ["/srv/*", "/srv/*/workspace", "/*"] {
+        let system = recording(&[]);
+        let orders: [(&str, Result<(), Failure>); 5] = [
+            ("worktree.read", worktree_read(&system, &json!({"worktree": path, "at": at()})).map(drop)),
+            ("history.read", history_read(&system, &json!({"repository": path, "at": at(), "budget_ms": 1000, "queries": [{"ref": "refs/heads/main"}]})).map(drop)),
+            ("checkout", checkout(&system, &json!({"worktree": path, "branch": "main", "at": at()})).map(drop)),
+            ("ref.ensure", ref_ensure(&system, &json!({"repository": path, "ref": "refs/heads/x", "state": "absent", "expect": null, "at": at()})).map(drop)),
+            ("fetch", fetch(&system, &json!({"repository": path, "ref": "refs/heads/main", "source": {"bundle": {"path": "/var/tmp/b.bundle"}}, "at": at()})).map(drop)),
+        ];
+        for (name, answer) in orders {
+            assert_eq!(code(answer), "git.input_invalid", "{name} {path}");
+        }
+        assert_eq!(calls(&system), Vec::<Vec<String>>::new(), "{path}");
+    }
+    // A `*` inside a name is no wildcard, and on the Node nothing changes.
+    let system = recording(&[]);
+    assert_ne!(
+        code(history_read(
+            &system,
+            &json!({"repository": "/srv/a*b", "at": at(), "budget_ms": 1000, "queries": [{"ref": "refs/heads/main"}]})
+        )),
+        "git.input_invalid"
+    );
+    assert_ne!(
+        code(history_read(
+            &NodeSystem::new("/nonexistent"),
+            &json!({"repository": "/nonexistent/*", "budget_ms": 1000, "queries": [{"ref": "refs/heads/main"}]})
+        )),
+        "git.input_invalid"
+    );
+}
+
+#[test]
+fn without_at_no_call_trusts_a_directory() {
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    let system = recording(&[]);
+    let _ = history_read(
+        &system,
+        &json!({"repository": tree, "budget_ms": 5000, "queries": [{"ref": "refs/heads/main"}]}),
+    );
+    let recorded = calls(&system);
+    assert_ne!(recorded, Vec::<Vec<String>>::new());
+    for argv in &recorded {
+        assert!(
+            !argv.iter().any(|part| part.starts_with("safe.directory")),
+            "{argv:?}"
+        );
+    }
 }
 
 fn calls(system: &NodeSystem) -> Vec<Vec<String>> {
@@ -2582,7 +3026,7 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
                 "--includes".to_owned()
             ]));
             // The listing reaches no transport: `protocol.allow=never` and no protocol allowed after it.
-            assert_eq!(settings_of(gits[0]), fixed(&[]), "{name} with {key}");
+            assert_eq!(settings_of(gits[0]), trusted(&[]), "{name} with {key}");
         }
     }
 }
@@ -2922,10 +3366,12 @@ fn settings_of(argv: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The fixed settings every Git call takes, then a call's own.
-fn fixed(extra: &[&str]) -> Vec<String> {
+/// The fixed settings every Git call with `at` takes, the order's own `/srv/workspace` trusted among them, then a call's
+/// own.
+fn trusted(extra: &[&str]) -> Vec<String> {
     FIXED
         .iter()
+        .chain(&["safe.directory=/srv/workspace"])
         .chain(extra)
         .map(|setting| (*setting).to_owned())
         .collect()
@@ -3007,9 +3453,9 @@ fn only_a_fetch_reaches_a_transport_and_only_the_one_its_order_names() {
                 || argv.windows(2).any(|pair| pair == ["fetch", "--quiet"]);
             // A fetch's calls also turn every bundle URI off.
             let expected = if remote {
-                fixed(&["transfer.bundleURI=false", "fetch.bundleURI=", transport])
+                trusted(&["transfer.bundleURI=false", "fetch.bundleURI=", transport])
             } else {
-                fixed(&[])
+                trusted(&[])
             };
             assert_eq!(settings_of(argv), expected, "{argv:?}");
         }
@@ -3824,7 +4270,7 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
         .expect("fetch");
     assert_eq!(
         settings_of(fetch_call),
-        fixed(&[
+        trusted(&[
             "transfer.bundleURI=false",
             "fetch.bundleURI=",
             "protocol.file.allow=always",
@@ -3872,7 +4318,7 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
                 || pair == ["bundle", "verify"]
         })
     }) {
-        assert_eq!(settings_of(argv), fixed(&[]), "{argv:?}");
+        assert_eq!(settings_of(argv), trusted(&[]), "{argv:?}");
     }
 
     let lacking = recording(&[
@@ -3939,6 +4385,15 @@ fn with_at_a_fetch_without_into_turns_gc_and_maintenance_off_and_names_no_destin
 fn with_at_ref_and_common_paths_run_inside_the_instance_after_the_configuration_read() {
     let system = recording(&[
         ("incus query", Some(0), RUNNING, ""),
+        // One `find` reads the repository folder and which of `HEAD` and `.git` it holds.
+        ("-maxdepth 1 ( -path /srv/workspace -o -name HEAD -o -name .git ) -printf %d %y %f\\0", Some(0), "0 d workspace\0\x31 d .git\0", ""),
+        // One `rev-parse` answers the identity check and the object format.
+        (
+            "rev-parse --is-bare-repository --show-object-format --absolute-git-dir --show-toplevel",
+            Some(0),
+            "false\nsha1\n/srv/workspace/.git\n/srv/workspace\n",
+            "",
+        ),
         ("-maxdepth 0 -printf %y%Y", Some(0), "dd", ""),
         ("--show-object-format", Some(0), "sha1\n", ""),
         ("--is-bare-repository", Some(0), "false\n", ""),
@@ -3992,7 +4447,7 @@ fn with_at_ref_and_common_paths_run_inside_the_instance_after_the_configuration_
             argv[..4],
             ["/usr/bin/incus", "--project", "orbit-instances", "exec"]
         );
-        assert_eq!(settings_of(argv), fixed(&[]), "{argv:?}");
+        assert_eq!(settings_of(argv), trusted(&[]), "{argv:?}");
     }
     let held = gits
         .iter()
@@ -4084,7 +4539,7 @@ fn a_fetch_without_into_verifies_prerequisites_before_every_answer() {
     assert!(verify.ends_with(&["--".to_owned(), "/var/tmp/b.bundle".to_owned()]));
     assert_eq!(
         settings_of(verify),
-        fixed(&[
+        trusted(&[
             "transfer.bundleURI=false",
             "fetch.bundleURI=",
             "protocol.file.allow=always"
@@ -4990,7 +5445,7 @@ fn with_at_renames_runs_after_the_configuration_read_with_only_the_fixed_setting
             status[..4],
             ["/usr/bin/incus", "--project", "orbit-instances", "exec"]
         );
-        assert_eq!(settings_of(status), fixed(&[]), "only the fixed settings");
+        assert_eq!(settings_of(status), trusted(&[]), "only the fixed settings");
         assert!(
             !calls
                 .iter()
@@ -5351,7 +5806,7 @@ fn with_at_counts_only_reads_the_configuration_first_and_lists_no_branch() {
         .iter()
         .find(|argv| argv.iter().any(|part| part == "status"))
         .expect("status");
-    assert_eq!(settings_of(status), fixed(&[]), "only the fixed settings");
+    assert_eq!(settings_of(status), trusted(&[]), "only the fixed settings");
     assert!(
         !status.iter().any(|part| part == "--no-renames"),
         "renames is honoured"
@@ -6012,7 +6467,7 @@ fn with_at_the_new_options_read_the_configuration_first_and_take_only_the_fixed_
             .expect("the call ran");
         assert_eq!(
             settings_of(argv),
-            fixed(&[]),
+            trusted(&[]),
             "{call}: only the fixed settings"
         );
     }

@@ -90,6 +90,7 @@ pub struct Fetched {
 pub fn fetch(system: &NodeSystem, input: &Value) -> Result<Fetched, Failure> {
     let input: FetchInput = parse(input)?;
     let repository = path(&input.repository, "repository")?;
+    crate::trustable(input.at.as_ref(), &repository)?;
     let reference = full_ref(&input.reference)?;
     let into = input.into.as_deref().map(full_ref).transpose()?;
     if into.is_none() && (input.create || !matches!(input.source, Source::Bundle { .. })) {
