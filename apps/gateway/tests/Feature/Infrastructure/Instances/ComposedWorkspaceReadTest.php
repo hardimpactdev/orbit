@@ -661,7 +661,9 @@ it('answers stopped and asleep without reading Git, and not_a_repository for a f
 it('composes only on a Node that reports every catalogue read and feature and not instance.work_read, else sends instance.work_read, decided on each read', function (): void {
     composedRecord($this->clone);
     // `at_safe_directory`: without it the copy's Git, run as `agent`, refuses the work tree `orbit` owns (`not_a_repository`).
-    expect(ContainerWorkspaceRead::ComposedFeatures)->toContain('git.history.reachable_sets')->toContain('git.at_safe_directory');
+    // `at_overridden_keys`: without it the git family refuses a work tree whose configuration sets `core.hooksPath` (Vite+'s hooks).
+    expect(ContainerWorkspaceRead::ComposedFeatures)->toContain('git.history.reachable_sets')->toContain('git.at_safe_directory')
+        ->toContain('git.at_overridden_keys');
     $all = [...ContainerWorkspaceRead::ComposedActions, ContainerWorkspaceRead::ReadAction];
     foreach (ContainerWorkspaceRead::ComposedFeatures as $missing) {
         $executor = composedExecutor($all, array_values(array_diff(ContainerWorkspaceRead::ComposedFeatures, [$missing])));

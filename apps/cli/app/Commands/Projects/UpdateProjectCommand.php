@@ -48,6 +48,7 @@ final class UpdateProjectCommand extends GatewayCommand
         {--task-pr-mode= : review_before_pr or pr_when_done: the mode of task copy groups that set none}
         {--clear-task-pr-mode : Remove the Project\'s mode, so its task groups use the Gateway\'s default}
         {--container-server= : t3 or conn: the server of the Project\'s containers that Orbit makes after the change}
+        {--engine-composed= : The Operation kinds whose composed plan the Project runs. HTTP and MCP take a JSON array, such as ["instance.create"], and [] clears it. CLI syntax only: comma-separated kinds, such as instance.create,instance.finalize, and --engine-composed= clears them}
         {--json : Return machine-readable JSON}';
 
     #[\Override]
@@ -147,6 +148,16 @@ final class UpdateProjectCommand extends GatewayCommand
             }
         }
 
+        $engineComposed = null;
+        // A given option is the whole list: an empty value sends `[]`, which clears it. The Gateway checks the kinds.
+        if ($this->input->hasParameterOption('--engine-composed')) {
+            $value = trim((string) $this->option('engine-composed'));
+            $engineComposed = $value === '' ? [] : array_map(trim(...), explode(',', $value));
+            if (in_array('', $engineComposed, true)) {
+                return $this->renderGatewayFailure('project.engine_composed_invalid', 'Engine composed kinds must be a comma-separated list with no empty kind.');
+            }
+        }
+
         if (! $taskWorkspaceRouted['valid']) {
             return $this->renderGatewayFailure(
                 'project.task_workspace_routed_invalid',
@@ -164,7 +175,7 @@ final class UpdateProjectCommand extends GatewayCommand
         }
 
         if ($name === null && $type === null && $slug === null && $repositoryUrl === null && $sourceAccess === null && $defaultBranch === null && $root === null && $taskCheck === null && ! $clearTaskCheck && $taskWorkspaceRouted['value'] === null
-            && $mergeCheck === null && ! $clearMergeCheck && $taskAgents === null && $taskPrMode === null && ! $clearTaskPrMode && $defaultAutoDeploy === null && $containerServer === null) {
+            && $mergeCheck === null && ! $clearMergeCheck && $taskAgents === null && $taskPrMode === null && ! $clearTaskPrMode && $defaultAutoDeploy === null && $containerServer === null && $engineComposed === null) {
             return $this->renderGatewayFailure(
                 'project.update_required',
                 'Provide at least one Project update.',
@@ -198,6 +209,7 @@ final class UpdateProjectCommand extends GatewayCommand
                 taskPrModeProvided: $taskPrMode !== null || $clearTaskPrMode,
                 defaultAutoDeploy: $defaultAutoDeploy,
                 containerServer: $containerServer,
+                engineComposed: $engineComposed,
             ),
             ProjectResponse::class,
             ['Update Project', 'Updating Project', 'Updated Project'],

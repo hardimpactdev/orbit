@@ -29,6 +29,7 @@
                 "is_laravel": null,
                 "maintenance": false,
                 "nested_fleet": false,
+                "engine_composed": [],
                 "task_pr_mode": null,
                 "default_auto_deploy": true,
                 "container_server": "conn",

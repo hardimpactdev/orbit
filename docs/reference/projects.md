@@ -114,6 +114,7 @@ API responses, the SDK, MCP tools, and CLI JSON expose these fields:
 | `root` | Repository-relative web root inherited by Instances (such as `public` or `apps/site/public`). |
 | `container_server` | `conn` (default) or `t3` for new dev containers. Task copies always run `conn`. |
 | `nested_fleet` | Boolean (default `false`) for Projects whose Instances run an inner fleet. |
+| `engine_composed` | List of Operation kinds (default `[]`) whose composed plan the Project runs on the Gateway engine: `instance.create`, `instance.complete`, `instance.finalize`. See [A plan inside a kind](/reference/gateway-engine#a-plan-inside-a-kind-chosen-per-project). |
 | `task_check` | Optional command run for task baselines and handoffs (default `null`). |
 | `default_auto_deploy` | Boolean (default `true`) enabling automatic deploys on container `default` Instances. |
 | `task_workspace_routed` | Boolean (default `true`) controlling whether new task workspaces get a Route. |
@@ -164,6 +165,7 @@ Each field takes effect as follows:
 | `root` / `--root` | Updates effective web root and runtimes for Instances without their own root override. |
 | `task_check` / `--task-check` | Sets the task check command (`null` or `--clear-task-check` clears it). |
 | `task_workspace_routed` | Applies to newly created task workspaces; existing workspaces keep their routing mode. |
+| `engine_composed` / `--engine-composed` | Replaces the list; `[]` clears it. A running Operation keeps its admitted plan. Anything but a JSON array of distinct allowed kinds is `validation.failed` (422). |
 | `default_auto_deploy` | Takes effect on the next minute's check (see [Automatic development defaults](/reference/deployments#automatic-development-defaults)). |
 | `merge_check` / `--merge-check` | Sets the required check run name (`null` or `--clear-merge-check` clears it). |
 | `task_implementer_*`, `task_reviewer_*` | Sets default copy-turn agents (`--clear-task-implementer-agent` / `--clear-task-reviewer-agent` clears them). |

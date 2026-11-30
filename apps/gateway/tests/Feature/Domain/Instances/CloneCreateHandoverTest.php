@@ -10,9 +10,11 @@ use App\Data\Instances\CreateInstanceData;
 use App\Data\Instances\InstanceData;
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Engine\Engine;
+use App\Domain\Engine\EngineKinds;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
+use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\GatewayReleases\GatewayReleaseLayout;
@@ -57,6 +59,7 @@ use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Models\Process;
 use App\Models\ProcessDefinition;
+use App\Models\Project;
 use App\Models\Route;
 use App\Support\ValidatedData;
 use Illuminate\Database\Events\TransactionBeginning;
@@ -1768,3 +1771,107 @@ it('looks for the marker over every range of a unit file larger than one read', 
 
     expect(fleetEnd($fleet))->toBe([OperationStatus::Succeeded, null, null, 'ready', null]);
 });
+
+/** A Node that reports every executor action and every feature the engine's flows use, but `$missing`. */
+function composedDispatchBus(?string $missing = null): MachineBus
+{
+    return new class($missing) implements MachineBus
+    {
+        public function __construct(private ?string $missing) {}
+
+        public function publishOrder(int $node, SignedExecutorOrder $order, ?Closure $claim = null): void {}
+
+        public function publishStart(int $operation): void {}
+
+        public function scheduleDeadline(int $operation, string $step, int $sends, int $atMs): void {}
+
+        public function nudge(int $operation, string $id): void {}
+
+        public function putContent(int $node, string $content): array
+        {
+            return ['sha256' => hash('sha256', $content)];
+        }
+
+        public function nodeActions(int $node): array
+        {
+            return array_values(array_diff(ExecutorOrderSigner::Actions, [$this->missing]));
+        }
+
+        public function nodeFeatures(int $node): array
+        {
+            return array_values(array_diff(fleetFeatures(), [$this->missing]));
+        }
+
+        public function nodeTargetActions(int $node): array
+        {
+            return [];
+        }
+
+        public function nodeClock(int $node): ?bool
+        {
+            return null;
+        }
+    };
+}
+
+/** A clone's create of a Project whose default holds a composable seed, as admission records it, before its start. */
+function composedDispatchCreate(array $composed, ?string $missing = null, bool $seed = true): Operation
+{
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
+    app()->instance(MachineBus::class, composedDispatchBus($missing));
+    $default = handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null);
+    ProcessDefinition::query()->where('project_id', $default->project_id)->delete();
+    InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_composable' => $seed]);
+    $default->project->update(['engine_composed' => $composed]);
+
+    return containerCreate($default->project, $default->node, 'feature');
+}
+
+it('binds a create\'s plan at dispatch: predating for a dark Project, composed for an enabled one, and the stored plan outlives a toggle', function (array $composed, ?string $missing, bool $seed, string $plan): void {
+    $create = composedDispatchCreate($composed, $missing, $seed);
+
+    app(StartSwampRun::class)->start($create->refresh());
+
+    $create->refresh();
+    expect([$create->state['swamp_run_id'] ?? null, $create->input['plan'] ?? null])->toBe(['engine-'.$create->id, $plan]);
+    // After admission the Project goes dark, then is enabled again: the plan the Operation reads back is the stored one.
+    Project::query()->whereKey(Instance::query()->findOrFail($create->target_id)->project_id)->update(['engine_composed' => $plan === EngineKinds::Composed ? '[]' : '["instance.create"]']);
+    expect(Operation::query()->findOrFail($create->id)->input['plan'])->toBe($plan)
+        ->and(EngineKinds::planOf(Operation::query()->findOrFail($create->id)))->toBe($plan);
+})->with([
+    'a dark Project' => [[], null, true, EngineKinds::Predating],
+    'an enabled Project' => [['instance.create'], null, true, EngineKinds::Composed],
+    'another kind enabled' => [['instance.finalize'], null, true, EngineKinds::Predating],
+    'a seed that is not composable' => [['instance.create'], null, false, EngineKinds::Predating],
+]);
+
+it('sends a create whose Node lacks one of its actions to Swamp, whatever the Project says', function (): void {
+    $create = composedDispatchCreate(['instance.create'], 'instance.t3');
+
+    expect(app(EngineKinds::class)->routes($create->refresh()))->toBeFalse()
+        ->and($create->input)->not->toHaveKey('plan');
+});
+
+it('binds a completion\'s plan at dispatch, and sends one with a database to Swamp', function (array $composed, string $plan): void {
+    $create = composedDispatchCreate($composed);
+    $create->forceFill(['status' => 'running', 'state' => [...($create->state ?? []), 'swamp_run_id' => 'run-1']])->save();
+    $succeeded = handoverSucceeded($create);
+    $succeeded['result']['services'] = 'seed';
+    app(DevelopmentInstanceCreateProjection::class)->apply($create->refresh(), $succeeded);
+    $completion = handoverCompletion($create);
+    Project::query()->whereKey(Instance::query()->findOrFail($create->target_id)->project_id)->update(['engine_composed' => json_encode($composed === [] ? [] : ['instance.complete'])]);
+
+    app(StartSwampRun::class)->start($completion->refresh());
+
+    expect(Operation::query()->findOrFail($completion->id)->input['plan'] ?? null)->toBe($plan);
+    // With a database, neither plan covers the completion: it routes to Swamp.
+    $input = $completion->refresh()->input;
+    unset($input['plan']);
+    $input['direct_provisioning']['database'] = ['kind' => 'sqlite'];
+    $database = $completion->replicate()->forceFill(['input' => $input]);
+    expect(app(InstanceCompleteEngineFlow::class)->plan($database))->toBe(EngineKinds::Predating)
+        ->and(app(EngineKinds::class)->routes($database))->toBeFalse();
+})->with([
+    'a dark Project' => [[], EngineKinds::Predating],
+    'an enabled Project' => [['instance.complete'], EngineKinds::Composed],
+]);

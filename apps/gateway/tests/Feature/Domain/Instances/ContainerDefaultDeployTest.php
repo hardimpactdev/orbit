@@ -434,6 +434,25 @@ it('keeps the step code of a checkout default whose step waited for a behavior l
     expect($operation->refresh()->error_code)->toBe('deployment.source_failed');
 });
 
+it('records on each retake whether the seed is composable, as the seed writer reports it, false included', function (): void {
+    $instance = deployDefault(container: true);
+    $retake = function (array $facts) use ($instance): ?bool {
+        $operation = Operation::query()->create(['kind' => 'instance.deploy', 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id,
+            'status' => OperationStatus::Running, 'input' => ['deployment' => app(InstanceDeploymentIntent::class)->snapshot($instance)], 'state' => ['swamp_run_id' => 'run-1']]);
+        app(InstanceDeployProjection::class)->apply($operation, ['status' => 'succeeded', 'run_id' => 'run-1', 'started_at' => now()->toIso8601String(),
+            'finished_at' => now()->toIso8601String(), 'result' => ['steps' => ['Read the container result' => ['stdout' => json_encode(['commit' => str_repeat('c', 40), ...$facts],
+                JSON_THROW_ON_ERROR)]], 'summary' => ['failed_steps' => []]]]);
+
+        return InstanceRuntime::query()->where('instance_id', $instance->id)->firstOrFail()->seed_composable;
+    };
+
+    expect($retake(['seed_manifest' => true, 'app_account_converted' => true]))->toBeTrue()
+        ->and($retake(['seed_manifest' => true, 'app_account_converted' => false]))->toBeFalse()
+        ->and($retake(['seed_manifest' => false, 'app_account_converted' => true]))->toBeFalse()
+        // A retake whose writer reports nothing leaves the new seed unknown, not the old seed's fact.
+        ->and($retake([]))->toBeNull();
+});
+
 it('records the seed commit and a running container after a deployment passes, and leaves the checkout seed alone', function (): void {
     $instance = deployDefault(container: true);
     $commit = str_repeat('c', 40);

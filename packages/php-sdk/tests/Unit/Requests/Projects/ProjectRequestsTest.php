@@ -374,6 +374,11 @@ describe('project requests', function (): void {
         expect(new UpdateProjectRequest(projectId: 3, containerServer: 'conn')->body()->all())->toBe(['container_server' => 'conn'])
             ->and(new UpdateProjectRequest(projectId: 3, name: 'App')->body()->all())->not->toHaveKey('container_server');
     });
+    it('sends engine_composed only when provided, an empty list that clears it included', function (): void {
+        expect(new UpdateProjectRequest(projectId: 3, engineComposed: ['instance.create', 'instance.finalize'])->body()->all())->toBe(['engine_composed' => ['instance.create', 'instance.finalize']])
+            ->and(new UpdateProjectRequest(projectId: 3, engineComposed: [])->body()->all())->toBe(['engine_composed' => []])
+            ->and(new UpdateProjectRequest(projectId: 3, name: 'App')->body()->all())->not->toHaveKey('engine_composed');
+    });
 });
 
 function project_gateway_connector(MockClient $mockClient): GatewayConnector

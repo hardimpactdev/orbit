@@ -79,6 +79,9 @@ final readonly class InstanceFinalize implements OperationRecordCoordinator
             'machine_name' => InstanceMachineName::intent($instance), 'instance_file' => ValidatedData::string($file),
             'label' => ValidatedData::string(ValidatedData::object($clone['t3'] ?? [])['label'] ?? null),
             'branch' => $selection === null ? ['mode' => 'rename', 'from' => $from, 'to' => $name] : ['mode' => 'switch', 'selection' => $selection->toArray()]];
+        // The plan this finalize binds, chosen once at admission: nothing after it switches the running Operation.
+        $draft = (new Operation)->forceFill(['kind' => self::Kind, 'target_type' => 'instance', 'target_id' => $instance->id, 'node_id' => $instance->node_id, 'input' => $input]);
+        $input['plan'] = app(InstanceFinalizeEngineFlow::class)->plan($draft);
         // The request's Idempotency-Key, when it has one, keys the finalize.
         $operation = $this->operations->create(self::Kind, 'instance', $instance->id, $instance->node_id, $input, $caller, $requestId,
             lockKey: OperationStore::lockKey('instance', $instance->id));

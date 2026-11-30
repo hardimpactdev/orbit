@@ -410,7 +410,7 @@ const SyncEngineActions = ['instance.fetch_branch', 'git.history.read', 'git.wor
     'file.read'];
 
 const SyncEngineFeatures = ['instance.fetch_seed', 'git.history.ref', 'git.history.common_paths', 'git.fetch.objects_only', 'git.worktree.renames',
-    'git.worktree.counts_only', 'git.at_safe_directory'];
+    'git.worktree.counts_only', 'git.at_safe_directory', 'git.at_overridden_keys'];
 
 /** @return array{Operation, Task, Instance, object} */
 function syncOnEngine(): array
@@ -941,6 +941,8 @@ it('runs on Swamp a plan the flow does not cover', function (Closure $change): v
     'no counted status' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.worktree.counts_only'])))],
     // Without `at_safe_directory` the copy's Git, run as `agent`, refuses the work tree `orbit` owns.
     'no trusted work tree' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.at_safe_directory'])))],
+    // Without `at_overridden_keys` the git family refuses a copy whose configuration sets `core.hooksPath`, as Vite+'s hooks do.
+    'no overridden keys' => [fn () => syncEngineBus(SyncEngineActions, array_values(array_diff(SyncEngineFeatures, ['git.at_overridden_keys'])))],
     // Inputs the primitives cannot carry, known before binding: `remotes/origin/<default>` past the git family's 255-byte ref, and
     // more published commits than `common_paths` compares beside the head.
     'a default branch the remote ref cannot carry' => [fn (Operation $o) => $o->update(['input' => [...$o->input, 'workspace' => [...$o->input['workspace'], 'default_branch' => str_repeat('b', 241)]]])],

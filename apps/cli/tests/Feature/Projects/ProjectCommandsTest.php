@@ -766,6 +766,35 @@ describe('project:update', function (): void {
         'none' => [['source' => 'type_note', 'agents_md_version' => null, 'skills' => []], 'type note'],
     ]);
 
+    it('sends the engine composed kinds as a list, and an empty value as an empty list that clears them', function (string $value, array $sent): void {
+        $mockClient = MockClient::global([UpdateProjectRequest::class => app_mock_response()]);
+        $this->artisan('project:update', ['project' => '3', '--engine-composed' => $value])->assertExitCode(0);
+        expect($mockClient->getLastRequest()?->body()->all())->toBe(['engine_composed' => $sent]);
+    })->with([
+        'two kinds' => ['instance.create, instance.finalize', ['instance.create', 'instance.finalize']],
+        'empty' => ['', []],
+    ]);
+
+    it('refuses an engine composed list with an empty kind before contacting the Gateway', function (): void {
+        $mockClient = MockClient::global([UpdateProjectRequest::class => app_mock_response()]);
+        $this->artisan('project:update', ['project' => '3', '--engine-composed' => 'instance.create,', '--json' => true])
+            ->expectsOutputToContain('project.engine_composed_invalid')->assertExitCode(1);
+        expect($mockClient->getLastRequest())->toBeNull();
+    });
+
+    it('shows the engine composed kinds, and none for an empty list', function (array $kinds, string $shown): void {
+        MockClient::global([
+            ShowProjectRequest::class => MockResponse::make(['data' => [...app_payload(), 'engine_composed' => $kinds], 'meta' => ['request_id' => app_request_id()]]),
+            ListInstancesRequest::class => MockResponse::make(['data' => [], 'meta' => ['request_id' => app_request_id()]]),
+        ]);
+
+        expect(Artisan::call('project:show', ['project' => '3']))->toBe(0);
+        expect(Artisan::output())->toMatch('/Engine composed\s+'.preg_quote($shown, '/').'/');
+    })->with([
+        'two kinds' => [['instance.create', 'instance.finalize'], 'instance.create, instance.finalize'],
+        'none' => [[], 'none'],
+    ]);
+
     it('shows the Project container server', function (): void {
         MockClient::global([
             ShowProjectRequest::class => MockResponse::make(['data' => [...app_payload(), 'container_server' => 'conn'], 'meta' => ['request_id' => app_request_id()]]),
