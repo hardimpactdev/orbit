@@ -24,7 +24,7 @@ sequenceDiagram
   alt the engine admits the whole Operation
     %%> Admission, one decision per Operation (EngineKinds::routes):
     %%> - `tasks.sync` is in `ORBIT_ENGINE_KINDS`
-    %%> - the copy's Node reports `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read` in `$KV.NODES`, and the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only` (ORB-6468), `git.worktree.renames`, `git.worktree.counts_only` and `git.at_safe_directory`; an executor without them, such as the 0.44.0 pin, runs the whole sync on Swamp
+    %%> - the copy's Node reports `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read` in `$KV.NODES`, and the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only` (ORB-6468), `git.worktree.renames`, `git.worktree.counts_only`, `git.at_safe_directory` and `git.at_overridden_keys`; an executor without them, such as the 0.44.0 pin, runs the whole sync on Swamp
     %%> - the copy, its runtime, its branch, its mirrors and its published and approved commits match the flow's shape and the group's own copy on that Node; a Project that reads with the Gateway's GitHub CLI login runs on Swamp
     %%> - the flow accepts the plan shape; a part it does not cover throws `EngineUnsupported` before any order
     %%> - eligible plan: a task copy (`copy` in the intent); a group without one keeps `tasks.no_workspace`
