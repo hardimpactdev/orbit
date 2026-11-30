@@ -14,6 +14,7 @@ use App\Domain\Operations\OperationStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\AgentThreadState;
 use App\Domain\Tasks\AssistanceKind;
+use App\Domain\Tasks\TaskApprovalCarry;
 use App\Domain\Tasks\TaskAssistance;
 use App\Domain\Tasks\TaskCheckKind;
 use App\Domain\Tasks\TaskCheckStatus;
@@ -36,7 +37,7 @@ use Throwable;
 /**
  * One tick of `task:merge-round` (docs/reference/tasks.md#the-merge-round): each open task copy group whose newest publish P failed with
  * `tasks.publish_conflict` gets the next step of its merge round, read from the group's Operations after P alone: sync, implementer turn,
- * handoff check, reviewer turn, publish. Each step is admitted through the action of its command and keyed `merge-round:<group>:<P>:<step>`.
+ * handoff check, reviewer turn, publish. A check that an approval carries to skips the reviewer turn (TaskApprovalCarry). Each step is admitted through the action of its command and keyed `merge-round:<group>:<P>:<step>`.
  * A step that failed, asked or was refused stops the round with one assistance request; an Operation of anyone else after P makes it yield.
  *
  * @phpstan-type Result array{group: int, publish: int, step: string|null, result: string, code: string|null, operation: int|null}
@@ -166,6 +167,10 @@ final readonly class RunTaskMergeRoundAction
         if ($check->status !== OperationStatus::Succeeded || ! $c1 instanceof TaskCheck || $c1->status !== TaskCheckStatus::Passed) {
             return $this->stop($group, $publish, 'check', $check, 'failed');
         }
+        // A clean merge of the approved commit with main that keeps the task's diff carries C0's approval: no reviewer turn (TaskApprovalCarry).
+        if (TaskApprovalCarry::source($group, $c1) instanceof TaskCheck) {
+            return $this->publishCheck($group, $publish, $subtask, $c1->refresh());
+        }
         $prompt = self::reviewPrompt($publish, $c0, $c1);
 
         return $this->start($group, $publish, 'review', OperationKinds::TasksCopyTurn,
@@ -173,8 +178,7 @@ final readonly class RunTaskMergeRoundAction
     }
 
     /**
-     * The reviewer's sent text on C1 is its approval (TaskTurn::PrTextRule). A done-check publish P completes the subtask again, so the
-     * done rule makes C1 the done check; any other P pushes C1 only.
+     * The reviewer's sent text on C1 is its approval (TaskTurn::PrTextRule).
      *
      * @return Result
      */
@@ -188,6 +192,18 @@ final readonly class RunTaskMergeRoundAction
         if ($c1->pr_text_operation_id !== $review->id || $c1->pr_title === null || $c1->pr_body === null || ($review->input['candidate'] ?? null) !== $c1->commit_sha) {
             return $this->stop($group, $publish, 'review', $review, 'sent no pull request text');
         }
+
+        return $this->publishCheck($group, $publish, $subtask, $c1);
+    }
+
+    /**
+     * Publishes C1, approved by the round's reviewer turn or by a carried approval. A done-check publish P completes the subtask again, so
+     * the done rule makes C1 the done check; any other P pushes C1 only.
+     *
+     * @return Result
+     */
+    private function publishCheck(Task $group, Operation $publish, Task $subtask, TaskCheck $c1): array
+    {
         // The automatic publish may have published C1 since this tick read the group: then it is the one publish of C1.
         if (Operation::query()->where('kind', OperationKinds::TasksPublish)->where('target_type', OperationKinds::TaskGroupTarget)->where('target_id', $group->id)
             ->where('input->check', $c1->id)->exists()) {

@@ -44,6 +44,8 @@ use Illuminate\Support\Carbon;
  * @property int|null $pr_text_operation_id the reviewer turn that sent the title and the body
  * @property array{verdict: string, findings: list<string>}|null $review_receipt the review receipt that a reviewer turn posted on this check ([The review receipt](/reference/tasks#the-review-receipt))
  * @property int|null $review_receipt_operation_id the reviewer turn that posted it
+ * @property array<string, mixed>|null $merge_facts what this check's commit recorded to carry an approval ([A carried approval](/reference/tasks#a-carried-approval))
+ * @property int|null $approval_carried_from_check_id the approved check whose approval carried to this check
  */
 #[ObservedBy([TaskBroadcastObserver::class, TaskInsightObserver::class])]
 final class TaskCheck extends Model
@@ -53,6 +55,7 @@ final class TaskCheck extends Model
         'task_id', 'task_comment_id', 'kind', 'failed_step', 'status', 'pid', 'process_started', 'head_before', 'tree_before',
         'head_after', 'tree_after', 'exit_code', 'changed_paths', 'output', 'deliverable_evidence', 'parts', 'commit_sha', 'pushed_at', 'started_at', 'finished_at', 'pr_mode',
         'pr_title', 'pr_body', 'pr_text_operation_id', 'review_receipt', 'review_receipt_operation_id',
+        'merge_facts', 'approval_carried_from_check_id',
     ];
 
     /** @return BelongsTo<Task, $this> */
@@ -72,6 +75,8 @@ final class TaskCheck extends Model
             'pr_text_operation_id' => 'integer',
             'review_receipt' => 'array',
             'review_receipt_operation_id' => 'integer',
+            'merge_facts' => 'array',
+            'approval_carried_from_check_id' => 'integer',
             'exit_code' => 'integer',
             'changed_paths' => 'array',
             'deliverable_evidence' => 'array',

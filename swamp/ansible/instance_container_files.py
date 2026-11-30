@@ -429,7 +429,8 @@ T3_OPEN = ("preparing", "queued", "starting", "running", "waiting")
 # the other server keeps running the old one until its restart (instance-3728: unit on conn-server, T3 0.1.7 still running, no
 # `engine.sqlite`), so a missing store falls back to the other server's. With neither store no thread ever ran here: idle. A store
 # that cannot be read fails the read, and the container counts as busy. Runs as agent in the container, on stdin of the runtime
-# folder's Node: `node - OPEN PROGRAM`; prints the open runs.
+# folder's Node: `node - OPEN PROGRAM`; prints the open runs, each with its thread and run ID, the identity by which a run an ended copy
+# turn recorded is known.
 T3_OPEN_RUNS = r"""
 const { DatabaseSync } = require("node:sqlite");
 const { existsSync } = require("node:fs");
@@ -443,8 +444,8 @@ if (conn === null) {
 }
 const db = new DatabaseSync(store(conn), { readOnly: true });
 const runs = db.prepare(conn
-    ? "SELECT thread_id AS threadId, json_extract(body, '$.status') AS status FROM entities WHERE kind = 'runs' AND json_extract(body, '$.status') IN (SELECT value FROM json_each(?))"
-    : "SELECT thread_id AS threadId, status FROM orchestration_v2_projection_runs WHERE status IN (SELECT value FROM json_each(?))").all(open);
+    ? "SELECT thread_id AS threadId, id AS runId, json_extract(body, '$.status') AS status FROM entities WHERE kind = 'runs' AND json_extract(body, '$.status') IN (SELECT value FROM json_each(?))"
+    : "SELECT thread_id AS threadId, run_id AS runId, status FROM orchestration_v2_projection_runs WHERE status IN (SELECT value FROM json_each(?))").all(open);
 db.close();
 process.stdout.write(JSON.stringify(runs));
 """
@@ -453,40 +454,53 @@ process.stdout.write(JSON.stringify(runs));
 T3_UNREAD = "T3 is active and its open runs could not be read"
 
 
-def t3_busy(project, name, program):
-    """Why T3 in the running container must not restart now, or None: an open run of any thread, or a read that failed while its unit is
-    active."""
+def abandoned_run(run, abandoned):
+    """Whether the open run is one an ended copy turn left (InstanceHostIntent::t3Files `abandoned`): the exact run that turn recorded,
+    on its thread. Identity only: a run of the same text, or of no recorded run, is not known to be that turn's, and defers."""
+    return isinstance(run.get("runId"), str) and any(run.get("threadId") == known.get("thread") and run["runId"] == known.get("run")
+                                                      for known in abandoned)
+
+
+def t3_busy(project, name, program, abandoned=()):
+    """Why T3 in the running container must not restart now, or None, and the threads of the open runs it ignored: an open run of any
+    thread, or a read that failed while its unit is active. Only a run of exactly an identity in `abandoned`, which an ended copy turn
+    left and no Orbit turn owns, holds nothing; an interactive turn, a side chat, a child or a new run on a reused thread still defers."""
     try:
         if incus("exec", "--project", project, name, "--", "systemctl", "is-active", "t3.service", ok=(0, 3, 4),
                  timeout=30).stdout.strip() != "active":
-            return None
+            return None, []
         listed = incus("exec", "--project", project, name, "--cwd", "/home/agent", "--", "/usr/sbin/runuser", "-u", "agent", "--",
                        "/usr/bin/env", "-i", "HOME=/home/agent", "PATH=/opt/orbit-runtime/current/bin:/usr/local/bin:/usr/bin:/bin",
                        "/usr/bin/timeout", "60", "node", "-", json.dumps(T3_OPEN), program, stdin=T3_OPEN_RUNS, timeout=90)
         runs = json.loads(listed.stdout)
     except (IncusFailure, subprocess.TimeoutExpired, ValueError) as failure:
-        return f"{T3_UNREAD}: {str(failure)[:200]}"
-    open_turns = sorted({run.get("threadId", "?") for run in runs if run.get("status") in T3_OPEN})
-    return f"open turn in {', '.join(open_turns)}" if open_turns else None
+        return f"{T3_UNREAD}: {str(failure)[:200]}", []
+    opened = [run for run in runs if run.get("status") in T3_OPEN]
+    stale = [run for run in opened if abandoned_run(run, abandoned)]
+    open_turns = sorted({run.get("threadId", "?") for run in opened if run not in stale})
+    return f"open turn in {', '.join(open_turns)}" if open_turns else None, sorted({run.get("threadId", "?") for run in stale})
 
 
 def t3_restart(targets, t3_files, state):
     """The agent folder's T3 restarts (`t3_restart` mode): each running target whose T3 has no open turn restarts; a busy or failed one
-    stays on the Node's restart list, `state`, for a later converge. Prints {restarted, deferred, failed}; a failed restart fails the
-    run after every other target had its turn."""
+    stays on the Node's restart list, `state`, for a later converge. Prints {restarted, deferred, stopped, gone, failed}, and `stale`,
+    the threads whose abandoned runs a restart ignored, only when it ignored one; a failed restart fails the run after every other target had its turn."""
     state_file = Path(state)
     pending = json.loads(state_file.read_text()) if state_file.is_file() else []
-    programs = {(entry["project"], entry["container"]): entry["program"] for entry in t3_files}
+    servers = {(entry["project"], entry["container"]): entry for entry in t3_files}
     summary = {"restarted": [], "deferred": [], "stopped": [], "gone": [], "failed": []}
     for target in targets:
         project, name = target["project"], target["name"]
         entry = {"project": project, "name": name}
         # A container the Gateway names no T3 for has none: nothing to ask.
-        reason = t3_busy(project, name, programs[(project, name)]) if (project, name) in programs else None
+        server = servers.get((project, name))
+        reason, stale = t3_busy(project, name, server["program"], server.get("abandoned", [])) if server is not None else (None, [])
         if reason is None:
             try:
                 incus("exec", "--project", project, name, "--", "systemctl", "try-restart", "t3.service")
                 summary["restarted"].append(entry)
+                if stale:
+                    summary.setdefault("stale", []).append({**entry, "threads": stale})
                 pending = [held for held in pending if held != entry]
                 continue
             except IncusFailure as failure:
