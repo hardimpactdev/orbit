@@ -14,41 +14,47 @@ sequenceDiagram
   %%> Started by:
   %%> - the create's projection, in the transaction that ends the create, beside `instance.complete`
   %%> - sets `fleet_start_pending` on the runtime: the fleet is owed until a start proves it ready
-  %%> - only when `prepare` reported Orbit's tunnel boot unit in the seed (`fleet_tunnel`, agent 0.26.0) and the Node reports every primitive and feature of the wait; otherwise the completion runs `clone-fleet`
+  %%> - only when `prepare` reported Orbit's tunnel boot unit in the seed (`fleet_tunnel`, agent 0.26.0) and the Node reports the wait's primitives and features, or `instance.fleet_ready`; otherwise the completion runs `clone-fleet`
   %%> - it follows `instance.create` in `ORBIT_ENGINE_KINDS`
   %%> On failure:
   %%> - an admission that fails drops `fleet_start` from the create's result: the completion reads it at its start and runs `clone-fleet`
   Note over GW: Start on the engine<br/>after the commit
   %%> A cancel requested before the start ends the wait as cancelled: no step runs.
   %%> The reconciler's pass starts a wait whose start was lost after a minute.
-  EN->>N: Wait for inner Incus<br/>incus.instance.read
-  %%> What it does:
-  %%> - on the Node's part for this copy, so it locks no step of the copy
-  %%> - reads each nested guest through the copy's inner Incus socket inside the copy's root, after Incus is ready (`ready`), within 90 s
-  %%> On failure:
-  %%> - a failed read fails the wait with `instance.container_fleet_resume_failed`
-  EN->>N: Start stopped guests<br/>incus.instance.ensure
-  %%> Only for a guest that did not start by itself; its name goes into `started`.
-  EN->>N: Read the unit files<br/>file.read
-  %%> - inside the copy (`at`): the wants link, and the unit's Orbit marker
-  %%> - each read again every second for up to 30 s
-  %%> - a missing link or marker answers `seed_without_tunnel`: the wait fails with `instance.fleet_tunnel_failed`
-  EN->>N: Read the tunnel's state<br/>tunnel · systemd.unit.read
-  %%> Read inside the copy every 250 ms until `active` or `failed`, until the deadline.
-  opt the unit failed at boot
-    EN->>N: Restart the tunnel once<br/>restart · systemd.unit.restart
-    %%> With `reset_failed`, and it waits for the new run. A run that fails again answers `seed_without_tunnel`.
+  alt the Node lacks a primitive or feature of the wait
+    EN->>N: Wait for the inner fleet<br/>fleet · instance.fleet_ready
+    %%> Main's one step, with main's input, budget and answer, until the agent with the primitives reaches the Node.
+    %%> The run keeps it to its end, also when the Node reports the primitives later.
+  else the Node reports every primitive and feature
+    EN->>N: Wait for inner Incus<br/>incus.instance.read
+    %%> What it does:
+    %%> - on the Node's part for this copy, so it locks no step of the copy
+    %%> - reads each nested guest through the copy's inner Incus socket inside the copy's root, after Incus is ready (`ready`), within 90 s
+    %%> On failure:
+    %%> - a failed read fails the wait with `instance.container_fleet_resume_failed`
+    EN->>N: Start stopped guests<br/>incus.instance.ensure
+    %%> Only for a guest that did not start by itself; its name goes into `started`.
+    EN->>N: Read the unit files<br/>file.read
+    %%> - inside the copy (`at`): the wants link, and the unit's Orbit marker
+    %%> - each read again every second for up to 30 s
+    %%> - a missing link or marker answers `seed_without_tunnel`: the wait fails with `instance.fleet_tunnel_failed`
+    EN->>N: Read the tunnel's state<br/>tunnel · systemd.unit.read
+    %%> Read inside the copy every 250 ms until `active` or `failed`, until the deadline.
+    opt the unit failed at boot
+      EN->>N: Restart the tunnel once<br/>restart · systemd.unit.restart
+      %%> With `reset_failed`, and it waits for the new run. A run that fails again answers `seed_without_tunnel`.
+    end
+    EN->>N: Wait for Doctor<br/>doctor · http.probe
+    %%> - a POST from the copy's network (`at`) with the nested Gateway's Host header; the body must start with `{"data":{"healthy":true`
+    %%> - read again 250 ms after each miss, until the deadline
+    EN->>N: Read the Nodes<br/>nodes · http.probe
+    %%> The body comes back to the Gateway.
+    Note over EN: Decide the fleet<br/>fleet · Gateway step
+    %%> - every nested Node's agent is online, and the nested Gateway knows the operator's key
+    %%> - one deadline, 300 s from the run's start, bounds every order and every poll
+    %%> On failure:
+    %%> - a failed check, or a primitive's failure, fails the wait with `instance.container_fleet_resume_failed` and failed step `fleet`
   end
-  EN->>N: Wait for Doctor<br/>doctor · http.probe
-  %%> - a POST from the copy's network (`at`) with the nested Gateway's Host header; the body must start with `{"data":{"healthy":true`
-  %%> - read again 250 ms after each miss, until the deadline
-  EN->>N: Read the Nodes<br/>nodes · http.probe
-  %%> The body comes back to the Gateway.
-  Note over EN: Decide the fleet<br/>fleet · Gateway step
-  %%> - every nested Node's agent is online, and the nested Gateway knows the operator's key
-  %%> - one deadline, 300 s from the run's start, bounds every order and every poll
-  %%> On failure:
-  %%> - a failed check, or a primitive's failure, fails the wait with `instance.container_fleet_resume_failed` and failed step `fleet`
   alt the fleet is ready
     N-->>EN: receipt<br/>fleet ready · started
     Note over GW: Record the fleet<br/>fleet_ready_at on the runtime

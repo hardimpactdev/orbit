@@ -53,6 +53,8 @@ STEPS = {
     'clone_compare': (('expect',), {'engine', 'swamp'}, set()),
     'clone_work': (('act',), {'name', 'quiet'}, set()),
     'clone_work_compose': (('act',), {'name', 'sibling'}, set()),
+    # instance.fleet on a clone of a nested-fleet default; not built yet: its fixture needs such a default in the proof fleet.
+    'clone_fleet': (('act',), {'name', 'sibling', 'answer'}, {'stopped', 'tunnel', 'started'}),
     'clone_cleanup': (('expect',), set(), set()),
     'route_fixture': (('setup',), {'repository', 'branch'}, {'project_type', 'root'}),
     'route_create': (('act',), {'name', 'clone'}, {'web_root'}),

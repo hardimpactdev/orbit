@@ -57,7 +57,7 @@ final readonly class InstanceFleetOperation implements OperationRecordCoordinato
 
     public function __construct(private OperationStore $operations) {}
 
-    /** Whether a clone's fleet can wait on the engine: the engine runs this kind and its Node reports every primitive and feature of the wait. */
+    /** Whether a clone's fleet can wait on the engine: the engine runs this kind, and its Node reports the composed wait's primitives and features, or `instance.fleet_ready`. */
     public static function runs(Operation $create): bool
     {
         return app(EngineKinds::class)->routes(self::draft($create));

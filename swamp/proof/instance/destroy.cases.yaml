@@ -114,6 +114,75 @@ cases:
       - clone_work_compose: {name: composed, sibling: sibling}
     expect:
       - clone_cleanup: {}
+  # instance.fleet on catalogue primitives (ADR 0271 row 2). Each case creates a clone of a nested-fleet default, whose seed holds
+  # the operator tunnel unit, beside a sibling copy. The step `clone_fleet` is not built: the proof fleet holds no nested-fleet
+  # default yet. Until then the driver proves these cases on a live create (.git/orbit/live-proof.md of task 6579).
+  - id: fleet-ready
+    batch: fresh-fleet
+    covers: []
+    summary: >-
+      A clone's fleet wait on the engine composes only catalogue primitives (incus.instance.read and ensure, file.read,
+      systemd.unit.read and restart, http.probe) and answers {"fleet": "ready", "started": []}; the bus shows no instance.fleet_ready
+      order, and the sibling copy gets no order.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: ready, sibling: sibling, answer: ready}
+    expect:
+      - clone_cleanup: {}
+  - id: fleet-stopped-guest
+    batch: fresh-fleet
+    covers: []
+    summary: >-
+      A nested guest that did not start by itself is started by one incus.instance.ensure through the copy's inner socket inside
+      its root, and the answer names it in started.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: stopped, sibling: sibling, answer: ready, stopped: nested-app-prod, started: [nested-app-prod]}
+    expect:
+      - clone_cleanup: {}
+  - id: fleet-seed-without-tunnel
+    batch: fresh-fleet
+    covers: []
+    summary: >-
+      A copy whose seed lacks the tunnel unit's wants link reads the unit files again for 30 s, then answers seed_without_tunnel;
+      the wait fails with instance.fleet_tunnel_failed and its fallback, instance.start, starts the fleet.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: unseeded, sibling: sibling, answer: seed_without_tunnel, tunnel: absent}
+    expect:
+      - clone_cleanup: {}
+  - id: fleet-failed-tunnel-restart
+    batch: fresh-fleet
+    covers: []
+    summary: >-
+      A tunnel unit that failed at boot gets one systemd.unit.restart with reset_failed inside the copy, recovers, and the fleet
+      answers ready.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: restarted, sibling: sibling, answer: ready, tunnel: failed-once}
+    expect:
+      - clone_cleanup: {}
+  - id: fleet-sibling-unaffected
+    batch: fresh-fleet
+    covers: []
+    summary: >-
+      While a clone's fleet wait polls, a sibling copy's inner Incus, tunnel unit and nested Gateway get no order and keep their
+      state; every journal record of the wait is a catalogue primitive.
+    exclusive: true
+    fails_on_base: true
+    timeout: 900
+    act:
+      - clone_fleet: {name: polled, sibling: sibling, answer: ready}
+    expect:
+      - clone_cleanup: {}
 uncovered:
   "path:route-withdrawal": "One private development Route on the clone's own Node. Several Routes, a Route on another Node, and a failure or lost receipt inside the clone's withdrawal are not covered here (route:destroy covers the lost withdrawal receipt)."
   "path:main": "Need a container clone fixture with an owned database, Processes and a paired T3 client. Force destroy one clone; verify its Route, Processes, database, container, ZFS volume/snapshots, default-project ACL, firewall rules, mirror, Conn records and execution copies are absent. The client loses access; the default and sibling remain healthy; another clone can reuse its T3 port."

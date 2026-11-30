@@ -284,8 +284,9 @@ it('starts a nested clone\'s fleet in the background only from a seed with Orbit
 
     $this->actions = [];
     expect($background($nested, true))->toBeFalse();
+    // A Node without the primitives still waits on the predating action, as on main.
     $this->actions = ['instance.fleet_ready'];
-    expect($background($nested, true))->toBeFalse();
+    expect($background($nested, true))->toBeTrue();
     config(['orbit.engine.kinds' => []]);
     expect($background($nested, true))->toBeFalse();
 });

@@ -574,6 +574,7 @@ it('starts a nested clone\'s fleet beside its completion: the create has no flee
         ->and(OperationEngineStep::query()->where('operation_id', $fleet->id)->where('node_id', $node->id)->distinct()->pluck('target')->all())
         ->toBe([$node->id.':fleet-'.$create->target_id]);
     // Every order names the copy, its inner Incus inside its root, and the nested Gateway over the copy's own network.
+    $this->freezeTime();
     $run = new EngineRun($fleet->id, [], (int) now()->getTimestampMs(), null);
     $flow = app(InstanceFleetEngineFlow::class);
     $at = ['instance' => ['project' => InstancePlacement::NestedProject, 'name' => 'instance-'.$create->target_id]];
@@ -1484,26 +1485,124 @@ it('polls the tunnel unit and Doctor every 250 ms until the one deadline, then f
     expect(fleetEnd($fleet))->toBe([OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed]);
 });
 
-it('admits the wait on the engine only when the Node reports every primitive and feature it sends', function (?string $missing): void {
-    config(['orbit.engine.kinds' => ['instance.create']]);
-    app()->instance(MachineBus::class, fleetBus($missing));
+/** A bus whose Node reports `instance.fleet_ready` and the composed wait's primitives and features but `$missing`. */
+function predatingFleetBus(?string $missing): MachineBus
+{
+    return new class(fleetBus($missing)) implements MachineBus
+    {
+        public function __construct(private MachineBus $inner) {}
+
+        public function publishOrder(int $node, SignedExecutorOrder $order, ?Closure $claim = null): void
+        {
+            $this->inner->publishOrder($node, $order, $claim);
+        }
+
+        public function publishStart(int $operation): void
+        {
+            $this->inner->publishStart($operation);
+        }
+
+        public function scheduleDeadline(int $operation, string $step, int $sends, int $atMs): void {}
+
+        public function nudge(int $operation, string $id): void {}
+
+        public function putContent(int $node, string $content): array
+        {
+            return $this->inner->putContent($node, $content);
+        }
+
+        public function nodeActions(int $node): array
+        {
+            return [...$this->inner->nodeActions($node), 'instance.fleet_ready'];
+        }
+
+        public function nodeFeatures(int $node): array
+        {
+            return $this->inner->nodeFeatures($node);
+        }
+
+        public function nodeTargetActions(int $node): array
+        {
+            return [];
+        }
+
+        public function nodeClock(int $node): ?bool
+        {
+            return null;
+        }
+    };
+}
+
+/** @return list<string> Every action and feature of the composed wait, each of which a Node may lack. */
+function fleetParts(): array
+{
+    return ['incus.instance.read', 'incus.instance.ensure', 'file.read', 'systemd.unit.read', 'systemd.unit.restart', 'http.probe', ...fleetFeatures()];
+}
+
+it('keeps main\'s one instance.fleet_ready step, byte for byte, on a Node that lacks any one primitive or feature of the composed wait', function (string $missing): void {
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
+    app()->instance(MachineBus::class, predatingFleetBus($missing));
+    $node = containerDefaultNode();
+    $create = handoverCreate(handoverDefault($node, ProjectType::NodePackage, null, true));
+    $succeeded = handoverSucceeded($create);
+    $succeeded['result']['fleet_start'] = 'background';
+    app(DevelopmentInstanceCreateProjection::class)->apply($create, $succeeded);
+    $fleet = Operation::query()->where('kind', InstanceFleetOperation::Kind)->sole();
+
+    $step = OperationEngineStep::query()->where('operation_id', $fleet->id)->sole();
+    expect(InstanceFleetOperation::runs($create))->toBeTrue()
+        ->and([$step->name, $step->node_id, $step->action, $step->target, $step->after, $step->budget_ms, $step->resend_ms, $step->optional])
+        ->toBe(['fleet', $node->id, 'instance.fleet_ready', $node->id.':fleet-'.$create->target_id, [], 420_000, 60_000, false])
+        ->and(app(InstanceFleetEngineFlow::class)->input($fleet, 'fleet', new EngineRun($fleet->id, [], 0, null)))->toBe(['project' => InstancePlacement::NestedProject,
+            'name' => 'instance-'.$create->target_id, 'guests' => ['nested-gateway', 'nested-app-dev', 'nested-app-prod'], 'hub' => '10.45.0.1', 'host' => 'gateway.orbit',
+            'nodes' => ['gateway', 'app-dev', 'app-prod'], 'seconds' => 300]);
+
+    // Its receipts end the wait as on main: the answer, the codes and the failed step.
+    fleetStep($fleet, 'fleet', ['status' => 'failed', 'code' => 'instance.fleet_ready_input_invalid']);
+    expect(fleetEnd($fleet))->toBe([OperationStatus::Failed, 'instance.fleet_ready_input_invalid', 'fleet', 'instance.fleet_ready_input_invalid', 'instance.fleet_ready_input_invalid']);
+})->with(fleetParts());
+
+it('ends a wait on the predating step with main\'s answer: ready, seed_without_tunnel, or a failed check', function (array $line, array $end): void {
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
+    app()->instance(MachineBus::class, predatingFleetBus('http.probe.body'));
     $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));
+    $succeeded = handoverSucceeded($create);
+    $succeeded['result']['fleet_start'] = 'background';
+    app(DevelopmentInstanceCreateProjection::class)->apply($create, $succeeded);
+    $fleet = Operation::query()->where('kind', InstanceFleetOperation::Kind)->sole();
 
-    expect(InstanceFleetOperation::runs($create))->toBe($missing === null);
-})->with(['every one' => [null], ...array_combine(fleetFeatures(), array_map(static fn (string $feature): array => [$feature], fleetFeatures())),
-    'incus.instance.ensure' => ['incus.instance.ensure'], 'systemd.unit.restart' => ['systemd.unit.restart']]);
+    fleetStep($fleet, 'fleet', $line);
 
-it('ends a wait still bound to the retired instance.fleet_ready as a failed check, so its fallback starts the fleet', function (): void {
-    $fleet = fleetWait($this);
-    // A wait the Gateway sent before the cutover: its one step on the retired action.
-    OperationEngineStep::query()->where('operation_id', $fleet->id)->delete();
-    OperationEngineStep::query()->create(['operation_id' => $fleet->id, 'name' => 'fleet', 'node_id' => $fleet->node_id, 'action' => 'instance.fleet_ready',
-        'target' => $fleet->node_id.':fleet-'.$fleet->target_id, 'after' => [], 'budget_ms' => 420_000, 'resend_ms' => 60_000, 'status' => 'sent',
-        'sends' => 1, 'first_sent_ms' => Engine::nowMs()]);
+    expect(fleetEnd($fleet))->toBe($end);
+})->with([
+    'ready' => [['status' => 'output', 'stdout' => '{"fleet":"ready","started":["nested-app-prod"]}'], [OperationStatus::Succeeded, null, null, 'ready', null]],
+    'seed_without_tunnel' => [['status' => 'output', 'stdout' => '{"fleet":"seed_without_tunnel","started":[]}'],
+        [OperationStatus::Failed, InstanceFleetEngineFlow::TunnelFailed, null, InstanceFleetEngineFlow::TunnelFailed, InstanceFleetEngineFlow::TunnelFailed]],
+    'a failed check' => [['status' => 'failed', 'code' => InstanceFleetEngineFlow::Failed],
+        [OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed]],
+]);
 
-    // Its receipt settles nothing: the step fails as retired.
-    fleetStep($fleet, 'fleet', ['status' => 'output', 'stdout' => '{"fleet":"ready","started":[]}']);
+it('composes the wait once the Node reports every part, and a wait started on the predating step keeps it to its end', function (): void {
+    // Admitted and started before the Node's agent carried the primitives.
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
+    app()->instance(MachineBus::class, predatingFleetBus('file.read_at'));
+    $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));
+    $succeeded = handoverSucceeded($create);
+    $succeeded['result']['fleet_start'] = 'background';
+    app(DevelopmentInstanceCreateProjection::class)->apply($create, $succeeded);
+    $old = Operation::query()->where('kind', InstanceFleetOperation::Kind)->sole();
 
-    expect(fleetEnd($fleet))->toBe([OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed])
-        ->and($fleet->state['fallback'])->toBe(InstanceFleetOperation::FallbackPending);
+    // The pin lands: the Node now reports every part. The open wait keeps its one step, and its receipt ends it as on main.
+    app()->instance(MachineBus::class, predatingFleetBus(null));
+    app()->forgetInstance(InstanceFleetEngineFlow::class);
+    fleetStep($old, 'fleet', ['status' => 'output', 'stdout' => '{"fleet":"ready","started":[]}']);
+    expect(OperationEngineStep::query()->where('operation_id', $old->id)->pluck('action')->all())->toBe(['instance.fleet_ready'])
+        ->and(fleetEnd($old))->toBe([OperationStatus::Succeeded, null, null, 'ready', null]);
+
+    // The next wait composes the primitives and sends no predating order.
+    $draft = (new Operation)->forceFill(['kind' => InstanceFleetOperation::Kind, 'target_type' => 'instance', 'target_id' => $old->target_id, 'node_id' => $old->node_id,
+        'input' => $old->input]);
+    $actions = array_map(static fn (StepSpec $step): string => $step->action, app(InstanceFleetEngineFlow::class)->steps($draft));
+    expect($actions)->not->toContain('instance.fleet_ready')
+        ->and(array_values(array_unique($actions)))->toBe(['incus.instance.read', 'incus.instance.ensure', 'file.read', 'systemd.unit.read', 'systemd.unit.restart', 'http.probe', 'instance.fleet_verdict']);
 });

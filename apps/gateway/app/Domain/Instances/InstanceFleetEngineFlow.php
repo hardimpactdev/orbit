@@ -10,17 +10,19 @@ use App\Domain\Engine\EngineRepeat;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
 use App\Domain\Engine\EngineStepRefusal;
+use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Operations\OperationStatus;
 use App\Models\Operation;
 use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use LogicException;
+use Throwable;
 
 /**
  * `instance.fleet` on the engine ({@see InstanceFleetOperation}), composed of catalogue primitives on the Node's part for this
- * copy, so it locks no step of the copy (docs/reference/gateway-engine.md#instancefleet). It keeps the checks of the retired
- * `instance.fleet_ready` one for one:
+ * copy, so it locks no step of the copy (docs/reference/gateway-engine.md#instancefleet). It keeps the checks of the predating
+ * `instance.fleet_ready` one for one, and a Node without the primitives still runs that action ({@see steps()}):
  *
  * 1. `ready-<guest>`: `incus.instance.read` through the copy's inner Incus socket inside its root, after Incus is ready.
  * 2. `start-<guest>`: `incus.instance.ensure` running, only for a guest that did not run.
@@ -44,8 +46,8 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
     /** It runs only on the engine, as part of `instance.create`'s flow: it is on whenever that kind is (`EngineKinds::Follows`). */
     public const array Follows = ['instance.fleet' => 'instance.create'];
 
-    /** A wait still sent to the retired action ends as a failed check, so its fallback starts the fleet (`Engine::retire`). */
-    public const array RetiredActions = ['instance.fleet_ready' => self::Failed];
+    /** The predating action that waits in one order, which a Node without every primitive and feature below still runs. */
+    public const string Predating = 'instance.fleet_ready';
 
     /** The bound of the fleet's readiness wait, as the Swamp fleet start's (`fleet_ready_seconds`). */
     public const int ReadySeconds = 300;
@@ -79,14 +81,43 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
     /** How often the unit's state and Doctor are read again. */
     private const int PollMs = 250;
 
-    public function __construct(private InstanceFleetOperation $fleet) {}
+    public function __construct(private InstanceFleetOperation $fleet, private MachineBus $bus) {}
 
+    /**
+     * The composed steps on a Node that reports every primitive and feature they send. Any other Node runs main's one step on
+     * `instance.fleet_ready`, unchanged, until the agent that holds the primitives reaches it; admission then checks that action
+     * as before. The choice is made once, when the wait is admitted and when it starts, so a run keeps the steps it started with.
+     */
     public function steps(Operation $operation): array
     {
         $node = ValidatedData::integer($operation->node_id);
         $id = ValidatedData::integer($operation->target_id);
         $target = "{$node}:fleet-{$id}";
         $budget = (self::ReadySeconds + 120) * 1000;
+        $composed = $this->composed($node, $target, $budget);
+
+        return $this->reports($node, $composed) ? $composed : [new StepSpec('fleet', $node, self::Predating, $target, budgetMs: $budget, resendMs: 60_000)];
+    }
+
+    /**
+     * Whether the Node's executor reports every action and feature of these steps. A report it cannot read is a Node without them.
+     *
+     * @param  list<StepSpec>  $steps
+     */
+    private function reports(int $node, array $steps): bool
+    {
+        $actions = array_values(array_unique(array_map(static fn (StepSpec $step): string => $step->action, array_filter($steps, static fn (StepSpec $step): bool => $step->node > 0))));
+        $features = array_values(array_unique(array_merge(...array_map(static fn (StepSpec $step): array => $step->features, $steps))));
+        try {
+            return array_diff($actions, $this->bus->nodeActions($node)) === [] && array_diff($features, $this->bus->nodeFeatures($node)) === [];
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /** @return list<StepSpec> */
+    private function composed(int $node, string $target, int $budget): array
+    {
         $incus = ['incus.socket_root'];
         $steps = $starts = [];
         foreach (NestedFleetLayout::Guests as $guest) {
@@ -115,6 +146,12 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
 
     public function input(Operation $operation, string $step, EngineRun $run): array
     {
+        if ($step === 'fleet') {
+            // The predating action's input, as on main. The nested Gateway answers over the operator tunnel by its own name.
+            return ['project' => ValidatedData::string($operation->input['project'] ?? null), 'name' => ValidatedData::string($operation->input['name'] ?? null),
+                'guests' => array_values(NestedFleetLayout::Guests), 'hub' => NestedFleetLayout::operator()['hub'], 'host' => self::Host,
+                'nodes' => array_keys(NestedFleetLayout::Guests), 'seconds' => self::ReadySeconds];
+        }
         $project = ValidatedData::string($operation->input['project'] ?? null);
         $name = ValidatedData::string($operation->input['name'] ?? null);
         $at = ['instance' => ['project' => $project, 'name' => $name]];
@@ -235,6 +272,9 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
     private static function code(OperationEngineStep $step): string
     {
         $code = $step->error_code ?? self::Failed;
+        if ($step->action === self::Predating) {
+            return $code;
+        }
 
         return preg_match('/\A(engine|executor|operation)\./', $code) === 1 || ! str_contains($code, '.') ? $code : self::Failed;
     }
