@@ -118,7 +118,7 @@ The case `production-process-stays-on-swamp` in `swamp/proof/process/start.cases
 
 ## Batches and concurrency
 
-`swamp/proof/batches.yaml` defines shared batches, their setup steps and each batch's own deadline, `budget_seconds`, counted from the batch's start and covering its fleet reset and setup (4,680 seconds when a batch declares none). `runner.py plan --budgets` prints what that deadline leaves the batch's runner step, which `orbit proof` uses as the step's time limit. Each batch starts from a `base` restore (45-second health bound); read-only cases with no setup run first on a fresh copy so the copy only resets after a mutating batch.
+`swamp/proof/batches.yaml` defines shared batches, their setup steps and each batch's own deadline, `budget_seconds`, counted from the batch's start and covering its fleet reset and setup (4,680 seconds when a batch declares none). `runner.py plan --budgets` prints what that deadline leaves the batch's runner step, which `orbit proof` uses as the step's time limit. Only a runner that refuses `--budgets` as an unknown option (exit 2, `unrecognized arguments: --budgets`) predates it; its batches keep 3,600 seconds. Any other failed or incomplete lookup fails each case of the batch with `proof.batch_budget_unread`, and the batch does not start. Each batch starts from a `base` restore (45-second health bound); read-only cases with no setup run first on a fresh copy so the copy only resets after a mutating batch.
 
 The runner assigns every case one lock class:
 
