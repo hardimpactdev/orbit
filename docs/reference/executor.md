@@ -1443,9 +1443,17 @@ The read-back after a rename is the same as after a copy. The destination must b
 
 An existing complete destination with this provenance never reads `take_from` or the source. Its keys are converged whatever the source's state, so a repeat after a rename that ran without its keys sets them, and a repeat with them answers 0. One from another source still refuses `incus.volume_source_conflict`.
 
-The source is read only when a copy is needed: when nothing was renamed, or the destination is marked. Such a run copies from `source` as without the option, so a marked or ISO source refuses on every run that copies.
+Every run reads the destination's project first and refuses one without its own storage. The source's project is read only when a copy is needed: when nothing was renamed, or the destination is marked. Such a run checks that the source's project exists and owns its storage (`incus.project_missing`, `incus.project_storage_not_owned`), then copies from `source` as without the option, so a marked or ISO source refuses on every run that copies. An eligible spare, a destination awaiting its keys after a rename and a converged repeat need neither the source nor its project.
 
-Another order may take the spare between the read and the rename. Then Incus refuses the rename, and the destination is read again. A destination still missing is copied from `source`. One that is there now is taken when it records this source, and refuses `incus.volume_source_conflict` otherwise. A rename still running at the deadline fails `incus.operation_timeout`.
+A rename may fail and still have landed, as when its request is dropped, or Incus may refuse it. Then the state decides:
+
+- A destination that now records this `user.source` is the rename landed. Its keys are then set and read back.
+- A destination from another source refuses `incus.volume_source_conflict`.
+- A spare that is still there and still qualifies is never copied in its place. The rename is sent again every 500 ms within the deadline.
+- When the deadline leaves no time for another rename, the order fails `incus.api_failed`.
+- A spare that is gone, or that fails a check above, leaves the copy from `source` to do. Another order may have taken it.
+
+A rename still running at the deadline fails `incus.operation_timeout`.
 
 A `take_from` that is not an [Incus resource name](#incus-resource-names), `null`, the destination itself or the source volume, or that comes with `absent`, fails `incus.input_invalid` before any request.
 
@@ -1489,7 +1497,9 @@ It meets the [five conditions](#what-a-primitive-may-be): one Incus pool, no Orb
 
 #### Incus resource names
 
-`incus.pool.read`, `incus.volume.read` and the `take_from` of `incus.volume.ensure` take each pool, project, volume and spare name as Incus admits it for that resource. That is one path part that is not empty, `.` or `..`, without a `/`, white space or a control character, and at most 255 bytes. So a 64-character image fingerprint, a 64-character pool, project or volume name, a `#` and a `:` pass. Any other name fails `incus.input_invalid` before any request. Each name is percent-encoded once in the path or query it goes into, so `pool#1:a` goes as `pool%231%3Aa`. The older inputs of the family keep their own name check.
+`incus.pool.read`, `incus.volume.read` and the `take_from` of `incus.volume.ensure` take each pool, project, volume and spare name as Incus admits it for that resource. That is one path part that is not empty, `.` or `..`, without a `/`, white space or a control character, and at most 255 bytes. So a 64-character image fingerprint, a 64-character pool or project name, a `#` and a `:` pass. Any other name fails `incus.input_invalid` before any request.
+
+Incus 7.0.2 admits a narrower custom volume name: at most 64 characters, starting and ending with a letter or a digit, without white space, such as `spare#1:x`. A name the check passes but Incus would not admit for a custom volume names none, so the read answers `absent` and a `take_from` finds no spare. Each name is percent-encoded once in the path or query it goes into, so `pool#1:a` goes as `pool%231%3Aa`. The older inputs of the family keep their own name check.
 
 #### incus.volume.read
 

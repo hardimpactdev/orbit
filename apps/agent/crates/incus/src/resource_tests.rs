@@ -30,6 +30,8 @@ enum Reply {
     Drip(Duration, Value),
     /// A reply after a delay, as Incus answers a wait only when its timeout ends.
     After(Duration, Box<Reply>),
+    /// A connection closed without an answer, as a dropped request.
+    Drop,
 }
 
 struct Fake {
@@ -110,6 +112,7 @@ impl Fake {
                         }
                     }
                     Reply::Silent | Reply::After(..) => thread::sleep(Duration::from_secs(5)),
+                    Reply::Drop => {}
                 }
             }
         });
@@ -1047,7 +1050,8 @@ fn volume_take_on_an_existing_volume_reads_no_spare_and_a_repeat_answers_zero() 
 fn volume_take_copies_when_another_order_took_the_spare_first() {
     // The spare qualifies when read, but its rename finds it gone: the destination is still missing, so the source is copied.
     let gone = Reply::Json(404, json!({"type": "error", "error_code": 404, "error": "Storage pool volume not found"}));
-    let fake = Fake::new(then(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), gone, missing(), parent(), snapshot(), missing()]));
+    // After the refusal: the destination and the spare are both gone, then the copy's own reads.
+    let fake = Fake::new(then(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), gone, missing(), missing(), missing(), parent(), snapshot(), missing()]));
     assert_eq!(volume_ensure(&taking(&fake)), Ok(1));
     assert_eq!(
         writes(&fake),
@@ -1060,10 +1064,10 @@ fn volume_take_copies_when_another_order_took_the_spare_first() {
     // When another order placed the destination meanwhile, it is taken as it is when it records this source, and refused
     // when it records another.
     let exists = Reply::Json(409, json!({"type": "error", "error_code": 409, "error": "exists"}));
-    let fake = Fake::new(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), exists, ok(stored_volume("p1/pool1/v1/s1", json!([])))]);
-    assert_eq!(volume_ensure(&taking(&fake)), Ok(0));
+    let fake = Fake::new(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), exists, ok(stored_volume("p1/pool1/v1/s1", json!([]))), ok(stored_volume("p1/pool1/v1/s1", json!([])))]);
+    assert_eq!(volume_ensure(&taking(&fake)), Ok(1), "a destination with the spare's provenance is the rename landed");
     let exists = Reply::Json(409, json!({"type": "error", "error_code": 409, "error": "exists"}));
-    let fake = Fake::new(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), exists, ok(stored_volume("p1/pool1/v9", json!([])))]);
+    let fake = Fake::new(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), exists, ok(stored_volume("p1/pool1/v9", json!([]))), ok(stored_volume("p1/pool1/v9", json!([])))]);
     assert_eq!(codes(volume_ensure(&taking(&fake))), Err("incus.volume_source_conflict"));
 }
 
@@ -1395,4 +1399,124 @@ fn volume_read_requires_used_by_and_reads_null_as_nothing() {
     answer.as_object_mut().expect("an object").remove("used_by");
     let fake = Fake::new(vec![ok(answer), ok(json!([]))]);
     assert_eq!(volume_read(&volume_read_order(&fake)).map_err(|failure| failure.code), Err("incus.api_failed"));
+}
+
+/// A spare recorded from the source `p2/pool1/v1/s1`, for an order whose source lives in project `p2`.
+fn foreign_taking(fake: &Fake) -> Value {
+    let mut input = taking(fake);
+    input["source"]["project"] = json!("p2");
+    input
+}
+
+/// The answers of `p2` that a take must never read: gone, or keeping its volumes in `default`.
+fn origins() -> [Reply; 2] {
+    [missing(), ok(json!({"name": "p2", "config": {"features.storage.volumes": "false"}}))]
+}
+
+fn origin_read(fake: &Fake) -> bool {
+    fake.seen().iter().any(|seen| seen.path.starts_with("/1.0/projects/p2") || seen.path.contains("/custom/v1"))
+}
+
+#[test]
+fn volume_take_needs_no_source_project_unless_it_copies() {
+    let record = "p2/pool1/v1/s1";
+    for origin in origins() {
+        // An eligible spare: the rename and its read-back, then nothing of p2.
+        let fake = Fake::new(vec![project("true"), missing(), ok(spare(record)), ok(json!({})), ok(stored_volume(record, json!([]))), origin]);
+        assert_eq!(volume_ensure(&foreign_taking(&fake)), Ok(1));
+        assert!(!origin_read(&fake), "an eligible spare reads no source project");
+    }
+    for origin in origins() {
+        // A destination awaiting its key after a rename: the key is set, p2 unread.
+        let mut grown = stored_volume(record, json!([]));
+        grown["config"]["size"] = json!("2GiB");
+        let fake = Fake::new(vec![project("true"), ok(stored_volume(record, json!([]))), ok(json!({})), ok(grown), origin]);
+        let mut input = foreign_taking(&fake);
+        input["config"] = json!({"size": "2GiB"});
+        assert_eq!(volume_ensure(&input), Ok(1));
+        assert!(!origin_read(&fake), "a destination awaiting its keys reads no source project");
+    }
+    for origin in origins() {
+        // A converged repeat.
+        let fake = Fake::new(vec![project("true"), ok(stored_volume(record, json!([]))), origin]);
+        assert_eq!(volume_ensure(&foreign_taking(&fake)), Ok(0));
+        assert!(!origin_read(&fake), "a repeat reads no source project");
+    }
+    // Only a copy reads p2, and refuses a gone or shared one before any write.
+    for (origin, code) in origins().into_iter().zip(["incus.project_missing", "incus.project_storage_not_owned"]) {
+        let fake = Fake::new(vec![project("true"), missing(), missing(), missing(), origin]);
+        assert_eq!(codes(volume_ensure(&foreign_taking(&fake))), Err(code));
+        assert_eq!(fake.seen()[4].path, "/1.0/projects/p2");
+        assert!(writes(&fake).is_empty(), "a refusal writes nothing");
+    }
+    // Without take_from, the source's project is read first, as on main.
+    let fake = Fake::new(vec![project("true"), missing()]);
+    let mut input = foreign_taking(&fake);
+    input.as_object_mut().expect("an object").remove("take_from");
+    assert_eq!(codes(volume_ensure(&input)), Err("incus.project_missing"));
+    assert_eq!(fake.seen()[1].path, "/1.0/projects/p2");
+}
+
+fn unavailable() -> Reply {
+    Reply::Json(503, json!({"type": "error", "error_code": 503, "error": "unavailable"}))
+}
+
+#[test]
+fn volume_take_after_a_dropped_or_refused_rename_reads_what_landed() {
+    for failed in [Reply::Drop, unavailable()] {
+        // The rename landed though its answer was lost: the destination holds the spare's provenance, and the key is set.
+        let mut grown = stored_volume("p1/pool1/v1/s1", json!([]));
+        grown["config"]["size"] = json!("2GiB");
+        let fake = Fake::new(vec![
+            project("true"), missing(), ok(spare("p1/pool1/v1/s1")), failed,
+            ok(stored_volume("p1/pool1/v1/s1", json!([]))), ok(stored_volume("p1/pool1/v1/s1", json!([]))), ok(json!({})), ok(grown),
+        ]);
+        let mut input = taking(&fake);
+        input["config"] = json!({"size": "2GiB"});
+        assert_eq!(volume_ensure(&input), Ok(2), "the rename and the key");
+        assert_eq!(writes(&fake), ["POST /1.0/storage-pools/pool1/volumes/custom/spare-1?project=p1", "PUT /1.0/storage-pools/pool1/volumes/custom/v2?project=p1"]);
+    }
+}
+
+#[test]
+fn volume_take_renames_again_while_the_spare_still_qualifies_and_never_copies_it() {
+    for failed in [Reply::Drop, unavailable()] {
+        // The rename did not land and the spare is still there: it is renamed again, and the destination holds its content.
+        let fake = Fake::new(vec![
+            project("true"), missing(), ok(spare("p1/pool1/v1/s1")), failed, missing(), ok(spare("p1/pool1/v1/s1")),
+            ok(json!({})), ok(stored_volume("p1/pool1/v1/s1", json!([]))),
+        ]);
+        assert_eq!(volume_ensure(&taking(&fake)), Ok(1));
+        assert_eq!(writes(&fake), ["POST /1.0/storage-pools/pool1/volumes/custom/spare-1?project=p1"; 2], "two renames, no copy");
+    }
+    // A rename that keeps failing while the spare qualifies fails at the deadline, and the seed is never copied.
+    let mut replies = vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1"))];
+    for _ in 0..6 {
+        replies.extend([unavailable(), missing(), ok(spare("p1/pool1/v1/s1"))]);
+    }
+    let fake = Fake::new(replies);
+    let mut input = taking(&fake);
+    input["timeout_ms"] = json!(1200);
+    assert_eq!(codes(volume_ensure(&input)), Err("incus.api_failed"));
+    let writes = writes(&fake);
+    assert!(writes.len() >= 2 && writes.iter().all(|write| write == "POST /1.0/storage-pools/pool1/volumes/custom/spare-1?project=p1"), "only renames: {writes:?}");
+    assert!(fake.seen().iter().all(|seen| !seen.path.contains("/custom/v1")), "the source is never read");
+}
+
+#[test]
+fn volume_take_copies_after_a_failed_rename_only_when_the_spare_no_longer_qualifies() {
+    let mut used = spare("p1/pool1/v1/s1");
+    used["used_by"] = json!(["/1.0/instances/c1?project=p1"]);
+    for after in [missing(), ok(used), ok(spare("p1/pool1/v1/s0"))] {
+        let fake = Fake::new(then(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), unavailable(), missing(), after, missing(), parent(), snapshot(), missing()]));
+        assert_eq!(volume_ensure(&taking(&fake)), Ok(1));
+        assert_eq!(
+            writes(&fake),
+            [
+                "POST /1.0/storage-pools/pool1/volumes/custom/spare-1?project=p1",
+                "POST /1.0/storage-pools/pool1/volumes/custom?project=p1",
+                "PUT /1.0/storage-pools/pool1/volumes/custom/v2?project=p1"
+            ]
+        );
+    }
 }

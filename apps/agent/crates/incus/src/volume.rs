@@ -150,7 +150,8 @@ fn present(input: &Input, source: &Source, path: &str) -> Result<u32, Failure> {
         }
     }
     owns_storage(&client, &input.project)?;
-    if project != input.project {
+    // With `take_from`, the source's project is read only when a copy is needed (`took`).
+    if project != input.project && input.take_from.is_none() {
         owns_storage(&client, project)?;
     }
     let record = match &source.snapshot {
@@ -265,7 +266,7 @@ fn took(
     if let Some(found) = existing.filter(|(found, _)| complete(found)) {
         return Ok(found.clone());
     }
-    if existing.is_none() && taken(client, input, take, record)? {
+    if existing.is_none() && taken(client, input, path, take, record)? {
         *changes += 1;
         // The read-back after it, as after a copy, must find it complete, with this provenance and name.
         return client.get(path)?.ok_or_else(|| not_converged(&input.name));
@@ -281,29 +282,58 @@ fn took(
             return Ok(now.unwrap_or_default());
         }
     }
+    // Only a copy depends on the source's project: it must exist and own its storage.
+    if project != input.project {
+        owns_storage(client, project)?;
+    }
     copied(client, input, source, project, record, path, now, changes)?.ok_or_else(|| Failure::new("incus.volume_source_missing", record.to_owned()))
 }
 
 /// Renames `take` to the order's volume when `take` is a complete, unused custom volume that records the same source, and
 /// answers whether it did. Any other `take`, or none, answers `false` and changes nothing, so the order copies instead.
-fn taken(client: &Client, input: &Input, take: &str, record: &str) -> Result<bool, Failure> {
+fn taken(client: &Client, input: &Input, path: &str, take: &str, record: &str) -> Result<bool, Failure> {
     let from = format!("/1.0/storage-pools/{}/volumes/custom/{}?project={}", encode(&input.pool), encode(take), encode(&input.project));
-    let Some((found, _)) = client.get(&from)? else { return Ok(false) };
-    if found["content_type"] == "iso"
-        || found["config"][SOURCE_KEY] != json!(record)
-        || found["config"].get(COPYING_KEY).is_some()
-        || found["used_by"].as_array().is_none_or(|used| !used.is_empty())
-    {
-        return Ok(false);
+    let qualifies = |found: &Value| {
+        found["content_type"] != "iso"
+            && found["config"][SOURCE_KEY] == json!(record)
+            && found["config"].get(COPYING_KEY).is_none()
+            && found["used_by"].as_array().is_some_and(Vec::is_empty)
+    };
+    match client.get(&from)? {
+        Some((found, _)) if qualifies(&found) => {}
+        _ => return Ok(false),
     }
-    // Another order may have taken the spare since it was read: a rename Incus refuses leaves the copy to do, and only a rename
-    // still running at the deadline fails.
-    match client.change("POST", &from, Some(&json!({"name": input.name})), None) {
-        Ok(()) => Ok(true),
-        Err(failure) if failure.code == crate::api::API_FAILED => Ok(false),
-        Err(failure) => Err(failure),
+    loop {
+        // A rename that fails, a dropped request or an Incus error alike, may still have landed: the state decides. Only a
+        // rename still running at the deadline fails at once.
+        let failure = match client.change("POST", &from, Some(&json!({"name": input.name})), None) {
+            Ok(()) => return Ok(true),
+            Err(failure) if failure.code == crate::api::API_FAILED => failure,
+            Err(failure) => return Err(failure),
+        };
+        match client.get(path)? {
+            // The destination holds the spare's provenance: the rename landed.
+            Some((found, _)) if found["config"][SOURCE_KEY] == json!(record) => return Ok(true),
+            // Another volume holds the name: the caller refuses it.
+            Some(_) => return Ok(false),
+            None => {}
+        }
+        match client.get(&from)? {
+            // The spare still qualifies: never copy its seed instead. Rename again within the deadline, else fail.
+            Some((found, _)) if qualifies(&found) => {
+                if client.remaining().is_none_or(|left| left <= RENAME_RETRY) {
+                    return Err(failure);
+                }
+                std::thread::sleep(RENAME_RETRY);
+            }
+            // Gone, or no longer a spare of this source, such as one another order took: the copy is left to do.
+            _ => return Ok(false),
+        }
     }
 }
+
+/// The pause before a rename is sent again.
+const RENAME_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Writes the volume's configuration as read, with its own `volatile.` keys, without the copy mark and with the given keys
 /// set, and keeps its description. A PUT replaces the writable state, so it carries it whole, under the `ETag` read.
