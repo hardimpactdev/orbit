@@ -753,6 +753,7 @@ mod tests {
             "git.checkout.recreate",
             "git.checkout.clean_excludes",
             "git.worktree.excludes_file",
+            "git.at_overridden_keys",
         ]),
         ("incus", &[
             "incus.acl.ensure_fenced",
