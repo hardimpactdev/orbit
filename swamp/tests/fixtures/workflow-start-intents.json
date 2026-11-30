@@ -231,6 +231,27 @@
                                 "mode": "0755"
                             },
                             {
+                                "path": "/etc/systemd/system/orbit-github-token.service",
+                                "content": "# Managed by Orbit.\n[Unit]\nDescription=Orbit public GitHub read token for Composer\nAfter=network-online.target\nConditionPathExists=/usr/local/libexec/orbit-github-token\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I /usr/local/libexec/orbit-github-token\n",
+                                "uid": 0,
+                                "gid": 0,
+                                "mode": "0644"
+                            },
+                            {
+                                "path": "/etc/systemd/system/orbit-github-token.timer",
+                                "content": "# Managed by Orbit.\n[Unit]\nDescription=Refresh Orbit's public GitHub read token\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=40min\nRandomizedDelaySec=2min\n",
+                                "uid": 0,
+                                "gid": 0,
+                                "mode": "0644"
+                            },
+                            {
+                                "path": "/etc/systemd/system/timers.target.d/90-orbit-github-token.conf",
+                                "content": "# Managed by Orbit.\n[Unit]\nWants=orbit-github-token.timer\n",
+                                "uid": 0,
+                                "gid": 0,
+                                "mode": "0644"
+                            },
+                            {
                                 "path": "/etc/ld.so.cache",
                                 "content": "",
                                 "uid": 0,
@@ -728,6 +749,27 @@
                                     "uid": 0,
                                     "gid": 0,
                                     "mode": "0755"
+                                },
+                                {
+                                    "path": "/etc/systemd/system/orbit-github-token.service",
+                                    "content": "# Managed by Orbit.\n[Unit]\nDescription=Orbit public GitHub read token for Composer\nAfter=network-online.target\nConditionPathExists=/usr/local/libexec/orbit-github-token\n\n[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I /usr/local/libexec/orbit-github-token\n",
+                                    "uid": 0,
+                                    "gid": 0,
+                                    "mode": "0644"
+                                },
+                                {
+                                    "path": "/etc/systemd/system/orbit-github-token.timer",
+                                    "content": "# Managed by Orbit.\n[Unit]\nDescription=Refresh Orbit's public GitHub read token\n\n[Timer]\nOnBootSec=30s\nOnUnitActiveSec=40min\nRandomizedDelaySec=2min\n",
+                                    "uid": 0,
+                                    "gid": 0,
+                                    "mode": "0644"
+                                },
+                                {
+                                    "path": "/etc/systemd/system/timers.target.d/90-orbit-github-token.conf",
+                                    "content": "# Managed by Orbit.\n[Unit]\nWants=orbit-github-token.timer\n",
+                                    "uid": 0,
+                                    "gid": 0,
+                                    "mode": "0644"
                                 },
                                 {
                                     "path": "/etc/ld.so.cache",
