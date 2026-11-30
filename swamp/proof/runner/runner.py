@@ -412,11 +412,11 @@ def command_setup(args):
         failures.append(str(error))
     except Exception as error:
         failures.append(f'{type(error).__name__}: {error}')
-    if agent is not None:
-        print(json.dumps({'batch': args.batch, 'agent': agent}))
     print(json.dumps({'batch': args.batch, 'setup': 'failed' if failures else 'ok', 'secs': round(time.time() - started, 1), 'failed': [message[:200] for message in failures][:3]}))
     if mark is not None:
         print(json.dumps({'batch': args.batch, 'fingerprint': mark}))
+    if agent is not None:
+        print(json.dumps({'batch': args.batch, 'agent': agent}))
     return 1 if failures else 0
 
 
