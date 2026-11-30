@@ -100,6 +100,7 @@ pub use file::file_ensure;
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
 pub use line::line_ensure;
+pub use own::{own_config_outside, Reach};
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};
 pub use trust::trust_ensure;

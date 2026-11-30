@@ -15,7 +15,8 @@ pub(crate) const CODE: &str = "host.own_config";
 
 /// What an order acts on at its path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reach {
+#[non_exhaustive]
+pub enum Reach {
     /// The path alone.
     Path,
     /// The path and everything under it: a recursive removal, a tree of access lists.
@@ -25,17 +26,33 @@ pub(crate) enum Reach {
 /// `Ok` unless `path`, a Node path from an order, is or resolves into the executor's own configuration folder, or, when the
 /// order reaches [`Reach::Below`] it, holds that folder.
 pub(crate) fn outside(system: &impl System, path: &str, reach: Reach) -> Result<(), Failure> {
-    let below = reach == Reach::Below;
     let Some(own) = system.own_config() else { return Ok(()) };
-    let own_spelled = system.path(&own.to_string_lossy());
-    let own_real = resolved(&own_spelled);
-    let spelled = system.path(path);
-    let real = resolved(&spelled);
-    let inside = |candidate: &Path| [&own_spelled, &own_real].iter().any(|own| candidate.starts_with(own) || (below && own.starts_with(candidate)));
-    if inside(&spelled) || inside(&real) {
+    if reaches(&system.path(&own.to_string_lossy()), &system.path(path), reach) {
         return Err(Failure::new(CODE, format!("{path} is the executor's own configuration")));
     }
     Ok(())
+}
+
+/// The same rule for a Node order of another family, whose path `path` is on this host as spelled, before the executor
+/// hands it to that family: `Err` with [`CODE`] when it is, or resolves into, the folder `own`, or, reaching below it, holds it.
+///
+/// # Errors
+///
+/// [`CODE`] when the order would act on `own`.
+pub fn own_config_outside(own: &Path, path: &str, reach: Reach) -> Result<(), Failure> {
+    if reaches(own, Path::new(path), reach) {
+        return Err(Failure::new(CODE, format!("{path} is the executor's own configuration")));
+    }
+    Ok(())
+}
+
+/// Whether `spelled`, as spelled or resolved, is `own` or under it, or, reaching below it, holds it.
+fn reaches(own: &Path, spelled: &Path, reach: Reach) -> bool {
+    let below = reach == Reach::Below;
+    let own_real = resolved(own);
+    let real = resolved(spelled);
+    let inside = |candidate: &Path| [own, own_real.as_path()].iter().any(|own| candidate.starts_with(own) || (below && own.starts_with(candidate)));
+    inside(spelled) || inside(&real)
 }
 
 /// `path` with every link resolved: its nearest existing ancestor, itself included, canonicalized, and the rest appended. A
