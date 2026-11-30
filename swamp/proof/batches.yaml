@@ -6,6 +6,8 @@
 batches:
   fresh-fleet:
     summary: The healthy nested fleet from the ready copies. Only Orbit's own rules and the proof-network allowance exist.
+  fleet-deferred:
+    summary: Declared cases whose step is not built yet (instance:fleet's clone_fleet). No run selects them until the step is built.
   dual-stack:
     summary: As fresh-fleet, and every Node also has an IPv6 address on the proof bridge.
     setup:

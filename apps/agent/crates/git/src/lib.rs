@@ -280,6 +280,15 @@ const FIXED: [&str; 12] = [
     "fetch.recurseSubmodules=false",
 ];
 
+/// A folder inside an instance as [`NodeSystem::children`] read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Children {
+    /// Nothing is at the folder's path.
+    Missing,
+    /// A folder, and the asked names it holds, each a name of one entry in it, whatever that entry is.
+    Folder(Vec<Vec<u8>>),
+}
+
 /// What a path holds, without following a final link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Entry {
@@ -450,11 +459,18 @@ impl NodeSystem {
             git.push(KILL.to_owned());
         }
         git.extend([bound, GIT.to_owned(), "--no-optional-locks".to_owned()]);
+        // Inside an instance the order's user need not own the repository, and no system or global configuration is read
+        // there: the one folder the call runs in, the order's own path, is trusted on the command line, never `*`.
+        let trusted = self
+            .guest
+            .as_ref()
+            .map(|_| format!("safe.directory={}", at.display()));
         // Every call has `protocol.allow=never`; only a fetch adds the one transport its order names, so no other call, such
         // as a checkout that would fetch a promisor's missing objects, reaches any transport.
         for setting in FIXED
             .iter()
             .map(|setting| (*setting).to_owned())
+            .chain(trusted)
             .chain(settings.iter().cloned())
         {
             git.push("-c".to_owned());
@@ -642,6 +658,66 @@ impl NodeSystem {
             Ok((_, resolves)) => Ok(resolves),
             Err(failure) if failure.unresolved => Ok(false),
             Err(failure) => Err(failure),
+        }
+    }
+
+    /// Inside an instance, a folder and which of `names` it holds, from one fixed `find` that reads only the folder itself:
+    /// `Some(Children::Missing)` when nothing is at its path, `Some(Children::Folder(..))` when it is a folder (never a link)
+    /// that `find` read in full. Any other answer is `None`, as is every answer on the Node: the caller then probes path by
+    /// path with [`Self::probe`], which these answers equal.
+    pub(crate) fn children(
+        &self,
+        folder: &Path,
+        names: &[&str],
+    ) -> Result<Option<Children>, Failure> {
+        let Some(guest) = &self.guest else {
+            return Ok(None);
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let top = folder.display().to_string();
+        let own = glob_escaped(&top);
+        let mut tail: Vec<String> = [
+            "LC_ALL=C",
+            TIMEOUT,
+            KILL,
+            &bound,
+            FIND,
+            &top,
+            "-maxdepth",
+            "1",
+            "(",
+            "-path",
+            &own,
+        ]
+        .iter()
+        .map(|part| (*part).to_owned())
+        .collect();
+        for name in names {
+            tail.extend(["-o".to_owned(), "-name".to_owned(), (*name).to_owned()]);
+        }
+        tail.extend(
+            [")", "-printf", "%d %y %f\\0"]
+                .iter()
+                .map(|part| (*part).to_owned()),
+        );
+        let ran = self.expired(self.in_instance(guest, Path::new("/"), tail)?)?;
+        match ran.code {
+            Some(0) => {
+                let mut held = Vec::new();
+                let mut folder_seen = false;
+                for entry in entries(&ran.stdout) {
+                    match entry {
+                        [b'0', b' ', b'd', b' ', ..] => folder_seen = true,
+                        [b'1', b' ', _, b' ', name @ ..] => held.push(name.to_vec()),
+                        _ => return Ok(None),
+                    }
+                }
+                Ok(folder_seen.then_some(Children::Folder(held)))
+            }
+            Some(1) if ran.stdout.is_empty() && find_reason(&ran.stderr) == Some(MISSING) => {
+                Ok(Some(Children::Missing))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -943,6 +1019,18 @@ pub(crate) fn path(value: &str, what: &str) -> Result<PathBuf, Failure> {
     }
 }
 
+/// With `at`, every Git call trusts the order's path as `safe.directory`, where `*` trusts every repository and a final `/*`
+/// every one below it. So a path with a `*` component refuses (`git.input_invalid`) before anything runs; on the Node no
+/// call trusts a path, and nothing changes.
+pub(crate) fn trustable(at: Option<&At>, path: &Path) -> Result<(), Failure> {
+    if at.is_some() && path.components().any(|part| part.as_os_str() == "*") {
+        return Err(invalid(
+            "with at, a path has no `*` component, which safe.directory reads as a wildcard",
+        ));
+    }
+    Ok(())
+}
+
 /// A full ref name Git accepts (`git check-ref-format` rules) under `refs/`, which cannot read as an option.
 pub(crate) fn full_ref(value: &str) -> Result<&str, Failure> {
     if value.strip_prefix("refs/").is_some_and(branch_name)
@@ -1100,6 +1188,25 @@ pub(crate) fn require_repository(
     at: &Path,
     kind: Kind,
 ) -> Result<(), Failure> {
+    identified(system, code, at, kind).map(drop)
+}
+
+/// What the identity check of a repository inside an instance already read, so the read asks Git for it no second time.
+#[derive(Debug, Default)]
+pub(crate) struct Identity {
+    /// The repository's object format as `rev-parse --show-object-format` prints it, trimmed: read for [`Kind::Root`].
+    pub(crate) format: Option<String>,
+    /// The Git folder as `rev-parse --absolute-git-dir` prints it, its line terminator dropped: read for [`Kind::WorkTree`].
+    pub(crate) git_dir: Option<PathBuf>,
+}
+
+/// [`require_repository`], answering what an instance's identity check read on the way. On the Node it reads nothing more.
+pub(crate) fn identified(
+    system: &NodeSystem,
+    code: &'static str,
+    at: &Path,
+    kind: Kind,
+) -> Result<Identity, Failure> {
     if system.in_guest() {
         refuse_configuration(system, code, at)?;
         return guest_identity(system, code, at, kind);
@@ -1134,12 +1241,97 @@ pub(crate) fn require_repository(
             format!("{} is not a repository's own folder", at.display()),
         ));
     }
-    refuse_configuration(system, code, at)
+    refuse_configuration(system, code, at)?;
+    Ok(Identity::default())
 }
 
 /// The identity check of [`require_repository`] inside an instance: the guest's Git resolves the path, which is compared as
-/// the exact bytes Git printed, its line terminator dropped.
+/// the exact bytes Git printed, its line terminator dropped. A work tree and a root take one `rev-parse` that asks every
+/// flag at once; an answer of any other shape is asked again flag by flag, as [`guest_identity_apart`] does.
 fn guest_identity(
+    system: &NodeSystem,
+    code: &'static str,
+    at: &Path,
+    kind: Kind,
+) -> Result<Identity, Failure> {
+    let named = at.as_os_str().as_encoded_bytes();
+    let not_own = || {
+        Failure::new(
+            code,
+            format!("{} is not a repository's own folder", at.display()),
+        )
+    };
+    match kind {
+        Kind::WorkTree => {
+            // Git prints each path on a line of its own. Only an answer of exactly two lines is read: then neither path
+            // holds a line break, and each is complete. A path with one, such as a folder reached through a link whose name
+            // holds a line break, is asked again flag by flag, where the complete top folder is compared and refuses.
+            let printed = system.bytes(
+                code,
+                at,
+                &["rev-parse", "--show-toplevel", "--absolute-git-dir"],
+            )?;
+            let lines: Vec<&[u8]> = printed
+                .strip_suffix(b"\n")
+                .unwrap_or_default()
+                .split(|byte| *byte == b'\n')
+                .collect();
+            let [top, git_dir] = lines.as_slice() else {
+                return guest_identity_apart(system, code, at, kind).map(|()| Identity::default());
+            };
+            if *top != named {
+                return Err(not_own());
+            }
+            Ok(Identity {
+                format: None,
+                git_dir: Some(PathBuf::from(
+                    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(git_dir),
+                )),
+            })
+        }
+        Kind::Root => {
+            // `--show-toplevel` comes last: in a bare repository it alone fails, after the other three printed.
+            let ran = system.git(
+                LOCAL_SECONDS,
+                at,
+                &[
+                    "rev-parse",
+                    "--is-bare-repository",
+                    "--show-object-format",
+                    "--absolute-git-dir",
+                    "--show-toplevel",
+                ],
+            )?;
+            let lines: Vec<&[u8]> = ran
+                .stdout
+                .strip_suffix(b"\n")
+                .unwrap_or_default()
+                .split(|byte| *byte == b'\n')
+                .collect();
+            let top = match (ran.code, lines.as_slice()) {
+                (Some(0), [b"false", _, _, top]) => *top,
+                (Some(exit), [b"true", _, git_dir]) if exit != 0 => *git_dir,
+                _ => {
+                    return guest_identity_apart(system, code, at, kind)
+                        .map(|()| Identity::default())
+                }
+            };
+            if top != named {
+                return Err(not_own());
+            }
+            Ok(Identity {
+                format: Some(String::from_utf8_lossy(lines[1]).trim().to_owned()),
+                git_dir: None,
+            })
+        }
+        Kind::Repository => {
+            guest_identity_apart(system, code, at, kind).map(|()| Identity::default())
+        }
+    }
+}
+
+/// The identity check inside an instance, one `rev-parse` per flag.
+fn guest_identity_apart(
     system: &NodeSystem,
     code: &'static str,
     at: &Path,
@@ -1337,5 +1529,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (8, "git.history.read", &["git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets"]),
         // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
         (8, "git.fetch", &["git.fetch.objects_only"]),
+        // Every Git call of the family with `at` trusts the folder it runs in (`safe.directory`), so a repository the order's
+        // user does not own reads as it does on the Node.
+        (8, "git.worktree.read", &["git.at_safe_directory"]),
     ]
 }

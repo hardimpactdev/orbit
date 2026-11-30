@@ -104,7 +104,8 @@ final readonly class Engine
             return; // Not an engine order's receipt.
         }
         $operationId = (int) $match[1];
-        DB::transaction(function () use ($operationId, $match, $node, $line): void {
+        $repeat = null;
+        DB::transaction(function () use ($operationId, $match, $node, $line, &$repeat): void {
             $operation = Operation::query()->whereKey($operationId)->lockForUpdate()->first();
             if ($operation === null || ! self::owns($operation)) {
                 return;
@@ -115,10 +116,45 @@ final readonly class Engine
             }
             // A receipt for a retired step still in flight settles nothing: the step fails as retired (retire).
             if (! self::retire($operation, $step, self::nowMs())) {
+                $open = in_array($step->status, ['pending', 'sent'], true);
                 self::record($step, $line, self::requiresReceipt($operation) ? $operation : null);
+                $repeat = $open ? $this->repeat($operation, $step, $line) : null;
             }
         });
+        if ($repeat !== null) {
+            try {
+                $this->bus->scheduleDeadline($operationId, $match[2], $repeat[0], $repeat[1]);
+            } catch (Throwable $exception) {
+                // The step keeps its time: the reconciler's nudge sends it once that time has passed.
+                report($exception);
+            }
+        }
         $this->advance($operationId);
+    }
+
+    /**
+     * Sends a polling Node step again (EngineRepeat): when the receipt just settled it and the flow names a time, the step goes back
+     * to sent with that time as its resend, so its deadline sends the next order. A cancel or a receipt-bound run repeats nothing.
+     * Answers the step's send count and the time to schedule, or null.
+     *
+     * @param  array<string, mixed>  $line
+     * @return array{int, int}|null
+     */
+    private function repeat(Operation $operation, OperationEngineStep $step, array $line): ?array
+    {
+        $definition = $this->kinds->definition($operation->kind);
+        if (! $definition instanceof EngineRepeat || $step->node_id === 0 || ! in_array($step->status, ['done', 'failed'], true)
+            || $operation->cancel_requested_at !== null || self::requiresReceipt($operation)) {
+            return null;
+        }
+        $at = $definition->againAtMs($operation, $step->name, $line, $this->run($operation->id));
+        if ($at === null) {
+            return null;
+        }
+        // The step keeps its last answer as its output while it waits, so the next order's input can follow from it.
+        $step->update(['status' => 'sent', 'done_ms' => null, 'error_code' => null, 'error_detail' => null, 'resend_at_ms' => $at]);
+
+        return [$step->sends, $at];
     }
 
     /**
@@ -604,10 +640,16 @@ final readonly class Engine
         $signer = ExecutorOrderSigner::fromConfig();
         $invalid = [];
         $unsent = [];
+        $refused = [];
         foreach (array_keys($attempts) as $name) {
             $step = $run->steps[$name];
             try {
                 $input = $definition->input($operation, $name, $run);
+            } catch (EngineStepRefusal $refusal) {
+                // A flow that refuses to send a step by design, such as past its own deadline, fails it with its code.
+                $refused[$name] = $refusal;
+
+                continue;
             } catch (Throwable $exception) {
                 report($exception);
                 $invalid[] = $name;
@@ -641,6 +683,11 @@ final readonly class Engine
         }
         $failed = $invalid !== [] && OperationEngineStep::query()->where('operation_id', $operation->id)->whereIn('name', $invalid)->where('status', 'sent')
             ->update(['status' => 'failed', 'done_ms' => self::nowMs(), 'error_code' => 'engine.order_invalid']) > 0;
+        foreach ($refused as $name => $refusal) {
+            $failed = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->where('status', 'sent')
+                ->update(['status' => 'failed', 'done_ms' => self::nowMs(), 'error_code' => mb_strcut($refusal->errorCode, 0, 128),
+                    'error_detail' => mb_strcut($refusal->detail, 0, 4096)]) > 0 || $failed;
+        }
         if ($unsent !== []) {
             OperationEngineStep::query()->where('operation_id', $operation->id)->whereIn('name', $unsent)->where('status', 'sent')
                 ->update(['status' => 'pending']);

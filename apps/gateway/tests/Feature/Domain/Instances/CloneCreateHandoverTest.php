@@ -29,6 +29,7 @@ use App\Domain\Instances\InstanceRuntimePowerState;
 use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\NativeDevelopmentInstanceInput;
 use App\Domain\Instances\NativeInstanceCompleteInput;
+use App\Domain\Instances\NestedFleetLayout;
 use App\Domain\Instances\Power\InstanceSleep;
 use App\Domain\Instances\Power\InstanceStart;
 use App\Domain\Instances\Power\InstanceWake;
@@ -399,11 +400,13 @@ it('runs a non-PHP clone and a nested-fleet clone from create to active: the Clu
         ->toBe([OperationStatus::Succeeded, OperationStatus::Succeeded, InstanceState::Active]);
 })->with(['non-PHP' => false, 'nested fleet' => true]);
 
-/** A bus whose Node reports `instance.fleet_ready`, and that keeps what the engine publishes. */
-function fleetBus(): MachineBus
+/** A bus whose Node reports the primitives and features of `instance.fleet`, and that keeps what the engine publishes. */
+function fleetBus(?string $missing = null): MachineBus
 {
-    return new class implements MachineBus
+    return new class($missing) implements MachineBus
     {
+        public function __construct(private ?string $missing) {}
+
         /** @var list<int> */
         public array $starts = [];
 
@@ -439,12 +442,12 @@ function fleetBus(): MachineBus
 
         public function nodeActions(int $node): array
         {
-            return ['instance.fleet_ready'];
+            return array_values(array_diff(['incus.instance.read', 'incus.instance.ensure', 'file.read', 'systemd.unit.read', 'systemd.unit.restart', 'http.probe'], [$this->missing]));
         }
 
         public function nodeFeatures(int $node): array
         {
-            return [];
+            return array_values(array_diff(fleetFeatures(), [$this->missing]));
         }
 
         public function nodeTargetActions(int $node): array
@@ -475,10 +478,71 @@ function fleetWait(object $test): Operation
     return $fleet->refresh();
 }
 
-/** The executor's receipt for the wait's one step. */
+/** @return list<string> Every feature the wait's orders use. */
+function fleetFeatures(): array
+{
+    return ['incus.instance.read_ready', 'incus.socket_root', 'file.read_at', 'file.read_content', 'systemd.unit.read_at', 'systemd.unit.restart_at',
+        'systemd.unit.restart_reset_failed', 'http.probe.at', 'http.probe.request', 'http.probe.prefix', 'http.probe.body'];
+}
+
+/** The executor's receipt for one step of the wait. */
+function fleetStep(Operation $fleet, string $step, array $line): void
+{
+    app(Engine::class)->onReceipt(['node' => $fleet->node_id, 'line' => ['operation' => $fleet->id.':'.$step, ...$line]]);
+}
+
+/** A read's answer as the executor's receipt carries it. */
+function fleetOutput(array $output): array
+{
+    return ['status' => 'output', 'stdout' => json_encode($output, JSON_THROW_ON_ERROR)];
+}
+
+/** The answer of the Nodes read, with each agent's state and the operator's key. */
+function fleetNodes(string $state = 'online', ?string $key = 'operator-key'): array
+{
+    $rows = array_map(static fn (string $node): array => ['name' => $node, 'agent' => ['state' => $state]], array_keys(NestedFleetLayout::Guests));
+
+    return fleetOutput(['body' => json_encode(['data' => [...$rows, ['name' => 'operator', 'wireguard_public_key' => $key]]], JSON_THROW_ON_ERROR)]);
+}
+
+/**
+ * The copy answers each check in turn: its guests run but `$stopped`, which start; the tunnel unit is seeded, `$tunnel` at its
+ * first read, and, after a failure, its restart answers `$restart`, and after a restart error its state reads `$again`; Doctor is healthy, and the Nodes answer `$nodes`.
+ *
+ * @param  list<string>  $stopped
+ */
+function fleetAnswers(Operation $fleet, array $stopped = [], string $tunnel = 'active', ?array $restart = null, ?array $nodes = null, string $again = 'failed'): void
+{
+    foreach (NestedFleetLayout::Guests as $guest) {
+        fleetStep($fleet, "ready-{$guest}", fleetOutput(['state' => 'present', 'status' => in_array($guest, $stopped, true) ? 'Stopped' : 'Running']));
+    }
+    foreach ($stopped as $guest) {
+        fleetStep($fleet, "start-{$guest}", ['status' => 'applied', 'changes' => 1]);
+    }
+    fleetStep($fleet, 'link', fleetOutput(['state' => 'present', 'type' => 'symlink', 'uid' => 0, 'gid' => 0, 'mode' => '0777']));
+    fleetStep($fleet, 'unit', fleetOutput(['state' => 'present', 'type' => 'file', 'sha256' => str_repeat('a', 64), 'uid' => 0, 'gid' => 0, 'mode' => '0644',
+        'content' => ['offset' => 0, 'length' => 40, 'base64' => base64_encode(InstanceFleetEngineFlow::Marker." to the fleet\n")], 'size' => 40]));
+    fleetStep($fleet, 'tunnel', fleetOutput(['load_state' => 'loaded', 'active_state' => $tunnel, 'unit_file_state' => 'enabled', 'invocation_id' => 'a']));
+    if ($tunnel === 'failed') {
+        fleetStep($fleet, 'restart', $restart ?? fleetOutput(['state' => 'restarted', 'invocation_id' => 'b', 'active_enter_timestamp_monotonic' => 2]));
+        // After a restart error, the unit's state is read again: only a second `failed` is a seed without a tunnel.
+        if ($restart !== null) {
+            fleetStep($fleet, 'retunnel', fleetOutput(['load_state' => 'loaded', 'active_state' => $again, 'unit_file_state' => 'enabled', 'invocation_id' => 'c']));
+        }
+    }
+    fleetStep($fleet, 'doctor', ['status' => 'applied', 'changes' => 0]);
+    fleetStep($fleet, 'nodes', $nodes ?? fleetNodes());
+}
+
+/** The wait's end as the retired action answered it: ready, a tunnel that failed again after its restart, or a failed check. */
 function fleetReceipt(Operation $fleet, array $line): void
 {
-    app(Engine::class)->onReceipt(['node' => $fleet->node_id, 'line' => ['operation' => $fleet->id.':fleet', ...$line]]);
+    $answer = json_decode($line['stdout'] ?? 'null', true);
+    match (true) {
+        ($line['status'] ?? null) === 'failed' => fleetStep($fleet, 'ready-nested-gateway', ['status' => 'failed', 'code' => 'incus.api_failed']),
+        ($answer['fleet'] ?? null) === 'ready' => fleetAnswers($fleet, $answer['started'] ?? []),
+        default => fleetAnswers($fleet, $answer['started'] ?? [], 'failed', ['status' => 'failed', 'code' => 'unit.restart_failed']),
+    };
 }
 
 it('starts a nested clone\'s fleet beside its completion: the create has no fleet step, and the completion skips clone-fleet', function (bool $background): void {
@@ -506,10 +570,34 @@ it('starts a nested clone\'s fleet beside its completion: the create has no flee
     expect([$fleet->target_type, $fleet->target_id, $fleet->node_id, $fleet->lock_key, $fleet->status, $fleet->state['swamp_run_id']])
         ->toBe(['instance', $create->target_id, $node->id, null, OperationStatus::Running, 'engine-'.$fleet->id])
         ->and($this->bus->starts)->toBe([$fleet->id])
-        ->and(OperationEngineStep::query()->where('operation_id', $fleet->id)->pluck('target', 'name')->all())->toBe(['fleet' => $node->id.':fleet-'.$create->target_id])
-        ->and(app(InstanceFleetEngineFlow::class)->input($fleet, 'fleet', new EngineRun($fleet->id, [], 0, null)))->toBe(['project' => InstancePlacement::NestedProject,
-            'name' => 'instance-'.$create->target_id, 'guests' => ['nested-gateway', 'nested-app-dev', 'nested-app-prod'], 'hub' => '10.45.0.1', 'host' => 'gateway.orbit',
-            'nodes' => ['gateway', 'app-dev', 'app-prod'], 'seconds' => 300]);
+        ->and(OperationEngineStep::query()->where('operation_id', $fleet->id)->orderBy('id')->pluck('action', 'name')->all())->toBe([
+            'ready-nested-gateway' => 'incus.instance.read', 'ready-nested-app-dev' => 'incus.instance.read', 'ready-nested-app-prod' => 'incus.instance.read',
+            'start-nested-gateway' => 'incus.instance.ensure', 'start-nested-app-dev' => 'incus.instance.ensure', 'start-nested-app-prod' => 'incus.instance.ensure',
+            'link' => 'file.read', 'unit' => 'file.read', 'tunnel' => 'systemd.unit.read', 'restart' => 'systemd.unit.restart', 'retunnel' => 'systemd.unit.read', 'doctor' => 'http.probe',
+            'nodes' => 'http.probe', 'fleet' => 'instance.fleet_verdict'])
+        // Each guest's read and start has its own target, so the starts run side by side; the rest share the copy's part.
+        ->and(OperationEngineStep::query()->where('operation_id', $fleet->id)->where('node_id', $node->id)->orderBy('id')->distinct()->pluck('target')->all())
+        ->toBe([...array_map(static fn (string $guest): string => $node->id.':fleet-'.$create->target_id.'-'.$guest, array_values(NestedFleetLayout::Guests)),
+            $node->id.':fleet-'.$create->target_id])
+        ->and($fleet->input['plan'])->toBe(InstanceFleetEngineFlow::Composed);
+    // Every order names the copy, its inner Incus inside its root, and the nested Gateway over the copy's own network.
+    $this->freezeTime();
+    $run = new EngineRun($fleet->id, [], (int) now()->getTimestampMs(), null);
+    $flow = app(InstanceFleetEngineFlow::class);
+    $at = ['instance' => ['project' => InstancePlacement::NestedProject, 'name' => 'instance-'.$create->target_id]];
+    $headers = [['name' => 'Host', 'value' => 'gateway.orbit'], ['name' => 'Accept', 'value' => 'application/json']];
+    expect($flow->input($fleet, 'ready-nested-app-dev', $run))->toBe(['project' => 'default', 'socket' => '/var/lib/incus/unix.socket',
+        'socket_root' => '/var/lib/incus/containers/'.InstancePlacement::NestedProject.'_instance-'.$create->target_id.'/rootfs', 'name' => 'nested-app-dev',
+        'timeout_seconds' => 90, 'ready' => true])
+        ->and($flow->input($fleet, 'start-nested-app-dev', $run))->toMatchArray(['name' => 'nested-app-dev', 'state' => 'running', 'timeout_seconds' => 120])
+        ->and($flow->input($fleet, 'link', $run))->toBe(['path' => '/etc/systemd/system/multi-user.target.wants/orbit-inner-fleet-tunnel.service', 'at' => $at])
+        ->and($flow->input($fleet, 'unit', $run))->toBe(['path' => '/etc/systemd/system/orbit-inner-fleet-tunnel.service', 'content' => ['offset' => 0, 'length' => 32768], 'at' => $at])
+        ->and($flow->input($fleet, 'tunnel', $run))->toBe(['unit' => 'orbit-inner-fleet-tunnel.service', 'budget_ms' => 15000, 'at' => $at])
+        ->and($flow->input($fleet, 'restart', $run))->toBe(['unit' => 'orbit-inner-fleet-tunnel.service', 'budget_ms' => 300000, 'reset_failed' => true, 'at' => $at])
+        ->and($flow->input($fleet, 'doctor', $run))->toBe(['url' => 'https://10.45.0.1/api/v1/doctor', 'budget_ms' => 10000, 'at' => $at, 'method' => 'POST', 'body' => '{}',
+            'headers' => [...$headers, ['name' => 'Content-Type', 'value' => 'application/json']], 'insecure' => true, 'prefix' => '{"data":{"healthy":true'])
+        ->and($flow->input($fleet, 'nodes', $run))->toBe(['url' => 'https://10.45.0.1/api/v1/nodes', 'budget_ms' => 10000, 'at' => $at, 'headers' => $headers,
+            'insecure' => true, 'answer' => 'body']);
 })->with(['in the background' => true, 'a seed without the tunnel unit' => false]);
 
 it('records the fleet\'s end on the Instance: its ready time, or its failure, without failing the Instance', function (array $line, ?string $code): void {
@@ -1320,4 +1408,363 @@ it('records a failed create\'s copy power with its end: a refused power write le
 
     expect($operation->refresh()->status)->toBe(OperationStatus::Failed)
         ->and(Instance::query()->findOrFail($operation->target_id)->runtime()->firstOrFail()->power_state)->toBe(InstanceRuntimePowerState::Stopped);
+});
+
+/** The wait's end: its status, code, failed step and the Instance's recorded fleet code. */
+function fleetEnd(Operation $fleet): array
+{
+    $fleet->refresh();
+
+    return [$fleet->status, $fleet->error_code, $fleet->failed_step, $fleet->result['fleet'] ?? null,
+        InstanceRuntime::query()->where('instance_id', $fleet->target_id)->value('fleet_error_code')];
+}
+
+it('answers the retired action\'s answer from the primitives: a ready fleet, a guest that did not start by itself, a failed check', function (Closure $answer, array $end, ?string $verdict): void {
+    $fleet = fleetWait($this);
+
+    $answer($fleet);
+
+    expect(fleetEnd($fleet))->toBe($end)
+        ->and(OperationEngineStep::query()->where('operation_id', $fleet->id)->where('name', 'fleet')->value('output'))->toBe($verdict);
+})->with([
+    'a ready fleet' => [fn (Operation $fleet) => fleetAnswers($fleet), [OperationStatus::Succeeded, null, null, 'ready', null],
+        '{"fleet":"ready","started":[]}'],
+    'a stopped guest, started' => [fn (Operation $fleet) => fleetAnswers($fleet, ['nested-app-prod', 'nested-gateway']),
+        [OperationStatus::Succeeded, null, null, 'ready', null], '{"fleet":"ready","started":["nested-gateway","nested-app-prod"]}'],
+    'a failed unit that recovers after one restart' => [fn (Operation $fleet) => fleetAnswers($fleet, [], 'failed'),
+        [OperationStatus::Succeeded, null, null, 'ready', null], '{"fleet":"ready","started":[]}'],
+    'a unit that fails again after its restart' => [fn (Operation $fleet) => fleetAnswers($fleet, ['nested-app-dev'], 'failed', ['status' => 'failed', 'code' => 'unit.restart_failed']),
+        [OperationStatus::Failed, InstanceFleetEngineFlow::TunnelFailed, null, InstanceFleetEngineFlow::TunnelFailed, InstanceFleetEngineFlow::TunnelFailed],
+        '{"fleet":"seed_without_tunnel","started":["nested-app-dev"]}'],
+    'a restart error, then the unit active' => [fn (Operation $fleet) => fleetAnswers($fleet, [], 'failed', ['status' => 'failed', 'code' => 'unit.restart_timeout'], again: 'active'),
+        [OperationStatus::Succeeded, null, null, 'ready', null], '{"fleet":"ready","started":[]}'],
+    'a nodes answer whose data is an object keyed like a list' => [fn (Operation $fleet) => fleetAnswers($fleet, nodes: fleetOutput(['body' => json_encode(['data' => (object) array_map(
+        static fn (string $node): array => ['name' => $node, 'agent' => ['state' => 'online'], 'wireguard_public_key' => 'operator-key'], [...array_keys(NestedFleetLayout::Guests), 'operator'])], JSON_THROW_ON_ERROR)])),
+        [OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed], null],
+    'a nodes answer whose data is no list' => [fn (Operation $fleet) => fleetAnswers($fleet, nodes: fleetOutput(['body' => '{"data":{"gateway":{"name":"gateway"}}}'])),
+        [OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed], null],
+    'an agent that is not online' => [fn (Operation $fleet) => fleetAnswers($fleet, nodes: fleetNodes('offline')),
+        [OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed], null],
+    'an operator without its key' => [fn (Operation $fleet) => fleetAnswers($fleet, nodes: fleetNodes(key: null)),
+        [OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed], null],
+    'an inner Incus that never got ready' => [fn (Operation $fleet) => fleetStep($fleet, 'ready-nested-app-dev', ['status' => 'failed', 'code' => 'incus.operation_timeout']),
+        [OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed], null],
+]);
+
+it('reads a seed without the tunnel unit again for 30 s, then answers seed_without_tunnel and starts nothing more', function (): void {
+    $fleet = fleetWait($this);
+    $this->freezeTime();
+    foreach (NestedFleetLayout::Guests as $guest) {
+        fleetStep($fleet, "ready-{$guest}", fleetOutput(['state' => 'present', 'status' => 'Running']));
+    }
+    fleetStep($fleet, 'unit', fleetOutput(['state' => 'absent']));
+    $unit = OperationEngineStep::query()->where('operation_id', $fleet->id)->where('name', 'unit')->sole();
+    // The miss is read again a second later, one order each time.
+    expect([$unit->status, $unit->resend_at_ms])->toBe(['sent', Engine::nowMs() + 1000]);
+    fleetStep($fleet, 'link', ['status' => 'failed', 'code' => 'file.read_failed']);
+
+    $this->travel(30)->seconds();
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $fleet->id]);
+    fleetStep($fleet, 'unit', fleetOutput(['state' => 'absent']));
+    fleetStep($fleet, 'link', fleetOutput(['state' => 'absent']));
+
+    $steps = OperationEngineStep::query()->where('operation_id', $fleet->id)->pluck('output', 'name');
+    expect(fleetEnd($fleet))->toBe([OperationStatus::Failed, InstanceFleetEngineFlow::TunnelFailed, null, InstanceFleetEngineFlow::TunnelFailed, InstanceFleetEngineFlow::TunnelFailed])
+        ->and([$steps['tunnel'], $steps['doctor'], $steps['nodes']])->toBe(['not needed', 'not needed', 'not needed']);
+});
+
+it('polls the tunnel unit and Doctor every 250 ms until the one deadline, then fails the check', function (): void {
+    $fleet = fleetWait($this);
+    $this->freezeTime();
+    $started = Engine::nowMs();
+    foreach (NestedFleetLayout::Guests as $guest) {
+        fleetStep($fleet, "ready-{$guest}", fleetOutput(['state' => 'present', 'status' => 'Running']));
+    }
+    fleetStep($fleet, 'link', fleetOutput(['state' => 'present', 'type' => 'symlink']));
+    fleetStep($fleet, 'unit', fleetOutput(['state' => 'present', 'type' => 'file', 'content' => ['offset' => 0, 'length' => 39, 'base64' => base64_encode(InstanceFleetEngineFlow::Marker)]]));
+    $step = fn (string $name): OperationEngineStep => OperationEngineStep::query()->where('operation_id', $fleet->id)->where('name', $name)->sole();
+    fleetStep($fleet, 'tunnel', fleetOutput(['load_state' => 'loaded', 'active_state' => 'activating', 'unit_file_state' => 'enabled', 'invocation_id' => 'a']));
+    expect([$step('tunnel')->status, $step('tunnel')->resend_at_ms])->toBe(['sent', $started + 250]);
+    fleetStep($fleet, 'tunnel', ['status' => 'failed', 'code' => 'unit.read_failed']);
+    expect($step('tunnel')->status)->toBe('sent');
+    fleetStep($fleet, 'tunnel', fleetOutput(['load_state' => 'loaded', 'active_state' => 'active', 'unit_file_state' => 'enabled', 'invocation_id' => 'a']));
+    fleetStep($fleet, 'doctor', ['status' => 'failed', 'code' => 'http.probe_unmet']);
+    expect([$step('doctor')->status, $step('restart')->output])->toBe(['sent', 'not needed']);
+
+    $this->travel(InstanceFleetEngineFlow::ReadySeconds)->seconds();
+    fleetStep($fleet, 'doctor', ['status' => 'failed', 'code' => 'http.probe_unmet']);
+
+    expect(fleetEnd($fleet))->toBe([OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed]);
+});
+
+/** A bus whose Node reports `instance.fleet_ready` and the composed wait's primitives and features but `$missing`. */
+function predatingFleetBus(?string $missing): MachineBus
+{
+    return new class(fleetBus($missing)) implements MachineBus
+    {
+        public function __construct(private MachineBus $inner) {}
+
+        public function publishOrder(int $node, SignedExecutorOrder $order, ?Closure $claim = null): void
+        {
+            $this->inner->publishOrder($node, $order, $claim);
+        }
+
+        public function publishStart(int $operation): void
+        {
+            $this->inner->publishStart($operation);
+        }
+
+        public function scheduleDeadline(int $operation, string $step, int $sends, int $atMs): void {}
+
+        public function nudge(int $operation, string $id): void {}
+
+        public function putContent(int $node, string $content): array
+        {
+            return $this->inner->putContent($node, $content);
+        }
+
+        public function nodeActions(int $node): array
+        {
+            return [...$this->inner->nodeActions($node), 'instance.fleet_ready'];
+        }
+
+        public function nodeFeatures(int $node): array
+        {
+            return $this->inner->nodeFeatures($node);
+        }
+
+        public function nodeTargetActions(int $node): array
+        {
+            return [];
+        }
+
+        public function nodeClock(int $node): ?bool
+        {
+            return null;
+        }
+    };
+}
+
+/** @return list<string> Every action and feature of the composed wait, each of which a Node may lack. */
+function fleetParts(): array
+{
+    return ['incus.instance.read', 'incus.instance.ensure', 'file.read', 'systemd.unit.read', 'systemd.unit.restart', 'http.probe', ...fleetFeatures()];
+}
+
+it('keeps main\'s one instance.fleet_ready step, byte for byte, on a Node that lacks any one primitive or feature of the composed wait', function (string $missing): void {
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
+    app()->instance(MachineBus::class, predatingFleetBus($missing));
+    $node = containerDefaultNode();
+    $create = handoverCreate(handoverDefault($node, ProjectType::NodePackage, null, true));
+    $succeeded = handoverSucceeded($create);
+    $succeeded['result']['fleet_start'] = 'background';
+    app(DevelopmentInstanceCreateProjection::class)->apply($create, $succeeded);
+    $fleet = Operation::query()->where('kind', InstanceFleetOperation::Kind)->sole();
+
+    $step = OperationEngineStep::query()->where('operation_id', $fleet->id)->sole();
+    expect(InstanceFleetOperation::runs($create))->toBeTrue()
+        ->and([$step->name, $step->node_id, $step->action, $step->target, $step->after, $step->budget_ms, $step->resend_ms, $step->optional])
+        ->toBe(['fleet', $node->id, 'instance.fleet_ready', $node->id.':fleet-'.$create->target_id, [], 420_000, 60_000, false])
+        ->and(app(InstanceFleetEngineFlow::class)->input($fleet, 'fleet', new EngineRun($fleet->id, [], 0, null)))->toBe(['project' => InstancePlacement::NestedProject,
+            'name' => 'instance-'.$create->target_id, 'guests' => ['nested-gateway', 'nested-app-dev', 'nested-app-prod'], 'hub' => '10.45.0.1', 'host' => 'gateway.orbit',
+            'nodes' => ['gateway', 'app-dev', 'app-prod'], 'seconds' => 300]);
+
+    // Its receipts end the wait as on main: the answer, the codes and the failed step.
+    fleetStep($fleet, 'fleet', ['status' => 'failed', 'code' => 'instance.fleet_ready_input_invalid']);
+    expect(fleetEnd($fleet))->toBe([OperationStatus::Failed, 'instance.fleet_ready_input_invalid', 'fleet', 'instance.fleet_ready_input_invalid', 'instance.fleet_ready_input_invalid']);
+})->with(fleetParts());
+
+it('ends a wait on the predating step with main\'s answer: ready, seed_without_tunnel, or a failed check', function (array $line, array $end): void {
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
+    app()->instance(MachineBus::class, predatingFleetBus('http.probe.body'));
+    $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));
+    $succeeded = handoverSucceeded($create);
+    $succeeded['result']['fleet_start'] = 'background';
+    app(DevelopmentInstanceCreateProjection::class)->apply($create, $succeeded);
+    $fleet = Operation::query()->where('kind', InstanceFleetOperation::Kind)->sole();
+
+    fleetStep($fleet, 'fleet', $line);
+
+    expect(fleetEnd($fleet))->toBe($end);
+})->with([
+    'ready' => [['status' => 'output', 'stdout' => '{"fleet":"ready","started":["nested-app-prod"]}'], [OperationStatus::Succeeded, null, null, 'ready', null]],
+    'seed_without_tunnel' => [['status' => 'output', 'stdout' => '{"fleet":"seed_without_tunnel","started":[]}'],
+        [OperationStatus::Failed, InstanceFleetEngineFlow::TunnelFailed, null, InstanceFleetEngineFlow::TunnelFailed, InstanceFleetEngineFlow::TunnelFailed]],
+    'a failed check' => [['status' => 'failed', 'code' => InstanceFleetEngineFlow::Failed],
+        [OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed]],
+]);
+
+it('composes the wait once the Node reports every part, and a wait started on the predating step keeps it to its end', function (): void {
+    // Admitted and started before the Node's agent carried the primitives.
+    config(['orbit.engine.kinds' => ['instance.create'], 'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey(sodium_crypto_sign_keypair()))]);
+    app()->instance(MachineBus::class, predatingFleetBus('file.read_at'));
+    $create = handoverCreate(handoverDefault(containerDefaultNode(), ProjectType::NodePackage, null, true));
+    $succeeded = handoverSucceeded($create);
+    $succeeded['result']['fleet_start'] = 'background';
+    app(DevelopmentInstanceCreateProjection::class)->apply($create, $succeeded);
+    $old = Operation::query()->where('kind', InstanceFleetOperation::Kind)->sole();
+
+    // The pin lands: the Node now reports every part. The open wait keeps its one step, and its receipt ends it as on main.
+    app()->instance(MachineBus::class, predatingFleetBus(null));
+    app()->forgetInstance(InstanceFleetEngineFlow::class);
+    fleetStep($old, 'fleet', ['status' => 'output', 'stdout' => '{"fleet":"ready","started":[]}']);
+    expect(OperationEngineStep::query()->where('operation_id', $old->id)->pluck('action')->all())->toBe(['instance.fleet_ready'])
+        ->and(fleetEnd($old))->toBe([OperationStatus::Succeeded, null, null, 'ready', null]);
+
+    // The next wait composes the primitives and sends no predating order.
+    $draft = (new Operation)->forceFill(['kind' => InstanceFleetOperation::Kind, 'target_type' => 'instance', 'target_id' => $old->target_id, 'node_id' => $old->node_id,
+        'input' => array_diff_key($old->input, ['plan' => true])]);
+    $actions = array_map(static fn (StepSpec $step): string => $step->action, app(InstanceFleetEngineFlow::class)->steps($draft));
+    expect($actions)->not->toContain('instance.fleet_ready')
+        ->and(array_values(array_unique($actions)))->toBe(['incus.instance.read', 'incus.instance.ensure', 'file.read', 'systemd.unit.read', 'systemd.unit.restart', 'http.probe', 'instance.fleet_verdict']);
+});
+
+/** The guests read running, the unit's link and marker read, and `$tunnel` at the unit's first read. */
+function fleetSeeded(Operation $fleet, ?string $tunnel = 'active'): void
+{
+    foreach (NestedFleetLayout::Guests as $guest) {
+        fleetStep($fleet, "ready-{$guest}", fleetOutput(['state' => 'present', 'status' => 'Running']));
+    }
+    fleetStep($fleet, 'link', fleetOutput(['state' => 'present', 'type' => 'symlink']));
+    fleetStep($fleet, 'unit', fleetOutput(['state' => 'present', 'type' => 'file', 'size' => 39,
+        'content' => ['offset' => 0, 'length' => 39, 'base64' => base64_encode(InstanceFleetEngineFlow::Marker)]]));
+    if ($tunnel !== null) {
+        fleetStep($fleet, 'tunnel', fleetOutput(['load_state' => 'loaded', 'active_state' => $tunnel, 'unit_file_state' => 'enabled', 'invocation_id' => 'a']));
+    }
+}
+
+function fleetRow(Operation $fleet, string $name): OperationEngineStep
+{
+    return OperationEngineStep::query()->where('operation_id', $fleet->id)->where('name', $name)->sole();
+}
+
+it('reads every guest before it starts any, and starts the stopped ones side by side', function (): void {
+    $fleet = fleetWait($this);
+    fleetStep($fleet, 'ready-nested-gateway', fleetOutput(['state' => 'present', 'status' => 'Stopped']));
+    expect(fleetRow($fleet, 'start-nested-gateway')->status)->toBe('pending');
+
+    fleetStep($fleet, 'ready-nested-app-dev', fleetOutput(['state' => 'present', 'status' => 'Stopped']));
+    fleetStep($fleet, 'ready-nested-app-prod', fleetOutput(['state' => 'present', 'status' => 'Running']));
+
+    expect([fleetRow($fleet, 'start-nested-gateway')->status, fleetRow($fleet, 'start-nested-app-dev')->status, fleetRow($fleet, 'start-nested-app-prod')->output])
+        ->toBe(['sent', 'sent', 'not needed'])
+        ->and(fleetRow($fleet, 'start-nested-gateway')->target)->not->toBe(fleetRow($fleet, 'start-nested-app-dev')->target);
+});
+
+it('holds the one deadline: an answer after it never makes the fleet ready, and no order goes out past it', function (): void {
+    $fleet = fleetWait($this);
+    $this->freezeTime();
+    fleetSeeded($fleet);
+    fleetStep($fleet, 'doctor', ['status' => 'applied', 'changes' => 0]);
+
+    // The Nodes answer comes 325 s after the start.
+    $this->travel(325)->seconds();
+    fleetStep($fleet, 'nodes', fleetNodes());
+
+    expect(fleetEnd($fleet))->toBe([OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed]);
+});
+
+it('sends no poll past the deadline: the next read fails the check instead', function (): void {
+    $fleet = fleetWait($this);
+    $this->freezeTime();
+    fleetSeeded($fleet, null);
+    $this->travel(InstanceFleetEngineFlow::ReadySeconds - 2)->seconds();
+    fleetStep($fleet, 'tunnel', fleetOutput(['load_state' => 'loaded', 'active_state' => 'activating', 'unit_file_state' => 'enabled', 'invocation_id' => 'a']));
+    expect(fleetRow($fleet, 'tunnel')->status)->toBe('sent');
+    $orders = count($this->bus->orders);
+
+    $this->travel(2)->seconds();
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $fleet->id]);
+
+    expect(count($this->bus->orders))->toBe($orders)
+        ->and([fleetRow($fleet, 'tunnel')->status, fleetRow($fleet, 'tunnel')->error_code])->toBe(['failed', InstanceFleetEngineFlow::Failed])
+        ->and(fleetEnd($fleet))->toBe([OperationStatus::Failed, InstanceFleetEngineFlow::Failed, 'fleet', InstanceFleetEngineFlow::Failed, InstanceFleetEngineFlow::Failed]);
+});
+
+it('completes the verdict from the recorded receipts after a worker was lost once it was marked sent', function (): void {
+    $fleet = fleetWait($this);
+    $this->freezeTime();
+    fleetSeeded($fleet);
+    fleetStep($fleet, 'doctor', ['status' => 'applied', 'changes' => 0]);
+    // The worker records the Nodes answer and marks the verdict sent, then is lost before the verdict runs.
+    fleetRow($fleet, 'nodes')->update(['status' => 'done', 'done_ms' => Engine::nowMs(), 'output' => fleetNodes()['stdout']]);
+    fleetRow($fleet, 'fleet')->update(['status' => 'sent', 'sends' => 1, 'first_sent_ms' => Engine::nowMs(), 'resend_at_ms' => Engine::nowMs() + 5_000]);
+
+    // Past the deadline and the verdict's budget, the reconciler's nudge runs it again from what was recorded.
+    $this->travel(InstanceFleetEngineFlow::ReadySeconds + 10)->seconds();
+    app(Engine::class)->onEvent('orbit.engine.deadline', ['operation' => $fleet->id]);
+
+    expect(fleetEnd($fleet))->toBe([OperationStatus::Succeeded, null, null, 'ready', null])
+        ->and(fleetRow($fleet, 'fleet')->output)->toBe('{"fleet":"ready","started":[]}');
+});
+
+it('binds the plan that admission stored, whatever the Node reports when the wait starts', function (string $plan): void {
+    $fleet = fleetWait($this);
+    $fleet->forceFill(['input' => [...$fleet->input, 'plan' => $plan]])->save();
+    $failing = Mockery::mock(MachineBus::class);
+    $failing->shouldReceive('nodeActions')->andThrow(new RuntimeException('KV_NODES is not readable'));
+    $failing->shouldReceive('nodeFeatures')->andThrow(new RuntimeException('KV_NODES is not readable'));
+    app()->instance(MachineBus::class, $failing);
+    app()->forgetInstance(InstanceFleetEngineFlow::class);
+
+    $actions = array_map(static fn (StepSpec $step): string => $step->action, app(InstanceFleetEngineFlow::class)->steps($fleet->refresh()));
+
+    expect(in_array('instance.fleet_ready', $actions, true))->toBe($plan === InstanceFleetEngineFlow::PredatingPlan)
+        ->and(in_array('incus.instance.read', $actions, true))->toBe($plan === InstanceFleetEngineFlow::Composed);
+})->with([InstanceFleetEngineFlow::Composed, InstanceFleetEngineFlow::PredatingPlan]);
+
+it('keeps the executor\'s or the engine\'s own refusal code on any fleet step, and polls no refusal again', function (string $step, array $line, string $code): void {
+    $fleet = fleetWait($this);
+    foreach (NestedFleetLayout::Guests as $guest) {
+        fleetStep($fleet, "ready-{$guest}", fleetOutput(['state' => 'present', 'status' => 'Running']));
+    }
+    $answers = [
+        'link' => fleetOutput(['state' => 'present', 'type' => 'symlink']),
+        'unit' => fleetOutput(['state' => 'present', 'type' => 'file', 'size' => 39, 'content' => ['offset' => 0, 'length' => 39, 'base64' => base64_encode(InstanceFleetEngineFlow::Marker)]]),
+        'tunnel' => fleetOutput(['load_state' => 'loaded', 'active_state' => $step === 'restart' ? 'failed' : 'active', 'unit_file_state' => 'enabled', 'invocation_id' => 'a']),
+        'restart' => null,
+        'doctor' => null,
+    ];
+    foreach ($answers as $name => $answer) {
+        if ($name === $step) {
+            fleetStep($fleet, $name, $line);
+            // The refusal is not read again as a miss.
+            expect(fleetRow($fleet, $name)->status)->toBe('failed');
+        } elseif ($answer !== null) {
+            fleetStep($fleet, $name, $answer);
+        }
+    }
+
+    expect(fleetEnd($fleet))->toBe([OperationStatus::Failed, $code, 'fleet', $code, $code]);
+})->with([
+    'link' => ['link', ['status' => 'refused', 'reason' => 'action_not_enabled'], 'action_not_enabled'],
+    'unit' => ['unit', ['status' => 'failed', 'code' => 'journal_write_failed'], 'journal_write_failed'],
+    'tunnel' => ['tunnel', ['status' => 'refused', 'reason' => 'action_not_enabled'], 'action_not_enabled'],
+    'restart' => ['restart', ['status' => 'failed', 'code' => 'executor.run_interrupted'], 'executor.run_interrupted'],
+    'doctor' => ['doctor', ['status' => 'failed', 'code' => 'executor.order_invalid'], 'executor.order_invalid'],
+]);
+
+it('looks for the marker over every range of a unit file larger than one read', function (): void {
+    $fleet = fleetWait($this);
+    $this->freezeTime();
+    foreach (NestedFleetLayout::Guests as $guest) {
+        fleetStep($fleet, "ready-{$guest}", fleetOutput(['state' => 'present', 'status' => 'Running']));
+    }
+    fleetStep($fleet, 'link', fleetOutput(['state' => 'present', 'type' => 'symlink']));
+    fleetStep($fleet, 'unit', fleetOutput(['state' => 'present', 'type' => 'file', 'size' => 40_000,
+        'content' => ['offset' => 0, 'length' => 32_768, 'base64' => base64_encode(str_repeat('#', 32_768))]]));
+
+    // The next range is read at once, overlapping the last one by the marker's length less one.
+    $offset = 32_768 - strlen(InstanceFleetEngineFlow::Marker) + 1;
+    $run = new EngineRun($fleet->id, OperationEngineStep::query()->where('operation_id', $fleet->id)->get()->keyBy('name')->all(), Engine::nowMs(), null);
+    expect([fleetRow($fleet, 'unit')->status, fleetRow($fleet, 'unit')->resend_at_ms])->toBe(['sent', Engine::nowMs()])
+        ->and(app(InstanceFleetEngineFlow::class)->input($fleet, 'unit', $run)['content'])->toBe(['offset' => $offset, 'length' => 32_768]);
+
+    fleetStep($fleet, 'unit', fleetOutput(['state' => 'present', 'type' => 'file', 'size' => 40_000,
+        'content' => ['offset' => $offset, 'length' => 40_000 - $offset, 'base64' => base64_encode(str_repeat('#', 100).InstanceFleetEngineFlow::Marker)]]));
+    fleetStep($fleet, 'tunnel', fleetOutput(['load_state' => 'loaded', 'active_state' => 'active', 'unit_file_state' => 'enabled', 'invocation_id' => 'a']));
+    fleetStep($fleet, 'doctor', ['status' => 'applied', 'changes' => 0]);
+    fleetStep($fleet, 'nodes', fleetNodes());
+
+    expect(fleetEnd($fleet))->toBe([OperationStatus::Succeeded, null, null, 'ready', null]);
 });

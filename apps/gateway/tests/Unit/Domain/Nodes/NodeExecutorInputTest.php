@@ -317,3 +317,15 @@ it('keeps the enabled families at agent 0.55.0, which adds incus, probe and host
             ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.54.0')['enabled'] ?? null);
     }
 });
+
+it('keeps the enabled families at agent 0.56.0, which adds git.at_safe_directory', function () use ($artifacts): void {
+    // Agent 0.56.0 makes git family calls with at trust the order's own path (#4375). It is advertised as a feature, never as a
+    // family; the git family stays known at its version.
+    expect(NodeExecutorInput::FamilySince)->not->toHaveKey('git.at_safe_directory')
+        ->and(NodeExecutorInput::FamilySince['git'])->toBe('0.42.0');
+
+    foreach ([['7', [RoleName::AppDev]], ['1', [RoleName::Vpn]], ['14', [RoleName::Gateway]]] as [$id, $roles]) {
+        expect(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.56.0')['enabled'] ?? null)
+            ->toBe(NodeExecutorInput::intent($id, 'orbit', 'executor-linux-x86_64', $roles, $artifacts, ['k'], '0.55.0')['enabled'] ?? null);
+    }
+});

@@ -812,6 +812,7 @@ mod tests {
             "git.history.reachable_skip",
             "git.history.reachable_sets",
             "git.fetch.objects_only",
+            "git.at_safe_directory",
         ]);
     }
 

@@ -59,6 +59,7 @@ pub fn ref_ensure(system: &NodeSystem, input: &Value) -> Result<RefEnsured, Fail
     }
     let input: RefInput = parse(input)?;
     let repository = path(&input.repository, "repository")?;
+    crate::trustable(input.at.as_ref(), &repository)?;
     let reference = full_ref(&input.reference)?;
     let expect = input.expect.as_deref().map(commit).transpose()?;
     let desired = match (&input.state, input.commit.as_deref()) {
