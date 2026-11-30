@@ -47,6 +47,19 @@ WORK_SIBLING_MS = 2000
 WORK_PAGED = 4990
 # Lost commits of the moved-default state: more than one reachable page (about 1,090 SHA-1 ids) holds.
 WORK_MOVED = 1200
+# The network old copies' legacy task-VM deny rule came from (`orbit:instance-<id>-t3-task-vms`).
+LEGACY_TASK_VMS = '10.44.0.128/25'
+# The owner of `.git` in an ordinary copy: `orbit`, uid 1000, under a workspace that `agent` owns.
+ORBIT_UID = 1000
+# Every hook Git may run. A hooked fixture installs one script under each name through `core.hooksPath`, as Vite+ does.
+HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg',
+         'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-receive', 'update', 'proc-receive', 'post-receive',
+         'post-update', 'reference-transaction', 'push-to-checkout', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate',
+         'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
+# Where a hook leaves its marker: in the repository it ran for, and in the /tmp of the host it ran on.
+HOOK_MARKER = 'orbit-proof-hook-ran'
+# The owned SQLite file of a database-owning clone, inside its checkout.
+SQLITE_PATH = '/srv/workspace/database/orbit-proof.sqlite'
 
 
 class ProofFailure(Exception):
@@ -679,12 +692,23 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         finally:
             self.incus('profile', 'delete', profile, '--project', POOL)
 
-    def unaddressable_rule(self, name, instance, key, sibling):
+    def legacy_rule(self, instance):
+        """The rule old copies carry beside T3's own: T3's route rule turned into a deny from the task-VM network, commented
+        `orbit:instance-<id>-t3-task-vms`, the shape every old copy kept. Its interfaces, address and port are the clone's own T3 rule's."""
+        prefix = f'orbit:instance-{instance}-'
+        lines = [shlex.split(line) for line in self.guest(self.node, 'ufw', 'show', 'added').splitlines() if line.startswith('ufw ')]
+        own = [words[1:-2] for words in lines if words[-2:] == ['comment', prefix + 't3']]
+        require(len(own) == 1 and own[0][:2] == ['route', 'allow'] and 'to' in own[0], f'Instance {instance} has no single T3 route rule to copy')
+        words = own[0]
+        interfaces = words[2:words.index('from') if 'from' in words else words.index('to')]
+        return ['route', 'deny', *interfaces, 'from', LEGACY_TASK_VMS, *words[words.index('to'):]], prefix + 't3-task-vms'
+
+    def unaddressable_rule(self, name, instance, key, sibling, legacy=False):
         """An extra owned rule that `ufw.rule.list` answers as unaddressable, a deny route rule from a network under the clone's prefix,
-        as Instance 2243's legacy task-VM rule was (Op 38634). The destroy must refuse at `ruleplan` before its first change: only the
-        read and the lists reach the Node, and the container stays present and running with all it owns. The rule then goes."""
-        spec = ['route', 'deny', 'from', '192.0.2.0/24', 'to', 'any']
-        comment = f'orbit:instance-{instance}-x'
+        as Instance 2243's legacy task-VM rule was (Op 38634), or with `legacy` that rule's own shape (legacy_rule). The destroy must
+        refuse at `ruleplan` before its first change: only the read and the lists reach the Node, and the container stays present and
+        running with all it owns. The rule then goes."""
+        spec, comment = self.legacy_rule(instance) if legacy else (['route', 'deny', 'from', '192.0.2.0/24', 'to', 'any'], f'orbit:instance-{instance}-x')
         self.guest(self.node, 'ufw', *spec, 'comment', comment)
         try:
             before, sibling_before = self.resources(instance), self.resources(sibling)
@@ -704,21 +728,25 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                     # Nothing changed: the container still runs with its volume, snapshot, ACL, rules and files.
                     and resources == before and self.reachable(sibling) and self.resources(sibling) == sibling_before,
                     f'Destroy {operation} did not refuse the unaddressable rule at ruleplan before any change: sent {sent}, failed {failed}')
-            self.record(name + '-unaddressable-rule', {'operation': summary, 'terminal': terminal, 'failed_step': failed_step, 'removal': removal,
-                                                       'before': before, 'after': resources, 'runtime': runtime, 'sent': sent})
+            self.record(name + ('-legacy-rule' if legacy else '-unaddressable-rule'),
+                        {'rule': shlex.join([*spec, 'comment', comment]), 'operation': summary, 'terminal': terminal, 'failed_step': failed_step,
+                         'removal': removal, 'before': before, 'after': resources, 'runtime': runtime, 'sent': sent})
             return removal
         finally:
-            self.guest(self.node, 'sh', '-c', 'ufw "$@" >/dev/null 2>&1 || :', 'sh', 'route', 'delete', 'deny', 'from', '192.0.2.0/24', 'to', 'any')
+            self.guest(self.node, 'sh', '-c', 'ufw "$@" >/dev/null 2>&1 || :', 'sh', 'route', 'delete', *spec[1:])
 
     def destroy(self, name, via, sibling, fault=None):
-        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-volume', 'failed-create', 'unaddressable-rule'))),
-                'invalid destroy case')
+        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-volume', 'failed-create', 'unaddressable-rule',
+                                                                                              'legacy-rule'))), 'invalid destroy case')
         failed_create = fault == 'failed-create'
+        # A clone that owns a database: the Gateway, not the switch, sends its removal to Swamp, so the engine stays advertised.
+        database = self.clones[name].get('database')
+        require(not database or (via == 'swamp' and fault is None), 'a database-owning clone is destroyed on Swamp with no fault')
         require(failed_create == bool(self.clones[name].get('failed_create')), 'a failed-create destroy needs a clone whose create failed')
         instance, live_sibling = self.clones[name]['instance'], self.clones[sibling]['instance']
         require(self.reachable(live_sibling) and instance != live_sibling, 'the live sibling is not reachable before removal')
         sibling_resources = self.resources(live_sibling)
-        advertised = self.set_capability(via == 'engine')
+        advertised = self.set_capability(via == 'engine' or bool(database))
         if not failed_create:
             self.add_artifacts(instance)
         before = self.resources(instance)
@@ -734,7 +762,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                 and count == self.db(f"SELECT count(*) AS total FROM operations WHERE kind='instance.destroy' AND target_id={instance}")
                 and self.resources(instance) == before, 'destroy without force did not refuse without effects')
         blocked = (self.held_volume(name, instance, key) if fault == 'held-volume'
-                   else self.unaddressable_rule(name, instance, key, live_sibling) if fault == 'unaddressable-rule' else None)
+                   else self.unaddressable_rule(name, instance, key, live_sibling, legacy=fault == 'legacy-rule') if fault in ('unaddressable-rule', 'legacy-rule')
+                   else None)
         started = time.monotonic()
         if fault == 'receipt':
             admitted, accepted_ms = self.discard_receipt(instance, key)
@@ -746,7 +775,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         elapsed = round((time.monotonic() - started) * 1000)
         summary = self.operation(operation, via)
         removal, after = self.removal(operation), self.resources(instance)
-        require(all(removal[key] == 0 for key in ('routes', 'processes', 'schedules', 'teardown', 'connections', 'servers', 'sqlite'))
+        owned = {'connections': 1, 'sqlite': 1} if database else {}
+        require(all(removal[key] == owned.get(key, 0) for key in ('routes', 'processes', 'schedules', 'teardown', 'connections', 'servers', 'sqlite'))
                 and (removal['instance'], removal['project'], removal['name'], removal['pool'], removal['acl'], removal['inner_volume'])
                 == (instance, POOL, f'instance-{instance}', POOL, f'instance-{instance}', None if failed_create else f'inner-{instance}'),
                 'admitted removal identity or scope changed')
@@ -786,8 +816,13 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                         f'Destroy {operation} did not redeliver the discard as a new signed order answered from the journal')
         else:
             native_done = {step['name'] for step in summary['native_steps'] if step['status'] == 'succeeded'}
-            require({'Stop the container', 'Delete the container', 'Clean container files'} <= native_done,
+            require({'Stop the container', 'Delete the container', 'Clean container files'} | ({'Remove SQLite files'} if database else set()) <= native_done,
                     f'Destroy {operation} did not complete the Swamp container removal phases')
+        if database:
+            # Nothing of the database is left: its connection row, nor a file at its path on the Node.
+            left = self.db(f"SELECT count(*) AS total FROM database_connections WHERE id={database['connection']} OR owner_instance_id={instance}")[0]['total']
+            on_node = self.guest(self.node, 'sh', '-c', 'if test -e "$1"; then echo present; fi', 'sh', database['path'])
+            require(left == 0 and not on_node, f'Destroy {operation} left its owned database behind (rows {left}, Node file {bool(on_node)})')
         result = {'instance': instance, 'sibling': live_sibling, 'sibling_http_before_after': [200, 200],
                   'force_refusal': refusal[2], 'advertisement': advertised, 'before': before, 'after': after,
                   'operation': summary, 'removal': removal, 'http_replay': {'id': replay['id'], 'status': replay['status']},
@@ -795,6 +830,148 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                   'request_to_202_ms': accepted_ms, 'request_through_terminal_ms': elapsed}
         self.clones[name]['destroy_result'] = result
         self.record(name + '-destroy', result)
+
+    def own_database(self, name):
+        """Gives a clone an owned SQLite database inside its checkout: the file in the container and its connection row, owned by the
+        clone, as `database:create` leaves one. A removal that owns a database runs on Swamp, which drops it."""
+        instance = self.clones[name]['instance']
+        self.workspace(instance, f'mkdir -p "$(dirname {SQLITE_PATH})"; : > {SQLITE_PATH}')
+        self.db(f"""INSERT INTO database_connections (slug, driver, node_id, path, owner_instance_id, created_at, updated_at)
+            VALUES ('{self.prefix}-{name}', 'sqlite', {self.node_id}, '{SQLITE_PATH}', {instance}, datetime('now'), datetime('now'))""")
+        row = self.db(f"SELECT id FROM database_connections WHERE slug='{self.prefix}-{name}' AND owner_instance_id={instance}")
+        require(len(row) == 1, f'Instance {instance} did not get its owned database')
+        self.clones[name]['database'] = {'connection': row[0]['id'], 'path': SQLITE_PATH}
+        self.record(name + '-database', {'instance': instance, 'connection': row[0]['id'], 'path': SQLITE_PATH})
+
+    def in_clone(self, instance, *argv, user=None):
+        prefix = ['runuser', '-u', user, '--'] if user else []
+        return self.incus('exec', f'instance-{instance}', '--project', POOL, '--', *prefix, *argv)
+
+    def shape_state(self, instance):
+        """What a reader must leave as it found it: the owners of the workspace and of `.git`, every file in `.git` not owned by
+        `.git`'s owner, and any hook marker in the repository, the container's /tmp or the Node's /tmp."""
+        owners = self.in_clone(instance, 'stat', '-c', '%U %u', '/srv/workspace', '/srv/workspace/.git').splitlines()
+        git_uid = owners[1].split()[1]
+        strays = self.in_clone(instance, 'find', '/srv/workspace/.git', '!', '-uid', git_uid, '-printf', '%u %P\\n').splitlines()
+        markers = self.in_clone(instance, 'sh', '-c', 'for path; do if test -e "$path"; then printf "%s\\n" "$path"; fi; done', 'sh',
+                                f'/srv/workspace/.git/{HOOK_MARKER}', f'/tmp/{HOOK_MARKER}').splitlines()
+        markers += [f'node:{line}' for line in self.guest(self.node, 'sh', '-c', 'if test -e "$1"; then printf "%s\\n" "$1"; fi', 'sh',
+                                                           f'/tmp/{HOOK_MARKER}').splitlines()]
+        return {'workspace_owner': owners[0], 'git_owner': owners[1], 'foreign_in_git': strays[:20], 'hook_markers': markers}
+
+    def shape(self, name, shape):
+        """Gives a clone the shape of a real copy. `foreign-git`: `.git` owned by `orbit` (uid 1000) under the workspace `agent` owns,
+        its group kept. `hooks`: the repository's local config sets `core.hooksPath` to a Vite+ hooks folder in the work tree, ignored by
+        its own `.gitignore`, and `vp.hooks.*`; a script under every hook name leaves a marker that no read or destroy may make. The
+        fixture proves the hooks armed: Git as `agent` runs one, and its marker is then removed."""
+        require(shape in ('foreign-git', 'hooks'), 'invalid clone shape')
+        instance = self.clones[name]['instance']
+        state = self.shape_state(instance)
+        require(state['workspace_owner'].split()[0] == 'agent' and not state['hook_markers'], f'Instance {instance} is not an agent-owned clean fixture')
+        if shape == 'foreign-git':
+            require(state['workspace_owner'].split()[1] != str(ORBIT_UID), f'Instance {instance}: agent is uid {ORBIT_UID}, so `.git` cannot be foreign-owned')
+            self.in_clone(instance, 'chown', '-R', str(ORBIT_UID), '/srv/workspace/.git')
+        else:
+            hook = f'#!/bin/sh\necho "$0" >> "${{GIT_DIR:-.git}}/{HOOK_MARKER}"\necho "$0" >> /tmp/{HOOK_MARKER}\nexit 1\n'
+            self.workspace(instance, 'mkdir -p .vite-hooks/_; printf "*\\n" > .vite-hooks/_/.gitignore; '
+                           f'for hook in {" ".join(HOOKS)}; do printf %s {shlex.quote(hook)} > ".vite-hooks/_/$hook"; chmod 0755 ".vite-hooks/_/$hook"; done; '
+                           'git config core.hooksPath .vite-hooks/_; git config vp.hooks.enabled true; git config vp.hooks.dir .vite-hooks')
+            self.workspace(instance, 'git hook run --ignore-missing pre-commit || :')
+            armed = self.shape_state(instance)['hook_markers']
+            require(f'/srv/workspace/.git/{HOOK_MARKER}' in armed, f'Instance {instance}: Git as agent did not run the fixture hook')
+            self.in_clone(instance, 'rm', '-f', f'/srv/workspace/.git/{HOOK_MARKER}', f'/tmp/{HOOK_MARKER}')
+        shaped = self.shape_state(instance)
+        config = self.in_clone(instance, 'git', '-C', '/srv/workspace', 'config', '--local', '--get-regexp', r'^(core\.hookspath|vp\.hooks\.)', user='agent').splitlines() if shape == 'hooks' else []
+        require(not shaped['hook_markers'] and (shape != 'foreign-git' or (shaped['git_owner'].split()[1] == str(ORBIT_UID) and not shaped['foreign_in_git'])),
+                f'Instance {instance} did not take the {shape} shape: {shaped}')
+        self.clones[name]['shape'] = {'shape': shape, 'state': shaped, 'config': config}
+        self.record(name + '-shape', {'instance': instance, **self.clones[name]['shape']})
+
+    def switch_reader(self, via):
+        """The Node reports the composed read (`composed`), only `instance.work_read` (`work_read`), or neither, so the Gateway reads
+        over SSH (`ssh`); the switch always writes and waits for the report."""
+        self.capability = self.composed_state = None
+        return self.set_capability(False) if via == 'ssh' else self.set_composed(via == 'composed')
+
+    def work_shapes(self, names):
+        """Each shaped clone read through Conn's GET .../work by the composed read, by `instance.work_read` and over SSH, clean, dirty
+        (a tracked edit and an untracked file, made without writing `.git`) and clean again: the three answer alike, never `unknown`
+        or `not_a_repository`, each read takes the path it names on the bus, and every shape is as it was, no hook marker included."""
+        clones = {name: self.clones[name]['instance'] for name in names}
+        require(all(self.clones[name].get('shape') for name in names), 'work_shapes reads shaped clones only')
+        code, extensions, error = self.api('GET', 'extensions')
+        require(code == 200 and isinstance(extensions.get('conn'), bool), f'could not read the extension switches: HTTP {code} {error}')
+        if not extensions['conn']:
+            self.conn_before = False
+            code, row, error = self.api('POST', 'extensions/conn/enable', {})
+            require(code == 200 and row['enabled'], f'could not enable the Conn extension: HTTP {code} {error}')
+        before = {name: self.shape_state(instance) for name, instance in clones.items()}
+        self.watch_reads()
+        # No Git as agent: a `.git` that orbit owns is not agent's to read. In the clean checkout every top-level file is tracked.
+        tracked = 'f=$(find . -maxdepth 1 -type f ! -name ".*" | sort | head -n 1); test -n "$f"; '
+        states = (('clean', None, 'clean'),
+                  ('dirty', tracked + 'cp "$f" /tmp/orbit-proof-tracked; printf "proof\\n" >> "$f"; printf "proof\\n" > orbit-proof-untracked.txt', 'dirty'),
+                  ('clean again', tracked + 'cp /tmp/orbit-proof-tracked "$f"; rm orbit-proof-untracked.txt /tmp/orbit-proof-tracked', 'clean'))
+        rows = []
+        try:
+            for label, change, expect in states:
+                if change:
+                    for instance in clones.values():
+                        self.workspace(instance, change)
+                reads = {name: {} for name in clones}
+                for via in ('composed', 'work_read', 'ssh'):
+                    self.switch_reader(via)
+                    for name, instance in clones.items():
+                        started = int(time.time() * 1000)
+                        code, answer, error, wall = self.conn('GET', f'instances/{instance}/work')
+                        ended = int(time.time() * 1000)
+                        require(code == 200 and answer['instance_id'] == instance, f'{name} {label} via {via}: HTTP {code} {error.get("code")}')
+                        time.sleep(WORK_REPLY_GRACE)
+                        with self.bus_lock:
+                            actions = sorted({event['action'] for event in self.bus if event['event'] == 'order' and started <= event['at_ms'] <= ended
+                                              and event['target'] in (str(instance), str(self.node_id))})
+                        held = (actions == [] if via == 'ssh' else actions == ['instance.work_read'] if via == 'work_read'
+                                else bool(actions) and set(actions) <= set(self.COMPOSED))
+                        require(held, f'{name} {label}: the {via} read sent {actions}')
+                        reads[name][via] = {'answer': {key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')},
+                                            'actions': actions, 'wall_ms': wall, 'duration_ms': answer['duration_ms']}
+                for name, row in reads.items():
+                    answers = [row[via]['answer'] for via in ('composed', 'work_read', 'ssh')]
+                    if not all(answer == answers[0] for answer in answers):
+                        self.record(f'{name}-shape-disagreement', {'state': label, 'reads': row})
+                    require(all(answer == answers[0] for answer in answers), f'{name} {label}: the readers disagree')
+                    require(answers[0]['state'] == expect and answers[0]['reason'] is None,
+                            f'{name} {label}: read {answers[0]["state"]}/{answers[0]["reason"]}, expected {expect}')
+                rows.append({'state': label, 'reads': reads})
+        finally:
+            self.stop_watch()
+        after = {name: self.shape_state(instance) for name, instance in clones.items()}
+        require(after == before, f'a read changed a shaped clone: {before} -> {after}')
+        self.record('work-read-shapes', {'clones': clones, 'shapes': {name: self.clones[name]['shape'] for name in names},
+                                         'before': before, 'after': after, 'states': rows})
+
+    def conn_destroy(self, name, sibling):
+        """Conn's Remove of a clean shaped clone: the unacknowledged POST reads the workspace afresh, must find it clean and admit
+        the forced destroy, which removes the clone on the engine; the shape is unchanged until the POST and the sibling is unaffected."""
+        instance, live = self.clones[name]['instance'], self.clones[sibling]['instance']
+        require(self.clones[name].get('shape') and self.reachable(live), f'{name} is no shaped clone beside a live sibling')
+        sibling_resources = self.resources(live)
+        self.capability = self.composed_state = None
+        advertised = self.set_capability(True)
+        state, before = self.shape_state(instance), self.resources(instance)
+        require(state == self.clones[name]['shape']['state'] and before['incus'] == ['Running'], f'{name} is not the running shaped clone it was')
+        started = time.monotonic()
+        code, row, error, wall = self.conn('POST', f'instances/{instance}/destroy', {'acknowledge_unsaved': False}, name + '-conn-destroy')
+        require(code == 202, f'Conn destroy of the shaped {name}: HTTP {code} {error.get("code")} {error.get("details")}')
+        operation = int(row['id'])
+        terminal = self.terminal(operation)
+        summary, removal, after = self.operation(operation, 'engine'), self.removal(operation), self.resources(instance)
+        require(terminal['result']['removed'] and removal['removal_status'] == 'completed' and not self.runtime(instance) and not any(after.values())
+                and self.reachable(live) and self.resources(live) == sibling_resources,
+                f'Conn destroy {operation} of the shaped {name} did not remove only the target')
+        self.record(name + '-conn-destroy', {'instance': instance, 'shape': self.clones[name]['shape'], 'advertisement': advertised,
+                                             'request_to_202_ms': wall, 'request_through_terminal_ms': round((time.monotonic() - started) * 1000),
+                                             'before': before, 'after': after, 'operation': summary, 'removal': removal})
 
     def compare(self, engine, swamp):
         comparison = {key: {'create': self.clones[name]['create_result']['request_through_create_ms'],

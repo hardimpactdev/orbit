@@ -53,6 +53,10 @@ STEPS = {
     'clone_compare': (('expect',), {'engine', 'swamp'}, set()),
     'clone_work': (('act',), {'name', 'quiet'}, set()),
     'clone_work_compose': (('act',), {'name', 'sibling'}, set()),
+    'clone_shape': (('act',), {'name', 'shape'}, set()),
+    'clone_database': (('act',), {'name'}, set()),
+    'clone_work_shapes': (('act',), {'names'}, set()),
+    'clone_conn_destroy': (('act',), {'name', 'sibling'}, set()),
     # instance.fleet on a clone of a nested-fleet default; not built yet: its fixture needs such a default in the proof fleet.
     'clone_fleet': (('act',), {'name', 'sibling', 'answer'}, {'stopped', 'tunnel', 'started'}),
     'clone_cleanup': (('expect',), set(), set()),

@@ -40,8 +40,32 @@ class DestroyCasesTest(unittest.TestCase):
         destroys = [(step.args['name'], step.args['via'], step.args.get('fault'), step.args['sibling'])
                     for step in spec.case_steps(case) if step.name == 'clone_destroy']
 
-        self.assertEqual(destroys, [('ruled', 'engine', 'unaddressable-rule', 'sibling')])
-        self.assertEqual([step.args['name'] for step in spec.case_steps(case) if step.name == 'clone_create'], ['sibling', 'ruled'])
+        self.assertEqual(destroys, [('ruled', 'engine', 'unaddressable-rule', 'sibling'), ('legacy', 'engine', 'legacy-rule', 'sibling')])
+        self.assertEqual([step.args['name'] for step in spec.case_steps(case) if step.name == 'clone_create'], ['sibling', 'ruled', 'legacy'])
+
+
+    def test_real_copy_shapes_run_the_work_read_and_the_destroy(self):
+        cases = {case.id: case for case in spec.load(PROOF / 'instance' / 'destroy.cases.yaml', PROOF / 'batches.yaml').cases}
+        steps = lambda case_id: [(step.name, step.args) for step in spec.case_steps(cases[case_id])]  # noqa: E731
+
+        shapes = steps('work-read-real-copy-shapes')
+        self.assertEqual(cases['work-read-real-copy-shapes'].batch, 'fresh-fleet')
+        self.assertIn(('clone_shape', {'name': 'owned', 'shape': 'foreign-git'}), shapes)
+        self.assertIn(('clone_shape', {'name': 'hooked', 'shape': 'hooks'}), shapes)
+        self.assertIn(('clone_work_shapes', {'names': ['owned', 'hooked']}), shapes)
+        self.assertEqual([args['name'] for name, args in shapes if name == 'clone_conn_destroy'], ['owned', 'hooked'])
+        # The Route-owning destroys run against both shapes too, on the engine and on Swamp.
+        self.assertIn(('clone_shape', {'name': 'owner', 'shape': 'hooks'}), steps('route-owning-clone'))
+        self.assertIn(('clone_shape', {'name': 'legacy', 'shape': 'foreign-git'}), steps('route-owning-clone'))
+
+        ruled = [args for name, args in steps('unaddressable-rule-refused-before-stop') if name == 'clone_destroy']
+        self.assertEqual([(args['name'], args.get('fault')) for args in ruled], [('ruled', 'unaddressable-rule'), ('legacy', 'legacy-rule')])
+
+        owned = steps('database-owning-clone')
+        self.assertEqual(cases['database-owning-clone'].batch, 'fresh-fleet')
+        self.assertIn(('clone_database', {'name': 'owner'}), owned)
+        self.assertIn(('clone_destroy', {'name': 'owner', 'via': 'swamp', 'sibling': 'sibling'}), owned)
+        self.assertTrue(all(case.timeout <= 1200 for case in cases.values()))
 
 
 if __name__ == '__main__':
