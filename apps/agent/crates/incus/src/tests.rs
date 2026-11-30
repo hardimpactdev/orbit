@@ -40,6 +40,8 @@ struct State {
     config: BTreeMap<String, Value>,
     /// Storage pool names to their metadata.
     pools: BTreeMap<String, Value>,
+    /// An instance name and the number of its reads still answered: the read after them finds it gone.
+    vanish: Option<(String, usize)>,
 }
 
 /// What a background operation does to the fake when it finishes.
@@ -73,6 +75,7 @@ impl Fake {
             gone_on_delete: false,
             config: BTreeMap::new(),
             pools: BTreeMap::new(),
+            vanish: None,
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -123,6 +126,21 @@ impl Fake {
     /// Adds config keys to an instance's reads.
     pub(super) fn config(&self, name: &str, config: &Value) {
         self.state.lock().expect("state").config.insert(name.to_owned(), config.clone());
+    }
+
+    /// Removes the instance once `reads` of its reads have been answered.
+    pub(super) fn vanish(&self, name: &str, reads: usize) {
+        self.state.lock().expect("state").vanish = Some((name.to_owned(), reads));
+    }
+
+    /// The config keys the fake adds to an instance's reads.
+    pub(super) fn config_of(&self, name: &str) -> Value {
+        self.state.lock().expect("state").config.get(name).cloned().unwrap_or_else(|| json!({}))
+    }
+
+    /// Sets an instance's expanded devices.
+    pub(super) fn devices(&self, name: &str, devices: &Value) {
+        self.state.lock().expect("state").devices.insert(name.to_owned(), devices.clone());
     }
 
     /// Adds a storage pool.
@@ -214,14 +232,35 @@ fn error(code: u16, message: &str) -> (u16, Value) {
     )
 }
 
+/// A refused request, a config patch, or a read that finds a vanishing instance gone.
+fn before(state: &mut State, method: &str, target: &str, body: &Value) -> Option<(u16, Value)> {
+    if state.refuse.as_ref().is_some_and(|refused| format!("{method} {target}").starts_with(refused.as_str())) {
+        return Some(error(500, "refused"));
+    }
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let name = path.strip_prefix("/1.0/instances/").filter(|name| !name.contains('/'))?.to_owned();
+    if method == "PATCH" {
+        let config = state.config.entry(name).or_insert_with(|| json!({}));
+        for (key, value) in body["config"].as_object().into_iter().flatten() {
+            config[key] = value.clone();
+        }
+        return Some(sync(&json!({})));
+    }
+    if let Some((vanishing, reads)) = state.vanish.as_mut().filter(|(vanishing, _)| *vanishing == name && method == "GET") {
+        if *reads == 0 {
+            let gone = vanishing.clone();
+            state.instances.retain(|(_, instance), _| *instance != gone);
+            return Some(error(404, "Instance not found"));
+        }
+        *reads -= 1;
+    }
+    None
+}
+
 fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, Value) {
     state.requests.push(format!("{method} {target} {body}"));
-    if state
-        .refuse
-        .as_ref()
-        .is_some_and(|refused| format!("{method} {target}").starts_with(refused.as_str()))
-    {
-        return error(500, "refused");
+    if let Some(reply) = before(state, method, target, body) {
+        return reply;
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let project = query

@@ -17,6 +17,11 @@ pub(crate) const DEFAULT_SOCKET: &str = "/var/lib/incus/unix.socket";
 pub(crate) const SOURCE_KEY: &str = "user.source_snapshot";
 /// The code for a root the walk could not shift back.
 const UNSHIFT_FAILED: &str = "incus.idmap_unshift_failed";
+/// The code for an unshift this executor cannot do: a root pool that is not btrfs, or another Incus than the Node's own.
+const UNSHIFT_UNSUPPORTED: &str = "incus.idmap_unshift_unsupported";
+/// The instance key the unshift writes before its first change: the copy's own `volatile.uuid`, so a key that a copy takes
+/// over from its source names another instance and does not count.
+pub(crate) const UNSHIFT_KEY: &str = "user.idmap_unshift_started";
 /// The longest budget an order may give.
 const MAX_SECONDS: u64 = 600;
 
@@ -48,9 +53,6 @@ struct Input {
     /// The source whose recorded id map applies: a stopped copy's root is shifted back by it before its start.
     #[serde(default, deserialize_with = "given")]
     unshift: Option<Unshift>,
-    /// The copy's root folder as a Node path, which the Gateway names from Incus's layout; only with `unshift`.
-    #[serde(default, deserialize_with = "given")]
-    rootfs: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,8 +98,8 @@ struct Found {
 ///
 /// With `source`, a missing instance is first copied from that snapshot with the order's `profiles`, and an existing one
 /// must record that same snapshot. `absent` deletes exactly the named instance in the named project; a running one only with
-/// `force`. Every background operation is awaited within `timeout_seconds`. With `unshift` and `rootfs`, a stopped copy's
-/// root is shifted back by the source's recorded id map before it starts ([`unshift`]).
+/// `force`. Every background operation is awaited within `timeout_seconds`. With `unshift`, a stopped copy's root is
+/// shifted back by the source's recorded id map before it starts ([`unshift`]).
 ///
 /// # Errors
 ///
@@ -110,9 +112,11 @@ struct Found {
 /// with `force`; `incus.api_failed` for a request Incus
 /// refuses or answers unexpectedly, or a `socket_root` that is not a folder it can open; `incus.operation_failed` for a background operation that fails;
 /// `incus.operation_timeout` for one, or the walk of an `unshift`, that outlasts the budget; `incus.idmap_unshift_unsupported`
-/// for an `unshift` of a copy whose root pool is not btrfs; `incus.idmap_unshift_failed` for a source or pool Incus lacks, a
-/// map it records that does not parse, or a root the walk cannot shift, after which the copy is deleted; `incus.readback_mismatch` when the instance does not read
-/// back as ordered.
+/// for an `unshift` through `socket_root` or of a copy whose root pool is not btrfs; `incus.source_conflict` for an
+/// `unshift` of a copy whose `user.source_snapshot` names another instance; `incus.idmap_unshift_failed` for a copy whose
+/// earlier walk began and did not end, a source, root disk or pool Incus lacks or answers unexpectedly, a recorded map that
+/// does not parse, or a root the walk cannot open or shift, and no unshift failure deletes anything;
+/// `incus.readback_mismatch` when the instance does not read back as ordered.
 pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
     let input: Input =
         serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
@@ -197,8 +201,8 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
             ))
         }
     };
-    if let (Some(Change::Start), Some(source), Some(rootfs)) = (action, &input.unshift, &input.rootfs) {
-        changes += u32::from(unshift(&incus, &url, source, rootfs)?);
+    if let (Some(Change::Start), Some(source)) = (action, &input.unshift) {
+        changes += u32::from(unshift(&incus, &input, &url, source)?);
     }
     if let Some(action) = action {
         change(&incus, &input, action)?;
@@ -338,14 +342,15 @@ fn validate(input: &Input) -> Result<(), Failure> {
         &input.name,
         input.timeout_seconds,
     )?;
-    match (&input.unshift, &input.rootfs) {
-        (None, None) => {}
-        (Some(source), Some(rootfs))
-            if input.state == State::Running
-                && NAME.is_match(&source.project)
-                && INSTANCE.is_match(&source.instance)
-                && plain_path(rootfs) => {}
-        _ => return Err(invalid("unshift and rootfs")),
+    if let Some(unshift) = &input.unshift {
+        let copied = input.source.as_ref().is_none_or(|source| source.project == unshift.project && source.instance == unshift.instance);
+        if input.state != State::Running || !NAME.is_match(&unshift.project) || !INSTANCE.is_match(&unshift.instance) || !copied {
+            return Err(invalid("unshift"));
+        }
+        if input.socket_root.is_some() {
+            // Main's start shifts only through the Node's own Incus, whose ids are the executor's.
+            return Err(Failure::new(UNSHIFT_UNSUPPORTED, "unshift through socket_root"));
+        }
     }
     match (&input.source, &input.profiles) {
         (None, None) => Ok(()),
@@ -384,48 +389,61 @@ fn metadata(incus: &NodeSystem, url: &str) -> Result<Option<Value>, Failure> {
 }
 
 /// Shifts a stopped copy's root back when its source's files were shifted: Incus copies them as they are on disk but drops
-/// the copy's record of the map, so its first start would shift them again from the wrong base. Nothing happens when the
-/// copy records a map already or the source records none (a source on idmapped mounts). Answers whether a file changed.
+/// the copy's record of the map, so its first start would shift them again from the wrong base. Answers whether it changed
+/// the copy.
 ///
-/// Only a btrfs pool's copy holds the source's files as they are on disk; on another driver it refuses before any file. The
-/// walk stops at the order's deadline, between two files, and the next order goes on from there. Any other walk failure may
-/// leave a file with its modes or capabilities lost, which a retry cannot tell, so the copy is deleted and the next copy
-/// starts again from the snapshot.
-fn unshift(incus: &NodeSystem, url: &str, source: &Unshift, rootfs: &str) -> Result<bool, Failure> {
+/// Nothing happens when the copy records a map or the source records none (a source on idmapped mounts). Before any change
+/// the copy's `user.source_snapshot` must name the source, and an earlier walk on the copy must not have begun: a walk that
+/// stopped cannot be resumed, so the flow deletes such a copy and copies again. The root is Incus's own layout under the
+/// pool of the disk mounted at `/`, which must be btrfs: `<config.source>/containers/<project>_<name>/rootfs`, or
+/// `<name>` alone in the `default` project. The marker goes on the copy before the walk's first change.
+fn unshift(incus: &NodeSystem, input: &Input, url: &str, source: &Unshift) -> Result<bool, Failure> {
     let failed = |detail: String| Failure::new(UNSHIFT_FAILED, detail);
     let copy = metadata(incus, url)?.ok_or_else(|| failed(format!("{url} is missing")))?;
     if !recorded_map(&copy)?.is_empty() {
         return Ok(false);
+    }
+    let config = |key: &str| copy.pointer("/config").and_then(|config| config.get(key)).and_then(Value::as_str);
+    let marker = config(SOURCE_KEY).unwrap_or_default();
+    if marker.splitn(3, '/').take(2).ne([source.project.as_str(), source.instance.as_str()]) || marker.split('/').count() != 3 {
+        return Err(Failure::new("incus.source_conflict", format!("{url} records {marker:?}, the unshift {}/{}", source.project, source.instance)));
+    }
+    let uuid = config("volatile.uuid").filter(|uuid| !uuid.is_empty()).ok_or_else(|| failed(format!("{url} has no volatile.uuid")))?;
+    if config(UNSHIFT_KEY) == Some(uuid) {
+        return Err(failed(format!("{url}: an earlier walk began and the copy records no map")));
     }
     let origin = format!("/1.0/instances/{}?project={}", source.instance, source.project);
     let ranges = recorded_map(&metadata(incus, &origin)?.ok_or_else(|| failed(format!("{origin} is missing")))?)?;
     if ranges.is_empty() {
         return Ok(false);
     }
-    let pool = copy.pointer("/expanded_devices/root/pool").and_then(Value::as_str).unwrap_or_default();
-    if !crate::NAME.is_match(pool) {
-        return Err(failed(format!("{url} has no root pool")));
-    }
+    let disks = copy.get("expanded_devices").and_then(Value::as_object).ok_or_else(|| failed(format!("{url} has no expanded devices")))?;
+    let mut at_root = disks.values().filter(|device| device.get("type").and_then(Value::as_str) == Some("disk") && device.get("path").and_then(Value::as_str) == Some("/"));
+    let pool = match (at_root.next().and_then(|device| device.get("pool")).and_then(Value::as_str), at_root.next()) {
+        (Some(pool), None) if crate::NAME.is_match(pool) => pool,
+        _ => return Err(failed(format!("{url} has no one root disk on a pool"))),
+    };
     let pool_url = format!("/1.0/storage-pools/{pool}");
-    let driver = metadata(incus, &pool_url)?.ok_or_else(|| failed(format!("{pool_url} is missing")))?;
-    if driver.get("driver").and_then(Value::as_str) != Some("btrfs") {
-        return Err(Failure::new("incus.idmap_unshift_unsupported", format!("{pool_url} is {:?}", driver.get("driver"))));
+    let pool = metadata(incus, &pool_url)?.ok_or_else(|| failed(format!("{pool_url} is missing")))?;
+    if pool.get("driver").and_then(Value::as_str) != Some("btrfs") {
+        return Err(Failure::new(UNSHIFT_UNSUPPORTED, format!("{pool_url} is {:?}", pool.get("driver"))));
     }
-    walk(incus, url, rootfs, &ranges, incus.deadline())
+    let base = pool.pointer("/config/source").and_then(Value::as_str).filter(|base| plain_path(base)).ok_or_else(|| failed(format!("{pool_url} has no plain source")))?;
+    let folder = if input.project == "default" { input.name.clone() } else { format!("{}_{}", input.project, input.name) };
+    let rootfs = format!("{}/containers/{folder}/rootfs", base.trim_end_matches('/'));
+    let root = crate::shift::open_root(&rootfs).map_err(|error| failed(format!("{rootfs}: {error}")))?;
+    let mark = json!({"config": {UNSHIFT_KEY: uuid}});
+    settle(incus, incus.request("PATCH", url, Some(&mark))?, url)?;
+    walk(&root, &rootfs, &ranges, &mut || Instant::now() >= incus.deadline())?;
+    Ok(true)
 }
 
-/// Walks the copy's root within the deadline; see [`unshift`].
-pub(crate) fn walk(incus: &NodeSystem, url: &str, rootfs: &str, ranges: &[Range], deadline: Instant) -> Result<bool, Failure> {
-    match crate::shift::back_by(std::path::Path::new(rootfs), ranges, Some(deadline)) {
-        Ok(changed) => Ok(changed),
-        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Err(Failure::new(TIMEOUT, format!("{rootfs}: {error}"))),
-        Err(error) => {
-            if let Ok(answer) = incus.request("DELETE", url, None) {
-                let _ = settle(incus, answer, url);
-            }
-            Err(Failure::new(UNSHIFT_FAILED, format!("{rootfs}: {error}")))
-        }
-    }
+/// Walks the copy's root until `expired`; see [`unshift`].
+pub(crate) fn walk(root: &std::os::fd::OwnedFd, rootfs: &str, ranges: &[Range], expired: &mut dyn FnMut() -> bool) -> Result<bool, Failure> {
+    crate::shift::back(root, ranges, expired).map_err(|error| {
+        let code = if error.kind() == std::io::ErrorKind::TimedOut { TIMEOUT } else { UNSHIFT_FAILED };
+        Failure::new(code, format!("{rootfs}: {error}"))
+    })
 }
 
 /// The instance, or `None` when Incus does not hold it.

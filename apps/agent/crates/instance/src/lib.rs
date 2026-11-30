@@ -29,6 +29,7 @@ mod fetch;
 mod fleet;
 mod names;
 mod prepare;
+mod shift;
 mod start;
 mod stop;
 mod t3;

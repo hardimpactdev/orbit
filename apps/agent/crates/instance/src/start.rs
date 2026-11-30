@@ -6,8 +6,6 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::Value;
 
-use orbit_executor_incus::shift::{self, Range};
-
 use crate::{Failure, Incus, System};
 
 const HOSTS_BEGIN: &str = "# BEGIN Orbit private names";
@@ -377,6 +375,17 @@ pub(crate) fn hosts(current: &str, hostname: &str, container: &str) -> String {
     text
 }
 
+/// One range of an Incus ID map.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Range {
+    isuid: bool,
+    isgid: bool,
+    hostid: u32,
+    nsid: u32,
+    maprange: u32,
+}
+
 /// Shifts a stopped copy's files back when its source's files were shifted: Incus copies them as they are on disk but
 /// strips the copy's record of the map, so its first start would shift them again from the wrong base. A source on
 /// idmapped mounts records no map and needs nothing. Answers whether a file changed.
@@ -403,13 +412,21 @@ fn unshift(incus: &Incus<'_, impl System>, input: &StartInput, copy: &Value) -> 
     }
     let base = pool.pointer("/config/source").and_then(Value::as_str).unwrap_or_default();
     let root = Path::new(base).join("containers").join(format!("{}_{}", input.project, input.name)).join("rootfs");
-    let result = shift::back_by(&root, &ranges, None).map_err(|error| failed(format!("{}: {error}", root.display())));
+    let uids: Vec<&Range> = ranges.iter().filter(|range| range.isuid).collect();
+    let gids: Vec<&Range> = ranges.iter().filter(|range| range.isgid).collect();
+    let result = crate::shift::back(&root, &uids, &gids).map_err(|error| failed(format!("{}: {error}", root.display())));
     if result.is_err() {
         // A chown may clear modes or capabilities before their restore fails; a retry cannot tell what was lost, so the
         // copy goes and the next run copies the seed again.
         let _ = incus.change(&["--project", &input.project, "delete", &input.name, "--force"]);
     }
     result
+}
+
+impl crate::shift::Map for Range {
+    fn back(&self, id: u32) -> Option<u32> {
+        (self.hostid <= id && id - self.hostid < self.maprange).then(|| id - self.hostid + self.nsid)
+    }
 }
 
 #[cfg(test)]
