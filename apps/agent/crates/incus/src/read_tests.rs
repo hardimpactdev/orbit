@@ -11,12 +11,38 @@ use super::{instance_read, Disk, InstanceRead, Origin, Snapshot};
 
 const INSTANCE: &str = "/1.0/instances/copy-1?project=throwaway";
 const SNAPSHOTS: &str = "/1.0/instances/copy-1/snapshots?project=throwaway";
+const READY: &str = "/internal/ready";
 
 struct Fake {
     _dir: tempfile::TempDir,
     socket: String,
     /// Every request target the fake received, with its size of answer.
     requests: Arc<Mutex<Vec<(String, usize)>>>,
+    /// The raw answers to `GET /internal/ready`.
+    ready: Arc<Mutex<Ready>>,
+}
+
+/// The raw HTTP answers the fake gives `GET /internal/ready`: each of `first` once, then `then` for good.
+struct Ready {
+    first: std::collections::VecDeque<String>,
+    then: String,
+}
+
+/// One raw HTTP answer with `body`.
+fn reply(code: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.0 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Incus's answer while it starts, and once it is ready.
+fn not_ready() -> String {
+    reply(503, &error(503).1.to_string())
+}
+
+fn is_ready() -> String {
+    reply(200, &sync(&Value::Null).1.to_string())
 }
 
 fn sync(metadata: &Value) -> (u16, Value) {
@@ -42,6 +68,11 @@ impl Fake {
         let listener = UnixListener::bind(&socket).expect("the fake socket");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
+        let ready = Arc::new(Mutex::new(Ready {
+            first: std::collections::VecDeque::new(),
+            then: is_ready(),
+        }));
+        let script = Arc::clone(&ready);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
@@ -55,14 +86,27 @@ impl Fake {
                 let line = head.lines().next().expect("a request line").to_owned();
                 assert!(line.starts_with("GET ") && line.ends_with(" HTTP/1.0"), "a read only: {line}");
                 let target = line.split(' ').nth(1).expect("a target").to_owned();
-                let (code, envelope) = routes.get(&target).cloned().unwrap_or_else(|| error(404));
-                let text = envelope.to_string();
-                seen.lock().expect("requests").push((target, text.len()));
-                let reply = format!("HTTP/1.0 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}", text.len());
+                let reply = if target == READY {
+                    let mut script = script.lock().expect("ready");
+                    script
+                        .first
+                        .pop_front()
+                        .unwrap_or_else(|| script.then.clone())
+                } else {
+                    let (code, envelope) =
+                        routes.get(&target).cloned().unwrap_or_else(|| error(404));
+                    reply(code, &envelope.to_string())
+                };
+                seen.lock().expect("requests").push((target, reply.len()));
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
-        Self { _dir: dir, socket: socket.display().to_string(), requests }
+        Self {
+            _dir: dir,
+            socket: socket.display().to_string(),
+            requests,
+            ready,
+        }
     }
 
     /// A fake that holds `copy-1` with `metadata` and the snapshots `(name, created_at, config)`.
@@ -432,4 +476,409 @@ fn expanded_takes_only_a_boolean() {
         assert_eq!(instance_read(&order).map_err(|failure| failure.code), Err("incus.input_invalid"), "{order}");
     }
     assert!(fake.targets().is_empty(), "no request before the input is valid");
+}
+
+/// A fake that holds `copy-1` running with one snapshot, and answers `GET /internal/ready` 503 `unready` times, then 200;
+/// `usize::MAX` is never ready.
+fn ready_fake(unready: usize) -> Fake {
+    let fake = Fake::instance(
+        &json!({"name": "copy-1", "status": "Running", "config": {"volatile.uuid": "0b8f"}}),
+        &[("base", "2026-11-28T10:00:00Z", json!({}))],
+    );
+    let mut script = fake.ready.lock().expect("ready");
+    if unready == usize::MAX {
+        script.then = not_ready();
+    } else {
+        script.first = std::iter::repeat_n(not_ready(), unready).collect();
+    }
+    drop(script);
+    fake
+}
+
+const READ_TARGETS: [&str; 3] = [
+    INSTANCE,
+    SNAPSHOTS,
+    "/1.0/instances/copy-1/snapshots/base?project=throwaway",
+];
+
+fn with(order: &Value, extra: &Value) -> Value {
+    let mut order = order.clone();
+    for (key, value) in extra.as_object().expect("an object") {
+        order[key] = value.clone();
+    }
+    order
+}
+
+fn read_value(order: &Value) -> Value {
+    serde_json::to_value(instance_read(order).expect("a read")).expect("JSON")
+}
+
+#[test]
+fn without_ready_or_socket_root_the_requests_and_the_answer_are_as_before() {
+    let expected = json!({
+        "state": "present",
+        "status": "Running",
+        "config": {"volatile.uuid": "0b8f"},
+        "snapshots": [{"name": "base", "created_at": "2026-11-28T10:00:00Z"}],
+    });
+    for extra in [json!({}), json!({"ready": false})] {
+        // The fake is never ready, so only a read that sends no ready request succeeds.
+        let fake = ready_fake(usize::MAX);
+        assert_eq!(
+            read_value(&with(&fake.order(), &extra)),
+            expected,
+            "{extra}"
+        );
+        assert_eq!(fake.targets(), READ_TARGETS, "no ready request: {extra}");
+    }
+}
+
+#[test]
+fn ready_asks_again_every_500_ms_until_incus_is_ready_then_reads() {
+    let fake = ready_fake(2);
+    let plain = read_value(&fake.order());
+    let fake = ready_fake(2);
+    let started = std::time::Instant::now();
+    let read = read_value(&with(&fake.order(), &json!({"ready": true})));
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(1000),
+        "two pauses of 500 ms"
+    );
+    assert_eq!(read, plain, "the answer is the plain read's");
+    let mut expected = vec![READY, READY, READY];
+    expected.extend(READ_TARGETS);
+    assert_eq!(fake.targets(), expected);
+}
+
+#[test]
+fn ready_reads_an_instance_incus_does_not_hold_as_absent() {
+    let fake = Fake::new(BTreeMap::new());
+    assert_eq!(
+        read_value(&with(&fake.order(), &json!({"ready": true}))),
+        json!({"state": "absent"})
+    );
+    assert_eq!(fake.targets(), [READY, INSTANCE]);
+}
+
+#[test]
+fn ready_retries_a_socket_that_is_not_there_yet() {
+    let fake = ready_fake(0);
+    // The socket appears only after a second, as when the inner Incus starts: a renamed socket keeps its listener.
+    let later = format!("{}.later", fake.socket);
+    std::fs::rename(&fake.socket, &later).expect("the socket moved away");
+    let (from, to) = (later, fake.socket.clone());
+    let back = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        std::fs::rename(from, to).expect("the socket back");
+    });
+    assert_eq!(
+        instance_read(&fake.order())
+            .expect_err("no socket yet")
+            .code,
+        "incus.api_failed",
+        "without ready a missing socket fails"
+    );
+    let read = read_value(&with(&fake.order(), &json!({"ready": true})));
+    back.join().expect("the rename");
+    assert_eq!(read["status"], json!("Running"));
+    let mut expected = vec![READY];
+    expected.extend(READ_TARGETS);
+    assert_eq!(
+        fake.targets(),
+        expected,
+        "nothing reached the fake before its socket was there"
+    );
+}
+
+#[test]
+fn ready_fails_operation_timeout_when_incus_is_still_not_ready_at_the_deadline() {
+    let fake = ready_fake(usize::MAX);
+    let started = std::time::Instant::now();
+    let failure = instance_read(&with(
+        &fake.order(),
+        &json!({"ready": true, "timeout_seconds": 1}),
+    ))
+    .expect_err("never ready");
+    assert_eq!(failure.code, "incus.operation_timeout");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "bounded by timeout_seconds"
+    );
+    let targets = fake.targets();
+    assert!(
+        (2..=3).contains(&targets.len()) && targets.iter().all(|target| target == READY),
+        "one request every 500 ms, no read: {targets:?}"
+    );
+}
+
+#[test]
+fn ready_takes_only_a_boolean() {
+    let fake = ready_fake(0);
+    for ready in [json!("yes"), json!(1), json!(null)] {
+        assert_eq!(
+            instance_read(&with(&fake.order(), &json!({"ready": ready})))
+                .expect_err("refused")
+                .code,
+            "incus.input_invalid",
+            "{ready}"
+        );
+    }
+    assert!(fake.targets().is_empty(), "a refused input sends nothing");
+}
+
+/// Moves the fake's socket to `<root>/var/lib/incus/unix.socket`, Incus's own layout inside an instance's root.
+fn into_root(fake: &Fake) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("a root");
+    std::fs::create_dir_all(root.path().join("var/lib/incus")).expect("the folders");
+    std::fs::rename(&fake.socket, root.path().join("var/lib/incus/unix.socket"))
+        .expect("the socket moved");
+    root
+}
+
+fn in_root(fake: &Fake, root: &std::path::Path) -> Value {
+    with(
+        &fake.order(),
+        &json!({"socket_root": root.display().to_string(), "socket": "/var/lib/incus/unix.socket"}),
+    )
+}
+
+#[test]
+fn socket_root_resolves_the_socket_inside_the_root_and_reads_as_before() {
+    let fake = ready_fake(0);
+    let plain = read_value(&fake.order());
+    let root = into_root(&fake);
+    assert_eq!(read_value(&in_root(&fake, root.path())), plain);
+    let both = with(&in_root(&fake, root.path()), &json!({"ready": true}));
+    assert_eq!(read_value(&both), plain);
+    let mut expected: Vec<&str> = READ_TARGETS.to_vec();
+    expected.extend(READ_TARGETS);
+    expected.push(READY);
+    expected.extend(READ_TARGETS);
+    assert_eq!(fake.targets(), expected);
+}
+
+#[test]
+fn a_link_in_the_root_that_points_out_of_it_resolves_inside_it() {
+    // The fake sits outside the root, at `<outside>/var/lib/incus/unix.socket`.
+    let fake = ready_fake(0);
+    let outside = into_root(&fake);
+    let outer = outside.path().join("var/lib/incus");
+    let relative = format!(
+        "{}{}",
+        "../".repeat(16),
+        outer.display().to_string().trim_start_matches('/')
+    );
+    for target in [outer.display().to_string(), relative] {
+        let root = tempfile::tempdir().expect("a root");
+        std::fs::create_dir_all(root.path().join("var/lib")).expect("the folders");
+        std::os::unix::fs::symlink(&target, root.path().join("var/lib/incus")).expect("the link");
+        // A plain Node path follows the link out of the root and reaches the fake.
+        let plain = with(
+            &fake.order(),
+            &json!({"socket": root.path().join("var/lib/incus/unix.socket").display().to_string()}),
+        );
+        assert_eq!(read_value(&plain)["status"], json!("Running"), "{target}");
+        let before = fake.targets().len();
+        assert_eq!(
+            instance_read(&in_root(&fake, root.path()))
+                .expect_err("refused")
+                .code,
+            "incus.api_failed",
+            "{target}"
+        );
+        assert_eq!(
+            instance_read(&with(
+                &in_root(&fake, root.path()),
+                &json!({"ready": true, "timeout_seconds": 1})
+            ))
+            .expect_err("refused")
+            .code,
+            "incus.operation_timeout",
+            "{target}"
+        );
+        assert_eq!(
+            fake.targets().len(),
+            before,
+            "nothing reached the socket outside the root: {target}"
+        );
+    }
+}
+
+#[test]
+fn an_absolute_link_in_the_root_is_taken_from_the_root() {
+    let fake = ready_fake(0);
+    let root = into_root(&fake);
+    std::fs::rename(root.path().join("var/lib/incus"), root.path().join("real"))
+        .expect("the folder moved");
+    std::os::unix::fs::symlink("/real", root.path().join("var/lib/incus")).expect("the link");
+    assert_eq!(
+        read_value(&in_root(&fake, root.path()))["status"],
+        json!("Running")
+    );
+}
+
+#[test]
+fn socket_root_refuses_a_proc_magic_link() {
+    // `/proc/self/root` is a magic link to the Node's own root: through it the socket would leave any root.
+    let fake = ready_fake(0);
+    let magic = format!("/self/root{}", fake.socket);
+    let plain = with(&fake.order(), &json!({"socket": format!("/proc{magic}")}));
+    assert_eq!(
+        read_value(&plain)["status"],
+        json!("Running"),
+        "a plain path follows the magic link"
+    );
+    let before = fake.targets().len();
+    let order = with(
+        &fake.order(),
+        &json!({"socket_root": "/proc", "socket": magic}),
+    );
+    assert_eq!(
+        instance_read(&order).expect_err("refused").code,
+        "incus.api_failed"
+    );
+    assert_eq!(fake.targets().len(), before, "nothing reached the socket");
+}
+
+#[test]
+fn socket_root_refuses_a_path_that_is_not_plain_or_not_a_folder() {
+    let fake = ready_fake(0);
+    let scratch = tempfile::tempdir().expect("a scratch folder");
+    let file = scratch.path().join("file");
+    std::fs::write(&file, "").expect("a file");
+    let invalid = [
+        json!({"socket_root": "relative/root"}),
+        json!({"socket_root": ""}),
+        json!({"socket_root": "/a/../b"}),
+        json!({"socket_root": "/a/.."}),
+        json!({"socket_root": "/a\u{0}b"}),
+        json!({"socket_root": 7}),
+        json!({"socket_root": null}),
+        json!({"socket_root": ["/a"]}),
+        json!({"socket_root": {"path": "/a"}}),
+        json!({"socket_root": true}),
+        json!({"socket_root": "/a", "socket": null}),
+        json!({"socket_root": "/a", "socket": 7}),
+        json!({"socket_root": "/a", "socket": "/var/lib/./incus/unix.socket"}),
+        json!({"socket_root": "/a", "socket": "relative.socket"}),
+        json!({"socket_root": "/a", "socket": "/x\u{0}"}),
+    ];
+    for case in invalid {
+        assert_eq!(
+            instance_read(&with(&fake.order(), &case))
+                .expect_err("refused")
+                .code,
+            "incus.input_invalid",
+            "{case}"
+        );
+    }
+    for root in [scratch.path().join("missing"), file] {
+        let case = json!({"socket_root": root.display().to_string(), "ready": true});
+        assert_eq!(
+            instance_read(&with(&fake.order(), &case))
+                .expect_err("refused")
+                .code,
+            "incus.api_failed",
+            "{case}"
+        );
+    }
+    assert!(fake.targets().is_empty(), "a refused input sends nothing");
+}
+
+#[test]
+fn ready_takes_only_http_200_and_never_parses_the_body() {
+    // A 202 with a sync envelope is not ready; it is asked again.
+    let fake = ready_fake(0);
+    fake.ready.lock().expect("ready").first =
+        [reply(202, &sync(&Value::Null).1.to_string())].into();
+    let plain = read_value(&ready_fake(0).order());
+    assert_eq!(
+        read_value(&with(&fake.order(), &json!({"ready": true}))),
+        plain
+    );
+    let mut expected = vec![READY, READY];
+    expected.extend(READ_TARGETS);
+    assert_eq!(fake.targets(), expected);
+    // A 202 for good is never ready.
+    let fake = ready_fake(0);
+    fake.ready.lock().expect("ready").then = reply(202, &sync(&Value::Null).1.to_string());
+    let failure = instance_read(&with(
+        &fake.order(),
+        &json!({"ready": true, "timeout_seconds": 1}),
+    ))
+    .expect_err("never 200");
+    assert_eq!(failure.code, "incus.operation_timeout");
+    assert!(fake.targets().iter().all(|target| target == READY));
+    // A 200 with an empty body, no envelope at all, is ready.
+    let fake = ready_fake(0);
+    fake.ready.lock().expect("ready").then = "HTTP/1.0 200 OK\r\n\r\n".to_owned();
+    assert_eq!(
+        read_value(&with(&fake.order(), &json!({"ready": true}))),
+        plain
+    );
+    let mut expected = vec![READY];
+    expected.extend(READ_TARGETS);
+    assert_eq!(fake.targets(), expected);
+}
+
+#[test]
+fn socket_root_takes_any_absolute_spelling_of_a_folder() {
+    let fake = ready_fake(0);
+    let plain = read_value(&fake.order());
+    let root = into_root(&fake);
+    let path = root.path().display().to_string();
+    let doubled = path.replace('/', "//");
+    for spelling in [
+        format!("{path}/"),
+        format!("{path}//"),
+        format!("{path}/."),
+        format!("{path}/./"),
+        doubled,
+        format!("/./{}", &path[1..]),
+    ] {
+        let order = with(
+            &fake.order(),
+            &json!({"socket_root": spelling, "socket": "/var/lib/incus/unix.socket"}),
+        );
+        assert_eq!(read_value(&order), plain, "{spelling}");
+    }
+    // `/` is a root too: the socket is then the Node path, without magic links.
+    let socket = format!("{path}/var/lib/incus/unix.socket");
+    assert_eq!(
+        read_value(&with(
+            &fake.order(),
+            &json!({"socket_root": "/", "socket": socket})
+        )),
+        plain
+    );
+}
+
+#[test]
+fn socket_root_without_socket_takes_the_default_socket_inside_the_root() {
+    let fake = ready_fake(0);
+    let plain = read_value(&fake.order());
+    let root = into_root(&fake);
+    let mut order = with(
+        &fake.order(),
+        &json!({"socket_root": root.path().display().to_string(), "ready": true}),
+    );
+    order.as_object_mut().expect("an object").remove("socket");
+    assert_eq!(read_value(&order), plain);
+    let mut expected: Vec<&str> = READ_TARGETS.to_vec();
+    expected.push(READY);
+    expected.extend(READ_TARGETS);
+    assert_eq!(fake.targets(), expected);
+}
+
+#[test]
+fn a_null_socket_without_socket_root_is_still_the_default_socket() {
+    // Main took `"socket": null` as the default socket; only a root makes it a refusal.
+    // Nothing connects: the order passes its socket check and stops at a budget of 0.
+    let order =
+        json!({"socket": null, "project": "throwaway", "name": "copy-1", "timeout_seconds": 0});
+    let failure = instance_read(&order).expect_err("the budget refuses");
+    assert_eq!(
+        (failure.code, failure.detail.as_str()),
+        ("incus.input_invalid", "timeout_seconds")
+    );
 }
