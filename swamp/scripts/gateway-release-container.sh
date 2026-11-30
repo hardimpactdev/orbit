@@ -294,9 +294,10 @@ run_on() {
   if [[ $target == host ]]; then "$@"; else enter "$target" "$@"; fi
 }
 remember_background() {
-  local machine=$1
-  # Save only units that were running. A schedule:work unit is a release from before the scheduler timer: it stops with
-  # the other units and the timer, which every switch adds, takes its place.
+  local machine=$1 user=''
+  if [[ $machine == host ]]; then user=orbit; fi
+  # Save only units that were running. A unit that runs schedule:work, found by its command (on the host, the Gateway
+  # user's), is a release from before the scheduler timer: it stops, and the timer, which every switch adds, takes its place.
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
   run_on "$machine" bash -euc '
@@ -305,10 +306,9 @@ remember_background() {
     done
     for unit in $(systemctl list-units --state=active --type=service --plain --no-legend | awk "{print \$1}"); do
       cmd=$(systemctl show -p ExecStart --value "$unit")
-      wd=$(systemctl show -p WorkingDirectory --value "$unit")
-      [[ $wd == /home/orbit/orbit/apps/gateway* ]] || continue
-      if [[ $cmd == *"artisan schedule:work"* ]]; then echo "$unit"; fi
-    done'
+      [[ $cmd == *schedule:work* ]] || continue
+      if [[ -z $1 || $(systemctl show -p User --value "$unit") == "$1" ]]; then echo "$unit"; fi
+    done' remember "$user"
 }
 unit_wanted() {
   local definition=/var/lib/orbit/gateway-processes/$1.json
@@ -371,13 +371,19 @@ start_horizons() {
     php "$machine" "$checkout/bin/gateway-horizon-ready" "$app" "$group" || return 1
   done <<< "$selected_units"
 }
-# A schedule:work unit of a former release only stops: the scheduler timer starts in its place.
-legacy_scheduler() { [[ $1 =~ ^orbit-(process-[0-9]+-schedule-work|gateway-schedule)\.service$ ]]; }
+# Whether a unit runs schedule:work, by what it executes: the former owner's units recorded at the switch, or a unit of
+# this machine whose command runs it. Such a unit only stops: the scheduler timer runs in its place. A failed query stops the phase.
+runs_schedule_work() {
+  local machine=$1 unit=$2 command
+  if grep -qxF -- "$unit" "$journal/schedule-work-owner" 2>/dev/null; then return 0; fi
+  command=$(run_on "$machine" systemctl show -p ExecStart --value -- "$unit" </dev/null) || fail "cannot read $unit on $machine"
+  [[ $command == *schedule:work* ]]
+}
 start_background() {
   local machine=$1 unit
   while IFS= read -r unit; do
     [[ -n $unit ]] || continue
-    if legacy_scheduler "$unit"; then continue; fi
+    if runs_schedule_work "$machine" "$unit"; then continue; fi
     unit_wanted "$unit" || continue
     # The former engine stops with the other units; only a configured bus, recorded at the switch, starts one here.
     if [[ $unit == "$engine" ]] && [[ ! -f $journal/engine ]]; then continue; fi
@@ -428,19 +434,28 @@ stop_scheduler_run() {
 # The former scheduler stops by what runs, not by unit names: every service that executes schedule:work, whatever its
 # PHP, flags, path or working directory, is disabled and stopped, confirmed, and no schedule:work process may remain.
 # A release from before the timer runs one; a later one has none. A failed query stops the phase.
-stop_schedule_work() {
-  local machine=$1 units rc=0
+# On the host only the Gateway user's units and processes count: other projects there run their own schedulers.
+schedule_work_units() {
+  local machine=$1 user=''
+  if [[ $machine == host ]]; then user=orbit; fi
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
-  units=$(run_on "$machine" bash -euo pipefail -c '
+  run_on "$machine" bash -euo pipefail -c '
     { systemctl list-unit-files --type=service --plain --no-legend; systemctl list-units --all --type=service --plain --no-legend; } |
       awk "{print \$1}" | grep -v "@\.service$" | sort -u | while IFS= read -r unit; do
         command=$(systemctl show -p ExecStart --value -- "$unit")
-        case $command in *schedule:work*) echo "$unit" ;; esac
-      done' </dev/null) || fail "cannot list the units on $machine; schedule:work may still run"
+        case $command in *schedule:work*) ;; *) continue ;; esac
+        if [ -z "$1" ] || [ "$(systemctl show -p User --value -- "$unit")" = "$1" ]; then echo "$unit"; fi
+      done' schedule-work "$user" </dev/null
+}
+stop_schedule_work() {
+  local machine=$1 units rc=0
+  local -a owner=()
+  units=$(schedule_work_units "$machine") || fail "cannot list the units on $machine; schedule:work may still run"
   printf '%s\n' "$units" > "$journal/schedule-work"
   stop_background "$machine" "$journal/schedule-work"
-  run_on "$machine" pgrep -f -- '(^|[/ ])artisan( [^ ]+)* schedule:work( |$)' </dev/null >/dev/null || rc=$?
+  if [[ $machine == host ]]; then owner=(-u orbit); fi
+  run_on "$machine" pgrep "${owner[@]}" -f -- '(^|[/ ])artisan( [^ ]+)* schedule:work( |$)' </dev/null >/dev/null || rc=$?
   case $rc in
     1) ;;
     0) fail "a schedule:work process still runs on $machine" ;;
@@ -506,7 +521,7 @@ hand_back_scheduler() {
   # Only a running former live container is an owner; the host's scheduler units are gone once a release moved it.
   if [[ $prev != host ]] && [[ $running == true ]]; then
     while IFS= read -r unit; do
-      [[ $unit == "${scheduler[0]}" ]] || legacy_scheduler "$unit" || continue
+      [[ $unit == "${scheduler[0]}" ]] || grep -qxF -- "$unit" "$journal/schedule-work-owner" 2>/dev/null || continue
       run_on "$prev" systemctl cat -- "$unit" </dev/null >/dev/null 2>&1 || continue
       if run_on "$prev" systemctl enable --now -- "$unit" </dev/null >&2 &&
           run_on "$prev" systemctl is-active --quiet -- "$unit" </dev/null; then back=true; fi
@@ -602,7 +617,7 @@ response_gate() {
 #   4. drain HTTP and Horizon (quiesce) 8. rebuild preparation from the new live
 finish_forward() {
   local mode=${1:-retire} prev previous_sha='' exists='{}' unit service_failed=false running=false http_pid drain_failed=0 enabled
-  local verified=false known current each old='' kept='' journal_old='' journal_earlier='' record takeover unquiet stopped_minute started_minute
+  local verified=false known current each old='' kept='' journal_old='' journal_earlier='' record takeover unquiet
   local -a parked_releases=()
   [[ $(field '.live') == "$sha" ]] || fail 'candidate no longer serves'
   if [[ ! -f $journal/operation ]]; then return; fi
@@ -650,17 +665,14 @@ finish_forward() {
     if [[ $each == "$previous_sha" ]] && [[ $running == false ]] && [[ ! -f $journal/quiet ]]; then continue; fi
     if [[ " $known " == *" $each "* ]]; then old=$each; break; fi
   done
-  stopped_minute=''
+  # The former owner stops first. A schedule:work claims no minute, so its stop, by what runs, carries correctness; the
+  # timers and their runs claim each minute in shared state, so their overlap cannot run a minute twice.
   if [[ $prev == host ]] || [[ $running == true ]]; then
-    /usr/local/libexec/orbit-gateway-release-phase scheduler-window "$sha" "$operation"
-    # The former scheduler runs no minute after this one.
-    stopped_minute=$(( $(date +%s) / 60 ))
     stop_background "$prev"
-    if [[ $prev != host ]]; then stop_schedule_work "$prev"; fi
-    # The wait for a former run can end on a tick: the candidate's timer starts clear of one, so it first ticks next minute.
-    /usr/local/libexec/orbit-gateway-release-phase scheduler-window "$sha" "$operation"
-    started_minute=$(( $(date +%s) / 60 ))
+    stop_schedule_work "$prev"
   fi
+  # No schedule:work runs or is enabled where the timer starts.
+  stop_schedule_work "$candidate"
   # The first release with the engine in live takes the consumer an earlier release left on the host.
   if [[ -f $journal/host-background ]]; then stop_background host "$journal/host-background"; fi
   # Preserve desired services across an unhealthy release so a corrective deploy can start them.
@@ -675,11 +687,11 @@ finish_forward() {
       hand_back_scheduler
     fi
   fi
-  # A handover that crossed a minute runs that minute once in the candidate: the former stopped in an earlier minute, and
-  # the candidate's timer started after this minute's tick. A tick that comes while this run is active starts none.
-  if [[ -n $stopped_minute ]] && (( started_minute > stopped_minute )); then
-    run_on "$candidate" systemctl start --no-block -- "${scheduler[1]}" </dev/null >&2 || service_failed=true
-  fi
+  # Always run the current minute in the new live once: its claim skips the run when either side ran the minute already.
+  # The guard keeps this start out of a minute's last 2 s, where the claim would skip it and the minute would be lost.
+  /usr/local/libexec/orbit-gateway-release-phase scheduler-window "$sha" "$operation"
+  run_on "$candidate" systemctl start --no-block -- "${scheduler[1]}" </dev/null >&2 ||
+    fail "the scheduler's run did not start in $candidate; the handover stays open: fix the cause and run --recover"
   if [[ -f $journal/engine ]]; then
     if ! engine_serves "$candidate" "$sha" yes; then hand_back_engine; fi
   fi
@@ -958,11 +970,20 @@ case "$action" in
       # is refused here, while it is still private and the serving release is untouched. The engine then moves with the
       # other exclusive background units; only a host consumer an earlier release left needs its own stop.
       rm -f -- "$journal/engine" "$journal/host-background" "$journal/quiet" "$journal/scheduler-takeover"
-      # A former live without the scheduler timer runs schedule:work: this handover takes the scheduler over from it.
+      # The former owner's schedule:work units, by what they run: they only stop, and only they go back in a hand-back.
+      schedule_work_units "$prev" > "$journal/schedule-work-owner" || fail "cannot list the units on $prev"
+      # The takeover from schedule:work deletes the releases from before the timer: only a timer confirmed absent and a
+      # schedule:work owner found make one. Any other timer state is a fault to repair; the switch changes nothing.
       if [[ $prev != host ]]; then
         timer_state=$(enter "$prev" systemctl show -p LoadState --value -- "${scheduler[0]}" </dev/null) ||
           fail "cannot read the scheduler timer of $prev"
-        if [[ $timer_state != loaded ]]; then touch "$journal/scheduler-takeover"; fi
+        case $timer_state in
+          loaded) ;;
+          not-found)
+            [[ -s $journal/schedule-work-owner ]] || fail "$prev has neither the scheduler timer nor a schedule:work unit"
+            touch "$journal/scheduler-takeover" ;;
+          *) fail "the scheduler timer of $prev is $timer_state; repair it before a release" ;;
+        esac
       fi
       bus=$(bus_state "$candidate") || fail 'cannot read whether the Gateway runs the machine bus'
       if [[ $bus == yes ]]; then

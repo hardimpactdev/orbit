@@ -87,6 +87,13 @@ def stub(name, args):
             print('{"generations":[]}' if "gateway:release:cleanup" in command else (state / "receipt").read_text())
         else:
             return subprocess.call(command)
+    elif name == "pgrep":
+        # The host's processes: a schedule:work the Gateway user still runs, or none.
+        if not any("schedule:work" in arg for arg in args):
+            return 1
+        if (state / f"broken-pgrep-{machine}").exists():
+            return 2
+        return 0 if (state / f"{machine}-schedule-work-process").exists() else 1
     elif name == "sync":
         event(f"sync quiet={(root / 'var/gateway-release-switch/quiet').exists()}")
     elif name == "orbit-gateway-environment":
@@ -136,14 +143,19 @@ def stub(name, args):
                 if name.endswith(".service"):
                     print(f"{name} loaded inactive dead")
         elif action == "list-units" and "--state=active" in args:
-            # The services a release from before the scheduler timer runs: only schedule:work units matter here.
+            # The running services that execute schedule:work: only those matter here.
             prefix = f"{machine}-"
-            for service in sorted(state.glob(f"{prefix}*schedule-work.service")):
-                print(f"{service.name.removeprefix(prefix)} loaded active running")
+            for service in sorted(state.glob(f"{prefix}*.service")):
+                command = state / f"{service.name}.execstart"
+                if "schedule-work" in service.name or (command.exists() and "schedule:work" in command.read_text()):
+                    print(f"{service.name.removeprefix(prefix)} loaded active running")
         elif action == "show" and "ExecStart" in args:
             command = state / f"{machine}-{unit}.execstart"
             print(command.read_text() if command.exists() else
                   "{ path=/usr/bin/php8.5 ; argv[]=/usr/bin/php8.5 artisan schedule:work ; }" if "schedule-work" in unit else "")
+        elif action == "show" and "User" in args:
+            user = state / f"{machine}-{unit}.user"
+            print(user.read_text().strip() if user.exists() else "orbit")
         elif action == "show" and "WorkingDirectory" in args:
             print(root / "home/orbit/apps/gateway")
         elif action == "list-units" and "--state=active,activating,deactivating" in args:
@@ -184,7 +196,12 @@ def stub(name, args):
         elif action == "cat":
             return 0 if active.exists() or (state / f"{machine}-{unit}.unit").exists() else 1
         elif action == "show" and "LoadState" in args:
-            print("loaded" if active.exists() or (state / f"{machine}-{unit}.unit").exists() else "not-found")
+            # A unit file systemd cannot use reports its own state: masked, bad-setting.
+            if (state / f"broken-loadstate-{machine}").exists():
+                return 1
+            override = state / f"{machine}-{unit}.loadstate"
+            print(override.read_text().strip() if override.exists() else
+                  "loaded" if active.exists() or (state / f"{machine}-{unit}.unit").exists() else "not-found")
         elif action == "show" and "NRestarts" in args:
             print("3" if (state / f"crashloop-{machine}").exists() else "0")
         elif action == "show" and "MainPID" in args:
@@ -419,7 +436,7 @@ class GatewayReleaseFixture(unittest.TestCase):
         self.env.pop("ORBIT_GATEWAY_RELEASE_LOCK_HELD", None)
         self.env.pop("ORBIT_RELEASE_BASE", None)
 
-        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install", "sync"):
+        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install", "sync", "pgrep"):
             self.make_stub(self.stubs / name)
         for name in ("orbit-gateway-site", "orbit-gateway-unit", "orbit-gateway-environment"):
             self.make_stub(self.libexec / name)

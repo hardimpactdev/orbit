@@ -1,0 +1,16 @@
+#!/bin/sh
+# Claims the current UTC minute for one schedule:run of the Gateway. Every release container mounts the same state, so
+# a minute runs once whoever starts the run: either container's timer, a catch-up, a replayed retire or --recover.
+# Exit 0 runs the minute. Exit 1 makes systemd skip the run (ExecCondition): the minute is claimed already, or it ends
+# within 2 s, too late for schedule:run to start in it. Any error exits 255, which fails the run instead of skipping it.
+set -u
+state=${ORBIT_HOME:-/home/orbit/.orbit}/gateway-scheduler.minute
+command exec 9>>"$state" || exit 255
+flock 9 || exit 255
+now=$(date -u +%Y%m%d%H%M%S) || exit 255
+minute=${now%??}
+case $now in *5[89]) exit 1 ;; esac
+last=$(cat "$state") || exit 255
+case $last in '' | *[!0-9]*) last=0 ;; esac
+if [ "$last" -ge "$minute" ]; then exit 1; fi
+printf '%s\n' "$minute" >"$state" || exit 255

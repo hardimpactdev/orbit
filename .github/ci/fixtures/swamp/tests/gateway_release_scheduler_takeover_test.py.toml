@@ -1,6 +1,8 @@
 file = "swamp/tests/gateway_release_scheduler_takeover_test.py"
-cost = 121
+cost = 127
 inputs = [
+  "swamp/tests/gateway_release_scheduler_test.py",
+  "swamp/ansible/files/gateway-web/orbit-gateway-scheduler-claim",
   "bin/gateway-container-move",
   "bin/gateway-horizon-ready",
   "bin/gateway-container-rollback",
@@ -15,26 +17,31 @@ inputs = [
   "swamp/scripts/gateway-release-switch.sh",
   "swamp/workflows/workflow-production-release-activate.yaml",
   "swamp/tests/gateway_release_recovery_test.py",
-  "swamp/tests/gateway_release_scheduler_test.py",
   "swamp/ansible/files/gateway-web/orbit-gateway-scheduler.service",
   "swamp/ansible/files/gateway-web/orbit-gateway-scheduler.timer",
 ]
 cases = [
   "test_the_first_release_with_the_timer_takes_over_from_schedule_work",
   "test_a_schedule_work_unit_restarting_during_discovery_is_found_by_what_it_runs",
-  "test_a_schedule_work_with_an_absolute_artisan_path_from_another_directory_stops_too",
+  "test_a_custom_named_schedule_work_unit_never_starts_in_the_candidate",
+  "test_a_hand_back_with_a_custom_named_schedule_work_restores_what_ran_and_starts_none_in_the_candidate",
   "test_a_failed_unit_listing_or_a_remaining_process_fails_before_the_candidate_timer_starts",
+  "test_a_timer_that_is_masked_or_has_a_bad_setting_writes_no_takeover_and_deletes_nothing",
+  "test_a_former_live_with_neither_timer_nor_schedule_work_writes_no_takeover",
+  "test_the_move_stops_a_restarting_host_worker_and_one_with_an_absolute_path",
   "test_a_candidate_timer_that_does_not_start_hands_the_scheduler_back_to_the_former_live",
-  "test_the_first_release_hands_schedule_work_back_when_the_candidate_timer_does_not_start",
   "test_a_hand_back_without_a_usable_owner_fails_and_says_none_schedules",
   "test_a_hand_back_to_a_former_host_owner_fails_and_says_none_schedules",
 ]
 [case_costs]
-"test_the_first_release_with_the_timer_takes_over_from_schedule_work" = 13
-"test_a_schedule_work_unit_restarting_during_discovery_is_found_by_what_it_runs" = 13
-"test_a_schedule_work_with_an_absolute_artisan_path_from_another_directory_stops_too" = 13
-"test_a_failed_unit_listing_or_a_remaining_process_fails_before_the_candidate_timer_starts" = 30
-"test_a_candidate_timer_that_does_not_start_hands_the_scheduler_back_to_the_former_live" = 13
-"test_the_first_release_hands_schedule_work_back_when_the_candidate_timer_does_not_start" = 13
-"test_a_hand_back_without_a_usable_owner_fails_and_says_none_schedules" = 13
-"test_a_hand_back_to_a_former_host_owner_fails_and_says_none_schedules" = 13
+"test_the_first_release_with_the_timer_takes_over_from_schedule_work" = 9
+"test_a_schedule_work_unit_restarting_during_discovery_is_found_by_what_it_runs" = 9
+"test_a_custom_named_schedule_work_unit_never_starts_in_the_candidate" = 9
+"test_a_hand_back_with_a_custom_named_schedule_work_restores_what_ran_and_starts_none_in_the_candidate" = 9
+"test_a_failed_unit_listing_or_a_remaining_process_fails_before_the_candidate_timer_starts" = 16
+"test_a_timer_that_is_masked_or_has_a_bad_setting_writes_no_takeover_and_deletes_nothing" = 16
+"test_a_former_live_with_neither_timer_nor_schedule_work_writes_no_takeover" = 9
+"test_the_move_stops_a_restarting_host_worker_and_one_with_an_absolute_path" = 16
+"test_a_candidate_timer_that_does_not_start_hands_the_scheduler_back_to_the_former_live" = 16
+"test_a_hand_back_without_a_usable_owner_fails_and_says_none_schedules" = 9
+"test_a_hand_back_to_a_former_host_owner_fails_and_says_none_schedules" = 9

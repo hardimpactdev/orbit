@@ -1,0 +1,20 @@
+file = "swamp/tests/gateway_scheduler_claim_test.py"
+cost = 6
+inputs = [
+  "swamp/ansible/files/gateway-web/orbit-gateway-scheduler-claim",
+]
+cases = [
+  "test_a_minute_runs_once_whoever_starts_its_run",
+  "test_a_minute_nobody_ran_runs_on_the_catch_up",
+  "test_the_last_two_seconds_of_a_minute_claim_nothing",
+  "test_an_earlier_minute_never_runs_after_a_later_one",
+  "test_an_unreadable_claim_fails_the_run_instead_of_skipping_it",
+  "test_racing_runs_of_one_minute_run_once",
+]
+[case_costs]
+"test_a_minute_runs_once_whoever_starts_its_run" = 1
+"test_a_minute_nobody_ran_runs_on_the_catch_up" = 1
+"test_the_last_two_seconds_of_a_minute_claim_nothing" = 1
+"test_an_earlier_minute_never_runs_after_a_later_one" = 1
+"test_an_unreadable_claim_fails_the_run_instead_of_skipping_it" = 1
+"test_racing_runs_of_one_minute_run_once" = 1

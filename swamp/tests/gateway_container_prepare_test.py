@@ -337,8 +337,12 @@ class BootstrapTest(unittest.TestCase):
         for line in ("User=orbit\n", "WorkingDirectory=/home/orbit/orbit/apps/gateway\n", "Environment=ORBIT_HOME=/home/orbit/.orbit\n"):
             self.assertIn(line, service)
             self.assertIn(line, engine)
-        # Every run runs: only live has the timer enabled, and no release kept as old predates the timer.
-        self.assertNotIn("ExecCondition", service)
+        # Before PHP starts, the run claims its minute in the state every release container shares: a run whose minute
+        # ran already is skipped, so it never starts schedule:run (gateway_scheduler_claim_test.py runs the claim).
+        claim = "/home/orbit/orbit/swamp/ansible/files/gateway-web/orbit-gateway-scheduler-claim"
+        self.assertIn(f"ExecCondition={claim}\n", service)
+        self.assertLess(service.index("ExecCondition="), service.index("ExecStart="))
+        self.assertTrue(os.access(ROOT / claim.removeprefix("/home/orbit/orbit/"), os.X_OK))
 
     def test_each_preparation_gets_the_engine_unit_installed_but_never_enabled(self):
         unit = (ROOT / "swamp/ansible/files/gateway-web/orbit-gateway-engine.service").read_text()
