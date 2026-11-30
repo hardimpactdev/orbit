@@ -48,7 +48,8 @@ final class ProofShardVerdicts
                 $parsed = ProofVerdictLines::parse($line);
                 // A copy's batch reports the reset of its inner fleet on a line of its own (ProofVerdictLines::batches): not a verdict. A line
                 // that also carries a verdict is a verdict.
-                if ($parsed === [] && ProofVerdictLines::batches($line) !== []) {
+                // So does the executor line of its setup (ProofVerdictLines::executor).
+                if ($parsed === [] && (ProofVerdictLines::batches($line) !== [] || ProofVerdictLines::isAgent($line))) {
                     continue;
                 }
                 if (count($parsed) !== 1) {

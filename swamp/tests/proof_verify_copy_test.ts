@@ -144,6 +144,12 @@ Deno.test("each batch's runner step takes what the batch's own deadline leaves i
         [...prefix, "python3", "/srv/workspace/swamp/proof/runner/runner.py", "plan", "--budgets", "--file", "/srv/workspace/" + String(copyIntent.file)]);
     assertEquals(cel(step(child, "batch").task.inputs!.timeoutSec, { inputs: { ...childInputs(prefix, true, reset), runner_seconds: 1920n } }), 1920n);
     assert(child.inputs.required.includes("runner_seconds"));
+    // The lookup shares the build's SSH lock, so it starts only once a long build has ended.
+    const ran = runWorkflow("workflow-proof-fleet-verify.yaml", "proof.verify", copyIntent, {
+        "Read the runner plan": { outputs: { stdout: plan } }, "Build the agent under test": { duration: 1500 }, plan: { outputs: { stdout: plan } },
+    }, () => ({}));
+    assertEquals(ran.budgets.status, "succeeded");
+    assert(ran.budgets.start >= ran["Build the agent under test"].end, JSON.stringify([ran.budgets, ran["Build the agent under test"]]));
 });
 
 Deno.test("only a runner that refuses --budgets as an unknown option keeps 3600 s, on both dispatches", () => {

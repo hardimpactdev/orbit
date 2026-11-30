@@ -180,7 +180,10 @@ jobs:
       methodName: execute
       inputs:
         run: |
-          printf '%s\n%s\n' "$LINES" "$RESET"
+          printf '%s\n%s\n%s\n' "$LINES" "$RESET" "$AGENT"
         env:
+          # The agent delivery that the batch's setup installed and verified on the nested Nodes: its commit and digest name the executor the
+          # cases ran. A setup that printed none gives `agent: null`, which the Gateway refuses as an unknown executor.
+          AGENT: '${{ [steps.?setup.?outputs.?stdout.orValue("").split("\n").filter(l, l.startsWith("{") && l.contains("\"agent\""))].map(a, size(a) > 0 ? a.join("\n") : "{\"batch\": \"" + inputs.batch + "\", \"agent\": null}")[0] }}'
           RESET: '${{ steps.?reset.?outputs.?result.?stdout.orValue("").split("\n").filter(l, l.startsWith("{") && l.contains("\"reset_seconds\"")).map(l, "{\"batch\": \"" + inputs.batch + "\", \"reset\": " + l + "}").join("\n") }}'
           LINES: '${{ [steps.?batch.?outputs.?stdout.orValue("").split("\n").map(l, l.trim()).filter(l, l.contains("\"verdict\""))].map(got, (got.join("\n") + inputs.cases.filter(c, !got.exists(l, l.contains("\"id\": \"" + c + "\""))).map(c, "\n{\"id\": \"" + c + "\", \"verdict\": \"" + (size(got) == 0 && inputs.runner_seconds > 0 ? "unrun" : "failed") + "\", \"cause\": \"infrastructure\", \"secs\": 0, \"failed\": [\"" + (size(got) == 0 && inputs.runner_seconds == 0 ? "proof.batch_budget_unread: the runner has --budgets but its budget for batch " + inputs.batch + " was not read, so the batch did not start" : size(got) == 0 ? (steps.?reset.?status.orValue("") == "failed" ? "run stopped: the fleet reset failed" + [steps.?reset.?outputs.?result.?stdout.orValue("").split("\n").filter(l, l.startsWith("reason="))].map(r, size(r) > 0 ? ": " + r[0].split("reason=", 2)[1] : "")[0] : "run stopped: the batch setup did not succeed") : "the case printed no verdict") + "\"]}").join("")).trim())[0] }}'
