@@ -6,6 +6,10 @@
 batches:
   fresh-fleet:
     summary: The healthy nested fleet from the ready copies. Only Orbit's own rules and the proof-network allowance exist.
+  real-copy-shapes:
+    summary: >-
+      As fresh-fleet. The cases whose clones take the shapes of real copies (a foreign-owned `.git`, Vite+ hooks, the legacy
+      task-VM deny rule, an owned database), apart from fresh-fleet so each run keeps within its budget.
   fleet-deferred:
     summary: Declared cases whose step is not built yet (instance:fleet's clone_fleet). No run selects them until the step is built.
   dual-stack:

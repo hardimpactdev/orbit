@@ -40,8 +40,7 @@ cases:
       'orbit:instance-<id>-x'`, which `ufw.rule.list` answers as unaddressable (Instance 2243's legacy task-VM rule, Op 38634, which
       refused at `ruleplan` after its container was gone). The engine refuses at `ruleplan` before `stop`: only the read and the lists
       reach the Node, nothing is journaled, and the container stays present and running with its volume, ACL, rules and files; the live
-      sibling is unaffected. With the rule gone, the same destroy removes the clone. A second clone carries the rule old copies keep,
-      `ufw route deny … from 10.44.0.128/25 … comment 'orbit:instance-<id>-t3-task-vms'` beside its T3 rule, and refuses the same way.
+      sibling is unaffected. With the rule gone, the same destroy removes the clone.
     exclusive: true
     fails_on_base: true
     timeout: 600
@@ -51,15 +50,12 @@ cases:
       - clone_create: {name: sibling, via: engine}
       - clone_create: {name: ruled, via: engine}
       - clone_destroy: {name: ruled, via: engine, sibling: sibling, fault: unaddressable-rule}
-      # The shape old copies carry: T3's route rule as a deny from the task-VM network, `comment 'orbit:instance-<id>-t3-task-vms'`.
-      - clone_create: {name: legacy, via: engine}
-      - clone_destroy: {name: legacy, via: engine, sibling: sibling, fault: legacy-rule}
     expect:
       - clone_cleanup: {}
   - id: route-owning-clone
     batch: fresh-fleet
     covers: ["path:admitted", "path:route-withdrawal", "path:succeeded"]
-    summary: Destroy a clone that owns a private development Route and no Processes on one engine (its repository with Vite+ hooks),  withdrawing its DNS answers and site before the signed removal in one Operation with no retry (Op 35060 failed its first withdrawal read-back), beside the same destroy on Swamp of a clone whose `.git` orbit owns; a sibling Route on the same Node answers throughout, and the VPN Node answers every other name (.orbit, .nested-prod, .nested-dev, other Routes) alike before and after.
+    summary: Destroy a clone that owns a private development Route and no Processes on one engine, withdrawing its DNS answers and site before the signed removal in one Operation with no retry (Op 35060 failed its first withdrawal read-back), beside the same destroy on Swamp; a sibling Route on the same Node answers throughout, and the VPN Node answers every other name (.orbit, .nested-prod, .nested-dev, other Routes) alike before and after.
     exclusive: true
     fails_on_base: true
     timeout: 1200
@@ -69,8 +65,6 @@ cases:
       - clone_create: {name: sibling, via: engine}
       - clone_create: {name: owner, via: engine}
       - clone_create: {name: legacy, via: engine}
-      - clone_shape: {name: owner, shape: hooks}
-      - clone_shape: {name: legacy, shape: foreign-git}
       - route_create: {name: neighbour, clone: sibling}
       - route_create: {name: owned, clone: owner}
       - route_create: {name: legacy-route, clone: legacy}
@@ -141,15 +135,17 @@ cases:
     expect:
       - clone_cleanup: {}
   - id: work-read-real-copy-shapes
-    batch: fresh-fleet
+    batch: real-copy-shapes
     covers: ["path:admitted", "path:succeeded"]
     summary: >-
       Read and remove clones shaped as real copies. One clone's `.git` is owned by orbit (uid 1000) under the workspace agent owns;
       another's local config sets `core.hooksPath` to a Vite+ hooks folder and `vp.hooks.*`, with a script under every hook name that
-      leaves a marker, armed by Git as agent first. Conn's GET .../work reads each clean, dirty and clean again by the composed read,
-      by instance.work_read and over SSH: all three answer alike, never unknown, each on its own path on the bus, and no owner, file
-      in `.git` or hook marker changes. Conn's unacknowledged Remove then reads each afresh, finds it clean and removes it on the
-      engine beside a live sibling.
+      writes a marker to a Node folder bind-mounted into the clone, armed by Git as agent first. Conn's GET .../work reads each clean,
+      dirty and clean again by the composed read, by instance.work_read and over SSH: all three answer alike, never unknown, each on
+      its own path on the bus, and no owner, file in `.git` or hook marker changes. Conn's unacknowledged Remove then sends its own
+      work read, which the bus shows answered clean, by the composed read for the foreign-owned clone (the Node reports no
+      instance.work_read) and by the reader the Gateway picks for the hooked one, and removes each beside a live sibling; the hooked
+      clone's Node folder holds no marker after its removal.
     exclusive: true
     fails_on_base: true
     timeout: 900
@@ -162,17 +158,38 @@ cases:
       - clone_shape: {name: owned, shape: foreign-git}
       - clone_shape: {name: hooked, shape: hooks}
       - clone_work_shapes: {names: [owned, hooked]}
-      - clone_conn_destroy: {name: owned, sibling: sibling}
+      - clone_conn_destroy: {name: owned, sibling: sibling, reader: composed}
       - clone_conn_destroy: {name: hooked, sibling: sibling}
     expect:
       - clone_cleanup: {}
+  - id: legacy-rule-refused-before-stop
+    batch: real-copy-shapes
+    covers: ["path:admitted", "path:removal-failed", "path:succeeded"]
+    summary: >-
+      Destroy a running clone that carries the rule old copies keep beside T3's own: T3's route rule as a deny from the task-VM network,
+      `ufw route deny … from 10.44.0.128/25 … comment 'orbit:instance-<id>-t3-task-vms'`, which `ufw.rule.list` answers as
+      unaddressable. The engine refuses at `ruleplan` before `stop`: only the read and the lists reach the Node, nothing is journaled,
+      and the container stays running with its volume, ACL, rules and files; the live sibling is unaffected. With the rule gone, the
+      same destroy removes the clone.
+    exclusive: true
+    fails_on_base: true
+    timeout: 600
+    setup:
+      - clone_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+    act:
+      - clone_create: {name: sibling, via: engine}
+      - clone_create: {name: legacy, via: engine}
+      - clone_destroy: {name: legacy, via: engine, sibling: sibling, fault: legacy-rule}
+    expect:
+      - clone_cleanup: {}
   - id: database-owning-clone
-    batch: fresh-fleet
+    batch: real-copy-shapes
     covers: ["path:admitted", "path:succeeded"]
     summary: >-
-      Destroy a clone that owns a SQLite database in its checkout, with the engine advertised: the owned database alone sends the
-      removal to Swamp, whose run removes the SQLite file and the container phases, and nothing is left behind: no connection row,
-      no file, no container, volume, ACL, rule or Node file; the live sibling is unaffected.
+      Destroy a clone that owns a SQLite database: the file made inside the clone, its connection row recording the file's
+      Node-visible path beneath the clone's checkout_path. With the engine advertised, the owned database alone sends the removal to
+      Swamp, and nothing is left behind: no connection row, no file at the recorded path, no container, volume, ACL, rule or Node
+      file; the live sibling is unaffected.
     exclusive: true
     fails_on_base: true
     timeout: 600
@@ -183,6 +200,32 @@ cases:
       - clone_create: {name: owner, via: engine}
       - clone_database: {name: owner}
       - clone_destroy: {name: owner, via: swamp, sibling: sibling}
+    expect:
+      - clone_cleanup: {}
+  - id: route-owners-shaped-as-real-copies
+    batch: real-copy-shapes
+    covers: ["path:admitted", "path:route-withdrawal", "path:succeeded"]
+    summary: >-
+      route-owning-clone's two removals with Route owners shaped as real copies: the engine destroys a hooked owner (core.hooksPath,
+      vp.hooks.*, a marker-writing script under every hook name), whose Node hook folder holds no marker after the removal, and Swamp
+      destroys an owner whose `.git` orbit (uid 1000) owns under the workspace agent owns; a sibling Route answers throughout.
+    exclusive: true
+    fails_on_base: true
+    timeout: 1200
+    setup:
+      - route_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+    act:
+      - clone_create: {name: sibling, via: engine}
+      - clone_create: {name: owner, via: engine}
+      - clone_create: {name: legacy, via: engine}
+      - clone_shape: {name: owner, shape: hooks}
+      - clone_shape: {name: legacy, shape: foreign-git}
+      - route_create: {name: neighbour, clone: sibling}
+      - route_create: {name: owned, clone: owner}
+      - route_create: {name: legacy-route, clone: legacy}
+      - route_clone_destroy: {name: owner, via: engine, sibling: neighbour, route: owned}
+      - clone_hooks_unrun: {name: owner}
+      - route_clone_destroy: {name: legacy, via: swamp, sibling: neighbour, route: legacy-route}
     expect:
       - clone_cleanup: {}
 uncovered:

@@ -56,10 +56,12 @@ HOOKS = ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'p
          'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'pre-receive', 'update', 'proc-receive', 'post-receive',
          'post-update', 'reference-transaction', 'push-to-checkout', 'pre-auto-gc', 'post-rewrite', 'sendemail-validate',
          'fsmonitor-watchman', 'p4-changelist', 'p4-prepare-changelist', 'p4-post-changelist', 'p4-pre-submit', 'post-index-change')
-# Where a hook leaves its marker: in the repository it ran for, and in the /tmp of the host it ran on.
+# The marker a hook leaves, and the Node folder under which each hooked clone gets its own, bind-mounted into the clone at the same path.
 HOOK_MARKER = 'orbit-proof-hook-ran'
-# The owned SQLite file of a database-owning clone, inside its checkout.
-SQLITE_PATH = '/srv/workspace/database/orbit-proof.sqlite'
+HOOK_DIR = '/var/lib/orbit-proof-hooks'
+# The workspace inside a clone, and the owned SQLite file of a database-owning clone, relative to it.
+WORKSPACE = '/srv/workspace'
+SQLITE_FILE = 'database/orbit-proof.sqlite'
 
 
 class ProofFailure(Exception):
@@ -816,12 +818,12 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                         f'Destroy {operation} did not redeliver the discard as a new signed order answered from the journal')
         else:
             native_done = {step['name'] for step in summary['native_steps'] if step['status'] == 'succeeded'}
-            require({'Stop the container', 'Delete the container', 'Clean container files'} | ({'Remove SQLite files'} if database else set()) <= native_done,
+            require({'Stop the container', 'Delete the container', 'Clean container files'} <= native_done,
                     f'Destroy {operation} did not complete the Swamp container removal phases')
         if database:
-            # Nothing of the database is left: its connection row, nor a file at its path on the Node.
+            # Nothing of the database is left: its connection row, nor its file at the Node-visible path the row recorded.
             left = self.db(f"SELECT count(*) AS total FROM database_connections WHERE id={database['connection']} OR owner_instance_id={instance}")[0]['total']
-            on_node = self.guest(self.node, 'sh', '-c', 'if test -e "$1"; then echo present; fi', 'sh', database['path'])
+            on_node = self.node_has(database['path'])
             require(left == 0 and not on_node, f'Destroy {operation} left its owned database behind (rows {left}, Node file {bool(on_node)})')
         result = {'instance': instance, 'sibling': live_sibling, 'sibling_http_before_after': [200, 200],
                   'force_refusal': refusal[2], 'advertisement': advertised, 'before': before, 'after': after,
@@ -832,60 +834,88 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         self.record(name + '-destroy', result)
 
     def own_database(self, name):
-        """Gives a clone an owned SQLite database inside its checkout: the file in the container and its connection row, owned by the
-        clone, as `database:create` leaves one. A removal that owns a database runs on Swamp, which drops it."""
+        """Gives a clone an owned SQLite database in its checkout, as `database:create` leaves one: the file made inside the clone, and
+        its connection row, owned by the clone, with the file's Node-visible path beneath the clone's `checkout_path`, as admission
+        requires (DropOwnedDatabasesAction). The Node must see the file there. A removal that owns a database runs on Swamp."""
         instance = self.clones[name]['instance']
-        self.workspace(instance, f'mkdir -p "$(dirname {SQLITE_PATH})"; : > {SQLITE_PATH}')
+        checkout = self.db(f'SELECT checkout_path FROM instances WHERE id={instance}')[0]['checkout_path']
+        require(isinstance(checkout, str) and checkout.startswith('/') and checkout != WORKSPACE, f'Instance {instance} has no Node-visible checkout path')
+        path = checkout.rstrip('/') + '/' + SQLITE_FILE
+        self.workspace(instance, f'mkdir -p "$(dirname {SQLITE_FILE})"; : > {SQLITE_FILE}')
+        require(self.node_has(path), f'Instance {instance}: the Node does not see the SQLite file at {path}')
         self.db(f"""INSERT INTO database_connections (slug, driver, node_id, path, owner_instance_id, created_at, updated_at)
-            VALUES ('{self.prefix}-{name}', 'sqlite', {self.node_id}, '{SQLITE_PATH}', {instance}, datetime('now'), datetime('now'))""")
+            VALUES ('{self.prefix}-{name}', 'sqlite', {self.node_id}, '{path}', {instance}, datetime('now'), datetime('now'))""")
         row = self.db(f"SELECT id FROM database_connections WHERE slug='{self.prefix}-{name}' AND owner_instance_id={instance}")
         require(len(row) == 1, f'Instance {instance} did not get its owned database')
-        self.clones[name]['database'] = {'connection': row[0]['id'], 'path': SQLITE_PATH}
-        self.record(name + '-database', {'instance': instance, 'connection': row[0]['id'], 'path': SQLITE_PATH})
+        self.clones[name]['database'] = {'connection': row[0]['id'], 'path': path}
+        self.record(name + '-database', {'instance': instance, 'connection': row[0]['id'], 'checkout_path': checkout, 'path': path,
+                                         'in_clone': f'{WORKSPACE}/{SQLITE_FILE}'})
+
+    def node_has(self, path):
+        return bool(self.guest(self.node, 'sh', '-c', 'if test -e "$1"; then echo present; fi', 'sh', path))
 
     def in_clone(self, instance, *argv, user=None):
         prefix = ['runuser', '-u', user, '--'] if user else []
         return self.incus('exec', f'instance-{instance}', '--project', POOL, '--', *prefix, *argv)
 
+    def hook_dir(self, instance):
+        """The folder a hooked clone's hooks write to: on the Node, and bind-mounted at the same path inside the clone, so a hook
+        that runs in either leaves its marker where the proof still reads it after the clone is gone."""
+        return f'{HOOK_DIR}/{self.prefix}/{instance}'
+
+    def hook_markers(self, instance):
+        return self.guest(self.node, 'sh', '-c', 'if test -d "$1"; then find "$1" -type f -printf "%P\\n"; fi', 'sh', self.hook_dir(instance)).splitlines()
+
     def shape_state(self, instance):
         """What a reader must leave as it found it: the owners of the workspace and of `.git`, every file in `.git` not owned by
-        `.git`'s owner, and any hook marker in the repository, the container's /tmp or the Node's /tmp."""
-        owners = self.in_clone(instance, 'stat', '-c', '%U %u', '/srv/workspace', '/srv/workspace/.git').splitlines()
+        `.git`'s owner, and any hook marker on the Node."""
+        owners = self.in_clone(instance, 'stat', '-c', '%U %u', WORKSPACE, WORKSPACE + '/.git').splitlines()
         git_uid = owners[1].split()[1]
-        strays = self.in_clone(instance, 'find', '/srv/workspace/.git', '!', '-uid', git_uid, '-printf', '%u %P\\n').splitlines()
-        markers = self.in_clone(instance, 'sh', '-c', 'for path; do if test -e "$path"; then printf "%s\\n" "$path"; fi; done', 'sh',
-                                f'/srv/workspace/.git/{HOOK_MARKER}', f'/tmp/{HOOK_MARKER}').splitlines()
-        markers += [f'node:{line}' for line in self.guest(self.node, 'sh', '-c', 'if test -e "$1"; then printf "%s\\n" "$1"; fi', 'sh',
-                                                           f'/tmp/{HOOK_MARKER}').splitlines()]
-        return {'workspace_owner': owners[0], 'git_owner': owners[1], 'foreign_in_git': strays[:20], 'hook_markers': markers}
+        strays = self.in_clone(instance, 'find', WORKSPACE + '/.git', '!', '-uid', git_uid, '-printf', '%u %P\\n').splitlines()
+        return {'workspace_owner': owners[0], 'git_owner': owners[1], 'foreign_in_git': strays[:20], 'hook_markers': self.hook_markers(instance)}
 
     def shape(self, name, shape):
         """Gives a clone the shape of a real copy. `foreign-git`: `.git` owned by `orbit` (uid 1000) under the workspace `agent` owns,
         its group kept. `hooks`: the repository's local config sets `core.hooksPath` to a Vite+ hooks folder in the work tree, ignored by
-        its own `.gitignore`, and `vp.hooks.*`; a script under every hook name leaves a marker that no read or destroy may make. The
-        fixture proves the hooks armed: Git as `agent` runs one, and its marker is then removed."""
+        its own `.gitignore`, and `vp.hooks.*`; a script under every hook name writes a marker to the Node's hook folder (hook_dir),
+        bind-mounted into the clone. The fixture proves the hooks armed and the marker seen on the Node: Git as `agent` runs one hook,
+        the Node then holds its marker, which is removed."""
         require(shape in ('foreign-git', 'hooks'), 'invalid clone shape')
         instance = self.clones[name]['instance']
         state = self.shape_state(instance)
         require(state['workspace_owner'].split()[0] == 'agent' and not state['hook_markers'], f'Instance {instance} is not an agent-owned clean fixture')
+        config = []
         if shape == 'foreign-git':
             require(state['workspace_owner'].split()[1] != str(ORBIT_UID), f'Instance {instance}: agent is uid {ORBIT_UID}, so `.git` cannot be foreign-owned')
-            self.in_clone(instance, 'chown', '-R', str(ORBIT_UID), '/srv/workspace/.git')
+            self.in_clone(instance, 'chown', '-R', str(ORBIT_UID), WORKSPACE + '/.git')
         else:
-            hook = f'#!/bin/sh\necho "$0" >> "${{GIT_DIR:-.git}}/{HOOK_MARKER}"\necho "$0" >> /tmp/{HOOK_MARKER}\nexit 1\n'
+            folder = self.hook_dir(instance)
+            self.guest(self.node, 'install', '-d', '-m', '1777', folder)
+            self.incus('config', 'device', 'add', f'instance-{instance}', 'proof-hooks', 'disk', 'source=' + folder, 'path=' + folder, '--project', POOL)
+            hook = f'#!/bin/sh\necho "$0 $(id -u)" >> {folder}/{HOOK_MARKER}\nexit 1\n'
             self.workspace(instance, 'mkdir -p .vite-hooks/_; printf "*\\n" > .vite-hooks/_/.gitignore; '
                            f'for hook in {" ".join(HOOKS)}; do printf %s {shlex.quote(hook)} > ".vite-hooks/_/$hook"; chmod 0755 ".vite-hooks/_/$hook"; done; '
                            'git config core.hooksPath .vite-hooks/_; git config vp.hooks.enabled true; git config vp.hooks.dir .vite-hooks')
             self.workspace(instance, 'git hook run --ignore-missing pre-commit || :')
-            armed = self.shape_state(instance)['hook_markers']
-            require(f'/srv/workspace/.git/{HOOK_MARKER}' in armed, f'Instance {instance}: Git as agent did not run the fixture hook')
-            self.in_clone(instance, 'rm', '-f', f'/srv/workspace/.git/{HOOK_MARKER}', f'/tmp/{HOOK_MARKER}')
+            require(self.hook_markers(instance) == [HOOK_MARKER], f'Instance {instance}: Git as agent did not run the fixture hook, or the Node did not see its marker')
+            self.guest(self.node, 'rm', '-f', f'{folder}/{HOOK_MARKER}')
+            config = self.in_clone(instance, 'git', '-C', WORKSPACE, 'config', '--local', '--get-regexp', r'^(core\.hookspath|vp\.hooks\.)', user='agent').splitlines()
         shaped = self.shape_state(instance)
-        config = self.in_clone(instance, 'git', '-C', '/srv/workspace', 'config', '--local', '--get-regexp', r'^(core\.hookspath|vp\.hooks\.)', user='agent').splitlines() if shape == 'hooks' else []
         require(not shaped['hook_markers'] and (shape != 'foreign-git' or (shaped['git_owner'].split()[1] == str(ORBIT_UID) and not shaped['foreign_in_git'])),
                 f'Instance {instance} did not take the {shape} shape: {shaped}')
         self.clones[name]['shape'] = {'shape': shape, 'state': shaped, 'config': config}
         self.record(name + '-shape', {'instance': instance, **self.clones[name]['shape']})
+
+    def hooks_unrun(self, name):
+        """After a hooked clone's removal: its hook folder on the Node, which outlives the clone, holds no marker."""
+        instance = self.clones[name]['instance']
+        require(self.clones[name].get('shape', {}).get('shape') == 'hooks', f'{name} is not a hooked clone')
+        require(self.runtime(instance) is None, f'{name} is not removed yet')
+        markers = self.hook_markers(instance)
+        content = self.guest(self.node, 'cat', f'{self.hook_dir(instance)}/{HOOK_MARKER}') if markers else ''
+        self.record(name + '-hooks-after-removal', {'instance': instance, 'folder': self.hook_dir(instance), 'markers': markers, 'content': content})
+        require(not markers, f'a hook ran for {name} through its removal: {content}')
+        return markers
 
     def switch_reader(self, via):
         """The Node reports the composed read (`composed`), only `instance.work_read` (`work_read`), or neither, so the Gateway reads
@@ -893,18 +923,37 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         self.capability = self.composed_state = None
         return self.set_capability(False) if via == 'ssh' else self.set_composed(via == 'composed')
 
-    def work_shapes(self, names):
-        """Each shaped clone read through Conn's GET .../work by the composed read, by `instance.work_read` and over SSH, clean, dirty
-        (a tracked edit and an untracked file, made without writing `.git`) and clean again: the three answer alike, never `unknown`
-        or `not_a_repository`, each read takes the path it names on the bus, and every shape is as it was, no hook marker included."""
-        clones = {name: self.clones[name]['instance'] for name in names}
-        require(all(self.clones[name].get('shape') for name in names), 'work_shapes reads shaped clones only')
+    def set_composed_removal(self):
+        """The Node reports the composed read and the removal's primitives, and not `instance.work_read`: the Gateway's read is the
+        composed one, while a destroy can still run on the engine."""
+        self.capability = self.composed_state = None
+        self.put(self.node, '/etc/orbit/executor/enabled', self.COMPOSED_FAMILIES + 'firewall\n' + self.FAMILIES)
+        self.guest(self.node, 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
+        self.systemctl(self.node, 'restart', EXECUTOR_UNIT)
+
+        def advertised():
+            found = self.helper('capabilities', self.node_id)
+            actions, features = found['actions'], found.get('features', [])
+            return found if ('instance.work_read' not in actions and all(action in actions for action in (*self.COMPOSED, *self.REMOVAL_ALSO))
+                             and self.SAFE_DIRECTORY in features) else None
+
+        return wait_for(advertised, 'executor did not advertise the composed read with the removal primitives', 15)
+
+    def enable_conn(self):
         code, extensions, error = self.api('GET', 'extensions')
         require(code == 200 and isinstance(extensions.get('conn'), bool), f'could not read the extension switches: HTTP {code} {error}')
         if not extensions['conn']:
             self.conn_before = False
             code, row, error = self.api('POST', 'extensions/conn/enable', {})
             require(code == 200 and row['enabled'], f'could not enable the Conn extension: HTTP {code} {error}')
+
+    def work_shapes(self, names):
+        """Each shaped clone read through Conn's GET .../work by the composed read, by `instance.work_read` and over SSH, clean, dirty
+        (a tracked edit and an untracked file, made without writing `.git`) and clean again: the three answer alike, never `unknown`
+        or `not_a_repository`, each read takes the path it names on the bus, and every shape is as it was, no hook marker included."""
+        clones = {name: self.clones[name]['instance'] for name in names}
+        require(all(self.clones[name].get('shape') for name in names), 'work_shapes reads shaped clones only')
+        self.enable_conn()
         before = {name: self.shape_state(instance) for name, instance in clones.items()}
         self.watch_reads()
         # No Git as agent: a `.git` that orbit owns is not agent's to read. In the clean checkout every top-level file is tracked.
@@ -926,10 +975,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                         code, answer, error, wall = self.conn('GET', f'instances/{instance}/work')
                         ended = int(time.time() * 1000)
                         require(code == 200 and answer['instance_id'] == instance, f'{name} {label} via {via}: HTTP {code} {error.get("code")}')
-                        time.sleep(WORK_REPLY_GRACE)
-                        with self.bus_lock:
-                            actions = sorted({event['action'] for event in self.bus if event['event'] == 'order' and started <= event['at_ms'] <= ended
-                                              and event['target'] in (str(instance), str(self.node_id))})
+                        orders, _replies = self.reads_between(instance, started, ended)
+                        actions = sorted({order['action'] for order in orders})
                         held = (actions == [] if via == 'ssh' else actions == ['instance.work_read'] if via == 'work_read'
                                 else bool(actions) and set(actions) <= set(self.COMPOSED))
                         require(held, f'{name} {label}: the {via} read sent {actions}')
@@ -950,28 +997,73 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         self.record('work-read-shapes', {'clones': clones, 'shapes': {name: self.clones[name]['shape'] for name in names},
                                          'before': before, 'after': after, 'states': rows})
 
-    def conn_destroy(self, name, sibling):
-        """Conn's Remove of a clean shaped clone: the unacknowledged POST reads the workspace afresh, must find it clean and admit
-        the forced destroy, which removes the clone on the engine; the shape is unchanged until the POST and the sibling is unaffected."""
+    def reads_between(self, instance, started, ended):
+        """The signed orders for the clone or its Node sent inside [started, ended] (epoch ms), and the replies to them."""
+        time.sleep(WORK_REPLY_GRACE)
+        with self.bus_lock:
+            orders = [event for event in self.bus if event['event'] == 'order' and started <= event['at_ms'] <= ended
+                      and event['target'] in (str(instance), str(self.node_id))]
+            sends = {order['send'] for order in orders}
+            replies = [event for event in self.bus if event['event'] == 'reply' and event['send'] in sends]
+        return orders, replies
+
+    def admission_read(self, orders, replies):
+        """Which signed reader the destroy POST's own read took, from the bus: the composed read sends `git.worktree.read`, the
+        predating one `instance.work_read`; every order of it must be answered. None when no signed read was sent."""
+        answered = {reply['send'] for reply in replies if reply.get('status') == 'output'}
+        for reader, actions in (('composed', set(self.COMPOSED) - {'incus.instance.read'}), ('work_read', {'instance.work_read'})):
+            mine = [order for order in orders if order['action'] in actions]
+            if mine:
+                states = [reply.get('state') for reply in replies if reply['send'] in {order['send'] for order in mine} and reply.get('state')]
+                return {'reader': reader, 'orders': [order['action'] for order in mine], 'answered': all(order['send'] in answered for order in mine),
+                        'reply_states': states}
+        return None
+
+    def conn_destroy(self, name, sibling, reader='default'):
+        """Conn's Remove of a clean shaped clone. The unacknowledged POST must send its own work read, which the bus shows, by the
+        reader the Gateway picks (`default`: the Node reports `instance.work_read`, which main prefers) or, with `composed`, by the
+        composed read on a Node that does not report `instance.work_read`. That read must answer clean, so the POST admits the forced
+        destroy, which must remove the clone, on the engine or on Swamp, as the Gateway decides, beside an unaffected sibling. A
+        hooked clone's hook folder on the Node must then hold no marker."""
+        require(reader in ('default', 'composed'), 'invalid Conn destroy reader')
         instance, live = self.clones[name]['instance'], self.clones[sibling]['instance']
         require(self.clones[name].get('shape') and self.reachable(live), f'{name} is no shaped clone beside a live sibling')
+        self.enable_conn()
         sibling_resources = self.resources(live)
-        self.capability = self.composed_state = None
-        advertised = self.set_capability(True)
+        if reader == 'composed':
+            advertised = self.set_composed_removal()
+        else:
+            self.capability = self.composed_state = None
+            advertised = self.set_capability(True)
         state, before = self.shape_state(instance), self.resources(instance)
         require(state == self.clones[name]['shape']['state'] and before['incus'] == ['Running'], f'{name} is not the running shaped clone it was')
-        started = time.monotonic()
-        code, row, error, wall = self.conn('POST', f'instances/{instance}/destroy', {'acknowledge_unsaved': False}, name + '-conn-destroy')
+        self.watch_reads()
+        try:
+            started_ms, started = int(time.time() * 1000), time.monotonic()
+            code, row, error, wall = self.conn('POST', f'instances/{instance}/destroy', {'acknowledge_unsaved': False}, name + '-conn-destroy')
+            orders, replies = self.reads_between(instance, started_ms, int(time.time() * 1000))
+        finally:
+            self.stop_watch()
+        read = self.admission_read(orders, replies)
+        self.record(name + '-conn-destroy-read', {'instance': instance, 'reader_asked': reader, 'http': code, 'error': error, 'read': read,
+                                                  'orders': [{'action': order['action'], 'target': order['target']} for order in orders]})
+        require(read and read['answered'] and (reader != 'composed' or read['reader'] == 'composed')
+                and (read['reader'] != 'work_read' or (read['reply_states'] and set(read['reply_states']) == {'clean'})),
+                f'Conn destroy POST of {name} did not send its own answered work read by the {reader} reader: {read}')
         require(code == 202, f'Conn destroy of the shaped {name}: HTTP {code} {error.get("code")} {error.get("details")}')
+        # A 202 to the unacknowledged POST is the read's clean answer: any other answer refuses with instance.unsaved_work.
+        read['answer'] = 'clean'
         operation = int(row['id'])
         terminal = self.terminal(operation)
-        summary, removal, after = self.operation(operation, 'engine'), self.removal(operation), self.resources(instance)
+        via = 'engine' if self.db(f"SELECT json_extract(state,'$.swamp_run_id') AS run FROM operations WHERE id={operation}")[0]['run'] == f'engine-{operation}' else 'swamp'
+        summary, removal, after = self.operation(operation, via), self.removal(operation), self.resources(instance)
         require(terminal['result']['removed'] and removal['removal_status'] == 'completed' and not self.runtime(instance) and not any(after.values())
                 and self.reachable(live) and self.resources(live) == sibling_resources,
                 f'Conn destroy {operation} of the shaped {name} did not remove only the target')
-        self.record(name + '-conn-destroy', {'instance': instance, 'shape': self.clones[name]['shape'], 'advertisement': advertised,
-                                             'request_to_202_ms': wall, 'request_through_terminal_ms': round((time.monotonic() - started) * 1000),
-                                             'before': before, 'after': after, 'operation': summary, 'removal': removal})
+        markers = self.hooks_unrun(name) if self.clones[name]['shape']['shape'] == 'hooks' else None
+        self.record(name + '-conn-destroy', {'instance': instance, 'shape': self.clones[name]['shape'], 'advertisement': advertised, 'read': read,
+                                             'via': via, 'request_to_202_ms': wall, 'request_through_terminal_ms': round((time.monotonic() - started) * 1000),
+                                             'before': before, 'after': after, 'operation': summary, 'removal': removal, 'hook_markers': markers})
 
     def compare(self, engine, swamp):
         comparison = {key: {'create': self.clones[name]['create_result']['request_through_create_ms'],
@@ -1441,6 +1533,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                 self.terminal(int(admitted['id']))
             code, _data, error = self.api('DELETE', f'projects/{self.project}')
             require(code in (200, 204), f'disposable project cleanup: HTTP {code} {error}')
+        self.guest(self.node, 'rm', '-rf', f'{HOOK_DIR}/{self.prefix}')
         self.uninstall()
         self.closed = True
         self.record('cleanup', {'project_deleted': self.project, 'seed_deleted': self.default,
