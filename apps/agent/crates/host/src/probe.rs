@@ -1,12 +1,16 @@
 //! `http.probe`: one HTTP answer, read again within a bounded wait until it meets a typed expectation. Lifted from the
 //! Caddy admin read-back of `route.withdraw_site`; the URL, the budget, the request and the expectation come from input.
 //!
+//! An order in main's shape (a positional array, or an object with only `url`, `budget_ms`, `contains` and `lacks`) runs
+//! main's command line and wait, byte for byte. An object with any other option is a request: curl's final status must be
+//! 2xx, read with a fixed `--write-out`, and the state reads and curl share one deadline.
+//!
 //! With `at`, the Node's own `curl` reads the answer inside the network namespace of one Incus instance on it, entered with
 //! `nsenter --net=/proc/<pid>/ns/net`: nothing runs inside the instance. The pid is the instance's init, from the Incus API's
 //! `/1.0/instances/<name>/state`, read again after each read that would answer: a pid that changed or ended between the two
 //! reads may have named another process's namespace, so that answer is a miss.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,27 +19,32 @@ use crate::{invalid, parse, strings, Failure, System};
 
 /// The wait between two reads.
 const INTERVAL: Duration = Duration::from_millis(250);
-/// The shortest time a read gets, also when less of the budget is left.
+/// The shortest time a read of main's shape gets, also when less of the budget is left.
 const FLOOR: Duration = Duration::from_millis(500);
 /// The longest budget an order may ask for.
 const MAX_BUDGET_MS: u64 = 60_000;
-/// The largest `body` a `POST` sends.
-const MAX_BODY: usize = 4096;
+/// The largest `body` a `POST` sends, in raw bytes.
+pub const MAX_BODY: usize = 1024;
 /// The most `headers` an order names.
 const MAX_HEADERS: usize = 8;
-/// The largest answer `answer: "body"` returns.
-const MAX_ANSWER: usize = 32 * 1024;
 /// The headers curl owns: an order that sets one could frame a request curl does not send.
 const CURL_OWNS: [&str; 3] = ["content-length", "transfer-encoding", "connection"];
+/// The keys of main's shape.
+const MAIN_KEYS: [&str; 4] = ["url", "budget_ms", "contains", "lacks"];
+/// The members that are text when present: `null` or any other type refuses.
+const TEXTS: [&str; 4] = ["method", "body", "prefix", "answer"];
 const CURL: &str = "/usr/bin/curl";
 const NSENTER: &str = "/usr/bin/nsenter";
 const INCUS: &str = "/usr/bin/incus";
-/// The time limit of one Incus state read.
-const STATE_SECONDS: u32 = 10;
+/// The longest time one Incus state read gets, within what is left of the budget.
+const STATE_SECONDS: u64 = 10;
+/// curl writes the final status after the body: always three digits.
+const STATUS: &str = "%{http_code}";
 
+/// Main's shape, decoded as main decodes it: an object or a positional array `[url, budget_ms, contains?, lacks?]`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+struct Main {
     /// An `http://` or `https://` URL.
     url: String,
     budget_ms: u64,
@@ -43,6 +52,18 @@ struct Input {
     #[serde(default)]
     contains: Vec<String>,
     /// Text the body must not contain, any.
+    #[serde(default)]
+    lacks: Vec<String>,
+}
+
+/// A request: main's fields and at least one option.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    url: String,
+    budget_ms: u64,
+    #[serde(default)]
+    contains: Vec<String>,
     #[serde(default)]
     lacks: Vec<String>,
     /// Text the body must start with.
@@ -97,11 +118,37 @@ struct Instance {
     name: String,
 }
 
-/// What a probe answers: nothing, or with `answer: "body"` the body of the answer that met the expectation.
+/// What a probe answers: nothing, or with `answer: "body"` the receipt's output `{"body"}`, already encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probed {
-    /// The body, at most 32 KiB.
-    pub body: Option<String>,
+    /// `{"body": "…"}`, which fits one relay reply.
+    pub output: Option<String>,
+}
+
+/// The receipt's output `{"body"}` for a body's raw bytes.
+///
+/// # Errors
+///
+/// `http.probe_body_invalid` when the bytes are not UTF-8, which is never converted lossily, and `http.probe_too_large` when
+/// the output, encoded as the reply carries it, does not fit the bytes dispatch admits
+/// ([`orbit_executor_core::relay::output_fits`]).
+pub fn body_output(bytes: Vec<u8>) -> Result<String, Failure> {
+    let size = bytes.len();
+    let body = String::from_utf8(bytes).map_err(|_| {
+        Failure::new(
+            "http.probe_body_invalid",
+            format!("{size} bytes that are not UTF-8"),
+        )
+    })?;
+    let output = serde_json::json!({ "body": body }).to_string();
+    if orbit_executor_core::relay::output_fits(&output) {
+        Ok(output)
+    } else {
+        Err(Failure::new(
+            "http.probe_too_large",
+            format!("{size} bytes"),
+        ))
+    }
 }
 
 /// An RFC 9110 token: one or more `tchar`.
@@ -112,32 +159,56 @@ fn token(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
-/// Whether a header is data curl sends as given: a token name curl does not own, and a value with no CR, LF or NUL. An empty
-/// value is refused: curl reads `Name:` as the removal of its own header.
+/// Whether a header is data curl sends as given: a token name curl does not own, and a value that is not empty, has no
+/// leading or trailing white space and no CR, LF or NUL. curl reads an empty value as the removal of its own header.
 fn header(header: &Header) -> bool {
     token(&header.name)
         && !CURL_OWNS.contains(&header.name.to_ascii_lowercase().as_str())
         && !header.value.is_empty()
+        && header.value.trim() == header.value
         && !header.value.contains(['\r', '\n', '\0'])
 }
 
-impl Input {
+/// Whether the URL, budget and expectation texts are admitted, in both shapes.
+fn admitted(url: &str, budget_ms: u64, texts: &[&String]) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && budget_ms != 0
+        && budget_ms <= MAX_BUDGET_MS
+        && !texts.iter().any(|text| text.is_empty())
+}
+
+/// Whether the request's members have their one shape: only an omitted `at` selects the Node, each text member is a string,
+/// and each header is an object. serde's derive also fills a struct from a positional array, reads `null` as an omitted
+/// option, and an enum from a one-key object.
+fn shaped(input: &Value) -> bool {
+    crate::at::objects(input, &[&["at"], &["at", "instance"]])
+        && TEXTS
+            .iter()
+            .all(|key| input.get(key).is_none_or(Value::is_string))
+        && input.get("headers").is_none_or(|headers| {
+            headers
+                .as_array()
+                .is_some_and(|list| list.iter().all(Value::is_object))
+        })
+}
+
+/// Whether `needle` is in `bytes`.
+fn holds(bytes: &[u8], needle: &str) -> bool {
+    bytes
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+impl Request {
     fn valid(&self) -> bool {
-        let scheme = self.url.starts_with("http://") || self.url.starts_with("https://");
-        let post = self.method == Some(Method::Post);
-        scheme
-            && !self
-                .url
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-            && self.budget_ms != 0
-            && self.budget_ms <= MAX_BUDGET_MS
-            && !self
-                .contains
-                .iter()
-                .chain(&self.lacks)
-                .chain(&self.prefix)
-                .any(String::is_empty)
+        let texts: Vec<&String> = self
+            .contains
+            .iter()
+            .chain(&self.lacks)
+            .chain(&self.prefix)
+            .collect();
+        admitted(&self.url, self.budget_ms, &texts)
             && self.at.as_ref().is_none_or(|at| {
                 crate::at::instance_name(&at.instance.name)
                     && crate::at::project_name(&at.instance.project)
@@ -146,21 +217,21 @@ impl Input {
             && self
                 .body
                 .as_ref()
-                .is_none_or(|body| post && body.len() <= MAX_BODY)
+                .is_none_or(|body| self.method == Some(Method::Post) && body.len() <= MAX_BODY)
             && self.headers.len() <= MAX_HEADERS
             && self.headers.iter().all(header)
     }
 
-    fn met(&self, body: &str) -> bool {
-        self.contains.iter().all(|text| body.contains(text))
-            && !self.lacks.iter().any(|text| body.contains(text))
+    fn met(&self, body: &[u8]) -> bool {
+        self.contains.iter().all(|text| holds(body, text))
+            && !self.lacks.iter().any(|text| holds(body, text))
             && self
                 .prefix
                 .as_ref()
-                .is_none_or(|prefix| body.starts_with(prefix.as_str()))
+                .is_none_or(|prefix| body.starts_with(prefix.as_bytes()))
     }
 
-    /// curl's command line: the fixed flags, then the request's own. Without an option it is the probe's line before them.
+    /// curl's command line: the fixed flags, then the request's own.
     fn argv(&self, pid: Option<u32>, seconds: &str) -> Vec<String> {
         let mut argv = Vec::new();
         if let Some(pid) = pid {
@@ -176,6 +247,10 @@ impl Input {
             "--silent",
             "--show-error",
             "--fail",
+            "--max-redirs",
+            "0",
+            "--write-out",
+            STATUS,
         ]));
         if pid.is_some() {
             argv.extend(strings(&["--noproxy", "*"]));
@@ -198,9 +273,14 @@ impl Input {
     }
 }
 
-/// The pid of the instance's init when it runs, from the Incus API's state of that one instance; `None` when it does not run
-/// or Incus does not answer.
-fn init_pid(system: &impl System, at: &At) -> Option<u32> {
+/// The pid of the instance's init when it runs, from the Incus API's state of that one instance, read within what is left
+/// of the budget; `None` when it does not run, Incus does not answer, or its answer holds no pid above 1.
+fn init_pid(system: &impl System, at: &At, deadline: Instant) -> Option<u32> {
+    let left = deadline.saturating_duration_since(system.now());
+    if left.is_zero() {
+        return None;
+    }
+    let seconds = u32::try_from(left.as_secs().saturating_add(1).min(STATE_SECONDS)).unwrap_or(1);
     let url = format!(
         "/1.0/instances/{}/state?project={}",
         at.instance.name,
@@ -208,7 +288,7 @@ fn init_pid(system: &impl System, at: &At) -> Option<u32> {
     );
     let state: Value = serde_json::from_str(
         &system
-            .run(STATE_SECONDS, &strings(&[INCUS, "query", "--", &url]))
+            .run(seconds, &strings(&[INCUS, "query", "--", &url]))
             .ok()?,
     )
     .ok()?;
@@ -234,16 +314,36 @@ fn query_value(value: &str) -> String {
     })
 }
 
-/// Reads the URL until a successful answer meets the expectation, or the budget ends. Reads only: it answers `0`, or with
-/// `answer: "body"` the body as `{"body"}`.
+/// Reads the URL until a successful answer meets the expectation, or the budget ends. Reads only: it answers no output, or
+/// with `answer: "body"` the body as `{"body"}`.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for an input outside the admitted shape, `http.probe_unmet` when no answer within the budget met the
-/// expectation, and `http.probe_too_large` when the answer that met it is above 32 KiB for `answer: "body"`.
+/// expectation, and for `answer: "body"` `http.probe_body_invalid` for a body that is not UTF-8 and `http.probe_too_large`
+/// for one whose output does not fit one reply.
 pub fn probe(system: &impl System, input: &Value) -> Result<Probed, Failure> {
-    let input: Input = parse(input)?;
-    if !input.valid() {
+    let main = input
+        .as_object()
+        .is_none_or(|members| members.keys().all(|key| MAIN_KEYS.contains(&key.as_str())));
+    if main {
+        return probe_main(system, input).map(|()| Probed { output: None });
+    }
+    if !shaped(input) {
+        return Err(invalid("probe"));
+    }
+    let request: Request = parse(input)?;
+    if !request.valid() {
+        return Err(invalid("probe"));
+    }
+    probe_request(system, &request)
+}
+
+/// Main's probe, byte for byte: its decoding, its command line, its floor and its expectation on the lossy text.
+fn probe_main(system: &impl System, input: &Value) -> Result<(), Failure> {
+    let input: Main = parse(input)?;
+    let texts: Vec<&String> = input.contains.iter().chain(&input.lacks).collect();
+    if !admitted(&input.url, input.budget_ms, &texts) {
         return Err(invalid("probe"));
     }
     let unmet = |detail: &str| Failure::new("http.probe_unmet", detail.to_owned());
@@ -254,55 +354,112 @@ pub fn probe(system: &impl System, input: &Value) -> Result<Probed, Failure> {
         let outer = u32::try_from(limit.as_secs())
             .unwrap_or(u32::MAX)
             .saturating_add(2);
-        let pid = input.at.as_ref().map(|at| init_pid(system, at));
-        let last = if pid == Some(None) {
-            unmet("the instance does not run")
-        } else {
-            let argv = input.argv(pid.flatten(), &seconds);
-            let read = match (input.method, &input.body) {
-                (Some(Method::Post), body) => {
-                    system.run_input(outer, &argv, body.as_deref().unwrap_or_default().as_bytes())
-                }
-                _ => system.run(outer, &argv),
-            };
-            match read {
-                // An answer that arrives after the budget meets nothing: the wait is bounded by the budget, not by curl's last read.
-                Ok(_) if system.now() > deadline => unmet("the answer came after the budget"),
-                Ok(body) if input.met(&body) => {
-                    match input.at.as_ref().map(|at| init_pid(system, at)) {
-                        Some(after) if after != pid.flatten() => {
-                            unmet("the instance's process changed during the read")
-                        }
-                        _ if input.answer.is_none() => return Ok(Probed { body: None }),
-                        _ if body.len() > MAX_ANSWER => {
-                            return Err(Failure::new(
-                                "http.probe_too_large",
-                                format!("{} bytes", body.len()),
-                            ))
-                        }
-                        _ => return Ok(Probed { body: Some(body) }),
-                    }
-                }
-                Ok(_) => unmet("the answer does not meet the expectation"),
-                Err(_) => unmet("no successful answer"),
+        let last = match system.run(
+            outer,
+            &strings(&[
+                CURL,
+                "--globoff",
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--max-time",
+                &seconds,
+                "--",
+                &input.url,
+            ]),
+        ) {
+            // An answer that arrives after the budget meets nothing: the wait is bounded by the budget, not by curl's last read.
+            Ok(_) if system.now() > deadline => unmet("the answer came after the budget"),
+            Ok(body)
+                if input.contains.iter().all(|text| body.contains(text))
+                    && !input.lacks.iter().any(|text| body.contains(text)) =>
+            {
+                return Ok(())
             }
+            Ok(_) => unmet("the answer does not meet the expectation"),
+            Err(_) => unmet("no successful answer"),
         };
-        let left = deadline.saturating_duration_since(system.now());
-        if left.is_zero() {
-            return Err(last);
-        }
-        system.sleep(INTERVAL.min(left));
-        if system.now() >= deadline {
+        if wait(system, deadline) {
             return Err(last);
         }
     }
 }
 
-impl Probed {
-    /// The receipt's output for `answer: "body"`, `None` without it.
-    #[must_use]
-    pub fn output(self) -> Option<String> {
-        self.body
-            .map(|body| serde_json::json!({"body": body}).to_string())
+/// Waits before the next read; `true` when the budget has ended.
+fn wait(system: &impl System, deadline: Instant) -> bool {
+    let left = deadline.saturating_duration_since(system.now());
+    if left.is_zero() {
+        return true;
+    }
+    system.sleep(INTERVAL.min(left));
+    system.now() >= deadline
+}
+
+/// A request's probe: one deadline over every state read and every curl read, which gets only what is left of it.
+fn probe_request(system: &impl System, request: &Request) -> Result<Probed, Failure> {
+    let deadline = system.now() + Duration::from_millis(request.budget_ms);
+    loop {
+        let last = match read(system, request, deadline) {
+            Ok(body) if request.answer.is_some() => {
+                return body_output(body).map(|output| Probed {
+                    output: Some(output),
+                })
+            }
+            Ok(_) => return Ok(Probed { output: None }),
+            Err(miss) => miss,
+        };
+        if wait(system, deadline) {
+            return Err(last);
+        }
     }
 }
+
+/// One read: the body of an answer that met the expectation, or the miss.
+fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Vec<u8>, Failure> {
+    let unmet = |detail: &str| Failure::new("http.probe_unmet", detail.to_owned());
+    let pid = match &request.at {
+        Some(at) => {
+            Some(init_pid(system, at, deadline).ok_or_else(|| unmet("the instance does not run"))?)
+        }
+        None => None,
+    };
+    let left = deadline.saturating_duration_since(system.now());
+    if left.as_millis() == 0 {
+        return Err(unmet("the budget ended before the read"));
+    }
+    let seconds = format!("{:.3}", left.as_secs_f64());
+    let outer = u32::try_from(left.as_secs())
+        .unwrap_or(u32::MAX)
+        .saturating_add(2);
+    let stdin = (request.method == Some(Method::Post))
+        .then(|| request.body.as_deref().unwrap_or_default().as_bytes());
+    let (code, mut out) = system
+        .status_input(outer, &request.argv(pid, &seconds), stdin)
+        .map_err(|_| unmet("no successful answer"))?;
+    if code != Some(0) || out.len() < STATUS_DIGITS {
+        return Err(unmet("no successful answer"));
+    }
+    let status = out.split_off(out.len() - STATUS_DIGITS);
+    if !(status.as_slice() >= b"200".as_slice()
+        && status.as_slice() <= b"299".as_slice()
+        && status.iter().all(u8::is_ascii_digit))
+    {
+        return Err(unmet("the final status is not 2xx"));
+    }
+    if !request.met(&out) {
+        return Err(unmet("the answer does not meet the expectation"));
+    }
+    if let Some(at) = &request.at {
+        if init_pid(system, at, deadline) != pid {
+            return Err(unmet("the instance's process changed during the read"));
+        }
+    }
+    // An answer whose checks end after the budget meets nothing: the wait is bounded by the budget.
+    if system.now() > deadline {
+        return Err(unmet("the answer came after the budget"));
+    }
+    Ok(out)
+}
+
+/// The digits `--write-out %{http_code}` appends.
+const STATUS_DIGITS: usize = 3;

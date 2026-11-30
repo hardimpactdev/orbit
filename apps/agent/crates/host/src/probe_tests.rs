@@ -1,5 +1,5 @@
 //! `http.probe` against a scripted system: curl's answers and the Incus states come from queues whose last entry repeats,
-//! every command and its standard input are kept, and the clock moves only when the probe sleeps.
+//! every command and its standard input are kept, and the clock moves only when the probe sleeps or a state read takes time.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -10,28 +10,47 @@ use serde_json::{json, Value};
 
 use super::*;
 
+/// What curl answers: its exit code and its standard output's bytes.
+type Reply = Result<(Option<i32>, Vec<u8>), String>;
 /// One command line, with its standard input when it took one.
 type Ran = (Vec<String>, Option<Vec<u8>>);
 
 struct Script {
     root: tempfile::TempDir,
-    curl: RefCell<VecDeque<Result<String, String>>>,
-    states: RefCell<VecDeque<Result<String, String>>>,
-    /// Every command, with its standard input when it took one.
+    curl: RefCell<VecDeque<Reply>>,
+    /// Each state read: the time it takes and what Incus answers.
+    states: RefCell<VecDeque<(Duration, Result<String, String>)>>,
     ran: RefCell<Vec<Ran>>,
     clock: Cell<Instant>,
 }
 
+#[expect(clippy::unnecessary_wraps, reason = "a reply in the queue's type")]
+/// A successful answer of a request: the body, then the final status that `--write-out` appends.
+fn answered(body: &[u8], status: &str) -> Reply {
+    let mut out = body.to_vec();
+    out.extend_from_slice(status.as_bytes());
+    Ok((Some(0), out))
+}
+
+fn ok(body: &str) -> Reply {
+    answered(body.as_bytes(), "200")
+}
+
+#[expect(clippy::unnecessary_wraps, reason = "a reply in the queue's type")]
+/// curl's exit 22 for a status of 400 or above under `--fail`.
+fn failed() -> Reply {
+    Ok((Some(22), Vec::new()))
+}
+
+fn running(pid: u64) -> Value {
+    json!({"status": "Running", "pid": pid})
+}
+
 impl Script {
-    fn new(curl: &[Result<&str, &str>]) -> Self {
-        let owned = |list: &[Result<&str, &str>]| {
-            list.iter()
-                .map(|reply| reply.map(str::to_owned).map_err(str::to_owned))
-                .collect()
-        };
+    fn new(curl: Vec<Reply>) -> Self {
         Self {
             root: tempfile::tempdir().expect("a scratch root"),
-            curl: RefCell::new(owned(curl)),
+            curl: RefCell::new(curl.into()),
             states: RefCell::default(),
             ran: RefCell::default(),
             clock: Cell::new(Instant::now()),
@@ -39,21 +58,27 @@ impl Script {
     }
 
     fn states(self, states: &[Value]) -> Self {
-        *self.states.borrow_mut() = states.iter().map(|state| Ok(state.to_string())).collect();
+        *self.states.borrow_mut() = states
+            .iter()
+            .map(|state| (Duration::ZERO, Ok(state.to_string())))
+            .collect();
         self
     }
 
-    fn next(queue: &RefCell<VecDeque<Result<String, String>>>) -> Result<String, String> {
+    fn timed_states(self, states: Vec<(Duration, Result<String, String>)>) -> Self {
+        *self.states.borrow_mut() = states.into();
+        self
+    }
+
+    fn next<T: Clone>(queue: &RefCell<VecDeque<T>>) -> Option<T> {
         let mut queue = queue.borrow_mut();
         if queue.len() > 1 {
             queue.pop_front()
         } else {
             queue.front().cloned()
         }
-        .unwrap_or_else(|| Err("nothing scripted".to_owned()))
     }
 
-    /// The curl command lines, each without its `--max-time` value, which the clock sets.
     fn curls(&self) -> Vec<Vec<String>> {
         self.ran
             .borrow()
@@ -81,15 +106,19 @@ impl Script {
             .collect()
     }
 
-    fn answer(&self, argv: &[String], stdin: Option<&[u8]>) -> Result<String, String> {
+    fn state(&self, argv: &[String]) -> Result<String, String> {
+        self.ran.borrow_mut().push((argv.to_vec(), None));
+        let (cost, answer) = Self::next(&self.states)
+            .unwrap_or((Duration::ZERO, Err("nothing scripted".to_owned())));
+        self.clock.set(self.clock.get() + cost);
+        answer
+    }
+
+    fn reply(&self, argv: &[String], stdin: Option<&[u8]>) -> Reply {
         self.ran
             .borrow_mut()
             .push((argv.to_vec(), stdin.map(<[u8]>::to_vec)));
-        if argv[0] == "/usr/bin/incus" {
-            Self::next(&self.states)
-        } else {
-            Self::next(&self.curl)
-        }
+        Self::next(&self.curl).unwrap_or_else(|| Err("nothing scripted".to_owned()))
     }
 }
 
@@ -99,11 +128,22 @@ impl System for Script {
     }
 
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
-        self.answer(argv, None)
+        if argv[0] == "/usr/bin/incus" {
+            return self.state(argv);
+        }
+        match self.reply(argv, None)? {
+            (Some(0), out) => Ok(String::from_utf8_lossy(&out).into_owned()),
+            _ => Err("curl: (22) The requested URL returned error".to_owned()),
+        }
     }
 
-    fn run_input(&self, _seconds: u32, argv: &[String], stdin: &[u8]) -> Result<String, String> {
-        self.answer(argv, Some(stdin))
+    fn status_input(
+        &self,
+        _seconds: u32,
+        argv: &[String],
+        stdin: Option<&[u8]>,
+    ) -> Result<(Option<i32>, Vec<u8>), String> {
+        self.reply(argv, stdin)
     }
 
     fn status(&self, _seconds: u32, _argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
@@ -131,168 +171,293 @@ impl System for Script {
     }
 }
 
-/// The command line without `--max-time`'s value.
-fn shape(argv: &[String]) -> Vec<String> {
-    let mut argv = argv.to_vec();
-    let at = argv
-        .iter()
-        .position(|part| part == "--max-time")
-        .expect("--max-time");
-    argv[at + 1] = "<seconds>".to_owned();
-    argv
-}
-
 fn strings(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_owned()).collect()
 }
 
 const URL: &str = "https://10.0.0.2/api/v1/doctor";
-const CURL: [&str; 6] = [
-    "/usr/bin/curl",
-    "--globoff",
-    "--silent",
-    "--show-error",
-    "--fail",
-    "--max-time",
-];
 
-fn running(pid: u64) -> Value {
-    json!({"status": "Running", "pid": pid})
+/// Main's command line for one read with `--max-time <seconds>`.
+fn main_argv(seconds: &str) -> Vec<String> {
+    strings(&[
+        "/usr/bin/curl",
+        "--globoff",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--max-time",
+        seconds,
+        "--",
+        URL,
+    ])
+}
+
+/// A request's command line without options of its own.
+fn request_argv(seconds: &str) -> Vec<String> {
+    strings(&[
+        "/usr/bin/curl",
+        "--globoff",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--max-redirs",
+        "0",
+        "--write-out",
+        "%{http_code}",
+        "--max-time",
+        seconds,
+        "--",
+        URL,
+    ])
 }
 
 fn at() -> Value {
     json!({"instance": {"project": "fleet:1", "name": "copy-1"}})
 }
 
+fn state_read() -> Vec<String> {
+    strings(&[
+        "/usr/bin/incus",
+        "query",
+        "--",
+        "/1.0/instances/copy-1/state?project=fleet%3A1",
+    ])
+}
+
+/// Main's answers, by main's code: met, unmet with its reads and their limits, and refused.
 #[test]
-fn without_an_option_the_probe_runs_the_command_line_it_ran_before() {
-    let script = Script::new(&[Ok("ok")]);
+fn main_shapes_run_mains_command_line_and_answers_byte_for_byte() {
+    // The object and the three lengths of the positional array: url, budget, contains, lacks.
+    for input in [
+        json!({"url": URL, "budget_ms": 600, "contains": ["ok"]}),
+        json!([URL, 600]),
+        json!([URL, 600, ["ok"]]),
+        json!([URL, 600, ["ok"], ["bad"]]),
+    ] {
+        let script = Script::new(vec![Ok((Some(0), b"ok".to_vec()))]);
+        assert_eq!(
+            probe(&script, &input),
+            Ok(Probed { output: None }),
+            "{input}"
+        );
+        assert_eq!(script.curls(), vec![main_argv("0.600")], "{input}");
+        assert_eq!(script.inputs(), vec![None]);
+        assert_eq!(script.state_reads(), Vec::<Vec<String>>::new());
+    }
+    // Unmet: main reads at 0 ms, 250 ms and 500 ms, with its 500 ms floor, and stops at the budget.
+    for input in [
+        json!([URL, 600, ["ok"], ["bad"]]),
+        json!({"url": URL, "budget_ms": 600, "lacks": ["bad"]}),
+    ] {
+        let script = Script::new(vec![Ok((Some(0), b"ok bad".to_vec()))]);
+        assert_eq!(
+            probe(&script, &input).expect_err("unmet").code,
+            "http.probe_unmet"
+        );
+        assert_eq!(
+            script.curls(),
+            vec![main_argv("0.600"), main_argv("0.500"), main_argv("0.500")]
+        );
+    }
+    // A 3xx is a success in main's shape, as on main: it has no status check.
+    let script = Script::new(vec![Ok((Some(0), b"moved".to_vec()))]);
+    assert_eq!(
+        probe(&script, &json!([URL, 600, ["moved"]])),
+        Ok(Probed { output: None })
+    );
+    // Main's refusals: too long an array, a wrong type, an empty text, a bad scheme.
+    for input in [
+        json!([URL, 600, [], [], []]),
+        json!([URL]),
+        json!([URL, "600"]),
+        json!([URL, 600, [""]]),
+        json!(["file:///etc/shadow", 600]),
+        json!(null),
+        json!("x"),
+    ] {
+        let script = Script::new(vec![Ok((Some(0), b"ok".to_vec()))]);
+        assert_eq!(
+            probe(&script, &input).expect_err("refused").code,
+            "host.input_invalid",
+            "{input}"
+        );
+        assert_eq!(script.curls(), Vec::<Vec<String>>::new());
+    }
+}
+
+#[test]
+fn a_request_reads_the_final_status_with_a_fixed_write_out_and_one_deadline() {
+    let script = Script::new(vec![ok("ok")]);
     assert_eq!(
         probe(
             &script,
-            &json!({"url": URL, "budget_ms": 600, "contains": ["ok"]})
+            &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})
         ),
-        Ok(Probed { body: None })
+        Ok(Probed { output: None })
     );
-    let mut before = strings(&CURL);
-    before.extend(strings(&["<seconds>", "--", URL]));
-    assert_eq!(
-        script
-            .curls()
-            .iter()
-            .map(|argv| shape(argv))
-            .collect::<Vec<_>>(),
-        vec![before]
-    );
-    assert_eq!(script.inputs(), vec![None], "a GET takes no standard input");
-    assert_eq!(script.state_reads(), Vec::<Vec<String>>::new());
-    // `method: "GET"` and `insecure: false` are the defaults, and the command line is the same.
-    let script = Script::new(&[Ok("ok")]);
+    assert_eq!(script.curls(), vec![request_argv("0.600")]);
+    // No floor: the second read gets only the 350 ms left.
+    let script = Script::new(vec![ok("no"), ok("ok")]);
     assert_eq!(
         probe(
             &script,
-            &json!({"url": URL, "budget_ms": 600, "method": "GET", "insecure": false})
+            &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})
         ),
-        Ok(Probed { body: None })
+        Ok(Probed { output: None })
     );
-    let mut before = strings(&CURL);
-    before.extend(strings(&["<seconds>", "--", URL]));
-    assert_eq!(shape(&script.curls()[0]), before);
+    assert_eq!(
+        script.curls(),
+        vec![request_argv("0.600"), request_argv("0.350")]
+    );
+}
+
+#[test]
+fn a_request_needs_a_2xx_final_status() {
+    for status in ["301", "302", "304", "000", "100"] {
+        let script = Script::new(vec![answered(b"ok", status)]);
+        assert_eq!(
+            probe(
+                &script,
+                &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})
+            )
+            .expect_err("miss")
+            .code,
+            "http.probe_unmet",
+            "{status}"
+        );
+    }
+    let script = Script::new(vec![failed()]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "prefix": "ok"})
+        )
+        .expect_err("4xx")
+        .code,
+        "http.probe_unmet"
+    );
+    // The status is not part of the body: `{"a"}` then `204`.
+    let script = Script::new(vec![answered(br#"{"a"}"#, "204")]);
+    let probed = probe(
+        &script,
+        &json!({"url": URL, "budget_ms": 600, "prefix": "{", "answer": "body"}),
+    )
+    .expect("2xx");
+    let output: Value = serde_json::from_str(&probed.output.expect("an output")).expect("JSON");
+    assert_eq!(output, json!({"body": r#"{"a"}"#}));
+    // An output shorter than the status is no answer.
+    let script = Script::new(vec![Ok((Some(0), b"20".to_vec()))]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "insecure": true})
+        )
+        .expect_err("short")
+        .code,
+        "http.probe_unmet"
+    );
 }
 
 #[test]
 fn at_reads_in_the_instance_network_namespace_without_a_proxy() {
-    let script = Script::new(&[Ok("ok")]).states(&[running(4242)]);
+    let script = Script::new(vec![ok("ok")]).states(&[running(4242)]);
     assert_eq!(
         probe(&script, &json!({"url": URL, "budget_ms": 600, "at": at()})),
-        Ok(Probed { body: None })
+        Ok(Probed { output: None })
     );
-    let expected = strings(&[
-        "/usr/bin/nsenter",
-        "--net=/proc/4242/ns/net",
-        "--",
+    let mut expected = strings(&["/usr/bin/nsenter", "--net=/proc/4242/ns/net", "--"]);
+    expected.extend(strings(&[
         "/usr/bin/curl",
         "--globoff",
         "--silent",
         "--show-error",
         "--fail",
+        "--max-redirs",
+        "0",
+        "--write-out",
+        "%{http_code}",
         "--noproxy",
         "*",
         "--max-time",
-        "<seconds>",
+        "0.600",
         "--",
         URL,
-    ]);
-    assert_eq!(shape(&script.curls()[0]), expected);
+    ]));
+    assert_eq!(script.curls(), vec![expected]);
     // The state of that one instance is read before and again after the read; the project is one query value.
-    let state = strings(&[
-        "/usr/bin/incus",
-        "query",
-        "--",
-        "/1.0/instances/copy-1/state?project=fleet%3A1",
-    ]);
-    assert_eq!(script.state_reads(), vec![state.clone(), state]);
+    assert_eq!(script.state_reads(), vec![state_read(), state_read()]);
 }
 
 #[test]
-fn at_counts_a_read_whose_instance_process_changed_as_a_miss() {
-    // The pid changes during the first read: its answer may be another process's namespace, so the next read, with the new
-    // pid, answers.
-    let script = Script::new(&[Ok("ok")]).states(&[running(100), running(200)]);
+fn at_counts_a_read_whose_instance_process_changed_or_ended_as_a_miss() {
+    let script = Script::new(vec![ok("ok")]).states(&[running(100), running(200)]);
+    let probed = probe(
+        &script,
+        &json!({"url": URL, "budget_ms": 2000, "at": at(), "answer": "body"}),
+    )
+    .expect("met");
     assert_eq!(
-        probe(
-            &script,
-            &json!({"url": URL, "budget_ms": 2000, "at": at(), "answer": "body"})
-        ),
-        Ok(Probed {
-            body: Some("ok".to_owned())
-        })
+        serde_json::from_str::<Value>(&probed.output.expect("output")).expect("JSON"),
+        json!({"body": "ok"})
     );
     let nets: Vec<String> = script.curls().iter().map(|argv| argv[1].clone()).collect();
     assert_eq!(
         nets,
         vec!["--net=/proc/100/ns/net", "--net=/proc/200/ns/net"]
     );
-    // A pid that never holds still meets nothing within the budget.
-    let script = Script::new(&[Ok("ok")]).states(&[
-        running(100),
-        running(200),
-        running(300),
-        running(400),
-        running(500),
-        running(600),
-    ]);
-    script
-        .states
-        .borrow_mut()
-        .extend((700..800).map(|pid| Ok(running(pid).to_string())));
-    assert_eq!(
-        probe(&script, &json!({"url": URL, "budget_ms": 600, "at": at()}))
-            .expect_err("unstable")
-            .code,
-        "http.probe_unmet"
-    );
+    // A second read that fails, or answers stopped, is a miss.
+    for after in [
+        Err("Error: connection refused".to_owned()),
+        Ok(json!({"status": "Stopped", "pid": 0}).to_string()),
+    ] {
+        let script = Script::new(vec![ok("ok")]).timed_states(vec![
+            (Duration::ZERO, Ok(running(100).to_string())),
+            (Duration::ZERO, after.clone()),
+        ]);
+        assert_eq!(
+            probe(&script, &json!({"url": URL, "budget_ms": 600, "at": at()}))
+                .expect_err("miss")
+                .code,
+            "http.probe_unmet",
+            "{after:?}"
+        );
+        assert_eq!(
+            script.curls().len(),
+            1,
+            "after the second read, no curl runs: {after:?}"
+        );
+    }
 }
 
 #[test]
-fn at_on_an_instance_that_does_not_run_runs_no_curl() {
-    for state in [
-        json!({"status": "Stopped", "pid": 0}),
-        json!({"status": "Running", "pid": 0}),
-        json!({"status": "Running"}),
-        json!("no state"),
-    ] {
-        let script = Script::new(&[Ok("ok")]).states(&[state]);
+fn at_on_an_instance_without_a_pid_above_1_runs_no_curl() {
+    let states = [
+        json!({"status": "Stopped", "pid": 0}).to_string(),
+        json!({"status": "Running", "pid": 0}).to_string(),
+        json!({"status": "Running", "pid": 1}).to_string(),
+        json!({"status": "Running", "pid": 4_294_967_296_u64}).to_string(),
+        json!({"status": "Running", "pid": -5}).to_string(),
+        json!({"status": "Running"}).to_string(),
+        json!("no state").to_string(),
+        "{\"status\": \"Running\", \"pid\": ".to_owned(),
+        "not JSON".to_owned(),
+    ];
+    for state in states {
+        let script =
+            Script::new(vec![ok("ok")]).timed_states(vec![(Duration::ZERO, Ok(state.clone()))]);
         assert_eq!(
             probe(&script, &json!({"url": URL, "budget_ms": 600, "at": at()}))
-                .expect_err("not running")
+                .expect_err("no pid")
                 .code,
-            "http.probe_unmet"
+            "http.probe_unmet",
+            "{state}"
         );
-        assert_eq!(script.curls(), Vec::<Vec<String>>::new());
+        assert_eq!(script.curls(), Vec::<Vec<String>>::new(), "{state}");
     }
-    let script = Script::new(&[Ok("ok")]);
-    *script.states.borrow_mut() = VecDeque::from([Err("Error: Instance not found".to_owned())]);
+    let script = Script::new(vec![ok("ok")]).timed_states(vec![(
+        Duration::ZERO,
+        Err("Error: Instance not found".to_owned()),
+    )]);
     assert_eq!(
         probe(&script, &json!({"url": URL, "budget_ms": 600, "at": at()}))
             .expect_err("missing")
@@ -300,31 +465,65 @@ fn at_on_an_instance_that_does_not_run_runs_no_curl() {
         "http.probe_unmet"
     );
     assert_eq!(script.curls(), Vec::<Vec<String>>::new());
-    // The instance starts within the budget.
-    let script =
-        Script::new(&[Ok("ok")]).states(&[json!({"status": "Stopped", "pid": 0}), running(7)]);
+}
+
+#[test]
+fn a_slow_state_read_shares_the_budget_with_curl() {
+    // The first read takes 400 ms of 600: curl gets the 200 ms left.
+    let script = Script::new(vec![ok("ok")]).timed_states(vec![
+        (Duration::from_millis(400), Ok(running(9).to_string())),
+        (Duration::ZERO, Ok(running(9).to_string())),
+    ]);
     assert_eq!(
-        probe(&script, &json!({"url": URL, "budget_ms": 2000, "at": at()})),
-        Ok(Probed { body: None })
+        probe(&script, &json!({"url": URL, "budget_ms": 600, "at": at()})),
+        Ok(Probed { output: None })
     );
+    assert_eq!(script.curls()[0][script.curls()[0].len() - 3], "0.200");
+    // The first read takes the whole budget: no curl runs.
+    let script = Script::new(vec![ok("ok")]).timed_states(vec![(
+        Duration::from_millis(600),
+        Ok(running(9).to_string()),
+    )]);
+    assert_eq!(
+        probe(&script, &json!({"url": URL, "budget_ms": 600, "at": at()}))
+            .expect_err("no time")
+            .code,
+        "http.probe_unmet"
+    );
+    assert_eq!(script.curls(), Vec::<Vec<String>>::new());
+    // The second read ends after the budget: the answer met the expectation and the pid held, yet it is no success.
+    let script = Script::new(vec![ok("ok")]).timed_states(vec![
+        (Duration::ZERO, Ok(running(9).to_string())),
+        (Duration::from_millis(700), Ok(running(9).to_string())),
+    ]);
+    assert_eq!(
+        probe(&script, &json!({"url": URL, "budget_ms": 600, "at": at()}))
+            .expect_err("late")
+            .code,
+        "http.probe_unmet"
+    );
+    assert_eq!(script.curls().len(), 1);
 }
 
 #[test]
 fn a_post_sends_its_body_and_headers_as_data() {
-    let script = Script::new(&[Ok(r#"{"data":{"healthy":true}}"#)]);
+    let script = Script::new(vec![ok(r#"{"data":{"healthy":true}}"#)]);
     let input = json!({
         "url": URL, "budget_ms": 600, "method": "POST", "body": "{\"secret\":1}", "insecure": true,
         "headers": [{"name": "Host", "value": "gateway.test"}, {"name": "Content-Type", "value": "application/json"}],
         "prefix": r#"{"data":{"healthy":true"#,
     });
-    assert_eq!(probe(&script, &input), Ok(Probed { body: None }));
-    let argv = shape(&script.curls()[0]);
+    assert_eq!(probe(&script, &input), Ok(Probed { output: None }));
     let expected = strings(&[
         "/usr/bin/curl",
         "--globoff",
         "--silent",
         "--show-error",
         "--fail",
+        "--max-redirs",
+        "0",
+        "--write-out",
+        "%{http_code}",
         "--insecure",
         "--header",
         "Host: gateway.test",
@@ -333,88 +532,92 @@ fn a_post_sends_its_body_and_headers_as_data() {
         "--data-binary",
         "@-",
         "--max-time",
-        "<seconds>",
+        "0.600",
         "--",
         URL,
     ]);
-    assert_eq!(argv, expected);
-    assert!(
-        !argv.iter().any(|part| part.contains("secret")),
-        "the body is never an argument"
-    );
+    assert_eq!(script.curls(), vec![expected]);
     assert_eq!(script.inputs(), vec![Some(b"{\"secret\":1}".to_vec())]);
-    // A POST without a body sends an empty one.
-    let script = Script::new(&[Ok("ok")]);
+    // A POST without a body sends an empty one; a GET sends none.
+    let script = Script::new(vec![ok("ok")]);
     assert_eq!(
         probe(
             &script,
             &json!({"url": URL, "budget_ms": 600, "method": "POST"})
         ),
-        Ok(Probed { body: None })
+        Ok(Probed { output: None })
     );
     assert_eq!(script.inputs(), vec![Some(Vec::new())]);
+    let script = Script::new(vec![ok("ok")]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "method": "GET"})
+        ),
+        Ok(Probed { output: None })
+    );
+    assert_eq!(script.inputs(), vec![None]);
 }
 
 #[test]
-fn prefix_is_the_start_of_the_body() {
-    let script = Script::new(&[
-        Ok(r#"{"data":{"healthy":false}}"#),
-        Ok(r#"x{"data":{"healthy":true}}"#),
-        Ok(r#"{"data":{"healthy":true}}"#),
+fn the_expectation_reads_the_raw_bytes() {
+    let script = Script::new(vec![
+        ok(r#"{"data":{"healthy":false}}"#),
+        ok(r#"x{"data":{"healthy":true}}"#),
+        ok(r#"{"data":{"healthy":true}}"#),
     ]);
     let input = json!({"url": URL, "budget_ms": 2000, "prefix": r#"{"data":{"healthy":true"#, "answer": "body"});
-    assert_eq!(
-        probe(&script, &input),
-        Ok(Probed {
-            body: Some(r#"{"data":{"healthy":true}}"#.to_owned())
-        })
-    );
+    let output: Value =
+        serde_json::from_str(&probe(&script, &input).expect("met").output.expect("output"))
+            .expect("JSON");
+    assert_eq!(output, json!({"body": r#"{"data":{"healthy":true}}"#}));
     assert_eq!(script.curls().len(), 3);
-    let script = Script::new(&[Ok("no")]);
+    // Bytes that are not UTF-8 meet `contains` and `lacks` as bytes, without `answer`.
+    let script = Script::new(vec![answered(b"\xffok\xfe", "200")]);
     assert_eq!(
         probe(
             &script,
-            &json!({"url": URL, "budget_ms": 600, "prefix": "yes"})
-        )
-        .expect_err("unmet")
-        .code,
-        "http.probe_unmet"
-    );
-}
-
-#[test]
-fn answer_body_returns_the_first_answer_that_meets_the_expectation() {
-    let script = Script::new(&[
-        Err("curl: (22) The requested URL returned error: 503"),
-        Ok(r#"{"data":[]}"#),
-        Ok(r#"{"data":[{"name":"a"}]}"#),
-    ]);
-    let probed = probe(
-        &script,
-        &json!({"url": URL, "budget_ms": 2000, "contains": ["\"name\""], "answer": "body"}),
-    )
-    .expect("met");
-    let output: Value = serde_json::from_str(&probed.output().expect("an output")).expect("JSON");
-    assert_eq!(output, json!({"body": r#"{"data":[{"name":"a"}]}"#}));
-    // Without `answer`, there is no output.
-    assert_eq!(Probed { body: None }.output(), None);
-}
-
-#[test]
-fn answer_body_refuses_a_body_above_32_kib() {
-    let at_bound = "a".repeat(32 * 1024);
-    let script = Script::new(&[Ok(&at_bound)]);
-    assert_eq!(
-        probe(
-            &script,
-            &json!({"url": URL, "budget_ms": 600, "answer": "body"})
+            &json!({"url": URL, "budget_ms": 600, "contains": ["ok"], "lacks": ["\u{fffd}"], "insecure": false})
         ),
-        Ok(Probed {
-            body: Some(at_bound)
-        })
+        Ok(Probed { output: None })
     );
-    let above = "a".repeat(32 * 1024 + 1);
-    let script = Script::new(&[Ok(&above)]);
+}
+
+#[test]
+fn answer_body_refuses_a_body_that_is_not_utf8_and_never_converts_it() {
+    let script = Script::new(vec![answered(b"ok\xff", "200")]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "prefix": "ok", "answer": "body"})
+        )
+        .expect_err("bytes")
+        .code,
+        "http.probe_body_invalid"
+    );
+    assert_eq!(script.curls().len(), 1, "the refusal ends the probe");
+}
+
+#[test]
+fn answer_body_fits_the_output_that_dispatch_admits() {
+    use orbit_executor_core::relay::MAX_OUTPUT_BYTES;
+    // `"{\"body\":\"…\"}"`: 17 bytes around the body once the output is encoded as the reply's string.
+    let fits = "a".repeat(MAX_OUTPUT_BYTES - 17);
+    let script = Script::new(vec![ok(&fits)]);
+    let output = probe(
+        &script,
+        &json!({"url": URL, "budget_ms": 600, "answer": "body"}),
+    )
+    .expect("fits")
+    .output
+    .expect("output");
+    assert!(orbit_executor_core::relay::output_fits(&output));
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).expect("JSON"),
+        json!({"body": fits})
+    );
+    let over = "a".repeat(MAX_OUTPUT_BYTES - 16);
+    let script = Script::new(vec![ok(&over)]);
     assert_eq!(
         probe(
             &script,
@@ -425,26 +628,52 @@ fn answer_body_refuses_a_body_above_32_kib() {
         "http.probe_too_large"
     );
     // Without `answer`, the size does not matter.
-    let script = Script::new(&[Ok(&above)]);
+    let script = Script::new(vec![ok(&over)]);
     assert_eq!(
-        probe(&script, &json!({"url": URL, "budget_ms": 600})),
-        Ok(Probed { body: None })
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "insecure": true})
+        ),
+        Ok(Probed { output: None })
     );
 }
 
 #[test]
-fn the_probe_refuses_inputs_outside_their_shape() {
+fn a_request_refuses_inputs_outside_their_one_shape() {
     let header = |name: &str, value: &str| json!({"url": URL, "budget_ms": 600, "headers": [{"name": name, "value": value}]});
     let nine: Vec<Value> = (0..9)
         .map(|n| json!({"name": format!("X-{n}"), "value": "v"}))
         .collect();
     let refused = [
-        json!({"url": URL, "budget_ms": 600, "prefix": ""}),
+        // Only an omitted `at` selects the Node; each member has its one shape.
+        json!({"url": URL, "budget_ms": 600, "at": null}),
+        json!({"url": URL, "budget_ms": 600, "at": [{"project": "default", "name": "copy-1"}]}),
+        json!({"url": URL, "budget_ms": 600, "at": {"instance": ["default", "copy-1"]}}),
+        json!({"url": URL, "budget_ms": 600, "headers": [["X-A", "v"]]}),
+        json!({"url": URL, "budget_ms": 600, "headers": {"name": "X-A", "value": "v"}}),
+        json!({"url": URL, "budget_ms": 600, "method": {"GET": null}}),
+        json!({"url": URL, "budget_ms": 600, "answer": {"body": null}}),
+        json!({"url": URL, "budget_ms": 600, "method": null}),
+        json!({"url": URL, "budget_ms": 600, "method": "POST", "body": null}),
+        json!({"url": URL, "budget_ms": 600, "prefix": null}),
+        json!({"url": URL, "budget_ms": 600, "answer": null}),
+        json!({"url": URL, "budget_ms": 600, "headers": null}),
+        json!({"url": URL, "budget_ms": 600, "insecure": null}),
+        json!({"url": URL, "budget_ms": 600, "insecure": "yes"}),
         json!({"url": URL, "budget_ms": 600, "method": "PUT"}),
         json!({"url": URL, "budget_ms": 600, "method": "get"}),
+        json!({"url": URL, "budget_ms": 600, "answer": "json"}),
+        json!({"url": URL, "budget_ms": 600, "command": ["/bin/sh"]}),
+        // Texts are not empty.
+        json!({"url": URL, "budget_ms": 600, "prefix": ""}),
+        json!({"url": URL, "budget_ms": 600, "insecure": true, "contains": [""]}),
+        json!({"url": URL, "budget_ms": 600, "insecure": true, "lacks": [""]}),
+        // The body.
         json!({"url": URL, "budget_ms": 600, "body": "x"}),
         json!({"url": URL, "budget_ms": 600, "method": "GET", "body": "x"}),
-        json!({"url": URL, "budget_ms": 600, "method": "POST", "body": "a".repeat(4097)}),
+        json!({"url": URL, "budget_ms": 600, "method": "POST", "body": "a".repeat(1025)}),
+        json!({"url": URL, "budget_ms": 600, "method": "POST", "body": "é".repeat(513)}),
+        // Headers.
         json!({"url": URL, "budget_ms": 600, "headers": nine}),
         header("Content-Length", "1"),
         header("transfer-encoding", "chunked"),
@@ -454,38 +683,41 @@ fn the_probe_refuses_inputs_outside_their_shape() {
         header("", "v"),
         header("@file", "v"),
         header("X-A", ""),
-        header("X-A", "a\r\nX-B: b"),
+        header("X-A", " "),
+        header("X-A", "\t"),
+        header("X-A", " v"),
+        header("X-A", "v "),
+        header("X-A", "a\rb"),
         header("X-A", "a\nb"),
         header("X-A", "a\0b"),
         json!({"url": URL, "budget_ms": 600, "headers": [{"name": "X-A", "value": "v", "extra": 1}]}),
-        json!({"url": URL, "budget_ms": 600, "insecure": "yes"}),
-        json!({"url": URL, "budget_ms": 600, "answer": "json"}),
+        // The instance.
         json!({"url": URL, "budget_ms": 600, "at": {"instance": {"project": "default", "name": "-bad"}}}),
         json!({"url": URL, "budget_ms": 600, "at": {"instance": {"project": "a/b", "name": "copy-1"}}}),
+        json!({"url": URL, "budget_ms": 600, "at": {"instance": {"project": "a\0b", "name": "copy-1"}}}),
         json!({"url": URL, "budget_ms": 600, "at": {"instance": {"project": "default"}}}),
         json!({"url": URL, "budget_ms": 600, "at": {"instance": {"project": "default", "name": "copy-1", "pid": 1}}}),
         json!({"url": URL, "budget_ms": 600, "at": {"project": "default", "name": "copy-1"}}),
-        json!({"url": URL, "budget_ms": 600, "command": ["/bin/sh"]}),
     ];
     for input in refused {
-        let script = Script::new(&[Ok("ok")]).states(&[running(5)]);
+        let script = Script::new(vec![ok("ok")]).states(&[running(5)]);
         assert_eq!(
             probe(&script, &input).expect_err("refused").code,
             "host.input_invalid",
             "{input}"
         );
-        assert!(script.ran.borrow().is_empty(), "{input} ran a command");
+        assert_eq!(script.ran.borrow().len(), 0, "{input} ran a command");
     }
-    // The bounds themselves are admitted: 4 KiB of body, 8 headers, any RFC 9110 token name.
+    // The bounds themselves are admitted: 1 KiB of body, 8 headers, any RFC 9110 token name, inner white space.
     let eight: Vec<Value> = (0..8)
         .map(|n| json!({"name": format!("X-{n}!#$%&'*+.^_`|~"), "value": "v w"}))
         .collect();
-    let script = Script::new(&[Ok("ok")]);
+    let script = Script::new(vec![ok("ok")]);
     assert_eq!(
         probe(
             &script,
-            &json!({"url": URL, "budget_ms": 600, "method": "POST", "body": "a".repeat(4096), "headers": eight})
+            &json!({"url": URL, "budget_ms": 600, "method": "POST", "body": "a".repeat(1024), "headers": eight})
         ),
-        Ok(Probed { body: None })
+        Ok(Probed { output: None })
     );
 }

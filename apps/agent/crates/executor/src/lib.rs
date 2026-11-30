@@ -422,10 +422,10 @@ fn ensured(ensured: orbit_executor_host::Ensured) -> Outcome {
     ensured.report.map_or(Outcome::Applied { changes: ensured.changes }, |stdout| Outcome::Output { stdout })
 }
 
-/// `http.probe`'s answer: no change, or with `answer: "body"` the body as JSON in the receipt's output. A body whose JSON
-/// does not fit one reply fails `http.probe_too_large`, as one above 32 KiB does.
+/// `http.probe`'s answer: no change, or with `answer: "body"` its `{"body"}` in the receipt's output, which the primitive has
+/// fitted to one reply with the rule [`bounded_output`] applies.
 fn probed(probed: orbit_executor_host::Probed) -> Outcome {
-    probed.output().map_or(Outcome::Applied { changes: 0 }, |stdout| bounded_output(stdout).unwrap_or_else(|_| Outcome::failed("http.probe_too_large")))
+    probed.output.map_or(Outcome::Applied { changes: 0 }, |stdout| bounded_output(stdout).unwrap_or_else(|_| Outcome::failed("http.probe_too_large")))
 }
 
 /// A primitive's text as its answer.
@@ -625,13 +625,52 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_answers_no_change_or_its_body_and_refuses_a_body_whose_json_does_not_fit_a_reply() {
-        assert_eq!(super::probed(orbit_executor_host::Probed { body: None }), super::Outcome::Applied { changes: 0 });
-        let Outcome::Output { stdout } = super::probed(orbit_executor_host::Probed { body: Some("{\"a\":1}".to_owned()) }) else { panic!("an output") };
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout).expect("JSON"), serde_json::json!({"body": "{\"a\":1}"}));
-        // 32 KiB of quotes is within the primitive's bound and encodes to twice that, above one reply.
-        let escaped = Some("\"".repeat(32 * 1024));
-        assert_eq!(super::probed(orbit_executor_host::Probed { body: escaped }), super::Outcome::failed("http.probe_too_large"));
+    fn a_probe_answers_no_change_or_its_body_up_to_what_dispatch_admits() {
+        use orbit_executor_core::relay::MAX_OUTPUT_BYTES;
+        assert_eq!(super::probed(orbit_executor_host::Probed { output: None }), super::Outcome::Applied { changes: 0 });
+        // `{"body":"…"}` encoded once more as the reply's string: the body's quotes and its wrapper count, 4 + 16 bytes.
+        let wrapper = serde_json::to_string(&serde_json::json!({"body": ""}).to_string()).expect("JSON").len();
+        let fits = "a".repeat(MAX_OUTPUT_BYTES - wrapper);
+        let output = orbit_executor_host::body_output(fits.clone().into_bytes()).expect("fits");
+        let Outcome::Output { stdout } = super::probed(orbit_executor_host::Probed { output: Some(output) }) else { panic!("an output") };
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout).expect("JSON"), serde_json::json!({"body": fits}));
+        let over = "a".repeat(MAX_OUTPUT_BYTES - wrapper + 1);
+        assert_eq!(orbit_executor_host::body_output(over.into_bytes()).expect_err("too large").code, "http.probe_too_large");
+        // Escapes count: one quote takes four bytes once the output is encoded as the reply's string.
+        let quotes = "\"".repeat((MAX_OUTPUT_BYTES - wrapper) / 4 + 1);
+        assert_eq!(orbit_executor_host::body_output(quotes.into_bytes()).expect_err("escaped").code, "http.probe_too_large");
+        assert_eq!(orbit_executor_host::body_output(vec![0xff, 0xfe]).expect_err("not UTF-8").code, "http.probe_body_invalid");
+    }
+
+    #[test]
+    fn an_order_with_a_1_kib_probe_body_fits_the_signed_order_wire_limit() {
+        use base64::Engine as _;
+        // ExecutorOrderSigner's rule: `base64(payload) . base64(signature)` is at most 4096 bytes (MaxWireBytes, the
+        // executor's MAX_ORDER_BYTES), the payload `json_encode` of the order, ids of up to 128 characters.
+        let id = "9".repeat(128);
+        let input = serde_json::json!({
+            "url": "https://255.255.255.255/api/v1/doctor",
+            "budget_ms": 60_000,
+            "at": {"instance": {"project": "p".repeat(64), "name": "n".repeat(63)}},
+            "method": "POST",
+            "body": "a".repeat(orbit_executor_host::PROBE_MAX_BODY),
+            "insecure": true,
+            "headers": [
+                {"name": "Host", "value": "h".repeat(253)},
+                {"name": "Accept", "value": "application/json"},
+                {"name": "Content-Type", "value": "application/json"},
+            ],
+            "prefix": "{\"data\":{\"healthy\":true",
+            "answer": "body",
+        });
+        let payload = serde_json::json!({
+            "action": "http.probe", "node": id, "target": id, "operation": id, "nonce": "f".repeat(32),
+            "expires_ms": 9_999_999_999_999_u64, "input": input,
+        })
+        .to_string();
+        let engine = base64::engine::general_purpose::STANDARD;
+        let wire = format!("{}.{}", engine.encode(payload.as_bytes()), engine.encode([0_u8; 64]));
+        assert!(wire.len() <= orbit_executor_core::order::MAX_ORDER_BYTES, "{} bytes", wire.len());
     }
 
     #[test]

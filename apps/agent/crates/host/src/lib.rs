@@ -82,7 +82,7 @@ pub use file::file_ensure;
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
 pub use line::line_ensure;
-pub use probe::{probe, Probed};
+pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};
 pub use trust::trust_ensure;
 pub use unit::{unit_ensure, unit_ensure_answer, Ensured};
@@ -133,14 +133,15 @@ pub trait System {
     /// A message when the command cannot start.
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String>;
 
-    /// Runs a command as [`System::run`] does, in the executor's own environment, with `stdin` on its standard input, and
-    /// returns its standard output.
+    /// Runs a command as [`System::status`] does, in the executor's own environment, with `stdin` on its standard input when
+    /// given, and returns its exit code, `None` when a signal ended it, and its standard output as the exact bytes.
     ///
     /// # Errors
     ///
-    /// The command's standard error when it fails or cannot start.
-    fn run_input(&self, seconds: u32, argv: &[String], stdin: &[u8]) -> Result<String, String> {
+    /// A message when the command cannot start.
+    fn status_input(&self, seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<(Option<i32>, Vec<u8>), String> {
         use std::io::Write as _;
+        let Some(stdin) = stdin else { return self.status(seconds, argv) };
         let mut child = Command::new(TIMEOUT)
             .arg(seconds.to_string())
             .args(argv)
@@ -154,11 +155,7 @@ pub trait System {
             let _ = input.write_all(stdin);
         }
         let output = child.wait_with_output().map_err(|error| error.to_string())?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
-        }
+        Ok((output.status.code(), output.stdout))
     }
 
     /// Runs a command that changes the host, with a time limit and a clean environment that holds only a fixed `PATH`, and
@@ -532,11 +529,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_content"]),
         // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
         (5, "http.probe", &["http.probe.at"]),
-        // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input.
+        // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input,
+        // and a 2xx final status.
         (5, "http.probe", &["http.probe.request"]),
         // `http.probe` takes `prefix`: text the body must start with.
         (5, "http.probe", &["http.probe.prefix"]),
-        // `http.probe` takes `answer: "body"`: the answer that met the expectation returns `{"body"}`, at most 32 KiB.
+        // `http.probe` takes `answer: "body"`: the answer that met the expectation returns `{"body"}`, fitted to one reply.
         (5, "http.probe", &["http.probe.body"]),
     ]
 }

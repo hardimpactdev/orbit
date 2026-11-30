@@ -807,21 +807,32 @@ Deviation from main, for safety: a file with a PEM block openssl cannot read (en
 
 #### `http.probe`'s options
 
-Each option is optional. Without it, the probe runs the `curl` command line it ran before the option existed. Every name, header and body comes from the order. curl keeps `--fail`, so a non-2xx answer is a miss within the budget.
+An order in main's shape runs main's `curl` command line and wait, byte for byte. Main's shape is a positional array `[url, budget_ms, contains, lacks]` of two to four members, or an object with only `url`, `budget_ms`, `contains` and `lacks`. The options exist only in the object form. Every name, header and body comes from the order.
 
-`at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Incus API's `/1.0/instances/<name>/state` (`incus query`). The names are checked as `file.ensure`'s `at` checks them.
+An object with any other member is a request. curl keeps `--fail`, and adds `--max-redirs 0` and `--write-out %{http_code}`. A request succeeds only on a 2xx final status, so a 3xx, a 304 or a status of 400 or above is a miss within the budget. One deadline covers the Incus state reads and each `curl` read, and `curl` gets only what is left of it as `--max-time`. An answer whose checks end after the deadline is a miss.
 
-The probe reads that state again after each read that would answer. When the instance stopped or its pid changed, the pid may have named another process's namespace. That answer is a miss, and the next read uses the new pid. An instance that does not run, or that Incus does not know, is a miss within the budget, and no `curl` runs.
+A request's members have one shape each. Only an omitted `at` selects the Node. `"at": null`, a positional array for `at` or `instance`, a header given as an array, an enum given as an object, and an explicit `null` for `method`, `body`, `prefix`, `answer`, `headers` or `insecure` fail `host.input_invalid` before any command runs.
 
-`method`, `body`, `headers` and `insecure` (feature `http.probe.request`) shape the request. `method` is `GET`, the default, or `POST`. A `POST` sends `body`, at most 4 KiB, with `--data-binary @-` on curl's standard input, never on its command line. Without `body`, a `POST` sends an empty one. `body` with `GET` or without `method` refuses.
+`at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Incus API's `/1.0/instances/<name>/state` (`incus query`), and must be above 1. The names are checked as `file.ensure`'s `at` checks them.
 
-`headers` holds at most 8 `{"name", "value"}` pairs, each sent as `--header "<name>: <value>"`. The name is an RFC 9110 token. `Content-Length`, `Transfer-Encoding` and `Connection` refuse, because curl owns them. The value holds no CR, LF or NUL, and it is not empty: curl reads an empty value as the removal of its own header. `insecure: true` adds `--insecure`.
+The probe reads that state again after each read that would answer. When the instance stopped, the read failed or the pid changed, the pid may have named another process's namespace. That answer is a miss, and the next read uses the new pid. An instance that does not run, or that Incus does not know, is a miss within the budget, and no `curl` runs.
 
-`prefix` (feature `http.probe.prefix`) is text the body must start with, beside `contains` and `lacks`. An empty `prefix` refuses.
+`method`, `body`, `headers` and `insecure` (feature `http.probe.request`) shape the request. `method` is `GET`, the default, or `POST`. A `POST` sends `body`, at most 1 KiB of raw bytes, with `--data-binary @-` on curl's standard input, never on its command line. Without `body`, a `POST` sends an empty one. `body` with `GET` or without `method` refuses. An order with a 1 KiB body fits the 4096 bytes that `ExecutorOrderSigner` signs, which a Rust test checks; the `instance.fleet` flow sends `{}`.
 
-`answer: "body"` (feature `http.probe.body`) returns `{"body"}` as `output`: the body of the first successful answer that meets the expectation. A body above 32 KiB, or one whose JSON does not fit one reply, fails `http.probe_too_large`.
+`headers` holds at most 8 `{"name", "value"}` pairs, each sent as `--header "<name>: <value>"`. The name is an RFC 9110 token. `Content-Length`, `Transfer-Encoding` and `Connection` refuse, because curl owns them. The value is not empty, has no leading or trailing white space, and holds no CR, LF or NUL. curl reads an empty value as the removal of its own header. `insecure: true` adds `--insecure`.
 
-Any other value, an unknown field or a refused header fails `host.input_invalid` before any command runs.
+`prefix` (feature `http.probe.prefix`) is text the body must start with, beside `contains` and `lacks`. Each `prefix`, `contains` and `lacks` text must not be empty. A request matches them against the raw bytes of the body.
+
+`answer: "body"` (feature `http.probe.body`) returns `{"body"}` as `output`: the body of the first successful answer that meets the expectation. The encoded body must fit 61,440 bytes (`MAX_OUTPUT_BYTES`, what dispatch admits): the output `{"body": "…"}`, encoded once more as the JSON string the relay's reply carries.
+
+`http.probe` answers these codes:
+
+| Code | When |
+| --- | --- |
+| `host.input_invalid` | The input is outside its shape, before any command runs |
+| `http.probe_unmet` | No answer within the budget met the expectation |
+| `http.probe_too_large` | With `answer: "body"`, the encoded body does not fit 61,440 bytes |
+| `http.probe_body_invalid` | With `answer: "body"`, the body is not UTF-8; it is never converted |
 
 #### Features of the host family
 
