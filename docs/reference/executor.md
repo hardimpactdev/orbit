@@ -151,8 +151,8 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
-| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`); through a socket inside a root (feature `incus.socket_root`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
@@ -1184,10 +1184,32 @@ The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles`, `force` and `socket` | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
-| `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket` and `expanded` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` also its type, `ephemeral` and expanded disks. Reads only, outside the journal. |
+| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles`, `force`, `socket` and `socket_root` | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
+| `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket`, `socket_root`, `expanded` and `ready` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` also its type, `ephemeral` and expanded disks; with `ready` it first waits until Incus is ready. Reads only, outside the journal. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
+
+##### The socket inside a root
+
+`incus.instance.ensure` and `incus.instance.read` also take `socket_root` (feature `incus.socket_root`): an absolute Node folder, such as another Incus's instance root, under which `socket` is resolved. The Gateway sends the paths of Incus's own layout, `/var/lib/incus/containers/<project>_<name>/rootfs` and `/var/lib/incus/unix.socket`. The Rust code holds no root path; its only fixed path is Incus's own default socket, `/var/lib/incus/unix.socket`, which an order without `socket` takes, inside the root when it names one.
+
+- Only an omitted `socket_root` means a Node socket. A `null` or any other value that is not a string fails `incus.input_invalid` before any connect.
+- With `socket_root`, a `null` `socket` fails `incus.input_invalid` too. Without it, a `null` `socket` is the default socket, as before.
+- `socket_root` is any absolute spelling of a folder: `/`, a trailing `/`, repeated separators and `.` parts are fine.
+- The primitive drops those parts lexically, never by following a link. A `..` part or a NUL byte fails `incus.input_invalid`.
+- It opens the folder once, before its first request, as `O_PATH | O_DIRECTORY`. A folder it cannot open, missing or not a folder, fails `incus.api_failed`.
+
+Each connect resolves the socket inside that folder:
+
+- At each connect it resolves `socket` under that folder with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, then connects through `/proc/self/fd/<fd>` of what it resolved.
+- A link under the root is taken from the root, an absolute one and one with `..` alike.
+- So no link reaches a socket outside the root, such as the Node's own Incus.
+- A `/proc` magic link fails.
+- A socket that does not resolve, or does not answer, fails `incus.api_failed`, as an unreachable socket does; with `ready`, the wait tries again until its deadline.
+- `socket` under a root must be a plain absolute path, else `incus.input_invalid` before any request.
+- A plain path has no empty, `.` or `..` part, so no trailing `/`, and no NUL byte.
+
+The desired state, the requests and the read-back are the same as through a plain socket. Without `socket_root`, `socket` is a Node path as before, and the primitive is byte-identical to an executor without the feature. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
 
 It reads `GET /1.0/instances/<name>?project=<project>`; a 404 is a missing instance.
 
@@ -1251,6 +1273,17 @@ With `"expanded": true` (feature `incus.instance.read_expanded`) the answer adds
 - `pool`, `source` and `path` are the device's own values, or `null` where it has none. The root disk has no `source`; a host folder has no `pool`.
 - `origin` is `instance` for a key in the instance's own devices, also over a profile's device of that key.
 - `origin` is `profile` for a key that only a profile holds.
+
+With `"ready": true` (feature `incus.instance.read_ready`) the read first waits, as `incus admin waitready` does:
+
+- It sends `GET /internal/ready`. Ready means HTTP 200.
+- It reads the answer to its end but does not parse the body. A 200 without an envelope is ready.
+- Any other status, a 202 with a sync envelope included, is not ready. Neither is a missing socket or a refused connect.
+- Until then it tries the connect and the request again every 500 ms.
+- Once Incus answers, the read runs as without the option, within the same `timeout_seconds`.
+- When the deadline ends the wait, it fails `incus.operation_timeout`. Every other failure is the plain read's.
+
+Without `ready`, or with `false`, the read sends no ready request and is byte-identical to that of an executor without the feature. The option takes only a boolean, else `incus.input_invalid` before any request. An earlier executor refuses the unknown field, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
 
 Without `expanded`, or with `false`, the answer is byte-identical to that of an executor without the feature. The option takes only a boolean, else `incus.input_invalid` before any request. With `expanded`, an answer without a string `type`, a boolean `ephemeral`, an object `devices` and `expanded_devices`, or with a disk field that is not a string, fails `incus.api_failed`. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
 
@@ -1336,6 +1369,8 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 | `incus.instance.read_expanded` | `incus.instance.read` | `expanded: true` |
 | `incus.instance.stop_frozen` | `incus.instance.ensure` | A forced stop of a `Frozen` instance |
 | `incus.volume.absent_snapshots` | `incus.volume.ensure` | `with_snapshots` on `absent` |
+| `incus.instance.read_ready` | `incus.instance.read` | `ready: true` |
+| `incus.socket_root` | `incus.instance.read` and `incus.instance.ensure` | `socket_root` |
 
 ### The docker family
 
