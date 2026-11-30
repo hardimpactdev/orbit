@@ -556,5 +556,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_at"]),
         // `systemd.unit.restart` takes `reset_failed: true`: a unit the first read finds `failed` is reset before its restart.
         (5, "systemd.unit.restart", &["systemd.unit.restart_reset_failed"]),
+        // `systemd.unit.signal` takes `at`: the unit inside one running Incus instance, signalled as root through `incus exec`.
+        (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
     ]
 }

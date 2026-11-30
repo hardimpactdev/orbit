@@ -2,7 +2,7 @@
 //! A restart or a signal is not a desired state, so the executor binds it to its order instead: the journal answers a
 //! repeat of the order with its recorded result and never runs a recovered one again (`Action::at_most_once`).
 //!
-//! With `at`, a restart runs the same calls inside one Incus instance on the Node, as root through `incus exec`, once `incus
+//! With `at`, a restart or a signal runs the same calls inside one Incus instance on the Node, as root through `incus exec`, once `incus
 //! query` has read the instance as running ([`crate::at::At::exec`]). With `reset_failed`, a unit the first read finds
 //! `failed` is reset before its restart.
 
@@ -321,17 +321,22 @@ pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: At
 }
 
 /// Sends one signal from the fixed set to the unit's main process, once. Answers `{"state": "delivered", "signal",
-/// "main_pid"}`.
+/// "main_pid"}`. With `at`, the unit inside that instance, read running first, with the same calls as root through `incus
+/// exec`; the `main_pid` is the instance's own.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for a unit name, signal or budget outside the admitted shape, `unit.not_loaded` for a unit systemd
-/// has not loaded, `unit.not_running` for a unit with no main process, `unit.signal_failed` for a failed read or a signal
-/// systemd did not deliver, and `unit.signal_timeout` when the budget ends before a call answers.
+/// `host.input_invalid` for a unit name, signal, budget or `at` outside the admitted shape, `unit.not_loaded` for a unit
+/// systemd has not loaded, `unit.not_running` for a unit with no main process, `unit.signal_failed` for a failed read, a
+/// signal systemd did not deliver or with `at` an instance that is not running, and `unit.signal_timeout` when the budget ends before a call answers.
 pub fn unit_signal(system: &impl System, input: &serde_json::Value) -> Result<String, Failure> {
-    let input: SignalInput = parse(input)?;
-    let unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms, None)?;
+    let (input, at) = crate::at::take(input)?;
+    let input: SignalInput = parse(&input)?;
+    let unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms, at.as_ref())?;
     let call = |call: Call| call.into_failure("unit.signal_failed", "unit.signal_timeout", &input.unit);
+    if let Some(at) = &at {
+        unit.running(at).map_err(call)?;
+    }
     let before = unit.loaded("unit.signal_failed", "unit.signal_timeout")?;
     if before.main_pid == 0 {
         return Err(Failure::new("unit.not_running", format!("{} has no main process", input.unit)));
