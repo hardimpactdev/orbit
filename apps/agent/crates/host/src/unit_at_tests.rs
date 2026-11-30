@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::{strings, unit_read, unit_restart, Attempt, Exit, Failure, System};
+use crate::{strings, unit_read, unit_restart, unit_signal, Attempt, Exit, Failure, System};
 
 const UNIT: &str = "tunnel.service";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -82,7 +82,7 @@ impl Guest {
         let verb = if argv.get(1).map(String::as_str) == Some("query") {
             "query"
         } else {
-            ["reset-failed", "restart", "show"]
+            ["reset-failed", "restart", "show", "kill"]
                 .into_iter()
                 .find(|verb| argv.iter().any(|part| part == verb))
                 .unwrap_or_default()
@@ -159,6 +159,7 @@ impl Guest {
                 *self.active.borrow_mut() = "inactive";
                 done(String::new())
             }
+            ["kill", "--kill-who=main", "--signal=SIGHUP"] => done(String::new()),
             ["restart", "--no-block"] => {
                 *self.invocation.borrow_mut() += 1;
                 *self.entered.borrow_mut() += 1000;
@@ -719,4 +720,77 @@ fn both_unit_actions_fail_a_state_query_they_cannot_use_before_any_command_in_th
         Err("unit.restart_failed")
     );
     assert_eq!(guest.argvs(), [query(), query()]);
+}
+
+fn signal(guest: &Guest, input: &Value) -> Result<Value, &'static str> {
+    unit_signal(guest, input)
+        .map(|answer| serde_json::from_str(&answer).expect("JSON"))
+        .map_err(|failure| failure.code)
+}
+
+const KILL: &[&str] = &["kill", "--kill-who=main", "--signal=SIGHUP"];
+
+#[test]
+fn signal_at_reads_the_state_first_then_signals_the_main_process_inside_once() {
+    let guest = Guest::new();
+    assert_eq!(
+        signal(&guest, &json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 5000, "at": at()})),
+        Ok(json!({"state": "delivered", "signal": "SIGHUP", "main_pid": 42}))
+    );
+    assert_eq!(guest.argvs(), [query(), inside("5.000", RESTART_SHOW), inside("5.000", KILL)]);
+    // A stopped instance or one that is not there fails before any call inside.
+    for status in [Some("Stopped"), Some("Frozen"), None] {
+        let guest = Guest::new();
+        *guest.status.borrow_mut() = status;
+        assert_eq!(
+            signal(&guest, &json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 5000, "at": at()})),
+            Err("unit.signal_failed"),
+            "{status:?}"
+        );
+        assert_eq!(guest.argvs(), [query()]);
+    }
+    // A budget spent by the query leaves nothing for the read inside: the signal times out and nothing is signalled.
+    let guest = Guest::new();
+    guest.costs.borrow_mut().push(("query", Duration::from_secs(5)));
+    assert_eq!(
+        signal(&guest, &json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 5000, "at": at()})),
+        Err("unit.signal_timeout")
+    );
+    assert_eq!(guest.argvs(), [query()]);
+}
+
+#[test]
+fn signal_without_at_runs_on_the_node_call_for_call_as_before() {
+    for input in [
+        json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 5000}),
+        json!([UNIT, false, "SIGHUP", 5000]),
+    ] {
+        let guest = Guest::new();
+        assert_eq!(
+            signal(&guest, &input),
+            Ok(json!({"state": "delivered", "signal": "SIGHUP", "main_pid": 42})),
+            "{input}"
+        );
+        assert_eq!(guest.argvs(), [node(RESTART_SHOW), node(KILL)], "{input}");
+    }
+}
+
+#[test]
+fn signal_orders_outside_the_shape_are_refused_before_any_call() {
+    let guest = Guest::new();
+    let instance = |project: &str, name: &str| json!({"instance": {"project": project, "name": name}});
+    for input in [
+        json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 1000, "at": null}),
+        json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 1000, "at": [instance("copies", "copy-1")]}),
+        json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 1000, "at": {"instance": {"project": "copies", "name": "copy-1", "user": "root"}}}),
+        json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 1000, "at": instance("copies", "copy_1")}),
+        json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 1000, "at": instance("my_copies", "copy-1")}),
+        json!({"unit": UNIT, "signal": "SIGSTOP", "budget_ms": 1000, "at": at()}),
+        json!({"unit": "worker@1.service", "signal": "SIGHUP", "budget_ms": 1000, "at": at()}),
+        json!({"unit": UNIT, "signal": "SIGHUP", "budget_ms": 999, "at": at()}),
+        json!([UNIT, false, "SIGHUP", 1000, at()]),
+    ] {
+        assert_eq!(signal(&guest, &input), Err("host.input_invalid"), "{input}");
+    }
+    assert_eq!(guest.argvs(), Vec::<Vec<String>>::new());
 }

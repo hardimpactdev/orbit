@@ -1713,6 +1713,19 @@
                     "codex": "package/vendor/x86_64-unknown-linux-musl/bin/codex"
                 }
             },
+            "grok": {
+                "version": "1.0.52",
+                "node_only": true,
+                "artifacts": {
+                    "amd64": {
+                        "url": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.52.tgz",
+                        "sha512": "838e6eb07f5e7fc3e22411152df7a590a7b5de2c71ee98de9916fa10306aa7e9caae40f1e309fa55d1684ce5549de049ee35e3f610a4237e2786eb2032d59756"
+                    }
+                },
+                "bin": {
+                    "grok": "package/bin/grok.br"
+                }
+            },
             "antigravity": {
                 "version": "1.5.20",
                 "artifacts": {
@@ -1726,15 +1739,15 @@
                 }
             },
             "conn-server": {
-                "version": "0.6.2",
+                "version": "0.6.3",
                 "artifacts": {
                     "amd64": {
-                        "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.6.2/conn-server-0.6.2-linux-x64.tar.gz",
-                        "sha256": "1402cf12b83ea56c71096d21a64feeb062797998e565f45e38c6bb4dcc06853d"
+                        "url": "https://github.com/nckrtl/conn/releases/download/conn-server-v0.6.3/conn-server-0.6.3-linux-x64.tar.gz",
+                        "sha256": "314d53bcc620722a974fbe525252a29e2bd76eabb9bdd83482dfb507b4871fde"
                     }
                 },
                 "bin": {
-                    "conn-server": "conn-server-0.6.2-linux-x64/conn-server"
+                    "conn-server": "conn-server-0.6.3-linux-x64/conn-server"
                 }
             },
             "chrome-headless-shell": {

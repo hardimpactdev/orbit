@@ -1,0 +1,30 @@
+sequenceDiagram
+  %% docs/reference/tools.md#release-tools
+  %% status: draft
+  %% command: tool:install · tool:update · tool:remove · tool:converge
+  %% kind: tool.release
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant SW as Swamp<br/>serve on Node 209
+  participant N as Node 12<br/>reached over ssh
+  CLI->>GW: tool:install antigravity<br/>--node=12 --manager=release
+  %%> Command:
+  %%> - `orbit tool:install antigravity --node=12 --manager=release`
+  Note over GW: Validate, record the Tool<br/>Tool: installing
+  %%> Requirements:
+  %%> - the package is a pin of the recipe's agent folder with one binary, not `conn-server`; the version is the pin's (`tool.release_pin_unavailable`)
+  GW->>SW: Start run, release intent<br/>operation-tool-release
+  GW-->>CLI: 202 Accepted
+  SW->>N: Download, check, unpack<br/>tool-release.yml
+  %%> What it does:
+  %%> - downloads the tarball and checks its SHA-256 before it unpacks anything (`tool.release_checksum_mismatch`)
+  %%> - unpacks into a new version folder, checks the binary (`tool.release_layout_mismatch`), and moves a new link onto `/opt/orbit-clients/bin/<bin>` with one rename
+  %%> - a removal drops the link and the version folders
+  SW-->>GW: result.json<br/>its outcome
+  %%> Output:
+  %%> - the projection records the linked version on the Tool, or the failure with its code; a failure keeps the old link

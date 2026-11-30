@@ -662,7 +662,7 @@ final readonly class RecordCommandActivity
         try {
             $input = $this->jsonInspector->inspect(
                 $request->getContent(),
-                ['role', 'converge_existing', 'postgres_process_id', 'clickhouse_process_id'],
+                ['role', 'converge_existing', 'postgres_process_id', 'clickhouse_process_id', 'clients'],
             );
         } catch (UnexpectedValueException) {
             return [];
@@ -1046,7 +1046,8 @@ final readonly class RecordCommandActivity
             && RoleName::tryFrom($role) instanceof RoleName
             && (! array_key_exists('converge_existing', $input) || is_bool($input['converge_existing']))
             && (! array_key_exists('postgres_process_id', $input) || is_int($input['postgres_process_id']))
-            && (! array_key_exists('clickhouse_process_id', $input) || is_int($input['clickhouse_process_id']));
+            && (! array_key_exists('clickhouse_process_id', $input) || is_int($input['clickhouse_process_id']))
+            && (! array_key_exists('clients', $input) || is_array($input['clients']));
     }
 
     private function callerIp(Request $request): string

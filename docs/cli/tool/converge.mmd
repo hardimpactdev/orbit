@@ -18,10 +18,16 @@ sequenceDiagram
   %%> Requirements:
   %%> - the Node is active and SSH-managed on Linux or macOS
   %%> - the caller has access to the Node and no competing write owns a selected manager on this Node
-  %%> - admit all eligible Tools, or only the selected memberships, and the apt repositories they reference; one on another repository's URI and suite is refused
+  %%> - a `release` Tool that failed its install or update, or links another version than it desires, goes to `tool.release`, its own phase (the `tool/release` chart), not this workflow
+  %%> - admit all eligible Tools, or only the selected memberships, a selected `release` Tool among them, and the apt repositories they reference; one on another repository's URI and suite is refused
   alt no registered Tools
     GW-->>CLI: Complete · changed 0
   else registered Tools
+    opt a `release` Tool failed its install or update, or links another version
+      GW->>SW: Start run, release intent<br/>operation-tool-release
+      %%> What it does:
+      %%> - one `tool.release` per such Tool, started once the request is valid; the converge receipt names them in `release_operations`
+    end
     GW->>SW: Start Tools-only Operation
     GW-->>CLI: 202 Accepted
     SW->>N: Publish apt repositories<br/>over pinned SSH

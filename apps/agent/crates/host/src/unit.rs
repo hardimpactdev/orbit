@@ -1,6 +1,8 @@
 //! `systemd.unit.ensure`: one unit, enabled or disabled, running or stopped. Lifted from `Site::php_unit` of the route
 //! family; the unit name comes from input. `strict` keeps the process family's rules: exact states, one code per phase, a
-//! final stop, a reported read-back, and a boot policy alone.
+//! final stop, a reported read-back, and a boot policy alone. A strict order may take `at`: the same calls run inside one
+//! running Incus instance on the Node, as root through `incus exec`, and a unit systemd reports with `NeedDaemonReload=yes`
+//! there is loaded again with `systemctl daemon-reload` before its first read counts.
 
 use std::sync::LazyLock;
 
@@ -9,6 +11,7 @@ use std::time::Duration;
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::at::At;
 use crate::{invalid, parse, strings, Failure, System};
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -90,12 +93,16 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
     {
         return Err(invalid("state, report and final_stop"));
     }
-    let input: Input = parse(input)?;
+    let (input, at) = crate::at::take(input)?;
+    let input: Input = parse(&input)?;
+    if at.is_some() && !input.strict {
+        return Err(invalid("at takes strict"));
+    }
     if !UNIT.is_match(&input.unit) || input.unit.starts_with('-') || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
         return Err(invalid("unit"));
     }
     if input.strict {
-        return strict(system, &input);
+        return strict(system, &input, at.as_ref());
     }
     let (Some(state), None, None) = (input.state, input.report, input.final_stop) else {
         return Err(invalid("state, report and final_stop"));
@@ -153,15 +160,20 @@ pub fn unit_ensure_answer(system: &impl System, input: &serde_json::Value) -> Re
 /// first read, or a change that fails or outlasts `budget_ms`; `unit.missing` for a complete first read that is not `loaded`;
 /// `unit.stop_failed` for a final stop that fails or outlasts `budget_ms`; `unit.read_failed` for a failed or incomplete
 /// read-back; `unit.state_mismatch` for a read-back that differs.
-fn strict(system: &impl System, input: &Input) -> Result<Ensured, Failure> {
+///
+/// With `at`, `incus query` first reads the instance as running, else `unit.apply_failed`; every call then runs inside it
+/// through [`At::exec`] with the same limit, and the reads also ask for `NeedDaemonReload`. A first read that answers `yes`
+/// runs `systemctl daemon-reload` once, counted as a change, and the read after it is the one taken as found.
+fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensured, Failure> {
     if input.final_stop.is_some() && input.state != Some(State::Stopped) {
         return Err(invalid("final_stop"));
     }
     let limit = Duration::from_millis(input.budget_ms);
     // Each call gets the whole limit to itself, in the executor's own environment, as each of the process family's calls got
     // `timeout 20`. Only `timeout`'s exit says whether the limit ended the call: a late wakeup after an answer is the answer.
+    let run = |argv: Vec<String>, code: &'static str| system.run_for(limit, &at.map_or_else(|| argv.clone(), |at| at.exec(limit, &argv))).map_err(|error| Failure::new(code, error));
     let systemctl = |args: &[&str], code: &'static str| {
-        let exit = system.run_for(limit, &[strings(&[SYSTEMCTL]), strings(args), strings(&["--", &input.unit])].concat()).map_err(|error| Failure::new(code, error))?;
+        let exit = run([strings(&[SYSTEMCTL]), strings(args), strings(&["--", &input.unit])].concat(), code)?;
         match exit.code {
             Some(0) => Ok(String::from_utf8_lossy(&exit.stdout).into_owned()),
             // `timeout` exits 124 when the limit ended the call, and 137 when it had to kill it.
@@ -169,13 +181,29 @@ fn strict(system: &impl System, input: &Input) -> Result<Ensured, Failure> {
             _ => Err(Failure::new(code, String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
         }
     };
-    let before = shown(&systemctl, input, "unit.apply_failed")?;
+    let mut changes = 0;
+    if let Some(at) = at {
+        let exit = system.run_for(limit, &at.state()).map_err(|error| Failure::new("unit.apply_failed", error))?;
+        if exit.code != Some(0) {
+            return Err(Failure::new("unit.apply_failed", String::from_utf8_lossy(&exit.stderr).trim().to_owned()));
+        }
+        at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(|detail| Failure::new("unit.apply_failed", detail))?;
+    }
+    let mut before = shown(&systemctl, input, at, "unit.apply_failed")?;
+    if before.reload {
+        // `daemon-reload` takes no unit: systemd loads every changed unit file again.
+        let exit = run(strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
+        if exit.code != Some(0) {
+            return Err(Failure::new("unit.apply_failed", format!("{}: daemon-reload exited {:?}", input.unit, exit.code)));
+        }
+        changes += 1;
+        before = shown(&systemctl, input, at, "unit.apply_failed")?;
+    }
     if before.load != "loaded" {
         return Err(Failure::new("unit.missing", format!("{} load state {}", input.unit, before.load)));
     }
     let file = if input.enabled { "enabled" } else { "disabled" };
     let active = input.state.map(|state| if state == State::Running { "active" } else { "inactive" });
-    let mut changes = 0;
     if before.file != file {
         systemctl(&[if input.enabled { "enable" } else { "disable" }], "unit.apply_failed")?;
         changes += 1;
@@ -190,8 +218,9 @@ fn strict(system: &impl System, input: &Input) -> Result<Ensured, Failure> {
         // converge's stop does, and counts no change.
         systemctl(&["stop"], "unit.stop_failed")?;
     }
-    let after = shown(&systemctl, input, "unit.read_failed")?;
-    if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) {
+    let after = shown(&systemctl, input, at, "unit.read_failed")?;
+    // With `at`, convergence also needs systemd to have loaded the unit file as it is now.
+    if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) || after.reload {
         return Err(Failure::new(
             "unit.state_mismatch",
             format!("{}: LoadState={} ActiveState={} SubState={} UnitFileState={}", input.unit, after.load, after.active, after.sub, after.file),
@@ -217,19 +246,29 @@ struct Shown {
     sub: String,
     file: String,
     next_elapse: Option<String>,
+    /// `NeedDaemonReload=yes`, read only with `at`.
+    reload: bool,
 }
 
 /// One strict read, the process family's `systemctl show`. A failed read, or one that leaves out `LoadState`,
-/// `ActiveState`, `SubState`, `UnitFileState` or, with `report`, `NextElapseUSecRealtime`, is `code`.
-fn shown(systemctl: &impl Fn(&[&str], &'static str) -> Result<String, Failure>, input: &Input, code: &'static str) -> Result<Shown, Failure> {
-    let shown = systemctl(
-        &["show", "--property=LoadState", "--property=ActiveState", "--property=SubState", "--property=UnitFileState", "--property=NextElapseUSecRealtime"],
-        code,
-    )?;
+/// `ActiveState`, `SubState`, `UnitFileState` or, with `report`, `NextElapseUSecRealtime`, is `code`. With `at`, the read
+/// also asks for `NeedDaemonReload`.
+fn shown(systemctl: &impl Fn(&[&str], &'static str) -> Result<String, Failure>, input: &Input, at: Option<&At>, code: &'static str) -> Result<Shown, Failure> {
+    let mut properties = vec!["show", "--property=LoadState", "--property=ActiveState", "--property=SubState", "--property=UnitFileState", "--property=NextElapseUSecRealtime"];
+    if at.is_some() {
+        properties.push("--property=NeedDaemonReload");
+    }
+    let shown = systemctl(&properties, code)?;
     let value = |name: &str| shown.lines().find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))).map(|value| value.trim().to_owned());
     let next_elapse = value("NextElapseUSecRealtime");
+    // With `at`, the property is required and must be one systemd's two answers.
+    let reload = match (at.is_some(), value("NeedDaemonReload").as_deref()) {
+        (false, _) | (true, Some("no")) => false,
+        (true, Some("yes")) => true,
+        (true, _) => return Err(Failure::new(code, format!("{}: NeedDaemonReload is missing or not yes or no", input.unit))),
+    };
     match (value("LoadState"), value("ActiveState"), value("SubState"), value("UnitFileState")) {
-        (Some(load), Some(active), Some(sub), Some(file)) if input.report != Some(true) || next_elapse.is_some() => Ok(Shown { load, active, sub, file, next_elapse }),
+        (Some(load), Some(active), Some(sub), Some(file)) if input.report != Some(true) || next_elapse.is_some() => Ok(Shown { load, active, sub, file, next_elapse, reload }),
         _ => Err(Failure::new(code, format!("{}: systemd left a property out", input.unit))),
     }
 }

@@ -227,6 +227,8 @@ Containers reach AI models through the Node's [container model forwarder](/refer
 
 Antigravity (`agy`) uses the Gemini routes on the model forwarder with `X-Goog-Api-Key` and the placeholder key rendered into the container's settings.
 
+The container's provider instances and its `GOOGLE_GEMINI_BASE_URL` come from the ai-router extension's one client mapping, which agent Nodes share ([Routed agent clients](/reference/ai-router#routed-agent-clients)).
+
 ### Agent development servers
 
 Host nftables table `orbit_instance_dev_ports` redirects WireGuard TCP ports `1024`–`65535` (excluding host-bound ports) to Caddy `:444` so developers can reach dev servers running inside containers.

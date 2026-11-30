@@ -20,6 +20,8 @@ Every result that the CLI prints carries a Gateway request ID. That ID is the li
 
 `instance:update` records the requested `branch` in Activity input, including a refused update with a valid branch. Shared paths stay omitted. `instance:auto-deploy:enable` and `:disable` take no input, so their Activity records only the command and outcome; so do `project:review-and-merge:enable` and `:disable`. `project:update` records its setting fields, including `merge_check` and `default_auto_deploy`. The outcome says whether the request succeeded; `instance:show` reports the stored `deployment_branch`.
 
+`node:role:add` records the requested `role`, `converge_existing`, the Analytics storage Process IDs and, for `agent`, its `clients` list in Activity input.
+
 Project development deploy step changes record `project:dev-deploy-step:create`, `project:dev-deploy-step:update`, or `project:dev-deploy-step:destroy`. Their Activity input omits commands, including on refused requests. Use the request ID to find a step edit without exposing its shell command.
 
 [Project Document](/reference/project-documents) commands record their operation, target path, caller, outcome, and request ID. Activity input is empty for this family, including refused writes, so document bytes are never parsed or recorded before authorization. Storage credentials remain redacted. The Documents extension contributes this rule through the `ActivityInputRedaction` [plug-in point](/reference/extensions#plug-in-points), so it applies while `documents` is off too.

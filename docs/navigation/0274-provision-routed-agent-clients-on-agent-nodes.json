@@ -1,0 +1,12 @@
+{
+  "navigation": [
+    {
+      "tab": "Decisions",
+      "group": "Records",
+      "order": 274,
+      "pages": [
+        "decisions/0274-provision-routed-agent-clients-on-agent-nodes"
+      ]
+    }
+  ]
+}

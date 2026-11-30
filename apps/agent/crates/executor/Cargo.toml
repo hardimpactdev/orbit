@@ -35,6 +35,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"
 async-nats = { version = "=0.51.0", default-features = false, features = ["ring", "jetstream", "nuid", "server_2_14"] }
 
 [dev-dependencies]
+# Opens a sealed file.read answer in the read dispatch test.
+crypto_box = { version = "0.9", default-features = false, features = ["seal", "salsa20", "getrandom", "std"] }
 # Signs a Gateway-shaped order for the read dispatch test.
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 tempfile = "3"

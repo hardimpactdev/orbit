@@ -117,10 +117,12 @@ final readonly class ToolConvergeProjection implements DirectOperationLateResult
                 return $locked;
             }
             $this->observations->settle($locked, $plans, $tools, $repositories);
+            // The release runs the converge started beside the shared phase (StartToolConvergeAction).
+            $releases = array_values(array_filter((array) ($locked->input['release_operations'] ?? []), is_int(...)));
 
             return $this->direct->project($locked, [...$data, 'status' => $success ? 'succeeded' : 'failed', 'error_code' => $success ? null : ($code ?? 'operation.native_failed')],
                 ['changed' => $changed, 'tools' => $tools, 'repositories' => $repositories, 'cleanup_complete' => $cleanup,
-                    'outcome' => $success ? ($changed === 0 ? 'unchanged' : 'applied') : 'failed']);
+                    'outcome' => $success ? ($changed === 0 && $releases === [] ? 'unchanged' : 'applied') : 'failed', 'release_operations' => $releases]);
         });
     }
 }

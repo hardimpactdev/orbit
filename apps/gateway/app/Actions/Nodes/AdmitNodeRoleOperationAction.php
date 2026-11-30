@@ -61,20 +61,23 @@ final readonly class AdmitNodeRoleOperationAction
         private RouteRemovalGuard $routes,
     ) {}
 
-    public function add(Node $node, RoleName $role, bool $converge = false, ?AnalyticsRoleSettings $analytics = null, ?string $requestId = null, bool $duringProvisioning = false, bool $full = false): Operation
+    /** @param  list<string>|null  $agentClients  the `clients` input of the `agent` role: the CLIs its routed client converge wires to the AI router */
+    public function add(Node $node, RoleName $role, bool $converge = false, ?AnalyticsRoleSettings $analytics = null, ?string $requestId = null, bool $duringProvisioning = false, bool $full = false, ?array $agentClients = null): Operation
     {
         $kind = $converge ? 'node.role_converge' : 'node.role_add';
         if (($existing = $this->idempotency->replay($kind)) !== null) {
             return $existing;
         }
 
-        return DB::transaction(function () use ($node, $role, $converge, $analytics, $requestId, $duringProvisioning, $kind, $full): Operation {
+        return DB::transaction(function () use ($node, $role, $converge, $analytics, $requestId, $duringProvisioning, $kind, $full, $agentClients): Operation {
             $node = Node::query()->lockForUpdate()->findOrFail($node->id);
             if ($role === RoleName::Database && (! is_string($node->wireguard_ip) || $node->wireguard_ip === '')) {
                 throw new ResourceOperationException('database.wireguard_ip_missing', 'The database role requires its recorded WireGuard address.', 422);
             }
             $light = $this->roles->definition($role)->recordOnly;
-            if ($light && $converge) {
+            // A record-only role has no host work to converge. The one input such a role holds, the agent role's `clients`, changes
+            // through a convergence that records it.
+            if ($light && $converge && ! ($role === RoleName::Agent && $agentClients !== null)) {
                 throw new ResourceOperationException('validation.failed', "Role [{$role->value}] is only recorded by the Gateway and has no host work to converge.", 422);
             }
             if ($duringProvisioning || ($light ? $node->status !== LifecycleStatus::Active : ! app(ManagedNodeEligibility::class)->allows($node))) {
@@ -94,8 +97,16 @@ final readonly class AdmitNodeRoleOperationAction
             if ($existing !== null && ! $converge && ! ($role === RoleName::Ingress && $existing->status === LifecycleStatus::Active)) {
                 throw new RoleAssignmentException("Role [{$role->value}] is already assigned; explicit convergence is required.");
             }
+            if ($light && $converge) {
+                return $this->recordAgentClients($node, $existing, $agentClients ?? [], $requestId);
+            }
             if ($light) {
-                return $this->recordLightAdd($node, $role, $requestId);
+                $operation = $this->recordLightAdd($node, $role, $requestId);
+                if ($agentClients !== null && $operation->wasRecentlyCreated) {
+                    app(RecordAgentClientsAction::class)->execute($node, $agentClients);
+                }
+
+                return $operation;
             }
             if ($role === RoleName::Analytics) {
                 app(ProcessOwnershipClaim::class)->forNode($node->id, PlausibleProcess::NAME);
@@ -215,6 +226,30 @@ final readonly class AdmitNodeRoleOperationAction
         $clusterId = $role === RoleName::Router ? $node->roles()->where('role', $role)->first()?->cluster_id : null;
 
         return is_int($clusterId) ? app(ClusterRouterOperationLock::class)->run($clusterId, $admit) : $admit();
+    }
+
+    /**
+     * A change of the agent role's `clients` on its active assignment: a succeeded convergence that records the new selection. The
+     * routed client converge reads it on its next pass (docs/decisions/0274-provision-routed-agent-clients-on-agent-nodes.md#r3-clients-input-and-client-profile).
+     *
+     * @param  list<string>  $clients
+     */
+    private function recordAgentClients(Node $node, NodeRole $assignment, array $clients, ?string $requestId): Operation
+    {
+        if ($assignment->status !== LifecycleStatus::Active) {
+            throw new RoleAssignmentException("Role [agent] cannot converge from status [{$assignment->status->value}].");
+        }
+
+        return $this->operations->record('node.role_converge', 'node', $node->id, $node->id,
+            ['node_id' => $node->id, 'role' => RoleName::Agent->value, 'converge' => true, 'clients' => $clients],
+            ['node_id' => $node->id, 'role' => RoleName::Agent->value, 'clients' => $clients],
+            'operator', $requestId, lockKey: OperationStore::lockKey('node', $node->id),
+            with: static function () use ($node, $clients): array {
+                app(RecordAgentClientsAction::class)->execute($node, $clients);
+
+                return [];
+            },
+        );
     }
 
     /** A record-only role such as `agent` needs no host convergence, so the Gateway records the active assignment and a succeeded Operation at once. */

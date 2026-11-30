@@ -61,7 +61,9 @@ final readonly class InstanceFolderPlan
             $runtime = self::vitePlus($runtime, $folders->vitePlus);
         }
         $runtime = [...$runtime, 'scripts' => ['btrfstune' => self::Btrfstune, ...($production ? [] : ['laravel-lsp-root' => self::LaravelLspRoot])], ...$mount];
-        $agent = ['path' => InstanceHostIntent::AgentFolder, 'parts' => self::parts($folders->agent), 'notes' => InstanceNotes::all(), ...$mount];
+        // A CLI only agent Nodes install, such as grok, stays out of the containers' agent folder.
+        $agent = ['path' => InstanceHostIntent::AgentFolder, 'parts' => self::parts(array_filter($folders->agent, static fn (FolderPin $pin): bool => ! $pin->nodeOnly)),
+            'notes' => InstanceNotes::all(), ...$mount];
 
         return ['runtime' => ['version' => self::version($runtime), ...$runtime], 'agent' => ['version' => self::version($agent), ...$agent]];
     }

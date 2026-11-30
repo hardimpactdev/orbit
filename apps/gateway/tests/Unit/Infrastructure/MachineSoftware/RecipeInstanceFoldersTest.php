@@ -31,7 +31,10 @@ it('reads the two shared folders, a tool part with the tool\'s own pin', functio
         ->and($recipe->instances->vitePlus?->part)->toBe('vite-plus')
         ->and($recipe->instances->vitePlus?->vp)->toBe($recipe->tools['vp'])
         ->and($recipe->instances->vitePlus?->node)->toBe($node->version)
-        ->and(array_keys($recipe->instances->agent))->toBe(['t3', 'claude-code', 'codex', 'antigravity', 'conn-server', 'chrome-headless-shell', 'agent-browser'])
+        ->and(array_keys($recipe->instances->agent))->toBe(['t3', 'claude-code', 'codex', 'grok', 'antigravity', 'conn-server', 'chrome-headless-shell', 'agent-browser'])
+        // grok installs only on agent Nodes, through its vp Tool: the containers' agent folder leaves it out.
+        ->and([$recipe->instances->agent['grok']->version, $recipe->instances->agent['grok']->nodeOnly])->toBe(['1.0.52', true])
+        ->and(array_column(InstanceFolderPlan::for($recipe->instances)['agent']['parts'], 'name'))->not->toContain('grok')
         ->and($recipe->instances->runtime['node']->artifact)->toBe($node->artifacts['amd64'])
         ->and($recipe->instances->runtime['node']->version)->toBe($node->version)
         ->and($recipe->instances->agent['claude-code']->artifact->algorithm)->toBe('sha512')

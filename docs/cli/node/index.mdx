@@ -48,7 +48,7 @@ Removing task-host settings or changing the bridge or CIDR withdraws the owned D
 | [`node:metrics`](/cli/node/metrics) | Read the latest agent-reported metrics snapshot and recorded agent state, even while the Node is offline. |
 | [`node:update`](/cli/node/update) | Change the name, platform, LAN address, reboot hold, apps folder, or CI places of a Node. |
 | [`node:wireguard-key`](/cli/node/wireguard-key) | Set an unmanaged Node's WireGuard public key and update its hub peer. |
-| [`node:role:add`](/cli/node/role-add) | Add a role, or converge an existing role. |
+| [`node:role:add`](/cli/node/role-add) | Add a role, or converge an existing role. The `agent` role takes the `clients` it wires to the AI router. |
 | [`node:role:list`](/cli/node/role-list) | List the roles of a Node. |
 | [`node:role:relocate`](/cli/node/role-relocate) | Move `gateway`, `websocket`, `metrics`, or a Cluster's `ingress` to another Node. |
 | [`node:role:remove`](/cli/node/role-remove) | Remove a role. |
