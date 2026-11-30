@@ -182,6 +182,8 @@ class CloneLane:
         self.default = None
         self.clones = {}
         self.capability = None
+        # Only the clone and route fixtures (steps.py) name their repository by anonymous_origin; a task sync needs a GitHub origin.
+        self.anonymous_source = False
         self.installed = False
         self.closed = False
         self.firewall_added = False
@@ -227,7 +229,7 @@ class CloneLane:
         self.identify()
         self.project_type = project_type
         code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': project_type,
-                                                             'repository_url': anonymous_origin(repository), 'default_branch': branch, 'root': root or self.ROOT})
+                                                             'repository_url': anonymous_origin(repository) if self.anonymous_source else repository, 'default_branch': branch, 'root': root or self.ROOT})
         require(code == 201, f'disposable project admission: HTTP {code} {error}')
         self.project = int(project['id'])
         self.default = self.create('default', 'swamp', seed=True)['instance']
