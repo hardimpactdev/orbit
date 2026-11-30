@@ -27,6 +27,8 @@ Fetching Instances...
 │
 ├  Container server         conn
 │
+├  Engine composed          none
+│
 ├  Task workspace routed    yes
 │
 ├  Default auto-deploy      yes

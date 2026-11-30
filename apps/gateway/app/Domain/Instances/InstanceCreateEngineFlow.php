@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Domain\Instances;
 
 use App\Domain\Engine\EngineDefinition;
+use App\Domain\Engine\EngineKinds;
+use App\Domain\Engine\EnginePlans;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\MachineBus;
@@ -38,12 +40,15 @@ use LogicException;
  * The completion starts the Processes and publishes the address, as before. A clone this flow does not cover starts on Swamp
  * ([EngineUnsupported]): a branch selection, attached Node services, a CI hold, or an already active create.
  */
-final readonly class InstanceCreateEngineFlow implements EngineDefinition
+final readonly class InstanceCreateEngineFlow implements EngineDefinition, EnginePlans
 {
     /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
     public const array Binding = [
         'instance.create' => self::class,
     ];
+
+    /** Its plan is chosen per Project (`EngineKinds::Composable`). */
+    public const array Composable = ['instance.create'];
 
     /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
     public const array FencedSuccess = [
@@ -63,7 +68,37 @@ final readonly class InstanceCreateEngineFlow implements EngineDefinition
 
     public function __construct(private DevelopmentInstanceCreateProjection $projection, private MachineBus $bus) {}
 
+    /**
+     * `composed` for a Project that runs the kind composed, a default whose seed is composable (`seed_composable`), on a Node that
+     * reports the composed steps' primitives (`EngineKinds::plan`). A default with no seed fact yet is not composable.
+     */
+    public function plan(Operation $operation): string
+    {
+        return app(EngineKinds::class)->plan($operation, static fn (): bool => Instance::query()->find($operation->target_id)?->project
+            ?->defaultInstance?->runtime()->value('seed_composable') === true, fn (): array => $this->composed($operation));
+    }
+
     public function steps(Operation $operation): array
+    {
+        return EngineKinds::planOf($operation) === EngineKinds::Composed ? $this->composed($operation) : $this->predating($operation);
+    }
+
+    /**
+     * The composed plan's steps. Until its composition lands (ADR 0271 row 2, G-create), they are main's.
+     *
+     * @return list<StepSpec>
+     */
+    private function composed(Operation $operation): array
+    {
+        return $this->predating($operation);
+    }
+
+    /**
+     * Main's steps, unchanged.
+     *
+     * @return list<StepSpec>
+     */
+    private function predating(Operation $operation): array
     {
         $container = self::container($operation);
         $club = isset($container['club_key']);

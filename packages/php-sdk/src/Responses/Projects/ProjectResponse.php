@@ -52,6 +52,12 @@ final readonly class ProjectResponse
         public ?int $nodeId = null,
         /** Whether the Gateway sent `node_id`, so a Project about no Node is told from an older Gateway that sends none. */
         public bool $hasNodeId = false,
+        /**
+         * The Operation kinds whose composed plan the Project runs (docs/reference/gateway-engine.md#which-kinds-run-on-the-engine); null from a Gateway that sends none. Last, so every earlier positional argument keeps its place.
+         *
+         * @var list<string>|null
+         */
+        public ?array $engineComposed = null,
     ) {}
 
     /** @param array<string, mixed> $data */
@@ -85,6 +91,7 @@ final readonly class ProjectResponse
             hasTaskPrMode: array_key_exists('task_pr_mode', $data),
             defaultAutoDeploy: is_bool($data['default_auto_deploy'] ?? null) ? $data['default_auto_deploy'] : null,
             containerServer: is_string($data['container_server'] ?? null) ? $data['container_server'] : null,
+            engineComposed: is_array($data['engine_composed'] ?? null) ? array_values(array_filter($data['engine_composed'], is_string(...))) : null,
             agentInstructions: self::agentInstructions($data['agent_instructions'] ?? null),
             summary: self::summary($data),
             nodeId: is_int($data['node_id'] ?? null) ? $data['node_id'] : null,
@@ -157,6 +164,7 @@ final readonly class ProjectResponse
             ...($this->hasTaskPrMode ? ['task_pr_mode' => $this->taskPrMode] : []),
             ...($this->defaultAutoDeploy === null ? [] : ['default_auto_deploy' => $this->defaultAutoDeploy]),
             ...($this->containerServer === null ? [] : ['container_server' => $this->containerServer]),
+            ...($this->engineComposed === null ? [] : ['engine_composed' => $this->engineComposed]),
             ...($this->agentInstructions === null ? [] : ['agent_instructions' => $this->agentInstructions]),
             ...($this->hasNodeId ? ['node_id' => $this->nodeId] : []),
             ...($this->summary ?? []),

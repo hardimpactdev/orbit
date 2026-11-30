@@ -399,6 +399,8 @@ Before deploy steps and the seed snapshot, a default deployment removes untracke
 
 Right before snapshotting `seed-<commit>`, the default writes shared clone files (`seed_files`) and records `/etc/orbit/seed-manifest.json` (`files`, `links`, `folders`, `bundles`, `nss`, `units`, `workspace_clean`, `services_digest`). Clone preparation reads the manifest and writes only what differs; task copies skip workspace cleaning when `workspace_clean` is true and the commit matches the seed.
 
+The default's runtime records whether its seed is composable, `seed_composable`, when a seed take sets `seed_commit` and `seed_taken_at`. It is true when the run's result reports the manifest (`seed_manifest`) and a converted app account (`app_account_converted`). A result that reports neither leaves it null. Only a composable seed lets a clone run [the composed `instance.create` plan](/reference/gateway-engine#a-plan-inside-a-kind-chosen-per-project).
+
 #### A completion with nothing left
 
 When `instance.create` recorded `services: seed` (matching `services_digest`), [`instance.complete`](/reference/gateway-engine#instancecomplete) can end immediately on the Gateway engine with zero steps and move the clone to `active`. This requires no remaining work on the Node: no SQLite or server database fill, no Valkey ACL user, no deferred Route to publish, no custom Processes, and no nested fleet start. Otherwise completion runs on Swamp.

@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace App\Domain\Instances;
 
 use App\Domain\Engine\EngineDefinition;
+use App\Domain\Engine\EngineKinds;
+use App\Domain\Engine\EnginePlans;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineUnsupported;
+use App\Domain\Engine\StepSpec;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Support\ValidatedData;
@@ -18,7 +21,7 @@ use LogicException;
  * The engine runs it with no step, so it ends at once and its projection makes the clone active, without a Swamp run. Any other
  * completion starts on Swamp ([EngineUnsupported]).
  */
-final readonly class InstanceCompleteEngineFlow implements EngineDefinition
+final readonly class InstanceCompleteEngineFlow implements EngineDefinition, EnginePlans
 {
     /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
     public const array Binding = [
@@ -28,9 +31,51 @@ final readonly class InstanceCompleteEngineFlow implements EngineDefinition
     /** It runs only on the engine, as part of `instance.create`'s flow: it is on whenever that kind is (`EngineKinds::Follows`). */
     public const array Follows = ['instance.complete' => 'instance.create'];
 
+    /** Its plan is chosen per Project (`EngineKinds::Composable`). */
+    public const array Composable = ['instance.complete'];
+
     public function __construct(private InstanceCompleteProjection $projection) {}
 
+    /**
+     * `composed` for a Project that runs the kind composed, a completion with no database, server database or server Valkey whose
+     * services part the seed holds, on a Node that reports the composed steps' primitives (`EngineKinds::plan`).
+     */
+    public function plan(Operation $operation): string
+    {
+        return app(EngineKinds::class)->plan($operation, static fn (): bool => self::composable($operation), fn (): array => $this->composed($operation));
+    }
+
     public function steps(Operation $operation): array
+    {
+        return EngineKinds::planOf($operation) === EngineKinds::Composed ? $this->composed($operation) : $this->predating($operation);
+    }
+
+    /** Whether the composed plan covers the completion: no database or Valkey, and the seed holds its services part. */
+    public static function composable(Operation $operation): bool
+    {
+        $plan = ValidatedData::object($operation->input['direct_provisioning'] ?? []);
+        $create = Operation::query()->find(ValidatedData::integer($operation->input['create_operation_id'] ?? null));
+
+        return ($plan['database'] ?? null) === null && ($plan['server_database'] ?? null) === null && ($plan['server_valkey'] ?? null) === null
+            && ($create?->result['services'] ?? null) === 'seed';
+    }
+
+    /**
+     * The composed plan's steps. Until its composition lands (ADR 0271 row 2, G-complete), they are main's.
+     *
+     * @return list<StepSpec>
+     */
+    private function composed(Operation $operation): array
+    {
+        return $this->predating($operation);
+    }
+
+    /**
+     * Main's steps: none, for a completion with nothing left on its Node; any other runs on Swamp.
+     *
+     * @return list<StepSpec>
+     */
+    private function predating(Operation $operation): array
     {
         if (! self::nothingLeft($operation)) {
             throw new EngineUnsupported('A completion with work on its Node runs on Swamp.');

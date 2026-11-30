@@ -34,6 +34,7 @@ use LogicException;
  * @property InstanceRuntimePowerState $power_state
  * @property string|null $seed_commit
  * @property Carbon|null $seed_taken_at
+ * @property bool|null $seed_composable Whether the seed holds its manifest and a converted app account; null until a seed take reports it.
  * @property array{heads: list<string>, stashes: list<string>, untracked: list<string>|null}|null $workspace_baseline
  * @property Carbon|null $workspace_baseline_at
  * @property Carbon|null $idle_watch_started_at
@@ -69,6 +70,7 @@ final class InstanceRuntime extends Model
         'power_state',
         'seed_commit',
         'seed_taken_at',
+        'seed_composable',
         'workspace_baseline',
         'workspace_baseline_at',
         'idle_watch_started_at',
@@ -133,6 +135,7 @@ final class InstanceRuntime extends Model
             'workspace_baseline_at' => 'datetime',
             'idle_watch_started_at' => 'datetime',
             'seed_taken_at' => 'datetime',
+            'seed_composable' => 'boolean',
             'fleet_ready_at' => 'datetime',
             'fleet_failed_at' => 'datetime',
             'fleet_start_pending' => 'boolean',
