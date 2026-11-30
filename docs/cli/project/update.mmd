@@ -1,0 +1,44 @@
+sequenceDiagram
+  %% Target design: ADR 0271 row 2 (ORB-6605 §7.1): the per-Project `engine_composed` switch joins the Project's settings. Row 2 kinds ship dark by default and are enabled per Project (Nick, 2026-11-30).
+  %% The chart covers the whole command; the switch is a row-only setting like the task settings, and source changes keep their reconcile (docs/reference/projects.md#update-a-project).
+  %% status: draft
+  %% command: project:update
+  %% kind: project.update
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane GH icon=server pill=target tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant GH as Git remote<br/>default branch
+  CLI->>GW: project:update 4<br/>--engine-composed instance.create
+  %%> Command:
+  %%> - `orbit project:update 4 --engine-composed instance.create,instance.finalize`
+  %%> - syntax: `project:update <project> [--name=NAME] [--type=TYPE] [--slug=SLUG] [--repository=URL] [--source-access=VALUE] [--default-branch=BRANCH] [--root=PATH] [--task-check=COMMAND] [--engine-composed=KINDS] ... [--json]`
+  %%> Input:
+  %%> - the Project, required, and at least one change; omitted fields stay unchanged
+  %%> - `--engine-composed`, optional: a comma-separated list of kinds that replaces the stored one; an empty value (`--engine-composed=`) clears it
+  %%> Refused before a request:
+  %%> - a list with an empty kind, such as `instance.create,`: `project.engine_composed_invalid`
+  %%> What it does:
+  %%> - sends `PATCH /api/v1/projects/4` with only the members you gave, such as `engine_composed: ["instance.create", "instance.finalize"]`
+  Note over GW: Validate the request<br/>members · kinds · conflicts
+  %%> Requirements:
+  %%> - your Node has an access grant to the Gateway
+  %%> - each `engine_composed` kind is one of `EngineKinds::Composable` (`instance.create`, `instance.complete`, `instance.finalize`), at most once, else `validation.failed` (422)
+  %%> - the rules of each other member hold (projects.md#update-a-project)
+  opt a source change: type, source access, slug, repository, branch or root
+    GW->>GH: Read the default branch<br/>with the new source settings
+    %%> What it does:
+    %%> - reads the remote with the new settings before any change commits
+    GH-->>GW: branch head · source facts
+  end
+  Note over GW: Save the Project row<br/>reconcile sources when changed
+  %%> What it does:
+  %%> - saves the row-only settings, `engine_composed` among them, under the Instance operation lock
+  %%> - a source change reconciles the development sources, checkouts, Routes, web roots and runtimes before it publishes
+  %%> Why:
+  %%> - `engine_composed` is read at the next admission of each kind; a running Operation keeps the plan its admission stored (gateway-engine.md#a-plan-inside-a-kind-chosen-per-project)
+  GW-->>CLI: 200 OK<br/>the Project
+  %%> What you get:
+  %%> - the Project with its new values; `project:show` prints `Engine composed: instance.create, instance.finalize`, or `none`

@@ -36,6 +36,12 @@ final readonly class ProjectResponse
         /** `t3` or `conn`: the server of the Project's new containers (docs/reference/projects.md#container-server); null from a Gateway that sends none. */
         public ?string $containerServer = null,
         /**
+         * The Operation kinds whose composed plan the Project runs (docs/reference/gateway-engine.md#which-kinds-run-on-the-engine); null from a Gateway that sends none.
+         *
+         * @var list<string>|null
+         */
+        public ?array $engineComposed = null,
+        /**
          * What the agents in the Project's next copies read (docs/reference/development-containers.md#agent-instructions):
          * `{source: project|type_note, agents_md_version: int|null, skills: list<string>}`; null from a Gateway or a list that sends none.
          *
@@ -85,6 +91,7 @@ final readonly class ProjectResponse
             hasTaskPrMode: array_key_exists('task_pr_mode', $data),
             defaultAutoDeploy: is_bool($data['default_auto_deploy'] ?? null) ? $data['default_auto_deploy'] : null,
             containerServer: is_string($data['container_server'] ?? null) ? $data['container_server'] : null,
+            engineComposed: is_array($data['engine_composed'] ?? null) ? array_values(array_filter($data['engine_composed'], is_string(...))) : null,
             agentInstructions: self::agentInstructions($data['agent_instructions'] ?? null),
             summary: self::summary($data),
             nodeId: is_int($data['node_id'] ?? null) ? $data['node_id'] : null,
@@ -157,6 +164,7 @@ final readonly class ProjectResponse
             ...($this->hasTaskPrMode ? ['task_pr_mode' => $this->taskPrMode] : []),
             ...($this->defaultAutoDeploy === null ? [] : ['default_auto_deploy' => $this->defaultAutoDeploy]),
             ...($this->containerServer === null ? [] : ['container_server' => $this->containerServer]),
+            ...($this->engineComposed === null ? [] : ['engine_composed' => $this->engineComposed]),
             ...($this->agentInstructions === null ? [] : ['agent_instructions' => $this->agentInstructions]),
             ...($this->hasNodeId ? ['node_id' => $this->nodeId] : []),
             ...($this->summary ?? []),

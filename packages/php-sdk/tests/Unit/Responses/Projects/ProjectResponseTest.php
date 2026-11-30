@@ -74,6 +74,12 @@ describe(ProjectResponse::class, function (): void {
             ->and(ProjectResponse::fromGatewayData(['id' => 3, 'container_server' => 't3'], 'request-id')->toArray())->toMatchArray(['container_server' => 't3'])
             ->and(ProjectResponse::fromGatewayData(['id' => 3], 'request-id')->toArray())->not->toHaveKey('container_server');
     });
+    it('maps engine_composed, an empty list included, and leaves it out when the Gateway sends none', function (): void {
+        expect(ProjectResponse::fromGatewayData(['id' => 3, 'engine_composed' => ['instance.create']], 'request-id')->engineComposed)->toBe(['instance.create'])
+            ->and(ProjectResponse::fromGatewayData(['id' => 3, 'engine_composed' => []], 'request-id')->toArray())->toMatchArray(['engine_composed' => []])
+            ->and(ProjectResponse::fromGatewayData(['id' => 3], 'request-id')->engineComposed)->toBeNull()
+            ->and(ProjectResponse::fromGatewayData(['id' => 3], 'request-id')->toArray())->not->toHaveKey('engine_composed');
+    });
     it('maps agent_instructions and its label, and leaves it out when the Gateway sends none', function (): void {
         $own = ProjectResponse::fromGatewayData(['id' => 3, 'agent_instructions' => ['source' => 'project', 'agents_md_version' => 2, 'skills' => ['a']]], 'request-id');
         expect($own->agentInstructions)->toBe(['source' => 'project', 'agents_md_version' => 2, 'skills' => ['a']])

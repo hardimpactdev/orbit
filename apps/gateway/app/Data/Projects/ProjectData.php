@@ -34,6 +34,8 @@ final class ProjectData extends Data
         public ?bool $isLaravel = null,
         public bool $maintenance = false,
         public bool $nestedFleet = false,
+        /** @var list<string> the kinds whose composed plan the Project runs */
+        public array $engineComposed = [],
         public ?string $taskImplementerProvider = null,
         public ?string $taskImplementerModel = null,
         public ?string $taskImplementerEffort = null,
@@ -66,6 +68,7 @@ final class ProjectData extends Data
             isLaravel: $project->is_laravel,
             maintenance: $project->maintenance,
             nestedFleet: $project->nested_fleet,
+            engineComposed: $project->engine_composed,
             taskImplementerProvider: $project->task_implementer_provider,
             taskImplementerModel: $project->task_implementer_model,
             taskImplementerEffort: $project->task_implementer_effort,
