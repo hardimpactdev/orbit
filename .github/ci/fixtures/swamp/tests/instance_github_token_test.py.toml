@@ -7,9 +7,14 @@ cases = [
   "test_replaces_and_removes_only_its_own_expired_token_even_when_the_fetch_fails",
   "test_a_full_disk_on_the_state_write_writes_nothing_and_the_next_run_recovers",
   "test_refuses_an_answer_without_a_valid_unexpired_token",
+  "test_refuses_when_agents_home_is_a_checkout_root_or_inside_one",
+  "test_a_config_json_credential_set_after_orbits_token_stands_orbit_down_and_real_composer_uses_it",
+  "test_a_user_credential_set_during_the_fetch_stands_orbit_down_before_the_write",
 ]
 file = "swamp/tests/instance_github_token_test.py"
-cost = 7
+cost = 10
+# One case runs real Composer.
+php = true
 # A container's public GitHub read token refresher (docs/reference/development-containers.md#github-read-token).
 inputs = [
   "swamp/ansible/files/instance-github-token.py",
@@ -22,3 +27,6 @@ inputs = [
 "test_replaces_and_removes_only_its_own_expired_token_even_when_the_fetch_fails" = 1
 "test_a_full_disk_on_the_state_write_writes_nothing_and_the_next_run_recovers" = 1
 "test_refuses_an_answer_without_a_valid_unexpired_token" = 1
+"test_refuses_when_agents_home_is_a_checkout_root_or_inside_one" = 1
+"test_a_config_json_credential_set_after_orbits_token_stands_orbit_down_and_real_composer_uses_it" = 1
+"test_a_user_credential_set_during_the_fetch_stands_orbit_down_before_the_write" = 1
