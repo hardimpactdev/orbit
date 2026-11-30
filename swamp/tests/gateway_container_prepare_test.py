@@ -313,8 +313,8 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn('gateway-web/orbit-fleet-proxy.conf" "/etc/systemd/system/$dropin/50-orbit-fleet-proxy.conf"', prepare)
         self.assertLess(prepare.index("orbit-fleet-proxy.conf"), prepare.index("systemctl daemon-reload"))
         # The prefixes cover every unit the release container runs for the Gateway, and nothing else of Orbit's.
-        units = ["orbit-gateway-web.service", "orbit-gateway-horizon.service", "orbit-gateway-schedule.service",
-                 "orbit-process-7-horizon.service", "orbit-process-7-schedule-work.service"]
+        units = ["orbit-gateway-web.service", "orbit-gateway-horizon.service", "orbit-gateway-scheduler.service",
+                 "orbit-process-7-horizon.service"]
         prefixes = ("orbit-gateway-", "orbit-process-")
         self.assertTrue(all(unit.startswith(prefixes) for unit in units))
         self.assertFalse(any(unit.startswith(prefixes) for unit in ("orbit-agent-view.service", "orbit-runtime-hibernator.service")))
@@ -327,9 +327,13 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn("/home/orbit/orbit/apps/gateway/artisan orbit:engine-consume\n", unit)
         script = (ROOT / "swamp/scripts/gateway-release-container.sh").read_text()
         prepare = script[script.index("orbit-gateway-web.service\" /etc/systemd/system/"):script.index("cache_config \"$prep\"")]
-        self.assertIn('gateway-web/orbit-gateway-engine.service" /etc/systemd/system/orbit-gateway-engine.service', prepare)
+        self.assertIn('for unit in "$engine" "${scheduler[@]}"; do\n      enter "$prep" install -o root -g root -m 0644 '
+                      '"$checkout/swamp/ansible/files/gateway-web/$unit" "/etc/systemd/system/$unit"', prepare)
+        self.assertIn("engine=orbit-gateway-engine.service\n", script)
+        self.assertIn("scheduler=(orbit-gateway-scheduler.timer orbit-gateway-scheduler.service)\n", script)
         build = script[script.index("  build)"):script.index("  web)")]
-        self.assertNotRegex(build, r"(enable|start)[^\n]*(\$engine|orbit-gateway-engine)")
+        code = "\n".join(line for line in build.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotRegex(code, r"(enable|start)[^\n]*(\$engine|\$unit|scheduler|orbit-gateway-engine)")
         # The prefix drop-in gives it the published proxy settings like the other Gateway units.
         self.assertTrue("orbit-gateway-engine.service".startswith("orbit-gateway-"))
 

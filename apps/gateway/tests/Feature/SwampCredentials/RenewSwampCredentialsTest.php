@@ -432,10 +432,10 @@ it('never revokes predecessors during release preflight', function (): void {
 
 it('checks schedule and non-inactive states in GatewayProcessStarts', function (): void {
     $changed = 1_700_000_000;
-    $listedOutput = "orbit-gateway-horizon.service loaded deactivating stop-sigterm Horizon\norbit-gateway-schedule.service loaded active running Scheduler\n";
+    $listedOutput = "orbit-gateway-horizon.service loaded deactivating stop-sigterm Horizon\norbit-gateway-scheduler.service loaded active running Scheduler\n";
     $starts = [
         'orbit-gateway-horizon.service' => $changed - 10,
-        'orbit-gateway-schedule.service' => $changed + 10,
+        'orbit-gateway-scheduler.service' => $changed + 10,
     ];
     Process::fake(static function ($process) use (&$listedOutput, &$starts) {
         $argv = is_array($process->command) ? $process->command : explode(' ', (string) $process->command);
@@ -452,17 +452,17 @@ it('checks schedule and non-inactive states in GatewayProcessStarts', function (
         $argv = is_array($process->command) ? $process->command : explode(' ', (string) $process->command);
 
         return in_array('--state=active,activating,deactivating,reloading', $argv, true)
-            && in_array('orbit-gateway-schedule.service', $argv, true) && in_array('orbit-gateway-web.service', $argv, true);
+            && in_array('orbit-gateway-scheduler.service', $argv, true) && in_array('orbit-gateway-web.service', $argv, true);
     });
 
-    $listedOutput = "orbit-gateway-horizon.service loaded active running Horizon\norbit-gateway-schedule.service loaded active running Scheduler\n";
+    $listedOutput = "orbit-gateway-horizon.service loaded active running Horizon\norbit-gateway-scheduler.service loaded active running Scheduler\n";
     $starts = [
         'orbit-gateway-horizon.service' => $changed + 10,
-        'orbit-gateway-schedule.service' => $changed - 5,
+        'orbit-gateway-scheduler.service' => $changed - 5,
     ];
     expect((new GatewayProcessStarts)->allStartedAfter($changed))->toBeFalse();
 
-    $starts['orbit-gateway-schedule.service'] = $changed + 10;
+    $starts['orbit-gateway-scheduler.service'] = $changed + 10;
     expect((new GatewayProcessStarts)->allStartedAfter($changed))->toBeTrue();
 
     // The web workers keep the read token in memory too: a reloading web that started before the env change blocks a revoke.

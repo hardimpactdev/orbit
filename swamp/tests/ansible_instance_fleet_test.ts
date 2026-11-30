@@ -386,7 +386,7 @@ const mountReads = [
   "incus exec nested-app-dev -- systemctl is-active home-orbit-orbit-apps-gateway-.env.mount home-orbit-orbit-apps-gateway-storage.mount " +
   "home-orbit-orbit-apps-gateway-bootstrap-cache.mount",
 ];
-const serviceRead = "incus exec nested-gateway -- systemctl is-active orbit-gateway-horizon.service orbit-gateway-schedule.service orbit-agent-view.service " +
+const serviceRead = "incus exec nested-gateway -- systemctl is-active orbit-gateway-horizon.service orbit-gateway-scheduler.timer orbit-agent-view.service " +
   swampServices.join(" ");
 const recordWrite = `sh -c mkdir -p "\${1%/*}" && cat > "$1.tmp" && chown root:root "$1.tmp" && chmod 0644 "$1.tmp" && mv -f "$1.tmp" "$1" sh ${record}`;
 const recordRemove = `rm -f ${record}`;
@@ -746,7 +746,7 @@ Deno.test({
       assert(refreshed.ok, refreshed.output);
       const calls = f.calls();
       const exec = (name: string, command: string) => `incus exec ${name} -- ${command}`;
-      const services = ["orbit-gateway-horizon.service", "orbit-gateway-schedule.service", "orbit-agent-view.service"];
+      const services = ["orbit-gateway-horizon.service", "orbit-gateway-scheduler.timer", "orbit-agent-view.service"];
       const mounts = "home-orbit-orbit-apps-gateway-.env.mount home-orbit-orbit-apps-gateway-storage.mount home-orbit-orbit-apps-gateway-bootstrap-cache.mount";
       const swampMounts = "home-orbit-orbit-swamp-.swamp.mount home-orbit-orbit-swamp-vaults.mount home-orbit-orbit-swamp-grants.mount";
       assertEquals(calls, [

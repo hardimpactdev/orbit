@@ -2,9 +2,11 @@
 # The Gateway Node: stop the scheduler, so no new job starts, and let Horizon finish its jobs within the drain budget. The
 # Horizon unit drains on stop and never kills a job (GatewayHorizon::stopDirectives); after the budget the reboot ends what
 # is left, and Laravel runs a cut job again after `retry_after`.
+# The scheduler timer stops first, so no tick starts a run, then the run that may still be going.
 - name: Stop the Gateway scheduler
   when: target.gateway.release is not defined
-  ansible.builtin.systemd_service: { name: "{{ target.gateway.scheduler }}", state: stopped }
+  ansible.builtin.systemd_service: { name: "{{ item }}", state: stopped }
+  loop: ["{{ target.gateway.scheduler }}", orbit-gateway-scheduler.service]
 - name: Stop the serving container's scheduler
   when: target.gateway.release is defined
   ansible.builtin.command:

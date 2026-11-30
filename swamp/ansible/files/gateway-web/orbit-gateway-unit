@@ -14,8 +14,9 @@ HOME = Path("/home/orbit/.orbit")
 STATE = Path("/var/lib/orbit/gateway-processes")
 INCUS = ["incus", "--force-local", "--project", "orbit-releases"]
 SHA = re.compile("[0-9a-f]{40}")
-PROCESS = re.compile(r"orbit-process-([1-9][0-9]*)-(horizon|schedule-work)\.service")
-SYSTEM = re.compile(r"orbit-gateway-(schedule|horizon|web)\.service")
+PROCESS = re.compile(r"orbit-process-([1-9][0-9]*)-(horizon)\.service")
+SYSTEM = re.compile(r"orbit-gateway-(?:(?:horizon|web)\.service|scheduler\.timer)")
+SCHEDULER_RUN = "orbit-gateway-scheduler.service"
 # Atomic replacement also avoids following a systemd unit's existing mask symlink.
 INSTALL = """set -eu
 mkdir -p -- "${1%/*}"
@@ -80,7 +81,7 @@ def apply(name, unit, record, live=False):
         return result == 3
 
     path = "/etc/systemd/system/" + unit
-    fallback = "orbit-gateway-" + ("horizon" if PROCESS.fullmatch(unit)[2] == "horizon" else "schedule") + ".service"
+    fallback = "orbit-gateway-horizon.service"
     if record.get("removed"):
         if cmd("test", "-e", path, check=False) == 0:
             cmd("systemctl", "disable", "--now", "--", unit)
@@ -130,7 +131,9 @@ def replay(action, values):
         checked_machine(name, role="candidate", commit=values[1])
     else:
         raise ValueError("invalid Gateway release target")
-    for item in sorted(STATE.glob("*.json")):
+    # Only Horizon is a Gateway Process. A schedule-work record of a release from before the scheduler timer stays for
+    # that release's own controller and is never replayed.
+    for item in sorted(STATE.glob("orbit-process-*-horizon.service.json")):
         if not PROCESS.fullmatch(item.stem):
             raise ValueError("invalid retained Gateway Process")
         apply(name, item.stem, json.loads(item.read_bytes()))
@@ -163,6 +166,9 @@ def live_command(revision, action, unit, *parameters):
                 if action == "fleet-check":
                     return int(guest(name, "systemctl", "is-active", "--quiet", "--", unit, check=False) == 0)
                 return 0
+            if action == "drain" and unit.endswith(".timer"):
+                # The scheduler: no tick starts a run once the timer stops; the run that may still be going stops too.
+                return guest(name, "systemctl", "stop", "--", unit, SCHEDULER_RUN, check=False)
             return guest(name, "systemctl", {"drain": "stop", "resume": "start", "fleet-check": "is-active"}[action], "--", unit, check=False)
         if not PROCESS.fullmatch(unit):
             raise ValueError("invalid managed Gateway Process")

@@ -114,8 +114,7 @@ final readonly class ProcessOperationAdmission
         if (GatewayReleaseHost::hasProcess($process) && ($release = GatewayReleaseHost::target($target->node)) !== null) {
             $input['container'] = $release;
             if ($verb === 'destroy') {
-                $fallback = $process->name === 'horizon' ? 'orbit-gateway-horizon.service' : 'orbit-gateway-schedule.service';
-                $input['container']['fallback_unit'] = array_column(app(GatewayRuntimeFiles::class)->recorder(), 'unit', 'name')[$fallback] ?? '';
+                $input['container']['fallback_unit'] = array_column(app(GatewayRuntimeFiles::class)->recorder(), 'unit', 'name')['orbit-gateway-horizon.service'] ?? '';
             }
         }
         if ($target->container !== null) {

@@ -12,12 +12,12 @@ use App\Infrastructure\Gateway\GatewayHorizon;
 use App\Models\Node;
 use App\Models\Process;
 
-/** The Node that hosts the serving release and the two Node Processes carried into its container. */
+/** The Node that hosts the serving release and the Node Process carried into its container. The scheduler is a timer, not a Process. */
 final readonly class GatewayReleaseHost
 {
     public const string Project = 'orbit-releases';
 
-    public const array Processes = ['horizon', 'schedule-work'];
+    public const array Processes = ['horizon'];
 
     public static function inventory(Node $node): ?GatewayReleaseInventory
     {
@@ -58,11 +58,10 @@ final readonly class GatewayReleaseHost
             if (! in_array($artisan, ['artisan', './artisan', $checkout.'/artisan'], true)) {
                 continue;
             }
-            $expected = match ($action) {
-                'horizon' => 'horizon',
-                'schedule:work' => $artisan === $checkout.'/artisan' || $process->working_directory === $checkout ? 'schedule-work' : null,
-                default => null,
-            };
+            if ($action === 'schedule:work') {
+                return "Gateway Process {$process->id} [{$process->name}] runs schedule:work. The Gateway's scheduler is its timer: destroy the Process, then verify a host release before the move.";
+            }
+            $expected = $action === 'horizon' ? 'horizon' : null;
             if ($expected !== null && $process->name !== $expected) {
                 return "Gateway Process {$process->id} [{$process->name}] runs {$action}. Recreate it as [{$expected}] with the same configuration and desired state, then verify a host release before the move.";
             }

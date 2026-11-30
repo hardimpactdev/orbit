@@ -52,11 +52,20 @@ final readonly class GatewayRuntimeFiles
     public const array RetiredHostUnits = ['orbit-gateway-engine.service', 'orbit-fleet-converge.service', 'orbit-fleet-converge.timer'];
 
     /**
-     * The scheduler and Horizon run as the Gateway Node's Processes `schedule-work` and `horizon` where an operator made them. A
-     * Gateway without those Processes gets the units here, so its role is all it needs to record finished runs. Horizon runs
+     * The Gateway's scheduler: a timer that starts one `schedule:run` each minute on the minute. A run stays to the end of its
+     * minute for the sub-minute entries; a tick that finds it still active starts no second run. `orbit-gateway-schedule.service`
+     * was the long-running `schedule:work` unit this replaced; the role removes it.
+     */
+    public const array SchedulerUnits = ['orbit-gateway-scheduler.timer', 'orbit-gateway-scheduler.service'];
+
+    public const string RetiredSchedulerUnit = 'orbit-gateway-schedule.service';
+
+    /**
+     * The scheduler is always the timer and oneshot service here. Horizon runs as the Gateway Node's Process `horizon` where an
+     * operator made it; a Gateway without it gets the unit here, so its role is all it needs to record finished runs. Horizon runs
      * only when a queue is configured. Both find `/run/orbit` through the tmpfiles rule {@see self::RuntimeTmpfiles}.
      *
-     * @return array{directories: list<array<string, string>>, files: list<array<string, string>>, units: list<array{name: string, unit: string}>}
+     * @return array{directories: list<array<string, string>>, files: list<array<string, string>>, units: list<array{name: string, unit: string, start?: false}>}
      */
     public function render(?Node $node = null): array
     {
@@ -77,6 +86,7 @@ final readonly class GatewayRuntimeFiles
         ];
         if ($inventory === null) {
             array_unshift($files, $file(self::Pool, $this->pool($application, $home)));
+            $files[] = $file('/etc/systemd/system/'.self::RetiredSchedulerUnit, '', 'absent');
             $files[] = $file('/etc/systemd/system/orbit-runtime-hibernator.service', $this->service('Orbit runtime hibernator', 'oneshot', 'orbit:runtime-hibernator'));
         } elseif ($inventory->hostRetired) {
             // The second serving container replaces the first move's host rollback.
@@ -85,7 +95,7 @@ final readonly class GatewayRuntimeFiles
                 ->where('runtime', 'systemd')->whereIn('name', GatewayReleaseHost::Processes)->get() as $process) {
                 $files[] = $file('/etc/systemd/system/'.app(SystemdProcessRenderer::class)->unitName($process), '', 'absent');
             }
-            foreach (['orbit-runtime-hibernator.service', 'orbit-runtime-hibernator.timer', 'orbit-agent-view.service', 'orbit-gateway-schedule.service', 'orbit-gateway-horizon.service', ...self::RetiredHostUnits] as $unit) {
+            foreach (['orbit-runtime-hibernator.service', 'orbit-runtime-hibernator.timer', 'orbit-agent-view.service', self::RetiredSchedulerUnit, ...self::SchedulerUnits, 'orbit-gateway-horizon.service', ...self::RetiredHostUnits] as $unit) {
                 // Until a handover moved the engine, the host consumer is the Gateway's only one.
                 if ($unit === 'orbit-gateway-engine.service' && ! $inventory->engineInContainer) {
                     continue;
@@ -128,22 +138,28 @@ final readonly class GatewayRuntimeFiles
     }
 
     /**
-     * The scheduler and Horizon, which record finished runs, where no Process of the Node runs them. The bootstrap of a new
+     * The scheduler and, where no Process of the Node runs it, Horizon, which record finished runs. The bootstrap of a new
      * Gateway starts the same units before its first run (docs/reference/node-provisioning.md, "The Swamp control plane"), so that run is recorded before
      * the role converges; the role then finds them unchanged.
      *
-     * @return list<array{name: string, unit: string}>
+     * @return list<array{name: string, unit: string, start?: false}>
      */
     public function recorder(?Node $node = null): array
     {
         $owned = $node instanceof Node
             ? Process::query()->where('owner_type', Node::class)->where('owner_id', $node->id)->pluck('name')->all()
             : [];
-        $longRunning = fn (string $name, string $description, string $artisan, string $stop = '', string ...$after): array => ['name' => "orbit-gateway-{$name}.service",
-            'unit' => $this->service($description, 'simple', $artisan, "Restart=always\nRestartSec=2\n{$stop}\n[Install]\nWantedBy=multi-user.target\n", ...$after)];
+        $scheduler = [
+            ['name' => 'orbit-gateway-scheduler.timer', 'unit' => "[Unit]\nDescription=Orbit Gateway scheduler\n\n[Timer]\nOnCalendar=*-*-* *:*:00\n"
+                ."AccuracySec=1s\nRandomizedDelaySec=0\nPersistent=false\nUnit=orbit-gateway-scheduler.service\n\n[Install]\nWantedBy=timers.target\n"],
+            // The timer alone starts it: the role writes it and never starts or enables it.
+            ['name' => 'orbit-gateway-scheduler.service', 'unit' => $this->service('Orbit Gateway scheduler run', 'oneshot', 'schedule:run', '', '', $this->keptForRollback()), 'start' => false],
+        ];
+        $longRunning = fn (string $name, string $description, string $artisan, string $stop = '', string $after = ''): array => ['name' => "orbit-gateway-{$name}.service",
+            'unit' => $this->service($description, 'simple', $artisan, "Restart=always\nRestartSec=2\n{$stop}\n[Install]\nWantedBy=multi-user.target\n", $after)];
 
         return [
-            ...in_array('schedule-work', $owned, true) ? [] : [$longRunning('schedule', 'Orbit Gateway scheduler', 'schedule:work')],
+            ...$scheduler,
             ...in_array('horizon', $owned, true) || ! GatewayQueueRedis::configured() ? [] : [$longRunning('horizon', 'Orbit Gateway queue', 'horizon', implode("\n", [...GatewayHorizon::stopDirectives(), '']), 'valkey-server.service')],
         ];
     }
@@ -151,13 +167,27 @@ final readonly class GatewayRuntimeFiles
     /**
      * `$after` orders the unit after more units: Horizon drains through its queue, so it stops before a Valkey on the same machine (no-op without one).
      */
-    private function service(string $description, string $type, string $artisan, string $extra = '', string ...$after): string
+    private function service(string $description, string $type, string $artisan, string $extra = '', string $after = '', string $condition = ''): string
     {
         $application = Config::string('orbit.gateway_checkout');
 
-        return "[Unit]\nDescription={$description}\nAfter=".implode(' ', ['network-online.target', ...$after])."\nWants=network-online.target\n\n[Service]\nType={$type}\nUser=orbit\n"
+        return "[Unit]\nDescription={$description}\nAfter=".implode(' ', array_filter(['network-online.target', $after]))."\nWants=network-online.target\n\n[Service]\nType={$type}\n{$condition}User=orbit\n"
             ."WorkingDirectory={$this->directive($application)}\nEnvironment=ORBIT_HOME={$this->directive(Config::string('orbit.home'))}\n"
             ."ExecStart=\"/usr/bin/php8.5\" {$this->argument($application.'/artisan')} \"{$artisan}\"\n{$extra}";
+    }
+
+    /**
+     * The scheduler run's condition: the release kept for rollback runs nothing, also when a controller from before the timer
+     * left its timer enabled. A Gateway on its host has no container inventory and always runs. The same line as in
+     * `swamp/ansible/files/gateway-web/orbit-gateway-scheduler.service`.
+     */
+    private function keptForRollback(): string
+    {
+        $inventory = Config::string('orbit.home').'/gateway-containers.json';
+        $revision = dirname(Config::string('orbit.gateway_checkout'), 2).'/REVISION';
+
+        return "# The release kept for rollback runs nothing, also when a controller from before this unit left its timer enabled.\n"
+            ."ExecCondition=/bin/sh -c 'test ! -e {$inventory} || test \"$$(jq -r \".old // empty\" {$inventory})\" != \"$$(cat {$revision} 2>/dev/null)\"'\n";
     }
 
     /** A systemd directive value, escaped as the agent wrote it: `%` doubles, and blanks, quotes, `$` and `\` become `\xNN`. */

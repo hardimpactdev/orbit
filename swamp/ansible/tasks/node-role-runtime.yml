@@ -116,7 +116,8 @@
       private_files is changed or runtime_units is changed)) or
       (rt.gateway is not none and item.name in (runtime_units.results | selectattr('changed') | map(attribute='item.name'))) else 'started' }}
     enabled: true
-  loop: "{{ intent.services + rt.units }}"
+  # A unit with `start: false` runs only from its timer.
+  loop: "{{ intent.services + (rt.units | rejectattr('start', 'defined')) }}"
   loop_control: { label: "{{ item.name }}" }
 - name: Apply Gateway DNS policy
   when: rt.gateway_dns is not none

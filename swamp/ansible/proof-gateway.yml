@@ -8,7 +8,7 @@
   handlers:
     - name: Restart proof Gateway application services
       ansible.builtin.systemd: { name: "{{ item }}", state: restarted }
-      loop: [orbit-gateway-horizon.service, orbit-gateway-schedule.service]
+      loop: [orbit-gateway-horizon.service, orbit-gateway-scheduler.timer]
   tasks:
     - name: Apply the checkout's Ansible collections
       ansible.builtin.import_tasks: tasks/gateway-ansible-collections.yml

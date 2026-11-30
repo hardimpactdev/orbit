@@ -56,12 +56,12 @@ it('converges the Gateway runtime with the gateway role and retires the release 
         ->and($files['/etc/systemd/system/orbit-runtime-hibernator.service']['content'])->toContain("ExecStart=\"/usr/bin/php8.5\" \"/home/orbit/orbit/apps/gateway/artisan\" \"orbit:runtime-hibernator\"\n")
         ->and($files['/etc/systemd/journald.conf.d/orbit-retention.conf']['content'])->toContain("SystemMaxUse=256M\nSystemKeepFree=1024M\n")
         ->and($files->filter(static fn (array $file): bool => $file['ensure'] === 'absent')->keys()->all())->toBe([
-            '/etc/systemd/system/orbit-gateway-release.timer', '/etc/systemd/system/orbit-gateway-release.service',
+            '/etc/systemd/system/orbit-gateway-schedule.service', '/etc/systemd/system/orbit-gateway-release.timer', '/etc/systemd/system/orbit-gateway-release.service',
             '/etc/systemd/system/orbit-gateway-release-run@.service', '/etc/systemd/system/php8.5-fpm.service.d/orbit-document-cleanup.conf',
             '/etc/orbit/php-fpm-start-hooks'])
         ->and(array_column($runtime['directories'], 'path'))->toBe(['/etc/systemd/journald.conf.d', '/etc/systemd/system/logrotate.timer.d'])
-        ->and(array_column($runtime['units'], 'name'))->toBe(['orbit-agent-view.service', 'orbit-gateway-schedule.service', 'orbit-runtime-hibernator.timer'])
-        ->and($runtime['units'][2]['unit'])->toContain("OnUnitActiveSec=600s\n");
+        ->and(array_column($runtime['units'], 'name'))->toBe(['orbit-agent-view.service', 'orbit-gateway-scheduler.timer', 'orbit-gateway-scheduler.service', 'orbit-runtime-hibernator.timer'])
+        ->and($runtime['units'][3]['unit'])->toContain("OnUnitActiveSec=600s\n");
 });
 
 it('escapes configured paths in the units and the logrotate rule as the agent wrote them', function (): void {
@@ -76,28 +76,51 @@ it('escapes configured paths in the units and the logrotate rule as the agent wr
     )->and($files['/etc/logrotate.d/orbit-gateway']['content'])->toContain("\"/srv/orbit 50%/orbit/apps/gateway/storage/logs/laravel.log\" {\n");
 });
 
-it('runs the scheduler and, with a queue, Horizon as units unless the Node has the Processes', function (): void {
+it('renders the scheduler as a timer and a oneshot schedule:run, the same unit the release containers install', function (): void {
+    config(['orbit.gateway_checkout' => '/home/orbit/orbit/apps/gateway', 'orbit.home' => '/home/orbit/.orbit']);
+    $units = collect(app(GatewayRuntimeFiles::class)->recorder())->keyBy('name');
+    $timer = $units['orbit-gateway-scheduler.timer']['unit'];
+    $service = $units['orbit-gateway-scheduler.service']['unit'];
+    $container = static fn (string $name): string => (string) file_get_contents(base_path('../../swamp/ansible/files/gateway-web/'.$name));
+    $directives = static fn (string $unit): array => array_values(array_filter(explode("\n", $unit), static fn (string $line): bool => $line !== '' && ! str_starts_with($line, '#')));
+
+    // On the minute, on time, with no catch-up burst after a pause; one run at a time, as the app user.
+    expect($timer)->toContain("OnCalendar=*-*-* *:*:00\n", "AccuracySec=1s\n", "RandomizedDelaySec=0\n", "Persistent=false\n",
+        "Unit=orbit-gateway-scheduler.service\n", "WantedBy=timers.target\n")
+        ->and($service)->toContain("Type=oneshot\n", "User=orbit\n", "Environment=ORBIT_HOME=/home/orbit/.orbit\n",
+            "ExecStart=\"/usr/bin/php8.5\" \"/home/orbit/orbit/apps/gateway/artisan\" \"schedule:run\"\n",
+            "ExecCondition=/bin/sh -c 'test ! -e /home/orbit/.orbit/gateway-containers.json || test \"$$(jq -r \".old // empty\" /home/orbit/.orbit/gateway-containers.json)\" != \"$$(cat /home/orbit/orbit/REVISION 2>/dev/null)\"'\n")
+        ->and($service)->not->toContain('[Install]')->not->toContain('Restart=')->not->toContain('schedule:work')
+        ->and($units['orbit-gateway-scheduler.service'])->toHaveKey('start', false)
+        ->and($units['orbit-gateway-scheduler.timer'])->not->toHaveKey('start')
+        // The container's units differ only in where PHP comes from.
+        ->and($directives($container('orbit-gateway-scheduler.timer')))->toBe($directives($timer))
+        ->and(str_replace(['"/usr/bin/php8.5" "/home/orbit/orbit/apps/gateway/artisan" "schedule:run"'],
+            ['/opt/orbit-runtime/current/php/8.5/bin/php /home/orbit/orbit/apps/gateway/artisan schedule:run'], implode("\n", $directives($service))))
+        ->toBe(implode("\n", $directives($container('orbit-gateway-scheduler.service'))));
+});
+
+it('runs the scheduler and, with a queue, Horizon as units unless the Node has the Horizon Process', function (): void {
     config(['orbit.gateway_checkout' => '/home/orbit/orbit/apps/gateway', 'orbit.home' => '/home/orbit/.orbit', 'orbit.hibernation.sweep_seconds' => 600]);
     $node = Node::withoutEvents(static fn (): Node => Node::query()->create(['name' => 'gateway', 'public_ssh_host' => '192.0.2.2', 'wireguard_ip' => '10.44.0.2',
         'user' => 'orbit', 'status' => LifecycleStatus::Active, 'platform' => 'linux', 'architecture' => 'x86_64']));
     $names = static fn (): array => array_column(app(GatewayRuntimeFiles::class)->render($node)['units'], 'name');
 
     expect($names())->not->toContain('orbit-gateway-horizon.service')
-        ->and($names())->toContain('orbit-gateway-schedule.service');
+        ->and($names())->toContain('orbit-gateway-scheduler.timer', 'orbit-gateway-scheduler.service');
 
     config(['orbit.gateway_queue.connection' => 'gateway-queue']);
     $units = collect(app(GatewayRuntimeFiles::class)->render($node)['units'])->keyBy('name');
 
     expect($units['orbit-gateway-horizon.service']['unit'])->toContain("After=network-online.target valkey-server.service\n", "ExecStart=\"/usr/bin/php8.5\" \"/home/orbit/orbit/apps/gateway/artisan\" \"horizon\"\n", "Restart=always\n",
         "KillMode=mixed\nKillSignal=SIGTERM\nSendSIGKILL=no\nTimeoutStopSec=")
-        ->and($units['orbit-gateway-schedule.service']['unit'])->toContain('"schedule:work"')->not->toContain('KillMode')->not->toContain('RuntimeDirectory')
         ->and($units['orbit-gateway-horizon.service']['unit'])->not->toContain('RuntimeDirectory');
 
     foreach (['horizon', 'schedule-work'] as $name) {
         Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => $name, 'runtime' => 'systemd', 'runtime_config' => ['command' => ['true']]]);
     }
 
-    expect($names())->toBe(['orbit-agent-view.service', 'orbit-runtime-hibernator.timer']);
+    expect($names())->toBe(['orbit-agent-view.service', 'orbit-gateway-scheduler.timer', 'orbit-gateway-scheduler.service', 'orbit-runtime-hibernator.timer']);
 });
 
 it('captures the shared local DNS listener and Gateway catalog before resolver routing', function (?LifecycleStatus $vpnStatus): void {
@@ -317,8 +340,8 @@ it('moves only the serving Gateway runtime and keeps FPM through its first host 
     $node = Node::withoutEvents(static fn (): Node => Node::query()->create(['name' => 'gateway', 'public_ssh_host' => '192.0.2.2', 'wireguard_ip' => '10.44.0.2',
         'user' => 'orbit', 'status' => LifecycleStatus::Active, 'platform' => 'linux', 'architecture' => 'x86_64']));
     $node->roles()->create(['role' => RoleName::Gateway, 'status' => LifecycleStatus::Active]);
-    $process = Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => 'schedule-work', 'runtime' => 'systemd',
-        'desired_state' => 'running', 'working_directory' => '/home/orbit/orbit/apps/gateway', 'runtime_config' => ['command' => ['php', 'artisan', 'schedule:work']]]);
+    $process = Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => 'horizon', 'runtime' => 'systemd',
+        'desired_state' => 'running', 'working_directory' => '/home/orbit/orbit/apps/gateway', 'runtime_config' => ['command' => ['php', 'artisan', 'horizon']]]);
     $other = $node->replicate()->forceFill(['name' => 'other', 'wireguard_ip' => '10.44.0.3', 'public_ssh_host' => '192.0.2.3']);
     $other->saveQuietly();
     $write = fn (?string $old, bool $retired = false) => file_put_contents($base.'/.orbit/gateway-containers.json', json_encode(
@@ -339,7 +362,9 @@ it('moves only the serving Gateway runtime and keeps FPM through its first host 
         ->and($vpnPackages())->toContain('php8.5-fpm');
     $write(str_repeat('b', 40), true);
     expect($files()[GatewayRuntimeFiles::Pool])->toBe('absent')
-        ->and($files()['/etc/systemd/system/orbit-process-'.$process->id.'-schedule-work.service'])->toBe('absent')
+        ->and($files()['/etc/systemd/system/orbit-process-'.$process->id.'-horizon.service'])->toBe('absent')
+        ->and($files()['/etc/systemd/system/orbit-gateway-scheduler.timer'])->toBe('absent')
+        ->and($files()['/etc/systemd/system/orbit-gateway-schedule.service'])->toBe('absent')
         ->and(GatewayReleaseHost::retiredFpm($node))->toBeTrue()
         ->and($vpnPackages())->not->toContain('php8.5-fpm');
     // The fleet converge units go. The host engine consumer stays until a release handover moved it into live.
@@ -368,6 +393,15 @@ it('refuses unsupported Gateway workload names and stale Horizon receipts before
     $node->roles()->create(['role' => RoleName::Gateway, 'status' => LifecycleStatus::Active]);
     $process = Process::query()->create(['owner_type' => Node::class, 'owner_id' => $node->id, 'name' => 'custom-worker', 'runtime' => 'systemd',
         'desired_state' => 'stopped', 'working_directory' => $checkout, 'runtime_config' => ['command' => ['/usr/bin/php8.5', 'artisan', $command]]]);
+    if ($name === 'schedule-work') {
+        // The scheduler is the Gateway's timer: a Process that runs schedule:work blocks the move under any name.
+        foreach (['custom-worker', 'schedule-work'] as $each) {
+            $process->update(['name' => $each]);
+            expect(GatewayReleaseHost::initialWorkloadProblem())->toContain("Process {$process->id} [{$each}] runs schedule:work", 'destroy the Process');
+        }
+
+        return;
+    }
     expect(GatewayReleaseHost::initialWorkloadProblem())->toContain("Process {$process->id} [custom-worker]", "Recreate it as [{$name}]");
     $process->update(['name' => $name]);
     $current = $name === 'horizon' ? "orbit-process-{$process->id}-horizon.service" : '';

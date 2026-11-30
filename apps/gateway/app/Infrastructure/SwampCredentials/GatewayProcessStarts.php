@@ -7,8 +7,8 @@ namespace App\Infrastructure\SwampCredentials;
 use Illuminate\Support\Facades\Process;
 
 /**
- * When the long-running Gateway processes started: the web workers, orbit-agent-view, Horizon, the schedule, the engine and
- * schedule-work. Each keeps the Swamp
+ * When the long-running Gateway processes started: the web workers, orbit-agent-view, Horizon, the engine and a scheduler run
+ * that is still going (each minute's run loads the tokens afresh). Each keeps the Swamp
  * tokens it loaded at start in memory. The command runs where they run, on the host or in the serving release container, so it
  * reads the same systemd in both modes. A process restarted by Reconcile or by a configure reload is not counted: only its main
  * process start is.
@@ -19,10 +19,9 @@ class GatewayProcessStarts
         'orbit-gateway-web.service',
         'orbit-agent-view.service',
         'orbit-gateway-horizon.service',
-        'orbit-gateway-schedule.service',
+        'orbit-gateway-scheduler.service',
         'orbit-gateway-engine.service',
         'orbit-process-*-horizon.service',
-        'orbit-process-*-schedule-work.service',
     ];
 
     /** True when every non-inactive supported unit started after `$time`, and at least one is listed. */

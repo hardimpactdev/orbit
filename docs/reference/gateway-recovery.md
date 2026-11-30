@@ -86,7 +86,7 @@ The admitted commit pins PHP, FrankenPHP, and Composer into an immutable host di
 
 The static PHP reads `/etc/orbit/php/php-cli.ini` for its CLI only, so Horizon, the scheduler, release-phase `artisan` calls, and `incus exec ... php artisan` run with `memory_limit = -1` and errors logged rather than displayed, as the host's PHP CLI did. FrankenPHP's web workers keep the `php_ini` limits of the gateway-web Caddyfile, including `memory_limit 128M`.
 
-The Gateway requires its Horizon and scheduler Processes to be named `horizon` and `schedule-work`. Follow these steps for the initial host-to-container move:
+The Gateway requires its Horizon Process to be named `horizon`. Its scheduler is `orbit-gateway-scheduler.timer`, not a Process: a Process that runs `schedule:work` blocks the move. Follow these steps for the initial host-to-container move:
 
 1. Run `orbit gateway:auto-release:disable` and wait for active releases to finish.
 2. Deploy the container tooling through the host release flow and note its verified Operation ID, full commit SHA, and web archive.

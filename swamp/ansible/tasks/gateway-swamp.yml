@@ -243,7 +243,7 @@
   loop: [a, b, c]
 - name: Start the recorder
   ansible.builtin.systemd: { name: "{{ item.name }}", enabled: true, state: started }
-  loop: "{{ control.recorder }}"
+  loop: "{{ control.recorder | rejectattr('start', 'defined') }}"
   loop_control: { label: "{{ item.name }}" }
 # The Gateway's own certificate, signed by the same CA, at the paths its rendered Caddyfile names. The first role run publishes that
 # Caddyfile and needs them, so they exist before it.
