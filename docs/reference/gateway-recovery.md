@@ -153,7 +153,11 @@ The catch-up run claims the current minute, so it runs only when no earlier star
 
 Each of these failures fails the phase with the handover open, and the scheduler's owner differs:
 
-- **Step 5 or 6:** a claim that does not work, or a failed stop in the candidate, leaves no scheduler running until `--recover` finishes the handover.
+- **Step 5 or 6:** a claim that does not work, or a failed stop in the candidate, leaves the scheduler's state unsettled.
+- **First pass, step 6:** no timer has started yet, but the legacy worker's shutdown is unconfirmed and it may still run.
+- **Replay, step 5 or 6:** the candidate's timer, started by the earlier pass, may already be active and enabled.
+
+In each of these cases the handover stays open. [Inspect](#inspect-the-scheduler) the timer and look for a `schedule:work` process with `pgrep -af schedule:work` in both containers, repair the cause, then run `--recover`. Never start a scheduler by hand.
 - **Step 7:** a timer that does not start in the candidate triggers the hand-back attempt below.
 - **Step 8:** a catch-up run that systemd rejects leaves the candidate's timer enabled and active. The new live schedules from its next tick.
 
