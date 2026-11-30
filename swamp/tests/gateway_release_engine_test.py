@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gateway_release_recovery_test import HORIZON, OPERATION, GatewayReleaseFixture
+from gateway_release_recovery_test import CONTROLLER, EARLIER, HORIZON, OPERATION, GatewayReleaseFixture
 
 ENGINE = "orbit-gateway-engine.service"
 
@@ -41,11 +41,13 @@ class GatewayReleaseEngine(GatewayReleaseFixture):
         record = json.loads(self.inventory.read_text())
         self.inventory.write_text(json.dumps({**record, "engine": "container", **(inventory or {})}))
         (self.state / f"{self.retained}-{ENGINE}").touch()
+        (self.state / f"{self.retained}-{ENGINE}.enabled").touch()
 
     def orphaned_host(self):
         """Today's Node 14: live serves from a container without an engine unit, the host still consumes."""
         self.serving_former()
         (self.state / f"host-{ENGINE}").touch()
+        (self.state / f"host-{ENGINE}.enabled").touch()
 
     def release(self):
         self.assert_ok(self.switch())
@@ -90,7 +92,7 @@ class GatewayReleaseEngine(GatewayReleaseFixture):
         self.orphaned_host()
         (self.state / "broken-query-host").touch()
         result = self.release()
-        self.assertIn("cannot confirm that the engine consumer stopped on host", result.stderr)
+        self.assertIn(f"cannot read {ENGINE} on host", result.stderr)
         self.assertFalse(self.running(self.candidate))
         self.assertTrue((self.journal / "operation").exists())
 
@@ -146,6 +148,67 @@ class GatewayReleaseEngine(GatewayReleaseFixture):
         self.orphaned_host()
         self.consumer(self.candidate, self.old)
         self.assert_failed_with_owner(self.release(), "host")
+
+    def test_an_interrupted_drain_then_reboot_never_keeps_a_former_live_whose_engine_is_still_enabled(self):
+        self.moved()
+        self.assert_ok(self.switch())
+        self.assert_ok(self.run_script(self.phase, "start-horizon", self.sha, OPERATION, HORIZON))
+        self.assert_interrupted(self.run_script(self.phase, "retire", self.sha, OPERATION, interrupt=f"before {self.retained} drain"))
+        # The Node reboots: the former live, already without autostart, stays stopped with its engine unit enabled.
+        (self.state / "former").write_text("Stopped")
+        (self.state / f"{self.retained}-{ENGINE}").unlink(missing_ok=True)
+        (self.state / f"{self.retained}-{ENGINE}.enabled").touch()
+        self.assert_ok(self.run_script(self.console, "--recover"))
+        # Its units were never confirmed quiet, so it is not kept: no rollback build can boot a second engine.
+        self.assertFalse((self.state / "former").exists())
+        self.assertIsNone(json.loads(self.inventory.read_text())["old"])
+        self.assertTrue(self.running(self.candidate))
+        # A rollback build to the former live is refused: it is gone, not parked with an enabled engine.
+        rollback = self.run_script(self.mirror / CONTROLLER, "build", self.old, OPERATION, "false", "{}", "true")
+        self.assertIn("is not the retained", rollback.stderr)
+        self.assertFalse((self.state / "former").exists())
+
+    def test_a_kept_former_live_has_its_engine_stopped_and_disabled(self):
+        self.moved()
+        self.assert_ok(self.release())
+        self.assert_parked("former", self.old)
+        self.assertFalse(self.running(self.retained))
+        self.assertFalse((self.state / f"{self.retained}-{ENGINE}.enabled").exists())
+
+    def test_recover_after_a_deferred_public_failure_never_verifies_without_a_consumer(self):
+        self.moved()
+        (self.state / f"broken-public-container-{self.sha}").touch()
+        self.assertIn("public check failed", self.release().stderr)
+        self.assertFalse((self.journal / "operation").exists())
+        # The selected consumer stops; HTTP recovers.
+        (self.state / f"{self.candidate}-{ENGINE}").unlink()
+        (self.state / f"broken-public-container-{self.sha}").unlink()
+        result = self.run_script(self.console, "--recover")
+        self.assertIn("engine consumer does not run", result.stderr)
+        self.assertNotIn(self.sha, json.loads(self.inventory.read_text())["verified"])
+        self.assertNotEqual(self.run_script(self.phase, "public-ready", self.sha, OPERATION).returncode, 0)
+        self.assertNotIn(self.sha, json.loads(self.inventory.read_text())["verified"])
+
+    def test_a_failed_public_check_on_the_takeover_with_an_old_release_leaves_a_recoverable_gateway(self):
+        self.orphaned_host()
+        record = json.loads(self.inventory.read_text())
+        self.inventory.write_text(json.dumps({**record, "old": EARLIER, "verified": [self.old, EARLIER]}))
+        (self.state / "earlier").write_text("Stopped")
+        (self.state / f"gateway-{EARLIER[:12]}-boot").write_text("false")
+        (self.state / f"broken-public-container-{self.sha}").touch()
+        result = self.release()
+        self.assertIn("public check failed", result.stderr)
+        self.assertNotIn("more than two", result.stderr)
+        # Neither engine-less release stays; the handover is closed, so a fix and --recover verify the new live.
+        self.assertFalse((self.state / "former").exists())
+        self.assertFalse((self.state / "earlier").exists())
+        self.assertFalse((self.journal / "operation").exists())
+        self.assertIsNone(json.loads(self.inventory.read_text())["old"])
+        (self.state / f"broken-public-container-{self.sha}").unlink()
+        self.assert_ok(self.run_script(self.console, "--recover"))
+        self.assertIn(self.sha, json.loads(self.inventory.read_text())["verified"])
+        self.assertTrue(self.running(self.candidate))
+        self.assertFalse(self.running("host"))
 
     def test_without_the_bus_no_engine_moves(self):
         (self.state / "bus").unlink()

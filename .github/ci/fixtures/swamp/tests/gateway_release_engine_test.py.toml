@@ -1,5 +1,5 @@
 file = "swamp/tests/gateway_release_engine_test.py"
-cost = 120
+cost = 160
 inputs = [
   "bin/gateway-container-move",
   "bin/gateway-horizon-ready",
@@ -29,6 +29,10 @@ cases = [
   "test_the_move_stops_the_host_consumer_before_starting_the_candidate",
   "test_a_crash_looping_consumer_is_not_ready",
   "test_a_consumer_at_another_commit_is_not_ready",
+  "test_an_interrupted_drain_then_reboot_never_keeps_a_former_live_whose_engine_is_still_enabled",
+  "test_a_kept_former_live_has_its_engine_stopped_and_disabled",
+  "test_recover_after_a_deferred_public_failure_never_verifies_without_a_consumer",
+  "test_a_failed_public_check_on_the_takeover_with_an_old_release_leaves_a_recoverable_gateway",
   "test_without_the_bus_no_engine_moves",
 ]
 [case_costs]
@@ -43,4 +47,8 @@ cases = [
 "test_the_move_stops_the_host_consumer_before_starting_the_candidate" = 10
 "test_a_crash_looping_consumer_is_not_ready" = 10
 "test_a_consumer_at_another_commit_is_not_ready" = 10
+"test_an_interrupted_drain_then_reboot_never_keeps_a_former_live_whose_engine_is_still_enabled" = 10
+"test_a_kept_former_live_has_its_engine_stopped_and_disabled" = 10
+"test_recover_after_a_deferred_public_failure_never_verifies_without_a_consumer" = 10
+"test_a_failed_public_check_on_the_takeover_with_an_old_release_leaves_a_recoverable_gateway" = 10
 "test_without_the_bus_no_engine_moves" = 10

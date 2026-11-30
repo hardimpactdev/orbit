@@ -18,6 +18,8 @@ final class IdleTestClient extends Client
 
     public ?Payload $dispatched = null;
 
+    public bool $refuseDispatch = false;
+
     public array $requests = [];
 
     public function ping(): bool
@@ -33,6 +35,9 @@ final class IdleTestClient extends Client
     public function dispatch(string $name, mixed $payload, ?float $timeout = null): mixed
     {
         $this->requests[$name][] = $payload;
+        if ($this->refuseDispatch) {
+            throw new RuntimeException('consumer create refused');
+        }
 
         return $this->dispatched;
     }
@@ -126,4 +131,16 @@ it('terminates a message it cannot read, so it never comes back', function (): v
 
     expect($handler($unreadable))->toBe(EngineBus::Term)
         ->and($handler($elsewhere))->toBe(EngineBus::Term);
+});
+
+it('reports the consumer ready only after its durable consumers were created', function (): void {
+    $client = new IdleTestClient;
+    $client->refuseDispatch = true;
+    $bus = new EngineBus(static fn (): Client => $client);
+    $ready = false;
+
+    expect(fn () => $bus->consume(static fn () => null, static fn () => null, static fn (): string => '', function () use (&$ready): void {
+        $ready = true;
+    }))->toThrow(RuntimeException::class, 'engine.consumer_failed')
+        ->and($ready)->toBeFalse();
 });

@@ -25,14 +25,16 @@ final class EngineConsumeCommand extends Command
     {
         $bus->setup();
         $this->line('orbit:engine-consume: consuming receipts and engine events');
-        // In a release container systemd waits for this before a start succeeds; the release handover relies on it.
-        if (is_string(getenv('NOTIFY_SOCKET'))) {
-            Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
-        }
         $bus->consume(
             static fn (array $receipt) => $engine->onReceipt($receipt),
             static fn (string $subject, array $event) => $engine->onEvent($subject, $event),
             NodeBusAccess::authorize(...),
+            // In a release container systemd waits for this before a start succeeds; the release handover relies on it.
+            static function (): void {
+                if (is_string(getenv('NOTIFY_SOCKET'))) {
+                    Process::run(['systemd-notify', '--ready', '--pid='.getmypid()]);
+                }
+            },
         );
     }
 }

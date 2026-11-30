@@ -128,6 +128,8 @@ mark_verified() {
   [[ -f $inventory && ! -e $journal/operation ]] || return 0
   [[ $(field '.live') == "$1" ]] || return 0
   is_verified "$1" "$inventory" && return 0
+  # A Gateway with the bus is verified only with its engine consumer running at this commit in live.
+  engine_serves "gateway-${1:0:12}" "$1" || fail "the engine consumer does not run ${1:0:12} in live; it stays unverified"
   set_inventory "$1" "$(field '.old // ""')" "$(verified_list "$inventory") $1" "$(field '.earlier // ""')"
 }
 # A failed lookup stops the phase; callers assign the result before they test it.
@@ -289,7 +291,7 @@ remember_background() {
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
   run_on "$machine" bash -euc '
-    for unit in orbit-agent-view.service orbit-runtime-hibernator.timer; do
+    for unit in orbit-agent-view.service orbit-runtime-hibernator.timer orbit-gateway-engine.service; do
       if systemctl is-active --quiet "$unit"; then echo "$unit"; fi
     done
     for unit in $(systemctl list-units --state=active --type=service --plain --no-legend | awk "{print \$1}"); do
@@ -369,11 +371,21 @@ start_background() {
     run_on "$machine" systemctl is-active --quiet "$unit" </dev/null || return 1
   done < "${2:-$journal/background}"
 }
+# The exclusive background units (agent view, hibernator, scheduler, engine) run only in live. Each stops confirmed:
+# a successful query must show it inactive and not enabled, so it cannot start again with its container. A unit the
+# machine does not have counts as stopped; a failed query stops the phase.
 stop_background() {
-  local machine=$1 unit
+  local machine=$1 unit state
   while IFS= read -r unit; do
     [[ -n $unit ]] || continue
-    run_on "$machine" systemctl disable --now "$unit" </dev/null >&2
+    state=$(run_on "$machine" systemctl show -p LoadState -p ActiveState -p UnitFileState -- "$unit" </dev/null) ||
+      fail "cannot read $unit on $machine; it may still run"
+    case $state in *LoadState=not-found*) continue ;; esac
+    run_on "$machine" systemctl disable --now -- "$unit" </dev/null >&2 || fail "cannot stop and disable $unit on $machine"
+    state=$(run_on "$machine" systemctl show -p ActiveState -p UnitFileState -- "$unit" </dev/null) ||
+      fail "cannot confirm that $unit stopped on $machine"
+    case $state in *UnitFileState=enabled*) fail "$unit on $machine is still enabled" ;; esac
+    case $state in *ActiveState=inactive*|*ActiveState=failed*) ;; *) fail "$unit on $machine is still running" ;; esac
   done < "${2:-$journal/background}"
 }
 # The Gateway's configured machine bus decides whether it runs an engine consumer at all (ADR 0271): yes or no.
@@ -382,30 +394,19 @@ bus_state() {
   # The child interpreter expands this program.
   # shellcheck disable=SC2016
   answer=$(php "$1" -r 'require $argv[1]."/vendor/autoload.php"; $app=require $argv[1]."/bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); echo App\Infrastructure\Engine\GatewayBus::enabled() ? "yes" : "no";' "$app" </dev/null) || return 1
-  [[ $answer == yes || $answer == no ]] || return 1
+  case $answer in yes|no) ;; *) return 1 ;; esac
   printf '%s\n' "$answer"
 }
-# Stop the engine on a machine and confirm it: only a successful query that shows it inactive counts. A missing unit
-# is inactive; a failed query stops the phase, since both consumers may then run.
-stop_engine() {
-  local state record
-  if [[ $1 != host ]]; then
-    record=$(record_of "$1")
-    if [[ $(jq -r '.status // "Stopped"' <<< "$record") == Stopped ]]; then return 0; fi
-  fi
-  run_on "$1" systemctl disable --now -- "$engine" </dev/null >&2 2>/dev/null || :
-  state=$(run_on "$1" systemctl show -p ActiveState --value -- "$engine" </dev/null) ||
-    fail "cannot confirm that the engine consumer stopped on $1; it keeps the handover open"
-  [[ $state == inactive || $state == failed ]] || fail "the engine consumer on $1 is still $state"
-}
-# The candidate's consumer is ready once its start succeeded, which waits for the consumer's own ready notice after its
-# bus setup, and the process that sent it still runs, unrestarted, from a checkout whose REVISION is the released commit.
-start_engine() {
-  local revision
-  enter "$candidate" systemctl enable --now -- "$engine" </dev/null >&2 || return 1
+# The engine consumer serves a release when it runs in that release's container, unrestarted, from a checkout whose
+# REVISION is the release's commit; read-only. A Gateway without the bus needs none. A notify unit's start already waited
+# for the consumer's ready notice, sent once its subscriptions were confirmed.
+engine_serves() {
+  local machine=$1 revision=$2 bus answer
+  bus=$(bus_state "$machine") || fail "cannot read whether the Gateway runs the machine bus"
+  if [[ $bus != yes ]]; then return 0; fi
   # The child shell expands this program.
   # shellcheck disable=SC2016
-  revision=$(enter "$candidate" /bin/sh -ec '
+  answer=$(enter "$machine" /bin/sh -ec '
     pid=$(systemctl show -p MainPID --value "$1")
     test "$pid" -gt 0
     test "$(systemctl show -p NRestarts --value "$1")" = 0
@@ -413,22 +414,26 @@ start_engine() {
     test "$(systemctl show -p MainPID --value "$1")" = "$pid"
     systemctl is-active --quiet "$1"
     echo "$revision"' engine "$engine" </dev/null) || return 1
-  [[ $revision == "$sha" ]]
+  [[ $answer == "$revision" ]]
 }
-# Stop-then-start: the recorded owner stops, confirmed, before the candidate starts. A candidate that does not come up
-# is stopped again and the owner restarts, so exactly one consumer runs, and the release fails with its handover open.
-hand_engine() {
-  local owner
-  [[ -f $journal/engine ]] || return 0
+# A candidate consumer that is not ready stops again, confirmed, and the previous owner consumes again; the release
+# fails with its handover open, so nothing verifies until --recover completes it.
+hand_back_engine() {
+  local owner back
   owner=$(cat "$journal/engine")
-  [[ $owner == host || $owner == "$prev" ]] || fail 'engine owner changed'
-  stop_engine "$owner"
-  if start_engine; then return 0; fi
-  stop_engine "$candidate"
-  if ! run_on "$owner" systemctl enable --now -- "$engine" </dev/null >&2 || ! run_on "$owner" systemctl is-active --quiet -- "$engine" </dev/null; then
-    fail "the engine consumer did not start in $candidate, nor again on $owner: no consumer runs"
+  rm -f -- "$journal/quiet"
+  printf '%s\n' "$engine" > "$journal/engine-unit"
+  stop_background "$candidate" "$journal/engine-unit"
+  back=false
+  if [[ $owner == host ]] || [[ $running == true ]]; then
+    if run_on "$owner" systemctl enable --now -- "$engine" </dev/null >&2; then
+      if run_on "$owner" systemctl is-active --quiet -- "$engine" </dev/null; then back=true; fi
+    fi
   fi
-  fail "the engine consumer did not start at $sha in $candidate; $owner consumes again. Fix the cause and run --recover, or deploy a corrective commit"
+  if [[ $back == true ]]; then
+    fail "the engine consumer did not start at $sha in $candidate; $owner consumes again. The open handover refuses builds and rollbacks: fix the cause and run --recover"
+  fi
+  fail "the engine consumer did not start at $sha in $candidate and $owner cannot consume again: no consumer runs. Fix the cause and run --recover"
 }
 # The handover marker sits in the state directory that every release container mounts. It names this operation and
 # candidate from before the candidate fences until the inventory names the candidate as live. While it exists the
@@ -515,7 +520,7 @@ response_gate() {
 #   4. drain HTTP and Horizon (quiesce) 8. rebuild preparation from the new live
 finish_forward() {
   local mode=${1:-retire} prev previous_sha='' exists='{}' unit service_failed=false running=false http_pid drain_failed=0 enabled
-  local verified=false known current each old='' kept='' journal_old='' journal_earlier='' record takeover
+  local verified=false known current each old='' kept='' journal_old='' journal_earlier='' record takeover unquiet
   local -a parked_releases=()
   [[ $(field '.live') == "$sha" ]] || fail 'candidate no longer serves'
   if [[ ! -f $journal/operation ]]; then return; fi
@@ -557,12 +562,16 @@ finish_forward() {
   if [[ $prev != host ]] && grep -qxF host "$journal/engine" 2>/dev/null; then takeover=true; fi
   for each in "${parked_releases[@]}"; do
     [[ $takeover == false ]] || break
+    # A former live that stopped before this handover confirmed its units quiet could start them with it: never old.
+    if [[ $each == "$previous_sha" ]] && [[ $running == false ]] && [[ ! -f $journal/quiet ]]; then continue; fi
     if [[ " $known " == *" $each "* ]]; then old=$each; break; fi
   done
   if [[ $prev == host ]] || [[ $running == true ]]; then
     /usr/local/libexec/orbit-gateway-release-phase scheduler-window "$sha" "$operation"
     stop_background "$prev"
   fi
+  # The first release with the engine in live takes the consumer an earlier release left on the host.
+  if [[ -f $journal/host-background ]]; then stop_background host "$journal/host-background"; fi
   # Preserve desired services across an unhealthy release so a corrective deploy can start them.
   if start_background "$candidate"; then
     rm -f "$journal/retry-background"
@@ -570,6 +579,7 @@ finish_forward() {
     cp "$journal/background" "$journal/retry-background"
     service_failed=true
   fi
+  if [[ -f $journal/engine ]] && ! engine_serves "$candidate" "$sha"; then hand_back_engine; fi
   if [[ $prev == host ]]; then
     drain_active_horizons host
     # The host's on-demand Gateway pool exits after its last request and idle timeout.
@@ -590,12 +600,13 @@ finish_forward() {
     # systemd exits 1 when no unit file matches a pattern. List every enabled service, let a failed listing
     # stop the phase, and filter here, so a replay after the units were disabled finds an empty match.
     listing=$(enter "$prev" systemctl list-unit-files --state=enabled --type=service --plain --no-legend </dev/null)
-    enabled=$(awk '$1 ~ /^(orbit-process-[0-9]+-(horizon|schedule-work)|orbit-gateway-horizon)\.service$/ {print $1}' <<< "$listing")
+    enabled=$(awk '$1 ~ /^(orbit-process-[0-9]+-(horizon|schedule-work)|orbit-gateway-(horizon|engine))\.service$/ {print $1}' <<< "$listing")
     printf '%s\n' "$enabled" | sort -u - "$journal/horizons" | while IFS= read -r unit; do
       [[ -z $unit ]] || enter "$prev" systemctl disable -- "$unit" </dev/null >&2
     done
+    # The former live may be kept for rollback only now: none of its exclusive units can start with it again.
+    touch "$journal/quiet"
   fi
-  hand_engine
   # The quiesce phase ends here; the workflow's bounded wait follows before retire.
   if [[ $mode == quiesce ]]; then
     if [[ $running == true ]]; then printf '%s\n' "$prev"; fi
@@ -615,7 +626,10 @@ finish_forward() {
   sync -f "$journal"
   for each in "${parked_releases[@]}"; do
     [[ $each != "$old" ]] || continue
-    if [[ $verified != true ]]; then
+    # The takeover's former releases have no engine unit, and an unquiet former live may start its units: neither stays.
+    unquiet=false
+    if [[ $each == "$previous_sha" ]] && [[ ! -f $journal/quiet ]]; then unquiet=true; fi
+    if [[ $verified != true ]] && [[ $takeover == false ]] && [[ $unquiet == false ]]; then
       [[ -z $kept ]] || fail 'more than two stopped Gateway releases would remain'
       kept=$each
       continue
@@ -834,17 +848,20 @@ case "$action" in
       fi
       printf '%s\n' "$prev" > "$journal/machine"
       # The engine's owner: the former live once a handover moved it there, else the host. A candidate without the unit
-      # is refused here, while it is still private and the serving release is untouched.
-      rm -f -- "$journal/engine"
+      # is refused here, while it is still private and the serving release is untouched. The engine then moves with the
+      # other exclusive background units; only a host consumer an earlier release left needs its own stop.
+      rm -f -- "$journal/engine" "$journal/host-background" "$journal/quiet"
       bus=$(bus_state "$candidate") || fail 'cannot read whether the Gateway runs the machine bus'
       if [[ $bus == yes ]]; then
         [[ $(enter "$candidate" systemctl show -p LoadState --value -- "$engine" </dev/null) == loaded ]] ||
           fail 'the candidate has no engine unit; the serving release keeps its consumer'
         if [[ $prev != host ]] && engine_in_container; then echo "$prev"; else echo host; fi > "$journal/engine"
+        if [[ $prev != host ]] && grep -qxF host "$journal/engine"; then echo "$engine" > "$journal/host-background"; fi
       fi
       {
         remember_background "$prev"
         if [[ -f $journal/retry-background ]]; then cat "$journal/retry-background"; fi
+        if [[ $bus == yes ]]; then echo "$engine"; fi
         for record in /var/lib/orbit/gateway-processes/orbit-process-*-schedule-work.service.json; do
           [[ -f $record ]] || continue
           unit=${record##*/}

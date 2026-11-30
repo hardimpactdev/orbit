@@ -142,9 +142,16 @@ def stub(name, args):
                   f" units={','.join(horizons.read_text().splitlines()) if horizons.exists() else '-'}")
             interrupt(f"before {machine} drain")
             print("KillMode=mixed\nSendSIGKILL=no")
-        elif action == "show" and "ActiveState" in args:
+        elif action == "show" and "UnitFileState" in args and "--value" not in args:
             if unit.startswith("orbit-gateway-engine") and (state / f"broken-query-{machine}").exists():
                 return 1
+            enabled = state / f"{machine}-{unit}.enabled"
+            # Only the engine can be missing: a release from before it moved has no engine unit.
+            found = not unit.startswith("orbit-gateway-engine") or active.exists() or enabled.exists() or \
+                (state / f"{machine}-{unit}.unit").exists()
+            print(f"LoadState={'loaded' if found else 'not-found'}\nActiveState={'active' if active.exists() else 'inactive'}"
+                  f"\nUnitFileState={'enabled' if enabled.exists() else 'disabled'}")
+        elif action == "show" and "ActiveState" in args:
             interrupt(f"after {machine} drain")
             print("active" if active.exists() else "inactive")
         elif action == "is-active":
@@ -171,10 +178,18 @@ def stub(name, args):
                 # A notify unit's start fails when the consumer never reports ready.
                 return 1
             active.touch()
+            if action == "enable":
+                (state / f"{machine}-{unit}.enabled").touch()
             event(f"start {machine} {unit}")
         elif action in ("stop", "disable") and (action == "stop" or "--now" in args):
             active.unlink(missing_ok=True)
+            if action == "disable":
+                (state / f"{machine}-{unit}.enabled").unlink(missing_ok=True)
             event(f"stop {machine} {unit}")
+        elif action in ("enable", "disable"):
+            enabled = state / f"{machine}-{unit}.enabled"
+            enabled.touch() if action == "enable" else enabled.unlink(missing_ok=True)
+            event(f"systemctl {action} {unit}")
         else:
             event(f"systemctl {action} {unit}")
     elif name == "incus":

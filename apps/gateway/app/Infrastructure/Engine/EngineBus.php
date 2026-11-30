@@ -273,7 +273,8 @@ final class EngineBus implements MachineBus, NodeReadBus
      * @param  Closure(string, array<string, mixed>): void  $event
      * @param  Closure(string): string  $authorize
      */
-    public function consume(Closure $receipt, Closure $event, Closure $authorize): never
+    /** @param  (Closure(): void)|null  $ready  Called once the durable consumers exist and the server confirmed every subscription. */
+    public function consume(Closure $receipt, Closure $event, Closure $authorize, ?Closure $ready = null): never
     {
         $this->consumer('RECEIPTS', 'gateway-receipts', ['filter_subject' => 'orbit.receipts.*', 'deliver_subject' => self::ReceiptsDeliver,
             'ack_policy' => 'explicit', 'ack_wait' => 30 * self::Second, 'max_deliver' => -1]);
@@ -293,6 +294,13 @@ final class EngineBus implements MachineBus, NodeReadBus
                 return '';
             }
         });
+        // The server handles a connection's messages in order: its answer to this ping follows every subscription above.
+        if (! $subscriber->ping()) {
+            throw new RuntimeException('engine.subscribe_failed');
+        }
+        if ($ready !== null) {
+            $ready();
+        }
         while (true) {
             $subscriber->process(1);
         }

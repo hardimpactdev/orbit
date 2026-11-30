@@ -23,6 +23,7 @@ use App\Domain\Releases\ReleaseAlertStep;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
 use App\Jobs\Fleet\CheckFleetRebootConfirmation;
 use App\Jobs\Operations\StartAdmittedSwampRun;
@@ -428,6 +429,9 @@ it('checks the host agent and drains the scheduler inside the admitted serving G
         ->and(app(FleetReboot::class)->node($this->operator)['gateway'])->toBeNull();
     // Once a release handover moved the engine consumer, the boot check finds it in live, never on the host.
     file_put_contents($base.'/.orbit/gateway-containers.json', json_encode(['version' => 1, 'live' => $sha, 'old' => null, 'engine' => 'container'], JSON_THROW_ON_ERROR));
+    // Without the bus no consumer is wanted, wherever the last one ran.
+    expect(app(FleetReboot::class)->node($this->gateway)['gateway'])->not->toHaveKey('engine');
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
     $plan = app(FleetReboot::class)->node($this->gateway);
     expect($plan['gateway']['engine'])->toBe('orbit-gateway-engine.service')
         ->and($plan['services'])->toBe(['orbit-agent.service']);
