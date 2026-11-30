@@ -1,7 +1,7 @@
 """The container's public GitHub read token refresher (swamp/ansible/files/instance-github-token.py), which `agent` runs.
 
 Composer is played by a stand-in that answers as Composer does: `config --global home` names the home, and
-`config --global github-oauth.github.com` reports the credential it would use, `auth.json` before `config.json`.
+`config --global github-oauth.github.com` reports the credential it would use, `auth.json` before `config.json`. One test runs real Composer.
 """
 
 import datetime
@@ -122,6 +122,46 @@ class RefresherTest(unittest.TestCase):
         self.composer = self.home / ".config" / "composer"
         self.assertIn("outside agent's home", self.refresh({"token": "ghs_one", "expires_at": stamp(50)}))
         self.assertFalse((checkout / "auth.json").exists())
+
+    def test_refuses_when_agents_home_is_a_checkout_root_or_inside_one(self):
+        self.composer = self.home / ".config" / "composer"
+        for checkout in (self.home, self.root / "home"):
+            (checkout / ".git").mkdir()
+            refusal = self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+            self.assertIn("inside a Git checkout", refusal)
+            self.assertFalse((self.composer / "auth.json").exists())
+            self.assertFalse(self.state.exists())
+            (checkout / ".git").rmdir()
+
+    def test_a_config_json_credential_set_after_orbits_token_stands_orbit_down_and_real_composer_uses_it(self):
+        self.patch.stop()
+        try:
+            with patch.dict(os.environ, {"COMPOSER_HOME": str(self.composer)}):
+                os.environ.pop("COMPOSER_AUTH", None)
+                self.write("auth.json", {"http-basic": {"repo.example": {"username": "u", "password": "p"}}})
+                self.assertIsNone(self.refresh({"token": "ghs_orbit", "expires_at": stamp(50)}))
+                self.assertEqual(self.auth()["github-oauth"], {"github.com": "ghs_orbit"})
+                self.write("config.json", {"config": {"github-oauth": {"github.com": "ghp_user"}}})
+                self.refresh({"token": "ghs_next", "expires_at": stamp(60)})
+                # Only Orbit's entry is gone, the stand-down is on record, and real Composer now selects the user's credential.
+                self.assertEqual(self.auth(), {"http-basic": {"repo.example": {"username": "u", "password": "p"}}})
+                self.assertIn("stood_down", json.loads(self.state.read_text()))
+                shown = subprocess.run(["composer", "--no-interaction", "config", "--global", "github-oauth.github.com"],
+                                       capture_output=True, text=True, timeout=60, cwd=self.root)
+                self.assertEqual(shown.stdout.strip(), "ghp_user")
+        finally:
+            self.patch.start()
+
+    def test_a_user_credential_set_during_the_fetch_stands_orbit_down_before_the_write(self):
+        self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+        self.refresh({"token": "ghs_two", "expires_at": stamp(60)},
+                     during=lambda: self.write("config.json", {"config": {"github-oauth": {"github.com": "ghp_user"}}}))
+        self.assertIsNone(self.auth())
+        self.assertIn("stood_down", json.loads(self.state.read_text()))
+        # A user entry in auth.json is never removed, even while Orbit stands down.
+        self.write("auth.json", {"github-oauth": {"github.com": "ghp_in_auth"}})
+        self.refresh({"token": "ghs_three", "expires_at": stamp(60)})
+        self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghp_in_auth"}})
 
     def test_never_overrides_agents_own_credential_from_auth_or_config(self):
         self.write("config.json", {"config": {"github-oauth": {"github.com": "ghp_in_config"}}})

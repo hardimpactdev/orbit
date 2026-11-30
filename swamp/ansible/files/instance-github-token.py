@@ -6,8 +6,10 @@ route on the Node's forwarder, with the container's GitHub key from the model en
 `agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. It writes only inside `agent`'s home,
 never in a Git checkout, and never through a link that leaves the home.
 
-It never overrides a credential of `agent`'s own: Composer itself reports the credential it would use, from `auth.json` and
-`config.json` alike, and the refresher writes only when there is none or it is one of Orbit's. Its state file holds only the SHA-256
+It never overrides a credential of `agent`'s own. Composer ranks `auth.json` above `config.json`, so before every rotation, and again
+right before the write, a GitHub credential in global `config.json` or `COMPOSER_AUTH` stands Orbit down: it removes only its own
+entry from `auth.json`, records the stand-down in its state and writes no token while that credential is set. Otherwise Composer
+itself reports the credential it would use, and the refresher writes only when there is none or it is one of Orbit's. Its state file holds only the SHA-256
 hashes and expiries of the tokens it wrote, so a token whose hash is in it is Orbit's. The state is written before the credential, and
 nothing is written when the state cannot be. Right before it writes, it asks Composer again, so an update made during the fetch wins.
 Each run first removes Orbit's expired token, even when the fetch then fails. The token never appears in an argument or the output.
@@ -100,13 +102,55 @@ def destination():
     inside = lambda root: path.startswith(root.rstrip("/") + "/")  # noqa: E731
     if not inside(home) or inside(os.path.realpath(WORKSPACE)):
         raise Refused("the global Composer home is outside agent's home; nothing is written")
-    # No Git checkout between the home and the file: a Project's files never hold Orbit's token.
+    # No Git checkout holds the file, the home itself and its ancestors included: a Project's files never hold Orbit's token.
     parent = os.path.dirname(path)
-    while parent.startswith(home.rstrip("/") + "/"):
+    while True:
         if os.path.lexists(os.path.join(parent, ".git")):
             raise Refused("the global Composer home is inside a Git checkout; nothing is written")
+        if parent == "/":
+            return path
         parent = os.path.dirname(parent)
-    return path
+
+
+def held_in(value):
+    """The `github.com` token of a `github-oauth` section, or None."""
+    oauth = value.get("github-oauth") if isinstance(value, dict) else None
+    token = oauth.get(HOST) if isinstance(oauth, dict) else None
+    return token if isinstance(token, str) and token else None
+
+
+def user_credential(path):
+    """True when `agent` set a GitHub credential in global `config.json` or `COMPOSER_AUTH`. Composer ranks `COMPOSER_AUTH` above
+    `auth.json`, and `auth.json` above `config.json`, so Orbit's entry in `auth.json` would hide the one in `config.json`."""
+    config = read_json(os.path.join(os.path.dirname(path), "config.json"))
+    try:
+        environment = json.loads(os.environ.get("COMPOSER_AUTH") or "{}")
+    except ValueError:
+        environment = None
+    return held_in(config.get("config") if isinstance(config, dict) else None) is not None or held_in(environment) is not None
+
+
+def record(entries, stood_down=None):
+    state = {"tokens": entries[:HISTORY]}
+    if stood_down is not None:
+        state["stood_down"] = stood_down
+    write_private(STATE, json.dumps(state))
+
+
+def stand_down(path, entries):
+    """When `agent` has a credential of their own in a source above or below `auth.json`, removes only Orbit's entry, whose hash
+    is on record, records that Orbit stood down, and answers True: no token is written while that credential is set."""
+    if not user_credential(path):
+        return False
+    held = held_in(read_json(path)) if os.path.exists(path) else None
+    if ours(held, entries) is not None:
+        put(path, None, held)
+    try:
+        record(entries, now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+    except OSError as exception:
+        print(f"stand-down not recorded ({type(exception).__name__})", file=sys.stderr)
+    print("agent's own GitHub credential is set in config.json or COMPOSER_AUTH; Orbit stood down and wrote no token")
+    return True
 
 
 def in_use():
@@ -178,6 +222,8 @@ def fetch():
 def refresh():
     path = destination()
     entries = history()
+    if stand_down(path, entries):
+        return
     held = in_use()
     mine = ours(held, entries)
     if held is not None and mine is None:
@@ -193,13 +239,15 @@ def refresh():
         return
     # The state first: a credential is written only when its hash is on record, so the next run knows it as Orbit's.
     kept = [entry for entry in entries if (expiry(entry.get("expires_at")) or now()) > now() - datetime.timedelta(days=1)]
+    entries = [{"sha256": digest(issued["token"]), "expires_at": issued["expires_at"]}] + kept
     try:
-        write_private(STATE, json.dumps({"tokens": ([{"sha256": digest(issued["token"]), "expires_at": issued["expires_at"]}]
-                                                    + kept)[:HISTORY]}))
+        record(entries)
     except OSError as exception:
         print(f"state not written ({type(exception).__name__}); nothing is written", file=sys.stderr)
         return
-    # Compare and swap: an update made during the fetch wins.
+    # Compare and swap: an update made during the fetch wins, and a credential of agent's own set meanwhile stands Orbit down.
+    if stand_down(path, entries):
+        return
     if in_use() != held:
         print("agent's GitHub credential changed during the refresh; Orbit's token is not written")
         return
