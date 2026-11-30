@@ -243,6 +243,9 @@ final readonly class UpdateProjectAction
         if ($data->containerServer !== null) {
             $changes['container_server'] = $data->containerServer;
         }
+        if ($data->engineComposed !== null) {
+            $changes['engine_composed'] = $data->engineComposed;
+        }
         $changes = [...$changes, ...$data->taskAgents];
         if ($changes === []) {
             return $project;
