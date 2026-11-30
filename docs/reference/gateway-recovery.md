@@ -108,9 +108,16 @@ The switch journal records the new serving commit before Caddy switches upstream
 
 With the machine bus configured, the engine consumer (`orbit-gateway-engine.service`) is one of the exclusive background units, with the agent view, the hibernator and the scheduler. They move together, stop-then-start, and each stop is confirmed: the unit must read inactive and not enabled. The engine's owner is the host until the inventory records `engine: "container"`, which only a completed handover writes; after that it is the former live. The switch refuses a candidate without the unit before traffic moves.
 
-The new live's consumer counts as ready once its notify start succeeded, which waits until it subscribed. Its process must then still run, unrestarted, from a checkout whose `REVISION` is the released commit. Otherwise retire stops it, restarts the owner and fails with the handover open. The open handover refuses builds and rollbacks: fix the cause and run `--recover`. Every path that marks a release verified, the public check and `--recover` included, also requires this consumer.
+Retire stops the owner's consumer before it starts the new live's, so two consumers never run; events wait in JetStream through the gap. The unit is `Type=notify`, and the consumer sends its ready notice once its durable consumers exist and its subscriptions were sent, so `systemctl enable --now` returns only then.
 
-A former live is kept as `old` only after its units were confirmed quiet; one that stopped before that, after a reboot, is deleted. The first handover from the host keeps no former release, verified or not, since none has the engine unit. If its public check failed, a corrective build of a descendant commit may follow without that check passing; it seeds preparation from the unverified live and verifies nothing.
+Retire then reads the unit's main process: it must still run, with no restart, from a checkout whose `REVISION` is the released commit. When the start or that check fails, retire stops the new consumer, confirmed, starts the owner's again and fails with the handover open. The open handover refuses builds and rollbacks: fix the cause and run `--recover`. Every path that marks a release verified (the public check, settle and `--recover`) runs the same check, so a consumer on the host or at another commit leaves the release unverified ([where the consumer runs](/reference/gateway-engine#where-the-consumer-runs)).
+
+A former live is kept as `old` only after its units were confirmed quiet; one that stopped before that, after a reboot, is deleted. The first handover that takes the consumer from the host, the move or the first release with the engine in live, keeps no former release as `old`, verified or not, since none has the engine unit. `old` stays empty until the next forward release.
+
+If the public check of that first handover failed, there is no `old` to roll back to. Repair the cause, then take one of two ways forward:
+
+- Release a corrective descendant commit. Its build may run without that check passing: it seeds preparation from the unverified live and verifies nothing.
+- Run `--recover` once the Gateway answers over HTTP again. It reruns the public check and settles.
 
 If Horizon fails to start on the selected container, Orbit keeps the outgoing workers and handover journal active so you can inspect the journal, repair the issue, and rerun `--recover`.
 

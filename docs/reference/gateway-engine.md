@@ -610,9 +610,32 @@ The Gateway creates a Node's `node-<node>` consumer before publishing its first 
 
 `orbit-gateway-engine.service` runs `php artisan orbit:engine-consume` to process receipts, engine events, and auth callout requests. Each message handler returns one verdict: acknowledge on completion, negatively acknowledge with a 1-second delay on exception, or terminate an unreadable message.
 
-Once its durable consumers exist and its subscriptions were sent, the command sends systemd a ready notice when systemd asked for one. The release container's notify unit uses it, so a start succeeds only once the consumer consumes ([handover](/reference/gateway-recovery#move-the-gateway-to-release-containers)).
+Once its durable consumers exist and its subscriptions were sent, the command sends systemd a ready notice when systemd asked for one. The release container's notify unit uses it, so a start succeeds only once the consumer consumes ([handover](/reference/gateway-recovery#handover-retire-and-preparation)).
 
 Because the PHP client only answers server pings while reading, `EngineBus::client()` pings any connection idle for 10 seconds and replaces it if the ping fails.
+
+### Where the consumer runs
+
+With the machine bus configured, exactly one consumer runs per Gateway: two releases must never apply the same events. Without the bus, no release starts one.
+
+On a Gateway that has not moved to [release containers](/reference/gateway-recovery#move-the-gateway-to-release-containers), the consumer runs on the host. The `gateway` role renders `orbit-gateway-engine.service` there (`GatewayRuntimeFiles`), ordered after `nats-server.service`, and the host release switch restarts it with every unit whose working directory is in the checkout.
+
+On a container Gateway, the consumer runs in the live release container, like the scheduler and the agent view. The release carries its own unit, `swamp/ansible/files/gateway-web/orbit-gateway-engine.service`, which the preparation phase installs disabled. It has no `After=nats-server.service`: `nats-server` stays on the host, and the container reaches it over the bridge. The inventory's `engine: "container"` records that a handover moved the consumer into live; only a completed handover writes it, and every later inventory keeps it. Until then, the host owns the consumer.
+
+A release with the bus configured hands the consumer over at its switch:
+
+1. Before traffic moves, the switch refuses a candidate without an engine unit. The serving release keeps its consumer. A rollback to a release from before the move is refused too.
+2. Retire stops the consumer in its previous place: the former live, or the host until the inventory records `engine: "container"`. The stop is confirmed: the unit must read inactive and not enabled.
+3. Retire then starts the unit in the new live. Its `Type=notify` start succeeds only after the consumer's ready notice.
+4. Retire checks that the consumer runs in live, unrestarted, from a checkout whose `REVISION` is the released commit.
+
+Every path that marks a release verified (the public check, `--recover` and settle) runs the check of step 4. A Gateway whose consumer runs another commit, or runs on the host, stays unverified.
+
+Between steps 2 and 3, no consumer runs. Events wait in JetStream, and executors retry their receipts.
+
+When step 3 or 4 fails, retire stops the candidate's consumer and starts the previous owner's again, then fails the release with its handover open. The open handover refuses builds and rollbacks until `--recover` completes it. A previous owner that cannot start leaves no consumer, and the failure says so ([handover](/reference/gateway-recovery#handover-retire-and-preparation)).
+
+A Gateway can serve from containers while its inventory lacks `engine: "container"`. Its next release stops the host consumer and disables it. A later `gateway` role converge then removes the host unit ([install](#install)). A Node reboot starts the consumer only in live, because only live has `boot.autostart`. The reboot check (`FleetReboot::gatewayUnits`) expects it in live only when both hold: the bus is configured and the inventory records `engine: "container"`.
 
 ## Authentication
 
@@ -645,7 +668,13 @@ Node convergence writes `/etc/orbit/executor/nats.json` (containing only the bus
 
 ## Install
 
-Converging the `gateway` role installs the bus whenever `ORBIT_NATS_SEED` is set: `gateway-nats.yml` installs the SHA-256 pinned `nats-server` binary under the `nats` user, `GatewayRuntimeFiles` renders `/etc/nats/nats.conf`, `nats-server.service`, and `orbit-gateway-engine.service`, and `NodeFirewallRuleCatalog` opens `orbit:gateway-nats` on the `orbit` WireGuard interface.
+Converging the `gateway` role installs the bus whenever `ORBIT_NATS_SEED` is set: `gateway-nats.yml` installs the SHA-256 pinned `nats-server` binary under the `nats` user, `GatewayRuntimeFiles` renders `/etc/nats/nats.conf` and `nats-server.service` on the host, and `NodeFirewallRuleCatalog` opens `orbit:gateway-nats` on the `orbit` WireGuard interface. The role renders `orbit-gateway-engine.service` only on a Gateway with no container inventory. On a Gateway with one, two inventory flags decide what the next converge removes from the host, whether or not an `old` release exists:
+
+When the inventory reads `host_retired: true`, the role stops, disables and removes the host's `orbit-fleet-converge.service` and `orbit-fleet-converge.timer` (`GatewayRuntimeFiles::RetiredHostUnits`). It also removes the host's PHP-FPM pool and its agent view, scheduler, Horizon and hibernator units. The first handover into a container already writes this flag.
+
+When the inventory also reads `engine: "container"`, the role also stops, disables and removes the host's `orbit-gateway-engine.service` ([where the consumer runs](#where-the-consumer-runs)).
+
+Without `host_retired: true`, the converge removes none of these units.
 
 To enable the engine on a fleet:
 
@@ -654,4 +683,4 @@ To enable the engine on a fleet:
 3. Add the desired kinds to `ORBIT_ENGINE_KINDS`.
 4. Reload the Gateway configuration and services (`gateway:release:configure`, web workers, `orbit-gateway-engine.service`, and Horizon).
 
-Running workers keep the `ORBIT_ENGINE_KINDS` list read at startup, so skipping step 4 leaves them routing to Swamp. To disable the engine, clear `ORBIT_ENGINE_KINDS` and repeat step 4. Removing `ORBIT_NATS_SEED` stops rendering bus files, but you must stop and disable `orbit-gateway-engine.service` and `nats-server.service` by hand.
+Running workers keep the `ORBIT_ENGINE_KINDS` list read at startup, so skipping step 4 leaves them routing to Swamp. To disable the engine, clear `ORBIT_ENGINE_KINDS` and repeat step 4. Removing `ORBIT_NATS_SEED` stops rendering bus files, but you must stop and disable `nats-server.service` by hand. You must also stop and disable the host's `orbit-gateway-engine.service` by hand while the host owns the consumer: on a host Gateway, and on a container Gateway whose inventory lacks `engine: "container"`. There a release without the bus leaves the host unit active and enabled and still verifies. Once the inventory records `engine: "container"`, the next release stops the consumer in live and starts none.
