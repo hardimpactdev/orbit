@@ -1,5 +1,5 @@
-"""The publish .env content check and public mode words: a word of a mode key's public words, which every line that carries it
-assigns to that key, is no value (task 6688's refusal of APP_ENV=development and "development" in a guide). Every value is invented.
+"""The publish .env content check and public mode words: a word of a mode key's public words that only exempting lines of the copy's
+file and the render hold, read raw, is no value (task 6688's refusal of APP_ENV=development and "development" in a guide). Every value is invented.
 
 The step's own script, through task_copy_publish_test.py's TaskPublishTest helpers; its own whole-file unit, apart from that file, so
 each file stays within one unit's bound.
@@ -30,16 +30,36 @@ class PublicModeWordTest(unittest.TestCase):
     copy_repository = Helpers.copy_repository
     refused = Helpers.refused
 
-    # A guide that uses a public mode word in prose; the start tree of copy_repository does not hold the word.
+    # A guide that uses public mode words in prose; the start tree of copy_repository holds neither word.
     PROSE = {'docs/guide.md': 'Run the relay in development first, then in production.\n'}
+    # Task 6688's case: the render writes APP_ENV=development.
+    RENDER = 'APP_ENV=development\nAPP_KEY=base64:not-a-real-key-0000\n'
 
-    def test_a_public_mode_word_carried_only_by_mode_keys_is_no_value(self):
-        """Task 6688's refusal: APP_ENV=development in the .env and "development" in a new guide. Every line that carries the word,
-        in the copy's file and in the render, assigns it to a public mode key, also in a comment line, so the publish passes."""
-        cases = {'copy file': ('APP_KEY=base64:not-a-real-key-0000\nAPP_ENV=development\n', ''),
-                 'render': ('APP_NAME=Orbit\n', 'APP_ENV=development\nAPP_KEY=base64:not-a-real-key-0000\n'),
-                 'quoted, exported, with an inline comment': ('export APP_ENV="development" # mode\nNODE_ENV=\'production\'\n', ''),
-                 'comment line': ('# APP_ENV=development\n#NODE_ENV=production\nLOG_LEVEL=critical\nLOG_CHANNEL=errorlog\n', 'APP_ENV=development\n')}
+    def guide(self):
+        work, start = self.copy_repository()
+        commit = self.commit(work, 'guide', self.PROSE)
+        return self.candidate(work), start, commit
+
+    def refuses_everywhere(self, cases):
+        """Each (copy, render) refuses the guide in a new file and the same words in the pull request body."""
+        repository, start, commit = self.guide()
+        for name, (copy, rendered) in cases.items():
+            with self.subTest(name):
+                done = self.content_check(repository, start, copy=copy, rendered=rendered)
+                self.refused(done, "a value of the .env is in the file 'docs/guide.md'", commit)
+                self.assertNotIn('development', done.stderr)
+                pull = {'title': 'Relay guide', 'body': 'Tested in development.'}
+                self.refused(self.content_check(repository, start, copy=copy, rendered=rendered, pull_request=pull), 'pull request title or body')
+
+    def test_a_public_mode_word_carried_only_by_exempting_lines_is_no_value(self):
+        """The word passes when every line of both references that holds it is exactly a listed key and that key's word."""
+        cases = {'bare, in the copy': ('APP_KEY=base64:not-a-real-key-0000\nAPP_ENV=development\n', ''),
+                 'in the render': ('APP_NAME=Orbit\n', self.RENDER),
+                 'double-quoted': ('APP_ENV="development"\n', self.RENDER),
+                 'single-quoted, spaces round "="': ("APP_ENV = 'development'\n", ''),
+                 'exported': ('export APP_ENV=development\r\n', ''),
+                 'commented': ('# APP_ENV=development\n#export NODE_ENV="production"\n', self.RENDER),
+                 'other keys and words': ('NODE_ENV=production\nLOG_LEVEL=critical\nLOG_CHANNEL=errorlog\nAPP_ENV=development\n', '')}
         work, start = self.copy_repository()
         self.commit(work, 'guide', {**self.PROSE, 'docs/logs.md': 'Level critical goes to errorlog.\n'})
         repository = self.candidate(work)
@@ -47,31 +67,52 @@ class PublicModeWordTest(unittest.TestCase):
             with self.subTest(name):
                 done = self.content_check(repository, start, copy=copy, rendered=rendered)
                 self.assertEqual(done.returncode, 0, done.stderr)
-        # The same words in the pull request title and body pass too.
         pull = {'title': 'Document the development relay', 'body': 'Tested in development and production.'}
-        self.assertEqual(self.content_check(repository, start, copy=cases['copy file'][0], pull_request=pull).returncode, 0)
+        self.assertEqual(self.content_check(repository, start, copy='APP_ENV=development\nNODE_ENV=production\n', pull_request=pull).returncode, 0, 'pull')
 
-    def test_a_public_mode_word_that_another_line_also_carries_is_still_a_value(self):
-        """The word stays a checked value when any line of either reference carries it otherwise: under another key, also in a
-        comment line, on a line of its own, or under a key of the list whose public words do not hold it."""
-        cases = {'another key': ('APP_ENV=development\nDB_PASSWORD=development\n', ''),
-                 'another key in the render only': ('APP_ENV=development\n', 'DB_PASSWORD="development"\n'),
-                 'another key in a comment line': ('APP_ENV=development\n# OLD_SECRET=development\n', ''),
-                 'a line of its own': ('APP_ENV=development\ndevelopment\n', ''),
-                 'a mode key with a word of another key': ('APP_ENV=development\nLOG_LEVEL=development\n', '')}
-        for name, (copy, rendered) in cases.items():
+    def test_a_public_mode_word_in_a_commit_message_or_author_passes_and_a_value_there_refuses(self):
+        work, start = self.copy_repository()
+        self.git('commit', '--quiet', '--allow-empty', '--author=development relay <relay@example.test>', '-m', 'Run the relay in development', cwd=work)
+        self.assertEqual(self.content_check(self.candidate(work), start, copy=self.ENV, rendered=self.RENDER).returncode, 0)
+        for name, arguments in {'message': ['-m', 'use pa55-w0rd-xyz'],
+                                'author': ['--author=pa55-w0rd-xyz <invented@example.test>', '-m', 'x']}.items():
             with self.subTest(name):
                 work, start = self.copy_repository()
-                commit = self.commit(work, 'guide', self.PROSE)
-                repository = self.candidate(work)
-                done = self.content_check(repository, start, copy=copy, rendered=rendered)
-                self.refused(done, "a value of the .env is in the file 'docs/guide.md'", commit)
-                self.assertNotIn('development', done.stderr)
-        # The pull request text is refused the same way.
-        work, start = self.copy_repository()
-        self.commit(work, 'x', {'app.txt': 'changed\n'})
-        self.refused(self.content_check(self.candidate(work), start, copy=cases['another key'][0],
-                                        pull_request={'title': 'Fix', 'body': 'Tested in development.'}), 'pull request title or body')
+                self.git('commit', '--quiet', '--allow-empty', *arguments, cwd=work)
+                self.refused(self.content_check(self.candidate(work), start, copy=self.ENV, rendered=self.RENDER), 'message or author of commit')
+
+    def test_a_fragment_of_a_longer_value_is_never_exempt(self):
+        """Review finding 1: the word is part of a longer value, an escaped or a physical newline in it, or a line inside a quoted value."""
+        self.refuses_everywhere({
+            'double-quoted escaped newline': ('APP_ENV="development\\nproduction"\n', ''),
+            'single-quoted escaped newline': ("APP_ENV='development\\nproduction'\n", ''),
+            'unquoted escaped newline': ('APP_ENV=development\\nproduction\n', ''),
+            'physical newline in a quoted value': ('APP_ENV="development\nproduction"\n', ''),
+            'physical newline in a single-quoted value': ("APP_ENV='development\nproduction'\n", ''),
+            'an assignment line inside another quoted value': ('NOTE="first line\nAPP_ENV=development\nlast line"\n', ''),
+            'the same inside a single-quoted value': ("NOTE='first line\nAPP_ENV=development\nlast line'\n", ''),
+        })
+
+    def test_a_word_that_any_other_line_holds_is_still_a_value(self):
+        """Review finding 2 and the first rules: the render's APP_ENV=development with a copy line that holds the word otherwise."""
+        cases = {name: (copy, self.RENDER) for name, copy in {
+            'another key': 'DB_PASSWORD=development\n',
+            'another key in a comment line': '# OLD_SECRET=development\n',
+            'a line of its own': 'development\n',
+            'a mode key whose words lack it': 'LOG_LEVEL=development\n',
+            'an inline comment after the word': 'NOTE=development#local\n',
+            'an inline comment on the mode key': 'APP_ENV=development # mode\n',
+            'a double-quoted key name': '"APP_ENV"=development\n',
+            'a single-quoted key name': "'APP_ENV'=development\n",
+            'an exported quoted key name': 'export "APP_ENV"=development\n',
+            'a name beginning with a digit': '1APP_ENV=development\n',
+            'a name beginning with a dot': '.APP_ENV=development\n',
+            'a Unicode letter in the name': 'APP_ÉNV=development\n',
+            'a UTF-8 BOM on the first line': '\ufeffAPP_ENV=development\n',
+            'CR-only line ends': 'APP_NAME=Orbit\rAPP_ENV=development\r',
+            'the word in a longer value': 'DB_URL=pgsql://development.invalid/db\n'}.items()}
+        cases['another key only in the render'] = ('APP_ENV=development\n', 'DB_PASSWORD="development"\n')
+        self.refuses_everywhere(cases)
 
     def test_a_mode_key_holds_no_exempt_value_outside_its_public_words(self):
         """A token placed under a mode key is a checked value like any other: only the key's public words are exempt."""
@@ -92,10 +133,10 @@ class PublicModeWordTest(unittest.TestCase):
                                         pull_request={'title': 'Fix', 'body': 'Uses ' + token}), 'pull request title or body')
 
     def test_the_whole_file_of_mode_keys_alone_is_still_refused(self):
+        """The whole-file match is by blob identity, apart from the values."""
         work, start = self.copy_repository()
         add = self.commit(work, 'backup', {'env.backup': 'APP_ENV=development\n'})
         self.refused(self.content_check(self.candidate(work), start, copy='APP_ENV=development\n'), "the whole .env is the file 'env.backup'", add)
-
 
 del Helpers
 
