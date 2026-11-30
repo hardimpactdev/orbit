@@ -6,6 +6,7 @@
 //! - [`worktree_read`] (`git.worktree.read`): the state of one work tree, read only.
 //! - [`bundle_ensure`] (`git.bundle.ensure`): one bundle file of one ref, written from a repository on the Node.
 //! - [`history_read`] (`git.history.read`): answers about one repository's commit graph, read only.
+//! - [`config_ensure`] (`git.config.ensure`): one key of one Git configuration file, present with its values or absent.
 //!
 //! An order may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
 //! as that user, through `incus exec` with the same Git argument list; `/usr/bin/git` is the guest's own binary there.
@@ -17,6 +18,7 @@
 
 mod bundle;
 mod checkout;
+mod config;
 mod fetch;
 mod history;
 mod read;
@@ -32,6 +34,7 @@ use serde::Deserialize;
 
 pub use bundle::bundle_ensure;
 pub use checkout::checkout;
+pub use config::config_ensure;
 pub use fetch::fetch;
 pub use history::{history_read, history_shape_refused};
 pub use read::worktree_read;
@@ -116,6 +119,8 @@ pub struct NodeSystem {
     guest: Option<Guest>,
     /// The order's budget: every call is stopped at it, with its whole process group (`git.read_timeout`).
     deadline: Option<Instant>,
+    /// Settings an order adds to every call it makes, such as `core.excludesFile=<path>`; empty unless an option asks.
+    settings: Vec<String>,
     #[cfg(test)]
     pub(crate) script: Option<tests::Script>,
     /// A test's clock: once the read reaches the named phase, every later reading of the clock is an hour ahead.
@@ -328,11 +333,23 @@ impl NodeSystem {
             blobs: blobs.into(),
             guest: None,
             deadline: None,
+            settings: Vec::new(),
             #[cfg(test)]
             script: None,
             #[cfg(test)]
             expire_at: None,
         }
+    }
+
+    /// The same system with `core.excludesFile` set to an order's absolute path on every call, or unchanged without one.
+    pub(crate) fn excluding(&self, excludes_file: Option<&Path>) -> Self {
+        let mut system = self.clone();
+        if let Some(file) = excludes_file {
+            system
+                .settings
+                .push(format!("core.excludesFile={}", file.display()));
+        }
+        system
     }
 
     /// Whether Git runs inside an instance.
@@ -471,6 +488,7 @@ impl NodeSystem {
             .iter()
             .map(|setting| (*setting).to_owned())
             .chain(trusted)
+            .chain(self.settings.iter().cloned())
             .chain(settings.iter().cloned())
         {
             git.push("-c".to_owned());
@@ -1178,6 +1196,14 @@ const REFUSED_EXACT: [&str; 3] = [
     "core.alternaterefscommand",
 ];
 
+/// Whether a lowercase configuration key is one a repository may not hold.
+pub(crate) fn refused_key(key: &str) -> bool {
+    REFUSED
+        .iter()
+        .any(|(prefix, suffix)| key.starts_with(prefix) && key.ends_with(suffix))
+        || REFUSED_EXACT.contains(&key)
+}
+
 /// The repository's own top folder: the named path must be the work tree (or the bare repository) itself, and its own
 /// configuration must hold no refused key. On the Node the folder is compared first and the configuration second, as
 /// before `at` existed. Inside an instance the configuration is read before any other Git call, so no refused key ever
@@ -1387,12 +1413,7 @@ fn refuse_configuration(system: &NodeSystem, code: &'static str, at: &Path) -> R
             .unwrap_or_default()
             .to_ascii_lowercase();
         let key = String::from_utf8_lossy(&key);
-        if REFUSED
-            .iter()
-            .any(|(prefix, suffix)| key.starts_with(prefix) && key.ends_with(suffix))
-            || REFUSED_EXACT.contains(&key.as_ref())
-            || partial_clone(&key)
-        {
+        if refused_key(&key) || partial_clone(&key) {
             return Err(Failure::new(
                 "git.repository_refused",
                 format!("the repository's configuration sets {key}"),
@@ -1532,5 +1553,9 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // Every Git call of the family with `at` trusts the folder it runs in (`safe.directory`), so a repository the order's
         // user does not own reads as it does on the Node.
         (8, "git.worktree.read", &["git.at_safe_directory"]),
+        // `git.checkout` takes `recreate`, `clear_index_flags`, `excludes_file` on a clean and `nested`; `git.worktree.read`
+        // takes `excludes_file`.
+        (8, "git.checkout", &["git.checkout.recreate", "git.checkout.clear_flags", "git.checkout.clean_excludes", "git.checkout.nested"]),
+        (8, "git.worktree.read", &["git.worktree.excludes_file"]),
     ]
 }

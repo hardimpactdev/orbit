@@ -87,6 +87,7 @@ impl Run for Families {
             Action::FileRead => host(order, orbit_executor_host::file_read, json),
             Action::GitBundleEnsure => git(order, orbit_executor_git::bundle_ensure),
             Action::GitCheckout => git(order, orbit_executor_git::checkout),
+            Action::GitConfigEnsure => git(order, orbit_executor_git::config_ensure),
             Action::GitFetch => git(order, orbit_executor_git::fetch),
             Action::GitHistoryRead => git(order, orbit_executor_git::history_read),
             Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),

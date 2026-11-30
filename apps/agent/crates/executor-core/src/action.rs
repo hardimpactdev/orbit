@@ -203,6 +203,9 @@ actions! {
     GitBundleEnsure = "git.bundle.ensure", Git, Node, fenced;
     /// Put one work tree on its branch: checked out, renamed, reset or cleaned (ADR 0271 N3). Its target is the Node.
     GitCheckout = "git.checkout", Git, Node, fenced;
+    /// Converge one key of one Git configuration file, present with its values or absent (ADR 0271 N3). Its target is the
+    /// Node.
+    GitConfigEnsure = "git.config.ensure", Git, Node, fenced;
     /// Fetch one ref of an https remote or a bundle file into one ref of one repository (ADR 0271 N3). Its target is the Node.
     GitFetch = "git.fetch", Git, Node, fenced;
     /// Answer a closed list of questions about one repository's commit graph (ADR 0271 N3). Read-only. Its target is the

@@ -813,6 +813,11 @@ mod tests {
             "git.history.reachable_sets",
             "git.fetch.objects_only",
             "git.at_safe_directory",
+            "git.checkout.recreate",
+            "git.checkout.clear_flags",
+            "git.checkout.clean_excludes",
+            "git.checkout.nested",
+            "git.worktree.excludes_file",
         ]);
     }
 

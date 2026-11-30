@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use super::*;
 
 mod reachable;
+mod row2;
 
 struct Scratch {
     dir: tempfile::TempDir,
