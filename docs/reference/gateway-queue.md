@@ -105,7 +105,7 @@ Because the Gateway uses no browser sessions or CSRF tokens, dashboard requests 
 
 ## Releases
 
-On a container Gateway, the serving container owns Horizon and the scheduler and drains active jobs during handover. On a host PHP-FPM Gateway, the activate child stops Horizon (verifying `KillMode=mixed` and `SendSIGKILL=no`), switches both release symlinks, restarts running application services, and starts Horizon on the new release. Stopped Horizon Processes remain stopped across cutover.
+On a container Gateway, the serving container owns Horizon and the scheduler timer ([the scheduler in release containers](/reference/gateway-recovery#the-scheduler-in-release-containers)) and drains active jobs during handover. On a host PHP-FPM Gateway, the activate child stops Horizon (verifying `KillMode=mixed` and `SendSIGKILL=no`), switches both release symlinks, restarts running application services, and starts Horizon on the new release. Stopped Horizon Processes remain stopped across cutover.
 
 Other requests may keep enqueueing jobs in Redis during a drain; job IDs, attempts, delays, and chains stay intact. Because a job queued by one release can execute on the next, any change to a queued job's class, constructor, or tables must stay backward-compatible for one release before removing the old form.
 

@@ -1,0 +1,15 @@
+[Unit]
+Description=Orbit Gateway scheduler run
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# One schedule:run per timer tick. It stays up to the end of its minute for the sub-minute entries. While it is
+# active, a tick of orbit-gateway-scheduler.timer finds the unit already started and starts no second run.
+Type=oneshot
+User=orbit
+WorkingDirectory=/home/orbit/orbit/apps/gateway
+Environment=ORBIT_HOME=/home/orbit/.orbit
+# The minute is claimed in the state every release container shares, so no minute runs in two containers.
+ExecCondition=/home/orbit/orbit/swamp/ansible/files/gateway-web/orbit-gateway-scheduler-claim
+ExecStart=/opt/orbit-runtime/current/php/8.5/bin/php /home/orbit/orbit/apps/gateway/artisan schedule:run

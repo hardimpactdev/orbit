@@ -255,14 +255,24 @@
         - name: Wait for the serving Gateway's services
           when: target.gateway.release is defined
           ansible.builtin.command: { argv: [/usr/local/libexec/orbit-gateway-unit, "{{ target.gateway.release }}", fleet-check, "{{ item }}"] }
-          loop: "{{ ['orbit-gateway-web.service', target.gateway.scheduler, target.gateway.horizon] | select | list if target.gateway is not none else [] }}"
+          loop: "{{ ['orbit-gateway-web.service', target.gateway.horizon] | select | list if target.gateway is not none else [] }}"
           register: gateway_services
           changed_when: false
           until: gateway_services.rc == 0
           retries: 12
           delay: 5
-        # The host's installed orbit-gateway-unit predates the engine in live, and nothing updates it on a moved Gateway:
-        # read the live container's systemd through Incus.
+        # The host's installed orbit-gateway-unit predates the scheduler timer and the engine in live, and nothing updates it
+        # on a moved Gateway: read the live container's systemd through Incus.
+        - name: Wait for the scheduler timer in the serving Gateway container
+          when: target.gateway.release is defined
+          ansible.builtin.command:
+            argv: [incus, --force-local, --project, orbit-releases, exec, "gateway-{{ target.gateway.release[:12] }}", --,
+                   systemctl, is-active, --quiet, "{{ target.gateway.scheduler }}"]
+          register: gateway_scheduler
+          changed_when: false
+          until: gateway_scheduler.rc == 0
+          retries: 12
+          delay: 5
         - name: Wait for the engine consumer in the serving Gateway container
           when: target.gateway.release is defined and target.gateway.engine is defined
           ansible.builtin.command:

@@ -314,10 +314,35 @@ class BootstrapTest(unittest.TestCase):
         self.assertLess(prepare.index("orbit-fleet-proxy.conf"), prepare.index("systemctl daemon-reload"))
         # The prefixes cover every unit the release container runs for the Gateway, and nothing else of Orbit's.
         units = ["orbit-gateway-web.service", "orbit-gateway-horizon.service", "orbit-gateway-schedule.service",
-                 "orbit-process-7-horizon.service", "orbit-process-7-schedule-work.service"]
+                 "orbit-gateway-scheduler.service", "orbit-process-7-horizon.service", "orbit-process-7-schedule-work.service"]
         prefixes = ("orbit-gateway-", "orbit-process-")
         self.assertTrue(all(unit.startswith(prefixes) for unit in units))
         self.assertFalse(any(unit.startswith(prefixes) for unit in ("orbit-agent-view.service", "orbit-runtime-hibernator.service")))
+
+    def test_the_container_scheduler_is_a_timer_on_the_minute_firing_one_schedule_run_at_a_time(self):
+        files = ROOT / "swamp/ansible/files/gateway-web"
+        timer = (files / "orbit-gateway-scheduler.timer").read_text()
+        service = (files / "orbit-gateway-scheduler.service").read_text()
+        engine = (files / "orbit-gateway-engine.service").read_text()
+        # On the minute, on time, and no catch-up burst after the timer was stopped or the container paused.
+        for line in ("OnCalendar=*-*-* *:*:00\n", "AccuracySec=1s\n", "RandomizedDelaySec=0\n", "Persistent=false\n",
+                     "Unit=orbit-gateway-scheduler.service\n", "[Install]\nWantedBy=timers.target\n"):
+            self.assertIn(line, timer)
+        # A oneshot: while one run is active a tick starts no second one. Only the timer starts it: no install section.
+        self.assertIn("Type=oneshot\n", service)
+        self.assertNotIn("[Install]", service)
+        self.assertNotIn("Restart=", service)
+        self.assertIn("ExecStart=/opt/orbit-runtime/current/php/8.5/bin/php /home/orbit/orbit/apps/gateway/artisan schedule:run\n", service)
+        # The app user and environment of the other Gateway units.
+        for line in ("User=orbit\n", "WorkingDirectory=/home/orbit/orbit/apps/gateway\n", "Environment=ORBIT_HOME=/home/orbit/.orbit\n"):
+            self.assertIn(line, service)
+            self.assertIn(line, engine)
+        # Before PHP starts, the run claims its minute in the state every release container shares: a run whose minute
+        # ran already is skipped, so it never starts schedule:run (gateway_scheduler_claim_test.py runs the claim).
+        claim = "/home/orbit/orbit/swamp/ansible/files/gateway-web/orbit-gateway-scheduler-claim"
+        self.assertIn(f"ExecCondition={claim}\n", service)
+        self.assertLess(service.index("ExecCondition="), service.index("ExecStart="))
+        self.assertTrue(os.access(ROOT / claim.removeprefix("/home/orbit/orbit/"), os.X_OK))
 
     def test_each_preparation_gets_the_engine_unit_installed_but_never_enabled(self):
         unit = (ROOT / "swamp/ansible/files/gateway-web/orbit-gateway-engine.service").read_text()
@@ -327,9 +352,13 @@ class BootstrapTest(unittest.TestCase):
         self.assertIn("/home/orbit/orbit/apps/gateway/artisan orbit:engine-consume\n", unit)
         script = (ROOT / "swamp/scripts/gateway-release-container.sh").read_text()
         prepare = script[script.index("orbit-gateway-web.service\" /etc/systemd/system/"):script.index("cache_config \"$prep\"")]
-        self.assertIn('gateway-web/orbit-gateway-engine.service" /etc/systemd/system/orbit-gateway-engine.service', prepare)
+        self.assertIn('for unit in "$engine" "${scheduler[@]}"; do\n      enter "$prep" install -o root -g root -m 0644 '
+                      '"$checkout/swamp/ansible/files/gateway-web/$unit" "/etc/systemd/system/$unit"', prepare)
+        self.assertIn("engine=orbit-gateway-engine.service\n", script)
+        self.assertIn("scheduler=(orbit-gateway-scheduler.timer orbit-gateway-scheduler.service)\n", script)
         build = script[script.index("  build)"):script.index("  web)")]
-        self.assertNotRegex(build, r"(enable|start)[^\n]*(\$engine|orbit-gateway-engine)")
+        code = "\n".join(line for line in build.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotRegex(code, r"(enable|start)[^\n]*(\$engine|\$unit|scheduler|orbit-gateway-engine)")
         # The prefix drop-in gives it the published proxy settings like the other Gateway units.
         self.assertTrue("orbit-gateway-engine.service".startswith("orbit-gateway-"))
 

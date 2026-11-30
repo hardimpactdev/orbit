@@ -424,7 +424,7 @@ it('checks the host agent and drains the scheduler inside the admitted serving G
     $plan = app(FleetReboot::class)->node($this->gateway);
     expect($plan['services'])->toBe(['orbit-agent.service'])
         ->and($plan['gateway']['release'])->toBe($sha)
-        ->and($plan['gateway']['scheduler'])->toBe('orbit-gateway-schedule.service')
+        ->and($plan['gateway']['scheduler'])->toBe('orbit-gateway-scheduler.timer')
         ->and($plan['gateway'])->not->toHaveKey('engine')
         ->and(app(FleetReboot::class)->node($this->operator)['gateway'])->toBeNull();
     // Once a release handover moved the engine consumer, the boot check finds it in live, never on the host.

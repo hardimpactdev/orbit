@@ -11,7 +11,8 @@ use Illuminate\Container\Attributes\Tag;
 /**
  * Resumes each extension's release cleanup after the runtime handoff ({@see GatewayReleaseCleanup}). A scheduler start
  * or an FPM reload rotates a cleanup's generation and pauses it, so after a scheduler restart the handoff waits for the
- * new generation, reconciles, and resumes with that report. A report that cannot authorize resume leaves the cleanup
+ * new generation, reconciles, and resumes with that report. A release container's scheduler timer starts its first run up to a
+ * minute after the timer, so the wait covers 90 s. A report that cannot authorize resume leaves the cleanup
  * paused; the release reports that and alerts instead of failing, because the release itself is healthy.
  *
  * @phpstan-type CleanupResult array{outcome: string, paused: bool, error_code?: string, report_id?: string, difference_count?: int}
@@ -31,7 +32,7 @@ final readonly class GatewayCleanupHandoff
      */
     public function __construct(
         #[Tag(GatewayReleaseCleanup::class)] private iterable $cleanups,
-        private int $generationWaitSeconds = 30,
+        private int $generationWaitSeconds = 90,
         ?Closure $sleep = null,
         ?Closure $clock = null,
     ) {
