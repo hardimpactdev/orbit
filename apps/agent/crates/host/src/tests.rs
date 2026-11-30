@@ -11,7 +11,6 @@ use super::*;
 
 mod acl_hard_links;
 mod json;
-mod own;
 
 /// What a command answers: its exit code, `None` for a signal, and its output bytes.
 type Answer = (Option<i32>, Vec<u8>);
@@ -29,8 +28,6 @@ struct Fake {
     /// The `set_xattr` call after which the next attribute read fails, counted from 1.
     fail_read_after: std::cell::Cell<Option<usize>>,
     sets: std::cell::Cell<usize>,
-    /// The executor's own configuration folder, as an order spells a Node path.
-    own: Option<&'static str>,
     fail_next_read: std::cell::Cell<bool>,
     /// The test unit: enabled, running; `None` when systemd cannot be read.
     unit: RefCell<Option<(bool, bool)>>,
@@ -70,7 +67,7 @@ enum HostnameFault {
 
 impl Fake {
     fn new() -> Self {
-        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default(), own_groups: RefCell::default(), unsupported: RefCell::default(), own: None }
+        Self { root: tempfile::tempdir().expect("a scratch root"), blobs: BTreeMap::new(), fail: RefCell::default(), answers: RefCell::default(), ran: RefCell::default(), fail_set: std::cell::Cell::default(), fail_read_after: std::cell::Cell::default(), sets: std::cell::Cell::default(), fail_next_read: std::cell::Cell::default(), unit: RefCell::new(Some((true, true))), transition: RefCell::default(), stop: RefCell::default(), seal: RefCell::default(), relink: RefCell::default(), getent: RefCell::default(), kernel: RefCell::new("before".to_owned()), hostname_sets: std::cell::Cell::default(), hostname_fault: std::cell::Cell::default(), lookups_down: std::cell::Cell::default(), synced: RefCell::default(), own_groups: RefCell::default(), unsupported: RefCell::default() }
     }
 
     fn put(&mut self, content: &[u8]) -> serde_json::Value {
@@ -111,10 +108,6 @@ fn me() -> (u32, u32) {
 impl System for Fake {
     fn root(&self) -> &Path {
         self.root.path()
-    }
-
-    fn own_config(&self) -> Option<&Path> {
-        self.own.map(Path::new)
     }
 
     #[expect(clippy::panic_in_result_fn, reason = "a scripted stop stands for a crash of the executor")]

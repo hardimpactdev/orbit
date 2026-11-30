@@ -137,7 +137,6 @@ final readonly class AdmitNodeBaseInventoryAction
                 '/etc/orbit/executor/node' => 'node',
                 '/etc/orbit/executor/enabled' => 'enabled',
                 '/etc/orbit/executor/restore-threads' => 'restore_threads',
-                '/etc/orbit/executor/link-destinations' => 'link_destinations',
                 '/etc/systemd/system/orbit-executor.service' => 'unit',
                 '/etc/sudoers.d/orbit-executor-relay' => 'sudoers',
             ] as $path => $key) {

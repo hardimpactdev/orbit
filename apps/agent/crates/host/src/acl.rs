@@ -393,7 +393,6 @@ pub fn acl_ensure(system: &impl System, input: &serde_json::Value) -> Result<Acl
     };
     let failed = |detail: String| Failure::new("acl.ensure_failed", detail);
     let tree = input.scope == Scope::Tree;
-    crate::own::outside(system, &input.path, if tree { crate::own::Reach::Below } else { crate::own::Reach::Path })?;
     // A guarded order acts as the account would: a root below an ancestor it may not search is reported and nothing changes,
     // before the root is opened.
     let owner = match input.owner.as_deref() {

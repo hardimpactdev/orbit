@@ -1,5 +1,4 @@
-//! `file.ensure` `link`, `file.read` `seal_to` and `filesystem`, and `hostname.ensure` with `at`, acting inside a verified
-//! local container: a scratch root holds the container's `/proc/<pid>` (its `cgroup`, `ns/mnt`, `ns/uts` and `root`) and the
+//! `file.read` `seal_to` and `filesystem`, and `hostname.ensure` with `at`, acting inside a verified local container: a scratch root holds the container's `/proc/<pid>` (its `cgroup`, `ns/mnt`, `ns/uts` and `root`) and the
 //! executor's `/proc/self/ns`, and `incus query` answers the instance, the server and the state.
 
 use std::cell::RefCell;
@@ -9,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::{file_ensure, file_read, hostname_ensure, strings, Exit, System};
+use crate::{file_read, hostname_ensure, strings, Exit, System};
 
 const PID: u32 = 4242;
 
@@ -27,7 +26,6 @@ struct Box {
     uts: RefCell<String>,
     lost: bool,
     joined: RefCell<Vec<u32>>,
-    policy: tempfile::NamedTempFile,
 }
 
 impl Box {
@@ -43,7 +41,6 @@ impl Box {
             uts: RefCell::new("old".to_owned()),
             lost: false,
             joined: RefCell::default(),
-            policy: policy_file(POLICY),
         };
         for process in ["self", "4242", "5151"] {
             for kind in ["mnt", "uts"] {
@@ -128,185 +125,73 @@ impl System for Box {
         Err(format!("no blob {sha256}"))
     }
 
-    fn link_policy(&self) -> Option<&Path> {
-        Some(self.policy.path())
-    }
-
     fn root_ids(&self) -> (u32, u32) {
         (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw())
     }
-}
-
-/// The policy the Gateway renders for row 2, as the Node's converge writes it.
-pub(super) const POLICY: &str = "# the link destinations\n/home/agent/.claude/CLAUDE.md\n/home/agent/.codex/AGENTS.md\n/home/agent/.claude/skills\n/home/agent/.agents/skills\n/etc/systemd/system/sockets.target.wants/*.socket\n/etc/ssl/certs/*.pem\n/etc/ssl/certs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].[0-9]\n/etc/ssl/certs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].[0-9][0-9]\n";
-
-/// A policy file with `text`, `0644`.
-pub(super) fn policy_file(text: &str) -> tempfile::NamedTempFile {
-    let file = tempfile::NamedTempFile::new().expect("a policy");
-    std::fs::write(file.path(), text).expect("write");
-    std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(0o644)).expect("mode");
-    file
 }
 
 fn at() -> Value {
     json!({"instance": {"project": "copies", "name": "copy-1"}})
 }
 
-fn link(path: &str, target: &str) -> Value {
-    json!({"state": "link", "at": at(), "path": path, "target": target})
-}
-
-fn ensure(made: &Box, input: &Value) -> Result<u32, &'static str> {
-    file_ensure(made, input).map_err(|failure| failure.code)
-}
-
-fn target(path: &Path) -> String {
-    std::fs::read_link(path).expect("a link").display().to_string()
-}
-
 fn fifo(path: &Path) {
     rustix::fs::mknodat(rustix::fs::CWD, path, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0).expect("a FIFO");
 }
 
-/// Every check the container must pass, each failing before any action: the order's link is never made.
+/// Every check the container must pass, each failing before any action: neither the file nor the kernel name changes.
 #[test]
 fn a_container_that_is_not_local_running_and_verified_is_refused_before_any_action() {
-    let order = link("/etc/systemd/system/sockets.target.wants/mail.socket", "/etc/systemd/system/mail.socket");
-    let made_at = |made: &Box| made.guest("/etc/systemd/system/sockets.target.wants/mail.socket").symlink_metadata().is_ok();
+    // What a refused order must leave alone: the container's `/etc/hostname` and the kernel name in its UTS namespace.
+    let changed = |made: &Box| made.guest("/etc/hostname").symlink_metadata().is_ok() || *made.uts.borrow() != "old";
     // A clustered server: the instance's location must be this server's own name.
-    for (location, outcome) in [("beast", Ok(1)), ("other", Err("file.ensure_failed")), ("", Err("file.ensure_failed"))] {
+    for (location, outcome) in [("beast", Ok(2)), ("other", Err("hostname.ensure_failed")), ("", Err("hostname.ensure_failed"))] {
         let mut made = Box::new();
         made.clustered = true;
         made.location = location;
-        assert_eq!(ensure(&made, &order), outcome, "{location}");
-        assert_eq!(made_at(&made), outcome.is_ok(), "{location}");
+        assert_eq!(hostname(&made, "copy-1"), outcome, "{location}");
+        assert_eq!(changed(&made), outcome.is_ok(), "{location}");
     }
     // A virtual machine, an instance that does not run, and a pid in another instance's payload cgroup, in a cgroup whose
     // name only starts with the payload's, or in the Node's own.
     let mut vm = Box::new();
     vm.kind = "virtual-machine";
-    assert_eq!(ensure(&vm, &order), Err("file.ensure_failed"));
+    assert_eq!(hostname(&vm, "copy-1"), Err("hostname.ensure_failed"));
     assert_eq!(vm.queries(), 1, "only the instance query");
     let mut stopped = Box::new();
     stopped.status = "Stopped";
-    assert_eq!(ensure(&stopped, &order), Err("file.ensure_failed"));
+    assert_eq!(hostname(&stopped, "copy-1"), Err("hostname.ensure_failed"));
+    assert!(!changed(&stopped));
     for cgroup in ["0::/lxc.payload.copies_other/init.scope\n", "0::/lxc.payload.copies_copy-10/init.scope\n", "0::/system.slice/sshd.service\n", "0::/lxc.payload.copy-1/init.scope\n", ""] {
         let made = Box::new();
         made.write("/proc/4242/cgroup", cgroup.as_bytes());
-        assert_eq!(ensure(&made, &order), Err("file.ensure_failed"), "{cgroup}");
-        assert!(!made_at(&made), "{cgroup}");
+        assert_eq!(hostname(&made, "copy-1"), Err("hostname.ensure_failed"), "{cgroup}");
+        assert!(!changed(&made), "{cgroup}");
     }
     // An init that shares the executor's mount or UTS namespace.
     for kind in ["mnt", "uts"] {
         let made = Box::new();
         std::fs::remove_file(made.path(&format!("/proc/4242/ns/{kind}"))).expect("rm");
         std::fs::hard_link(made.path(&format!("/proc/self/ns/{kind}")), made.path(&format!("/proc/4242/ns/{kind}"))).expect("the same namespace");
-        assert_eq!(ensure(&made, &order), Err("file.ensure_failed"), "{kind}");
-        assert!(!made_at(&made), "{kind}");
+        assert_eq!(hostname(&made, "copy-1"), Err("hostname.ensure_failed"), "{kind}");
+        assert!(!changed(&made), "{kind}");
     }
     // An init that changed during the call fails it.
     let made = Box::new();
     *made.pids.borrow_mut() = vec![PID, 5151];
-    assert_eq!(ensure(&made, &order), Err("file.ensure_failed"));
+    assert_eq!(hostname(&made, "copy-1"), Err("hostname.ensure_failed"));
 }
 
 #[test]
 fn the_payload_cgroup_is_project_qualified_outside_the_default_project() {
     let made = Box::new();
     made.write("/proc/4242/cgroup", b"0::/lxc.payload.copy-1/init.scope\n");
-    let order = json!({"state": "link", "at": {"instance": {"project": "default", "name": "copy-1"}}, "path": "/etc/ssl/certs/a.pem", "target": "/x"});
+    let order = json!({"hostname": "copy-1", "at": {"instance": {"project": "default", "name": "copy-1"}}});
     // The fake answers only the `copies` project, so the call fails on its query; the cgroup rule itself is checked here.
-    assert_eq!(ensure(&made, &order), Err("file.ensure_failed"));
+    assert_eq!(hostname_ensure(&made, &order).map_err(|failure| failure.code), Err("hostname.ensure_failed"));
     assert!(crate::guest::payload_cgroup(b"0::/lxc.payload.copy-1/init.scope\n", "lxc.payload.copy-1"));
     assert!(crate::guest::payload_cgroup(b"0::/lxc.payload.copies_copy-1\n", "lxc.payload.copies_copy-1"));
     assert!(!crate::guest::payload_cgroup(b"0::/lxc.monitor.copy-1\n", "lxc.payload.copy-1"));
     assert!(!crate::guest::payload_cgroup(b"1:name=systemd:/lxc.payload.copy-1\n", "lxc.payload.copy-1"));
-}
-
-#[test]
-fn a_link_at_is_made_kept_and_replaced_through_the_verified_parent_and_never_runs_incus_file() {
-    let made = Box::new();
-    let path = "/etc/systemd/system/sockets.target.wants/mail.socket";
-    assert_eq!(ensure(&made, &link(path, "/etc/systemd/system/mail.socket")), Ok(1));
-    assert_eq!(target(&made.guest(path)), "/etc/systemd/system/mail.socket");
-    assert_eq!(ensure(&made, &link(path, "/etc/systemd/system/mail.socket")), Ok(0));
-    assert_eq!(ensure(&made, &link(path, "../mail.socket")), Ok(1));
-    assert_eq!(target(&made.guest(path)), "../mail.socket");
-    // Each of the agent links, made and kept.
-    for path in ["/home/agent/.claude/CLAUDE.md", "/home/agent/.codex/AGENTS.md", "/home/agent/.claude/skills", "/home/agent/.agents/skills"] {
-        assert_eq!(ensure(&made, &link(path, "/srv/agent/AGENTS.md")), Ok(1), "{path}");
-        assert_eq!(ensure(&made, &link(path, "/srv/agent/AGENTS.md")), Ok(0), "{path}");
-    }
-    // The trust links, by their two names.
-    assert_eq!(ensure(&made, &link("/etc/ssl/certs/root-ca.pem", "/usr/local/share/ca-certificates/root-ca.crt")), Ok(1));
-    assert_eq!(ensure(&made, &link("/etc/ssl/certs/5a8b3c1d.0", "root-ca.pem")), Ok(1));
-    // Nothing is left under a temporary name, and no `incus file` call ran (the fake refuses every one).
-    let left: Vec<_> = std::fs::read_dir(made.guest("/etc/ssl/certs")).expect("certs").map(|entry| entry.expect("entry").file_name()).collect();
-    assert_eq!(left.len(), 2, "{left:?}");
-}
-
-#[test]
-fn a_link_at_never_replaces_a_file_a_folder_or_a_fifo_and_a_missing_parent_fails() {
-    let made = Box::new();
-    let wants = "/etc/systemd/system/sockets.target.wants";
-    std::fs::write(made.guest(&format!("{wants}/file.socket")), b"kept").expect("a file");
-    std::fs::create_dir(made.guest(&format!("{wants}/dir.socket"))).expect("a folder");
-    fifo(&made.guest(&format!("{wants}/fifo.socket")));
-    for name in ["file", "dir", "fifo"] {
-        assert_eq!(ensure(&made, &link(&format!("{wants}/{name}.socket"), "/x")), Err("file.ensure_failed"), "{name}");
-    }
-    assert_eq!(std::fs::read(made.guest(&format!("{wants}/file.socket"))).expect("kept"), b"kept");
-    assert!(made.guest(&format!("{wants}/dir.socket")).is_dir());
-    std::fs::remove_dir_all(made.guest("/etc/ssl")).expect("rm");
-    assert_eq!(ensure(&made, &link("/etc/ssl/certs/a.pem", "/x")), Err("file.ensure_failed"));
-}
-
-/// A link on the way to the parent, an ancestor's included, is never followed: nothing is made where it points.
-#[test]
-fn a_link_at_refuses_a_parent_reached_through_a_link_and_makes_nothing_where_it_points() {
-    let made = Box::new();
-    std::fs::create_dir_all(made.guest("/srv/elsewhere/.claude")).expect("elsewhere");
-    std::fs::remove_dir_all(made.guest("/home/agent")).expect("rm");
-    std::os::unix::fs::symlink("/srv/elsewhere", made.guest("/home/agent")).expect("an ancestor link");
-    assert_eq!(ensure(&made, &link("/home/agent/.claude/CLAUDE.md", "/x")), Err("file.ensure_failed"));
-    assert!(made.guest("/srv/elsewhere/.claude/CLAUDE.md").symlink_metadata().is_err());
-    // The parent itself a link, relative or absolute.
-    std::fs::remove_dir_all(made.guest("/etc/ssl/certs")).expect("rm");
-    std::fs::create_dir_all(made.guest("/srv/certs")).expect("certs");
-    std::os::unix::fs::symlink("../../srv/certs", made.guest("/etc/ssl/certs")).expect("a parent link");
-    assert_eq!(ensure(&made, &link("/etc/ssl/certs/a.pem", "/x")), Err("file.ensure_failed"));
-    assert!(made.guest("/srv/certs/a.pem").symlink_metadata().is_err());
-}
-
-#[test]
-fn a_link_at_admits_only_the_row_2_destinations() {
-    let made = Box::new();
-    for path in [
-        "/root/.ssh/authorized_keys",
-        "/home/agent/.ssh/authorized_keys",
-        "/home/agent/.githooks/pre-commit",
-        "/home/agent/.claude/hooks",
-        "/home/agent/.claude/settings.json",
-        "/home/other/.claude/CLAUDE.md",
-        "/root/.claude/CLAUDE.md",
-        "/home/agent/.claude/CLAUDE.md/x",
-        "/etc/systemd/system/sockets.target.wants/mail.service",
-        "/etc/systemd/system/multi-user.target.wants/mail.socket",
-        "/etc/systemd/system/sockets.target.wants/.socket",
-        "/etc/systemd/system/sockets.target.wants/a/b.socket",
-        "/etc/systemd/system/mail.socket",
-        "/etc/ssl/certs/../../root/.bashrc",
-        "/etc/ssl/certs/x/a.pem",
-        "/etc/ssl/certs/.pem",
-        "/etc/ssl/certs/5A8B3C1D.0",
-        "/etc/ssl/certs/5a8b3c1.0",
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/srv/workspace/.git/hooks/pre-commit",
-        "/etc/sudoers.d/x",
-    ] {
-        assert_eq!(ensure(&made, &link(path, "/x")), Err("host.input_invalid"), "{path}");
-    }
-    assert_eq!(made.queries(), 0, "refused before any call");
 }
 
 #[test]
@@ -444,83 +329,6 @@ fn a_staged_entry_never_reuses_a_name_that_is_there() {
     assert_eq!(std::fs::read(made.guest("/srv/victim")).expect("kept"), b"kept");
     assert!(crate::guest::stage(&etc, ".hostname.fresh", b"new\n", uid, gid, 0o600).is_ok());
     assert_eq!(std::fs::metadata(made.guest("/etc/.hostname.fresh")).expect("fresh").mode() & 0o7777, 0o600);
-}
-
-/// Stops or runs `hook` at a step of a link order, in this test thread; the hook goes when the guard drops.
-struct Hook;
-
-impl Hook {
-    fn set(hook: impl Fn(crate::file::LinkStep) -> bool + 'static) -> Self {
-        crate::file::LINK_STEP.with(|step| *step.borrow_mut() = Some(std::boxed::Box::new(hook)));
-        Self
-    }
-}
-
-impl Drop for Hook {
-    fn drop(&mut self) {
-        crate::file::LINK_STEP.with(|step| *step.borrow_mut() = None);
-    }
-}
-
-/// The names in a container folder.
-fn names(made: &Box, folder: &str) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(made.guest(folder)).expect("a folder").map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
-    names
-}
-
-/// A second name of another link put at the staging name after `symlinkat`: the order refuses before any owner change, the
-/// other link keeps its target, owner and one name, and nothing is made at the destination.
-#[test]
-fn a_link_at_refuses_a_hard_link_substituted_at_the_staging_name_and_leaves_its_inode_unchanged() {
-    let made = Box::new();
-    let certs = "/etc/ssl/certs";
-    std::os::unix::fs::symlink("/srv/victim-target", made.guest("/srv/victim")).expect("another link");
-    let before = std::fs::symlink_metadata(made.guest("/srv/victim")).expect("victim");
-    let staging = made.guest(&format!("{certs}/.root-ca.pem.stage"));
-    let victim = made.guest("/srv/victim");
-    let _hook = Hook::set(move |step| {
-        if step == crate::file::LinkStep::Staged {
-            std::fs::remove_file(&staging).expect("the staged link");
-            rustix::fs::linkat(rustix::fs::CWD, &victim, rustix::fs::CWD, &staging, rustix::fs::AtFlags::empty()).expect("a second name");
-        }
-        false
-    });
-    assert_eq!(ensure(&made, &link(&format!("{certs}/root-ca.pem"), "/usr/local/share/ca-certificates/root-ca.crt")), Err("file.ensure_failed"));
-    let after = std::fs::symlink_metadata(made.guest("/srv/victim")).expect("victim");
-    assert_eq!(target(&made.guest("/srv/victim")), "/srv/victim-target");
-    assert_eq!((after.ino(), after.uid(), after.gid(), after.nlink()), (before.ino(), before.uid(), before.gid(), 1));
-    assert!(names(&made, certs).is_empty(), "{:?}", names(&made, certs));
-}
-
-/// An order stopped after `symlinkat` leaves its link at the staging name, and one stopped after the exchange leaves the old
-/// link there: the retry removes it first, and no link is left at a name the policy does not list.
-#[test]
-fn a_retry_of_an_interrupted_link_at_removes_the_staged_or_exchanged_link() {
-    let made = Box::new();
-    let wants = "/etc/systemd/system/sockets.target.wants";
-    let path = format!("{wants}/mail.socket");
-    {
-        let _hook = Hook::set(|step| step == crate::file::LinkStep::Staged);
-        assert_eq!(ensure(&made, &link(&path, "/etc/systemd/system/mail.socket")), Err("file.ensure_failed"));
-    }
-    assert_eq!(names(&made, wants), [".mail.socket.stage"]);
-    assert_eq!(ensure(&made, &link(&path, "/etc/systemd/system/mail.socket")), Ok(1));
-    assert_eq!(names(&made, wants), ["mail.socket"]);
-    {
-        let _hook = Hook::set(|step| step == crate::file::LinkStep::Exchanged);
-        assert_eq!(ensure(&made, &link(&path, "../mail.socket")), Err("file.ensure_failed"));
-    }
-    assert_eq!(names(&made, wants), [".mail.socket.stage", "mail.socket"]);
-    assert_eq!(target(&made.guest(&format!("{wants}/.mail.socket.stage"))), "/etc/systemd/system/mail.socket", "the old link");
-    assert_eq!(ensure(&made, &link(&path, "../mail.socket")), Ok(0), "the exchange already took place");
-    assert_eq!(names(&made, wants), ["mail.socket"]);
-    assert_eq!(target(&made.guest(&path)), "../mail.socket");
-    // Anything but a link at the staging name stays, and the order fails before any change.
-    std::fs::write(made.guest(&format!("{wants}/.mail.socket.stage")), b"kept").expect("a file");
-    assert_eq!(ensure(&made, &link(&path, "/x")), Err("file.ensure_failed"));
-    assert_eq!(std::fs::read(made.guest(&format!("{wants}/.mail.socket.stage"))).expect("kept"), b"kept");
-    assert_eq!(target(&made.guest(&path)), "../mail.socket");
 }
 
 /// Runs [`leaf_mounts_in_a_namespace`] in a new mount namespace, as `acl_hard_links` does: a user namespace first, else root
