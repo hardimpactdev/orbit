@@ -679,8 +679,40 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         finally:
             self.incus('profile', 'delete', profile, '--project', POOL)
 
+    def unaddressable_rule(self, name, instance, key, sibling):
+        """An extra owned rule that `ufw.rule.list` answers as unaddressable, a deny route rule from a network under the clone's prefix,
+        as Instance 2243's legacy task-VM rule was (Op 38634). The destroy must refuse at `ruleplan` before its first change: only the
+        read and the lists reach the Node, and the container stays present and running with all it owns. The rule then goes."""
+        spec = ['route', 'deny', 'from', '192.0.2.0/24', 'to', 'any']
+        comment = f'orbit:instance-{instance}-x'
+        self.guest(self.node, 'ufw', *spec, 'comment', comment)
+        try:
+            before, sibling_before = self.resources(instance), self.resources(sibling)
+            require(before['incus'] == ['Running'] and any(f"comment '{comment}'" in line for line in self.guest(self.node, 'ufw', 'show', 'added').splitlines()),
+                    f'Instance {instance} did not run with its extra owned deny rule')
+            row = self.admitted('DELETE', f'instances/{instance}', {'force': True}, key + '-unaddressable')
+            operation = int(row['id'])
+            terminal = self.terminal(operation, expect='failed')
+            summary, removal = self.operation(operation, 'engine'), self.removal(operation)
+            failed_step = self.db(f'SELECT failed_step FROM operations WHERE id={operation}')[0]['failed_step']
+            resources, runtime = self.resources(instance), self.runtime(instance)
+            sent = [row['name'] for row in summary['steps'] if row['target'] != 'gateway' and row['first_sent_ms'] is not None]
+            failed = [row['name'] for row in summary['steps'] if row['status'] == 'failed']
+            require(summary['error_code'] == 'instance.removal_incomplete' and failed == ['ruleplan'] and failed_step == 'Delete the container'
+                    and set(sent) == {'read', 'volumes', 'rules'} and not summary['journal']
+                    and removal['removal_status'] == 'failed' and removal['lock_key'] is None and runtime['status'] == 'removing'
+                    # Nothing changed: the container still runs with its volume, snapshot, ACL, rules and files.
+                    and resources == before and self.reachable(sibling) and self.resources(sibling) == sibling_before,
+                    f'Destroy {operation} did not refuse the unaddressable rule at ruleplan before any change: sent {sent}, failed {failed}')
+            self.record(name + '-unaddressable-rule', {'operation': summary, 'terminal': terminal, 'failed_step': failed_step, 'removal': removal,
+                                                       'before': before, 'after': resources, 'runtime': runtime, 'sent': sent})
+            return removal
+        finally:
+            self.guest(self.node, 'sh', '-c', 'ufw "$@" >/dev/null 2>&1 || :', 'sh', 'route', 'delete', 'deny', 'from', '192.0.2.0/24', 'to', 'any')
+
     def destroy(self, name, via, sibling, fault=None):
-        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-volume', 'failed-create'))), 'invalid destroy case')
+        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-volume', 'failed-create', 'unaddressable-rule'))),
+                'invalid destroy case')
         failed_create = fault == 'failed-create'
         require(failed_create == bool(self.clones[name].get('failed_create')), 'a failed-create destroy needs a clone whose create failed')
         instance, live_sibling = self.clones[name]['instance'], self.clones[sibling]['instance']
@@ -701,7 +733,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         require(refusal[0] == 409 and refusal[2] == 'instance.container_destroy_force_required'
                 and count == self.db(f"SELECT count(*) AS total FROM operations WHERE kind='instance.destroy' AND target_id={instance}")
                 and self.resources(instance) == before, 'destroy without force did not refuse without effects')
-        blocked = self.held_volume(name, instance, key) if fault == 'held-volume' else None
+        blocked = (self.held_volume(name, instance, key) if fault == 'held-volume'
+                   else self.unaddressable_rule(name, instance, key, live_sibling) if fault == 'unaddressable-rule' else None)
         started = time.monotonic()
         if fault == 'receipt':
             admitted, accepted_ms = self.discard_receipt(instance, key)

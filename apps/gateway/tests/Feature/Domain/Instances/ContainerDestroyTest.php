@@ -193,9 +193,9 @@ const DestroyActions = ['incus.instance.read', 'incus.instance.ensure', 'incus.d
 const DestroyFeatures = ['incus.instance.read_expanded', 'incus.instance.stop_frozen', 'incus.device.ensure_fenced', 'incus.volume.ensure_fenced',
     'incus.volume.absent_snapshots', 'incus.acl.ensure_fenced', 'ufw.ensure_rule_tuple', 'ufw.ensure_rule_fenced', 'discard.fenced', 'discard.legacy'];
 
-/** The removal's steps without a Route, in order: the slots for disks, spares and rules are bound and skipped when not needed. */
-const DestroyRemovalSteps = ['read', 'check', 'stop', 'guard', 'detach-0', 'detach-1', 'detach-2', 'detach-3', 'delete', 'acl', 'relist', 'verify', 'rules',
-    'ruleplan', 'rule-0', 'rule-1', 'rule-2', 'rule-3', 'rule-4', 'rule-5', 'rule-6', 'rule-7', 'rule-8', 'rule-9', 'rule-10', 'rule-11', 'rule-12', 'rule-13',
+/** The removal's steps without a Route, in order: the lists and their checks before the first change; the slots for disks, spares and rules are bound and skipped when not needed. */
+const DestroyRemovalSteps = ['read', 'check', 'rules', 'ruleplan', 'stop', 'guard', 'detach-0', 'detach-1', 'detach-2', 'detach-3', 'delete', 'acl', 'relist',
+    'verify', 'rule-0', 'rule-1', 'rule-2', 'rule-3', 'rule-4', 'rule-5', 'rule-6', 'rule-7', 'rule-8', 'rule-9', 'rule-10', 'rule-11', 'rule-12', 'rule-13',
     'rule-14', 'rule-15', 'discard', 'file-mail', 'file-mirror', 'file-seeding', 'file-base', 'file-asleep', 'file-cold', 'file-log', 'file-awake', 'file-power'];
 
 /** The KV entry of a Node that takes the removal. */
@@ -355,10 +355,10 @@ it('holds the signed removal and the Instance lock until the executor repeats it
     $answered = destroyAnswer($engine, $operation);
     $engine->onReceipt(['node' => $clone->node_id, 'line' => [...$line, 'status' => 'output', 'stdout' => destroyRead()]]);
     expect($operation->refresh()->status)->toBe(OperationStatus::Succeeded)->and($operation->lock_key)->toBeNull()
-        ->and($answered)->toBe(['read', 'stop', 'delete', 'acl', 'relist', 'rules', 'discard', 'file-mail', 'file-mirror', 'file-seeding', 'file-base',
+        ->and($answered)->toBe(['read', 'rules', 'stop', 'delete', 'acl', 'relist', 'discard', 'file-mail', 'file-mirror', 'file-seeding', 'file-base',
             'file-asleep', 'file-cold', 'file-log', 'file-awake', 'file-power'])
-        ->and(array_values(array_unique(array_column($sent, 'action'))))->toBe(['incus.instance.read', 'incus.instance.ensure', 'incus.acl.ensure', 'incus.volume.list',
-            'ufw.rule.list', 'discard', 'file.ensure'])
+        ->and(array_values(array_unique(array_column($sent, 'action'))))->toBe(['incus.instance.read', 'ufw.rule.list', 'incus.instance.ensure', 'incus.acl.ensure',
+            'incus.volume.list', 'discard', 'file.ensure'])
         ->and($operation->result)->toBe(['removed' => true])->and($clone->fresh())->toBeNull()->and($default->runtime()->exists())->toBeTrue()
         ->and(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])->status)->toBe(InstanceRemovalStatus::Completed)
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'read')->firstOrFail()->late)->toBe(1)
@@ -1186,6 +1186,9 @@ it('settles a removal step only by a terminal receipt, never by a content failur
     $engine->onReceipt(['node' => $clone->node_id, 'line' => ['action' => 'incus.instance.read', 'target' => (string) $clone->node_id,
         'operation' => $operation->id.':read', 'status' => 'output', 'stdout' => destroyRead()]]);
     $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
+    $engine->onReceipt(['node' => $clone->node_id, 'line' => ['action' => 'ufw.rule.list', 'target' => (string) $clone->node_id,
+        'operation' => $operation->id.':rules', 'status' => 'output', 'stdout' => '{"rules":[]}']]);
+    $engine->onEvent('orbit.engine.start', ['operation' => $operation->id]);
     $line = ['action' => 'incus.instance.ensure', 'target' => (string) $clone->node_id, 'operation' => $operation->id.':stop'];
 
     foreach ([['status' => 'failed', 'code' => 'blob.missing'], ['status' => 'failed', 'code' => 'executor.order_expired'],
@@ -1469,7 +1472,7 @@ it('composes the clone removal without a Route from catalogue primitives, each g
 
     expect(array_column($steps, 'name'))->toBe(DestroyRemovalSteps)
         ->and(array_values(array_unique(array_filter(array_map(static fn ($step): ?string => $step->node > 0 ? $step->action : null, $steps)))))
-        ->toBe(['incus.instance.read', 'incus.instance.ensure', 'incus.device.ensure', 'incus.acl.ensure', 'incus.volume.list', 'ufw.rule.list', 'ufw.ensure_rule', 'discard', 'file.ensure'])
+        ->toBe(['incus.instance.read', 'ufw.rule.list', 'incus.instance.ensure', 'incus.device.ensure', 'incus.acl.ensure', 'incus.volume.list', 'ufw.ensure_rule', 'discard', 'file.ensure'])
         ->and(array_values(array_unique(array_merge(...array_map(static fn ($step): array => $step->features, $steps)))))->toBe(array_values(array_diff(DestroyFeatures,
             ['incus.volume.ensure_fenced', 'incus.volume.absent_snapshots'])))
         ->and(array_values(array_filter($steps, static fn ($step): bool => $step->action === 'instance.destroy')))->toBe([])
@@ -1595,7 +1598,7 @@ it('refuses the named differences before the container goes: a dependent disk at
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'delete')->value('status'))->toBe('pending')
         ->and($clone->fresh()?->status)->toBe(InstanceState::Removing);
 })->with([
-    'a dependent disk the Instance owns' => ['detach-0', 'incus.device_dependent', ['read', 'stop', 'detach-0']],
+    'a dependent disk the Instance owns' => ['detach-0', 'incus.device_dependent', ['read', 'rules', 'stop', 'detach-0']],
     'a read over the 60 KiB reply bound' => ['read', 'incus.output_too_large', ['read']],
 ]);
 
@@ -1624,16 +1627,140 @@ it('leaves in place what main left when a step fails: a held inner volume keeps 
     ]);
     $status = static fn (string $name): ?string => OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->value('status');
 
-    // The container went, its disk detached first; the inner volume refused; nothing after it ran, as main stopped at its first failure.
-    expect($answered)->toBe(['read', 'stop', 'detach-0', 'delete', 'volumes', 'inner'])->and($sent)->toBe($answered)
+    // The lists first; the container went, its disk detached first; the inner volume refused; nothing after it ran, as main stopped at its first failure.
+    expect($answered)->toBe(['read', 'volumes', 'rules', 'stop', 'detach-0', 'delete', 'inner'])->and($sent)->toBe($answered)
         ->and($operation->refresh()->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('instance.removal_incomplete')
         ->and($operation->failed_step)->toBe('Delete the container')
-        ->and(array_map($status, ['build', 'spare-0', 'acl', 'rules', 'rule-0', 'discard', 'file-mail', 'file-power']))->toBe(array_fill(0, 8, 'pending'))
+        ->and(array_map($status, ['build', 'spare-0', 'acl', 'rule-0', 'discard', 'file-mail', 'file-power']))->toBe(array_fill(0, 7, 'pending'))
         ->and($clone->fresh()?->status)->toBe(InstanceState::Removing)
         // Only this Instance's spares are listed, by their prefix, so no other volume of the pool reaches the reply.
         ->and(app(InstanceDestroyEngineFlow::class)->input($operation, 'volumes', new EngineRun($operation->id, [], 0, null))['name_prefix'])->toBe("spare-inner-{$clone->id}-")
         ->and(app(InstanceDestroyEngineFlow::class)->input($operation, 'build', new EngineRun($operation->id, [], 0, null))['name'])->toBe("build-inner-{$clone->id}");
 });
+
+/**
+ * A destroy of a clone with an inner volume on a bus that answers each order through `destroyAnswer`, recording each sent order.
+ *
+ * @return array{0: Operation, 1: Closure(array<string, array<string, mixed>>): list<string>, 2: Closure(): list<array<string, mixed>>}
+ */
+function listedDestroy(Instance $clone): array
+{
+    $clone->runtime()->update(['inner_volume' => 'inner-'.$clone->id]);
+    $clone->refresh();
+    $bus = destroyBus();
+    $bus->shouldReceive('nodeActions')->andReturn(DestroyActions);
+    $bus->shouldReceive('nodeFeatures')->andReturn(DestroyFeatures);
+    $bus->shouldReceive('publishStart', 'nudge', 'scheduleDeadline');
+    $sent = new ArrayObject;
+    $bus->shouldReceive('publishOrder')->andReturnUsing(function (int $node, SignedExecutorOrder $order, Closure $claim) use ($sent): void {
+        $claim();
+        $sent[] = json_decode((string) base64_decode(explode('.', $order->wire)[0], true), true, flags: JSON_THROW_ON_ERROR);
+    });
+    $operation = signedDestroy($clone);
+    app(StartSwampRun::class)->start($operation);
+
+    return [$operation, static fn (array $lines): array => destroyAnswer(app(Engine::class), $operation, $lines), static fn (): array => $sent->getArrayCopy()];
+}
+
+/** The read of a running clone with its inner volume attached, as the expanded read answers it. */
+function listedRead(Instance $clone): array
+{
+    return ['status' => 'output', 'stdout' => destroyRead(['disks' => [['key' => 'root', 'pool' => 'orbit-instances', 'source' => null, 'path' => '/', 'origin' => 'instance'],
+        ['key' => 'inner-pool', 'pool' => 'orbit-instances', 'source' => 'inner-'.$clone->id, 'path' => '/srv/inner-pool', 'origin' => 'instance']]])];
+}
+
+/** An owned rule in the exact form's shape, as `ufw.rule.list` answers it. */
+function listedRule(Instance $clone, string $suffix, string $port): array
+{
+    return ['action' => 'allow', 'route' => true, 'interface_in' => 'wg0', 'interface_out' => 'orbitinst0', 'source' => 'any', 'destination' => '10.253.0.12',
+        'port' => $port, 'protocol' => 'tcp', 'comment' => "orbit:instance-{$clone->id}-{$suffix}"];
+}
+
+it('refuses a list it cannot delete before the first change: no stop, detach, delete or other change is sent, and the container stays', function (string $step, Closure $lists, array $answered): void {
+    $clone = destroyClone(destroyDefault());
+    [$operation, $answer, $sent] = listedDestroy($clone);
+
+    $steps = $answer(['read' => listedRead($clone), ...$lists($clone)]);
+    $status = static fn (string $name): ?string => OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->value('status');
+
+    expect($steps)->toBe($answered)
+        // Only the read and the lists reached the Node: each is read-only.
+        ->and(array_values(array_unique(array_column($sent(), 'action'))))->each->toBeIn(['incus.instance.read', 'incus.volume.list', 'ufw.rule.list'])
+        ->and($status($step))->toBe('failed')
+        ->and(array_map($status, ['stop', 'guard', 'detach-0', 'delete', 'inner', 'spare-0', 'acl', 'rule-0', 'discard', 'file-power']))->toBe(array_fill(0, 10, 'pending'))
+        // Main's answer, code and failed step stay: a refusal of the removal's own checks.
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Failed)->and($operation->error_code)->toBe('instance.removal_incomplete')
+        ->and($operation->failed_step)->toBe('Delete the container')
+        ->and($operation->result)->toMatchArray(['removed' => false, 'failed_step' => 'Delete the container', 'error_code' => 'instance.removal_incomplete'])
+        ->and($operation->lock_key)->toBeNull()
+        ->and($clone->fresh()?->status)->toBe(InstanceState::Removing)->and($clone->runtime()->exists())->toBeTrue();
+})->with([
+    // Instance 2243's live refusal (Op 38634), now before the stop: a legacy task-VM deny rule the list cannot address.
+    'an unaddressable owned rule' => ['ruleplan', static fn (Instance $clone): array => ['rules' => ['status' => 'output', 'stdout' => json_encode(['rules' => [
+        listedRule($clone, 't3', '3773'), ['unaddressable' => true, 'comment' => "orbit:instance-{$clone->id}-t3-task-vms"]]])]], ['read', 'volumes', 'rules']],
+    'more rules than the slots' => ['ruleplan', static fn (Instance $clone): array => ['rules' => ['status' => 'output', 'stdout' => json_encode(['rules' => array_map(
+        static fn (int $i): array => listedRule($clone, "port-{$i}", (string) (4000 + $i)), range(0, 16))])]], ['read', 'volumes', 'rules']],
+    // The spares are checked before the rules are read.
+    'more spares than the slots' => ['plan', static fn (Instance $clone): array => ['volumes' => ['status' => 'output', 'stdout' => json_encode(['volumes' => array_map(
+        static fn (int $i): array => ['type' => 'custom', 'name' => "spare-inner-{$clone->id}-seed-ab1{$i}"], range(0, 4))])]], ['read', 'volumes']],
+]);
+
+it('removes everything in main\'s order, each spare and rule deletion sending what the lists before the stop answered', function (): void {
+    $clone = destroyClone(destroyDefault());
+    [$operation, $answer, $sent] = listedDestroy($clone);
+    $spares = ["spare-inner-{$clone->id}-seed-ab12", "spare-inner-{$clone->id}-cd34"];
+    $rules = [listedRule($clone, 't3', '3773'), listedRule($clone, 'websocket', '6001')];
+
+    $answered = $answer(['read' => listedRead($clone),
+        'volumes' => ['status' => 'output', 'stdout' => json_encode(['volumes' => [...array_map(static fn (string $name): array => ['type' => 'custom', 'name' => $name], $spares),
+            ['type' => 'custom', 'name' => "spare-inner-{$clone->id}-other"]]])],
+        'rules' => ['status' => 'output', 'stdout' => json_encode(['rules' => $rules])]]);
+    $orders = array_column(array_map(static fn (array $order): array => ['step' => explode(':', $order['operation'])[1], 'order' => $order], $sent()), 'order', 'step');
+    $after = OperationEngineStep::query()->where('operation_id', $operation->id)->pluck('after', 'name');
+
+    // The lists first; then main's changes in main's order: stop, detach, delete, the inner volume, its builder and spares, the ACL,
+    // the read-back, the rules, the freeze state and the files.
+    expect($answered)->toBe(['read', 'volumes', 'rules', 'stop', 'detach-0', 'delete', 'inner', 'build', 'spare-0', 'spare-1', 'acl', 'relist', 'rule-0', 'rule-1',
+        'discard', 'file-mail', 'file-mirror', 'file-seeding', 'file-base', 'file-asleep', 'file-cold', 'file-log', 'file-awake', 'file-power'])
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Succeeded)->and($operation->result)->toBe(['removed' => true])->and($clone->fresh())->toBeNull()
+        // Each deletion keeps its place in the chain and reads the early list: no list is read again after the stop.
+        ->and($after['spare-0'])->toBe(['build'])->and($after['rule-0'])->toBe(['verify'])->and($after['stop'])->toBe(['ruleplan'])
+        ->and(array_count_values(array_column($sent(), 'action'))['ufw.rule.list'])->toBe(1)
+        ->and($orders['spare-0']['input']['name'])->toBe($spares[0])->and($orders['spare-1']['input']['name'])->toBe($spares[1])
+        ->and($orders['rule-0']['input'])->toBe([...$rules[0], 'ensure' => 'absent'])->and($orders['rule-1']['input'])->toBe([...$rules[1], 'ensure' => 'absent']);
+});
+
+it('keeps the bound order of a removal bound before the lists moved, so one past the old list positions ends as it would have', function (string $at): void {
+    $clone = destroyClone(destroyDefault());
+    [$operation, $answer, $sent] = listedDestroy($clone);
+    // main's order before this release: the spares listed after the delete, the rules after the read-back.
+    $old = ['read', 'check', 'stop', 'guard', 'detach-0', 'detach-1', 'detach-2', 'detach-3', 'delete', 'volumes', 'plan', 'inner', 'build', 'spare-0', 'spare-1',
+        'spare-2', 'spare-3', 'acl', 'relist', 'verify', 'rules', 'ruleplan', 'rule-0'];
+    $rows = OperationEngineStep::query()->where('operation_id', $operation->id);
+    expect((clone $rows)->pluck('name')->sort()->values()->all())->toBe(collect([...$old, ...array_map(static fn (int $i): string => "rule-{$i}", range(1, 15)),
+        'discard', 'file-mail', 'file-mirror', 'file-seeding', 'file-base', 'file-asleep', 'file-cold', 'file-log', 'file-awake', 'file-power'])->sort()->values()->all());
+    foreach (array_slice($old, 1) as $i => $name) {
+        (clone $rows)->where('name', $name)->update(['after' => json_encode([$old[$i]])]);
+    }
+    $rule = listedRule($clone, 't3', '3773');
+    $lines = ['read' => listedRead($clone), 'volumes' => ['status' => 'output', 'stdout' => json_encode(['volumes' => [['type' => 'custom', 'name' => "spare-inner-{$clone->id}-ab12"]]])],
+        'rules' => ['status' => 'output', 'stdout' => json_encode(['rules' => [$rule]])]];
+    if ($at === 'past the delete') {
+        // The old release ran the read, the stop and the delete: the run goes on from its bound steps.
+        $now = Engine::nowMs();
+        (clone $rows)->whereIn('name', ['read', 'check', 'stop', 'guard', 'detach-0', 'delete'])->update(['status' => 'done', 'sends' => 1, 'first_sent_ms' => $now - 9_000,
+            'first_order_expires_ms' => $now + 60_000, 'done_ms' => $now - 1_000]);
+        (clone $rows)->where('name', 'read')->update(['output' => $lines['read']['stdout']]);
+        (clone $rows)->whereIn('name', ['detach-1', 'detach-2', 'detach-3'])->update(['status' => 'done', 'output' => 'not needed', 'done_ms' => $now - 1_000]);
+    }
+
+    $answered = $answer($lines);
+
+    expect($answered)->toBe([...($at === 'past the delete' ? [] : ['read', 'stop', 'detach-0', 'delete']), 'volumes', 'inner', 'build', 'spare-0', 'acl', 'relist',
+        'rules', 'rule-0', 'discard', 'file-mail', 'file-mirror', 'file-seeding', 'file-base', 'file-asleep', 'file-cold', 'file-log', 'file-awake', 'file-power'])
+        ->and($operation->refresh()->status)->toBe(OperationStatus::Succeeded)->and($clone->fresh())->toBeNull()
+        ->and(array_values(array_filter($sent(), static fn (array $order): bool => $order['operation'] === $operation->id.':rule-0'))[0]['input'])->toBe([...$rule, 'ensure' => 'absent']);
+})->with(['before its stop', 'past the delete']);
 
 it('fails a never-published removal step bound on the deleted instance.destroy action, so a retry runs the composed steps', function (string $status): void {
     $clone = destroyClone(destroyDefault());

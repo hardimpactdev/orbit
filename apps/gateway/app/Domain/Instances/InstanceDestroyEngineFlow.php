@@ -153,9 +153,15 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
      * The container's removal, main's `instance.destroy` as catalogue primitives in its order, one step after another, so a failure
      * leaves in place what main's left: read and check the container, stop it (also a frozen one), refuse a protected one as its
      * delete did, detach its own custom volumes, delete it; delete the inner volume with its snapshots, its builder and its spares;
-     * the ACL; read the container's volume back; list and delete its ufw rules; discard both engines' freeze state; remove its Node
-     * files. The spare and rule lists are known only at run time, so their deletions are bounded slots that `needed` skips; a list
-     * longer than its slots fails `plan` or `ruleplan` before any of them.
+     * the ACL; read the container's volume back; delete its ufw rules; discard both engines' freeze state; remove its Node files.
+     *
+     * The spare and rule lists are known only at run time, so their deletions are bounded slots that `needed` skips. Both lists are
+     * read, and checked by `plan` and `ruleplan`, right after `check` and before `stop`: every refusal a list can make (an
+     * unaddressable rule, more rules or spares than the slots) comes before the first change, and the Instance stays as it was. The
+     * deletions keep main's place and read the early lists. Nothing between adds or changes an owned rule or spare: the Gateway
+     * writes the `orbit:instance-<id>-` rules only in an Operation on this Instance, which its removal fences from admission to its
+     * end; and `spare-inner-<id>-` volumes are made only for a copy whose seed is this Instance's inner volume, and a clone is never
+     * a copy's seed.
      *
      * @return Closure(list<string>): list<StepSpec>
      */
@@ -176,6 +182,13 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
             $volume = ['incus.volume.ensure_fenced', 'incus.volume.absent_snapshots'];
             $on(self::Read, 'incus.instance.read', ['incus.instance.read_expanded']);
             $gateway(self::Check);
+            // The lists the deletions read, and their checks, before the first change, so a refused list changes nothing.
+            if ($inner) {
+                $on(self::Volumes, 'incus.volume.list');
+                $gateway(self::Plan);
+            }
+            $on(self::Rules, 'ufw.rule.list');
+            $gateway(self::RulePlan);
             $on(self::Stop, 'incus.instance.ensure', ['incus.instance.stop_frozen']);
             $gateway(self::Guard);
             foreach (range(0, self::DiskSlots - 1) as $i) {
@@ -183,8 +196,6 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
             }
             $on(self::Delete, 'incus.instance.ensure');
             if ($inner) {
-                $on(self::Volumes, 'incus.volume.list');
-                $gateway(self::Plan);
                 $on(self::Inner, 'incus.volume.ensure', $volume);
                 $on(self::Build, 'incus.volume.ensure', $volume);
                 foreach (range(0, self::SpareSlots - 1) as $i) {
@@ -194,8 +205,6 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
             $on('acl', 'incus.acl.ensure', ['incus.acl.ensure_fenced']);
             $on(self::Relist, 'incus.volume.list');
             $gateway(self::Verify);
-            $on(self::Rules, 'ufw.rule.list');
-            $gateway(self::RulePlan);
             foreach (range(0, self::RuleSlots - 1) as $i) {
                 $on("rule-{$i}", 'ufw.ensure_rule', ['ufw.ensure_rule_tuple', 'ufw.ensure_rule_fenced']);
             }
