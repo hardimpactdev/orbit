@@ -7,6 +7,7 @@ use App\Actions\Nodes\RecordAgentClientsAction;
 use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Nodes\RoleName;
+use App\Domain\RoutedClients\CodexLaunchArgs;
 use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Settings\SettingRepository;
 use App\Domain\Settings\SettingScope;
@@ -309,7 +310,8 @@ it('sends Codex the key through its model provider and Claude through its enviro
     routedProviders(['claude', 'codex']);
     $this->artisan('ai-router:client-converge')->assertSuccessful();
 
-    expect($world->conn['codex']['config']['launchArgs'])->toBe(['-c', 'model_provider="orbit"', '-c', 'model_providers.orbit.name="Orbit"',
+    // Conn splits the one string into the arguments it appends to `codex app-server`.
+    expect(CodexLaunchArgs::split($world->conn['codex']['config']['launchArgs']))->toBe(['-c', 'model_provider="orbit"', '-c', 'model_providers.orbit.name="Orbit"',
         '-c', 'model_providers.orbit.base_url="http://10.44.0.3:8317/v1"', '-c', 'model_providers.orbit.env_key="ORBIT_MODEL_KEY"',
         '-c', 'model_providers.orbit.wire_api="responses"', '-c', 'model_providers.orbit.supports_websockets=false'])
         ->and($world->secrets['codex.ORBIT_MODEL_KEY'])->toBe(clientKey())

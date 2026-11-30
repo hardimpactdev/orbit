@@ -122,7 +122,7 @@ A `release` Tool installs a CLI from a checksummed tarball of the recipe's agent
 
 The phase downloads the pinned tarball and checks the pin's SHA-256 or SHA-512 before it unpacks anything (`tool.release_checksum_mismatch`). It unpacks into a new version folder under `/opt/orbit-clients/<package>`, checks the binary (`tool.release_layout_mismatch`), and moves a new link onto `/opt/orbit-clients/bin/<bin>` with one rename. A link that already points at the pinned version is `unchanged`.
 
-Any failure removes the new folder and keeps the old link. A removal drops the link and the version folders. `tool:converge` hands a release Tool that failed its install or update, or links another version than it desires, to the same phase. Package discovery and inventory scans leave release Tools out: only their phase reads the linked version.
+Any failure removes the new folder and keeps the old link. A start Swamp refuses runs nothing on the Node: the Tool fails with `swamp.start_refused`, like a failed phase. A removal drops the link and the version folders. `tool:converge` hands a release Tool that failed its install or update, or links another version than it desires, to the same phase. Package discovery and inventory scans leave release Tools out: only their phase reads the linked version.
 
 ### Host Conn Server membership
 

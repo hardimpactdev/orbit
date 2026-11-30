@@ -126,6 +126,8 @@ The `agent` role's `clients` input selects the CLIs: the role-add request's `cli
 - `cli_not_pinned`: the machine-software recipe does not pin the CLI.
 - `grok_binary_compressed`: grok, whose release ships its binary only brotli-compressed ([ADR 0274](/decisions/0274-provision-routed-agent-clients-on-agent-nodes#r4-cli-installs)).
 
+Codex's launch arguments go into `config.launchArgs` as one string, which Conn splits as a shell would and appends to `codex app-server`; Conn ignores a list there, and Codex then calls OpenAI.
+
 Every CLI is a `release` Tool of its agent-folder pin, linked at `/opt/orbit-clients/bin/<bin>`, which the Conn service can run.
 
 kimi has no mapping entry and is skipped.

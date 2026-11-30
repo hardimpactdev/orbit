@@ -92,9 +92,9 @@ it('profiles the routed providers that have a Conn client and skips the rest', f
                 'environment' => [['name' => 'ANTHROPIC_BASE_URL', 'value' => 'http://10.44.0.3:8317'], ['name' => 'ANTHROPIC_AUTH_TOKEN', 'value' => $key, 'sensitive' => true]],
                 'config' => ['binaryPath' => '/opt/orbit-clients/bin/claude']],
             'codex' => ['driver' => 'codex', 'enabled' => true, 'environment' => [['name' => 'ORBIT_MODEL_KEY', 'value' => $key, 'sensitive' => true]],
-                'config' => ['binaryPath' => '/opt/orbit-clients/bin/codex', 'launchArgs' => ['-c', 'model_provider="orbit"', '-c', 'model_providers.orbit.name="Orbit"',
-                    '-c', 'model_providers.orbit.base_url="http://10.44.0.3:8317/v1"', '-c', 'model_providers.orbit.env_key="ORBIT_MODEL_KEY"',
-                    '-c', 'model_providers.orbit.wire_api="responses"', '-c', 'model_providers.orbit.supports_websockets=false']]],
+                'config' => ['binaryPath' => '/opt/orbit-clients/bin/codex', // One string, as Conn reads it: a list is ignored and Codex then calls OpenAI.
+                    'launchArgs' => '-c \'model_provider="orbit"\' -c \'model_providers.orbit.name="Orbit"\' -c \'model_providers.orbit.base_url="http://10.44.0.3:8317/v1"\''
+                    .' -c \'model_providers.orbit.env_key="ORBIT_MODEL_KEY"\' -c \'model_providers.orbit.wire_api="responses"\' -c model_providers.orbit.supports_websockets=false']],
         ]);
 });
 

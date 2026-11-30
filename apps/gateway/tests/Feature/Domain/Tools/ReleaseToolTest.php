@@ -5,11 +5,15 @@ declare(strict_types=1);
 use App\Actions\Tools\ManageToolPolicyAction;
 use App\Actions\Tools\StartToolConvergeAction;
 use App\Actions\Tools\StartToolOperationAction;
+use App\Domain\Operations\DirectOperation;
+use App\Domain\Operations\DirectOperationStartRefusal;
+use App\Domain\Operations\OperationStatus;
 use App\Domain\RoutedClients\RoutedClientProfile;
 use App\Domain\RoutedClients\RoutedClientTools;
 use App\Domain\Shared\LifecycleStatus;
 use App\Domain\Tools\ReleaseToolProjection;
 use App\Domain\Tools\ToolConvergeProjection;
+use App\Domain\Tools\ToolOperation;
 use App\Domain\Tools\ToolOperationException;
 use App\Domain\Tools\ToolStatus;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
@@ -165,6 +169,22 @@ it('retries a failed CLI install from the client converge and waits for it to be
     expect($first['started'])->toBe(['agy'])
         ->and($second)->toBe(['started' => [], 'busy' => ['agy'], 'waiting' => [], 'conflicts' => []])
         ->and($third)->toBe(['started' => [], 'busy' => [], 'waiting' => [], 'conflicts' => []]);
+});
+
+it('fails the Tool of a release start that Swamp refused, so the client converge starts it again', function (): void {
+    $operation = app(StartToolOperationAction::class)->execute('install', $this->node->id, 'release', 'antigravity', null);
+    // What StartSwampRun does with a start Swamp refused before any run existed: the Operation fails, and its projection closes the
+    // admission records.
+    $operation->update(['status' => OperationStatus::Failed, 'error_code' => 'swamp.start_refused', 'finished_at' => now(), 'lock_key' => null]);
+    $projection = app(DirectOperation::class)->projection($operation);
+    if ($projection instanceof DirectOperationStartRefusal) {
+        $projection->refused($operation->refresh());
+    }
+    $tool = Tool::query()->where('package', 'antigravity')->sole();
+
+    expect([$tool->status, $tool->failed_operation, $tool->error_code])->toBe([ToolStatus::Failed, ToolOperation::Install, 'swamp.start_refused'])
+        ->and(app(RoutedClientTools::class)->converge($this->node, agyProfile())['started'])->toBe(['agy'])
+        ->and(Operation::query()->where('kind', 'tool.release')->whereKeyNot($operation->id)->count())->toBe(1);
 });
 
 it('names no version of its own in file mode, where the catalog sets it', function (): void {

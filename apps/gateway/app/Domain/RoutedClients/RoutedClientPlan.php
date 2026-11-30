@@ -69,7 +69,10 @@ final readonly class RoutedClientPlan
             $digest = hash('sha256', json_encode($instance, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)."\n".$keyRevision);
             // An owned instance is current only when its effective route is the managed one too: an argument appended after the
             // managed ones, such as another `model_provider`, changes where it sends its calls.
-            if (($owned[$target] ?? null) !== $digest || ! self::covers($held, self::observable($instance))
+            // Conn reads Codex's `launchArgs` only as a string and ignores a list (CodexLaunchArgs): a held list is no route, however
+            // its arguments read.
+            if (($owned[$target] ?? null) !== $digest || self::ignoredLaunchArgs($held, $instance)
+                || ! self::covers(self::tokenized($held), self::tokenized(self::observable($instance)))
                 || ($held !== null && self::origin($held, $instance['driver']) !== self::origin($instance, $instance['driver']))) {
                 $mutations[] = ['operation' => 'upsert', 'instanceId' => $target, 'instance' => $payload, 'secrets' => self::secrets($instance)];
             }
@@ -165,7 +168,7 @@ final readonly class RoutedClientPlan
                 }
             }
             $merged['config'] = [...(is_array($merged['config'] ?? null) ? $merged['config'] : []),
-                'launchArgs' => [...(is_array($managed['launchArgs']) ? $managed['launchArgs'] : []), ...$kept]];
+                'launchArgs' => CodexLaunchArgs::join([...self::codexTokens($managed['launchArgs']) ?? [], ...$kept])];
         }
 
         return $merged;
@@ -228,19 +231,17 @@ final readonly class RoutedClientPlan
         if ($launchArgs === null) {
             return ['assignments' => [], 'other' => []];
         }
-        if (! is_array($launchArgs) || ! array_is_list($launchArgs)) {
+        $launchArgs = self::codexTokens($launchArgs);
+        if ($launchArgs === null) {
             return null;
         }
         $assignments = [];
         $other = [];
         for ($index = 0; $index < count($launchArgs); $index++) {
             $argument = $launchArgs[$index];
-            if (! is_string($argument)) {
-                return null;
-            }
             if ($argument === '-c' || $argument === '--config') {
                 $value = $launchArgs[$index + 1] ?? null;
-                if (! is_string($value)) {
+                if ($value === null) {
                     return null;
                 }
                 [$assignment, $tokens] = [$value, [$argument, $value]];
@@ -262,6 +263,48 @@ final readonly class RoutedClientPlan
         }
 
         return ['assignments' => $assignments, 'other' => $other];
+    }
+
+    /**
+     * Whether the held instance carries `launchArgs` in a shape Conn ignores where the managed instance sets the string Conn reads.
+     *
+     * @param  array<array-key, mixed>|null  $held
+     * @param  array<string, mixed>  $instance
+     */
+    private static function ignoredLaunchArgs(?array $held, array $instance): bool
+    {
+        $config = is_array($held['config'] ?? null) ? $held['config'] : [];
+        $managed = is_array($instance['config'] ?? null) ? $instance['config'] : [];
+
+        return is_string($managed['launchArgs'] ?? null) && array_key_exists('launchArgs', $config) && ! is_string($config['launchArgs']);
+    }
+
+    /**
+     * The instance with a `launchArgs` string as the arguments Conn splits it into, so self::covers compares them argument by argument.
+     */
+    private static function tokenized(mixed $instance): mixed
+    {
+        if (! is_array($instance) || ! is_array($instance['config'] ?? null) || ! is_string($instance['config']['launchArgs'] ?? null)) {
+            return $instance;
+        }
+        $instance['config']['launchArgs'] = CodexLaunchArgs::split($instance['config']['launchArgs']) ?? $instance['config']['launchArgs'];
+
+        return $instance;
+    }
+
+    /**
+     * The arguments of Codex's `launchArgs`: the string Conn reads, split as Conn splits it, or a list, which Conn ignores but a
+     * hand-made instance may hold. Null for anything else, such as a list with an argument that is not a string.
+     *
+     * @return list<string>|null
+     */
+    private static function codexTokens(mixed $launchArgs): ?array
+    {
+        if (is_string($launchArgs)) {
+            return CodexLaunchArgs::split($launchArgs);
+        }
+
+        return is_array($launchArgs) && array_is_list($launchArgs) && array_all($launchArgs, static fn (mixed $argument): bool => is_string($argument)) ? $launchArgs : null;
     }
 
     /** Whether a Codex setting is part of its route: the provider it selects and every provider's own settings. */

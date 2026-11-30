@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domain\RoutedClients\CodexLaunchArgs;
 use App\Domain\RoutedClients\RoutedClientPlan;
 use App\Domain\RoutedClients\RoutedClientProfile;
 
@@ -19,7 +20,7 @@ function routedDigest(array $instance, string $key = 'key-1'): string
 }
 
 $codex = ['driver' => 'codex', 'enabled' => true, 'environment' => [['name' => 'ORBIT_MODEL_KEY', 'value' => '#orbit-model-key', 'sensitive' => true]],
-    'config' => ['binaryPath' => '/usr/local/bin/codex', 'launchArgs' => ['-c', 'model_provider="orbit"', '-c', 'model_providers.orbit.base_url="'.RouterOrigin.'/v1"']]];
+    'config' => ['binaryPath' => '/usr/local/bin/codex', 'launchArgs' => CodexLaunchArgs::join(['-c', 'model_provider="orbit"', '-c', 'model_providers.orbit.base_url="'.RouterOrigin.'/v1"'])]];
 $agy = ['driver' => 'antigravity', 'enabled' => true, 'environment' => [['name' => 'GOOGLE_GEMINI_BASE_URL', 'value' => RouterOrigin]],
     'config' => ['binaryPath' => '/opt/orbit-clients/bin/agy', 'authMethod' => 'gemini-api-key', 'apiKey' => '#orbit-model-key']];
 /** Conn's client view of an instance: no secret config field and no value of a sensitive variable. */
@@ -181,10 +182,26 @@ it('keeps a Codex setting of the Orbit provider that the mapping does not set on
         ->and($disabled->mutations[0]['instance']['config']['launchArgs'])->toContain('model_providers.orbit.request_max_retries=6');
 });
 
+it('rewrites an owned Codex instance that holds its launch arguments as a list, which Conn ignores, once as the string, keeping the user\'s arguments', function () use ($codex, $view): void {
+    $list = [...CodexLaunchArgs::split($codex['config']['launchArgs']), '-c', 'model_reasoning_effort="high"'];
+    $personal = ['driver' => 'codex', 'enabled' => true, 'displayName' => 'Mine', 'config' => ['model' => 'gpt-personal']];
+    // The Orbit-owned instance at `codex`, and at `codex_orbit` beside a user's own `codex`, each with the current digest.
+    foreach (['codex' => [], 'codex_orbit' => ['codex' => $personal]] as $target => $others) {
+        $held = [...$view($codex), 'config' => [...$codex['config'], 'launchArgs' => $list]];
+        $first = RoutedClientPlan::for(routedProfile(['codex' => $codex]), [...$others, $target => $held], [$target => routedDigest($codex)], 'key-1');
+        $written = $first->mutations[0]['instance'] ?? [];
+        $second = RoutedClientPlan::for(routedProfile(['codex' => $codex]), [...$others, $target => $view($written)], $first->owned, 'key-1');
+
+        expect(array_column($first->mutations, 'instanceId'))->toBe([$target])
+            ->and($written['config']['launchArgs'])->toBe($codex['config']['launchArgs'].' -c \'model_reasoning_effort="high"\'')
+            ->and($second->mutations)->toBe([]);
+    }
+});
+
 it('repairs an owned Codex instance whose appended override selects another provider', function () use ($codex): void {
     $first = RoutedClientPlan::for(routedProfile(['codex' => $codex]), [], [], 'key-1');
     $held = [...$codex, 'environment' => [['name' => 'ORBIT_MODEL_KEY', 'sensitive' => true]],
-        'config' => [...$codex['config'], 'launchArgs' => [...$codex['config']['launchArgs'], '--config=model_provider="openai"']]];
+        'config' => [...$codex['config'], 'launchArgs' => $codex['config']['launchArgs'].' \'--config=model_provider="openai"\'']];
 
     $plan = RoutedClientPlan::for(routedProfile(['codex' => $codex]), ['codex' => $held], $first->owned, 'key-1');
 

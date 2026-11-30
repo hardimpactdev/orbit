@@ -6,6 +6,7 @@ namespace Orbit\Extensions\AiRouter\Domain;
 
 use App\Actions\Nodes\RecordAgentClientsAction;
 use App\Domain\Instances\InstanceContainer;
+use App\Domain\RoutedClients\CodexLaunchArgs;
 use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\RoutedClients\RoutedClientProfile;
 use App\Domain\Settings\SettingRepository;
@@ -196,8 +197,9 @@ final readonly class AiRouterClientMap implements RoutedAgentClients
             $arguments = [...$arguments, '-c', 'model_providers.'.self::CodexProvider.'.'.$field.'='.(is_bool($value) ? ($value ? 'true' : 'false') : '"'.$value.'"')];
         }
 
+        // Conn reads `launchArgs` as one string and ignores a list (CodexLaunchArgs).
         return ['driver' => 'codex', 'enabled' => true, 'environment' => [['name' => self::CodexKeyVariable, 'value' => $key, 'sensitive' => true]],
-            'config' => [...$binary, 'launchArgs' => $arguments]];
+            'config' => [...$binary, 'launchArgs' => CodexLaunchArgs::join($arguments)]];
     }
 
     public function routingDigest(): string

@@ -16,7 +16,7 @@ inputs:
         node_id: {type: integer, minimum: 1}
         verb: {type: string, enum: [install, update, remove]}
         package: {type: string, minLength: 1}
-        desired_version: {type: [string, 'null']}
+        desired_version: {anyOf: [{type: string}, {type: 'null'}]}
         release: {type: object}
         ssh: {type: object}
       required: [node_id, verb, package, release, ssh]

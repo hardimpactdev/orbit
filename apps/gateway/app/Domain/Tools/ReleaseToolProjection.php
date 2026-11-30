@@ -6,6 +6,7 @@ namespace App\Domain\Tools;
 
 use App\Domain\Operations\DirectOperation;
 use App\Domain\Operations\DirectOperationProjection;
+use App\Domain\Operations\DirectOperationStartRefusal;
 use App\Domain\Shared\LifecycleStatus;
 use App\Models\Operation;
 use App\Models\Tool;
@@ -16,9 +17,10 @@ use Illuminate\Support\Facades\DB;
 /**
  * Records the release phase's report on its Tool (docs/decisions/0274-provision-routed-agent-clients-on-agent-nodes.md#release-tool-manager):
  * `installed` or `unchanged` with the version the link now points to, `removed`, or a failure with its `tool.*` code, after which the
- * link points where it did before.
+ * link points where it did before. A start Swamp refused ran nothing on the Node: the Tool fails with the refusal's code, so the next
+ * converge starts it again instead of waiting on an install that never began.
  */
-final readonly class ReleaseToolProjection implements DirectOperationProjection
+final readonly class ReleaseToolProjection implements DirectOperationProjection, DirectOperationStartRefusal
 {
     public function __construct(private DirectOperation $direct) {}
 
@@ -58,5 +60,14 @@ final readonly class ReleaseToolProjection implements DirectOperationProjection
 
             return $operation;
         });
+    }
+
+    public function refused(Operation $operation): void
+    {
+        $tool = Tool::query()->find($operation->input['tool_id'] ?? null);
+        if ($tool instanceof Tool) {
+            $tool->receive($operation->id, ['status' => ToolStatus::Failed, 'failed_operation' => ToolOperation::from(ValidatedData::string($operation->input['verb'] ?? null)),
+                'error_code' => $operation->error_code ?? 'tool.release_failed']);
+        }
     }
 }
