@@ -1,12 +1,16 @@
 //! `file.read`: the digest, type, owner and mode of one path, read only, and a plain file's bytes only when asked, by range. It
 //! never follows a final link: the Gateway sends the digest back as a guard (`from_sha256`) on the write that follows, and
 //! joins the ranges of a file larger than one reply against that one digest.
+//!
+//! With `at`, the path is inside one Incus instance on the Node, read through `incus file` alone ([`crate::at`]): what the
+//! entry itself is, and a plain file's digest, owner, mode and range from one `--archive` copy.
 
 use std::fs as stdfs;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 
 use serde::{Deserialize, Serialize};
 
+use crate::at::{At, Kind};
 use crate::fs::NOFOLLOW;
 use crate::{absolute, invalid, parse, Failure, System};
 
@@ -19,6 +23,8 @@ const NONBLOCK: i32 = 0o4000;
 const NOATIME: i32 = 0o1_000_000;
 /// The most bytes one range holds: its base64 (about 43.7 KiB) and the rest of the answer fit one reply.
 const MOST: u32 = 32 * 1024;
+/// With `at`, the most bytes one `incus file pull` may write on the Node: 1 MiB, and one byte more that marks a larger entry.
+const STAGED: u64 = 1024 * 1024 + 1;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,23 +80,50 @@ pub enum Read {
         #[serde(skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
     },
+    /// Something is at the path inside an instance (`at`): `file`, `directory` or `symlink`, the entry itself. Only a plain
+    /// file has a digest, owner, group and mode, which no `incus file` subcommand reads for a folder or a link.
+    #[serde(rename = "present")]
+    Inside {
+        /// `file`, `directory` or `symlink`; a device or a pipe reads as a file.
+        #[serde(rename = "type")]
+        kind: &'static str,
+        /// The SHA-256 of a plain file's bytes, in lower-case hex.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        /// A plain file's numeric owner inside the instance.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uid: Option<u32>,
+        /// A plain file's numeric group inside the instance.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        gid: Option<u32>,
+        /// A plain file's octal permission bits.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        /// The asked range of a plain file, read from the copy that `sha256` digests.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content: Option<Content>,
+        /// The plain file's length in bytes, with `content` only.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+    },
 }
 
 /// Reads the path without following a final link and answers what it holds, with `content` also the bytes of one range of a
-/// plain file. Changes nothing.
+/// plain file. Changes nothing. With `at`, see [`read_in`].
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for an input outside the admitted shape, and `file.read_failed` for any read that fails or `content`
 /// on anything but a plain file: only a path that is not there answers absent.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
-    let (input, range) = match input {
+    let (input, at) = crate::at::take(input)?;
+    let (input, range) = match &input {
         serde_json::Value::Object(fields) if fields.contains_key("content") => {
             let mut fields = fields.clone();
             let range = fields.remove("content");
             (serde_json::Value::Object(fields), range)
         }
-        _ => (input.clone(), None),
+        _ => (input, None),
     };
     let input: Input = parse(&input)?;
     if !absolute(&input.path) {
@@ -104,6 +137,9 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     };
     if range.as_ref().is_some_and(|range| range.length == 0 || range.length > MOST) {
         return Err(invalid("content length: 1 to 32768"));
+    }
+    if let Some(at) = at {
+        return read_in(system, &at, &input.path, range.as_ref());
     }
     let shown = &input.path;
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
@@ -140,22 +176,63 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         if (again.dev(), again.ino()) != (meta.dev(), meta.ino()) {
             return Err(failed(std::io::Error::other("the path changed during the read")));
         }
-        let mut tee = Tee { hasher: sha2::Sha256::default(), at: 0, range: range.as_ref(), bytes: Vec::new() };
-        std::io::copy(&mut stream, &mut tee).map_err(failed)?;
-        let content = match range.as_ref() {
-            Some(range) => Some(Content {
-                offset: range.offset,
-                length: u32::try_from(tee.bytes.len()).map_err(std::io::Error::other).map_err(failed)?,
-                base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &tee.bytes),
-            }),
-            None => None,
-        };
-        let size = range.is_some().then_some(tee.at);
-        (Some(hex(tee.hasher)), content, size)
+        let (sha256, content, size) = pass(&mut stream, range.as_ref()).map_err(failed)?;
+        (Some(sha256), content, size)
     } else {
         (None, None, None)
     };
     Ok(Read::Present { kind, sha256, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content, size })
+}
+
+/// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or
+/// `present` with `type` `file`, `directory` or `symlink`. A final link is never followed. A plain file is copied once with
+/// `incus file pull --archive` into a private folder on the Node, and its digest, numeric owner, mode and asked range come
+/// from that one copy; a folder or a link answers its type alone. Each pull writes at most [`STAGED`] bytes on the Node.
+///
+/// # Errors
+///
+/// `file.read_failed` for a failed `incus file` call, a copy that is not a plain file or that reaches [`STAGED`] bytes, a
+/// staged copy whose owner or bytes cannot be read, and `content` on a folder or a link.
+fn read_in(system: &impl System, at: &At, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
+    let failed = |detail: String| Failure::new("file.read_failed", format!("{shown}: {detail}"));
+    let kind = match at.kind_within(system, shown, Some(STAGED)).map_err(failed)? {
+        None => return Ok(Read::Absent),
+        Some(Kind::File) => "file",
+        Some(Kind::Folder) => "directory",
+        Some(Kind::Link) => "symlink",
+    };
+    if kind != "file" {
+        if range.is_some() {
+            return Err(failed(format!("content of a {kind}")));
+        }
+        return Ok(Read::Inside { kind, sha256: None, uid: None, gid: None, mode: None, content: None, size: None });
+    }
+    let read = at
+        .archived(system, shown, Some(STAGED), |copy| {
+            let (uid, gid, mode) = system.owner_of(copy)?;
+            let mut stream = stdfs::File::open(copy).map_err(|error| error.to_string())?;
+            let (sha256, content, size) = pass(&mut stream, range).map_err(|error| error.to_string())?;
+            Ok(Read::Inside { kind, sha256: Some(sha256), uid: Some(uid), gid: Some(gid), mode: Some(format!("{:04o}", mode & 0o7777)), content, size })
+        })
+        .map_err(failed)?;
+    // The entry went between the two calls: nothing is there now.
+    Ok(read.unwrap_or(Read::Absent))
+}
+
+/// The digest of every byte of `stream`, the asked range of them, and with a range the length read.
+fn pass(stream: &mut impl std::io::Read, range: Option<&Range>) -> std::io::Result<(String, Option<Content>, Option<u64>)> {
+    let mut tee = Tee { hasher: sha2::Sha256::default(), at: 0, range, bytes: Vec::new() };
+    std::io::copy(stream, &mut tee)?;
+    let content = match range {
+        Some(range) => Some(Content {
+            offset: range.offset,
+            length: u32::try_from(tee.bytes.len()).map_err(std::io::Error::other)?,
+            base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &tee.bytes),
+        }),
+        None => None,
+    };
+    let size = range.is_some().then_some(tee.at);
+    Ok((hex(tee.hasher), content, size))
 }
 
 /// One pass over a file's bytes: every byte goes to the digest, and those inside the asked range are kept, so the range and

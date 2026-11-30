@@ -788,6 +788,10 @@ mod tests {
             "http.probe.request",
             "http.probe.prefix",
             "http.probe.body",
+            "file.read_at",
+            "systemd.unit.read_at",
+            "systemd.unit.restart_at",
+            "systemd.unit.restart_reset_failed",
         ]);
     }
 

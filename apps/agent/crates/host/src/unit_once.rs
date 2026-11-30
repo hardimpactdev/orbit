@@ -1,6 +1,10 @@
 //! `systemd.unit.restart` and `systemd.unit.signal`: one run of one unit, restarted or signalled at most once per order.
 //! A restart or a signal is not a desired state, so the executor binds it to its order instead: the journal answers a
 //! repeat of the order with its recorded result and never runs a recovered one again (`Action::at_most_once`).
+//!
+//! With `at`, a restart runs the same calls inside one Incus instance on the Node, as root through `incus exec`, once `incus
+//! query` has read the instance as running ([`crate::at::At::exec`]). With `reset_failed`, a unit the first read finds
+//! `failed` is reset before its restart.
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -8,6 +12,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::Deserialize;
 
+use crate::at::At;
 use crate::unit_parity::{self, Attempt, Parity};
 use crate::{invalid, parse, strings, Failure, System};
 
@@ -56,6 +61,9 @@ struct RestartInput {
     polls: Option<u32>,
     #[serde(default)]
     poll_ms: Option<u64>,
+    /// Runs `systemctl reset-failed` first when the first read finds the unit `failed`.
+    #[serde(default)]
+    reset_failed: bool,
 }
 
 impl RestartInput {
@@ -153,6 +161,8 @@ pub(crate) struct Unit<'a, S: System> {
     pub(crate) system: &'a S,
     pub(crate) name: &'a str,
     pub(crate) deadline: Instant,
+    /// The instance whose unit it is; `None` for the Node's own.
+    pub(crate) at: Option<&'a At>,
 }
 
 impl<S: System> Unit<'_, S> {
@@ -168,12 +178,27 @@ impl<S: System> Unit<'_, S> {
         if left.is_zero() {
             return Err(Call::Late);
         }
-        let answer = self.system.run_clean(left, &[strings(&[SYSTEMCTL]), strings(args), strings(&["--", self.name])].concat());
+        let call = [strings(&[SYSTEMCTL]), strings(args), strings(&["--", self.name])].concat();
+        let answer = self.system.run_clean(left, &self.at.map_or_else(|| call.clone(), |at| at.exec(left, &call)));
         // `timeout` ends a call at the deadline; an answer at or past it came too late to count.
         if self.system.now() >= self.deadline {
             return Err(Call::Late);
         }
         answer.map_err(Call::Failed)
+    }
+
+    /// `incus query` of the instance's state within what is left of the budget: a running instance, else
+    /// [`Call::Failed`]. It never starts the instance.
+    fn running(&self, at: &At) -> Result<(), Call> {
+        let left = Duration::from_millis(u64::try_from(self.left().as_millis()).unwrap_or(u64::MAX));
+        if left.is_zero() {
+            return Err(Call::Late);
+        }
+        let answer = self.system.run_clean(left, &at.state());
+        if self.system.now() >= self.deadline {
+            return Err(Call::Late);
+        }
+        at.running(&answer.map_err(Call::Failed)?).map_err(Call::Failed)
     }
 
     fn read(&self) -> Result<Run, Call> {
@@ -215,26 +240,28 @@ pub(crate) fn plain(name: &str) -> bool {
 }
 
 /// The unit, checked, and the order's absolute deadline.
-fn unit<'a, S: System>(system: &'a S, name: &'a str, names: Names, budget_ms: u64) -> Result<Unit<'a, S>, Failure> {
+fn unit<'a, S: System>(system: &'a S, name: &'a str, names: Names, budget_ms: u64, at: Option<&'a At>) -> Result<Unit<'a, S>, Failure> {
     let deadline = system.now() + Duration::from_millis(budget_ms);
     let shaped = PLAIN.is_match(name) || (names == Names::Templates && INSTANCE.is_match(name));
     if !shaped || name.len() > MAX_UNIT || name.starts_with(['-', '.']) || !(MIN_BUDGET_MS..=MAX_BUDGET_MS).contains(&budget_ms) {
         return Err(invalid("unit"));
     }
-    Ok(Unit { system, name, deadline })
+    Ok(Unit { system, name, deadline, at })
 }
 
 /// Restarts the unit once and reads back a new run: `active`, with an `InvocationID` other than the one before, or a later
 /// `ActiveEnterTimestampMonotonic` when either run has none. Answers `{"state": "restarted", "invocation_id",
 /// "active_enter_timestamp_monotonic"}`. With `parity`, [`unit_parity::restart`] instead, which journals its `note` before it
-/// restarts and reads an earlier execution's note from `attempt`; without it neither is used.
+/// restarts and reads an earlier execution's note from `attempt`; without it neither is used. With `at`, the unit inside that
+/// instance, read running first; with `reset_failed`, a unit the first read finds `failed` is reset before the restart.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for a unit name or budget outside the admitted shape, or a parity field without `parity` or outside
-/// its shape; `unit.not_loaded` for a unit systemd has not loaded, `unit.restart_failed` for a failed read or restart or a new
-/// run that failed, and `unit.restart_timeout` when no new active run shows within the budget, a read answers only after it,
-/// or the budget ends before the restart call answers. A parity order answers the codes of [`unit_parity::restart`].
+/// `host.input_invalid` for a unit name, budget or `at` outside the admitted shape, a parity field without `parity` or outside
+/// its shape, or `at` or `reset_failed` with `parity`; `unit.not_loaded` for a unit systemd has not loaded,
+/// `unit.restart_failed` for a failed read, reset or restart, a new run that failed, or with `at` an instance that is not
+/// running, and `unit.restart_timeout` when no new active run shows within the budget, a read answers only after it, or the
+/// budget ends before a call answers. A parity order answers the codes of [`unit_parity::restart`].
 pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: Attempt<'_>, note: &dyn Fn(&serde_json::Value) -> Result<(), String>) -> Result<String, Failure> {
     // Without `parity: true` an order takes only the fields it took before: a parity field, `null` and `parity: false`
     // included, is refused as an unknown field was, and the positional form keeps its three fields.
@@ -242,14 +269,25 @@ pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: At
     if (!parity && PARITY_FIELDS.iter().any(|field| input.get(field).is_some())) || input.as_array().is_some_and(|fields| fields.len() > POSITIONAL) {
         return Err(invalid("parity"));
     }
-    let input: RestartInput = parse(input)?;
-    let unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms)?;
+    // The parity restart runs on the Node alone, as `process.restart` did.
+    if parity && (input.get("at").is_some() || input.get("reset_failed").is_some()) {
+        return Err(invalid("at and reset_failed take no parity"));
+    }
+    let (input, at) = crate::at::take(input)?;
+    let input: RestartInput = parse(&input)?;
+    let unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms, at.as_ref())?;
     if let Some(parity) = input.parity()? {
         return unit_parity::restart(system, &input.unit, input.budget_ms, &parity, attempt, note);
     }
     let failed = |detail: String| Failure::new("unit.restart_failed", detail);
     let call = |call: Call| call.into_failure("unit.restart_failed", "unit.restart_timeout", &input.unit);
+    if let Some(at) = &at {
+        unit.running(at).map_err(call)?;
+    }
     let before = unit.loaded("unit.restart_failed", "unit.restart_timeout")?;
+    if input.reset_failed && before.active == "failed" {
+        unit.systemctl(&["reset-failed"]).map_err(call)?;
+    }
     // `--no-block` queues the restart, so the budget, not systemctl, bounds the wait for the new run.
     unit.systemctl(&["restart", "--no-block"]).map_err(call)?;
     loop {
@@ -292,7 +330,7 @@ pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: At
 /// systemd did not deliver, and `unit.signal_timeout` when the budget ends before a call answers.
 pub fn unit_signal(system: &impl System, input: &serde_json::Value) -> Result<String, Failure> {
     let input: SignalInput = parse(input)?;
-    let unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms)?;
+    let unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms, None)?;
     let call = |call: Call| call.into_failure("unit.signal_failed", "unit.signal_timeout", &input.unit);
     let before = unit.loaded("unit.signal_failed", "unit.signal_timeout")?;
     if before.main_pid == 0 {

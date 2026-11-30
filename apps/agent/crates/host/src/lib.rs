@@ -4,7 +4,7 @@
 //! - [`file_ensure`] (`file.ensure`): one file, folder or link, or its absence, on the Node or inside one Incus instance on it.
 //! - [`line_ensure`] (`file.line.ensure`): one line or one marked block of lines in one file, present or absent.
 //! - [`file_read`] (`file.read`): the digest, type, owner and mode of one path, and one range of a plain file's bytes when
-//!   asked, read only.
+//!   asked, read only, on the Node or inside one Incus instance on it.
 //! - [`session_issue`], [`project_ensure`], [`pairing_issue`] (`conn.session.issue`, `conn.project.ensure`,
 //!   `conn.pairing.issue`): one session, one project and one pairing link of a Conn Server.
 //! - [`account_read`] (`account.read`): the uid, primary group and home of one account, read only through the host's NSS, or
@@ -16,9 +16,11 @@
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
 //! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped.
-//! - [`unit_read`] (`systemd.unit.read`): the load, active and boot state of one unit and its run's `InvocationID`, read only.
+//! - [`unit_read`] (`systemd.unit.read`): the load, active and boot state of one unit and its run's `InvocationID`, read only,
+//!   on the Node or inside one running Incus instance on it.
 //! - [`unit_restart`] (`systemd.unit.restart`) and [`unit_signal`] (`systemd.unit.signal`): one run of one unit, restarted
-//!   or signalled at most once per order; a parity restart once per order with its journaled note.
+//!   or signalled at most once per order; a parity restart once per order with its journaled note. A restart may act inside
+//!   one running Incus instance, and reset a failed unit first.
 //! - [`config_apply`] (`config.apply`): one set of configuration files that share a lock, validated by a fixed validator,
 //!   loaded by a reload or restart, and put back on failure.
 //! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation, on the Node or in the network
@@ -65,6 +67,8 @@ mod probe_curl_tests;
 mod unit_tests;
 #[cfg(test)]
 mod unit_parity_tests;
+#[cfg(test)]
+mod unit_at_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -544,5 +548,13 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "http.probe", &["http.probe.prefix"]),
         // `http.probe` takes `answer: "body"`: the answer that met the expectation returns `{"body"}`, fitted to one reply.
         (5, "http.probe", &["http.probe.body"]),
+        // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
+        (5, "file.read", &["file.read_at"]),
+        // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.
+        (5, "systemd.unit.read", &["systemd.unit.read_at"]),
+        // `systemd.unit.restart` takes `at`: the unit inside one running Incus instance, restarted as root through `incus exec`.
+        (5, "systemd.unit.restart", &["systemd.unit.restart_at"]),
+        // `systemd.unit.restart` takes `reset_failed: true`: a unit the first read finds `failed` is reset before its restart.
+        (5, "systemd.unit.restart", &["systemd.unit.restart_reset_failed"]),
     ]
 }
