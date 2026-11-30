@@ -913,11 +913,11 @@ it('keeps the mode of a task copy\'s list row, which carries no publication', fu
 
 it('maps the releases of task:status', function (): void {
     $release = ['id' => 42, 'project_id' => 7, 'project' => '<project>', 'project_code' => 'ORB', 'title' => 'Add the export', 'state' => 'refused',
-        'check_id' => 17, 'commit' => str_repeat('b', 40), 'error_code' => 'tasks.copy_publish_held'];
+        'check_id' => 17, 'commit' => str_repeat('b', 40), 'error_code' => 'tasks.instance_not_running'];
     $status = TasksStatusResponse::fromGatewayData([...task_mode_fixture_data('task-status/enabled'), 'releases' => [$release]], 'request-id');
 
     expect($status->releases[0]->reference())->toBe('ORB-42')
-        ->and($status->releases[0]->errorCode)->toBe('tasks.copy_publish_held')
+        ->and($status->releases[0]->errorCode)->toBe('tasks.instance_not_running')
         ->and($status->toArray()['releases'])->toBe([$release])
         ->and(TasksStatusResponse::fromGatewayData(task_mode_fixture_data('task-status/enabled'), 'request-id')->releases)->toBe([]);
 });

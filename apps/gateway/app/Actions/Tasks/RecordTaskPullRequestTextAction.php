@@ -8,7 +8,6 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskCheckedCandidate;
 use App\Domain\Tasks\TaskGroupDone;
 use App\Domain\Tasks\TaskGroupStatus;
-use App\Domain\Tasks\TaskPublishIntent;
 use App\Models\Instance;
 use App\Models\Operation;
 use App\Models\Task;
@@ -64,7 +63,6 @@ final readonly class RecordTaskPullRequestTextAction
         if (! $check instanceof TaskCheck || $check->commit_sha !== $candidate || ! $this->candidates->eligible($group, $check)) {
             throw new ResourceOperationException('tasks.commit_not_checked', 'The commit under review is no longer the checked candidate of the current subtask.', 422);
         }
-        TaskPublishIntent::refuseHeld($group->project);
 
         return [$group, $turn, $check];
     }
