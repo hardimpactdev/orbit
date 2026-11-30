@@ -786,7 +786,7 @@ fn socket_root_refuses_a_path_that_is_not_plain_or_not_a_folder() {
 }
 
 #[test]
-fn ready_takes_only_http_200_and_never_reads_the_body() {
+fn ready_takes_only_http_200_and_never_parses_the_body() {
     // A 202 with a sync envelope is not ready; it is asked again.
     let fake = ready_fake(0);
     fake.ready.lock().expect("ready").first =
@@ -873,10 +873,12 @@ fn socket_root_without_socket_takes_the_default_socket_inside_the_root() {
 #[test]
 fn a_null_socket_without_socket_root_is_still_the_default_socket() {
     // Main took `"socket": null` as the default socket; only a root makes it a refusal.
+    // Nothing connects: the order passes its socket check and stops at a budget of 0.
     let order =
-        json!({"socket": null, "project": "throwaway", "name": "copy-1", "timeout_seconds": 1});
-    assert_ne!(
-        instance_read(&order).map_err(|failure| failure.code),
-        Err("incus.input_invalid")
+        json!({"socket": null, "project": "throwaway", "name": "copy-1", "timeout_seconds": 0});
+    let failure = instance_read(&order).expect_err("the budget refuses");
+    assert_eq!(
+        (failure.code, failure.detail.as_str()),
+        ("incus.input_invalid", "timeout_seconds")
     );
 }

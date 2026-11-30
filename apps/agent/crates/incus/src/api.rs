@@ -64,7 +64,7 @@ impl NodeSystem {
         Ok(self)
     }
 
-    /// Waits until Incus answers `GET /internal/ready` with HTTP 200, as `incus admin waitready` does; the body is not read.
+    /// Waits until Incus answers `GET /internal/ready` with HTTP 200, as `incus admin waitready` does: the answer is read to its end, and its body is not parsed.
     /// The connect and the request are tried again every 500 ms, whatever failed, until the deadline.
     pub(crate) fn wait_ready(&self) -> Result<(), Failure> {
         loop {
@@ -79,6 +79,23 @@ impl NodeSystem {
             })?;
             std::thread::sleep(left.min(READY_POLL));
         }
+    }
+
+    /// No test reaches a real Incus: a test names a socket it owns, or a root it made. A connect to the default socket outside a
+    /// root panics before it opens anything.
+    #[cfg(test)]
+    fn never_the_default_socket(&self) {
+        assert!(
+            self.root.is_some() || self.socket != Path::new(crate::DEFAULT_SOCKET),
+            "a test reached the default socket {}",
+            self.socket.display()
+        );
+    }
+
+    /// The socket path the server is reached at, as the order selected it.
+    #[cfg(test)]
+    pub(crate) fn socket(&self) -> &Path {
+        &self.socket
     }
 
     fn remaining(&self) -> Option<Duration> {
@@ -157,6 +174,8 @@ impl NodeSystem {
     /// Connects within the time left. A unix connect blocks while the server's backlog is full, so it runs on its own thread,
     /// which ends with the connect.
     fn connect(&self) -> std::io::Result<UnixStream> {
+        #[cfg(test)]
+        self.never_the_default_socket();
         let left = self.remaining().ok_or(std::io::ErrorKind::TimedOut)?;
         let (sender, receiver) = std::sync::mpsc::channel();
         let socket = self.socket.clone();

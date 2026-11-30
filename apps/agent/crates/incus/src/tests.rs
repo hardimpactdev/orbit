@@ -755,12 +755,25 @@ fn socket_root_without_socket_takes_the_default_socket_inside_the_root() {
 
 #[test]
 fn a_null_socket_without_socket_root_is_still_the_default_socket() {
-    // Main took `"socket": null` as the default socket; only a root makes it a refusal.
-    let order = json!({"socket": null, "project": "throwaway", "name": "copy-1", "state": "running", "timeout_seconds": 1});
-    assert_ne!(
-        instance_ensure(&order).map_err(|failure| failure.code),
-        Err("incus.input_invalid")
+    // Main took `"socket": null` as the default socket; only a root makes it a refusal. Nothing connects: the order passes its
+    // socket check and stops at a budget of 0, and the selection is read from the client without a request.
+    let order = json!({"socket": null, "project": "throwaway", "name": "copy-1", "state": "running", "timeout_seconds": 0});
+    let failure = instance_ensure(&order).expect_err("the budget refuses");
+    assert_eq!(
+        (failure.code, failure.detail.as_str()),
+        ("incus.input_invalid", "timeout_seconds")
     );
+    let socket = super::instance::rooted_socket(&super::instance::Socket::Null, None)
+        .expect("a null socket without a root");
+    let client = super::instance::client(socket, None, 1).expect("a client");
+    assert_eq!(client.socket(), std::path::Path::new(super::DEFAULT_SOCKET));
+}
+
+#[test]
+#[should_panic(expected = "a test reached the default socket")]
+fn no_test_can_reach_the_default_socket() {
+    let client = super::instance::client(None, None, 1).expect("a client");
+    let _ = client.request("GET", "/1.0", None);
 }
 
 #[test]

@@ -1241,7 +1241,8 @@ With `"expanded": true` (feature `incus.instance.read_expanded`) the answer adds
 
 With `"ready": true` (feature `incus.instance.read_ready`) the read first waits, as `incus admin waitready` does:
 
-- It sends `GET /internal/ready`. Ready means HTTP 200; the body is not read, so a 200 without an envelope is ready.
+- It sends `GET /internal/ready`. Ready means HTTP 200.
+- It reads the answer to its end but does not parse the body. A 200 without an envelope is ready.
 - Any other status, a 202 with a sync envelope included, is not ready. Neither is a missing socket or a refused connect.
 - Until then it tries the connect and the request again every 500 ms.
 - Once Incus answers, the read runs as without the option, within the same `timeout_seconds`.
