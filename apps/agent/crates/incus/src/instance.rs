@@ -39,6 +39,9 @@ struct Input {
     #[serde(default)]
     force: bool,
     timeout_seconds: u64,
+    /// The Node folder under which `socket` is resolved, such as another Incus's instance root.
+    #[serde(default)]
+    socket_root: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -88,18 +91,18 @@ struct Found {
 /// `incus.instance_ephemeral` for a running or frozen ephemeral instance ordered `stopped`, which the stop would delete;
 /// `incus.instance_state_unsupported` for an instance neither running nor stopped, unless a frozen one is ordered `stopped`
 /// with `force`; `incus.api_failed` for a request Incus
-/// refuses or answers unexpectedly; `incus.operation_failed` for a background operation that fails;
+/// refuses or answers unexpectedly, or a `socket_root` that is not a folder it can open; `incus.operation_failed` for a background operation that fails;
 /// `incus.operation_timeout` for one that outlasts the budget; `incus.readback_mismatch` when the instance does not read
 /// back as ordered.
 pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
     let input: Input =
         serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
     validate(&input)?;
-    let socket = input.socket.as_deref().unwrap_or(DEFAULT_SOCKET);
-    let incus = NodeSystem::new(
-        socket,
-        Instant::now() + Duration::from_secs(input.timeout_seconds),
-    );
+    let incus = client(
+        input.socket.as_deref(),
+        input.socket_root.as_deref(),
+        input.timeout_seconds,
+    )?;
     let url = format!("/1.0/instances/{}?project={}", input.name, input.project);
     let mut changes = 0;
     let mut found = read(&incus, &url)?;
@@ -200,11 +203,33 @@ pub(crate) fn invalid(detail: &str) -> Failure {
     Failure::new("incus.input_invalid", detail)
 }
 
-/// Checks what every order of the family names: an absolute socket, one project, one instance and a budget within bounds.
-pub(crate) fn validate_target(socket: Option<&str>, project: &str, name: &str, timeout_seconds: u64) -> Result<(), Failure> {
+/// Checks what every order of the family names: an absolute socket, one project, one instance and a budget within bounds; and
+/// a `socket_root`, when the order names one, as a plain absolute path.
+pub(crate) fn validate_target(
+    socket: Option<&str>,
+    socket_root: Option<&str>,
+    project: &str,
+    name: &str,
+    timeout_seconds: u64,
+) -> Result<(), Failure> {
     if let Some(socket) = socket {
         if !socket.starts_with('/') || socket.split('/').any(|part| part == "..") {
             return Err(invalid("socket"));
+        }
+    }
+    if let Some(root) = socket_root {
+        let plain = |path: &str| {
+            path.starts_with('/')
+                && !path.contains('\0')
+                && path
+                    .split('/')
+                    .skip(1)
+                    .all(|part| !matches!(part, "" | "." | ".."))
+        };
+        if !plain(root) || !plain(socket.unwrap_or(DEFAULT_SOCKET)) {
+            return Err(invalid(
+                "socket_root or its socket is not a plain absolute path",
+            ));
         }
     }
     if !NAME.is_match(project) || !INSTANCE.is_match(name) {
@@ -216,8 +241,31 @@ pub(crate) fn validate_target(socket: Option<&str>, project: &str, name: &str, t
     Ok(())
 }
 
+/// The client of one order, after its checks: the socket as a Node path, or resolved inside `socket_root`, which a missing or
+/// unreadable folder fails `incus.api_failed`.
+pub(crate) fn client(
+    socket: Option<&str>,
+    socket_root: Option<&str>,
+    timeout_seconds: u64,
+) -> Result<NodeSystem, Failure> {
+    let incus = NodeSystem::new(
+        socket.unwrap_or(DEFAULT_SOCKET),
+        Instant::now() + Duration::from_secs(timeout_seconds),
+    );
+    match socket_root {
+        None => Ok(incus),
+        Some(root) => incus.in_root(root),
+    }
+}
+
 fn validate(input: &Input) -> Result<(), Failure> {
-    validate_target(input.socket.as_deref(), &input.project, &input.name, input.timeout_seconds)?;
+    validate_target(
+        input.socket.as_deref(),
+        input.socket_root.as_deref(),
+        &input.project,
+        &input.name,
+        input.timeout_seconds,
+    )?;
     match (&input.source, &input.profiles) {
         (None, None) => Ok(()),
         (Some(_), _) if input.state == State::Absent => Err(invalid("source with absent")),

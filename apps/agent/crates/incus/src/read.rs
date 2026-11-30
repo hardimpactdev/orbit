@@ -2,13 +2,12 @@
 //! is ephemeral and its expanded disk devices. It changes nothing.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::{Answer, NodeSystem, API_FAILED};
-use crate::instance::{invalid, unexpected, validate_target, DEFAULT_SOCKET};
+use crate::api::{Answer, API_FAILED};
+use crate::instance::{client, invalid, unexpected, validate_target};
 use crate::Failure;
 
 #[derive(Debug, Deserialize)]
@@ -22,6 +21,12 @@ struct Input {
     /// Also answer the type, `ephemeral` and the expanded disk devices.
     #[serde(default)]
     expanded: bool,
+    /// Wait, within `timeout_seconds`, until Incus answers `GET /internal/ready`, then read.
+    #[serde(default)]
+    ready: bool,
+    /// The Node folder under which `socket` is resolved, such as another Incus's instance root.
+    #[serde(default)]
+    socket_root: Option<String>,
 }
 
 /// What the read answers, as the receipt's output.
@@ -97,20 +102,22 @@ pub struct Snapshot {
 
 /// Reads one instance with `GET /1.0/instances/<name>?project=<project>`, then its snapshot list without recursion, then
 /// each snapshot alone for its creation time. With `expanded`, the first answer also gives the type, `ephemeral` and the
-/// expanded devices; it needs no further request. A recursive read would carry every snapshot's configuration at once, which
+/// expanded devices; it needs no further request. With `ready`, it first waits within the deadline until Incus answers
+/// `GET /internal/ready`. With `socket_root`, the socket is resolved inside that folder. A recursive read would carry every snapshot's configuration at once, which
 /// grows with the snapshot history far past what the answer needs; here each answer is one instance or one snapshot.
 ///
 /// # Errors
 ///
 /// `incus.input_invalid` for an input outside the admitted shape; `incus.api_failed` for an Incus error other than a missing
-/// instance, an unreachable socket or an answer without the fields read; `incus.operation_timeout` past the deadline.
+/// instance, an unreachable socket, a `socket_root` that is not a folder it can open, or an answer without the fields read;
+/// `incus.operation_timeout` past the deadline, an Incus that is still not ready with `ready` included.
 pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
     let input: Input = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
-    validate_target(input.socket.as_deref(), &input.project, &input.name, input.timeout_seconds)?;
-    let incus = NodeSystem::new(
-        input.socket.as_deref().unwrap_or(DEFAULT_SOCKET),
-        Instant::now() + Duration::from_secs(input.timeout_seconds),
-    );
+    validate_target(input.socket.as_deref(), input.socket_root.as_deref(), &input.project, &input.name, input.timeout_seconds)?;
+    let incus = client(input.socket.as_deref(), input.socket_root.as_deref(), input.timeout_seconds)?;
+    if input.ready {
+        incus.wait_ready()?;
+    }
     let url = format!("/1.0/instances/{}?project={}", input.name, input.project);
     let metadata = match incus.request("GET", &url, None)? {
         Answer::Sync(metadata) => metadata,

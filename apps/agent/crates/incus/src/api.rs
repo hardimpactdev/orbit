@@ -2,10 +2,13 @@
 //! chunked and ends when Incus closes the connection.
 
 use std::io::{Read as _, Write as _};
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{Mode, OFlags, ResolveFlags};
 use serde_json::Value;
 
 use crate::Failure;
@@ -16,11 +19,15 @@ pub(crate) const API_FAILED: &str = "incus.api_failed";
 pub(crate) const TIMEOUT: &str = "incus.operation_timeout";
 /// The largest answer read from Incus.
 const MAX_ANSWER: usize = 4 * 1024 * 1024;
+/// How often the ready wait asks again, as `incus admin waitready` does.
+const READY_POLL: Duration = Duration::from_millis(500);
 
 /// The Incus server behind one unix socket, reached within one deadline.
 #[derive(Debug, Clone)]
 pub struct NodeSystem {
     socket: PathBuf,
+    /// The folder, opened `O_PATH`, under which `socket` is resolved at each connect, or `None` for a Node path.
+    root: Option<Arc<OwnedFd>>,
     deadline: Instant,
 }
 
@@ -40,7 +47,34 @@ impl NodeSystem {
     pub fn new(socket: impl Into<PathBuf>, deadline: Instant) -> Self {
         Self {
             socket: socket.into(),
+            root: None,
             deadline,
+        }
+    }
+
+    /// The same server, its socket resolved inside `root` at each connect: `root` is opened once as an `O_PATH` folder, here.
+    pub(crate) fn in_root(mut self, root: &str) -> Result<Self, Failure> {
+        let folder = rustix::fs::open(
+            root,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| Failure::new(API_FAILED, format!("socket_root {root}: {error}")))?;
+        self.root = Some(Arc::new(folder));
+        Ok(self)
+    }
+
+    /// Waits until Incus answers `GET /internal/ready` with success, as `incus admin waitready` does: the connect and the
+    /// request are tried again every 500 ms, whatever failed, until the deadline.
+    pub(crate) fn wait_ready(&self) -> Result<(), Failure> {
+        loop {
+            if let Ok(Answer::Sync(_)) = self.request("GET", "/internal/ready", None) {
+                return Ok(());
+            }
+            let left = self.remaining().ok_or_else(|| {
+                Failure::new(TIMEOUT, "GET /internal/ready: not ready at the deadline")
+            })?;
+            std::thread::sleep(left.min(READY_POLL));
         }
     }
 
@@ -111,11 +145,28 @@ impl NodeSystem {
         let left = self.remaining().ok_or(std::io::ErrorKind::TimedOut)?;
         let (sender, receiver) = std::sync::mpsc::channel();
         let socket = self.socket.clone();
+        let root = self.root.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(UnixStream::connect(socket));
+            let _ = sender.send(match root {
+                None => UnixStream::connect(socket),
+                Some(root) => connect_in_root(&root, &socket),
+            });
         });
         receiver.recv_timeout(left).map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
     }
+}
+
+/// Resolves `socket` inside `root` with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, so every link, absolute or with
+/// `..`, stays under `root`, and a `/proc` magic link fails. It connects through `/proc/self/fd/<fd>` of what it resolved.
+fn connect_in_root(root: &OwnedFd, socket: &Path) -> std::io::Result<UnixStream> {
+    let resolved = rustix::fs::openat2(
+        root,
+        socket,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    )?;
+    UnixStream::connect(format!("/proc/self/fd/{}", resolved.as_raw_fd()))
 }
 
 /// Parses one HTTP answer that holds an Incus envelope, and its `ETag`.
