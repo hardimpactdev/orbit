@@ -48,7 +48,7 @@ final class UpdateProjectCommand extends GatewayCommand
         {--task-pr-mode= : review_before_pr or pr_when_done: the mode of task copy groups that set none}
         {--clear-task-pr-mode : Remove the Project\'s mode, so its task groups use the Gateway\'s default}
         {--container-server= : t3 or conn: the server of the Project\'s containers that Orbit makes after the change}
-        {--engine-composed= : Comma-separated Operation kinds whose composed plan the Project runs, such as instance.create,instance.finalize; an empty value clears them}
+        {--engine-composed= : The Operation kinds whose composed plan the Project runs. HTTP and MCP take a JSON array, such as ["instance.create"], and [] clears it. CLI syntax only: comma-separated kinds, such as instance.create,instance.finalize, and --engine-composed= clears them}
         {--json : Return machine-readable JSON}';
 
     #[\Override]

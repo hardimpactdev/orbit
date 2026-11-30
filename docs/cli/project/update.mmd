@@ -24,7 +24,7 @@ sequenceDiagram
   %%> - sends `PATCH /api/v1/projects/4` with only the members you gave, such as `engine_composed: ["instance.create", "instance.finalize"]`
   Note over GW: Validate the request<br/>members · kinds · conflicts
   %%> Requirements:
-  %%> - your Node has an access grant to the Gateway
+  %%> - your Node has access to a Node that holds one of the Project's Instances; for a generic Project, to the Node it is about; a Project on no Node is served by the Gateway alone, so it needs access to the Gateway
   %%> - each `engine_composed` kind is one of `EngineKinds::Composable` (`instance.create`, `instance.complete`, `instance.finalize`), at most once, else `validation.failed` (422)
   %%> - the rules of each other member hold (projects.md#update-a-project)
   opt a source change: type, source access, slug, repository, branch or root
