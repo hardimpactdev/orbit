@@ -16,7 +16,7 @@ Send a bodyless `POST /api/v1/nodes/{node}/base-inventory` to collect read-only 
 
 <div className="flow-at" data-chart="node/base-inventory"></div>
 
-The Gateway freezes expected base file digests and the pinned SSH target. It runs a read-only collector over pinned SSH and compares the installed agent secret without exposing secret bytes.
+The Gateway freezes expected base file digests and the pinned SSH target. On a Node with the executor, the digests include its files, its link policy `/etc/orbit/executor/link-destinations` among them. It runs a read-only collector over pinned SSH and compares the installed agent secret without exposing secret bytes.
 
 The collector records platform, boot uptime, agent and base policy files, packages, timers, managed CLI paths, executor presence, and role-scoped service state. Router captures add WireGuard, firewall, and publication digests. Swamp captures add serve readiness, worker health, and renewal activity. Services captures add protected workloads, executor socket, WebSocket unit health, and active database or analytics services.
 
