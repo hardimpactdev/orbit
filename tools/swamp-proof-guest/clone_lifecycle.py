@@ -54,6 +54,15 @@ def require(condition, message):
         raise ProofFailure(message)
 
 
+def anonymous_origin(repository):
+    """The fixture's public repository with its HTTPS port written out: Git fetches the same repository anonymously, and the Gateway
+    reads no GitHub repository in it (GitHubRepository::fromOrigin), so it makes no visibility read on api.github.com. Every nested
+    fleet of a host shares one egress address and its 60 unauthenticated API reads an hour, which a few proof runs use up."""
+    prefix = 'https://github.com/'
+    require(repository.startswith(prefix), f'a fixture repository is a public https://github.com/ origin: {repository}')
+    return 'https://github.com:443/' + repository[len(prefix):]
+
+
 def git(*args):
     return subprocess.check_output(['git', *args], cwd=CHECKOUT, text=True).strip()
 
@@ -198,6 +207,8 @@ class CloneLane:
         self.default = None
         self.clones = {}
         self.capability = None
+        # Only the clone and route fixtures (steps.py) name their repository by anonymous_origin; a task sync needs a GitHub origin.
+        self.anonymous_source = False
         self.installed = False
         self.closed = False
         self.firewall_added = False
@@ -243,7 +254,7 @@ class CloneLane:
         self.identify()
         self.project_type = project_type
         code, project, error = self.api('POST', 'projects', {'slug': self.prefix, 'type': project_type,
-                                                             'repository_url': repository, 'default_branch': branch, 'root': root or self.ROOT})
+                                                             'repository_url': anonymous_origin(repository) if self.anonymous_source else repository, 'default_branch': branch, 'root': root or self.ROOT})
         require(code == 201, f'disposable project admission: HTTP {code} {error}')
         self.project = int(project['id'])
         self.default = self.create('default', 'swamp', seed=True)['instance']
@@ -414,6 +425,11 @@ class CloneLane:
             found = {'unreadable': str(error)}
         self.record(f'operation-{operation}-unexpected', found)
 
+    def run_budget(self, operation):
+        found = self.db(f"SELECT json_extract(input, '$.run_budget_seconds') AS budget FROM operations WHERE id={int(operation)}")
+        require(found and isinstance(found[0]['budget'], int) and found[0]['budget'] > 0, f'Operation {operation} has no run budget')
+        return found[0]['budget']
+
     def runtime(self, instance):
         found = self.db(f'''SELECT i.status, r.container_name, r.t3_port, r.seed_commit, r.inner_volume,
             r.incus_project, r.clone_source_instance_id FROM instances i JOIN instance_runtimes r ON i.id=r.instance_id
@@ -482,7 +498,9 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             self.default = instance
         else:
             self.clones[name] = {'instance': instance, 'create': operation}
-        row = self.terminal(operation)
+        # A default's seed step runs the PHP symbol index of a Laravel source within 630 s of its own (PhpSymbolIndex), so a seed waits
+        # as long as the Gateway's run budget of that create, not the 140 s of a clone.
+        row = self.terminal(operation, seconds=self.run_budget(operation)) if seed else self.terminal(operation)
         create_ms = round((time.monotonic() - started) * 1000)
         completion = (row.get('result') or {}).get('completion_operation_id')
         completion_status = None

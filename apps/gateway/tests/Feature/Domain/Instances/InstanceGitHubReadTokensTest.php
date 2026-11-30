@@ -114,6 +114,17 @@ it('preserves anonymous public source access after positively checking visibilit
         ->and($this->sourceSocket->frames[0]['payload']['value'])->toBe('');
 });
 
+it('reads no GitHub API for the proof fixtures\' origin with its HTTPS port written out', function (): void {
+    // tools/swamp-proof-guest/clone_lifecycle.py anonymous_origin: nested fleets share one egress address and its unauthenticated limit.
+    $origin = 'https://github.com:443/laravel/react-starter-kit.git';
+    $tokens = app(InstanceGitHubReadTokens::class);
+
+    expect($tokens->credentialCopy($origin, 'fixture'))->toBe(['vault' => 'orbit-control-inputs', 'key' => 'fixture'])
+        ->and($this->sourceSocket->frames[0]['payload']['value'])->toBe('')
+        ->and($tokens->line(engineReadOperation($origin)))->toBe('');
+    Http::assertNothingSent();
+});
+
 it('copies only a repository-scoped Contents read credential when the App has access', function (): void {
     Http::fake([
         'api.github.com/repos/Platform11/servauto-app/installation' => Http::response(['id' => 7]),
