@@ -671,7 +671,7 @@ finish_forward() {
   sync -f "$journal"
   clear_switch
   [[ $service_failed == false ]] || fail 'Gateway selected; a background service needs a corrective deployment'
-  [[ $verified == true ]] || fail 'Gateway selected but its public check failed. Roll back to old, or fix the cause and run --recover; it keeps the earlier releases until then'
+  [[ $verified == true ]] || fail 'Gateway selected but its public check failed. Roll back to old if one is kept (a first engine takeover keeps none), or fix the cause and release a corrective descendant commit or run --recover; it keeps the earlier releases until then'
 }
 
 case "$action" in
