@@ -479,37 +479,53 @@ jobs:
             match(line, /^(export[ \t]+)?[A-Za-z_][A-Za-z0-9_.-]*[ \t]*=[ \t]*/) { value(substr(line, RLENGTH + 1)); next }
             { out(line); last = substr(line, length(line), 1); if (last == "\"" || last == quote) out(substr(line, 1, length(line) - 1)) }
           ' "$ORBIT_FILE" "$work/rendered" >"$work/all"
-          # A public mode word is no value when one exempting line carries it and no other line of either reference holds it, both
-          # read raw and split on LF only. An exempting line is, after one trailing CR and outer spaces and tabs are removed, exactly
-          # an optional "#" and spaces, an optional "export" and spaces, a key of the list, "=" with optional spaces around it, and one
-          # of that key's words, bare or in one pair of matching quotes; every line before it in its file holds an even number of
-          # double quotes and of single quotes, so no quoted value is open. Only these words leave the list the extraction above made.
+          sort -u "$work/all" >"$work/values"
+          # A public mode word leaves that list when one exempting line carries it and no other line of either reference holds it,
+          # both read raw and split on LF only. An exempting line is, after one trailing CR and outer spaces and tabs are removed,
+          # exactly an optional "#" and spaces, an optional "export" and spaces, a key of the list, "=" with optional spaces around it,
+          # and one of that key's words, bare or in one pair of matching quotes. The exemption only ever removes an exact public word
+          # of this fixed list, and only when no other raw line holds it, so the most it newly passes is one of these words. A value
+          # over several lines keeps every other fragment the extraction gives it; fragments under 8 bytes were never checked.
           # The keys and their framework's public words: APP_ENV (Orbit's render writes development; Laravel local, testing,
-          # production), NODE_ENV (Node), LOG_LEVEL (PSR-3), LOG_CHANNEL (Laravel's logging channels).
-          awk -v quote="'" '
-            function mode(name, list, all, count, i) { count = split(list, all, " "); for (i = 1; i <= count; i++) { public[name, all[i]] = 1; word[all[i]] = 1 } }
-            BEGIN {
-              mode("APP_ENV", "local development testing staging production")
-              mode("NODE_ENV", "development production test")
-              mode("LOG_LEVEL", "debug info notice warning error critical alert emergency")
-              mode("LOG_CHANNEL", "stack single daily slack syslog errorlog stderr papertrail null emergency")
-            }
-            FNR == 1 { double = 0; single = 0 }
-            {
-              line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line); carried = ""
-              if (double == 0 && single == 0 && match(line, /^(#[ \t]*)?(export[ \t]+)?[A-Z_]+[ \t]*=[ \t]*/)) {
-                name = substr(line, 1, RLENGTH); text = substr(line, RLENGTH + 1)
-                sub(/^#[ \t]*/, "", name); sub(/^export[ \t]+/, "", name); sub(/[ \t]*=[ \t]*$/, "", name)
-                if (text ~ /^"[^"]*"$/ || text ~ ("^" quote "[^" quote "]*" quote "$")) text = substr(text, 2, length(text) - 2)
-                if ((name, text) in public) carried = text
+          # production), NODE_ENV (Node), LOG_LEVEL (PSR-3), LOG_CHANNEL (Laravel's logging channels). The list above stays as it is
+          # unless this pass ends cleanly: a reference with a NUL byte, an error of a command, or a result that is not the list less
+          # exactly the exempt words it holds leaves it whole.
+          : >"$work/exempt"
+          if tr -d '\000' <"$ORBIT_FILE" | cmp -s - "$ORBIT_FILE" && tr -d '\000' <"$work/rendered" | cmp -s - "$work/rendered"; then
+            awk -v quote="'" '
+              function mode(name, list, all, count, i) { count = split(list, all, " "); for (i = 1; i <= count; i++) { public[name, all[i]] = 1; word[all[i]] = 1 } }
+              BEGIN {
+                mode("APP_ENV", "local development testing staging production")
+                mode("NODE_ENV", "development production test")
+                mode("LOG_LEVEL", "debug info notice warning error critical alert emergency")
+                mode("LOG_CHANNEL", "stack single daily slack syslog errorlog stderr papertrail null emergency")
               }
-              for (each in word) if (each != carried && index($0, each)) other[each] = 1
-              if (carried != "") exempting[carried] = 1
-              raw = $0; double = (double + gsub(/"/, "", raw)) % 2; raw = $0; single = (single + gsub(quote, "", raw)) % 2
-            }
-            END { for (each in exempting) if (!(each in other)) print each }
-          ' "$ORBIT_FILE" "$work/rendered" >"$work/exempt"
-          sort -u "$work/all" | { grep -v -x -F -f "$work/exempt" || [ $? -eq 1 ]; } >"$work/values"
+              {
+                line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line); carried = ""
+                if (match(line, /^(#[ \t]*)?(export[ \t]+)?[A-Z_]+[ \t]*=[ \t]*/)) {
+                  name = substr(line, 1, RLENGTH); text = substr(line, RLENGTH + 1)
+                  sub(/^#[ \t]*/, "", name); sub(/^export[ \t]+/, "", name); sub(/[ \t]*=[ \t]*$/, "", name)
+                  if (text ~ /^"[^"]*"$/ || text ~ ("^" quote "[^" quote "]*" quote "$")) text = substr(text, 2, length(text) - 2)
+                  if ((name, text) in public) carried = text
+                }
+                for (each in word) if (each != carried && index($0, each)) other[each] = 1
+                if (carried != "") exempting[carried] = 1
+              }
+              END { for (each in exempting) if (!(each in other)) print each }
+            ' "$ORBIT_FILE" "$work/rendered" >"$work/exempt" || : >"$work/exempt"
+          fi
+          if [ -s "$work/exempt" ]; then
+            kept=0; grep -a -v -x -F -f "$work/exempt" "$work/values" >"$work/kept" || kept=$?
+            # Every kept line is a line of the list and no exempt word; the list lost exactly the exempt words it held.
+            if [ "$kept" -le 1 ] && awk '
+              FILENAME == ARGV[1] { base[$0] = 1; lines++; next }
+              FILENAME == ARGV[2] { word[$0] = 1; next }
+              { if (!($0 in base) || ($0 in word)) wrong = 1; kept++ }
+              END { for (each in word) if (each in base) gone++; exit (wrong || lines - kept != gone) }
+            ' "$work/values" "$work/exempt" "$work/kept"; then
+              mv "$work/kept" "$work/values"
+            fi
+          fi
           : >"$work/checked"
           if [ -s "$work/values" ]; then
             timeout 60 git -C "$ORBIT_REPOSITORY" grep -a -h -o -F -f "$work/values" "$ORBIT_START" -- >"$work/public" || [ $? -eq 1 ]

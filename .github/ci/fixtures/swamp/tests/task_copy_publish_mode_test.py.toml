@@ -1,20 +1,24 @@
 file = "swamp/tests/task_copy_publish_mode_test.py"
 slices = false
-cost = 71
+cost = 91
 cases = [
   "test_a_public_mode_word_carried_only_by_exempting_lines_is_no_value",
   "test_a_public_mode_word_in_a_commit_message_or_author_passes_and_a_value_there_refuses",
   "test_a_fragment_of_a_longer_value_is_never_exempt",
+  "test_a_multi_line_value_keeps_its_longer_fragments_and_only_its_public_word_passes",
   "test_a_word_that_any_other_line_holds_is_still_a_value",
   "test_a_mode_key_holds_no_exempt_value_outside_its_public_words",
-  "test_the_whole_file_of_mode_keys_alone_is_still_refused"
+  "test_the_whole_file_of_mode_keys_alone_is_still_refused",
+  "test_a_nul_byte_ends_as_on_the_base",
+  "test_a_failed_sort_of_the_base_list_ends_as_on_the_base",
+  "test_a_failed_exemption_pass_leaves_the_base_list_whole"
 ]
 inputs = [
   "swamp/tests/task_copy_publish_test.py",
   "swamp/workflows/workflow-operation-task-publish.yaml"
 ]
 
-# ESTIMATE: local python3 -I, one case at a time (load 31-57): 2.70s, 1.78s, 5.54s, 14.55s, 4.30s, 0.47s, each x 2.1, rounded up, plus 1.
+# ESTIMATE: local python3 -I, one case at a time (load 31-57): 2.70s, 1.78s, 5.54s, 14.55s, 4.30s, 0.47s, each x 2.1, rounded up, plus 1. The four later cases: load 28-31, 1.30s, 1.09s, 0.58s, 3.36s, the same way.
 [case_costs]
 "test_a_public_mode_word_carried_only_by_exempting_lines_is_no_value" = 8
 "test_a_public_mode_word_in_a_commit_message_or_author_passes_and_a_value_there_refuses" = 5
@@ -22,3 +26,7 @@ inputs = [
 "test_a_word_that_any_other_line_holds_is_still_a_value" = 32
 "test_a_mode_key_holds_no_exempt_value_outside_its_public_words" = 11
 "test_the_whole_file_of_mode_keys_alone_is_still_refused" = 2
+"test_a_multi_line_value_keeps_its_longer_fragments_and_only_its_public_word_passes" = 4
+"test_a_nul_byte_ends_as_on_the_base" = 4
+"test_a_failed_sort_of_the_base_list_ends_as_on_the_base" = 3
+"test_a_failed_exemption_pass_leaves_the_base_list_whole" = 9

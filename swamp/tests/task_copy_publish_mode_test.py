@@ -5,7 +5,11 @@ The step's own script, through task_copy_publish_test.py's TaskPublishTest helpe
 each file stays within one unit's bound.
 """
 import importlib.util
+import os
+import shutil
 import unittest
+import uuid
+from unittest import mock
 from pathlib import Path
 
 # The runner starts this file as `python3 -I`, which keeps its folder off the import path: load the helpers by their path.
@@ -82,16 +86,28 @@ class PublicModeWordTest(unittest.TestCase):
                 self.refused(self.content_check(self.candidate(work), start, copy=self.ENV, rendered=self.RENDER), 'message or author of commit')
 
     def test_a_fragment_of_a_longer_value_is_never_exempt(self):
-        """Review finding 1: the word is part of a longer value, an escaped or a physical newline in it, or a line inside a quoted value."""
+        """Review finding 1: the word is part of a longer value, with an escaped or a physical newline in it."""
         self.refuses_everywhere({
             'double-quoted escaped newline': ('APP_ENV="development\\nproduction"\n', ''),
             'single-quoted escaped newline': ("APP_ENV='development\\nproduction'\n", ''),
             'unquoted escaped newline': ('APP_ENV=development\\nproduction\n', ''),
             'physical newline in a quoted value': ('APP_ENV="development\nproduction"\n', ''),
             'physical newline in a single-quoted value': ("APP_ENV='development\nproduction'\n", ''),
-            'an assignment line inside another quoted value': ('NOTE="first line\nAPP_ENV=development\nlast line"\n', ''),
-            'the same inside a single-quoted value': ("NOTE='first line\nAPP_ENV=development\nlast line'\n", ''),
         })
+
+    def test_a_multi_line_value_keeps_its_longer_fragments_and_only_its_public_word_passes(self):
+        """No dotenv parser: an assignment-shaped line of a public word inside a quoted value exempts that word alone. Every other
+        fragment of 8 bytes or more that the extraction gives the value stays checked."""
+        for copy in ['NOTE="first fragment line\nAPP_ENV=development\nok"\n',
+                     '# delimiter " here\nNOTE="first fragment line\nAPP_ENV=development\nok"\n']:
+            with self.subTest(copy=copy[:12]):
+                work, start = self.copy_repository()
+                self.commit(work, 'word', self.PROSE)
+                self.assertEqual(self.content_check(self.candidate(work), start, copy=copy).returncode, 0)
+                commit = self.commit(work, 'fragment', {'docs/fragment.md': 'the first fragment line\n'})
+                done = self.content_check(self.candidate(work), start, copy=copy)
+                self.refused(done, "file 'docs/fragment.md'", commit)
+                self.assertNotIn('first fragment', done.stderr)
 
     def test_a_word_that_any_other_line_holds_is_still_a_value(self):
         """Review finding 2 and the first rules: the render's APP_ENV=development with a copy line that holds the word otherwise."""
@@ -137,6 +153,76 @@ class PublicModeWordTest(unittest.TestCase):
         work, start = self.copy_repository()
         add = self.commit(work, 'backup', {'env.backup': 'APP_ENV=development\n'})
         self.refused(self.content_check(self.candidate(work), start, copy='APP_ENV=development\n'), "the whole .env is the file 'env.backup'", add)
+
+
+class FailClosedTest(unittest.TestCase):
+    """The new pass only ever subtracts verified exempt words: with no exempt word, a NUL byte, or an error of the base's own commands
+    the step ends as the base does, and an error of the new pass leaves the base's list whole."""
+
+    ENV = Helpers.ENV
+    git = Helpers.git
+    setUp = Helpers.setUp
+    cel = Helpers.cel
+    commit = Helpers.commit
+    candidate = Helpers.candidate
+    scanned = Helpers.scanned
+    content_check = Helpers.content_check
+    copy_repository = Helpers.copy_repository
+    refused = Helpers.refused
+
+    LABEL = 'LABEL=fixture-note\n'
+
+    def shim(self, tool, condition, action='exit 2'):
+        """A `tool` before the real one on PATH that, when its arguments match the `case` pattern, runs `action` instead."""
+        folder = self.root / ('shim-' + tool + '-' + uuid.uuid4().hex)
+        folder.mkdir()
+        real = shutil.which(tool)
+        (folder / tool).write_text('#!/bin/sh\nfor argument in "$@"; do case $argument in ' + condition + ') ' + action + ';; esac; done\nexec '
+                                   + real + ' "$@"\n')
+        (folder / tool).chmod(0o755)
+        return mock.patch.dict(os.environ, {'PATH': str(folder) + ':' + os.environ['PATH']})
+
+    def unchecked(self, done):
+        self.assertNotIn(done.returncode, [0, 3], done.stderr)
+        self.assertNotIn('tasks.publish_secret_content', done.stderr)
+
+    def test_a_nul_byte_ends_as_on_the_base(self):
+        """Review finding A, three placements. On the base each is unchecked: the NUL value breaks the start-tree read."""
+        cases = {'a value with a NUL beside another value': (self.LABEL + 'BINARY=abc\0binary\n', {'docs/note.md': 'fixture-note\n'}),
+                 'a NUL before a key': ('\0' + self.LABEL + 'APP_ENV=development\n', {'docs/note.md': 'fixture-note\n'}),
+                 'a NUL in the published file': (self.LABEL + 'BINARY=abc\0binary\n', {'docs/note.md': 'fixture-note\0more\n'})}
+        for name, (copy, files) in cases.items():
+            with self.subTest(name):
+                work, start = self.copy_repository()
+                self.commit(work, 'x', files)
+                self.unchecked(self.content_check(self.candidate(work), start, copy=copy))
+
+    def test_a_failed_sort_of_the_base_list_ends_as_on_the_base(self):
+        """Review finding B: the base's own sort fails, and the step fails unchecked, also with a value in the pull request body."""
+        work, start = self.copy_repository()
+        self.commit(work, 'x', {'app.txt': 'changed\n'})
+        repository = self.candidate(work)
+        for copy in [self.LABEL, self.LABEL + 'APP_ENV=development\n']:
+            with self.subTest(copy=copy), self.shim('sort', '*/content/all'):
+                self.unchecked(self.content_check(repository, start, copy=copy, pull_request={'title': 'Fix', 'body': 'see fixture-note'}))
+
+    def test_a_failed_exemption_pass_leaves_the_base_list_whole(self):
+        """The new awk pass, the subtraction, or a subtraction whose result does not verify: no word leaves the list."""
+        copy = self.LABEL + 'APP_ENV=development\n'
+        work, start = self.copy_repository()
+        self.commit(work, 'x', {'docs/guide.md': 'In development.\n'})
+        word = self.candidate(work)
+        self.assertEqual(self.content_check(word, start, copy=copy).returncode, 0)
+        work, start = self.copy_repository()
+        self.commit(work, 'x', {'docs/note.md': 'fixture-note\n'})
+        value = self.candidate(work)
+        for name, shim in {'awk pass fails': ('awk', '*mode*APP_ENV*'), 'subtraction fails': ('grep', '*/content/exempt'),
+                           'subtraction loses a value': ('grep', '*/content/exempt', 'exit 0'),
+                           'subtraction removes nothing': ('grep', '*/content/exempt', 'cat "$7"; exit 0')}.items():
+            with self.subTest(name), self.shim(*shim):
+                self.refused(self.content_check(value, start, copy=copy), "file 'docs/note.md'")
+                self.refused(self.content_check(word, start, copy=copy), "file 'docs/guide.md'")
+
 
 del Helpers
 
