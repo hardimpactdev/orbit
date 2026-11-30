@@ -128,7 +128,7 @@ cases = [
   "test_refuses_without_a_vault_copy_or_value_and_runs_nothing",
 ]
 file = "swamp/tests/instance_clone_test.py"
-cost = 150
+cost = 151
 inputs = [
   "bin/swamp-shape-gate",
   "swamp/ansible/ansible.cfg",
