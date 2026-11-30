@@ -5,6 +5,7 @@ cases = [
   "a task VM keeps its argv and runs them as the SSH user",
   "a copy runs no VM restore, no re-mint and no last restore, and starts every batch with the copy prefix",
   "a copy resets its fleet before every batch, the first included; a VM restores before every batch but the first and resets nothing",
+  "each batch's runner step takes what the batch's own deadline leaves it; an older head without budgets keeps 3600 s",
   "a copy run that an older Gateway admitted reads no key of the reset, and its later batches do not start",
   "in a copy the steps that run there lock on the copy; on a task VM they keep the Node's lock",
   "every batch of a copy resets the fleet, then runs its setup and cases as agent in the copy",

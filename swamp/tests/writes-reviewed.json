@@ -630,6 +630,7 @@
   },
   "proof-fleet-verify": {
    "Check the main verdicts": "read-only",
+   "budgets": "read-only",
    "Name replay cases": "read-only",
    "Read runner capabilities": "read-only",
    "Read the nested checkout": "read-only",
