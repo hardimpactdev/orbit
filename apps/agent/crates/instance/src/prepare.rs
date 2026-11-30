@@ -67,7 +67,8 @@ enum Item {
         #[serde(default)]
         key: Option<String>,
     },
-    /// A symbolic link, replaced when it exists. With an owner, missing folders above it are made for that user first.
+    /// A symbolic link, written only when it is missing or names another file: a link whose target resolves to the same path, in a
+    /// relative or an absolute form, stays. With an owner, missing folders above it are made for that user first.
     Link {
         path: String,
         target: String,
@@ -77,9 +78,6 @@ enum Item {
     /// The Orbit root from `source`, linked by its name and its OpenSSL hash in `hash_directory`, and appended to that
     /// folder's bundle once. A link to an older root under another hash goes.
     Trust { source: String, path: String, hash_directory: String, uid: u32, gid: u32, mode: String },
-    /// A folder made again with exactly these files, owned by root (files 0644, folders 0755), and an empty `.skills`
-    /// folder: the agent instructions a Project gives its clones. A file the Project removed is gone.
-    Folder { path: String, files: Vec<FolderFile> },
     /// An entry in a user's NSS store, when the user's home exists in the copy and the trust module's library is the
     /// version the entry needs.
     Nss {
@@ -94,18 +92,6 @@ enum Item {
         library: String,
         version: String,
     },
-}
-
-/// One file of a [`Item::Folder`], by its path inside the folder.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FolderFile {
-    path: String,
-    /// The file's content inline, inside a `files_blob`, or a blob of its own.
-    #[serde(default)]
-    content: Option<String>,
-    #[serde(default)]
-    blob: Option<crate::BlobRef>,
 }
 
 /// The user and group that own a link's missing folders.
@@ -129,7 +115,6 @@ struct Owner {
 ///
 /// `instance.prepare_input_invalid`, `instance.clone_trust_unavailable`, `instance.clone_trust_bundle_refused`,
 /// `instance.clone_browser_trust_refused`, `instance.clone_browser_trust_mismatch`, `instance.clone_files_refused`,
-/// `instance.agent_folder_refused`,
 /// `schedule.container_clone_cleanup_failed` or `instance.prepare_failed`.
 pub fn prepare(system: &impl System, input: &Value) -> Result<String, Failure> {
     let mut input: PrepareInput =
@@ -221,17 +206,14 @@ fn held(system: &impl System, manifest: &Value, item: &Item) -> bool {
         manifest.pointer(&format!("/files/{}", pointer(path)))
             == Some(&serde_json::json!({"sha256": crate::sha256(bytes), "uid": uid, "gid": gid, "mode": four(mode)}))
     };
-    let link = |path: &str, target: &str| manifest.pointer(&format!("/links/{}", pointer(path))).and_then(Value::as_str) == Some(target);
+    // The manifest records each link's resolved target (instance_seed_files.py `held_target`).
+    let link = |path: &str, target: &str| {
+        manifest.pointer(&format!("/links/{}", pointer(path))).and_then(Value::as_str).is_some_and(|held| resolved(path, held) == resolved(path, target))
+    };
     match item {
         Item::File { path, uid, gid, mode, content: Some(content), .. } => file(path, content.as_bytes(), *uid, *gid, mode),
         Item::File { path, uid, gid, mode, blob: Some(blob), .. } => system.blob(&blob.blob.sha256).is_ok_and(|bytes| file(path, &bytes, *uid, *gid, mode)),
         Item::Link { path, target, .. } => link(path, target),
-        Item::Folder { path, files } => {
-            let Some(held) = manifest.pointer(&format!("/folders/{}", pointer(path))) else { return false };
-            let wanted: Option<serde_json::Map<String, Value>> =
-                files.iter().map(|entry| entry.content.as_ref().map(|content| (entry.path.clone(), Value::String(crate::sha256(content.as_bytes()))))).collect();
-            held.get("skills") == Some(&Value::Bool(true)) && wanted.is_some_and(|wanted| held.get("files") == Some(&Value::Object(wanted)))
-        }
         Item::Trust { source, path, hash_directory, uid, gid, mode } => {
             let Ok(content) = system.read(source) else { return false };
             let Some(hash) = subject_hash(system, &content) else { return false };
@@ -281,15 +263,6 @@ fn check(input: &PrepareInput) -> Result<(), String> {
                     return Err(format!("{source} is not a trust source"));
                 }
                 (vec![path, hash_directory], vec![mode])
-            }
-            Item::Folder { path, files } => {
-                for file in files {
-                    let inside = &file.path;
-                    if inside.is_empty() || inside.starts_with('/') || inside.split('/').any(|part| part.is_empty() || part == "." || part == "..") || inside.bytes().any(|b| b.is_ascii_control()) {
-                        return Err(format!("{inside} is not a path inside {path}"));
-                    }
-                }
-                (vec![path], vec![])
             }
             Item::Nss { home, directories, path, mode, directory_mode, .. } => {
                 let mut paths = vec![home.as_str(), path.as_str()];
@@ -435,24 +408,10 @@ fn place(system: &impl System, files: &Files<'_, impl System>, item: &Item) -> R
                 Some(owner) => files.parents(path, owner.uid, owner.gid)?,
                 None => 0,
             };
-            files.incus.change(&["--project", files.project, "file", "create", "--type=symlink", "--force", &format!("{}{path}", files.name), target])?;
+            if !files.ensure_link(path, target, "instance.clone_files_refused")? {
+                return Ok(made);
+            }
             Ok(made + 1)
-        }
-        Item::Folder { path, files: entries } => {
-            if files.kind(path, "instance.agent_folder_refused")?.is_some_and(|kind| kind != "directory") {
-                return Err(Failure::new("instance.agent_folder_refused", path.clone()));
-            }
-            let _ = files.incus.change(&["--project", files.project, "file", "delete", "--force", &format!("{}{path}", files.name)]);
-            for entry in entries {
-                let content = match (&entry.content, &entry.blob) {
-                    (Some(text), _) => text.clone().into_bytes(),
-                    (None, Some(blob)) => system.blob(&blob.blob.sha256).map_err(|detail| Failure::new("instance.prepare_failed", detail))?,
-                    (None, None) => return Err(Failure::new("instance.prepare_input_invalid", format!("{} has no content", entry.path))),
-                };
-                files.push(&format!("{path}/{}", entry.path), 0, 0, "0644", &content, Folders::Root)?;
-            }
-            files.incus.change(&["--project", files.project, "file", "create", "--type=directory", "--uid", "0", "--gid", "0", "--mode", "0755", &format!("{}{path}/.skills", files.name)])?;
-            Ok(u32::try_from(entries.len()).unwrap_or(u32::MAX) + 1)
         }
         Item::Trust { source, path, hash_directory, uid, gid, mode } => trust(system, files, source, path, hash_directory, (*uid, *gid, mode)),
         Item::Nss { home, directories, path, entry, uid, gid, mode, directory_mode, library, version } => {
@@ -518,10 +477,12 @@ fn trust(system: &impl System, files: &Files<'_, impl System>, source: &str, pat
     files.push(path, uid, gid, mode, &content, Folders::Root)?;
     let stem = path.rsplit('/').next().unwrap_or_default().trim_end_matches(".crt");
     let named = format!("{folder}/{stem}.pem");
+    changes += 1;
     for (link, target) in [(named.clone(), path.to_owned()), (format!("{folder}/{hash}.0"), named)] {
-        files.incus.change(&["--project", files.project, "file", "create", "--type=symlink", "--force", &format!("{}{link}", files.name), &target])?;
+        if files.ensure_link(&link, &target, "instance.clone_trust_unavailable")? {
+            changes += 1;
+        }
     }
-    changes += 3;
     let bundle = format!("{folder}/ca-certificates.crt");
     let held = files.read(&bundle, "instance.clone_trust_bundle_refused")?.ok_or_else(|| Failure::new("instance.clone_trust_bundle_refused", bundle.clone()))?;
     let text = String::from_utf8_lossy(&held.content);
@@ -614,6 +575,20 @@ impl<S: System> Files<'_, S> {
         }
     }
 
+    /// Writes the link at `path` only when nothing is there or it names another file than `target`, compared by the resolved path so a
+    /// relative and an absolute form of the same file are equal. A failed inspection refuses with `refused`; it is never taken for a
+    /// missing link. Answers whether it wrote.
+    pub(crate) fn ensure_link(&self, path: &str, target: &str, refused: &'static str) -> Result<bool, Failure> {
+        if self.kind(path, refused)?.as_deref() == Some("symlink") {
+            let held = self.incus.curl(&[&self.url(path)]).map_err(|detail| Failure::new(refused, detail))?;
+            if resolved(path, held.trim_end_matches('\n')) == resolved(path, target) {
+                return Ok(false);
+            }
+        }
+        self.incus.change(&["--project", self.project, "file", "create", "--type=symlink", "--force", &format!("{}{path}", self.name), target])?;
+        Ok(true)
+    }
+
     /// A regular file of the copy, or None when it is missing. A link or any other type refuses.
     pub(crate) fn read(&self, path: &str, refused: &'static str) -> Result<Option<Held>, Failure> {
         let Some(kind) = self.kind(path, refused)? else { return Ok(None) };
@@ -679,4 +654,21 @@ impl<S: System> Files<'_, S> {
         }
         Ok(u32::try_from(missing.len()).unwrap_or(u32::MAX))
     }
+}
+
+/// A link target as the absolute path it names from the link's folder, without following any link: `.` and `..` are folded.
+fn resolved(path: &str, target: &str) -> String {
+    let base = if target.starts_with('/') { String::new() } else { path.rsplit_once('/').map(|(folder, _)| folder.to_owned()).unwrap_or_default() };
+    let joined = format!("{base}/{target}");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
 }

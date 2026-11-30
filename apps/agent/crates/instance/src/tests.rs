@@ -237,6 +237,8 @@ fn a_stopped_copy_loses_the_seeds_units_and_gets_its_machine_id_and_files() {
         ("path=/etc/systemd/system", Ok(json!(["orbit-process-3.service", "orbit-process-7.service", "orbit-schedule-1.timer", "t3.service"]))),
         ("path=/etc/orbit/processes", Ok(json!(["3", "7"]))),
         ("query /1.0/instances/instance-12/files", MISSING),
+        // The link is missing in the copy: it is written.
+        ("%{http_code}", Ok(json!("404 "))),
     ]);
     let files = json!([
         {"file": {"path": "/etc/orbit/instance", "uid": 0, "gid": 0, "mode": "0644", "content": "ID=12\n"}},
@@ -269,8 +271,8 @@ fn a_seed_with_its_manifest_skips_what_it_holds_and_names_the_units_to_remove() 
     let manifest = json!({
         "files": {"/usr/local/libexec/orbit-app-user": {"sha256": "c0b4aab4ac1e1efac0b0f2ee6e0b7ce8e1b5b1f0d36e1ad5c75f6c1fe9b3b4cd", "uid": 0, "gid": 0, "mode": "0755"},
             "/etc/gitconfig": {"sha256": sha256_hex("[safe]\n"), "uid": 0, "gid": 0, "mode": "0644"}},
-        "links": {"/home/agent/.claude/CLAUDE.md": "/home/agent/.config/orbit/agent/AGENTS.md"},
-        "folders": {"/home/agent/.config/orbit/agent": {"files": {"AGENTS.md": sha256_hex("# Note\n")}, "skills": true}},
+        // A relative target that names the same file is held.
+        "links": {"/home/agent/.claude/CLAUDE.md": "../.config/orbit/agent/AGENTS.md"},
         // A seed taken before the tunnel's boot unit stayed names it: it stays all the same.
         "units": ["/etc/systemd/system/multi-user.target.wants/orbit-inner-fleet-tunnel.service",
             "/etc/systemd/system/multi-user.target.wants/orbit-process-3.service", "/etc/systemd/system/orbit-process-3.service",
@@ -285,7 +287,6 @@ fn a_seed_with_its_manifest_skips_what_it_holds_and_names_the_units_to_remove() 
     let files = json!([
         {"file": {"path": "/etc/gitconfig", "uid": 0, "gid": 0, "mode": "0644", "content": "[safe]\n"}},
         {"file": {"path": "/usr/local/libexec/orbit-app-user", "uid": 0, "gid": 0, "mode": "0755", "content": "#!/bin/sh\n"}},
-        {"folder": {"path": "/home/agent/.config/orbit/agent", "files": [{"path": "AGENTS.md", "content": "# Note\n"}]}},
         {"link": {"path": "/home/agent/.claude/CLAUDE.md", "target": "/home/agent/.config/orbit/agent/AGENTS.md"}},
     ]);
     let mut input = prepare_input(&files);
@@ -454,20 +455,29 @@ fn checkout_refuses_an_env_outside_the_workspace_and_a_commit_that_is_no_commit(
 }
 
 #[test]
-fn an_agent_folder_is_made_again_with_exactly_its_files_and_refuses_a_path_outside_it() {
-    let fake = Fake::new(&[("query /1.0/instances/instance-12?", Ok(stopped())), ("query /1.0/instances/instance-12/files", MISSING), ("%{http_code}", Ok(json!("200 directory")))]);
-    let folder = json!([{"folder": {"path": "/home/agent/.config/orbit/agent", "files": [{"path": "AGENTS.md", "blob": {"blob": {"sha256": "rules"}}}, {"path": ".skills/x/SKILL.md", "blob": {"blob": {"sha256": "skill"}}}]}}]);
+fn an_order_with_an_agent_folder_is_refused_before_it_writes_anything() {
+    // A clone inherits the agent folder from its seed: an order issued before that rule cannot write instructions.
+    let fake = Fake::new(&[("query /1.0/instances/instance-12?", Ok(stopped()))]);
+    let folder = json!([{"folder": {"path": "/home/agent/.config/orbit/agent", "files": [{"path": "AGENTS.md", "content": "old"}]}}]);
 
-    prepare(&fake, &prepare_input(&folder)).expect("prepare");
+    assert_eq!(prepare(&fake, &prepare_input(&folder)).map_err(|failure| failure.code), Err("instance.prepare_input_invalid"));
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
 
-    let calls = fake.calls();
-    let delete = calls.iter().position(|call| call.ends_with("file delete --force instance-12/home/agent/.config/orbit/agent")).expect("folder goes first");
-    let pushed = calls.iter().position(|call| call.ends_with("--uid 0 --gid 0 --mode 0644 - instance-12/home/agent/.config/orbit/agent/AGENTS.md")).expect("file");
-    assert!(delete < pushed);
-    assert!(calls.iter().any(|call| call.ends_with("--mode 0755 instance-12/home/agent/.config/orbit/agent/.skills")));
-
-    let outside = json!([{"folder": {"path": "/home/agent/.config/orbit/agent", "files": [{"path": "../../.ssh/authorized_keys", "blob": {"blob": {"sha256": "k"}}}]}}]);
-    assert_eq!(prepare(&Fake::new(&[]), &prepare_input(&outside)).map_err(|failure| failure.code), Err("instance.prepare_input_invalid"));
+#[test]
+fn a_link_naming_the_same_file_stays_a_different_one_is_written_and_a_failed_inspection_fails() {
+    let link = json!([{"link": {"path": "/etc/systemd/system/sockets.target.wants/orbit-mail-1025.socket", "target": "/etc/systemd/system/orbit-mail-1025.socket"}}]);
+    let written = |fake: &Fake| fake.calls().iter().any(|call| call.contains("--type=symlink"));
+    for (held, write) in [("../orbit-mail-1025.socket", false), ("/etc/systemd/system/orbit-mail-1025.socket", false), ("/lib/systemd/system/other.socket", true)] {
+        let fake = Fake::new(&[("query /1.0/instances/instance-12?", Ok(stopped())), ("query /1.0/instances/instance-12/files", MISSING),
+            ("%{http_code}", Ok(json!("200 symlink"))), ("http://incus/1.0/instances/instance-12/files", Ok(json!(held)))]);
+        prepare(&fake, &prepare_input(&link)).expect("prepare");
+        assert_eq!(written(&fake), write, "{held}");
+    }
+    let fake = Fake::new(&[("query /1.0/instances/instance-12?", Ok(stopped())), ("query /1.0/instances/instance-12/files", MISSING),
+        ("%{http_code}", Ok(json!("500 ")))]);
+    assert_eq!(prepare(&fake, &prepare_input(&link)).map_err(|failure| failure.code), Err("instance.clone_files_refused"));
+    assert!(!written(&fake));
 }
 
 fn start_input(app_account: &str) -> Value {
