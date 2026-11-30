@@ -44,19 +44,28 @@ struct State {
     if_match: Vec<Option<String>>,
     /// A start drops the instance's own configuration keys, so only the final read-back can see it.
     start_drops_config: bool,
+    /// Storage pool names to their metadata.
+    pools: BTreeMap<String, Value>,
+    /// An instance name and the number of its reads still answered: the read after them finds it gone.
+    vanish: Option<(String, usize)>,
+    /// A method and path prefix whose requests wait for each other: each answers once the barrier's parties all arrived.
+    barrier: Option<(String, Arc<std::sync::Barrier>)>,
+    /// Instance names to the number of `PATCH`es applied to them: an instance's `ETag` is `"t<1 + that number>"`. `None`
+    /// when no answer carries an `ETag`.
+    versions: Option<BTreeMap<String, u32>>,
 }
 
 /// What a background operation does to the fake when it finishes.
 type Pending = Box<dyn FnOnce(&mut State) + Send>;
 
-struct Fake {
+pub(super) struct Fake {
     _dir: tempfile::TempDir,
-    socket: String,
+    pub(super) socket: String,
     state: Arc<Mutex<State>>,
 }
 
 impl Fake {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().expect("a scratch folder");
         let socket = dir.path().join("unix.socket");
         let listener = UnixListener::bind(&socket).expect("the fake socket");
@@ -79,12 +88,17 @@ impl Fake {
             patch_ignored: false,
             if_match: Vec::new(),
             start_drops_config: false,
+            pools: BTreeMap::new(),
+            vanish: None,
+            barrier: None,
+            versions: Some(BTreeMap::new()),
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
-                serve(stream, &shared);
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || serve(stream, &shared));
             }
         });
         Self {
@@ -94,14 +108,14 @@ impl Fake {
         }
     }
 
-    fn with(&self, project: &str, name: &str, status: &str, source: Option<&str>) {
+    pub(super) fn with(&self, project: &str, name: &str, status: &str, source: Option<&str>) {
         self.state.lock().expect("state").instances.insert(
             (project.to_owned(), name.to_owned()),
             (status.to_owned(), source.map(str::to_owned)),
         );
     }
 
-    fn status(&self, project: &str, name: &str) -> Option<String> {
+    pub(super) fn status(&self, project: &str, name: &str) -> Option<String> {
         self.state
             .lock()
             .expect("state")
@@ -110,7 +124,7 @@ impl Fake {
             .map(|found| found.0.clone())
     }
 
-    fn changing(&self) -> Vec<String> {
+    pub(super) fn changing(&self) -> Vec<String> {
         self.state
             .lock()
             .expect("state")
@@ -121,7 +135,47 @@ impl Fake {
             .collect()
     }
 
-    fn order(&self, extra: &Value) -> Value {
+    /// Every request the fake answered, as `<method> <target> <body>`.
+    pub(super) fn requests(&self) -> Vec<String> {
+        self.state.lock().expect("state").requests.clone()
+    }
+
+    /// Sets an instance's own config keys, such as a recorded id map.
+    pub(super) fn config(&self, name: &str, config: &Value) {
+        self.state.lock().expect("state").config.insert(name.to_owned(), strings(config));
+    }
+
+    /// Removes the instance once `reads` of its reads have been answered.
+    pub(super) fn vanish(&self, name: &str, reads: usize) {
+        self.state.lock().expect("state").vanish = Some((name.to_owned(), reads));
+    }
+
+    /// An instance's own config keys.
+    pub(super) fn config_of(&self, name: &str) -> Value {
+        json!(self.state.lock().expect("state").config.get(name).cloned().unwrap_or_default())
+    }
+
+    /// Sets an instance's expanded devices.
+    pub(super) fn devices(&self, name: &str, devices: &Value) {
+        self.state.lock().expect("state").devices.insert(name.to_owned(), devices.clone());
+    }
+
+    /// Holds each request that starts with `prefix` until `parties` of them arrived.
+    pub(super) fn barrier(&self, prefix: &str, parties: usize) {
+        self.state.lock().expect("state").barrier = Some((prefix.to_owned(), Arc::new(std::sync::Barrier::new(parties))));
+    }
+
+    /// Drops the `ETag` from every answer.
+    pub(super) fn no_etags(&self) {
+        self.state.lock().expect("state").versions = None;
+    }
+
+    /// Adds a storage pool.
+    pub(super) fn pool(&self, name: &str, metadata: &Value) {
+        self.state.lock().expect("state").pools.insert(name.to_owned(), metadata.clone());
+    }
+
+    pub(super) fn order(&self, extra: &Value) -> Value {
         let mut order = json!({"socket": self.socket, "project": "throwaway", "name": "copy-1", "timeout_seconds": 5});
         for (key, value) in extra.as_object().expect("an object") {
             order[key] = value.clone();
@@ -130,7 +184,7 @@ impl Fake {
     }
 }
 
-fn copy_order(fake: &Fake, state: &str) -> Value {
+pub(super) fn copy_order(fake: &Fake, state: &str) -> Value {
     fake.order(&json!({"state": state, "source": {"project": "seeds", "instance": "seed", "snapshot": "base"}, "profiles": ["default"]}))
 }
 
@@ -171,15 +225,30 @@ fn serve(mut stream: UnixStream, state: &Mutex<State>) {
     } else {
         serde_json::from_str(&body).expect("a JSON body")
     };
+    let if_match = head.lines().find_map(|line| line.strip_prefix("If-Match: ")).map(str::to_owned);
     if method == "PATCH" {
-        let if_match = head.lines().find_map(|line| line.strip_prefix("If-Match: ")).map(str::to_owned);
-        state.lock().expect("state").if_match.push(if_match);
+        state.lock().expect("state").if_match.push(if_match.clone());
     }
-    let (code, envelope) = answer(&mut state.lock().expect("state"), method, target, &body);
+    let waits = state.lock().expect("state").barrier.as_ref().filter(|(prefix, _)| format!("{method} {target}").starts_with(prefix.as_str())).map(|(_, barrier)| Arc::clone(barrier));
+    if let Some(barrier) = waits {
+        barrier.wait();
+    }
+    let (code, envelope) = answer(&mut state.lock().expect("state"), method, target, &body, if_match.as_deref());
+    // An instance's answer carries its own `ETag`, which each applied `PATCH` changes; any other answer `"t1"`.
+    let etag = {
+        let state = state.lock().expect("state");
+        let path = target.split_once('?').map_or(target, |(path, _)| path);
+        let instance = path.strip_prefix("/1.0/instances/").filter(|name| !name.contains('/'));
+        if state.versions.is_some() {
+            format!("ETag: {}\r\n", instance.map_or_else(|| "\"t1\"".to_owned(), |name| etag(&state, name)))
+        } else {
+            String::new()
+        }
+    };
     let slow = state.lock().expect("state").slow.as_ref().is_some_and(|slow| format!("{method} {target}").starts_with(slow.as_str()));
     let text = envelope.to_string();
     let reply = format!(
-        "HTTP/1.0 {code} X\r\nContent-Type: application/json\r\nETag: \"t1\"\r\nContent-Length: {}\r\n\r\n{text}",
+        "HTTP/1.0 {code} X\r\nContent-Type: application/json\r\n{etag}Content-Length: {}\r\n\r\n{text}",
         text.len()
     );
     if slow {
@@ -209,10 +278,40 @@ fn error(code: u16, message: &str) -> (u16, Value) {
     )
 }
 
-/// Merges the given keys into the instance's own, as Incus's `PATCH` does, unless the fake ignores it.
-fn patch(state: &mut State, name: &str, body: &Value) -> (u16, Value) {
+/// The `ETag` of an instance: `"t1"` until a `PATCH` is applied to it.
+fn etag(state: &State, name: &str) -> String {
+    format!("\"t{}\"", 1 + state.versions.as_ref().and_then(|versions| versions.get(name)).copied().unwrap_or(0))
+}
+
+/// A refused request, or a read that finds a vanishing instance gone.
+fn before(state: &mut State, method: &str, target: &str) -> Option<(u16, Value)> {
+    if state.refuse.as_ref().is_some_and(|refused| format!("{method} {target}").starts_with(refused.as_str())) {
+        return Some(error(500, "refused"));
+    }
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    let name = path.strip_prefix("/1.0/instances/").filter(|name| !name.contains('/'))?.to_owned();
+    if let Some((vanishing, reads)) = state.vanish.as_mut().filter(|(vanishing, _)| *vanishing == name && method == "GET") {
+        if *reads == 0 {
+            let gone = vanishing.clone();
+            state.instances.retain(|(_, instance), _| *instance != gone);
+            return Some(error(404, "Instance not found"));
+        }
+        *reads -= 1;
+    }
+    None
+}
+
+/// Merges the given keys into the instance's own, as Incus's `PATCH` does, unless the fake ignores it. An `If-Match` that is
+/// not the instance's `ETag` fails with 412 and changes nothing.
+fn patch(state: &mut State, name: &str, body: &Value, if_match: Option<&str>) -> (u16, Value) {
+    if if_match.is_some_and(|tag| tag != etag(state, name)) {
+        return error(412, "Precondition Failed");
+    }
     if !state.patch_ignored {
         state.config.entry(name.to_owned()).or_default().extend(strings(&body["config"]));
+        if let Some(versions) = state.versions.as_mut() {
+            *versions.entry(name.to_owned()).or_default() += 1;
+        }
     }
     sync(&json!({}))
 }
@@ -228,14 +327,10 @@ fn strings(config: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, Value) {
+fn answer(state: &mut State, method: &str, target: &str, body: &Value, if_match: Option<&str>) -> (u16, Value) {
     state.requests.push(format!("{method} {target} {body}"));
-    if state
-        .refuse
-        .as_ref()
-        .is_some_and(|refused| format!("{method} {target}").starts_with(refused.as_str()))
-    {
-        return error(500, "refused");
+    if let Some(reply) = before(state, method, target) {
+        return reply;
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let project = query
@@ -280,10 +375,11 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, 
             }
             None => error(404, "Instance not found"),
         },
+        ("GET", ["storage-pools", name]) => state.pools.get(*name).map_or_else(|| error(404, "Storage pool not found"), sync),
         ("POST", ["instances"]) => {
             let name = body["name"].as_str().expect("a name").to_owned();
             let source = body["config"][SOURCE_KEY].as_str().map(str::to_owned);
-            state.config.insert(name.clone(), strings(&body["config"]));
+            state.config.entry(name.clone()).or_default().extend(strings(&body["config"]));
             state.pending = Some(Box::new(move |state: &mut State| {
                 state
                     .instances
@@ -308,7 +404,7 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, 
             }));
             accepted
         }
-        ("PATCH", ["instances", name]) => patch(state, name, body),
+        ("PATCH", ["instances", name]) => patch(state, name, body, if_match),
         ("DELETE", ["instances", name]) => {
             let key = (project, (*name).to_owned());
             if state.gone_on_delete {

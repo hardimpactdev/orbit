@@ -151,7 +151,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`); through a socket inside a root (feature `incus.socket_root`); with `config` (feature `incus.instance.ensure_config`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
 | `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
@@ -175,7 +175,7 @@ Three notes apply to every row.
 | Note | Rule |
 | --- | --- |
 | Where it acts | The input names the machine and the user: the Node, or one Incus instance on it. An Incus primitive can also address the Incus server inside an instance. |
-| Starting and removing an instance | The id-map shift belongs to `incus.instance.ensure` and joins it in the `instance.clone` rewrite group, before any flow uses it. The ZFS dataset repair of a refused delete has [no primitive](#no-zfs-dataset-repair). |
+| Starting and removing an instance | The id-map shift belongs to `incus.instance.ensure`: its `unshift` option ([The id-map shift](#the-id-map-shift)). The ZFS dataset repair of a refused delete has [no primitive](#no-zfs-dataset-repair). |
 | Programs with their own interface | ufw, Incus, Docker, Git and the Conn Server are programs on the host, so each has typed primitives. A record that only the Gateway holds has none. |
 
 A rewrite may refine a planned primitive's input. It may not weaken the five conditions.
@@ -1250,7 +1250,7 @@ The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` and `config`, `force`, `socket` and `socket_root` | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
+| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` and `config`, `force`, `socket`, `socket_root`, and `unshift` (`project`, `instance`) | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
 | `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket`, `socket_root`, `expanded`, `devices` and `ready` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` its type, `ephemeral` and disks; with `devices` its expanded configuration and devices; with `ready` it first waits for Incus. Reads only. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
@@ -1297,7 +1297,7 @@ A repeat changes nothing and answers 0. `absent` succeeds only when the final re
 
 The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it, so an answer that arrives in slow fragments still fails at the deadline. Each background operation is awaited with `GET /1.0/operations/<uuid>/wait?timeout=<seconds left>`. An operation still running at the deadline fails `incus.operation_timeout` and is left to Incus. A failed or cancelled operation fails `incus.operation_failed`. An Incus error, an unreachable socket or an answer that is not an Incus envelope fails `incus.api_failed`. A final read that is not the ordered state fails `incus.readback_mismatch`.
 
-It does not hold the id-map shift of the root filesystem yet. That joins it in the `instance.clone` rewrite group, before any flow uses it ([the catalogue's notes](#the-catalogue)). It holds no ZFS dataset repair: see [No ZFS dataset repair](#no-zfs-dataset-repair).
+It holds the id-map shift of a copy's root behind its own option: see [The id-map shift](#the-id-map-shift). It holds no ZFS dataset repair: see [No ZFS dataset repair](#no-zfs-dataset-repair).
 
 #### Instance configuration
 
@@ -1337,6 +1337,51 @@ It meets the [five conditions](#what-a-primitive-may-be). It acts on one Incus i
 An executor reports it in its actions from agent 0.39.0, so the Gateway admits a flow that uses it only on Nodes that report it.
 
 An executor whose `incus.instance.ensure` stops a frozen instance reports the feature `incus.instance.stop_frozen`. An earlier one refuses that order with `incus.instance_state_unsupported` and changes nothing. So the Gateway sends a forced stop that may find the instance frozen, such as the stop of a sleeping Instance in `instance.destroy`, only to a Node that reports it. The feature has no version gate.
+
+#### The id-map shift
+
+`incus.instance.ensure` takes `unshift: {project, instance}` (feature `incus.instance.unshift`), only with `running`. It names the source whose recorded id map applies, the instance the copy's snapshot belongs to. The order sends no path.
+
+- With `source`, `unshift` must name the same project and instance.
+- `null`, another state, a name Incus would not admit, or an unknown field fails `incus.input_invalid` before any request.
+- With `socket`, `null` included, or `socket_root` it fails `incus.idmap_unshift_unsupported` before any request.
+
+On a Node without idmapped mounts, Incus shifts a container's files on disk to its map at its first start and records that map in `volatile.last_state.idmap`. A copy holds those shifted files, but Incus drops the copy's record, so the copy's first start would shift them again from the wrong base. So when the order starts a `Stopped` copy, the primitive first gives the files back their namespace ids. It reads the copy and keeps the read's `ETag`:
+
+1. A copy that records a map already ran: nothing to do.
+2. Its `user.source_snapshot`, which the ensure's copy writes, must name the `unshift` project and instance, else `incus.source_conflict`.
+3. Its `user.idmap_unshift_started` must not hold its own `volatile.uuid`, else `incus.idmap_unshift_failed`. A copy takes the key over from its source with another uuid, which does not count.
+
+It reads the source, `GET /1.0/instances/<instance>?project=<project>`. A source that records no map, such as one on idmapped mounts, has unshifted files: nothing to do.
+
+It finds the root from Incus's own layout, as `instance.start` does:
+
+- The pool is the one of the copy's single expanded disk mounted at `/`, whatever its name. It reads `GET /1.0/storage-pools/<pool>`.
+- Only btrfs keeps the source's files as they are in the copy. Another driver fails `incus.idmap_unshift_unsupported`.
+- The root is `<config.source>/containers/<project>_<name>/rootfs`, or `<name>` alone in the `default` project. These are Incus's layout, not Orbit's.
+- It opens the root with `openat2` and `RESOLVE_NO_SYMLINKS`, so a link on any part of the path refuses.
+
+A missing copy, source, root disk or pool, a pool without a plain absolute source, a map that does not parse, a root that does not open, or a copy read without an `ETag` fails `incus.idmap_unshift_failed`. A kernel without `openat2` fails `incus.idmap_unshift_unsupported`. Every refusal so far comes before any change and leaves the instance as it is.
+
+Then it claims the copy: it writes `user.idmap_unshift_started: <volatile.uuid>` with a `PATCH` under `If-Match` and the `ETag` of the read that found no marker and no map. When another walk claimed the copy since, Incus answers 412, and the order fails `incus.idmap_unshift_failed` with no change. Of two overlapping orders, exactly one walks. Then it walks the root. An id outside the map's ranges stays. For each inode it shifts back:
+
+- the owner and the group, to their namespace ids, then restores the mode that the `chown` clears;
+- the root id of a version 3 file capability;
+- the named users and groups of the POSIX ACLs.
+
+The walk opens each entry relative to its folder's descriptor with `openat2`, `O_PATH`, `O_NOFOLLOW` and `RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH`, and changes it through that descriptor. A link is changed itself and never followed, so the walk never leaves the root. An entry that is a mount point, a bind mount of a folder or a single file from the same file system included, fails the walk with `incus.idmap_unshift_failed` before that entry changes; a mount is never skipped. An inode with several links is shifted once.
+
+The walk checks the order's deadline before each entry, also in the middle of a folder, and fails `incus.operation_timeout` at it. Any other walk failure fails `incus.idmap_unshift_failed`. A walk that stopped is never resumed: the marker stays and the copy records no map, so the next order refuses with `incus.idmap_unshift_failed`. The primitive never deletes anything. The flow deletes such a copy with `incus.instance.ensure` `absent` and `force`, and copies again. It maps both codes to `instance.clone_idmap_unshift_failed` and `instance.clone_idmap_unshift_unsupported`, the codes of `instance.start`.
+
+A completed walk is followed by the start, at which Incus records the copy's map, so a repeat changes nothing. The marker and the walk count as one change.
+
+With `config` too, the config converges first, under the `ETag` of the ensure's first read; the unshift then reads the copy again and claims it under that read's `ETag`, and the start comes last.
+
+Its limit: the walk acts in the executor's own mount namespace, on the ids the Node's own Incus sees, so `unshift` always reaches that Incus at its default socket and takes no `socket` or `socket_root`. `instance.start` on main shifts only through the Node's own Incus, so this is its limit too.
+
+A version 3 file capability goes back to the namespace root, which the nested Node reads as a version 2 capability, as the seed's own guest reads it. On 30 November 2026, Incus 7.0.2's first-start shift on a nested Node dropped it (`gst-ptp-helper` in the nested fleet's seed); owners, modes, set-id bits and ACLs came through. `instance.start` on main runs the same per-file rewrite and loses it the same way, so this is a parity limit.
+
+Without `unshift`, every request, body and answer is byte-identical to an executor without the feature. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports `incus.instance.unshift`. The feature has no version gate.
 
 #### incus.instance.read
 
@@ -1552,6 +1597,7 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 | `incus.volume.absent_snapshots` | `incus.volume.ensure` | `with_snapshots` on `absent` |
 | `incus.instance.read_ready` | `incus.instance.read` | `ready: true` |
 | `incus.socket_root` | `incus.instance.read` and `incus.instance.ensure` | `socket_root` |
+| `incus.instance.unshift` | `incus.instance.ensure` | `unshift` |
 | `incus.instance.ensure_config` | `incus.instance.ensure` | `config` with `source` |
 | `incus.instance.read_devices` | `incus.instance.read` | `devices: true` |
 | `incus.volume.ensure_take` | `incus.volume.ensure` | `take_from` on `present` |
