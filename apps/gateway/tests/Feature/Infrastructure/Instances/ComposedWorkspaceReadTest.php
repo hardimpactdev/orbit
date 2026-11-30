@@ -197,6 +197,11 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             return ['actions' => $this->actions, 'features' => $this->features];
         }
 
+        public function features(int $node, float $deadline): ?array
+        {
+            return $this->features;
+        }
+
         public function content(int $node, string $content, float $deadline): ?array
         {
             $this->blobs[hash('sha256', $content)] = $content;
@@ -223,6 +228,7 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
 
                     return $line;
                 }, $orders);
+
                 return $lines;
             } finally {
                 $this->joint = false;
