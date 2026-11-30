@@ -53,6 +53,11 @@ STEPS = {
     'clone_compare': (('expect',), {'engine', 'swamp'}, set()),
     'clone_work': (('act',), {'name', 'quiet'}, set()),
     'clone_work_compose': (('act',), {'name', 'sibling'}, set()),
+    'clone_shape': (('act',), {'name', 'shape'}, set()),
+    'clone_database': (('act',), {'name'}, set()),
+    'clone_work_shapes': (('act',), {'names'}, set()),
+    'clone_conn_destroy': (('act',), {'name', 'sibling'}, {'reader'}),
+    'clone_hooks_unrun': (('act', 'expect'), {'name'}, set()),
     # instance.fleet on a clone of a nested-fleet default; not built yet: its fixture needs such a default in the proof fleet.
     'clone_fleet': (('act',), {'name', 'sibling', 'answer'}, {'stopped', 'tunnel', 'started'}),
     'clone_cleanup': (('expect',), set(), set()),
@@ -499,10 +504,24 @@ def place(cases, target, spread):
                 case.negative = dict(case.negative, do=exchange(case.negative['do'], target, case.node))
 
 
+# A batch's own deadline, counted from its start (swamp/proof/batches.yaml): the fleet reset and the setup may take up to
+# BATCH_START_SECONDS of it, and the runner step gets the rest.
+BATCH_START_SECONDS = 600 + 480
+DEFAULT_BATCH_BUDGET = BATCH_START_SECONDS + 3600
+
+
+def batch_budget(definition):
+    return (definition or {}).get('budget_seconds', DEFAULT_BATCH_BUDGET)
+
+
 def load(cases_file, batches_file):
     batches = read_yaml(batches_file).get('batches')
     if not isinstance(batches, dict) or not batches:
         raise SpecError(f'{batches_file}: no batches')
+    for name, definition in batches.items():
+        budget = batch_budget(definition)
+        if type(budget) is not int or budget <= BATCH_START_SECONDS:
+            raise SpecError(f'{batches_file}: batch {name}: budget_seconds must be a whole number above {BATCH_START_SECONDS}')
     data = read_yaml(cases_file)
     unknown = set(data) - FILE_KEYS
     if unknown:
@@ -544,7 +563,8 @@ def load(cases_file, batches_file):
 
 def plan(spec):
     """The batches that hold cases, in the order of the batch file, with their cases in file order."""
-    return [{'batch': name, 'summary': definition.get('summary', ''), 'cases': [case.id for case in spec.cases if case.batch == name]}
+    return [{'batch': name, 'summary': definition.get('summary', ''), 'budget_seconds': batch_budget(definition),
+             'cases': [case.id for case in spec.cases if case.batch == name]}
             for name, definition in spec.batches.items() if any(case.batch == name for case in spec.cases)]
 
 
