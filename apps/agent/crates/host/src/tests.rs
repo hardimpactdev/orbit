@@ -633,7 +633,7 @@ fn probe_waits_for_the_expectation_within_its_budget() {
     fake.answers.borrow_mut().push(("/usr/bin/curl", "{\"a.test\"}".to_owned()));
     let input = json!({"url": "http://127.0.0.1:2019/config/", "budget_ms": 600, "lacks": ["\"a.test\""]});
     assert_eq!(probe(&fake, &input).expect_err("still served").code, "http.probe_unmet");
-    assert_eq!(probe(&fake, &json!({"url": "http://127.0.0.1:2019/config/", "budget_ms": 600, "contains": ["a.test"]})), Ok(0));
+    assert_eq!(probe(&fake, &json!({"url": "http://127.0.0.1:2019/config/", "budget_ms": 600, "contains": ["a.test"]})), Ok(Probed { body: None }));
     assert_eq!(probe(&fake, &json!({"url": "file:///etc/shadow", "budget_ms": 1000})).expect_err("scheme").code, "host.input_invalid");
 }
 
@@ -754,7 +754,7 @@ fn dotenv_ensure_refuses_a_key_named_twice() {
 fn probe_passes_the_url_literally_and_refuses_an_answer_after_its_budget() {
     let fake = Fake::new();
     fake.answers.borrow_mut().push(("/usr/bin/curl", "ok".to_owned()));
-    assert_eq!(probe(&fake, &json!({"url": "http://127.0.0.1/{a,b}", "budget_ms": 600, "contains": ["ok"]})), Ok(0));
+    assert_eq!(probe(&fake, &json!({"url": "http://127.0.0.1/{a,b}", "budget_ms": 600, "contains": ["ok"]})), Ok(Probed { body: None }));
     assert!(fake.ran.borrow().iter().all(|argv| argv.contains(&"--globoff".to_owned())));
     let late = Late { fake, reads: RefCell::new(0) };
     assert_eq!(probe(&late, &json!({"url": "http://127.0.0.1/", "budget_ms": 600, "contains": ["ok"]})).expect_err("late").code, "http.probe_unmet");

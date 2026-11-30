@@ -92,7 +92,7 @@ impl Run for Families {
             Action::GitRefEnsure => git(order, orbit_executor_git::ref_ensure),
             Action::GitWorktreeRead => git(order, orbit_executor_git::worktree_read),
             Action::HostnameEnsure => host(order, orbit_executor_host::hostname_ensure, applied),
-            Action::HttpProbe => host(order, orbit_executor_host::probe, applied),
+            Action::HttpProbe => host(order, orbit_executor_host::probe, probed),
             Action::IncusAclEnsure => incus(order, orbit_executor_incus::acl_ensure),
             Action::IncusDeviceEnsure => incus(order, orbit_executor_incus::device_ensure),
             Action::IncusInstanceEnsure => incus(order, orbit_executor_incus::instance_ensure),
@@ -445,6 +445,12 @@ fn ensured(ensured: orbit_executor_host::Ensured) -> Outcome {
     ensured.report.map_or(Outcome::Applied { changes: ensured.changes }, |stdout| Outcome::Output { stdout })
 }
 
+/// `http.probe`'s answer: no change, or with `answer: "body"` the body as JSON in the receipt's output. A body whose JSON
+/// does not fit one reply fails `http.probe_too_large`, as one above 32 KiB does.
+fn probed(probed: orbit_executor_host::Probed) -> Outcome {
+    probed.output().map_or(Outcome::Applied { changes: 0 }, |stdout| bounded_output(stdout).unwrap_or_else(|_| Outcome::failed("http.probe_too_large")))
+}
+
 /// A primitive's text as its answer.
 fn output(stdout: String) -> Outcome {
     Outcome::Output { stdout }
@@ -639,6 +645,16 @@ mod tests {
         for input in [serde_json::json!({"legacy": "true"}), serde_json::json!({"legacy": 1}), serde_json::json!({"legacy": null})] {
             assert_eq!(discard_legacy(&input), None, "{input}");
         }
+    }
+
+    #[test]
+    fn a_probe_answers_no_change_or_its_body_and_refuses_a_body_whose_json_does_not_fit_a_reply() {
+        assert_eq!(super::probed(orbit_executor_host::Probed { body: None }), super::Outcome::Applied { changes: 0 });
+        let Outcome::Output { stdout } = super::probed(orbit_executor_host::Probed { body: Some("{\"a\":1}".to_owned()) }) else { panic!("an output") };
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout).expect("JSON"), serde_json::json!({"body": "{\"a\":1}"}));
+        // 32 KiB of quotes is within the primitive's bound and encodes to twice that, above one reply.
+        let escaped = Some("\"".repeat(32 * 1024));
+        assert_eq!(super::probed(orbit_executor_host::Probed { body: escaped }), super::Outcome::failed("http.probe_too_large"));
     }
 
     #[test]

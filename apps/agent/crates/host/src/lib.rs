@@ -21,7 +21,8 @@
 //!   or signalled at most once per order; a parity restart once per order with its journaled note.
 //! - [`config_apply`] (`config.apply`): one set of configuration files that share a lock, validated by a fixed validator,
 //!   loaded by a reload or restart, and put back on failure.
-//! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation.
+//! - [`probe`] (`http.probe`): one HTTP answer, read with a bounded wait and a typed expectation, on the Node or in the network
+//!   namespace of one Incus instance on it.
 //!
 //! Every command is fixed here; none comes from the order. Content arrives as a blob the executor has already read and
 //! checked by its SHA-256.
@@ -57,6 +58,8 @@ mod account_tests;
 #[cfg(test)]
 mod at_tests;
 #[cfg(test)]
+mod probe_tests;
+#[cfg(test)]
 mod unit_tests;
 #[cfg(test)]
 mod unit_parity_tests;
@@ -79,7 +82,7 @@ pub use file::file_ensure;
 pub use hostname::hostname_ensure;
 pub use json::json_ensure;
 pub use line::line_ensure;
-pub use probe::probe;
+pub use probe::{probe, Probed};
 pub use read::{file_read, Content, Read};
 pub use trust::trust_ensure;
 pub use unit::{unit_ensure, unit_ensure_answer, Ensured};
@@ -129,6 +132,34 @@ pub trait System {
     ///
     /// A message when the command cannot start.
     fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String>;
+
+    /// Runs a command as [`System::run`] does, in the executor's own environment, with `stdin` on its standard input, and
+    /// returns its standard output.
+    ///
+    /// # Errors
+    ///
+    /// The command's standard error when it fails or cannot start.
+    fn run_input(&self, seconds: u32, argv: &[String], stdin: &[u8]) -> Result<String, String> {
+        use std::io::Write as _;
+        let mut child = Command::new(TIMEOUT)
+            .arg(seconds.to_string())
+            .args(argv)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        if let Some(mut input) = child.stdin.take() {
+            // A command that exits before it reads its input is judged by its exit, not by the broken pipe.
+            let _ = input.write_all(stdin);
+        }
+        let output = child.wait_with_output().map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
 
     /// Runs a command that changes the host, with a time limit and a clean environment that holds only a fixed `PATH`, and
     /// returns its standard output.
@@ -499,5 +530,13 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.read", &["systemd.unit.read_replay"]),
         // `file.read` takes `content: {offset, length}`: one range of a plain file's bytes, beside the whole file's digest.
         (5, "file.read", &["file.read_content"]),
+        // `http.probe` takes `at`: the Node's curl reads the answer in one Incus instance's network namespace, without a proxy.
+        (5, "http.probe", &["http.probe.at"]),
+        // `http.probe` takes `method`, `body`, `headers` and `insecure`: a `GET` or `POST` with its body on curl's standard input.
+        (5, "http.probe", &["http.probe.request"]),
+        // `http.probe` takes `prefix`: text the body must start with.
+        (5, "http.probe", &["http.probe.prefix"]),
+        // `http.probe` takes `answer: "body"`: the answer that met the expectation returns `{"body"}`, at most 32 KiB.
+        (5, "http.probe", &["http.probe.body"]),
     ]
 }

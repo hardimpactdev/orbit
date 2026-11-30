@@ -148,7 +148,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `git.ref.ensure` | One ref, set only from an expected old value, or absent | Built | The ref moves of `instance.sync_base` and `instance.clear_base` |
 | `git.worktree.read` | The state of one work tree, read only | Built | `instance.work_read`, the evidence reads of `instance.sync_base` |
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
-| `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
+| `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
@@ -385,7 +385,7 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; with `"parity": true` also `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
-| `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks` | Reads the URL with `curl` until an answer meets the expectation, within the budget. Reads only, outside the journal. |
+| `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks`; optionally `prefix`, `at`, `method`, `body`, `headers`, `insecure` and `answer: "body"` (see the features below) | Reads the URL with `curl` until an answer meets the expectation, within the budget, and answers no change or with `answer: "body"` the body as `{"body"}` (`output`). Reads only, outside the journal. See [`http.probe`'s options](#httpprobes-options). |
 | `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}` | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal, and runs no command. |
 | `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
 | `hostname.ensure` | `{"hostname": name}`, an RFC 1123 host name | Sets the kernel's host name and `/etc/hostname` where each differs, reads both back, and answers its changes. Runs no command. |
@@ -805,6 +805,24 @@ It keeps a key that `openssl pkey` reads as PEM or DER, and puts its owner and m
 
 Deviation from main, for safety: a file with a PEM block openssl cannot read (encrypted, a certificate only, other), or an inspection that times out or cannot start, fails the request with `app-dev.certificate_request_failed` and keeps the file. Main replaced these; Orbit never writes such keys. A missing key is made new through a file the action creates exclusively, never through a link. A Route whose leaf Node lacks the feature runs on Swamp.
 
+#### `http.probe`'s options
+
+Each option is optional. Without it, the probe runs the `curl` command line it ran before the option existed. Every name, header and body comes from the order. curl keeps `--fail`, so a non-2xx answer is a miss within the budget.
+
+`at: {"instance": {"project", "name"}}` (feature `http.probe.at`) reads the answer inside the network namespace of that one Incus instance. The Node's own `/usr/bin/curl` runs under `nsenter --net=/proc/<pid>/ns/net` with `--noproxy '*'`, so nothing runs inside the instance. The pid is the instance's init, from the Incus API's `/1.0/instances/<name>/state` (`incus query`). The names are checked as `file.ensure`'s `at` checks them.
+
+The probe reads that state again after each read that would answer. When the instance stopped or its pid changed, the pid may have named another process's namespace. That answer is a miss, and the next read uses the new pid. An instance that does not run, or that Incus does not know, is a miss within the budget, and no `curl` runs.
+
+`method`, `body`, `headers` and `insecure` (feature `http.probe.request`) shape the request. `method` is `GET`, the default, or `POST`. A `POST` sends `body`, at most 4 KiB, with `--data-binary @-` on curl's standard input, never on its command line. Without `body`, a `POST` sends an empty one. `body` with `GET` or without `method` refuses.
+
+`headers` holds at most 8 `{"name", "value"}` pairs, each sent as `--header "<name>: <value>"`. The name is an RFC 9110 token. `Content-Length`, `Transfer-Encoding` and `Connection` refuse, because curl owns them. The value holds no CR, LF or NUL, and it is not empty: curl reads an empty value as the removal of its own header. `insecure: true` adds `--insecure`.
+
+`prefix` (feature `http.probe.prefix`) is text the body must start with, beside `contains` and `lacks`. An empty `prefix` refuses.
+
+`answer: "body"` (feature `http.probe.body`) returns `{"body"}` as `output`: the body of the first successful answer that meets the expectation. A body above 32 KiB, or one whose JSON does not fit one reply, fails `http.probe_too_large`.
+
+Any other value, an unknown field or a refused header fails `host.input_invalid` before any command runs.
+
 #### Features of the host family
 
 An executor with the `host` family reports these features (`orbit_executor_host::features`; [Features](#features)). One row per feature, in the report's order.
@@ -819,6 +837,10 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |
 | `systemd.unit.read_replay` | `systemd.unit.read` | `replay: "first"` |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
+| `http.probe.at` | `http.probe` | `at: {instance: {project, name}}` |
+| `http.probe.request` | `http.probe` | `method`, `body`, `headers` and `insecure` |
+| `http.probe.prefix` | `http.probe` | `prefix` |
+| `http.probe.body` | `http.probe` | `answer: "body"` |
 
 ### The git family
 
