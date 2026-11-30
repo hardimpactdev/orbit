@@ -126,7 +126,7 @@ it('keeps the seed and tries again when the Documents store does not answer', fu
 
 it('waits for a default without a seed', function (): void {
     $default = instructedDefault();
-    $default->runtime()->update(['seed_commit' => null]);
+    $default->runtime()->get()->each->update(['seed_commit' => null]);
     instructedDocument($this, $default->project_id, 'agent/AGENTS.md', "First.\n");
 
     refreshPass($default);

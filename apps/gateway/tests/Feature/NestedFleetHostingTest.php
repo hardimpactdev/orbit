@@ -1532,7 +1532,9 @@ describe('a normal Node and a normal Instance stay byte-identical to main', func
         $runtime = InstanceRuntime::query()->sole();
         // The create path adds its `steps` beside the container intent.
         $captured = containerIntentOf($operation);
-        unset($captured['steps']);
+        // A default's first seed holds the clone files, the agent folder among them (development-containers.md#agent-instructions).
+        expect(collect($captured['seed_files'])->firstWhere('folder.path', '/home/agent/.config/orbit/agent'))->not->toBeNull();
+        unset($captured['steps'], $captured['seed_files']);
         expect($runtime->incus_project)->toBe('orbit-instances')
             ->and($instance->checkout_path)->toBe('/var/lib/incus/storage-pools/orbit-instances/containers/orbit-instances_instance-'.$instance->id.'/rootfs/srv/workspace')
             ->and(json_encode($captured, JSON_THROW_ON_ERROR))

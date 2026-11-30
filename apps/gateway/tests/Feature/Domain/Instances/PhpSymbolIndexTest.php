@@ -214,7 +214,7 @@ it('refuses the index refresh of an Instance that gets no index, holds no seed, 
             'idmap_size' => 101000000]);
     }, 'instance.php_index_unsupported'],
     'a default with no seed yet' => [static function (Instance $default): void {
-        $default->runtime()->update(['seed_commit' => null]);
+        $default->runtime()->get()->each->update(['seed_commit' => null]);
     }, 'instance.lifecycle_busy'],
 ]);
 

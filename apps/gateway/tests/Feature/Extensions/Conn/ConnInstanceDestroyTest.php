@@ -169,7 +169,7 @@ beforeEach(function (): void {
     $create->forceFill(['status' => 'succeeded', 'finished_at' => now()])->save();
     $this->default = Instance::query()->findOrFail($create->target_id);
     $this->default->update(['status' => InstanceState::Active, 'first_setup_pending' => false]);
-    $this->default->runtime()->update(['seed_commit' => str_repeat('c', 40), 'power_state' => InstanceRuntimePowerState::Running]);
+    $this->default->runtime()->get()->each->update(['seed_commit' => str_repeat('c', 40), 'power_state' => InstanceRuntimePowerState::Running]);
 });
 
 function connRemovalClone(bool $migrated = false): Instance

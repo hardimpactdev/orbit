@@ -3758,7 +3758,7 @@ describe('migrated development Process definitions', function (): void {
         migrateEnd(migrateStart($instance), 'succeeded', ['ready' => true, 'moved' => true, 'restored' => false, 'commit' => str_repeat('d', 40)]);
         Process::query()->whereIn('id', [$first->id, $last->id])->update(['source_definition_id' => null]);
         ProcessDefinition::query()->delete();
-        $instance->runtime()->update(['seed_commit' => null]);
+        $instance->runtime()->get()->each->update(['seed_commit' => null]);
         $migration = require database_path('migrations/2027_02_06_000000_capture_migrated_process_definitions.php');
 
         $migration->up();

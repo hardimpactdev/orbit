@@ -443,9 +443,9 @@ final readonly class StartDevelopmentInstanceCreateAction
      * The container, its runtime row and, for the Project's default, its development deploy steps, which the run copies to the vault.
      *
      * @param  list<array{name:string,phase:string,required:bool,timeout_seconds:int,command_digest:string,inputs:list<string>}>  $steps
+     * @param  list<array<string, mixed>>|null  $agentFolder  The default's agent folder item, read before the transaction (seedAgentFolder)
      * @return array<string,mixed>
      */
-    /** @param  list<array<string, mixed>>|null  $agentFolder  The default's agent folder item, read before the transaction (seedAgentFolder). */
     private function containerIntent(Instance $instance, Node $node, array $steps, ?Instance $source, ?DatabaseConnection $database, string $branch, ?string $domain, ?array $agentFolder = null): array
     {
         $containers = app(InstanceContainer::class);

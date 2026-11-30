@@ -156,7 +156,7 @@ function destroyDefault(): Instance
     $create->forceFill(['status' => 'succeeded', 'finished_at' => now()])->save();
     $default = Instance::query()->findOrFail($create->target_id);
     $default->update(['status' => InstanceState::Active, 'first_setup_pending' => false, 'branch' => 'main', 'starting_commit' => str_repeat('c', 40)]);
-    $default->runtime()->update(['seed_commit' => str_repeat('c', 40), 'power_state' => InstanceRuntimePowerState::Running]);
+    $default->runtime()->get()->each->update(['seed_commit' => str_repeat('c', 40), 'power_state' => InstanceRuntimePowerState::Running]);
 
     return $default->refresh();
 }
@@ -964,7 +964,7 @@ function ownedPostgresClone(): array
     app(DevelopmentInstanceCreateProjection::class)->input($defaultCreate);
     $default = Instance::query()->findOrFail($defaultCreate->target_id);
     $default->update(['status' => InstanceState::Active, 'first_setup_pending' => false, 'branch' => 'main', 'starting_commit' => str_repeat('c', 40)]);
-    $default->runtime()->update(['seed_commit' => str_repeat('c', 40)]);
+    $default->runtime()->get()->each->update(['seed_commit' => str_repeat('c', 40)]);
     $defaultCreate->forceFill(['status' => 'succeeded', 'finished_at' => now()])->save();
     $create = containerCreate($default->project, $node, 'feature');
     app(DevelopmentInstanceCreateProjection::class)->input($create);
@@ -1025,7 +1025,7 @@ it('deletes a clone\'s own Valkey user and its copies, never the default\'s shar
     $defaultCreate = containerCreate(containerDefaultProject(), $node);
     $default = Instance::query()->findOrFail($defaultCreate->target_id);
     $default->update(['status' => InstanceState::Active, 'first_setup_pending' => false, 'branch' => 'main', 'starting_commit' => str_repeat('c', 40)]);
-    $default->runtime()->update(['seed_commit' => str_repeat('c', 40)]);
+    $default->runtime()->get()->each->update(['seed_commit' => str_repeat('c', 40)]);
     $shared = DatabaseConnection::query()->create(['slug' => 'shared-redis', 'driver' => 'redis', 'node_id' => $node->id, 'database_server_id' => $server->id,
         'host' => '10.44.0.7', 'port' => 6379, 'username' => 'shared-redis', 'password' => 'default-secret']);
     $shared->users()->create(['username' => 'shared-redis', 'created_by' => 'beast', 'privileges' => 'on ~tool_* resetchannels -@all +@read -@admin']);
