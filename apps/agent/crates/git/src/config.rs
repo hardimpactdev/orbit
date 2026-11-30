@@ -23,7 +23,7 @@ struct ConfigInput {
     #[serde(default)]
     values: Vec<String>,
     state: State,
-    /// With `present`: a key that holds any value keeps it, and only a missing key is written.
+    /// With `present`: the key keeps every value it holds, and each requested value it lacks is added.
     #[serde(default)]
     keep_existing: bool,
     /// The instance and user Git runs as: required, as the file is a guest's.
@@ -48,9 +48,10 @@ pub struct Configured {
 
 /// Puts one key of one configuration file inside an instance into its desired state through Git's own
 /// `git config --file` writes, each under Git's lockfile: `present` makes the key hold exactly `values` (with
-/// `keep_existing`, only when it holds none), `absent` removes every value. Each run reads the key first and does only the
-/// missing work: when the values held are the first of the wanted ones, it adds the rest; otherwise it removes them all and
-/// adds the wanted ones. So a run after an interruption completes the set, and answers 0 only when the file holds it.
+/// `keep_existing`, the values it holds plus each requested one it lacks), `absent` removes every value. Each run reads the
+/// key first and does only the missing work: when the values held are the first of the wanted ones, it adds the rest;
+/// otherwise it removes them all and adds the wanted ones. So a run after an interruption completes the set, and answers 0
+/// only when the file holds it.
 ///
 /// # Errors
 ///
@@ -84,7 +85,15 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
     let before = read(system, &folder, &file, key)?;
     let wanted: Vec<String> = match input.state {
         State::Absent => Vec::new(),
-        State::Present if input.keep_existing && !before.is_empty() => before.clone(),
+        State::Present if input.keep_existing => {
+            let mut union = before.clone();
+            for value in &input.values {
+                if !union.contains(value) {
+                    union.push(value.clone());
+                }
+            }
+            union
+        }
         State::Present => input.values.clone(),
     };
     let mut changes = 0;
@@ -108,7 +117,12 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
         changes += 1;
     }
     let after = read(system, &folder, &file, key)?;
-    if after != wanted {
+    let converged = if input.keep_existing {
+        input.values.iter().all(|value| after.contains(value))
+    } else {
+        after == wanted
+    };
+    if !converged {
         return Err(Failure::new(CODE, "the key does not read back as asked"));
     }
     Ok(Configured {
