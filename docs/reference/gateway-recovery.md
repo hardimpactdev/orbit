@@ -151,9 +151,15 @@ Retire moves the scheduler stop-then-start with the other exclusive background u
 
 The catch-up run claims the current minute, so it runs only when no earlier start claimed that minute. A former live kept as `old` has its timer disabled, so a rollback starts it without a scheduler until its own handover enables the timer.
 
-A claim that does not work in step 5, a failed stop in step 6, or a run that systemd rejects in step 8 fails the phase with the handover open. After step 3 no scheduler runs until `--recover` finishes the handover.
+Each of these failures fails the phase with the handover open, and the scheduler's owner differs:
 
-When the timer does not start in step 7, Orbit stops it again, confirmed, and hands the scheduler back to a running former live container. It enables and starts again the timer or the `schedule:work` units that were active there at the switch; a `schedule:work` unit that was only enabled stays stopped. This hand-back is the one case in which a release starts `schedule:work`. The release then fails with the handover open, and its message says whether the former live schedules again or no scheduler runs. The open handover refuses builds and rollbacks: fix the cause, then run `sudo /usr/local/libexec/orbit-gateway-rollback --recover` to finish it.
+- **Step 5 or 6:** a claim that does not work, or a failed stop in the candidate, leaves no scheduler running until `--recover` finishes the handover.
+- **Step 7:** a timer that does not start in the candidate triggers the hand-back attempt below.
+- **Step 8:** a catch-up run that systemd rejects leaves the candidate's timer enabled and active. The new live schedules from its next tick.
+
+While the candidate's timer is active, never start the `schedule-work` Process or any `schedule:work` unit by hand: it would run a second scheduler that claims no minute.
+
+When the timer does not start in step 7, Orbit stops it again, confirmed, and tries to hand the scheduler back to a running former live container. It enables and starts again the timer or the `schedule:work` units that were active there at the switch; a `schedule:work` unit that was only enabled stays stopped. This hand-back is the one case in which a release starts `schedule:work`. The release then fails with the handover open, and its message says whether the former live schedules again or no scheduler runs. The open handover refuses builds and rollbacks: fix the cause, then run `sudo /usr/local/libexec/orbit-gateway-rollback --recover` to finish it.
 
 #### The first release with the timer
 
@@ -168,13 +174,16 @@ At the switch, before traffic moves, Orbit reads the former live's timer and its
 
 A refused switch changes nothing, and the former live keeps serving as before. The takeover stops `schedule:work` in step 3 and records the minute it stopped in, since `schedule:work` claims no minute.
 
-Like the [first engine takeover](#handover-retire-and-preparation), the takeover keeps no release from before the timer as `old`. Once retire has started the timer and its catch-up run, it deletes them all and records no `old`, also when the release then fails:
+Like the [first engine takeover](#handover-retire-and-preparation), the takeover keeps no release from before the timer as `old`. Retire deletes them only when it reaches its removal step, after the former live stopped and the response wait ended, and then records no `old`. What a failure leaves depends on whether retire got there:
 
 - **Failed public check.** Retire still deletes the earlier releases, closes the handover and fails. `--recover` reruns the public check and settles once the Gateway answers over HTTP again.
 - **Failed background unit other than the timer.** Retire completes the handover, closes it and fails with `a background service needs a corrective deployment`. `--recover` then reports no interrupted handover.
-- **Timer that does not start, or an earlier failed step.** Retire deletes nothing yet and keeps the handover open. A timer that does not start also hands the scheduler back.
+- **Refused switch.** Nothing changes, and the verified `old` stays.
+- **Failure before the removal step.** A failed claim, stop, start, Horizon start or drain leaves the verified `old` and the open handover in place.
 
-So after the first release from `schedule:work` there is no rollback target, even when that release reports a failure. The way back is a corrective forward release.
+The open journal of that last case refuses a new release and a rollback: repair the cause, then run `--recover`.
+
+Once retire has passed the removal step, as in the first two cases, there is no rollback target, even though the release reports a failure. The way back is a corrective forward release.
 
 On the move from the host, Orbit selects the Gateway's `schedule:work` by what it runs, whatever its user: a command with the Gateway checkout's absolute `artisan` path, or a relative `artisan` whose working directory is the checkout. Other applications' schedulers on the host stay untouched.
 
