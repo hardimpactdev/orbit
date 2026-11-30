@@ -1019,6 +1019,18 @@ pub(crate) fn path(value: &str, what: &str) -> Result<PathBuf, Failure> {
     }
 }
 
+/// With `at`, every Git call trusts the order's path as `safe.directory`, where `*` trusts every repository and a final `/*`
+/// every one below it. So a path with a `*` component refuses (`git.input_invalid`) before anything runs; on the Node no
+/// call trusts a path, and nothing changes.
+pub(crate) fn trustable(at: Option<&At>, path: &Path) -> Result<(), Failure> {
+    if at.is_some() && path.components().any(|part| part.as_os_str() == "*") {
+        return Err(invalid(
+            "with at, a path has no `*` component, which safe.directory reads as a wildcard",
+        ));
+    }
+    Ok(())
+}
+
 /// A full ref name Git accepts (`git check-ref-format` rules) under `refs/`, which cannot read as an option.
 pub(crate) fn full_ref(value: &str) -> Result<&str, Failure> {
     if value.strip_prefix("refs/").is_some_and(branch_name)
@@ -1251,23 +1263,30 @@ fn guest_identity(
     };
     match kind {
         Kind::WorkTree => {
-            // The order's path holds no line break, so the first line is the top folder and the rest the Git folder.
+            // Git prints each path on a line of its own. Only an answer of exactly two lines is read: then neither path
+            // holds a line break, and each is complete. A path with one, such as a folder reached through a link whose name
+            // holds a line break, is asked again flag by flag, where the complete top folder is compared and refuses.
             let printed = system.bytes(
                 code,
                 at,
                 &["rev-parse", "--show-toplevel", "--absolute-git-dir"],
             )?;
-            let line = printed
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .ok_or_else(not_own)?;
-            let (top, rest) = (&printed[..line], &printed[line + 1..]);
-            if top != named {
+            let lines: Vec<&[u8]> = printed
+                .strip_suffix(b"\n")
+                .unwrap_or_default()
+                .split(|byte| *byte == b'\n')
+                .collect();
+            let [top, git_dir] = lines.as_slice() else {
+                return guest_identity_apart(system, code, at, kind).map(|()| Identity::default());
+            };
+            if *top != named {
                 return Err(not_own());
             }
             Ok(Identity {
                 format: None,
-                git_dir: Some(line_path(rest)),
+                git_dir: Some(PathBuf::from(
+                    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(git_dir),
+                )),
             })
         }
         Kind::Root => {

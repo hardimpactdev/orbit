@@ -212,6 +212,7 @@ pub enum Worktree {
 pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Failure> {
     let input: ReadInput = parse(input)?;
     let tree = path(&input.worktree, "worktree")?;
+    crate::trustable(input.at.as_ref(), &tree)?;
     let against = input.against.as_deref().map(full_ref).transpose()?;
     if input.counts_only && against.is_some() {
         return Err(crate::invalid("against does not go with counts_only"));

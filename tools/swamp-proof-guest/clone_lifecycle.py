@@ -1049,12 +1049,14 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
     COMPOSED_FAMILIES = 'git\nhost\nincus\n'
 
     def set_composed(self, enabled):
-        """The Node reports the composition (its families on) or only the predating `instance.work_read`; waits for the report.
-        The executor restarts only when the switch changes, and the next read is marked as the first after that start (`cold`)."""
+        """The Node reports the composition without `instance.work_read` (its families on, the instance family off), or only the
+        predating `instance.work_read`; waits for the report. The Gateway prefers `instance.work_read` wherever a Node reports it, so
+        only a Node without it takes the composed path. The executor restarts only when the switch changes, and the next read is
+        marked as the first after that start (`cold`)."""
         if getattr(self, 'composed_state', None) is enabled:
             return None
         self.composed_state, self.cold, self.restarted_at = enabled, True, int(time.time() * 1000)
-        self.put(self.node, '/etc/orbit/executor/enabled', self.FAMILY + '\n' + (self.COMPOSED_FAMILIES if enabled else '') + self.FAMILIES)
+        self.put(self.node, '/etc/orbit/executor/enabled', (self.COMPOSED_FAMILIES if enabled else self.FAMILY + '\n') + self.FAMILIES)
         self.guest(self.node, 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
         self.systemctl(self.node, 'restart', EXECUTOR_UNIT)
         self.capability = None
@@ -1062,7 +1064,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         def advertised():
             found = self.helper('capabilities', self.node_id)
             actions = found['actions']
-            return found if ('instance.work_read' in actions and all((action in actions) is enabled for action in self.COMPOSED)) else None
+            return found if (('instance.work_read' in actions) is not enabled and all((action in actions) is enabled for action in self.COMPOSED)) else None
 
         return wait_for(advertised, f'executor did not advertise the composed read ({enabled})', 15)
 

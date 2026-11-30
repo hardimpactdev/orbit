@@ -305,6 +305,7 @@ fn read(
     since: std::time::Instant,
 ) -> Result<History, Failure> {
     let repository = path(&input.repository, "repository")?;
+    crate::trustable(input.at.as_ref(), &repository)?;
     if input.queries.is_empty() || input.queries.len() > QUERIES {
         return Err(invalid("queries holds 1 to 64 questions"));
     }

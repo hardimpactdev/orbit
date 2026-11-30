@@ -1135,7 +1135,9 @@ The primitive first reads the instance's state with `incus query`, so it never s
 incus --project P exec --disable-stdin --cwd <path> <name> -- /usr/sbin/runuser -u <user> -- /usr/bin/env -i <fixed environment> /usr/bin/timeout <bound> /usr/bin/git --no-optional-locks <fixed settings> -c safe.directory=<path> <call's own settings> -C <path> <args>
 ```
 
-The order's user need not own the repository: in a copy, `agent` runs Git on a work tree whose `.git` another account owns. No system or global configuration is read there. So each Git call with `at` trusts the one folder it runs in, the order's own path, with `safe.directory=<path>` on the command line, and never `*`. Without `at` no call sets it.
+This setting is the one intended difference from the argument list main's reader ran, which forced the same `safe.directory`. Without `at` every call is as before.
+
+The order's user need not own the repository: in a copy, `agent` runs Git on a work tree whose `.git` another account owns. No system or global configuration is read there. So each Git call with `at` trusts the one folder it runs in, the order's own path, with `safe.directory=<path>` on the command line, and never `*`. Without `at` no call sets it. `safe.directory` reads `*` as every repository and a final `/*` as every one below it, so with `at` a path with a `*` component fails `git.input_invalid` before anything runs.
 
 An executor with this behaviour reports the `git.at_safe_directory` feature. An earlier one fails such a repository with the action's own failure code, as Git refuses it for "dubious ownership". So the Gateway sends a git order with `at` only to a Node that reports the feature.
 
@@ -1149,7 +1151,9 @@ Each `incus exec` costs about 110 to 150 ms on a loaded Node. So an order's setu
 
 The configuration read still runs first. Then one `rev-parse --is-bare-repository --show-object-format --absolute-git-dir --show-toplevel` checks a `git.history.read` repository's own folder and gives its object format. `--show-toplevel` comes last: in a bare repository only it fails, after the other three printed, and the Git folder is compared. An answer of any other shape is asked again flag by flag.
 
-`git.worktree.read` and `git.checkout` check the work tree with one `rev-parse --show-toplevel --absolute-git-dir`. `git.worktree.read` takes its Git folder from that call for the `sharedindex.*` check. `git.fetch` and `git.ref.ensure` keep one `rev-parse` per flag.
+`git.worktree.read` and `git.checkout` check the work tree with one `rev-parse --show-toplevel --absolute-git-dir`.
+
+Git prints each path on a line of its own, so only an answer of exactly two lines is read, and then each path is complete. A path with a line break, such as a folder reached through a link whose name holds one, is asked again flag by flag, where the complete top folder must equal the order's path, and refuses. `git.worktree.read` takes its Git folder from that call for the `sharedindex.*` check. `git.fetch` and `git.ref.ensure` keep one `rev-parse` per flag.
 
 So a history order inside an instance sets up with 3 `incus exec` calls instead of 7, and a work tree read with 4 instead of 5.
 
