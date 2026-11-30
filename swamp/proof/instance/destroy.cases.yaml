@@ -92,8 +92,8 @@ cases:
     summary: >-
       Read one disposable clone's unsaved work through Conn's GET .../work by the composed read (catalogue reads only) and by the
       predating instance.work_read, switched by the Node's report: clean, behind main, with local work (commit, stash, tracked
-      edit, untracked file), with names that are not UTF-8, and without a baseline: a default that moved on, whose held step
-      pages over 1,200 lost commits in two or more reachable pages, and 4,990 lost commits with nothing inherited, read in three
+      edit, untracked file), with names that are not UTF-8, and without a baseline: a default that moved on, whose held step lists
+      the default's commits past the copy in one page beside 1,200 lost commits, in five orders and no page of lost commits, and 4,990 lost commits with nothing inherited, read in three
       orders and no page; the reader's own duration within 4,000 ms. Both answer alike and never unknown, the bus shows only catalogue reads for the composed
       read, and a sibling clone reads clean in one order, the same, before and after every state, within 2,000 ms of the reader's
       own time.

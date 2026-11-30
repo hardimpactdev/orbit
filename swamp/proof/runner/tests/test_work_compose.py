@@ -24,12 +24,13 @@ def answer(instance, state='clean', reason=None, **fields):
 class Lane(CloneLane):
     """The lane with every host call replaced: Conn answers by the copy's phase and the bus records the orders the path sends."""
 
-    def __init__(self, sibling_state='clean', pages=(0, 1090), duration=5, sibling_duration=40, bulk_orders=3):
+    def __init__(self, sibling_state='clean', pages=(), duration=5, sibling_duration=40, bulk_orders=4, default_pages=(0,), moved_orders=5):
         self.clones = {'composed': {'instance': COPY}, 'sibling': {'instance': SIBLING}}
         self.node_id, self.composed, self.phase, self.sibling_state = NODE, None, 'clean', sibling_state
         self.bus, self.bus_lock, self.records = [], threading.Lock(), {}
         self.conn_before = None
         self.pages, self.duration, self.sibling_duration, self.bulk_orders = pages, duration, sibling_duration, bulk_orders
+        self.default_pages, self.moved_orders = default_pages, moved_orders
         self.default = DEFAULT
 
     def api(self, method, path, body=None, key=None):
@@ -70,14 +71,17 @@ class Lane(CloneLane):
             time.sleep(0.003)
             return 200, {**answer(SIBLING, self.sibling_state, None if self.sibling_state != 'unknown' else 'timeout'), 'duration_ms': self.sibling_duration}, {}, 40
         actions = list(CloneLane.COMPOSED) + ['git.history.read'] * 4 if self.composed else ['instance.work_read']
-        if self.composed and self.phase == 'paged':
-            actions = ['git.worktree.read', 'git.worktree.read'] + ['git.history.read'] * (self.bulk_orders - 2)
-        # The moved default's held step asks one `reachable` page per history order, at the skips the stand-in names.
+        if self.composed and self.phase in ('paged', 'moved'):
+            actions = ['git.worktree.read', 'git.worktree.read'] + ['git.history.read'] * ((self.bulk_orders if self.phase == 'paged' else self.moved_orders) - 2)
+        # The copy's pages of lost commits (`pages`) come first; the default's list of its commits past the copy rides on the next.
         skips = [[skip] for skip in self.pages] if self.composed and self.phase == 'moved' else []
+        default_at = len(skips) + 3 if self.composed and self.phase in ('paged', 'moved') else None
         with self.bus_lock:
             first = len(self.bus) + 1
             self.bus.extend({'event': 'order', 'target': str(NODE if self.composed else COPY), 'action': action, 'at_ms': now, 'send': first + index,
-                             'reachable_skips': skips[index] if index < len(skips) else []} for index, action in enumerate(actions))
+                             'at': 'instance-1' if index == default_at else f'instance-{COPY}',
+                             'reachable_skips': list(self.default_pages) if index == default_at else (skips[index] if index < len(skips) else [])}
+                            for index, action in enumerate(actions))
         time.sleep(0.003)
         found = {
             'clean': answer(COPY), 'back': answer(COPY), 'behind': answer(COPY, head='orbit-proof-behind'),
@@ -100,17 +104,17 @@ class WorkComposeTest(unittest.TestCase):
         lane = Lane()
         lane.work_compose('composed', 'sibling')
         states = [row['state'] for row in lane.records['work-read-composed']['states']]
-        self.assertEqual(states, ['clean', 'behind main', 'local work', 'names that are not UTF-8', 'default moved, held step pages',
+        self.assertEqual(states, ['clean', 'behind main', 'local work', 'names that are not UTF-8', 'default moved, held step',
                                   '5,000 lost commits, nothing inherited'])
 
     def test_the_5000_lost_shape_with_nothing_inherited_takes_three_orders(self):
-        with self.assertRaisesRegex(ProofFailure, 'commits in 4 orders'):
-            Lane(bulk_orders=4).work_compose('composed', 'sibling')
+        with self.assertRaisesRegex(ProofFailure, 'commits in 5 orders'):
+            Lane(bulk_orders=5).work_compose('composed', 'sibling')
 
-    def test_the_paged_step_needs_two_reachable_pages_past_skip_zero(self):
-        for pages in ((), (0,), (0, 0)):
-            with self.subTest(pages=pages), self.assertRaisesRegex(ProofFailure, 'over reachable pages at skips'):
-                Lane(pages=pages).work_compose('composed', 'sibling')
+    def test_the_moved_default_pages_no_lost_commit_and_lists_its_own_in_one_page(self):
+        for kwargs in ({'pages': (0, 1090)}, {'default_pages': ()}, {'default_pages': (0, 1090)}, {'moved_orders': 6}):
+            with self.subTest(**kwargs), self.assertRaisesRegex(ProofFailure, 'the moved default read'):
+                Lane(**kwargs).work_compose('composed', 'sibling')
 
     def test_the_readers_own_duration_holds_the_budget_apart_from_http(self):
         with self.assertRaisesRegex(ProofFailure, 'clean: the composed read took 4250 ms in the Gateway'):

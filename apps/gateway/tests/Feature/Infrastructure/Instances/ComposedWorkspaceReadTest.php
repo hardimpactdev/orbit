@@ -477,7 +477,10 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
          */
         private function reachable(string $repository, array $reachable): array
         {
-            expect($reachable['not_remotes'] ?? false)->toBeTrue();
+            $remotes = $reachable['not_remotes'] ?? false;
+            if (! is_bool($remotes)) {
+                throw new RuntimeException('git.input_invalid');
+            }
             $skip = $reachable['skip'] ?? null;
             $kinds = $reachable['tips_refs'] ?? [];
             if (! array_key_exists('tips', $reachable) || ! array_key_exists('not', $reachable) || ($skip !== null && (! is_int($skip) || $skip < 0 || $skip > 2_147_483_647))) {
@@ -489,7 +492,7 @@ function composedExecutor(array $actions = ContainerWorkspaceRead::ComposedActio
             if (($tips === [] && $kinds === []) || count($tips) + count($not) > 5000) {
                 throw new RuntimeException('git.input_invalid');
             }
-            $options = ['--ignore-missing', '--max-count=5001', ...($skip !== null ? ["--skip={$skip}"] : []), '--not', '--remotes', '--not'];
+            $options = ['--ignore-missing', '--max-count=5001', ...($skip !== null ? ["--skip={$skip}"] : []), ...($remotes ? ['--not', '--remotes', '--not'] : [])];
             $revisions = [...$tips, ...(in_array('heads', $kinds, true) ? self::sortedHeads($this->git($repository, 'for-each-ref', '--format=%(objectname)', 'refs/heads/')[1]) : []),
                 ...array_map(static fn (string $commit): string => '^'.$commit, $not)];
             [$code, $listed] = $this->revList($repository, $options, $revisions);
@@ -610,7 +613,7 @@ it('reads a copy behind main as clean, with every remote-tracking ref and a symb
     expect($main['unpushed'])->toBe(0)->and($composed)->toBe($main);
 });
 
-it('reads a copy without a baseline against the default now, with the held step paged over the lost commits', function (): void {
+it('reads a copy without a baseline against the default now, with the held step paged when the default\'s commits past it pass a page', function (): void {
     $clone = $this->folder.'/clone';
     composedCommit($clone, 'own.txt', "own\n");
     // The default moves on past the commits the clone inherited and never pushed: main's held step drops them.
@@ -618,8 +621,11 @@ it('reads a copy without a baseline against the default now, with the held step 
     composedCommit($this->folder.'/default', 'a.txt', "a3\n");
     // Published commits the copy does not hold make `not` long enough to travel as a blob.
     $published = array_map(static fn (int $index): string => hash('sha1', "published {$index}"), range(1, 8));
+    // Pages of one commit: the default's three commits past the copy do not fit one, so the lost commits are listed instead.
     [$main, $composed, $executor] = composedBoth($this->clone, $published, page: 1);
-    $pages = collect($executor->orders)->map(fn (array $order): ?array => $order['input']['queries'][0]['reachable'] ?? null)->filter()->values();
+    $copy = $this->clone->runtime()->firstOrFail()->container_name;
+    $pages = collect($executor->orders)->filter(fn (array $order): bool => ($order['input']['at']['instance']['name'] ?? null) === $copy)
+        ->map(fn (array $order): ?array => $order['input']['queries'][0]['reachable'] ?? null)->filter()->values();
     expect($main['baseline'])->toBe('default_now')->and($main['unpushed'])->toBe(1)->and($composed)->toBe($main)
         ->and($pages)->toHaveCount(3)->and($pages[0]['tips_refs'])->toBe(['heads'])->and($pages[0]['tips'])->toBe([])
         ->and(array_keys($pages[0]['not']))->toBe(['blob'])->and($pages->pluck('skip')->all())->toBe([0, 1, 2]);
@@ -631,8 +637,10 @@ it('inherits nothing above 5,000 lost commits, as main, and counts them all exac
     composedGit($this->folder.'/default', 'checkout', '-q', 'feature-a');
     composedCommit($this->folder.'/default', 'a.txt', "a3\n");
     [$main, $composed, $executor] = composedBoth($this->clone);
+    $copy = $this->clone->runtime()->firstOrFail()->container_name;
     expect($main['unpushed'])->toBe(5003)->and($composed)->toBe($main)
-        ->and(collect($executor->orders)->filter(fn (array $order): bool => isset($order['input']['queries'][0]['reachable'])))->toBeEmpty();
+        ->and(collect($executor->orders)->filter(fn (array $order): bool => ($order['input']['at']['instance']['name'] ?? null) === $copy
+            && isset($order['input']['queries'][0]['reachable'])))->toBeEmpty();
 });
 
 it('answers stopped and asleep without reading Git, and not_a_repository for a folder that is no work tree', function (): void {
@@ -826,7 +834,8 @@ it('reads the 5,000-lost-commit shape with no baseline in two round trips, insid
     composedCommit($clone, 'work.txt', "work\n");
     composedGit($clone, 'checkout', '-q', '-b', 'bulk');
     composedCommits($clone, 4990);
-    // Each round trip takes 0.9 s on the Node, so five in a row pass the 4 s: the copy's and the default's work trees go together, then one history order.
+    // Each round trip takes 0.9 s on the Node, so five in a row pass the 4 s: the copy's and the default's work trees go together,
+    // then the copy's history order with the default's commits past it.
     // Main's answer here is the proof's: dirty, 4,991 unpushed over the two branches, all on the checked-out one.
     $executor = composedExecutor();
     $executor->latency = 0.9;
@@ -834,9 +843,9 @@ it('reads the 5,000-lost-commit shape with no baseline in two round trips, insid
     expect($composed['state'])->toBe('dirty')->and($composed['baseline'])->toBe('default_now')->and($composed['unpushed'])->toBe(4991)
         ->and($composed['commits'])->toBe(['count' => 4991, 'branch_count' => 2, 'branches' => [['name' => 'bulk', 'count' => 4991], ['name' => 'work', 'count' => 1]], 'head' => 4991])
         ->and($composed['head'])->toBe('bulk')->and($composed['duration_ms'])->toBeLessThan(4000)
-        ->and($executor->rounds)->toBe([2, 1])
-        ->and(collect($executor->orders)->where('action', 'git.history.read')->flatMap(fn (array $order): array => $order['input']['queries'])
-            ->filter(fn (array $query): bool => isset($query['reachable'])))->toBeEmpty();
+        ->and($executor->rounds)->toBe([2, 2])
+        ->and(collect($executor->orders)->where('action', 'git.history.read')->filter(fn (array $order): bool => $order['input']['at']['instance']['name'] === $this->clone->runtime()->firstOrFail()->container_name)
+            ->flatMap(fn (array $order): array => $order['input']['queries'])->filter(fn (array $query): bool => isset($query['reachable'])))->toBeEmpty();
 });
 
 it('keeps the replies that came when one of the reads sent together is lost, and reads that one again inside the 4 s', function (): void {
@@ -850,4 +859,23 @@ it('keeps the replies that came when one of the reads sent together is lost, and
         ->and($trees)->toHaveCount(3)->and($trees[2]['input']['at']['instance']['name'])->toBe($default)
         ->and($executor->rounds[0])->toBe(2)->and($executor->rounds[1])->toBe(1)
         ->and($executor->waits[0])->toBeLessThanOrEqual(2.5)->and($executor->waits[0])->toBeGreaterThan(2.4);
+});
+
+it('reads a moved default\'s held step in three round trips and no page of lost commits, inherited commits subtracted', function (): void {
+    // The proof's moved-default shape (work-read-composed, Op 38563): no recorded baseline, the copy holds 1,201 lost commits, and
+    // the default moved its feature-a branch on past the two commits the copy holds from it, which main's held step inherits.
+    $clone = $this->folder.'/clone';
+    composedGit($clone, 'checkout', '-q', '-b', 'moved');
+    composedCommits($clone, 1200);
+    composedCommit($clone, 'own.txt', "own\n");
+    composedGit($this->folder.'/default', 'checkout', '-q', 'feature-a');
+    composedCommit($this->folder.'/default', 'a.txt', "a3\n");
+    [$main, $composed, $executor] = composedBoth($this->clone);
+    $copy = $this->clone->runtime()->firstOrFail()->container_name;
+    $copyPages = collect($executor->orders)->filter(fn (array $order): bool => ($order['input']['at']['instance']['name'] ?? null) === $copy)
+        ->flatMap(fn (array $order): array => $order['input']['queries'] ?? [])->filter(fn (array $query): bool => isset($query['reachable']));
+    // Three rounds: the two work trees, the copy's first order with the default's commits past it, then the subtraction. The
+    // paged read took five orders in four rounds and timed out at about 0.9 s a round on the Node.
+    expect($main['baseline'])->toBe('default_now')->and($main['unpushed'])->toBe(1201)->and($composed)->toBe($main)
+        ->and($executor->rounds)->toBe([2, 2, 1])->and($copyPages)->toBeEmpty();
 });

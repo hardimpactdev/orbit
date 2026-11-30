@@ -1000,7 +1000,10 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                 orders = [event for event in self.bus if event['event'] == 'order' and event['target'] in targets and started <= event['at_ms'] <= ended]
                 sends = {order['send'] for order in orders}
                 replies = [event for event in self.bus if event['event'] == 'reply' and event['send'] in sends]
-            skips = [skip for order in orders for skip in order.get('reachable_skips') or []]
+            # The copy's pages of lost commits, apart from the default's list of its commits past the copy.
+            own = f'instance-{target}'
+            skips = [skip for order in orders if order.get('at') in (None, own) for skip in order.get('reachable_skips') or []]
+            elsewhere = [skip for order in orders if order.get('at') not in (None, own) for skip in order.get('reachable_skips') or []]
             # Where the reader's time went: before the first order (the capability lookup and HTTP in), each order on the Node and
             # back, after the last reply (shaping and HTTP out), HTTP's own share, and how long the executor had run.
             answered = {reply['send']: reply['at_ms'] for reply in replies}
@@ -1011,7 +1014,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                          'http_ms': wall - answer['duration_ms'],
                          'executor_age_ms': started - getattr(self, 'restarted_at', started)}
             self.timings.append({'instance': target, 'composed': self.composed_state, 'cold': self.cold, 'duration_ms': answer['duration_ms'],
-                                 'wall_ms': wall, 'orders': [order['action'] for order in orders], 'breakdown': breakdown})
+                                 'wall_ms': wall, 'orders': [order['action'] for order in orders], 'breakdown': breakdown, 'default_skips': elsewhere})
             self.cold = False
             return ({key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')}, sorted({order['action'] for order in orders}),
                     len(orders), wall, answer['duration_ms'], skips)
@@ -1037,7 +1040,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             for via in ('composed', 'work_read'):
                 self.set_composed(via == 'composed')
                 answer, actions, count, wall, duration, skips = read(instance)
-                row[via] = {'answer': answer, 'actions': actions, 'orders': count, 'wall_ms': wall, 'duration_ms': duration, 'reachable_skips': skips}
+                row[via] = {'answer': answer, 'actions': actions, 'orders': count, 'wall_ms': wall, 'duration_ms': duration, 'reachable_skips': skips,
+                            'default_skips': self.timings[-1]['default_skips']}
             composed, old = row['composed'], row['work_read']
             if composed['answer'] != old['answer']:
                 self.record('work-read-composed-disagreement', row)
@@ -1080,20 +1084,25 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         self.workspace(instance, bulk.format(count=WORK_MOVED, branch='orbit-proof-moved'))
         self.workspace(self.default, 'git -c user.name=proof -c user.email=proof@invalid commit --quiet --allow-empty -m orbit-proof-moved')
         try:
-            moved = compare('default moved, held step pages', 'dirty')
+            moved = compare('default moved, held step', 'dirty')
         finally:
             self.workspace(self.default, 'git reset --quiet --hard HEAD~1')
             self.workspace(instance, 'git branch -D --quiet orbit-proof-moved')
-        skips = rows[-1]['composed']['reachable_skips']
-        require(moved['baseline'] == 'default_now' and moved['unpushed'] >= WORK_MOVED and len(skips) >= 2 and skips[0] == 0 and skips[1] > 0,
-                f'the moved default read {moved["baseline"]} with {moved["unpushed"]} commits over reachable pages at skips {skips}')
+        # The held step lists the default's commits past the copy's branches in one page, in the default, beside the copy's first
+        # order, and one more copy order subtracts them: five orders in three round trips, and no page of the copy's lost commits.
+        composed = rows[-1]['composed']
+        past = composed['default_skips']
+        require(moved['baseline'] == 'default_now' and moved['unpushed'] >= WORK_MOVED and not composed['reachable_skips'] and past == [0]
+                and composed['orders'] == 5,
+                f'the moved default read {moved["baseline"]} with {moved["unpushed"]} commits in {composed["orders"]} orders, copy pages '
+                f'{composed["reachable_skips"]}, default pages {past}')
 
         # The 5,000-lost shape with the default where the copy found it: nothing is inherited, so no page is read. The two work
         # trees go together and one history order counts, WORK_PAGED commits on a branch over the local one.
         self.workspace(instance, 'git checkout --quiet -b orbit-proof-bulk; ' + bulk.format(count=WORK_PAGED, branch='orbit-proof-bulk') + '; git reset --quiet --hard')
         paged = compare('5,000 lost commits, nothing inherited', 'dirty')
         composed = rows[-1]['composed']
-        require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and not composed['reachable_skips'] and composed['orders'] <= 3,
+        require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and not composed['reachable_skips'] and composed['orders'] <= 4,
                 f'the 5,000-lost shape read {paged["baseline"]} with {paged["unpushed"]} commits in {composed["orders"]} orders, pages {composed["reachable_skips"]}')
         self.stop_watch()
         self.record('work-read-composed', {'instance': instance, 'sibling': other, 'sibling_answer': neighbour, 'states': rows, 'timings': self.timings})

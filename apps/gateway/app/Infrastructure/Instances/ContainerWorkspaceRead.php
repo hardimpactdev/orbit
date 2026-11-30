@@ -547,7 +547,21 @@ final readonly class ContainerWorkspaceRead
             array_push($perTip, $query([], true, [$tip]), $query([$tip], false, []));
         }
         $folded = count(self::batches([...$first, ...$perTip])) === 1;
-        $answers = $this->history($instance, $copy, $folded ? [...$first, ...$perTip] : $first, $deadline);
+        $asks = $folded ? [...$first, ...$perTip] : $first;
+        $candidates = null;
+        if ($defaultHeads !== []) {
+            // Main's held step needs the lost commits the default reaches from its heads. Those it reaches from a head that is
+            // also one of the copy's branch commits the copy reaches too, from an exclusion, so none is lost. The rest, the
+            // default's commits past the copy's branches, are listed in the default in the same round trip as this order.
+            $known = $this->carry($instance, array_values(array_intersect($defaultHeads, $tips)), $deadline);
+            $outcomes = $this->callAll($instance, [['git.history.read', self::queries($copy, $asks), 'not_a_repository'],
+                ['git.history.read', self::queries(['project' => $default->incus_project, 'name' => $default->container_name],
+                    [['reachable' => ['tips' => [], 'tips_refs' => ['heads'], 'not' => $known, 'skip' => 0]]]), self::Unreadable]], $deadline);
+            $answers = self::answers($outcomes[0], count($asks), 'not_a_repository');
+            $candidates = $outcomes[1];
+        } else {
+            $answers = $this->history($instance, $copy, $asks, $deadline);
+        }
         $total = self::number($answers[0]);
         if ($total === 0) {
             return [0, [], []];
@@ -555,6 +569,14 @@ final readonly class ContainerWorkspaceRead
         // A lost commit the default reaches from a head the copy holds is reached in the copy too, from that head, which is one of
         // the exclusions: so a copy that holds every head of the default inherits nothing, and main's held step needs no list.
         $inheriting = $defaultHeads !== [] && count(self::masked($defaultHeads, $answers[1] ?? null)) < count($defaultHeads) && $total <= self::HeldCommits;
+        if ($inheriting) {
+            $past = self::past($candidates);
+            if ($past !== null) {
+                // The inherited commits are the lost ones among the default's commits past the copy's branches: one order
+                // subtracts them from every count (`minus`), with no list of the lost commits.
+                return $this->inheriting($instance, $copy, $query, $tips, $past, $deadline);
+            }
+        }
         if ($folded && ! $inheriting) {
             [$members, $own] = [[], []];
             foreach ($tips as $index => $tip) {
@@ -626,6 +648,60 @@ final readonly class ContainerWorkspaceRead
         usort($heads, static fn (array $a, array $b): int => strcmp($a[0], $b[0]) ?: strcmp($a[1], $b[1]));
 
         return $heads;
+    }
+
+    /**
+     * The default's commits past the copy's branches, from its `reachable` answer: [] when Git could not read the default, as main's
+     * held step then holds nothing; null when the list did not fit one page, so the lost commits are listed instead.
+     *
+     * @param  array<string, mixed>|WorkspaceReadUnknown|null  $outcome
+     * @return list<string>|null
+     */
+    private static function past(array|WorkspaceReadUnknown|null $outcome): ?array
+    {
+        if ($outcome instanceof WorkspaceReadUnknown && $outcome->reason === self::Unreadable) {
+            return [];
+        }
+        $page = self::answers($outcome ?? throw new WorkspaceReadUnknown('not_a_repository'), 1, self::Unreadable)[0];
+        if (! is_array($page) || ($page['truncated'] ?? true) !== false || count(self::oids($page['commits'] ?? [])) > self::ListEntries) {
+            return null;
+        }
+
+        return self::oids($page['commits'] ?? []);
+    }
+
+    /**
+     * The counts with the default's commits past the copy's branches (`$past`) left out, as main leaves out the inherited ones:
+     * the count, each tip's membership (one commit less with it in `minus` too) and own count, in as few orders as fit.
+     *
+     * @param  array{project: string, name: string}  $copy
+     * @param  callable(list<string>, bool, list<string>|array{blob: array{sha256: string}}): array<string, mixed>  $query
+     * @param  list<string>  $tips
+     * @param  list<string>  $past
+     * @return array{int, array<string, true>, array<string, int>}
+     */
+    private function inheriting(Instance $instance, array $copy, callable $query, array $tips, array $past, float $deadline): array
+    {
+        $minus = $this->carry($instance, $past, $deadline);
+        $queries = [$query([], true, $minus)];
+        foreach ($tips as $tip) {
+            $queries[] = $query([], true, $this->carry($instance, self::sorted([...$past, $tip]), $deadline));
+            $queries[] = $query([$tip], false, $minus);
+        }
+        $answers = [];
+        foreach (self::batches($queries) as $batch) {
+            array_push($answers, ...$this->history($instance, $copy, $batch, $deadline));
+        }
+        $count = self::number($answers[0] ?? null);
+        [$members, $own] = [[], []];
+        foreach ($tips as $index => $tip) {
+            if ($count - self::number($answers[1 + 2 * $index] ?? null) === 1) {
+                $members[$tip] = true;
+            }
+            $own[$tip] = self::number($answers[2 + 2 * $index] ?? null);
+        }
+
+        return [$count, $members, $own];
     }
 
     /**
@@ -800,10 +876,32 @@ final readonly class ContainerWorkspaceRead
      */
     private function history(Instance $instance, array $container, array $queries, float $deadline, string $failure = 'not_a_repository'): array
     {
-        $read = $this->call($instance, 'git.history.read', static fn (int $budgetMs): array => ['repository' => self::Workspace,
-            'at' => ['instance' => $container, 'user' => 'agent'], 'budget_ms' => min(10_000, $budgetMs), 'queries' => $queries], $deadline, $failure);
-        $answers = $read['answers'] ?? null;
-        if (! is_array($answers) || ! array_is_list($answers) || count($answers) !== count($queries)) {
+        return self::answers($this->call($instance, 'git.history.read', self::queries($container, $queries), $deadline, $failure), count($queries), $failure);
+    }
+
+    /**
+     * The input of a `git.history.read` of `/srv/workspace` as `agent`.
+     *
+     * @param  array{project: string, name: string}  $container
+     * @param  list<array<string, mixed>>  $queries
+     * @return callable(int): array<string, mixed>
+     */
+    private static function queries(array $container, array $queries): callable
+    {
+        return static fn (int $budgetMs): array => ['repository' => self::Workspace, 'at' => ['instance' => $container, 'user' => 'agent'],
+            'budget_ms' => min(10_000, $budgetMs), 'queries' => $queries];
+    }
+
+    /**
+     * A history read's answers in order; a read that failed throws its unknown, and an answer of the wrong shape is `$failure`.
+     *
+     * @param  array<string, mixed>|WorkspaceReadUnknown  $outcome
+     * @return list<mixed>
+     */
+    private static function answers(array|WorkspaceReadUnknown $outcome, int $count, string $failure): array
+    {
+        $answers = ($outcome instanceof WorkspaceReadUnknown ? throw $outcome : $outcome)['answers'] ?? null;
+        if (! is_array($answers) || ! array_is_list($answers) || count($answers) !== $count) {
             throw new WorkspaceReadUnknown($failure);
         }
 
