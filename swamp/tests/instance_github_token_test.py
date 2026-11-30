@@ -1,8 +1,15 @@
-"""The container's public GitHub read token refresher (swamp/ansible/files/instance-github-token.py), which `agent` runs."""
+"""The container's public GitHub read token refresher (swamp/ansible/files/instance-github-token.py), which `agent` runs.
+
+Composer is played by a stand-in that answers as Composer does: `config --global home` names the home, and
+`config --global github-oauth.github.com` reports the credential it would use, `auth.json` before `config.json`.
+"""
 
 import datetime
+import errno
+import hashlib
 import io
 import json
+import os
 import runpy
 import subprocess
 import tempfile
@@ -28,29 +35,42 @@ class Response(io.BytesIO):
 
 class RefresherTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp())
-        self.composer = self.root / "composer-home"
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.home = self.root / "home" / "agent"
+        self.home.mkdir(parents=True)
+        self.composer = self.home / ".config" / "composer"
         self.module = runpy.run_path(str(PROGRAM))
-        names = self.module["refresh"].__globals__
-        names["STATE"] = str(self.root / "state" / "github-token.json")
-        names["MODEL_ENVIRONMENT"] = str(self.root / "model.env")
-        self.state = Path(names["STATE"])
+        self.names = self.module["refresh"].__globals__
+        self.names.update(HOME=str(self.home), STATE=str(self.home / ".local/state/orbit/github-token.json"),
+                          MODEL_ENVIRONMENT=str(self.root / "model.env"), WORKSPACE=str(self.root / "srv" / "workspace"))
+        self.state = Path(self.names["STATE"])
         (self.root / "model.env").write_text("ORBIT_GITHUB_KEY=" + "a" * 64 + "\nORBIT_GITHUB_API=http://10.253.0.1:8319/orbit/v1/github\n")
         self.calls = []
-
-        def run(argv, **options):
-            self.calls.append(argv)
-            return subprocess.CompletedProcess(argv, 0, str(self.composer) + "\n", "")
-
-        self.patch = patch("subprocess.run", run)
+        self.patch = patch("subprocess.run", self.fake_composer)
         self.patch.start()
 
     def tearDown(self):
         self.patch.stop()
 
-    def answer(self, data):
-        opener = type("Opener", (), {"open": lambda _self, request, timeout: Response(json.dumps({"data": data}).encode())})()
-        return patch("urllib.request.build_opener", lambda *handlers: opener)
+    def fake_composer(self, argv, **options):
+        self.calls.append(argv)
+        if argv[-2:] == ["--global", "home"]:
+            return subprocess.CompletedProcess(argv, 0, str(self.composer) + "\n", "")
+        for name, keys in (("auth.json", ["github-oauth"]), ("config.json", ["config", "github-oauth"])):
+            value = json.loads((self.composer / name).read_text()) if (self.composer / name).exists() else {}
+            for key in keys + ["github.com"]:
+                value = value.get(key) if isinstance(value, dict) else None
+            if value is not None:
+                return subprocess.CompletedProcess(argv, 0, value + "\n", "")
+        return subprocess.CompletedProcess(argv, 1, "", '[RuntimeException]\n  Setting github-oauth.github.com does not exist or is not defined\n')
+
+    def answer(self, data, during=None):
+        def open_(_self, request, timeout):
+            if during is not None:
+                during()
+            return Response(json.dumps({"data": data}).encode())
+
+        return patch("urllib.request.build_opener", lambda *handlers: type("Opener", (), {"open": open_})())
 
     def refused(self):
         def fail(_self, request, timeout):
@@ -58,48 +78,99 @@ class RefresherTest(unittest.TestCase):
 
         return patch("urllib.request.build_opener", lambda *handlers: type("Opener", (), {"open": fail})())
 
-    def refresh(self, data=None, fail=False):
-        with self.refused() if fail else self.answer(data):
-            self.module["refresh"]()
+    def refresh(self, data=None, fail=False, during=None):
+        with self.refused() if fail else self.answer(data, during):
+            try:
+                self.module["refresh"]()
+            except self.names["Refused"] as refusal:
+                return str(refusal)
+        return None
 
     def auth(self):
         path = self.composer / "auth.json"
         return json.loads(path.read_text()) if path.exists() else None
 
+    def write(self, name, value):
+        self.composer.mkdir(parents=True, exist_ok=True)
+        (self.composer / name).write_text(json.dumps(value))
+
     def test_writes_the_token_where_composer_names_its_home_and_keeps_every_other_entry(self):
-        self.composer.mkdir()
-        (self.composer / "auth.json").write_text(json.dumps({"http-basic": {"repo.example": {"username": "u", "password": "p"}}}))
+        self.write("auth.json", {"http-basic": {"repo.example": {"username": "u", "password": "p"}}})
         self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
         self.assertEqual(self.auth(), {"http-basic": {"repo.example": {"username": "u", "password": "p"}},
                                        "github-oauth": {"github.com": "ghs_one"}})
         self.assertEqual((self.composer / "auth.json").stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.state.stat().st_mode & 0o777, 0o600)
-        # Composer names the file; no token is an argument of any command.
-        self.assertEqual(self.calls, [["composer", "config", "--global", "home"]])
+        # The state holds only the token's hash, never the token.
+        self.assertNotIn("ghs_one", self.state.read_text())
+        self.assertEqual(json.loads(self.state.read_text())["tokens"][0]["sha256"], hashlib.sha256(b"ghs_one").hexdigest())
+        # No token is an argument of any command.
+        self.assertFalse(any("ghs_one" in " ".join(call) for call in self.calls))
 
-    def test_replaces_its_own_token_and_never_an_agents_own_credential(self):
+    def test_refuses_a_composer_home_inside_a_checkout_or_outside_agents_home(self):
+        checkout = self.root / "srv" / "workspace"
+        (checkout / ".git").mkdir(parents=True)
+        for home in (checkout / "composer-home", self.root / "elsewhere", self.home / "project" / "vendor-home"):
+            if home.parent.name == "project":
+                (home.parent / ".git").mkdir(parents=True, exist_ok=True)
+            self.composer = home
+            refusal = self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+            self.assertIn("nothing is written", refusal)
+            self.assertFalse((home / "auth.json").exists())
+        # A link inside the home that leads out of it is refused too.
+        (self.home / ".config").mkdir(exist_ok=True)
+        (self.home / ".config" / "composer").symlink_to(checkout)
+        self.composer = self.home / ".config" / "composer"
+        self.assertIn("outside agent's home", self.refresh({"token": "ghs_one", "expires_at": stamp(50)}))
+        self.assertFalse((checkout / "auth.json").exists())
+
+    def test_never_overrides_agents_own_credential_from_auth_or_config(self):
+        self.write("config.json", {"config": {"github-oauth": {"github.com": "ghp_in_config"}}})
+        self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+        self.assertIsNone(self.auth())
+        (self.composer / "config.json").unlink()
+        self.write("auth.json", {"github-oauth": {"github.com": "ghp_in_auth"}})
+        self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+        self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghp_in_auth"}})
+
+    def test_an_update_made_during_the_fetch_wins(self):
+        self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+        self.refresh({"token": "ghs_two", "expires_at": stamp(60)},
+                     during=lambda: self.write("auth.json", {"github-oauth": {"github.com": "ghp_set_meanwhile"}}))
+        self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghp_set_meanwhile"}})
+
+    def test_replaces_and_removes_only_its_own_expired_token_even_when_the_fetch_fails(self):
+        self.write("auth.json", {"bitbucket-oauth": {"x": "y"}})
         self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
         self.refresh({"token": "ghs_two", "expires_at": stamp(60)})
-        self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghs_two"}})
-        (self.composer / "auth.json").write_text(json.dumps({"github-oauth": {"github.com": "ghp_agents_own"}}))
-        self.refresh({"token": "ghs_three", "expires_at": stamp(60)})
-        self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghp_agents_own"}})
-
-    def test_removes_its_expired_token_on_a_tick_whose_fetch_fails_but_never_an_agents_own(self):
-        self.composer.mkdir()
-        (self.composer / "auth.json").write_text(json.dumps({"bitbucket-oauth": {"x": "y"}}))
-        self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+        self.assertEqual(self.auth()["github-oauth"], {"github.com": "ghs_two"})
         self.refresh(fail=True)
-        self.assertEqual(self.auth()["github-oauth"], {"github.com": "ghs_one"})
-        self.state.write_text(json.dumps({"token": "ghs_one", "expires_at": stamp(-1)}))
+        self.assertEqual(self.auth()["github-oauth"], {"github.com": "ghs_two"})
+        state = json.loads(self.state.read_text())
+        state["tokens"][0]["expires_at"] = stamp(-1)
+        self.state.write_text(json.dumps(state))
         self.refresh(fail=True)
         self.assertEqual(self.auth(), {"bitbucket-oauth": {"x": "y"}})
-        self.assertFalse(self.state.exists())
-        # An expired state never removes a credential that agent set since.
-        (self.composer / "auth.json").write_text(json.dumps({"github-oauth": {"github.com": "ghp_agents_own"}}))
-        self.state.write_text(json.dumps({"token": "ghs_one", "expires_at": stamp(-1)}))
-        self.refresh(fail=True)
-        self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghp_agents_own"}})
+
+    def test_a_full_disk_on_the_state_write_writes_nothing_and_the_next_run_recovers(self):
+        self.refresh({"token": "ghs_one", "expires_at": stamp(50)})
+        real = os.open
+
+        def full(path, flags, mode=0o777, **kwargs):
+            if str(path).startswith(str(self.state)):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(path, flags, mode, **kwargs)
+
+        with patch("os.open", full):
+            self.refresh({"token": "ghs_two", "expires_at": stamp(60)})
+        # The credential stays Orbit's last recorded token, and no partial state is left.
+        self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghs_one"}})
+        self.assertEqual([p.name for p in self.state.parent.iterdir()], ["github-token.json"])
+        self.refresh({"token": "ghs_three", "expires_at": stamp(60)})
+        self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghs_three"}})
+        # A token whose hash is anywhere in the history is Orbit's: after an interrupted credential write, it still rotates.
+        self.write("auth.json", {"github-oauth": {"github.com": "ghs_one"}})
+        self.refresh({"token": "ghs_four", "expires_at": stamp(60)})
+        self.assertEqual(self.auth(), {"github-oauth": {"github.com": "ghs_four"}})
 
     def test_refuses_an_answer_without_a_valid_unexpired_token(self):
         for data in ({"token": "ghs_x", "expires_at": stamp(-5)}, {"token": "bad token", "expires_at": stamp(50)}, None):

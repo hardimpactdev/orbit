@@ -52,6 +52,10 @@ Deploy, automatic deploy, development create, production clone, and source-readi
 | `deployment.source_access_unsupported` | 409 | Development deployment requires `github_app` (migration still accepts `gh_cli`). |
 | `source.read_timed_out`, `source.head_unavailable` | Operation | Migration could not reach source (30s timeout) or read the default branch. |
 
+## Container Composer credentials
+
+The App also gives development containers a read token for Composer, so they do not spend their Node's anonymous `api.github.com` budget ([GitHub read token](/reference/development-containers#github-read-token)). Each request mints a `metadata: read` installation token on one public repository. The Gateway checks that the repository is public with the token it just minted, never anonymously, and remembers a public repository for an hour. For a private repository it revokes the token and refuses.
+
 ## Services dependency credentials
 
 When `ORBIT_DEPENDENCY_DETECTION_SERVICES_NODE_ID` is set, that Services Node can call `POST /api/v1/projects/{project}/dependency-read-token` with `{}` over WireGuard. It receives a 1-hour `contents: read` and `pull_requests: read` token (`Cache-Control: no-store`, 5-second timeout, no CLI fallback). Error codes are `dependency_token.forbidden` (403), `project.not_found` (404), `dependency_token.repository_unavailable` (422), `dependency_token.refused` (403), and `dependency_token.unavailable` (503).

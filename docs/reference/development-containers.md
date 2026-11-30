@@ -193,13 +193,17 @@ A clone's model environment (`~/.config/orbit/model.env`) holds `ORBIT_GITHUB_KE
 
 `GET /orbit/v1/github/token` on the Node's [model forwarder](/reference/ai-router#orbit-routes-for-task-copies) goes to `/api/v1/github/token`. The route requires the container's key, sent from its own Node's WireGuard address. It allows 12 calls an hour per container.
 
-The answer holds `token` and `expires_at`. The token is an App installation token with only `metadata: read`. Its one repository must be public on GitHub: `ORBIT_GITHUB_PUBLIC_READ_REPOSITORY`, by default `hardimpactdev/orbit`. Such a token reads only public data, at the App's rate limit. Composer's public dists need no `contents` scope. Each request mints its own token, which no other container holds.
+The answer holds `token` and `expires_at`. The token is an App installation token with only `metadata: read`. Its one repository must be public on GitHub: `ORBIT_GITHUB_PUBLIC_READ_REPOSITORY`, by default `hardimpactdev/orbit`. Such a token reads only public data, at the App's rate limit. Composer's public dists need no `contents` scope. Each request mints its own token, which no other container holds. The Gateway checks the repository's visibility with the token it just minted, never anonymously, and remembers a public repository for an hour. For a private repository it revokes the token and refuses.
 
 #### The refresher
 
-`agent` runs `/usr/local/libexec/orbit-github-token` from `orbit-github-token.timer`, 5 seconds after boot and then every 40 minutes. It asks the token route and sets `github-oauth.github.com` in `agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. The token is never a command argument. Other entries in the file stay, and nothing lands in the workspace.
+`agent` runs `/usr/local/libexec/orbit-github-token` from `orbit-github-token.timer`, 5 seconds after boot and then every 40 minutes. It asks the token route and sets `github-oauth.github.com` in `agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. The token is never a command argument. Other entries in the file stay.
 
-The refresher keeps the token it wrote last and its expiry in `~/.local/state/orbit/github-token.json`. That file survives a reboot, so the refresher still knows its own token afterwards. It changes the entry only when it is absent or still holds that token, so a credential that `agent` sets stays. Each run first removes Orbit's token once it has expired, even when the fetch then fails, and Composer reads anonymously again.
+The refresher writes only inside `agent`'s home, after it resolves every link. It skips a Composer home under the workspace, inside any Git checkout, or outside the home, such as one that `COMPOSER_HOME` names, and logs why.
+
+It never overrides a credential of `agent`'s own. It asks Composer which `github-oauth.github.com` credential Composer would use, from `auth.json` or `config.json`. It writes only when Composer has none, or the credential is one of Orbit's. Just before it writes, it asks Composer again, so a credential that `agent` sets during the fetch wins.
+
+`~/.local/state/orbit/github-token.json` records the SHA-256 hash and expiry of each token the refresher wrote, never the token itself. The record is written first, then the credential; if the record cannot be written, nothing is. A credential whose hash is in the record is Orbit's, so the refresher can still rotate or remove it after an interrupted run or a reboot. Each run first removes Orbit's token once it has expired, even when the fetch then fails, and Composer reads anonymously again.
 
 #### Limits
 

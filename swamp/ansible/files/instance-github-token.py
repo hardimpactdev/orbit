@@ -3,13 +3,18 @@
 
 `agent` runs it from `orbit-github-token.timer`, 5 seconds after boot and every 40 minutes. It asks the container's own GitHub token
 route on the Node's forwarder, with the container's GitHub key from the model environment, and sets `github-oauth.github.com` in
-`agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. It never replaces a credential that
-`agent` set: it writes only when the entry is absent or still holds the token Orbit wrote last, which its state file in `agent`'s
-state folder records with its expiry. Each run first removes Orbit's expired token, even when the fetch then fails, so Composer goes
-back to anonymous. The token never appears in an argument or the output.
+`agent`'s global Composer `auth.json`, in the home that `composer config --global home` names. It writes only inside `agent`'s home,
+never in a Git checkout, and never through a link that leaves the home.
+
+It never overrides a credential of `agent`'s own: Composer itself reports the credential it would use, from `auth.json` and
+`config.json` alike, and the refresher writes only when there is none or it is one of Orbit's. Its state file holds only the SHA-256
+hashes and expiries of the tokens it wrote, so a token whose hash is in it is Orbit's. The state is written before the credential, and
+nothing is written when the state cannot be. Right before it writes, it asks Composer again, so an update made during the fetch wins.
+Each run first removes Orbit's expired token, even when the fetch then fails. The token never appears in an argument or the output.
 """
 
 import datetime
+import hashlib
 import json
 import os
 import subprocess
@@ -20,6 +25,13 @@ HOME = os.path.expanduser("~")
 MODEL_ENVIRONMENT = os.path.join(HOME, ".config", "orbit", "model.env")
 STATE = os.path.join(HOME, ".local", "state", "orbit", "github-token.json")
 HOST = "github.com"
+SETTING = "github-oauth." + HOST
+HISTORY = 8
+WORKSPACE = "/srv/workspace"
+
+
+class Refused(Exception):
+    pass
 
 
 def now():
@@ -31,6 +43,10 @@ def expiry(value):
         return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     except (TypeError, ValueError):
         return None
+
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def valid(issued):
@@ -53,37 +69,64 @@ def read_json(path):
 def write_private(path, content):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     temporary = path + ".orbit"
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w") as handle:
-        handle.write(content)
-    os.replace(temporary, path)
-
-
-def composer_auth():
-    """The `auth.json` of `agent`'s global Composer home, as Composer itself resolves it, or None without Composer."""
     try:
-        home = subprocess.run(["composer", "config", "--global", "home"], capture_output=True, text=True, timeout=60,
-                              env={**os.environ, "COMPOSER_NO_INTERACTION": "1"})
-    except (OSError, subprocess.TimeoutExpired):
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "w") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+        raise
+
+
+def composer(*arguments):
+    try:
+        return subprocess.run(["composer", "--no-interaction", *arguments], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exception:
+        raise Refused(f"composer failed: {type(exception).__name__}") from exception
+
+
+def destination():
+    """`agent`'s global `auth.json` that Composer names, resolved, or Refused when it is not inside `agent`'s own home."""
+    found = composer("config", "--global", "home")
+    folder = found.stdout.strip()
+    if found.returncode != 0 or not folder.startswith("/"):
+        raise Refused("no global Composer home")
+    home = os.path.realpath(HOME)
+    path = os.path.realpath(os.path.join(folder, "auth.json"))
+    inside = lambda root: path.startswith(root.rstrip("/") + "/")  # noqa: E731
+    if not inside(home) or inside(os.path.realpath(WORKSPACE)):
+        raise Refused("the global Composer home is outside agent's home; nothing is written")
+    # No Git checkout between the home and the file: a Project's files never hold Orbit's token.
+    parent = os.path.dirname(path)
+    while parent.startswith(home.rstrip("/") + "/"):
+        if os.path.lexists(os.path.join(parent, ".git")):
+            raise Refused("the global Composer home is inside a Git checkout; nothing is written")
+        parent = os.path.dirname(parent)
+    return path
+
+
+def in_use():
+    """The `github-oauth.github.com` credential Composer would use, from auth.json or config.json, or None."""
+    shown = composer("config", "--global", SETTING)
+    if shown.returncode == 0:
+        return shown.stdout.strip() or None
+    if "is not defined" in shown.stderr:
         return None
-    folder = home.stdout.strip()
-    return os.path.join(folder, "auth.json") if home.returncode == 0 and folder.startswith("/") else None
+    raise Refused("composer could not read its GitHub credential")
 
 
-def current(path):
+def put(path, token, expected):
+    """Sets, or with None removes, the one entry in auth.json, when it still holds `expected`; every other entry stays."""
     auth = read_json(path) if os.path.exists(path) else {}
     if not isinstance(auth, dict):
-        return None, None
-    oauth = auth.get("github-oauth")
-    return auth, oauth.get(HOST) if isinstance(oauth, dict) else None
-
-
-def put(path, token):
-    """Sets, or with None removes, the one entry; every other entry of the file stays as it is."""
-    auth, _ = current(path)
-    if auth is None:
-        return
+        raise Refused("agent's auth.json is not a JSON object; nothing is written")
     oauth = auth.get("github-oauth") if isinstance(auth.get("github-oauth"), dict) else {}
+    if oauth.get(HOST) not in (None, expected):
+        raise Refused("agent's auth.json holds another GitHub credential; nothing is written")
     if token is None:
         oauth.pop(HOST, None)
     else:
@@ -96,6 +139,16 @@ def put(path, token):
         write_private(path, json.dumps(auth, indent=4) + "\n")
     elif os.path.exists(path):
         os.unlink(path)
+
+
+def history():
+    state = read_json(STATE)
+    entries = state.get("tokens") if isinstance(state, dict) else None
+    return [e for e in entries if isinstance(e, dict) and isinstance(e.get("sha256"), str)] if isinstance(entries, list) else []
+
+
+def ours(token, entries):
+    return next((entry for entry in entries if entry["sha256"] == digest(token)), None) if token is not None else None
 
 
 def fetch():
@@ -123,29 +176,39 @@ def fetch():
 
 
 def refresh():
-    path = composer_auth()
-    if path is None:
-        print("no global Composer home", file=sys.stderr)
+    path = destination()
+    entries = history()
+    held = in_use()
+    mine = ours(held, entries)
+    if held is not None and mine is None:
+        print("a GitHub credential of agent's own is set; Orbit's token is not written")
         return
-    state = read_json(STATE)
-    ours = state.get("token") if isinstance(state, dict) else None
-    _, held = current(path)
     # Orbit's own token past its expiry goes first, whatever the fetch does.
-    if ours is not None and not valid(state):
-        if held == ours:
-            put(path, None)
-            held = None
-        os.unlink(STATE)
+    if mine is not None and (expiry(mine.get("expires_at")) or now()) <= now():
+        if in_use() == held:
+            put(path, None, held)
+        held = None
     issued = fetch()
     if not valid(issued):
         return
-    if held is not None and held != ours:
-        print("a GitHub credential of agent's own is set; Orbit's token is not written")
+    # The state first: a credential is written only when its hash is on record, so the next run knows it as Orbit's.
+    kept = [entry for entry in entries if (expiry(entry.get("expires_at")) or now()) > now() - datetime.timedelta(days=1)]
+    try:
+        write_private(STATE, json.dumps({"tokens": ([{"sha256": digest(issued["token"]), "expires_at": issued["expires_at"]}]
+                                                    + kept)[:HISTORY]}))
+    except OSError as exception:
+        print(f"state not written ({type(exception).__name__}); nothing is written", file=sys.stderr)
         return
-    put(path, issued["token"])
-    write_private(STATE, json.dumps({"token": issued["token"], "expires_at": issued["expires_at"]}))
+    # Compare and swap: an update made during the fetch wins.
+    if in_use() != held:
+        print("agent's GitHub credential changed during the refresh; Orbit's token is not written")
+        return
+    put(path, issued["token"], held)
     print(f"token written, expires {issued['expires_at']}")
 
 
 if __name__ == "__main__":
-    refresh()
+    try:
+        refresh()
+    except Refused as refusal:
+        print(str(refusal), file=sys.stderr)

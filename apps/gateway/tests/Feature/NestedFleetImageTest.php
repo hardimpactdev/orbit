@@ -39,9 +39,9 @@ it('pins the normal image definition and its complete digest', function (): void
     // The release must announce both new aliases; only an approved Node converge builds them. `bind9-dnsutils` (dig) changed them
     // again from orbit-instance-0139a556d054 and orbit-instance-nested-0ef94d86a37f. The GitHub read token's refresher changed them from
     // orbit-instance-eb38ba07f824 and orbit-instance-nested-44da5f4b694f.
-    expect($normal['alias'])->toBe('orbit-instance-cd194e5dc7fd')
+    expect($normal['alias'])->toBe('orbit-instance-e5c0db9c1824')
         ->and(hash('sha256', json_encode($normal, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)))
-        ->toBe('9eeb8a530c4224478cb4257b648a02e56b5b08811bafa382453b462a1f4277f5');
+        ->toBe('fae3efbe5f9f7a21c355f9352a18c7b3501aea4dbd3872743d86e54bacabed73');
 });
 
 it('names the runtime folder\'s trust module in agent\'s NSS store of both images, so Chromium trusts the Orbit root CA', function (): void {
@@ -69,7 +69,7 @@ it('names the runtime folder\'s trust module in agent\'s NSS store of both image
 
 it('pins the nested image definition for a planned Node converge', function (): void {
     // The script repair is also in the nested image. This pins the definition a later approved Node converge must build.
-    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-d0a8a75cfa2b');
+    expect(InstanceImage::for('10.253.0.1', nestedImageIncus())['alias'])->toBe('orbit-instance-nested-365c1d35964a');
 });
 
 it('gives a Node without the switch the same host intent members as before, and a switched-on Node only the nested image more', function (): void {

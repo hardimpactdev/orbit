@@ -50,6 +50,7 @@ function fakePublicGitHub(bool $public = true): void
         'api.github.com/app/installations/7/access_tokens' => Http::response(['token' => 'ghs_publicread', 'expires_at' => now()->addHour()->utc()->format('Y-m-d\TH:i:s\Z'),
             'permissions' => ['metadata' => 'read']], 201),
         'api.github.com/installation/repositories*' => Http::response(['total_count' => 1, 'repositories' => [['full_name' => 'hardimpactdev/orbit']]]),
+        'api.github.com/installation/token' => Http::response(null, 204),
     ]);
 }
 
@@ -84,7 +85,12 @@ it('answers the container\'s own key from its own Node with a metadata-only toke
     expect($first->json('data.expires_at'))->toMatch('/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\z/')
         ->and($second->json('data.token'))->toBe('ghs_publicread');
     // A mint for each answer, so no token is shared between holders, each asking only `metadata: read` on the one public repository.
-    Http::assertSentCount(8);
+    // The visibility is read once, with the minted token, and remembered: 4 calls, then 3.
+    Http::assertSentCount(7);
+    // Every call is authenticated: the App's JWT for the mint, the minted token for the visibility. None spends the anonymous budget.
+    Http::assertNotSent(static fn (Request $request): bool => ! $request->hasHeader('Authorization'));
+    Http::assertSent(static fn (Request $request): bool => $request->method() === 'GET' && str_ends_with($request->url(), '/repos/hardimpactdev/orbit')
+        && $request->header('Authorization') === ['Bearer ghs_publicread']);
     expect(count(array_filter(Http::recorded()->all(), static fn (array $pair): bool => str_ends_with($pair[0]->url(), '/access_tokens'))))->toBe(2);
     Http::assertSent(static fn (Request $request): bool => str_ends_with($request->url(), '/app/installations/7/access_tokens')
         && $request->data() === ['repositories' => ['orbit'], 'permissions' => ['metadata' => 'read']]);
@@ -100,7 +106,9 @@ it('refuses another Node, a wrong key, a private repository and a caller past it
         ->assertStatus(401)->assertJsonPath('error.code', 'github_token.key_invalid');
     $this->withServerVariables(['REMOTE_ADDR' => '10.44.0.71'])->withToken($key)->getJson('/api/v1/github/token')
         ->assertStatus(503)->assertJsonPath('error.code', 'github_token.unconfigured');
-    Http::assertNotSent(static fn (Request $request): bool => str_contains($request->url(), 'access_tokens'));
+    // The token minted for the check is revoked, and no call went out anonymously.
+    Http::assertSent(static fn (Request $request): bool => $request->method() === 'DELETE' && str_ends_with($request->url(), '/installation/token'));
+    Http::assertNotSent(static fn (Request $request): bool => ! $request->hasHeader('Authorization'));
     for ($call = 1; $call < InstanceGitHubTokenController::PerHour; $call++) {
         $this->withServerVariables(['REMOTE_ADDR' => '10.44.0.71'])->withToken($key)->getJson('/api/v1/github/token')->assertStatus(503);
     }
