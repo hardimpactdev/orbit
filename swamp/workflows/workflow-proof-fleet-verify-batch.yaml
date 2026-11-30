@@ -42,6 +42,11 @@ inputs:
       items:
         type: string
       minItems: 1
+    # The seconds the runner step may take: the batch's own deadline, counted from its start, less the bounds of its reset and setup.
+    # 0: the parent could not read the budget from a runner that has `--budgets`. The batch does not start, and its cases fail.
+    runner_seconds:
+      type: integer
+      minimum: 0
   required:
   - ssh_execution
   - checkout_path
@@ -53,6 +58,7 @@ inputs:
   - setup
   - reset
   - cases
+  - runner_seconds
   additionalProperties: false
 jobs:
 - name: start
@@ -62,7 +68,7 @@ jobs:
   - name: restore
     labels: {role: swamp}
     # A task copy resets its fleet in `reset` instead.
-    guard: '${{ !(has(inputs.restore) && inputs.restore) || size(inputs.runner_prefix) > 0 }}'
+    guard: '${{ !(has(inputs.restore) && inputs.restore) || size(inputs.runner_prefix) > 0 || inputs.runner_seconds == 0 }}'
     allowFailure: true
     writes: true
     task:
@@ -74,7 +80,7 @@ jobs:
   # Gateway sets it for the first batch and after each batch that can change the fleet (docs/cli/proof/run.mmd). A reset that fails stops the batch.
   - name: reset
     labels: {role: swamp}
-    guard: '${{ !(has(inputs.restore) && inputs.restore) || size(inputs.reset) == 0 }}'
+    guard: '${{ !(has(inputs.restore) && inputs.restore) || size(inputs.reset) == 0 || inputs.runner_seconds == 0 }}'
     allowFailure: true
     writes: true
     task:
@@ -83,9 +89,10 @@ jobs:
       inputs:
         intent: ${{ inputs.reset }}
   # A copy batch that asks for a start from `base` but has no reset (a run that an older Gateway admitted) does not start: its start state is unknown, so its cases are unrun.
+  # A batch with no budget (runner_seconds 0) does not start either; with no setup its runner step is skipped too.
   - name: setup
     labels: {role: swamp}
-    guard: '${{ has(inputs.restore) && inputs.restore && size(inputs.runner_prefix) > 0 && size(inputs.reset) == 0 }}'
+    guard: '${{ (has(inputs.restore) && inputs.restore && size(inputs.runner_prefix) > 0 && size(inputs.reset) == 0) || inputs.runner_seconds == 0 }}'
     allowFailure: true
     dependsOn:
     - step: restore
@@ -127,7 +134,7 @@ jobs:
   # A case that did not pass triggers no restore: cases use their own resources, and the next batch restores anyway.
   - name: batch
     labels: {role: swamp}
-    guard: '${{ steps.?restore.?status.orValue("") == "failed" || steps.?reset.?status.orValue("") == "failed" || !steps.?setup.?outputs.?stdout.orValue("").contains("\"setup\": \"ok\"") }}'
+    guard: '${{ steps.?restore.?status.orValue("") == "failed" || steps.?reset.?status.orValue("") == "failed" || !steps.?setup.?outputs.?stdout.orValue("").contains("\"setup\": \"ok\"") || inputs.runner_seconds == 0 }}'
     allowFailure: true
     writes: true
     task:
@@ -150,7 +157,7 @@ jobs:
       inputs:
         hosts: name:target
         okExitCodes: any
-        timeoutSec: 3600
+        timeoutSec: ${{ inputs.runner_seconds }}
         sudo: '${{ size(inputs.runner_prefix) > 0 }}'
         argv: '${{ inputs.runner_prefix + ["python3", inputs.checkout_path + "/swamp/proof/runner/runner.py", "batch", inputs.batch, "--file", inputs.checkout_path + "/" + inputs.file, "--evidence", inputs.checkout_path + "/.orbit-artifacts/" + string(inputs.group_id) + "/verify", "--only", inputs.cases.join(" ")] }}'
 - name: report
@@ -161,6 +168,7 @@ jobs:
   steps:
   # The verdict lines of the batch. A case with no line gets one of its own, so every case has one: unrun when the batch step printed nothing (the batch was
   # stopped before it), failed when it printed lines but none for the case (the runner stopped, or the output was cut).
+  # A batch with no budget (runner_seconds 0) never started: each case fails, cause infrastructure, with the code `proof.batch_budget_unread`.
   # When the reset of a copy's fleet failed, the line says so with the reset's reason (its `reason=` line: safe to show, at most 300
   # characters, no quote or backslash), so the author sees why the batch did not run.
   - name: report
@@ -172,7 +180,10 @@ jobs:
       methodName: execute
       inputs:
         run: |
-          printf '%s\n%s\n' "$LINES" "$RESET"
+          printf '%s\n%s\n%s\n' "$LINES" "$RESET" "$AGENT"
         env:
+          # The agent delivery that the batch's setup installed and verified on the nested Nodes: its commit and digest name the executor the
+          # cases ran. A setup that printed none gives `agent: null`, which the Gateway refuses as an unknown executor.
+          AGENT: '${{ [steps.?setup.?outputs.?stdout.orValue("").split("\n").filter(l, l.startsWith("{") && l.contains("\"agent\""))].map(a, size(a) > 0 ? a.join("\n") : "{\"batch\": \"" + inputs.batch + "\", \"agent\": null}")[0] }}'
           RESET: '${{ steps.?reset.?outputs.?result.?stdout.orValue("").split("\n").filter(l, l.startsWith("{") && l.contains("\"reset_seconds\"")).map(l, "{\"batch\": \"" + inputs.batch + "\", \"reset\": " + l + "}").join("\n") }}'
-          LINES: '${{ [steps.?batch.?outputs.?stdout.orValue("").split("\n").map(l, l.trim()).filter(l, l.contains("\"verdict\""))].map(got, (got.join("\n") + inputs.cases.filter(c, !got.exists(l, l.contains("\"id\": \"" + c + "\""))).map(c, "\n{\"id\": \"" + c + "\", \"verdict\": \"" + (size(got) == 0 ? "unrun" : "failed") + "\", \"cause\": \"infrastructure\", \"secs\": 0, \"failed\": [\"" + (size(got) == 0 ? (steps.?reset.?status.orValue("") == "failed" ? "run stopped: the fleet reset failed" + [steps.?reset.?outputs.?result.?stdout.orValue("").split("\n").filter(l, l.startsWith("reason="))].map(r, size(r) > 0 ? ": " + r[0].split("reason=", 2)[1] : "")[0] : "run stopped: the batch setup did not succeed") : "the case printed no verdict") + "\"]}").join("")).trim())[0] }}'
+          LINES: '${{ [steps.?batch.?outputs.?stdout.orValue("").split("\n").map(l, l.trim()).filter(l, l.contains("\"verdict\""))].map(got, (got.join("\n") + inputs.cases.filter(c, !got.exists(l, l.contains("\"id\": \"" + c + "\""))).map(c, "\n{\"id\": \"" + c + "\", \"verdict\": \"" + (size(got) == 0 && inputs.runner_seconds > 0 ? "unrun" : "failed") + "\", \"cause\": \"infrastructure\", \"secs\": 0, \"failed\": [\"" + (size(got) == 0 && inputs.runner_seconds == 0 ? "proof.batch_budget_unread: the runner has --budgets but its budget for batch " + inputs.batch + " was not read, so the batch did not start" : size(got) == 0 ? (steps.?reset.?status.orValue("") == "failed" ? "run stopped: the fleet reset failed" + [steps.?reset.?outputs.?result.?stdout.orValue("").split("\n").filter(l, l.startsWith("reason="))].map(r, size(r) > 0 ? ": " + r[0].split("reason=", 2)[1] : "")[0] : "run stopped: the batch setup did not succeed") : "the case printed no verdict") + "\"]}").join("")).trim())[0] }}'

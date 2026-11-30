@@ -104,6 +104,8 @@ Role removal stops the timer and deletes the script, unit files, and `.prom` fil
 
 ### Proof copies on a CI Node
 
+A proof's batch setup reuses the converge's executor tasks on the nested fleet of a copy. `swamp/ansible/proof-executors.yml` imports `tasks/node-executor.yml` for each nested Node whose roles enable a family, with the install the nested Gateway plans. The cases then run the proof's one executor delivery ([the agent under test](/cli/proof/proof#the-agent-under-test)).
+
 `ProofCopyHosts` classifies every Node with `ci-runner` into three rules for [proof](/cli/proof/run) copies (each copy consumes one CI place):
 
 | Classification | Requirements | Behavior |

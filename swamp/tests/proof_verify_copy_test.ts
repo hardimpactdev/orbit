@@ -105,6 +105,106 @@ Deno.test("a copy resets its fleet before every batch, the first included; a VM 
     assertEquals([0, 1].map((i) => batchInputs(ciIntent, i)), [{ restore: false, reset: {} }, { restore: true, reset: {} }]);
 });
 
+// The budget lookup (`budgets`), judged once in `runner seconds` for both dispatches. The plan holds both batches of instance:destroy.
+const budgetPlan = "fresh-fleet 0 work-read-ordinary\nreal-copy-shapes 0 work-read-real-copy-shapes";
+const runnerFile = new URL("../proof/runner/runner.py", import.meta.url).pathname;
+const destroyCases = new URL("../proof/instance/destroy.cases.yaml", import.meta.url).pathname;
+// The runner of this head, or the same runner as a head before `--budgets` had it: argparse never registers the option.
+const runnerBudgets = (older: boolean) => {
+    const older_ = older ? 'add = argparse._ActionsContainer.add_argument\nargparse._ActionsContainer.add_argument = lambda self, *a, **k: None if "--budgets" in a else add(self, *a, **k)\n' : "";
+    const code = `import argparse, sys\nsys.path.insert(0, sys.argv[1])\n${older_}import runner\nsys.exit(runner.main(sys.argv[2:]))`;
+    const done = new Deno.Command("python3", { args: ["-I", "-c", code, runnerFile.replace(/\/runner\.py$/, ""), "plan", "--budgets", "--file", destroyCases] }).outputSync();
+    const text = new TextDecoder();
+    return { exitCode: BigInt(done.code), stdout: text.decode(done.stdout), stderr: text.decode(done.stderr) };
+};
+// What the parent hands each batch child: `runner seconds` judges the lookup, then each dispatch picks its batch's line.
+const dispatched = (budgets: Record<string, unknown> | undefined, batch: string, dispatch = "batch-${{ self._index }}") => {
+    const steps: Record<string, unknown> = { plan: { outputs: { stdout: budgetPlan } }, ...(budgets === undefined ? {} : { budgets: { outputs: budgets } }) };
+    const env = step(parent, "runner seconds").task.inputs!.env as unknown as Record<string, string>;
+    const judged = new Deno.Command("sh", { args: ["-c", String(step(parent, "runner seconds").task.inputs!.run)],
+        env: { SECONDS_OF: String(cel(env.SECONDS_OF, { inputs: parentInputs(copyIntent), steps })) } }).outputSync();
+    return cel(step(parent, dispatch).task.inputs!.runner_seconds,
+        { inputs: parentInputs(copyIntent), self: { _index: 0n, batch: { batch } }, steps: { "runner seconds": { outputs: { stdout: new TextDecoder().decode(judged.stdout) } } } });
+};
+const bothDispatches = ["batch-${{ self._index }}", "fail-batch-${{ self._index }}"];
+// The child for a batch of real-copy-shapes, given what the parent dispatched.
+const shapesChild = (runnerSeconds: unknown) => ({ ...childInputs(prefix, true, reset), batch: "real-copy-shapes", cases: ["work-read-real-copy-shapes"], runner_seconds: runnerSeconds });
+
+Deno.test("each batch's runner step takes what the batch's own deadline leaves it, read from the copy's own runner", () => {
+    const read = runnerBudgets(false);
+    assertEquals(read.exitCode, 0n, read.stderr);
+    for (const dispatch of bothDispatches) {
+        assertEquals([dispatched(read, "fresh-fleet", dispatch), dispatched(read, "real-copy-shapes", dispatch)], [3120n, 1920n], dispatch);
+    }
+    // The budgets come from the copy's own runner, as agent in the copy; every exit reaches the judge.
+    const budgetStep = step(parent, "budgets") as Step & { allowFailure?: boolean };
+    assert(budgetStep.allowFailure);
+    assertEquals(budgetStep.task.inputs!.okExitCodes, "any");
+    assertEquals(sshOf(budgetStep, { inputs: parentInputs(copyIntent) }).argv,
+        [...prefix, "python3", "/srv/workspace/swamp/proof/runner/runner.py", "plan", "--budgets", "--file", "/srv/workspace/" + String(copyIntent.file)]);
+    assertEquals(cel(step(child, "batch").task.inputs!.timeoutSec, { inputs: { ...childInputs(prefix, true, reset), runner_seconds: 1920n } }), 1920n);
+    assert(child.inputs.required.includes("runner_seconds"));
+    // The lookup shares the build's SSH lock, so it starts only once a long build has ended.
+    const ran = runWorkflow("workflow-proof-fleet-verify.yaml", "proof.verify", copyIntent, {
+        "Read the runner plan": { outputs: { stdout: plan } }, "Build the agent under test": { duration: 1500 }, plan: { outputs: { stdout: plan } },
+    }, () => ({}));
+    assertEquals(ran.budgets.status, "succeeded");
+    assert(ran.budgets.start >= ran["Build the agent under test"].end, JSON.stringify([ran.budgets, ran["Build the agent under test"]]));
+});
+
+Deno.test("only a runner that refuses --budgets as an unknown option keeps 3600 s, on both dispatches", () => {
+    const older = runnerBudgets(true);
+    assertEquals([older.exitCode, older.stderr.includes("unrecognized arguments: --budgets")], [2n, true], older.stderr);
+    for (const dispatch of bothDispatches) {
+        assertEquals([dispatched(older, "fresh-fleet", dispatch), dispatched(older, "real-copy-shapes", dispatch)], [3600n, 3600n], dispatch);
+    }
+});
+
+Deno.test("a failed or incomplete lookup on a current runner fails the batch with proof.batch_budget_unread, on both dispatches", () => {
+    const current = runnerBudgets(false);
+    const lookups: Record<string, Record<string, unknown> | undefined> = {
+        "no output (SSH failed)": undefined,
+        "SSH exit 255": { exitCode: 255n, stdout: "", stderr: "ssh: connect to host 10.0.0.9 port 22: Connection refused" },
+        "spec error": { exitCode: 3n, stdout: "", stderr: "cases file refused: x" },
+        "another argparse error": { exitCode: 2n, stdout: "", stderr: "runner: error: the following arguments are required: --file" },
+        "the batch's line missing": { ...current, stdout: "fresh-fleet 3120\n" },
+        "the batch's line malformed": { ...current, stdout: "fresh-fleet 3120\nreal-copy-shapes 19x0\n" },
+        "the batch's line repeated": { ...current, stdout: current.stdout + "real-copy-shapes 1920\n" },
+        "exit 0 but empty": { exitCode: 0n, stdout: "", stderr: "" },
+    };
+    for (const [name, lookup] of Object.entries(lookups)) {
+        for (const dispatch of bothDispatches) assertEquals(dispatched(lookup, "real-copy-shapes", dispatch), 0n, `${name}, ${dispatch}`);
+    }
+    // The child starts nothing (no restore, reset, setup or runner step) and fails every case with the code; none is passed or unrun.
+    const inputs = shapesChild(0n);
+    assertEquals(["restore", "reset", "setup", "batch"].map((name) => guard(name, inputs)), [true, true, true, true]);
+    const lines = String(cel((step(child, "report").task.inputs!.env as unknown as Record<string, string>).LINES, { inputs, steps: {} })).split("\n").map((line) => JSON.parse(line));
+    assertEquals(lines.map((line) => [line.id, line.verdict, line.cause]), [["work-read-real-copy-shapes", "failed", "infrastructure"]]);
+    assert(lines[0].failed[0].startsWith("proof.batch_budget_unread: "), lines[0].failed[0]);
+    assertEquals((child.inputs.properties.runner_seconds as { minimum: number }).minimum, 0);
+});
+
+Deno.test("shapes cases that take 3,100 s in total fail: the runner step ends at the batch's budget, and a failed lookup gives them no 3600 s", () => {
+    // real-copy-shapes has budget_seconds 3000 (swamp/proof/batches.yaml): 1920 s for its runner step, under the cases' 3,100 s.
+    const current = runnerBudgets(false);
+    const failedLookups = [undefined, { exitCode: 255n, stdout: "", stderr: "" }, { ...current, stdout: "fresh-fleet 3120\n" }];
+    for (const dispatch of bothDispatches) {
+        const given = [current, ...failedLookups].map((lookup) => dispatched(lookup, "real-copy-shapes", dispatch) as bigint);
+        assertEquals(given, [1920n, 0n, 0n, 0n], dispatch);
+        // Swamp stops the runner step at its timeoutSec, before the 3,100 s cases could print a verdict; 0 does not start it at all.
+        for (const seconds of given) {
+            const inputs = shapesChild(seconds);
+            assert(seconds === 0n ? guard("batch", inputs) === true : (cel(step(child, "batch").task.inputs!.timeoutSec, { inputs }) as bigint) < 3100n);
+            // A runner step stopped before it printed a line leaves the case failed or unrun, never passed.
+            const stopped = { restore: { status: "skipped", outputs: {} }, reset: { status: "succeeded", outputs: {} }, setup: { status: "succeeded", outputs: { stdout: '{"setup": "ok"}' } },
+                batch: { status: "failed", outputs: { stdout: "" } } };
+            const verdicts = String(cel((step(child, "report").task.inputs!.env as unknown as Record<string, string>).LINES, { inputs, steps: seconds === 0n ? {} : stopped }))
+                .split("\n").map((line) => JSON.parse(line).verdict);
+            assert(verdicts.length === 1 && verdicts[0] !== "passed", `${dispatch} ${seconds}: ${verdicts}`);
+        }
+    }
+});
+
 Deno.test("a copy run that an older Gateway admitted reads no key of the reset, and its later batches do not start", () => {
     assertEquals([0, 1].map((i) => batchInputs(olderCopyIntent, i)), [{ restore: false, reset: {} }, { restore: true, reset: {} }]);
     const later = { ...childInputs(prefix, true), reset: {} };
@@ -142,6 +242,7 @@ Deno.test("in a copy the steps that run there lock on the copy; on a task VM the
 const childInputs = (runnerPrefix: string[], restore: boolean, resetOf: Record<string, unknown> = {}) => ({
     ssh_execution: copyIntent.ssh_execution, checkout_path: "/srv/workspace", group_id: 4993n, file: "swamp/proof/firewall/allow.cases.yaml",
     runner_prefix: runnerPrefix, ssh_name: runnerPrefix.length > 0 ? "proof-verify-ssh-9-2747" : "proof-verify-ssh-9", batch: "fresh-fleet", setup: false, restore, reset: resetOf, cases: ["new-restricted-allow", "already-applied"],
+    runner_seconds: 3120n,
 });
 const guard = (name: string, inputs: Record<string, unknown>, steps: Record<string, unknown> = {}) => cel(step(child, name).guard, { inputs, steps });
 

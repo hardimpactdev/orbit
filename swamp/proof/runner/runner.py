@@ -223,6 +223,9 @@ def command_plan(args):
     if args.lines:
         print('\n'.join(plan_lines(spec)))
         return 0
+    if args.budgets:
+        print('\n'.join(f"{batch['batch']} {batch['budget_seconds'] - spec_module.BATCH_START_SECONDS}" for batch in spec_module.plan(spec)))
+        return 0
     print(f'{spec.command}  {len(spec.cases)} cases')
     for batch in spec_module.plan(spec):
         print(f"batch {batch['batch']}: {batch['summary']}")
@@ -398,10 +401,12 @@ def command_setup(args):
     started = time.time()
     failures = []
     mark = None
+    agent = None
     root = Path(args.evidence or fleet_module.evidence_root())
     try:
         items = spec_module.expand_steps(spec.batches[args.batch].get('setup') or [], 'setup', f'batch {args.batch} setup', {}, {}, {})
         fleet = fleet_module.prepare()
+        agent = fleet.agent
         mark = record_fingerprint(fleet, root / ('batch-' + args.batch), args.batch)
         fleet.prepare_cli_callers(items)
         run = Run(fleet, spec, root / ('batch-' + args.batch))
@@ -413,7 +418,22 @@ def command_setup(args):
     print(json.dumps({'batch': args.batch, 'setup': 'failed' if failures else 'ok', 'secs': round(time.time() - started, 1), 'failed': [message[:200] for message in failures][:3]}))
     if mark is not None:
         print(json.dumps({'batch': args.batch, 'fingerprint': mark}))
+    if agent is not None:
+        print(json.dumps({'batch': args.batch, 'agent': agent}))
     return 1 if failures else 0
+
+
+def command_build(args):
+    """Prepare the delivery of the checkout's agent source once for the run: the pin's artifacts, or a build, each cached by delivery and commit
+    (fleet.candidate_delivery). One JSON line that names the commit; exit 1 when it fails, which fails the run."""
+    try:
+        manifest, _folder, source = fleet_module.candidate_delivery(build=True)
+    except fleet_module.FleetError as error:
+        print(json.dumps({'build': 'failed', 'failed': [str(error)[:300]]}))
+        return 1
+    print(json.dumps({'build': 'ok', 'agent': {'commit': manifest['commit'], 'version': manifest['version'], 'source': source,
+                                                'executor_sha256': manifest['artifacts'][fleet_module.EXECUTOR_KEY]['sha256']}}))
+    return 0
 
 
 def main(argv=None):
@@ -423,6 +443,7 @@ def main(argv=None):
     plan.add_argument('--json', action='store_true', help='print canonical expanded case definitions; no fleet')
     plan.add_argument('--steps', action='store_true', help='also print the resolved steps')
     plan.add_argument('--lines', action='store_true', help='print one line a batch, `BATCH SETUP CASE...`, for the workflow')
+    plan.add_argument('--budgets', action='store_true', help='print one line a batch, `BATCH SECONDS`: what its own deadline leaves its runner step after the reset and setup bounds')
     replay = commands.add_parser('replay', help='list added or changed fails_on_base cases; no fleet')
     replay.add_argument('--base-file', required=True)
     replay.add_argument('--base-batches', required=True)
@@ -438,11 +459,14 @@ def main(argv=None):
     batch.add_argument('--evidence')
     batch.add_argument('--parallel', type=int, help='cases at a time; the cases file sets the default')
     batch.add_argument('--only', help='run only these cases of the batch: their IDs in one argument, separated by spaces')
+    commands.add_parser('build', help='build the agent source of the checkout for the nested Nodes, once a commit; no fleet')
     for command in (plan, replay, case, setup, batch):
         command.add_argument('--file', required=True)
         command.add_argument('--batches', default=str(BATCHES))
     args = parser.parse_args(argv)
     try:
+        if args.command == 'build':
+            return command_build(args)
         return {'plan': command_plan, 'replay': command_replay, 'case': command_case, 'setup': command_setup, 'batch': command_batch}[args.command](args)
     except spec_module.SpecError as error:
         print(f'cases file refused: {error}', file=sys.stderr)

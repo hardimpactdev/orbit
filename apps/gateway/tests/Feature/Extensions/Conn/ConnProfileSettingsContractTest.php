@@ -114,7 +114,7 @@ it('names the attached set in the settings show and patch descriptions', functio
     $path = $spec['paths']['/api/v1/conn/profiles/{profile}/settings'];
 
     expect($path['get']['description'])->toContain('`attachedThreads`')
-        ->and($path['patch']['description'])->toContain('A section is `workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, or `devices.<type>`')
+        ->and($path['patch']['description'])->toContain('A section is `workspaces`, `appearance`, `attachedThreads`, `sidebarHiddenThreads`, `panels`, or `devices.<type>`')
         ->toContain('A null value removes any section but `workspaces` and `sidebarHiddenThreads`');
 });
 
@@ -127,7 +127,7 @@ it('publishes the replace body with exactly the sections a replace accepts', fun
     expect($rule)->toHaveCount(1)
         ->and(array_keys($settings['properties']))->toBe(explode(',', substr($rule[0], strlen('array:'))))
         ->and($settings['additionalProperties'])->toBeFalse()
-        ->and($put['description'])->toContain('A body that holds any other section, such as `attachedThreads` or `sidebarHiddenThreads`, returns `validation.failed` (422)');
+        ->and($put['description'])->toContain('A body that holds any other section, such as `attachedThreads`, `sidebarHiddenThreads`, or `panels`, returns `validation.failed` (422)');
 });
 
 function hidden_node(string $name, string $ip): Node
