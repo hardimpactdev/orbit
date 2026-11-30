@@ -590,6 +590,15 @@ final readonly class ContainerWorkspaceRead
             }
             $count = $total;
         }
+        if ($folded && $inherited === []) {
+            // Nothing inherited: the first order's own counts already are main's, so no further order is sent.
+            $own = [];
+            foreach ($tips as $index => $tip) {
+                $own[$tip] = self::number($answers[count($first) + 2 * $index + 1] ?? null);
+            }
+
+            return [$count, $members, $own];
+        }
         // Main counts own commits only for the branches it names and the checked-out one.
         $named = array_slice(self::ordered(array_values(array_filter($heads, static fn (array $head): bool => isset($members[$head[1]])))), 0, self::Names);
         $asked = self::sorted([...array_column($named, 1), ...($current !== null && isset($members[$current]) ? [$current] : [])]);

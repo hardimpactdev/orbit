@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'tools/swamp-proof-
 import clone_lifecycle  # noqa: E402
 from clone_lifecycle import CloneLane, ProofFailure  # noqa: E402
 
-COPY, SIBLING, NODE = 7, 8, 2
+COPY, SIBLING, NODE, DEFAULT = 7, 8, 2, 1
 
 
 def answer(instance, state='clean', reason=None, **fields):
@@ -24,12 +24,13 @@ def answer(instance, state='clean', reason=None, **fields):
 class Lane(CloneLane):
     """The lane with every host call replaced: Conn answers by the copy's phase and the bus records the orders the path sends."""
 
-    def __init__(self, sibling_state='clean', pages=(0, 1090), duration=5, sibling_duration=40):
+    def __init__(self, sibling_state='clean', pages=(0, 1090), duration=5, sibling_duration=40, bulk_orders=3):
         self.clones = {'composed': {'instance': COPY}, 'sibling': {'instance': SIBLING}}
         self.node_id, self.composed, self.phase, self.sibling_state = NODE, None, 'clean', sibling_state
         self.bus, self.bus_lock, self.records = [], threading.Lock(), {}
         self.conn_before = None
-        self.pages, self.duration, self.sibling_duration = pages, duration, sibling_duration
+        self.pages, self.duration, self.sibling_duration, self.bulk_orders = pages, duration, sibling_duration, bulk_orders
+        self.default = DEFAULT
 
     def api(self, method, path, body=None, key=None):
         return 200, {'conn': True}, {}
@@ -45,14 +46,16 @@ class Lane(CloneLane):
         self.cold = False
 
     def db(self, sql):
-        self.phase = 'paged'
         return []
 
     def record(self, name, data):
         self.records[name] = data
 
     def workspace(self, instance, script):
-        for marker, phase in (('orbit-proof-behind "$', 'behind'), ('branch -D', 'back'), ('orbit-proof-work', 'work'), ('\\377', 'lossy'), ('bulk', 'paged')):
+        if instance == DEFAULT:
+            return
+        for marker, phase in (('orbit-proof-behind "$', 'behind'), ('branch -D', 'back'), ('orbit-proof-work', 'work'), ('\\377', 'lossy'),
+                              ('refs/heads/orbit-proof-moved', 'moved'), ('refs/heads/orbit-proof-bulk', 'paged')):
             if marker in script:
                 self.phase = phase
 
@@ -62,12 +65,18 @@ class Lane(CloneLane):
         time.sleep(0.003)
         now = int(time.time() * 1000)
         if target == SIBLING:
+            with self.bus_lock:
+                self.bus.append({'event': 'order', 'target': str(NODE), 'action': 'git.worktree.read', 'at_ms': now, 'send': 0, 'reachable_skips': []})
+            time.sleep(0.003)
             return 200, {**answer(SIBLING, self.sibling_state, None if self.sibling_state != 'unknown' else 'timeout'), 'duration_ms': self.sibling_duration}, {}, 40
         actions = list(CloneLane.COMPOSED) + ['git.history.read'] * 4 if self.composed else ['instance.work_read']
-        # The paged held step asks one `reachable` page per history order, at the skips the stand-in names.
-        skips = [[skip] for skip in self.pages] if self.composed and self.phase == 'paged' else []
+        if self.composed and self.phase == 'paged':
+            actions = ['git.worktree.read', 'git.worktree.read'] + ['git.history.read'] * (self.bulk_orders - 2)
+        # The moved default's held step asks one `reachable` page per history order, at the skips the stand-in names.
+        skips = [[skip] for skip in self.pages] if self.composed and self.phase == 'moved' else []
         with self.bus_lock:
-            self.bus.extend({'event': 'order', 'target': str(NODE if self.composed else COPY), 'action': action, 'at_ms': now,
+            first = len(self.bus) + 1
+            self.bus.extend({'event': 'order', 'target': str(NODE if self.composed else COPY), 'action': action, 'at_ms': now, 'send': first + index,
                              'reachable_skips': skips[index] if index < len(skips) else []} for index, action in enumerate(actions))
         time.sleep(0.003)
         found = {
@@ -75,6 +84,7 @@ class Lane(CloneLane):
             'work': answer(COPY, 'dirty', unpushed=1, stashes={'count': 1, 'names': ['x']}, untracked={'count': 1, 'names': ['u']},
                            modified={'count': 1, 'names': ['m']}),
             'lossy': answer(COPY, 'dirty', head='orbit-proof-�', untracked={'count': 2, 'names': ['orbit-proof-�.txt']}),
+            'moved': answer(COPY, 'dirty', baseline='default_now', unpushed=1201),
             'paged': answer(COPY, 'dirty', baseline='default_now', unpushed=4991),
         }[self.phase]
         return 200, {**found, 'duration_ms': self.duration}, {}, 120
@@ -90,7 +100,12 @@ class WorkComposeTest(unittest.TestCase):
         lane = Lane()
         lane.work_compose('composed', 'sibling')
         states = [row['state'] for row in lane.records['work-read-composed']['states']]
-        self.assertEqual(states, ['clean', 'behind main', 'local work', 'names that are not UTF-8', '5,000 lost commits paged'])
+        self.assertEqual(states, ['clean', 'behind main', 'local work', 'names that are not UTF-8', 'default moved, held step pages',
+                                  '5,000 lost commits, nothing inherited'])
+
+    def test_the_5000_lost_shape_with_nothing_inherited_takes_three_orders(self):
+        with self.assertRaisesRegex(ProofFailure, 'commits in 4 orders'):
+            Lane(bulk_orders=4).work_compose('composed', 'sibling')
 
     def test_the_paged_step_needs_two_reachable_pages_past_skip_zero(self):
         for pages in ((), (0,), (0, 0)):
@@ -102,9 +117,9 @@ class WorkComposeTest(unittest.TestCase):
             Lane(duration=4250).work_compose('composed', 'sibling')
 
     def test_the_sibling_must_read_clean_within_its_margin(self):
-        with self.assertRaisesRegex(ProofFailure, 'before: the sibling read dirty/None'):
+        with self.assertRaisesRegex(ProofFailure, 'before: the sibling read dirty/None in 1 orders and 40 ms: clean failed'):
             Lane('dirty').work_compose('composed', 'sibling')
-        with self.assertRaisesRegex(ProofFailure, 'before: the sibling read took 2001 ms in the Gateway'):
+        with self.assertRaisesRegex(ProofFailure, 'before: the sibling read clean/None in 1 orders and 2001 ms: within 2000 ms failed'):
             Lane(sibling_duration=2001).work_compose('composed', 'sibling')
 
     def test_the_executor_restarts_only_when_the_switch_changes_and_marks_the_next_read_cold(self):
@@ -124,7 +139,7 @@ class WorkComposeTest(unittest.TestCase):
         self.assertTrue(lane.cold)
 
     def test_an_unknown_sibling_fails_before_any_comparison(self):
-        with self.assertRaisesRegex(ProofFailure, 'before: the sibling read unknown/timeout'):
+        with self.assertRaisesRegex(ProofFailure, 'before: the sibling read unknown/timeout in 1 orders'):
             Lane('unknown').work_compose('composed', 'sibling')
 
 
