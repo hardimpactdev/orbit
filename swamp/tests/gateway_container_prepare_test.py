@@ -319,6 +319,29 @@ class BootstrapTest(unittest.TestCase):
         self.assertTrue(all(unit.startswith(prefixes) for unit in units))
         self.assertFalse(any(unit.startswith(prefixes) for unit in ("orbit-agent-view.service", "orbit-runtime-hibernator.service")))
 
+    def test_the_container_scheduler_is_a_timer_on_the_minute_firing_one_schedule_run_at_a_time(self):
+        files = ROOT / "swamp/ansible/files/gateway-web"
+        timer = (files / "orbit-gateway-scheduler.timer").read_text()
+        service = (files / "orbit-gateway-scheduler.service").read_text()
+        engine = (files / "orbit-gateway-engine.service").read_text()
+        # On the minute, on time, and no catch-up burst after the timer was stopped or the container paused.
+        for line in ("OnCalendar=*-*-* *:*:00\n", "AccuracySec=1s\n", "RandomizedDelaySec=0\n", "Persistent=false\n",
+                     "Unit=orbit-gateway-scheduler.service\n", "[Install]\nWantedBy=timers.target\n"):
+            self.assertIn(line, timer)
+        # A oneshot: while one run is active a tick starts no second one. Only the timer starts it: no install section.
+        self.assertIn("Type=oneshot\n", service)
+        self.assertNotIn("[Install]", service)
+        self.assertNotIn("Restart=", service)
+        self.assertIn("ExecStart=/opt/orbit-runtime/current/php/8.5/bin/php /home/orbit/orbit/apps/gateway/artisan schedule:run\n", service)
+        # The app user and environment of the other Gateway units.
+        for line in ("User=orbit\n", "WorkingDirectory=/home/orbit/orbit/apps/gateway\n", "Environment=ORBIT_HOME=/home/orbit/.orbit\n"):
+            self.assertIn(line, service)
+            self.assertIn(line, engine)
+        # The release kept as old runs nothing, also with a timer an older controller left enabled.
+        self.assertIn("ExecCondition=/bin/sh -c 'test ! -e /home/orbit/.orbit/gateway-containers.json || test "
+                      "\"$$(jq -r \".old // empty\" /home/orbit/.orbit/gateway-containers.json)\" != "
+                      "\"$$(cat /home/orbit/orbit/REVISION 2>/dev/null)\"'\n", service)
+
     def test_each_preparation_gets_the_engine_unit_installed_but_never_enabled(self):
         unit = (ROOT / "swamp/ansible/files/gateway-web/orbit-gateway-engine.service").read_text()
         # The container has no bus server: the consumer reaches the host's over the bridge, so nothing orders it after one.

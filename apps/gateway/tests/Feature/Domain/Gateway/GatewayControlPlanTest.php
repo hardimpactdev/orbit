@@ -47,7 +47,7 @@ it('carries the scheduler and Horizon units the gateway role renders, so the boo
 
     $plan = app(GatewayControlPlan::class)->make(realpath(base_path('../../swamp')));
 
-    expect(array_column($plan['recorder'], 'name'))->toBe(['orbit-gateway-scheduler.timer', 'orbit-gateway-scheduler.service', 'orbit-gateway-horizon.service'])
+    expect(array_column($plan['recorder'], 'name'))->toBe(['orbit-gateway-schedule.service', 'orbit-gateway-horizon.service'])
         ->and(app(GatewayRuntimeFiles::class)->render($node)['units'])->toContain(...$plan['recorder']);
 });
 

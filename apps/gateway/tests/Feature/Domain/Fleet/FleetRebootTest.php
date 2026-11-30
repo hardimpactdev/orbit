@@ -108,7 +108,7 @@ it('gives Swamp what each Node needs to drain: CI project and the Gateway units,
     expect($reboot->node($this->beast))->toMatchArray(['kind' => 'node', 'ci_project' => 'orbit-ci', 'gateway' => null,
         'host' => $this->beast->wireguard_ip, 'host_keys' => ['ssh-ed25519 beast-key']])
         ->and($reboot->node($this->beast))->not->toHaveKey('task_project')
-        ->and($reboot->node($this->gateway)['gateway'])->toMatchArray(['scheduler' => 'orbit-gateway-scheduler.timer'])
+        ->and($reboot->node($this->gateway)['gateway'])->toMatchArray(['scheduler' => 'orbit-gateway-schedule.service'])
         ->and($reboot->node($this->swamp)['kind'])->toBe('swamp')
         ->and($reboot->node($this->prod))->toMatchArray(['ci_project' => null]);
 });
@@ -117,7 +117,7 @@ it('requires the agent everywhere, the Gateway scheduler and Horizon, and the hu
     $reboot = app(FleetReboot::class);
 
     expect($reboot->node($this->prod)['services'])->toBe(['orbit-agent.service'])
-        ->and($reboot->node($this->gateway)['services'])->toBe(['orbit-agent.service', 'orbit-gateway-scheduler.timer', ...(GatewayQueueRedis::configured() ? ['orbit-gateway-horizon.service'] : [])])
+        ->and($reboot->node($this->gateway)['services'])->toBe(['orbit-agent.service', 'orbit-gateway-schedule.service', ...(GatewayQueueRedis::configured() ? ['orbit-gateway-horizon.service'] : [])])
         // The hub's public endpoint is an IPv4 address, so it has the source unit.
         ->and($reboot->node($this->vpn)['services'])->toBe(['orbit-agent.service', 'wg-quick@orbit.service', NodeWireGuardHubInput::SourceUnit]);
 });

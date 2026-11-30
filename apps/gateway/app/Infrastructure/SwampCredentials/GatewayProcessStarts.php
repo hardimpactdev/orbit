@@ -19,6 +19,7 @@ class GatewayProcessStarts
         'orbit-gateway-web.service',
         'orbit-agent-view.service',
         'orbit-gateway-horizon.service',
+        'orbit-gateway-schedule.service',
         'orbit-gateway-scheduler.service',
         'orbit-gateway-engine.service',
         'orbit-process-*-horizon.service',
