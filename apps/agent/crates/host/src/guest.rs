@@ -37,6 +37,8 @@ pub(crate) struct Guest {
     pub(crate) pid: u32,
     process: OwnedFd,
     root: OwnedFd,
+    /// The init's UTS namespace, opened through `process` at the verification and never again by its pid.
+    uts: OwnedFd,
 }
 
 /// A plain file inside the container, read whole: its bytes, numeric owner and permission bits as this host sees them.
@@ -123,15 +125,23 @@ impl At {
             }
         }
         let root = rustix::fs::openat(&process, "root", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("the root: {error}"))?;
-        Ok(Guest { pid, process, root })
+        let uts = rustix::fs::openat(&process, "ns/uts", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("ns/uts: {error}"))?;
+        foreign_uts(&uts, &system.path("/proc/self/ns/uts")).map_err(|error| format!("{name}: {error}"))?;
+        Ok(Guest { pid, process, root, uts })
     }
 
-    /// That the container's init is still the verified one: its pid reads again unchanged, and its `/proc` folder still answers.
+    /// That the container's init is still the verified one: its pid reads again unchanged, and through the pinned `/proc`
+    /// folder the process still answers and is still in the instance's payload cgroup. A process that ended answers nothing
+    /// there, even when its pid number now names another one.
     pub(crate) fn still(&self, system: &impl System, guest: &Guest) -> Result<(), String> {
-        if self.pid(system)? != guest.pid || rustix::fs::statat(&guest.process, "cgroup", AtFlags::empty()).is_err() {
-            return Err("the instance's init changed during the call".to_owned());
+        let changed = || "the instance's init changed during the call".to_owned();
+        if self.pid(system)? != guest.pid {
+            return Err(changed());
         }
-        Ok(())
+        match bounded_read(&guest.process, "cgroup", CGROUP_BOUND) {
+            Ok(cgroup) if payload_cgroup(&cgroup, &self.payload()) => Ok(()),
+            _ => Err(changed()),
+        }
     }
 
     /// The init's pid from the instance's state, which must read `Running`.
@@ -172,7 +182,23 @@ fn read_up_to(file: &OwnedFd, bound: usize) -> Result<Option<Vec<u8>>, Errno> {
     }
 }
 
+/// `Ok` unless the UTS namespace `namespace` is the executor's own, the one at `own` (`/proc/self/ns/uts`): the same device
+/// and inode, or either that cannot be read.
+pub(crate) fn foreign_uts(namespace: &impl AsFd, own: &std::path::Path) -> Result<(), String> {
+    let theirs = rustix::fs::fstat(namespace).map_err(|error| format!("ns/uts: {error}"))?;
+    let ours = rustix::fs::stat(own).map_err(|error| format!("{}: {error}", own.display()))?;
+    if (theirs.st_dev, theirs.st_ino) == (ours.st_dev, ours.st_ino) {
+        return Err("the UTS namespace is the executor's own".to_owned());
+    }
+    Ok(())
+}
+
 impl Guest {
+    /// The init's UTS namespace, pinned at the verification ([`At::guest`]).
+    pub(crate) fn uts(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.uts.as_fd()
+    }
+
     /// The folder at `path`, opened for reading from the root with [`WALK`]: no link anywhere on the way, the folder itself
     /// included, and no mount crossed. `None` when a component is missing.
     pub(crate) fn folder(&self, path: &str) -> Result<Option<OwnedFd>, String> {

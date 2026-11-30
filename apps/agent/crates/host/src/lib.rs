@@ -328,18 +328,20 @@ pub trait System {
         rustix::system::sethostname(name.as_bytes()).map_err(|error| error.to_string())
     }
 
-    /// The host name in the UTS namespace of process `pid`, set to `name` first when it is given: a thread of its own joins
-    /// that namespace (`setns` on `/proc/<pid>/ns/uts`), reads it with `uname` and ends, so no other thread leaves the
-    /// executor's own namespace.
+    /// The host name in the UTS namespace `namespace`, set to `name` first when it is given. The namespace is a descriptor
+    /// the caller holds, opened through a pinned process handle and never by a pid number. A thread of its own refuses the
+    /// executor's own namespace (the inode of `/proc/self/ns/uts`), joins that one with `setns`, reads it with `uname` and
+    /// ends, so no other thread leaves the executor's own namespace.
     ///
     /// # Errors
     ///
-    /// The system error of the open, the `setns`, the `sethostname`, or a name that is not UTF-8.
-    fn uts_hostname(&self, pid: u32, name: Option<&str>) -> Result<String, String> {
-        let path = self.path(&format!("/proc/{pid}/ns/uts"));
+    /// The executor's own namespace, or the system error of the `setns`, the `sethostname`, or a name that is not UTF-8.
+    fn uts_hostname(&self, namespace: std::os::fd::BorrowedFd<'_>, name: Option<&str>) -> Result<String, String> {
+        let namespace = namespace.try_clone_to_owned().map_err(|error| format!("the namespace: {error}"))?;
+        let own = self.path("/proc/self/ns/uts");
         let name = name.map(str::to_owned);
         std::thread::spawn(move || -> Result<String, String> {
-            let namespace = std::fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            crate::guest::foreign_uts(&namespace, &own)?;
             rustix::thread::move_into_link_name_space(std::os::fd::AsFd::as_fd(&namespace), Some(rustix::thread::LinkNameSpaceType::HostNameAndNISDomainName))
                 .map_err(|error| format!("setns: {error}"))?;
             if let Some(name) = name {
