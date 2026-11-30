@@ -1156,15 +1156,22 @@ The input refuses an unknown field, so it carries no command and no argument lis
 
 ##### The socket inside a root
 
-`incus.instance.ensure` and `incus.instance.read` also take `socket_root` (feature `incus.socket_root`): an absolute Node folder, such as another Incus's instance root, under which `socket` is resolved. The Gateway sends the paths of Incus's own layout, `/var/lib/incus/containers/<project>_<name>/rootfs` and `/var/lib/incus/unix.socket`; the Rust code holds neither.
+`incus.instance.ensure` and `incus.instance.read` also take `socket_root` (feature `incus.socket_root`): an absolute Node folder, such as another Incus's instance root, under which `socket` is resolved. The Gateway sends the paths of Incus's own layout, `/var/lib/incus/containers/<project>_<name>/rootfs` and `/var/lib/incus/unix.socket`. The Rust code holds no root path; its only fixed path is Incus's own default socket, `/var/lib/incus/unix.socket`, which an order without `socket` takes, inside the root when it names one.
 
-- The primitive opens `socket_root` once, before its first request, as `O_PATH | O_DIRECTORY`. A folder it cannot open, missing or not a folder, fails `incus.api_failed`.
+- Only an omitted `socket_root` means a Node socket. A `null` or any other value that is not a string fails `incus.input_invalid` before any connect.
+- With `socket_root`, a `null` `socket` fails `incus.input_invalid` too. Without it, a `null` `socket` is the default socket, as before.
+- `socket_root` is any absolute spelling of a folder: `/`, a trailing `/`, repeated separators and `.` parts are fine.
+- The primitive drops those parts lexically, never by following a link. A `..` part or a NUL byte fails `incus.input_invalid`.
+- It opens the folder once, before its first request, as `O_PATH | O_DIRECTORY`. A folder it cannot open, missing or not a folder, fails `incus.api_failed`.
+
+Each connect resolves the socket inside that folder:
+
 - At each connect it resolves `socket` under that folder with `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`, then connects through `/proc/self/fd/<fd>` of what it resolved.
 - A link under the root is taken from the root, an absolute one and one with `..` alike.
 - So no link reaches a socket outside the root, such as the Node's own Incus.
 - A `/proc` magic link fails.
 - A socket that does not resolve, or does not answer, fails `incus.api_failed`, as an unreachable socket does; with `ready`, the wait tries again until its deadline.
-- `socket_root`, and `socket` with it, must each be a plain absolute path, else `incus.input_invalid` before any request.
+- `socket` under a root must be a plain absolute path, else `incus.input_invalid` before any request.
 - A plain path has no empty, `.` or `..` part, so no trailing `/`, and no NUL byte.
 
 The desired state, the requests and the read-back are the same as through a plain socket. Without `socket_root`, `socket` is a Node path as before, and the primitive is byte-identical to an executor without the feature. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
@@ -1234,8 +1241,9 @@ With `"expanded": true` (feature `incus.instance.read_expanded`) the answer adds
 
 With `"ready": true` (feature `incus.instance.read_ready`) the read first waits, as `incus admin waitready` does:
 
-- It sends `GET /internal/ready`. On any outcome but a success it tries the connect and the request again every 500 ms.
-- Not ready are a missing socket, a refused connect and the 503 of an Incus that still starts.
+- It sends `GET /internal/ready`. Ready means HTTP 200; the body is not read, so a 200 without an envelope is ready.
+- Any other status, a 202 with a sync envelope included, is not ready. Neither is a missing socket or a refused connect.
+- Until then it tries the connect and the request again every 500 ms.
 - Once Incus answers, the read runs as without the option, within the same `timeout_seconds`.
 - When the deadline ends the wait, it fails `incus.operation_timeout`. Every other failure is the plain read's.
 

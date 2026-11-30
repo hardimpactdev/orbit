@@ -64,11 +64,14 @@ impl NodeSystem {
         Ok(self)
     }
 
-    /// Waits until Incus answers `GET /internal/ready` with success, as `incus admin waitready` does: the connect and the
-    /// request are tried again every 500 ms, whatever failed, until the deadline.
+    /// Waits until Incus answers `GET /internal/ready` with HTTP 200, as `incus admin waitready` does; the body is not read.
+    /// The connect and the request are tried again every 500 ms, whatever failed, until the deadline.
     pub(crate) fn wait_ready(&self) -> Result<(), Failure> {
         loop {
-            if let Ok(Answer::Sync(_)) = self.request("GET", "/internal/ready", None) {
+            if self
+                .exchange("GET", "/internal/ready", None, None)
+                .is_ok_and(|raw| status(&raw) == Some(200))
+            {
                 return Ok(());
             }
             let left = self.remaining().ok_or_else(|| {
@@ -97,6 +100,18 @@ impl NodeSystem {
 
     /// Sends one request, with `If-Match` when an `ETag` is given, and answers Incus's envelope and the answer's `ETag`.
     pub(crate) fn send(&self, method: &str, path: &str, body: Option<&Value>, if_match: Option<&str>) -> Result<(Answer, Option<String>), Failure> {
+        let raw = self.exchange(method, path, body, if_match)?;
+        parse(&raw).map_err(|detail| Failure::new(API_FAILED, format!("{method} {path}: {detail}")))
+    }
+
+    /// Sends one request and answers the raw HTTP answer, within the deadline.
+    fn exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        if_match: Option<&str>,
+    ) -> Result<Vec<u8>, Failure> {
         let late = || Failure::new(TIMEOUT, format!("{method} {path}: past the deadline"));
         let io = |error: std::io::Error| {
             let code = if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) { TIMEOUT } else { API_FAILED };
@@ -136,7 +151,7 @@ impl NodeSystem {
         if self.remaining().is_none() {
             return Err(late());
         }
-        parse(&raw).map_err(|detail| Failure::new(API_FAILED, format!("{method} {path}: {detail}")))
+        Ok(raw)
     }
 
     /// Connects within the time left. A unix connect blocks while the server's backlog is full, so it runs on its own thread,
@@ -167,6 +182,17 @@ fn connect_in_root(root: &OwnedFd, socket: &Path) -> std::io::Result<UnixStream>
         ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
     )?;
     UnixStream::connect(format!("/proc/self/fd/{}", resolved.as_raw_fd()))
+}
+
+/// The status code of one HTTP answer's status line, such as 200 in `HTTP/1.0 200 OK`.
+fn status(raw: &[u8]) -> Option<u16> {
+    let line = raw.split(|byte| *byte == b'\n').next()?;
+    let line = std::str::from_utf8(line).ok()?;
+    let mut parts = line.trim_end_matches('\r').split(' ');
+    parts
+        .next()
+        .filter(|version| version.starts_with("HTTP/"))?;
+    parts.next()?.parse().ok()
 }
 
 /// Parses one HTTP answer that holds an Incus envelope, and its `ETag`.

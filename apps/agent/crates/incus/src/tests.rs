@@ -706,13 +706,61 @@ fn socket_root_converges_through_the_socket_inside_the_root_as_a_plain_socket_do
         fake.status("throwaway", "copy-1").as_deref(),
         Some("Running")
     );
-    let requests = |fake: &Fake| fake.state.lock().expect("state").requests.clone();
     assert_eq!(
-        requests(&fake),
-        requests(&plain),
+        parsed(&fake),
+        parsed(&plain),
         "the same requests as through a plain socket"
     );
     assert_eq!(instance_ensure(&order), Ok(0));
+}
+
+/// Each request the fake received as its method, its target and its body as JSON.
+fn parsed(fake: &Fake) -> Vec<(String, String, Value)> {
+    fake.state
+        .lock()
+        .expect("state")
+        .requests
+        .iter()
+        .map(|request| {
+            let mut parts = request.splitn(3, ' ');
+            let method = parts.next().expect("a method").to_owned();
+            let target = parts.next().expect("a target").to_owned();
+            let body = serde_json::from_str(parts.next().expect("a body")).expect("a JSON body");
+            (method, target, body)
+        })
+        .collect()
+}
+
+#[test]
+fn socket_root_without_socket_takes_the_default_socket_inside_the_root() {
+    let plain = Fake::new();
+    plain.with("throwaway", "copy-1", "Stopped", None);
+    assert_eq!(
+        instance_ensure(&plain.order(&json!({"state": "running"}))),
+        Ok(1)
+    );
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", None);
+    let root = socket_into_root(&fake);
+    let mut order =
+        fake.order(&json!({"state": "running", "socket_root": root.path().display().to_string()}));
+    order.as_object_mut().expect("an object").remove("socket");
+    assert_eq!(instance_ensure(&order), Ok(1));
+    assert_eq!(
+        fake.status("throwaway", "copy-1").as_deref(),
+        Some("Running")
+    );
+    assert_eq!(parsed(&fake), parsed(&plain));
+}
+
+#[test]
+fn a_null_socket_without_socket_root_is_still_the_default_socket() {
+    // Main took `"socket": null` as the default socket; only a root makes it a refusal.
+    let order = json!({"socket": null, "project": "throwaway", "name": "copy-1", "state": "running", "timeout_seconds": 1});
+    assert_ne!(
+        instance_ensure(&order).map_err(|failure| failure.code),
+        Err("incus.input_invalid")
+    );
 }
 
 #[test]
@@ -749,8 +797,11 @@ fn socket_root_refuses_a_path_that_is_not_plain_or_not_a_folder() {
     for case in [
         json!({"socket_root": "relative"}),
         json!({"socket_root": "/a/../b"}),
-        json!({"socket_root": "/a/"}),
+        json!({"socket_root": "/a/.."}),
         json!({"socket_root": ["/a"]}),
+        json!({"socket_root": null}),
+        json!({"socket_root": 7}),
+        json!({"socket_root": "/a", "socket": null}),
         json!({"socket_root": "/a", "socket": "/a//unix.socket"}),
     ] {
         let mut order = base.clone();

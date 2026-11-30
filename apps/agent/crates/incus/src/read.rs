@@ -7,14 +7,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{Answer, API_FAILED};
-use crate::instance::{client, invalid, unexpected, validate_target};
+use crate::instance::{
+    client, given, invalid, nullable, rooted_socket, unexpected, validate_target, Socket,
+};
 use crate::Failure;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
-    #[serde(default)]
-    socket: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    socket: Socket,
     project: String,
     name: String,
     timeout_seconds: u64,
@@ -25,7 +27,7 @@ struct Input {
     #[serde(default)]
     ready: bool,
     /// The Node folder under which `socket` is resolved, such as another Incus's instance root.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "given")]
     socket_root: Option<String>,
 }
 
@@ -113,8 +115,15 @@ pub struct Snapshot {
 /// `incus.operation_timeout` past the deadline, an Incus that is still not ready with `ready` included.
 pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
     let input: Input = serde_json::from_value(input.clone()).map_err(|error| invalid(&error.to_string()))?;
-    validate_target(input.socket.as_deref(), input.socket_root.as_deref(), &input.project, &input.name, input.timeout_seconds)?;
-    let incus = client(input.socket.as_deref(), input.socket_root.as_deref(), input.timeout_seconds)?;
+    let socket = rooted_socket(&input.socket, input.socket_root.as_deref())?;
+    validate_target(
+        socket,
+        input.socket_root.as_deref(),
+        &input.project,
+        &input.name,
+        input.timeout_seconds,
+    )?;
+    let incus = client(socket, input.socket_root.as_deref(), input.timeout_seconds)?;
     if input.ready {
         incus.wait_ready()?;
     }
