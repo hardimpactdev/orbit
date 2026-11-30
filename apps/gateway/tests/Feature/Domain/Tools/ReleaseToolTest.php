@@ -45,7 +45,7 @@ function agyPin(): FolderPin
     return app(CurrentRecipe::class)->currentRecipe()->instances->agent['antigravity'];
 }
 
-function releaseRun(Operation $operation, string $status, array $result): void
+function releaseToolRun(Operation $operation, string $status, array $result): void
 {
     $operation->update(['state' => ['swamp_run_id' => 'fixture']]);
     app(ReleaseToolProjection::class)->apply($operation, ['run_id' => 'fixture', 'status' => $status, 'started_at' => now()->toAtomString(),
@@ -60,7 +60,7 @@ it('installs a release Tool at the recipe pin through its own phase and records 
         ->and(app(ReleaseToolProjection::class)->input($operation)['intent'])->toHaveKeys(['node_id', 'verb', 'package', 'desired_version', 'release', 'ssh'])
         ->and(app(ReleaseToolProjection::class)->input($operation)['intent']['release']['checksum'])->toBe('sha256:'.agyPin()->artifact->digest);
 
-    releaseRun($operation, 'succeeded', ['outcome' => 'installed', 'installed_version' => agyPin()->version, 'error_code' => null]);
+    releaseToolRun($operation, 'succeeded', ['outcome' => 'installed', 'installed_version' => agyPin()->version, 'error_code' => null]);
     $tool = Tool::query()->where('package', 'antigravity')->sole();
 
     expect([$tool->status, $tool->installed_version, $tool->owned])->toBe([ToolStatus::Installed, agyPin()->version, true]);
@@ -69,7 +69,7 @@ it('installs a release Tool at the recipe pin through its own phase and records 
 it('records a failed release run on its Tool with its code', function (): void {
     $operation = app(StartToolOperationAction::class)->execute('install', $this->node->id, 'release', 'antigravity', null);
 
-    releaseRun($operation, 'failed', ['outcome' => 'failed', 'installed_version' => null, 'error_code' => 'tool.release_checksum_mismatch']);
+    releaseToolRun($operation, 'failed', ['outcome' => 'failed', 'installed_version' => null, 'error_code' => 'tool.release_checksum_mismatch']);
     $tool = Tool::query()->where('package', 'antigravity')->sole();
 
     expect([$tool->status, $tool->error_code])->toBe([ToolStatus::Failed, 'tool.release_checksum_mismatch']);
@@ -85,7 +85,7 @@ it('refuses another version than the pin, the Conn Server and a package the reci
 
 it('hands a release Tool that failed its install to its own phase again from the Tool converge', function (): void {
     $operation = app(StartToolOperationAction::class)->execute('install', $this->node->id, 'release', 'antigravity', null);
-    releaseRun($operation, 'failed', ['outcome' => 'failed', 'installed_version' => null, 'error_code' => 'tool.release_download_failed']);
+    releaseToolRun($operation, 'failed', ['outcome' => 'failed', 'installed_version' => null, 'error_code' => 'tool.release_download_failed']);
 
     $converge = app(StartToolConvergeAction::class)->execute($this->node, 'request-1');
 
@@ -118,7 +118,7 @@ it('keeps the Idempotency-Key of a release Tool install apart from the same key 
     $as = fn () => $this->withServerVariables(['REMOTE_ADDR' => $caller->wireguard_ip]);
     $install = $as()->postJson('/api/v1/tools', ['node_id' => $this->node->id, 'manager' => 'release', 'package' => 'antigravity'], ['Idempotency-Key' => 'agy-1'])
         ->assertAccepted()->json('data');
-    releaseRun(Operation::query()->findOrFail($install['id']), 'succeeded', ['outcome' => 'installed', 'installed_version' => agyPin()->version, 'error_code' => null]);
+    releaseToolRun(Operation::query()->findOrFail($install['id']), 'succeeded', ['outcome' => 'installed', 'installed_version' => agyPin()->version, 'error_code' => null]);
     $tool = Tool::query()->where('package', 'antigravity')->sole();
 
     $remove = $as()->deleteJson('/api/v1/tools/'.$tool->id, [], ['Idempotency-Key' => 'agy-1'])->assertAccepted()->json('data');
@@ -131,7 +131,7 @@ it('keeps the Idempotency-Key of a release Tool install apart from the same key 
 
 it('admits a converge that selects a failed release Tool beside an apt Tool and names its release run in the receipt', function (): void {
     $operation = app(StartToolOperationAction::class)->execute('install', $this->node->id, 'release', 'antigravity', null);
-    releaseRun($operation, 'failed', ['outcome' => 'failed', 'installed_version' => null, 'error_code' => 'tool.release_download_failed']);
+    releaseToolRun($operation, 'failed', ['outcome' => 'failed', 'installed_version' => null, 'error_code' => 'tool.release_download_failed']);
     $release = Tool::query()->where('package', 'antigravity')->sole();
     $apt = ToolManagerRecord::query()->firstOrCreate(['node_id' => $this->node->id, 'name' => 'apt'], ['status' => 'active']);
     $tree = Tool::query()->create(['node_id' => $this->node->id, 'tool_manager_id' => $apt->id, 'package' => 'tree',
@@ -158,12 +158,12 @@ function agyProfile(): RoutedClientProfile
 
 it('retries a failed CLI install from the client converge and waits for it to be verified', function (): void {
     $operation = app(StartToolOperationAction::class)->execute('install', $this->node->id, 'release', 'antigravity', null);
-    releaseRun($operation, 'failed', ['outcome' => 'failed', 'installed_version' => null, 'error_code' => 'tool.release_download_failed']);
+    releaseToolRun($operation, 'failed', ['outcome' => 'failed', 'installed_version' => null, 'error_code' => 'tool.release_download_failed']);
 
     $first = app(RoutedClientTools::class)->converge($this->node, agyProfile());
     $second = app(RoutedClientTools::class)->converge($this->node, agyProfile());
     $retry = Operation::query()->where('kind', 'tool.release')->whereKeyNot($operation->id)->sole();
-    releaseRun($retry, 'succeeded', ['outcome' => 'installed', 'installed_version' => agyPin()->version, 'error_code' => null]);
+    releaseToolRun($retry, 'succeeded', ['outcome' => 'installed', 'installed_version' => agyPin()->version, 'error_code' => null]);
     $third = app(RoutedClientTools::class)->converge($this->node, agyProfile());
 
     expect($first['started'])->toBe(['agy'])
@@ -207,7 +207,7 @@ it('updates a CLI to the file catalog version and reports a catalog that names a
     $catalog(agyPin()->version);
     app(ManageToolPolicyAction::class)->change('file', $path);
     $operation = app(StartToolOperationAction::class)->execute('install', $this->node->id, 'release', 'antigravity', null);
-    releaseRun($operation, 'succeeded', ['outcome' => 'installed', 'installed_version' => agyPin()->version, 'error_code' => null]);
+    releaseToolRun($operation, 'succeeded', ['outcome' => 'installed', 'installed_version' => agyPin()->version, 'error_code' => null]);
     Tool::query()->where('package', 'antigravity')->update(['installed_version' => '1.5.12', 'desired_version' => '1.5.12']);
 
     $result = app(RoutedClientTools::class)->converge($this->node, agyProfile());
