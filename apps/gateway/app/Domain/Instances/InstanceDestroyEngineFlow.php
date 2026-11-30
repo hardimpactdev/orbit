@@ -29,11 +29,11 @@ use Throwable;
 
 /**
  * `instance:destroy --force` of a development clone on the state machine (docs/cli/instance/container/destroy-engine.mmd). A clone
- * that owns private Routes withdraws them first, with engine route.destroy's composition of host primitives ([RouteWithdrawalSteps])
+ * that owns private Routes withdraws them before the container changes, with engine route.destroy's composition of host primitives ([RouteWithdrawalSteps])
  * and no DNS grace (a destroyed name has no new target): the `dns-<i>` steps move each VPN Node's answers, the `withdraw-<node>`
  * steps take the sites, pools and leaves off the clone's Node, `sibling-<node>` checks another Route there still answers, and
- * `release` records the withdrawal on the removal and frees the Route Nodes, as the Swamp run's release step does. Then `remove`
- * deletes the container.
+ * `release` records the withdrawal on the removal and frees the Route Nodes, as the Swamp run's release step does. The removal's
+ * read and list checks run before the withdrawal, so a refused list changes nothing; its changes run after `release`.
  */
 final readonly class InstanceDestroyEngineFlow implements EngineDefinition, EngineSkip
 {
@@ -136,7 +136,7 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
         $removal = self::removal($node, (string) ValidatedData::integer($container['instance_id']), isset($container['inner_volume']));
         $withdrawal = self::withdrawal($operation);
         if ($withdrawal === null) {
-            return $removal([]);
+            return $removal([], null);
         }
         // route.destroy's production gate, at admission and at the bind (both build the steps): a serving Node without an active
         // app-dev role, or a DNS Node without an active vpn role, sends the whole removal to Swamp before any write.
@@ -146,7 +146,7 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
             || str_starts_with($step->name, 'dns-')));
         $steps[] = new StepSpec(self::Release, 0, 'route.release', 'gateway', array_values($done), budgetMs: 30_000);
 
-        return [...$steps, ...$removal([self::Release])];
+        return $removal($steps, self::Release);
     }
 
     /**
@@ -163,20 +163,23 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
      * end; and `spare-inner-<id>-` volumes are made only for a copy whose seed is this Instance's inner volume, and a clone is never
      * a copy's seed.
      *
-     * @return Closure(list<string>): list<StepSpec>
+     * A clone's Route withdrawal (`$between`, ending at `$resume`) runs after these checks and before `stop`: its first steps wait
+     * for `ruleplan`, so a refused list sends no write of the whole destroy and the Route stays published.
+     *
+     * @return Closure(list<StepSpec>, ?string): list<StepSpec>
      */
     private static function removal(int $node, string $id, bool $inner): Closure
     {
-        return static function (array $after) use ($node, $id, $inner): array {
+        return static function (array $between, ?string $resume) use ($node, $id, $inner): array {
             $chain = [];
-            $last = $after;
+            $last = [];
             $on = static function (string $name, string $action, array $features = [], ?string $target = null) use ($node, &$last, &$chain): void {
-                $chain[] = new StepSpec($name, $node, $action, $target ?? (string) $node, array_values($last), budgetMs: 600_000, resendMs: 15_000,
+                $chain[] = new StepSpec($name, $node, $action, $target ?? (string) $node, $last, budgetMs: 600_000, resendMs: 15_000,
                     features: array_values($features));
                 $last = [$name];
             };
             $gateway = static function (string $name) use (&$last, &$chain): void {
-                $chain[] = new StepSpec($name, 0, self::GatewayCheck, 'gateway', array_values($last), budgetMs: 30_000);
+                $chain[] = new StepSpec($name, 0, self::GatewayCheck, 'gateway', $last, budgetMs: 30_000);
                 $last = [$name];
             };
             $volume = ['incus.volume.ensure_fenced', 'incus.volume.absent_snapshots'];
@@ -189,6 +192,11 @@ final readonly class InstanceDestroyEngineFlow implements EngineDefinition, Engi
             }
             $on(self::Rules, 'ufw.rule.list');
             $gateway(self::RulePlan);
+            foreach ($between as $step) {
+                $chain[] = $step->after !== [] ? $step : new StepSpec($step->name, $step->node, $step->action, $step->target, $last, $step->budgetMs, $step->resendMs,
+                    $step->onFailure, $step->optional, $step->features, $step->success);
+            }
+            $last = $resume === null ? $last : [$resume];
             $on(self::Stop, 'incus.instance.ensure', ['incus.instance.stop_frozen']);
             $gateway(self::Guard);
             foreach (range(0, self::DiskSlots - 1) as $i) {
