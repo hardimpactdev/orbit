@@ -1713,6 +1713,19 @@
                     "codex": "package/vendor/x86_64-unknown-linux-musl/bin/codex"
                 }
             },
+            "grok": {
+                "version": "1.0.52",
+                "node_only": true,
+                "artifacts": {
+                    "amd64": {
+                        "url": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.52.tgz",
+                        "sha512": "838e6eb07f5e7fc3e22411152df7a590a7b5de2c71ee98de9916fa10306aa7e9caae40f1e309fa55d1684ce5549de049ee35e3f610a4237e2786eb2032d59756"
+                    }
+                },
+                "bin": {
+                    "grok": "package/bin/grok.br"
+                }
+            },
             "antigravity": {
                 "version": "1.5.20",
                 "artifacts": {

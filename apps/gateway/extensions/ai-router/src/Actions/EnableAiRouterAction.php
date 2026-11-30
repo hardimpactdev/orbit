@@ -53,6 +53,7 @@ final readonly class EnableAiRouterAction
             $data->managementKey,
             $readToken,
             $controlToken,
+            $data->clientKey,
         );
         // Publish first: a takeover moves the name onto the collector site, which waits for the collector while
         // the runtime converge restarts it. The Route's site would fail those requests instead.

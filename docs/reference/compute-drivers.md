@@ -34,6 +34,7 @@ The loader accepts UTF-8 JSON with `schema_version: 1` only and rejects unknown 
 | `git` | Exact pinned `ppa:git-core/ppa` packages and `usn_since` review date |
 | `roles` | Additional tool and PHP sets per role (`gateway`, `app-dev`, `app-prod`, `operator`, `vpn`, `router`, `ingress`, `metrics`, `database`, `analytics`, `ci-runner`, `swamp`) |
 | `base` | Additional tool and PHP sets for the base profile (`deno`, `swamp`, `vp-cli`, `rust-std`, etc.; no Pi) |
+| `instances.agent.<part>.node_only` | `true` on an agent-folder pin that only agent Nodes install through its Tool, such as `grok` ([ADR 0274](/decisions/0274-provision-routed-agent-clients-on-agent-nodes#r4-cli-installs)); the containers' agent folder leaves it out |
 
 ### Show and validate the recipe
 

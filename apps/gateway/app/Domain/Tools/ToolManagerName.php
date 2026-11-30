@@ -12,6 +12,7 @@ enum ToolManagerName: string
     case Brew = 'brew';
     case BrewCask = 'brew-cask';
     case ConnServer = 'conn-server';
+    case Release = 'release';
 
     public function operationLockKey(int $nodeId): string
     {

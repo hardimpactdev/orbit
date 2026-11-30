@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Orbit\Extensions\AiRouter;
 
+use App\Console\Scheduling\GatewaySchedule;
 use App\Domain\DatabaseConnections\DatabaseConnectionRemovalGuard;
 use App\Domain\DatabaseConnections\DatabaseConnectionUpdateHook;
 use App\Domain\Fleet\NodeFootprintArtifact;
@@ -12,16 +13,20 @@ use App\Domain\Instances\ContainerModelRoute;
 use App\Domain\Operations\DirectOperationContribution;
 use App\Domain\Processes\Artifacts\ProcessArtifactPreset;
 use App\Domain\Processes\ProcessRemovalGuard;
+use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Routes\ContributedPrivateHostnames;
 use App\Infrastructure\Caddy\Build\ContributedCaddySiteSource;
 use App\Infrastructure\Firewall\ContributedNodeFirewallRules;
 use App\Providers\ExtensionServiceProvider;
+use Illuminate\Console\Scheduling\Schedule;
 use Orbit\Extensions\AiRouter\Actions\ReconvergeAiRouterConnectionAction;
 use Orbit\Extensions\AiRouter\Console\AiRouterModelForwarderCommand;
 use Orbit\Extensions\AiRouter\Console\AiRouterTaskGuardCommand;
 use Orbit\Extensions\AiRouter\Console\ConvergeAiRouterCommand;
+use Orbit\Extensions\AiRouter\Console\ConvergeRoutedClientsCommand;
 use Orbit\Extensions\AiRouter\Domain\AiRouterAccountControlClient;
 use Orbit\Extensions\AiRouter\Domain\AiRouterCache;
+use Orbit\Extensions\AiRouter\Domain\AiRouterClientMap;
 use Orbit\Extensions\AiRouter\Domain\AiRouterConnectionOwnership;
 use Orbit\Extensions\AiRouter\Domain\AiRouterDirectOperations;
 use Orbit\Extensions\AiRouter\Domain\AiRouterProcessOwnership;
@@ -51,6 +56,7 @@ final class AiRouterServiceProvider extends ExtensionServiceProvider
     public array $bindings = [
         ContainerModelRoute::class => AiRouterContainerModelRoute::class,
         AiRouterAccountControlClient::class => HttpAiRouterAccountControlClient::class,
+        RoutedAgentClients::class => AiRouterClientMap::class,
     ];
 
     public function name(): string
@@ -101,7 +107,12 @@ final class AiRouterServiceProvider extends ExtensionServiceProvider
     {
         // No scheduled converge: its Caddy publication used the agent's caddy.publish, which #1901 removed, so the
         // tick failed every minute. The collector converges again once its publication runs in Swamp.
-        $this->commands([ConvergeAiRouterCommand::class, AiRouterTaskGuardCommand::class, AiRouterModelForwarderCommand::class]);
+        $this->commands([ConvergeAiRouterCommand::class, AiRouterTaskGuardCommand::class, AiRouterModelForwarderCommand::class, ConvergeRoutedClientsCommand::class]);
+        // The routed clients of agent Nodes follow the snapshot: within a minute of a change of its providers or models, and daily as
+        // the backstop (docs/decisions/0274-provision-routed-agent-clients-on-agent-nodes.md#r7-trigger).
+        $this->callAfterResolving(Schedule::class, static function (Schedule $schedule): void {
+            GatewaySchedule::command($schedule, 'ai-router:client-converge', uniqueFor: 300, overlapMinutes: 5, arguments: ['--changed'])->everyMinute();
+        });
         $this->loadRoutesFrom(__DIR__.'/../routes/api.php');
     }
 }

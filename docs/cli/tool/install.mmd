@@ -24,6 +24,12 @@ sequenceDiagram
   %%> - file mode requires a catalog entry and refuses overrides; database mode accepts an exact desired version
   %%> - `--repository` names a ready apt repository of Node 12 (`tool.repository_missing`, `tool.repository_not_ready`); the install never publishes it
   %%> - `conn-server` on a configured host records membership and the desired release without a Swamp run; an explicit rollout applies it
+  %%> - `release` does not take this path: it runs `tool.release`, its own phase (the `tool/release` chart); `release` installs a recipe agent-folder pin at its pinned version only (`tool.release_pin_unavailable`), as `tool.release` with its own Ansible phase, `operation-tool-release`: the tarball checked by its SHA-256, unpacked into a version folder under `/opt/orbit-clients/<package>`, and linked into `/opt/orbit-clients/bin` with one rename
+  opt a `release` Tool
+    GW->>SW: Start run, release intent<br/>operation-tool-release
+    %%> What it does:
+    %%> - `tool.release`, its own phase (the `tool/release` chart): the pinned tarball checked by its SHA-256 and linked with one rename; it never runs the steps below
+  end
   GW->>SW: Start run, full intent<br/>operation-tool-write
   GW-->>CLI: 202 Accepted<br/>task #5133
   SW->>SW: Prepare native SSH<br/>admitted intent · pinned host key

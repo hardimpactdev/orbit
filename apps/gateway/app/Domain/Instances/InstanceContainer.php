@@ -8,6 +8,7 @@ use App\Domain\DatabaseConnections\DatabaseDriver;
 use App\Domain\Instances\Environment\InstanceEnvironmentRenderer;
 use App\Domain\Processes\ProcessRuntime;
 use App\Domain\Proof\ProofSeeds;
+use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Routes\RoutePublication;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\ApplicationDirectory;
@@ -125,7 +126,7 @@ final readonly class InstanceContainer
         'gemini-3.1-pro' => ['low', 'high'],
     ];
 
-    /** The Conn Server's one Antigravity provider instance (self::antigravityInstance). */
+    /** The Conn Server's one Antigravity provider instance (RoutedAgentClients::containerInstances). */
     public const string AntigravityInstance = 'antigravity';
 
     /**
@@ -523,9 +524,14 @@ final readonly class InstanceContainer
 
         $github = 'ORBIT_GITHUB_KEY='.InstanceGitHubKey::mint($runtime)."\nORBIT_GITHUB_API={$origin}".InstanceGitHubKey::Path."\n";
 
-        $gemini = $runtime->container_server === ContainerServer::Conn ? "GOOGLE_GEMINI_BASE_URL={$origin}\n" : '';
+        $gemini = $runtime->container_server === ContainerServer::Conn ? app(RoutedAgentClients::class)->containerGeminiEnvironment($origin) : '';
 
-        return "ANTHROPIC_BASE_URL={$origin}\nANTHROPIC_AUTH_TOKEN={$key}\n{$gemini}ORBIT_MODEL_KEY={$key}\n{$copy}{$github}"
+        $claude = '';
+        foreach (app(RoutedAgentClients::class)->claudeEnvironment($origin, $key) as $name => $value) {
+            $claude .= "{$name}={$value}\n";
+        }
+
+        return "{$claude}{$gemini}ORBIT_MODEL_KEY={$key}\n{$copy}{$github}"
             ."CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\nDISABLE_TELEMETRY=1\nDISABLE_ERROR_REPORTING=1\n";
     }
 
@@ -552,8 +558,8 @@ final readonly class InstanceContainer
         $workspace = InstanceHostIntent::Workspace;
         $note = InstanceHostIntent::AgentFolder.'/current/notes/'.InstanceNotes::for($project->type).'.md';
         $codex = self::codexConfig($gateway);
-        $providers = [...($instance->task_workspace_owner_id === null ? [] : [...self::claudeInstances(), ...self::codexInstances()]),
-            ...($runtime->server() === ContainerServer::Conn ? self::antigravityInstance() : [])];
+        $providers = app(RoutedAgentClients::class)->containerInstances($instance->task_workspace_owner_id !== null,
+            $runtime->server() === ContainerServer::Conn, self::ModelKeyValue);
 
         return [
             // The seed of the copy's own Node (TaskStart::seed): the default's pair on its Node, else that Node's seed holder. A new
@@ -617,9 +623,13 @@ final readonly class InstanceContainer
     {
         $workspace = InstanceHostIntent::Workspace;
 
-        return "check_for_update_on_startup = false\nmodel_provider = \"orbit\"\n\n[model_providers.orbit]\nname = \"Orbit\"\n"
-            ."base_url = \"http://{$gateway}:".InstanceHostIntent::ModelForwarderPort."/v1\"\nenv_key = \"ORBIT_MODEL_KEY\"\n"
-            ."wire_api = \"responses\"\nsupports_websockets = false\n\n[projects.\"{$workspace}\"]\ntrust_level = \"trusted\"\n";
+        $provider = '';
+        foreach (app(RoutedAgentClients::class)->codexProvider("http://{$gateway}:".InstanceHostIntent::ModelForwarderPort, 'ORBIT_MODEL_KEY') as $field => $value) {
+            $provider .= $field.' = '.(is_bool($value) ? ($value ? 'true' : 'false') : '"'.$value.'"')."\n";
+        }
+
+        return "check_for_update_on_startup = false\nmodel_provider = \"orbit\"\n\n[model_providers.orbit]\n{$provider}"
+            ."\n[projects.\"{$workspace}\"]\ntrust_level = \"trusted\"\n";
     }
 
     /**
@@ -777,44 +787,6 @@ final readonly class InstanceContainer
     public static function providerOptions(string $provider, string $effort): array
     {
         return $provider === 'codex' ? [['id' => 'reasoningEffort', 'value' => $effort]] : [];
-    }
-
-    /**
-     * One `claudeAgent` provider instance per effort, each with `CLAUDE_CODE_EFFORT_LEVEL` in its environment. Claude Code takes that
-     * variable over the `--effort` T3 passes from its model catalog, so a thread runs at the effort of the instance it starts on.
-     *
-     * @return array<string, array<string, mixed>>
-     */
-    private static function claudeInstances(): array
-    {
-        return array_combine(array_map(static fn (string $effort): string => self::providerInstance('claude', $effort), self::ClaudeEfforts), array_map(static fn (string $effort): array => [
-            'driver' => 'claudeAgent', 'displayName' => 'Claude, '.$effort.' effort', 'environment' => [['name' => 'CLAUDE_CODE_EFFORT_LEVEL', 'value' => $effort]],
-        ], self::ClaudeEfforts));
-    }
-
-    /**
-     * One `codex` provider instance per effort. The instance names the thread's effort; the effort reaches Codex through the thread's
-     * model options (self::providerOptions).
-     *
-     * @return array<string, array<string, mixed>>
-     */
-    private static function codexInstances(): array
-    {
-        return array_combine(array_map(static fn (string $effort): string => self::providerInstance('codex', $effort), self::CodexEfforts),
-            array_map(static fn (string $effort): array => ['driver' => 'codex', 'displayName' => 'Codex, '.$effort.' effort'], self::CodexEfforts));
-    }
-
-    /**
-     * The Conn Server's Antigravity instance: `agy` with the placeholder model key as its Gemini API key, which the writers put in place
-     * of self::ModelKeyValue. Conn moves the key into its own secret store and hands it to `agy` as `GEMINI_API_KEY`; the model
-     * environment's `GOOGLE_GEMINI_BASE_URL` sends its calls to the forwarder.
-     *
-     * @return array<string, array<string, mixed>>
-     */
-    private static function antigravityInstance(): array
-    {
-        return [self::AntigravityInstance => ['driver' => 'antigravity', 'enabled' => true,
-            'config' => ['authMethod' => 'gemini-api-key', 'apiKey' => self::ModelKeyValue]]];
     }
 
     /**

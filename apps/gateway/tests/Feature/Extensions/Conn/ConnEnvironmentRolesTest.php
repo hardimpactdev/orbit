@@ -8,6 +8,9 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Projects\ProjectSourceAccess;
 use App\Domain\Projects\ProjectType;
+use App\Domain\Settings\SettingRepository;
+use App\Domain\Settings\SettingScope;
+use App\Domain\Settings\SettingScopeType;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\Swamp\SwampDispatch;
 use App\Models\Instance;
@@ -312,4 +315,35 @@ it('surfaces a Node as the Conn Server entry point for General threads once node
         ->assertAccepted();
 
     expect($host())->toMatchArray(['roles' => [], 'is_primary_agent' => false]);
+});
+
+it('records the CLIs the agent role selects with its clients input, refuses an unknown one, and drops them with the role', function (): void {
+    $vps = roleEnvNode('agent-vps', '10.44.1.12');
+    $this->caller->accessibleNodes()->attach($vps->id);
+    $as = fn () => $this->withServerVariables(['REMOTE_ADDR' => $this->caller->wireguard_ip]);
+    $scope = new SettingScope(SettingScopeType::Node, $vps->id);
+    $setting = fn (): ?string => app(SettingRepository::class)->get($scope, 'agent.clients');
+
+    $as()->postJson("/api/v1/nodes/{$vps->id}/roles", ['role' => 'agent', 'clients' => ['kimi']])->assertUnprocessable();
+    $as()->postJson("/api/v1/nodes/{$vps->id}/roles", ['role' => 'metrics', 'clients' => ['claude']])->assertUnprocessable();
+    $as()->postJson("/api/v1/nodes/{$vps->id}/roles", ['role' => 'agent', 'clients' => ['claude', 'grok']])->assertAccepted();
+    expect($setting())->toBe('["claude","grok"]');
+
+    // The role's update: a convergence of the existing assignment that records the new selection.
+    $as()->postJson("/api/v1/nodes/{$vps->id}/roles", ['role' => 'agent', 'converge_existing' => true, 'clients' => ['codex']])
+        ->assertAccepted()->assertJsonPath('data.kind', 'node.role_converge')->assertJsonPath('data.status', 'succeeded');
+    expect($setting())->toBe('["codex"]');
+    // Without clients, a convergence of the record-only role is still refused.
+    $as()->postJson("/api/v1/nodes/{$vps->id}/roles", ['role' => 'agent', 'converge_existing' => true])->assertUnprocessable();
+
+    $as()->deleteJson("/api/v1/nodes/{$vps->id}/roles/agent", ['force' => true])->assertAccepted();
+    expect($setting())->toBeNull();
+});
+
+it('publishes the node-role-add MCP tool with the clients list, for the first selection and for an update', function (): void {
+    $manifest = json_decode((string) file_get_contents(resource_path('mcp/tools.json')), true, flags: JSON_THROW_ON_ERROR);
+    $schema = collect($manifest['tools'])->firstWhere('name', 'node-role-add')['input_schema'];
+
+    expect($schema['properties']['clients'])->toBe(['type' => 'array', 'maxItems' => 4, 'items' => ['type' => 'string', 'enum' => ['claude', 'codex', 'antigravity', 'grok']]])
+        ->and($schema['properties'])->toHaveKey('converge_existing');
 });

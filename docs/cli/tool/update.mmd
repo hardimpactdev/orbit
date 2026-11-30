@@ -22,7 +22,13 @@ sequenceDiagram
   %%> - your Node has an access grant to Node 12
   %%> - file mode requires its declared coordinate without overrides; database mode retains an existing pin unless the caller supplies a new one
   %%> - a host `conn-server` update records the desired release without a Swamp run; an explicit rollout applies it
+  %%> - a `release` Tool update runs `tool.release`, its own phase (the `tool/release` chart), not this workflow
   %%> - an apt Tool's repository must be ready (`tool.repository_not_ready`); `--repository` may only repeat the one it references (`tool.repository_conflict`)
+  opt a `release` Tool
+    GW->>SW: Start run, release intent<br/>operation-tool-release
+    %%> What it does:
+    %%> - `tool.release`, its own phase (the `tool/release` chart): the pinned tarball checked by its SHA-256 and linked with one rename; it never runs the steps below
+  end
   GW->>SW: Start run, full intent<br/>operation-tool-write
   GW-->>CLI: 202 Accepted<br/>task #5134
   SW->>SW: Prepare native SSH<br/>admitted intent · pinned host key

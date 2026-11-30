@@ -381,3 +381,42 @@ async fn grok_period_only_response_uses_the_text_billing_proxy_once() {
     assert_eq!(account["next_check_at"], 1300.);
     assert_eq!(calls.lock().unwrap().len(), 2);
 }
+
+/// The snapshot the collector publishes, as the Gateway's routed-client trigger reads it: pools come from the accounts alone and
+/// model ownership from the model lists alone, so either can change while the other stays (tests/fixtures/snapshot-pools-and-models.json).
+#[tokio::test]
+async fn published_snapshot_keeps_pool_membership_apart_from_model_ownership() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/snapshot-pools-and-models.json"
+    ))
+    .unwrap();
+    let published = |case: &str| {
+        let accounts: Vec<Value> = fixture[case]["accounts"].as_array().unwrap().clone();
+        json!({"providers": snapshot::pools(&accounts), "accounts": accounts, "models": fixture[case]["models"], "collected_at": "2026-11-27T18:00:00Z"})
+    };
+    let pools = |snapshot: &Value| {
+        snapshot["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pool| pool["provider"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let before = published("before");
+    let pool_left = published("pool_left");
+    let model_moved = published("model_moved");
+
+    assert_eq!(pools(&before), ["claude", "codex"]);
+    assert_eq!(pools(&pool_left), ["claude"]);
+    assert_eq!(pool_left["models"], before["models"]);
+    assert_eq!(pools(&model_moved), pools(&before));
+    assert_ne!(model_moved["models"], before["models"]);
+    // The keys the Gateway hydrates (AiRouterSnapshotStore).
+    let cache = Memory::default();
+    let collector = Collector::new(cache.clone(), api(|_, _, _| Ok(json!({}))));
+    collector.publish(pool_left.clone()).await.unwrap();
+    let stored = cache.value(SNAPSHOT_KEY);
+    assert_eq!(stored["providers"][0]["provider"], "claude");
+    assert_eq!(stored["models"], pool_left["models"]);
+    assert_eq!(stored["collected_at"], "2026-11-27T18:00:00Z");
+}

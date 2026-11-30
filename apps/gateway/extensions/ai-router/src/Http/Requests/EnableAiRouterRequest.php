@@ -25,6 +25,8 @@ final class EnableAiRouterRequest extends FormRequest
             'cache_connection' => ['required', 'string', 'max:64'],
             'cliproxy_url' => ['required', 'string', 'url:http,https', 'max:512'],
             'cliproxy_management_key' => ['required', 'string', 'min:1', 'max:512'],
+            // An entry of CLIProxyAPI's api-keys, the key agent Nodes' routed clients carry.
+            'cliproxy_client_key' => ['sometimes', 'string', 'min:1', 'max:512'],
         ];
     }
 
@@ -37,6 +39,7 @@ final class EnableAiRouterRequest extends FormRequest
                 'cache_connection',
                 'cliproxy_url',
                 'cliproxy_management_key',
+                'cliproxy_client_key',
             ]);
         } catch (UnexpectedValueException $exception) {
             throw ValidationException::withMessages(['body' => [$exception->getMessage()]]);
@@ -52,6 +55,7 @@ final class EnableAiRouterRequest extends FormRequest
             ValidatedData::string($validated['cache_connection'] ?? null),
             ValidatedData::string($validated['cliproxy_url'] ?? null),
             ValidatedData::string($validated['cliproxy_management_key'] ?? null),
+            ValidatedData::nullableString($validated['cliproxy_client_key'] ?? null),
         );
     }
 

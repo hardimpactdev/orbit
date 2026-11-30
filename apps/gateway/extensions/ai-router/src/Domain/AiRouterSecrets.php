@@ -10,7 +10,7 @@ use App\Domain\Settings\SettingScopeType;
 use App\Domain\Settings\SettingValueProtection;
 use SensitiveParameter;
 
-/** The two router keys the Gateway keeps as secret settings. Each is made once, on first use. */
+/** The router keys the Gateway keeps as secret settings. The anchor and the task key are made once, on first use; setup stores the client key. */
 final readonly class AiRouterSecrets
 {
     public function __construct(private SettingRepository $settings) {}
@@ -31,6 +31,17 @@ final readonly class AiRouterSecrets
     public function task(): string
     {
         return $this->secret('ai_router.task_vm_key');
+    }
+
+    /**
+     * The direct-client key of the router (AiRouterSettings::ClientKey), which setup stores; null until it does. It is never made here:
+     * only a key in CLIProxyAPI's `api-keys` is one the router accepts.
+     */
+    public function client(): ?string
+    {
+        $key = $this->settings->get(new SettingScope(SettingScopeType::Gateway), AiRouterSettings::ClientKey);
+
+        return is_string($key) && $key !== '' ? $key : null;
     }
 
     private function secret(string $name): string

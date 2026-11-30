@@ -263,6 +263,8 @@ The role is only a Gateway record. Adding or removing it records the assignment 
 
 Wherever Orbit decides whether a Node holds host work, it counts only its other roles: a Node with only `agent` stays out of the [fleet rollout](/reference/gateway-recovery#fleet-rollout), keeps public SSH, and is treated as roleless by enrollment and converge. Orbit does not install, start, or check the Conn Server; the Node's operator runs it. Mark the Node that should start General threads with [`node:update --primary-agent=true`](/cli/node/update#record-fields) when the fleet has more than one `agent` Node.
 
+The role's `clients` input names the CLIs the [routed client converge](/reference/ai-router#routed-agent-clients) installs and wires to the AI router on a Linux agent Node with a registered host Conn Server. It installs them through their Tools: a `vp` package, or a `release` Tool whose own phase, `operation-tool-release`, downloads, checks and links the pinned tarball ([Release Tools](/reference/tools#release-tools)).
+
 ## Role compatibility
 
 Conflicting roles cannot share a Node (`validation.failed` on `node:role:add`, `node.role_conflict` HTTP 422 on `node:add` and `node:role:relocate`):

@@ -53,6 +53,8 @@ final readonly class NodeRoleSettings
             RoleName::WebSocket => $this->transferKeys($role),
             RoleName::Analytics => ['analytics.secret_key_base', 'analytics.plausible_version', 'analytics.postgres_process_id', 'analytics.clickhouse_process_id'],
             RoleName::Metrics => $purgeData && ! $offline ? $this->transferKeys($role) : [],
+            // The CLIs the role selected go with it.
+            RoleName::Agent => ['agent.clients'],
             default => [],
         };
         $scope = new SettingScope(SettingScopeType::Node, $nodeId);

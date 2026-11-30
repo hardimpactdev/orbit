@@ -6,6 +6,7 @@ namespace App\Domain\Tools;
 
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\MachineSoftware\ConnServerReleases;
+use App\Infrastructure\Tools\ReleaseToolManager;
 use App\Models\Tool;
 
 final readonly class ToolDefinitionResolver
@@ -28,11 +29,18 @@ final readonly class ToolDefinitionResolver
             if ($tool !== null && $constraint !== null && $tool->version_constraint !== $constraint) {
                 throw new ResourceOperationException('tool.constraint_conflict', 'The Tool already has a different constraint.', 409);
             }
-            $pin = $version ?? $tool->desired_version ?? ($manager->name() === ToolManagerName::ConnServer ? $this->conn->find(null)?->version : null);
+            $pin = $version ?? $tool->desired_version ?? match ($manager->name()) {
+                ToolManagerName::ConnServer => $this->conn->find(null)?->version,
+                ToolManagerName::Release => $manager instanceof ReleaseToolManager ? $manager->pin($package)?->version : null,
+                default => null,
+            };
             $definition = new ToolDefinition($pin, $constraint ?? $tool?->version_constraint, $repository ?? $tool?->aptRepository?->name);
         }
         self::assertRepositoryIdentity($tool, $definition);
         $this->validate($manager, $definition);
+        if ($manager instanceof ReleaseToolManager && ($definition->version === null || $manager->pin($package)?->version !== $definition->version)) {
+            throw new ResourceOperationException('tool.release_pin_unavailable', 'A release Tool installs only the version the recipe pins.', 409);
+        }
 
         return $definition;
     }
@@ -83,6 +91,7 @@ final readonly class ToolDefinitionResolver
                 ToolManagerName::BrewCask => '/\A[0-9][0-9A-Za-z.+_,:-]{0,254}\z/D',
                 ToolManagerName::Brew => '/\A[0-9][0-9A-Za-z.+_-]{0,254}\z/D',
                 ToolManagerName::ConnServer => '/\A[0-9]+\.[0-9]+\.[0-9]+\z/D',
+                ToolManagerName::Release => '/\A[0-9][0-9A-Za-z.+-]{0,254}\z/D',
                 ToolManagerName::Vp, ToolManagerName::Composer => '/\Av?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\z/D',
             };
             if (strlen($version) > 255 || preg_match($pattern, $version) !== 1
