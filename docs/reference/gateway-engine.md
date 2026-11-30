@@ -64,7 +64,15 @@ A seed take records `seed_composable` on the default's runtime, beside `seed_com
 
 Admission stores the plan in the Operation's input before `Engine::start()`. For `instance.create` and `instance.complete`, `StartSwampRun` stores it after `EngineKinds::routes()`, which checks the steps of the plan it binds. For `instance.finalize`, the finalize admission stores it. The steps read only the stored plan (`EngineKinds::planOf`), so a Project toggle, a Node report or a seed change after admission never switches a running Operation.
 
-The gates apply in this order. With no `instance.create` in `ORBIT_ENGINE_KINDS`, the Operation runs on Swamp, whatever the Project says. With the kind on and the Project dark, it runs the predating plan. With the kind on, the Project enabled and every condition true, it runs the composed plan. A completion with work still runs on Swamp, because its predating plan throws `EngineUnsupported`.
+For `instance.create` and `instance.complete`, the gates apply in this order:
+
+1. With no `instance.create` in `ORBIT_ENGINE_KINDS`, the Operation runs on Swamp, whatever the Project says.
+2. With the kind on and the Project dark, it runs the predating plan.
+3. With the kind on, the Project enabled and every condition true, it runs the composed plan.
+
+A completion with work runs on Swamp under either plan, because its steps throw `EngineUnsupported`.
+
+`instance.finalize` has no Swamp workflow and no Swamp fallback. Its admission (`InstanceFinalize`, from a [reserved clone](/reference/conn#reserve-a-clone)'s finalize) reads neither `ORBIT_ENGINE_KINDS` nor `EngineKinds::routes()`. It chooses the plan from the Project and the Node, stores it with the Operation, and calls `Engine::start()`. A dark Project, or a Node without the composed steps' primitives, gets the predating plan, main's `fetch` and `names`.
 
 No composition has landed yet, so each kind's composed plan still holds main's steps. Each composition replaces them in its own pull request. The predating plans, `engine_composed`, `Composable` and `seed_composable`'s role in admission are a rollout record. They are deleted in the pull request that moves the last Project.
 

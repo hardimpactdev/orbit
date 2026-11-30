@@ -49,7 +49,7 @@ final class UpdateProjectRequest extends FormRequest
             'task_workspace_routed' => ['sometimes', 'boolean:strict'],
             'nested_fleet' => ['sometimes', 'boolean:strict'],
             'engine_composed' => ['sometimes', 'array', 'list'],
-            'engine_composed.*' => ['string', 'distinct', Rule::in(EngineKinds::Composable)],
+            'engine_composed.*' => ['required', 'string', 'distinct', Rule::in(EngineKinds::Composable)],
             'default_auto_deploy' => ['sometimes', 'boolean:strict'],
             'merge_check' => ['sometimes', 'nullable', 'string', 'max:255'],
             'task_pr_mode' => ['sometimes', 'nullable', 'string', Rule::enum(TaskPrMode::class)],
@@ -107,6 +107,7 @@ final class UpdateProjectRequest extends FormRequest
             }
 
             $this->validateGenericType($validator);
+            $this->validateEngineComposed($validator);
             $this->validateSourceAccess($validator);
             $this->validateReviewAndMerge($validator);
 
@@ -156,6 +157,21 @@ final class UpdateProjectRequest extends FormRequest
             if ($this->exists($field)) {
                 $validator->errors()->add($field, "A generic Project takes no {$field}.");
             }
+        }
+    }
+
+    /**
+     * `engine_composed` is a JSON array, `[]` included: a JSON object, even `{}` or one keyed `"0"`, decodes to the same PHP array, so
+     * the body itself is read (docs/reference/projects.md#update-a-project).
+     */
+    private function validateEngineComposed(Validator $validator): void
+    {
+        if (! $this->exists('engine_composed')) {
+            return;
+        }
+        $body = json_decode($this->getContent(), false);
+        if (! is_object($body) || ! property_exists($body, 'engine_composed') || ! is_array($body->engine_composed)) {
+            $validator->errors()->add('engine_composed', 'The engine composed kinds must be a JSON array.');
         }
     }
 

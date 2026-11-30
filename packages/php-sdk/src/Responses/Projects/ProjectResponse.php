@@ -36,12 +36,6 @@ final readonly class ProjectResponse
         /** `t3` or `conn`: the server of the Project's new containers (docs/reference/projects.md#container-server); null from a Gateway that sends none. */
         public ?string $containerServer = null,
         /**
-         * The Operation kinds whose composed plan the Project runs (docs/reference/gateway-engine.md#which-kinds-run-on-the-engine); null from a Gateway that sends none.
-         *
-         * @var list<string>|null
-         */
-        public ?array $engineComposed = null,
-        /**
          * What the agents in the Project's next copies read (docs/reference/development-containers.md#agent-instructions):
          * `{source: project|type_note, agents_md_version: int|null, skills: list<string>}`; null from a Gateway or a list that sends none.
          *
@@ -58,6 +52,12 @@ final readonly class ProjectResponse
         public ?int $nodeId = null,
         /** Whether the Gateway sent `node_id`, so a Project about no Node is told from an older Gateway that sends none. */
         public bool $hasNodeId = false,
+        /**
+         * The Operation kinds whose composed plan the Project runs (docs/reference/gateway-engine.md#which-kinds-run-on-the-engine); null from a Gateway that sends none. Last, so every earlier positional argument keeps its place.
+         *
+         * @var list<string>|null
+         */
+        public ?array $engineComposed = null,
     ) {}
 
     /** @param array<string, mixed> $data */

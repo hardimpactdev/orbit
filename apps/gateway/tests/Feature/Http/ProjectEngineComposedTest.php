@@ -6,6 +6,7 @@ use App\Domain\Nodes\RoleName;
 use App\Models\Node;
 use App\Models\Project;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
+use Illuminate\Testing\TestResponse;
 
 uses(LazilyRefreshDatabase::class);
 
@@ -33,14 +34,38 @@ it('enables composed kinds with project:update and clears them with an empty lis
     expect($this->project->refresh()->engine_composed)->toBe([]);
 });
 
-it('refuses a kind with no composed plan, a repeated kind, and a value that is no list', function (mixed $value, string $field): void {
-    $this->patchJson('/api/v1/projects/'.$this->project->id, ['engine_composed' => $value])
-        ->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed')->assertJsonStructure(['error' => ['details' => [$field]]]);
+/** A PATCH whose body is sent as written, so a JSON object and a JSON array stay apart. */
+function engineComposedPatch(Project $project, string $body): TestResponse
+{
+    return test()->call('PATCH', '/api/v1/projects/'.$project->id, [], [], [], ['REMOTE_ADDR' => '10.44.0.2', 'CONTENT_TYPE' => 'application/json',
+        'HTTP_ACCEPT' => 'application/json'], $body);
+}
+
+it('takes a JSON array of distinct allowed kinds, and an empty array clears it', function (): void {
+    engineComposedPatch($this->project, '{"engine_composed":["instance.complete"]}')->assertOk()->assertJsonPath('data.engine_composed', ['instance.complete']);
+    engineComposedPatch($this->project, '{"engine_composed":[]}')->assertOk()->assertJsonPath('data.engine_composed', []);
     expect($this->project->refresh()->engine_composed)->toBe([]);
+});
+
+it('refuses every other value with validation.failed and leaves the Project as it was', function (string $body): void {
+    $this->project->update(['engine_composed' => ['instance.finalize']]);
+
+    engineComposedPatch($this->project, $body)->assertUnprocessable()->assertJsonPath('error.code', 'validation.failed');
+    expect($this->project->refresh()->engine_composed)->toBe(['instance.finalize']);
 })->with([
-    'an unknown kind' => [['instance.create', 'instance.destroy'], 'engine_composed.1'],
-    'a followed kind' => [['instance.fleet'], 'engine_composed.0'],
-    'a repeated kind' => [['instance.create', 'instance.create'], 'engine_composed.1'],
-    'a string' => ['instance.create', 'engine_composed'],
-    'an object' => [['a' => 'instance.create'], 'engine_composed'],
+    'an empty object' => ['{"engine_composed":{}}'],
+    'an object keyed 0' => ['{"engine_composed":{"0":"instance.create"}}'],
+    'an object keyed by kind' => ['{"engine_composed":{"a":"instance.create"}}'],
+    'an empty string' => ['{"engine_composed":""}'],
+    'a blank entry' => ['{"engine_composed":[""]}'],
+    'a whitespace entry' => ['{"engine_composed":[" "]}'],
+    'a padded kind' => ['{"engine_composed":[" instance.create"]}'],
+    'a string' => ['{"engine_composed":"instance.create"}'],
+    'a number' => ['{"engine_composed":1}'],
+    'a boolean' => ['{"engine_composed":true}'],
+    'null' => ['{"engine_composed":null}'],
+    'a nested list' => ['{"engine_composed":[["instance.create"]]}'],
+    'a repeated kind' => ['{"engine_composed":["instance.create","instance.create"]}'],
+    'an unknown kind' => ['{"engine_composed":["instance.create","instance.destroy"]}'],
+    'a followed kind' => ['{"engine_composed":["instance.fleet"]}'],
 ]);

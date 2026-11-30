@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Domain\Engine\EngineKinds;
 use App\Domain\Engine\MachineBus;
+use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Instances\InstanceCompleteEngineFlow;
 use App\Domain\Instances\InstanceCreateEngineFlow;
@@ -199,4 +200,21 @@ it('records a seed as composable only when the seed writer reports its manifest 
     'no manifest' => [['seed_manifest' => false, 'app_account_converted' => true], false],
     'an unconverted account' => [['seed_manifest' => true, 'app_account_converted' => false], false],
     'no report' => [[], null],
+]);
+
+it('keeps the predating plan on a Node that reports a composed step\'s action but not one of its features', function (array $features, string $plan): void {
+    $bus = Mockery::mock(MachineBus::class);
+    $bus->shouldReceive('nodeActions')->andReturn(['instance.names']);
+    $bus->shouldReceive('nodeFeatures')->andReturn($features);
+    app()->instance(MachineBus::class, $bus);
+    $clone = composedClone('lit');
+    $clone->project->update(['engine_composed' => ['instance.finalize']]);
+    $operation = composedOperation('instance.finalize', $clone);
+    // A composed step as a composition declares it: its action and the features its input needs.
+    $composed = static fn (): array => [new StepSpec('names', $clone->node_id, 'instance.names', (string) $clone->id, features: ['instance.names.reload', 'instance.names.label'])];
+
+    expect(app(EngineKinds::class)->plan($operation, static fn (): bool => true, $composed))->toBe($plan);
+})->with([
+    'one feature missing' => [['instance.names.reload'], EngineKinds::Predating],
+    'every feature' => [['instance.names.reload', 'instance.names.label'], EngineKinds::Composed],
 ]);

@@ -80,6 +80,18 @@ describe(ProjectResponse::class, function (): void {
             ->and(ProjectResponse::fromGatewayData(['id' => 3], 'request-id')->engineComposed)->toBeNull()
             ->and(ProjectResponse::fromGatewayData(['id' => 3], 'request-id')->toArray())->not->toHaveKey('engine_composed');
     });
+    it('keeps every earlier positional argument in its place, with engine_composed appended last', function (): void {
+        // The full positional call of the revision before engine_composed: every argument lands where it did.
+        $project = new ProjectResponse(3, 'Shop', 'shop', 'laravel-app', 'https://github.com/acme/shop.git', 'main', 'public', 'request-id', 'make check',
+            'gh_cli', true, false, 'Required checks', true, ['implementer_provider' => 'claude'], 'pr_when_done', true, false, 'conn',
+            ['source' => 'project', 'agents_md_version' => 2, 'skills' => []], null, 12, true);
+
+        expect([$project->taskCheck, $project->sourceAccess, $project->containerServer, $project->agentInstructions, $project->nodeId, $project->hasNodeId])
+            ->toBe(['make check', 'gh_cli', 'conn', ['source' => 'project', 'agents_md_version' => 2, 'skills' => []], 12, true])
+            ->and($project->engineComposed)->toBeNull()
+            ->and((new ProjectResponse(3, 'Shop', 'shop', 'laravel-app', null, null, null, 'request-id', null, 'github_app', null, null, null, null, [], null, false,
+                null, null, null, null, null, false, ['instance.create']))->engineComposed)->toBe(['instance.create']);
+    });
     it('maps agent_instructions and its label, and leaves it out when the Gateway sends none', function (): void {
         $own = ProjectResponse::fromGatewayData(['id' => 3, 'agent_instructions' => ['source' => 'project', 'agents_md_version' => 2, 'skills' => ['a']]], 'request-id');
         expect($own->agentInstructions)->toBe(['source' => 'project', 'agents_md_version' => 2, 'skills' => ['a']])

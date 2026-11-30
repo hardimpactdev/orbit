@@ -111,7 +111,8 @@ final readonly class UpdateProjectData
             'default_auto_deploy' => $this->defaultAutoDeployProvided ? $this->defaultAutoDeploy : null,
             'task_agents' => $this->taskAgents,
             'container_server' => $this->containerServer?->value,
-            'engine_composed' => $this->engineComposed,
+            // Only when given: an update without it keeps the fingerprint of the revision before it, so an update in flight resumes.
+            ...($this->engineComposed === null ? [] : ['engine_composed' => $this->engineComposed]),
             'provided' => [
                 $this->typeProvided,
                 $this->slugProvided,

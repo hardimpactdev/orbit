@@ -165,7 +165,7 @@ Each field takes effect as follows:
 | `root` / `--root` | Updates effective web root and runtimes for Instances without their own root override. |
 | `task_check` / `--task-check` | Sets the task check command (`null` or `--clear-task-check` clears it). |
 | `task_workspace_routed` | Applies to newly created task workspaces; existing workspaces keep their routing mode. |
-| `engine_composed` / `--engine-composed` | Replaces the list (`[]` or an empty `--engine-composed=` clears it). It applies to the next admission; a running Operation keeps the plan it was admitted with. An unknown or repeated kind is `validation.failed` (422). |
+| `engine_composed` / `--engine-composed` | Replaces the list; `[]` clears it. A running Operation keeps its admitted plan. Anything but a JSON array of distinct allowed kinds is `validation.failed` (422). |
 | `default_auto_deploy` | Takes effect on the next minute's check (see [Automatic development defaults](/reference/deployments#automatic-development-defaults)). |
 | `merge_check` / `--merge-check` | Sets the required check run name (`null` or `--clear-merge-check` clears it). |
 | `task_implementer_*`, `task_reviewer_*` | Sets default copy-turn agents (`--clear-task-implementer-agent` / `--clear-task-reviewer-agent` clears them). |
