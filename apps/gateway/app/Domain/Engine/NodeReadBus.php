@@ -16,11 +16,12 @@ use RuntimeException;
 interface NodeReadBus
 {
     /**
-     * The actions the Node's executor last reported; empty when none is fresh or the bus does not answer by `$deadline`.
+     * The actions and features the Node's executor last reported; both empty when none is fresh or the bus does not answer by
+     * `$deadline`.
      *
-     * @return list<string>
+     * @return array{actions: list<string>, features: list<string>}
      */
-    public function actions(int $node, float $deadline): array;
+    public function capabilities(int $node, float $deadline): array;
 
     /**
      * The optional inputs the Node's executor last reported (its `features`); null when no report is readable by `$deadline`: the
@@ -49,4 +50,15 @@ interface NodeReadBus
      *                          after the order went out is a missing reply, null.
      */
     public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array;
+
+    /**
+     * Several reads sent together on one connection, so the executor answers them at once: each result line in the orders'
+     * order, null for one whose reply did not come by `$deadline`.
+     *
+     * @param  list<SignedExecutorOrder>  $orders
+     * @return list<array<string, mixed>|null>
+     *
+     * @throws RuntimeException `engine.read_failed` when the orders were not sent.
+     */
+    public function readAll(int $node, array $orders, float $deadline): array;
 }

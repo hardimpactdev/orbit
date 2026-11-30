@@ -57,7 +57,6 @@ it('builds the same payload bytes as the shared fixture that the executor verifi
         ->and($fields['expires_ms'] - $fixture['now_ms'])->toBe($expiry);
 })->with([
     'proof' => ['executor-order.json', ExecutorOrderSigner::ExpiresAfterMs],
-    'clone removal' => ['executor-instance-destroy.json', ExecutorOrderSigner::StepExpiresAfterMs],
     'workspace read' => ['executor-instance-work-read.json', ExecutorOrderSigner::ReadExpiresAfterMs],
 ]);
 

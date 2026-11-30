@@ -14,9 +14,9 @@ use App\Domain\Executor\SignedExecutorOrder;
  */
 final class ReportedNodeReads implements NodeReadBus
 {
-    public function actions(int $node, float $deadline): array
+    public function capabilities(int $node, float $deadline): array
     {
-        return app(MachineBus::class)->nodeActions($node);
+        return ['actions' => app(MachineBus::class)->nodeActions($node), 'features' => app(MachineBus::class)->nodeFeatures($node)];
     }
 
     public function features(int $node, float $deadline): ?array
@@ -32,5 +32,10 @@ final class ReportedNodeReads implements NodeReadBus
     public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array
     {
         return null;
+    }
+
+    public function readAll(int $node, array $orders, float $deadline): array
+    {
+        return array_fill(0, count($orders), null);
     }
 }

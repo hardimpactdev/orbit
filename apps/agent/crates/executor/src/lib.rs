@@ -48,8 +48,8 @@ struct Families(orbit_executor_power::Power);
 
 impl Run for Families {
     fn target_exists(&self, action: Action, target: &orbit_executor_core::ids::TargetId) -> bool {
-        // A discard after destroy must still be possible when Incus no longer has the container.
-        if matches!(action, Action::Discard | Action::InstanceDestroy) {
+        // A discard after the container's removal must still be possible when Incus no longer has the container.
+        if matches!(action, Action::Discard) {
             return target
                 .as_str()
                 .parse::<u64>()
@@ -103,7 +103,6 @@ impl Run for Families {
             Action::InstanceClone => instance(order, orbit_executor_instance::clone, output),
             Action::InstanceClubKey => instance(order, orbit_executor_instance::club_key, output),
             Action::InstanceCopyVolume => instance(order, orbit_executor_instance::copy_volume, output),
-            Action::InstanceDestroy => self.destroy(order),
             Action::InstanceFetchBranch => instance(order, orbit_executor_instance::fetch_branch, output),
             Action::InstanceFleetReady => instance(order, orbit_executor_instance::fleet_ready, output),
             Action::InstanceNames => instance(order, orbit_executor_instance::names, output),
@@ -230,29 +229,6 @@ impl Families {
             }
         }
     }
-
-    fn destroy(&self, order: &VerifiedOrder) -> Outcome {
-        let system = orbit_executor_instance::NodeSystem::new(bus::BLOBS_PATH);
-        let id = order.target().as_str();
-        if let Err(failure) = orbit_executor_instance::destroy(&system, id, order.input()) {
-            log(&format!("{} {} failed: {}", order.action(), order.operation(), failure.code));
-            return destroy_failure(failure.code, &failure.detail);
-        }
-        match self.0.discard_destroyed(id) {
-            Ok(()) => Outcome::Done,
-            Err(error) => {
-                log(&format!(
-                    "{} {} could not discard executor power state",
-                    order.action(),
-                    order.operation()
-                ));
-                destroy_failure(
-                    "instance.power_discard_failed",
-                    &format!("Could not discard executor power state: {error}"),
-                )
-            }
-        }
-    }
 }
 
 /// The discard input's `legacy`: absent is `false`, as in every order before the feature; a value other than a boolean is none.
@@ -264,7 +240,8 @@ fn discard_legacy(input: &serde_json::Value) -> Option<bool> {
     }
 }
 
-fn destroy_failure(code: &str, detail: &str) -> Outcome {
+/// A fenced step's failure: its code, and a redacted, bounded diagnostic kept with its journaled result.
+fn fenced_failure(code: &str, detail: &str) -> Outcome {
     const MAX_DETAIL_BYTES: usize = 4096;
     let detail = orbit_agent_contract::redact::redact_text(detail);
     let start = detail.len().saturating_sub(MAX_DETAIL_BYTES);
@@ -626,7 +603,7 @@ fn instance<T>(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
             // A fenced step's failure keeps a redacted, bounded diagnostic with its journaled result, as a signed removal does.
-            if order.action().receipt_fenced() { destroy_failure(failure.code, &failure.detail) } else { Outcome::failed(failure.code) }
+            if order.action().receipt_fenced() { fenced_failure(failure.code, &failure.detail) } else { Outcome::failed(failure.code) }
         },
         answer,
     )
@@ -673,7 +650,7 @@ mod tests {
     fn destroy_failure_redacts_before_keeping_a_bounded_tail() {
         let stderr = format!("{}Error: opening https://fixture:disposable-url-sentinel@example.test/owned\nPASSWORD=disposable-password-sentinel",
             "ressource occupée\n".repeat(500));
-        let line = serde_json::to_value(destroy_failure("instance.removal_stop_failed", &stderr))
+        let line = serde_json::to_value(fenced_failure("instance.removal_stop_failed", &stderr))
             .expect("receipt");
         let detail = line["detail"].as_str().expect("diagnostic");
         assert_eq!(line["status"], "failed");
@@ -696,7 +673,7 @@ mod tests {
     fn destroy_failure_marks_an_oversized_final_line_as_recorded_without_returning_it() {
         let oversized = format!("earlier line\n{}", "resource fixture é ".repeat(300));
         for detail in [&oversized, &format!("{oversized}\n")] {
-            let receipt = serde_json::to_value(destroy_failure("instance.removal_incomplete", detail))
+            let receipt = serde_json::to_value(fenced_failure("instance.removal_incomplete", detail))
                 .expect("receipt");
             assert_eq!(
                 receipt,
@@ -707,7 +684,7 @@ mod tests {
                 })
             );
         }
-        let empty = serde_json::to_value(destroy_failure("instance.removal_incomplete", ""))
+        let empty = serde_json::to_value(fenced_failure("instance.removal_incomplete", ""))
             .expect("receipt without diagnostic");
         assert!(empty.get("detail").is_none());
     }

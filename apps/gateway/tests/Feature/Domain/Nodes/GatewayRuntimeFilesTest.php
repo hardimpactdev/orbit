@@ -19,6 +19,7 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Processes\ProcessOperationAdmission;
 use App\Domain\Shared\LifecycleStatus;
 use App\Infrastructure\AgentView\WebSocketClient;
+use App\Infrastructure\Engine\NatsCredentials;
 use App\Infrastructure\Nodes\NodePrivateDnsListenerFootprint;
 use App\Infrastructure\Nodes\NodeRoleServiceCatalog;
 use App\Models\Node;
@@ -47,7 +48,8 @@ it('converges the Gateway runtime with the gateway role and retires the release 
             'ORBIT_TASK_VMS_WIREGUARD_RANGE', 'ORBIT_TASK_VMS_SWAMP_HOST', 'ORBIT_TASK_VMS_MEDIUM_PROJECTS', 'ORBIT_TASK_VMS_LARGE_PROJECTS',
             'ORBIT_TASK_VMS_PI_ARTIFACT_PATH', 'ORBIT_TASK_VMS_PI_ARTIFACT_SHA256', 'ORBIT_TASK_VMS_PI_MODELS', 'ORBIT_TASK_VMS_INCUS_HOSTS', 'ORBIT_TASK_VMS_TOPOLOGY_PATHS',
             'ORBIT_PI_PORT', 'ORBIT_SWAMP_PROOF_CLUB_API_KEY'],
-        'tmpfiles' => '/etc/tmpfiles.d/orbit-gateway.conf'])
+        'tmpfiles' => '/etc/tmpfiles.d/orbit-gateway.conf', 'retired_host_units' => ['/etc/systemd/system/orbit-gateway-engine.service',
+            '/etc/systemd/system/orbit-fleet-converge.service', '/etc/systemd/system/orbit-fleet-converge.timer']])
         ->and($files['/etc/tmpfiles.d/orbit-gateway.conf'])->toMatchArray(['ensure' => 'present', 'owner' => 'root', 'group' => 'root', 'mode' => '0644'])
         ->and($files['/etc/tmpfiles.d/orbit-gateway.conf']['content'])->toEndWith("\nd /run/orbit 0755 orbit orbit -\n")
         ->and($files[GatewayRuntimeFiles::Pool]['content'])->toContain("[orbit-gateway]\n", "chdir = /home/orbit/orbit/apps/gateway\n", "env[ORBIT_HOME] = /home/orbit/.orbit\n")
@@ -340,6 +342,19 @@ it('moves only the serving Gateway runtime and keeps FPM through its first host 
         ->and($files()['/etc/systemd/system/orbit-process-'.$process->id.'-schedule-work.service'])->toBe('absent')
         ->and(GatewayReleaseHost::retiredFpm($node))->toBeTrue()
         ->and($vpnPackages())->not->toContain('php8.5-fpm');
+    // The fleet converge units go. The host engine consumer stays until a release handover moved it into live.
+    $retiredUnits = static fn (): array => array_intersect_key($files(), array_flip(['/etc/systemd/system/orbit-gateway-engine.service',
+        '/etc/systemd/system/orbit-fleet-converge.service', '/etc/systemd/system/orbit-fleet-converge.timer']));
+    expect($retiredUnits())->toBe(['/etc/systemd/system/orbit-fleet-converge.service' => 'absent', '/etc/systemd/system/orbit-fleet-converge.timer' => 'absent'])
+        ->and(app(GatewayRuntimeFiles::class)->render($node)['units'])->toBe([]);
+    file_put_contents($base.'/.orbit/gateway-containers.json', json_encode(['version' => 1, 'live' => str_repeat('a', 40), 'old' => str_repeat('b', 40),
+        'host_retired' => true, 'engine' => 'container'], JSON_THROW_ON_ERROR));
+    expect($retiredUnits())->toBe(array_fill_keys(['/etc/systemd/system/orbit-gateway-engine.service', '/etc/systemd/system/orbit-fleet-converge.service',
+        '/etc/systemd/system/orbit-fleet-converge.timer'], 'absent'));
+    // The bus server stays on the host for the containers.
+    config(['orbit.engine.nats.seed' => NatsCredentials::newSeed()]);
+    expect(array_column(app(GatewayRuntimeFiles::class)->render($node)['units'], 'name'))->toBe(['nats-server.service']);
+    config(['orbit.engine.nats.seed' => null]);
     $node->roles()->create(['role' => RoleName::AppProd, 'status' => LifecycleStatus::Active]);
     expect(GatewayReleaseHost::retiredFpm($node))->toBeFalse()
         ->and($vpnPackages())->toContain('php8.5-fpm');

@@ -39,6 +39,14 @@ WORK_WATCH_SECONDS = 900
 WORK_REPLY_GRACE = 0.3
 # The signed read's request budget, ContainerWorkspaceRead::RequestSeconds, and a margin for HTTP.
 WORK_REQUEST_MS = 4000 + 600
+# The workspace read's own budget inside the request, as the Gateway measures it (`duration_ms`).
+WORK_READ_MS = 4000
+# The reader's own time a clean sibling's composed read may take on the real Node: the margin inside WORK_READ_MS.
+WORK_SIBLING_MS = 2000
+# Lost commits the composed read's held step lists page by page: main hands the default at most 5,000.
+WORK_PAGED = 4990
+# Lost commits of the moved-default state: more than one reachable page (about 1,090 SHA-1 ids) holds.
+WORK_MOVED = 1200
 
 
 class ProofFailure(Exception):
@@ -158,14 +166,39 @@ def wait_for(read, message, seconds, interval=0.25):
     raise ProofFailure(message)
 
 
+def removal_skips(steps):
+    """The container-removal steps its own reads make unneeded: the stop of a stopped, ephemeral or absent container, the delete of an
+    absent one, and each disk, spare and rule slot past what the read and the lists hold."""
+    rows = {step['name']: step for step in steps}
+    answer = lambda name: json.loads(rows[name]['output']) if rows.get(name, {}).get('output') not in (None, 'not needed') else {}  # noqa: E731
+    read, rules, volumes = answer('read'), answer('rules').get('rules', []), answer('volumes').get('volumes', [])
+    present = read.get('state') == 'present'
+    disks = [disk for disk in read.get('disks', []) if disk.get('origin') == 'instance' and disk.get('pool') and disk.get('source')]
+    spares = [volume for volume in volumes if volume.get('type') == 'custom']
+    skips = {name for name in rows if (name.startswith('detach-') and int(name[7:]) >= len(disks))
+             or (name.startswith('rule-') and int(name[5:]) >= len(rules)) or (name.startswith('spare-') and int(name[6:]) >= len(spares))}
+    if not present or read.get('status') == 'Stopped' or read.get('ephemeral'):
+        skips.add('stop')
+    if not present:
+        skips |= {name for name in rows if name.startswith('detach-')} | {'delete'}
+    return skips
+
+
 class CloneLane:
     KINDS = ('instance.create', 'instance.destroy')
     FAMILIES = 'power\nproof\n'
     ROOT = '.'
     # The executor family the capability switch adds, an action it then reports, and one it must stop reporting without it.
-    FAMILY, PRESENT, ABSENT = 'instance', 'instance.clone', 'instance.destroy'
+    FAMILY, PRESENT, ABSENT = 'instance', 'instance.clone', 'incus.instance.ensure'
     # Other actions the family must report exactly when it is enabled.
     ALSO = ('instance.work_read',)
+    # The families of the primitives the engine's removal composes, which the same switch adds beside FAMILY, and actions they report
+    # exactly when enabled. A lane that removes no Instance on the engine keeps none (REMOVAL empty).
+    REMOVAL = 'firewall\nhost\nincus'
+    REMOVAL_ALSO = ('incus.instance.read', 'incus.volume.list', 'ufw.rule.list', 'ufw.ensure_rule')
+    # The catalogue primitives a composed removal may journal: never the deleted `instance.destroy`.
+    REMOVAL_ACTIONS = {'incus.instance.read', 'incus.instance.ensure', 'incus.device.ensure', 'incus.volume.list', 'incus.volume.ensure',
+                       'incus.acl.ensure', 'ufw.rule.list', 'ufw.ensure_rule', 'discard', 'file.ensure'}
 
     def __init__(self, run, fleet_contract):
         self.run = run
@@ -338,7 +371,8 @@ class CloneLane:
 
     def set_capability(self, enabled):
         if self.capability is not enabled:
-            self.put(self.node, '/etc/orbit/executor/enabled', (self.FAMILY + '\n' if enabled else '') + self.FAMILIES)
+            removal = self.REMOVAL + '\n' if self.REMOVAL else ''
+            self.put(self.node, '/etc/orbit/executor/enabled', (self.FAMILY + '\n' + removal if enabled else '') + self.FAMILIES)
             # The work read switches the capability for every read it compares: no restart may meet systemd's start limit.
             self.guest(self.node, 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
             self.systemctl(self.node, 'restart', EXECUTOR_UNIT)
@@ -347,7 +381,8 @@ class CloneLane:
         def advertised():
             found = self.helper('capabilities', self.node_id)
             actions = found['actions']
-            return found if ('proof.noop' in actions and all((action in actions) is enabled for action in (self.PRESENT, *self.ALSO))
+            also = (*self.ALSO, *(self.REMOVAL_ALSO if self.REMOVAL else ()))
+            return found if ('proof.noop' in actions and all((action in actions) is enabled for action in (self.PRESENT, *also))
                              and (enabled or self.ABSENT not in actions)) else None
 
         return wait_for(advertised, f'executor did not advertise the expected capability ({enabled})', 15)
@@ -378,9 +413,25 @@ class CloneLane:
             require(code == 200, f'Operation {operation}: HTTP {code} {error}')
             return row if row['status'] in TERMINAL else None
 
-        row = wait_for(terminal_row, f'Operation {operation} did not reach {expect}', seconds)
+        try:
+            row = wait_for(terminal_row, f'Operation {operation} did not reach {expect}', seconds)
+        except ProofFailure:
+            self.evidence(operation)
+            raise
+        if row['status'] != expect:
+            self.evidence(operation)
         require(row['status'] == expect, f'Operation {operation}: {row["status"]} ({row.get("error_code")}), expected {expect}')
         return row
+
+    def evidence(self, operation):
+        """Records what an Operation that ended otherwise than expected did, for the case's artifacts: its row, its engine steps with
+        their codes and details, and its Swamp steps. Evidence only: it never decides the case."""
+        try:
+            found = {'operation': self.api('GET', f'operations/{operation}')[1], 'engine_steps': self.db(f'''SELECT name,action,target,status,sends,
+                first_sent_ms,done_ms,error_code,error_detail FROM operation_engine_steps WHERE operation_id={operation} ORDER BY id''')}
+        except Exception as error:  # noqa: BLE001 - the evidence must not hide the case's own failure
+            found = {'unreadable': str(error)}
+        self.record(f'operation-{operation}-unexpected', found)
 
     def run_budget(self, operation):
         found = self.db(f"SELECT json_extract(input, '$.run_budget_seconds') AS budget FROM operations WHERE id={int(operation)}")
@@ -545,40 +596,64 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             FROM operations o JOIN instance_removals r ON r.id=json_extract(o.input,'$.removal_id') WHERE o.id={operation}''')[0]
 
     def discard_receipt(self, instance, key):
-        path = f'instances/{instance}'
-        self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=STOP', EXECUTOR_UNIT)
+        """Drops the receipt of the removal's `discard`, a fenced write, at a fixed boundary: a unit of the legacy helper's name holds
+        the write (the helper's own unit serializes it, retried every 250 ms for 10 s), the engine's consumer stops while the write is
+        held, and only then the unit goes, so the receipt exists only once the consumer is down. The removal must keep its fence, then
+        answer the resent `discard` from the Node journal."""
+        path, holder = f'instances/{instance}', f'orbit-instance-power-{instance}'
+        self.guest(self.node, 'systemd-run', f'--unit={holder}', '--collect', '--quiet', '/usr/bin/sleep', '60')
         try:
+            started = time.monotonic()
             admitted = self.admitted('DELETE', path, {'force': True}, key)
+            accepted_ms = round((time.monotonic() - started) * 1000)
             operation = int(admitted['id'])
 
             def published():
-                rows = self.steps(operation)
-                return rows if len(rows) == 1 and rows[0]['first_order_expires_ms'] else None
+                rows = {row['name']: row for row in self.steps(operation)}
+                return rows['discard'] if rows.get('discard', {}).get('first_order_expires_ms') else None
 
-            dispatch = wait_for(published, f'Destroy {operation} did not publish its order', 8)
-            queued = wait_for(lambda: self.helper('pending-order', self.node_id, operation, instance),
-                              f'Destroy {operation} had no signed order on JetStream', 5)
+            dispatch = wait_for(published, f'Destroy {operation} did not publish its discard', 60, interval=0.05)
             self.systemctl('gateway', 'stop', ENGINE_UNIT)
-            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
-            dropped = wait_for(lambda: self.helper('drop-receipt', self.node_id, operation, instance),
-                               f'Destroy {operation} did not leave the expected queued receipt', 20)
+            self.systemctl(self.node, 'stop', holder)
+            queued = wait_for(lambda: self.helper('pending-order', self.node_id, operation, instance, 'discard', 'discard'),
+                              f'Destroy {operation} had no signed discard on JetStream', 5)
+            dropped = wait_for(lambda: self.helper('drop-receipt', self.node_id, operation, instance, 'discard', 'discard'),
+                               f'Destroy {operation} did not leave the expected queued discard receipt', 20)
             held = self.removal(operation)
             runtime = self.runtime(instance)
             resources = self.resources(instance)
             denied = self.api('POST', path + '/wake', {})
             pending_replay = self.admitted('DELETE', path, {'force': True}, key)
-            require(not any(resources.values()) and runtime and runtime['status'] == 'removing'
+            discard = next(row for row in self.steps(operation) if row['name'] == 'discard')
+            require(not resources['incus'] and not resources['acl'] and not resources['firewall'] and runtime and runtime['status'] == 'removing'
                     and held['lock_key'] == f'instance:{instance}' and held['removal_status'] == 'removing'
                     and denied[2] == 'instance.lifecycle_busy' and pending_replay['id'] == operation
-                    and pending_replay['status'] not in TERMINAL and self.steps(operation)[0]['status'] != 'done',
-                    f'Destroy {operation} did not keep its Gateway fence after Node deletion without a receipt')
+                    and pending_replay['status'] not in TERMINAL and discard['status'] != 'done',
+                    f'Destroy {operation} did not keep its Gateway fence after the discard ran without a receipt')
             self.record('discarded-receipt', {'dispatch': dispatch, 'queued_signed_order': queued, 'dropped': dropped, 'removal': held, 'runtime': runtime,
-                                             'resources': resources, 'wake_refusal': denied[2],
+                                             'resources': resources, 'wake_refusal': denied[2], 'request_to_202_ms': accepted_ms,
                                              'http_replay': {'id': pending_replay['id'], 'status': pending_replay['status']}})
-            return admitted
+            return admitted, accepted_ms
         finally:
-            self.systemctl(self.node, 'kill', '--kill-whom=main', '--signal=CONT', EXECUTOR_UNIT)
+            self.guest(self.node, 'sh', '-c', 'systemctl stop "$1" 2>/dev/null || :', 'sh', holder)
             self.systemctl('gateway', 'start', ENGINE_UNIT)
+
+    def create_failed(self, name):
+        """A clone whose create really fails: its default's seed snapshot is renamed away while the engine copies it, so the copy finds no
+        source and the create fails with its Instance kept for a destroy. The snapshot gets its name back at once."""
+        require(re.fullmatch('[a-z][a-z0-9-]{0,20}', name), 'invalid clone case')
+        self.set_capability(True)
+        seed = 'seed-' + self.runtime(self.default)['seed_commit']
+        source, hidden = f'instance-{self.default}', 'proof-hidden-seed'
+        self.incus('snapshot', 'rename', source, seed, hidden, '--project', POOL)
+        try:
+            admitted = self.admitted('POST', 'instances', {'project_id': self.project, 'node_id': self.node_id, 'name': name}, name + '-create')
+            operation, instance = int(admitted['id']), int(admitted['target_id'])
+            row = self.terminal(operation, expect='failed')
+        finally:
+            self.incus('snapshot', 'rename', source, hidden, seed, '--project', POOL)
+        self.clones[name] = {'instance': instance, 'create': operation, 'failed_create': True}
+        self.record(name + '-failed-create', {'operation': row, 'instance': instance, 'runtime': self.runtime(instance), 'resources': self.resources(instance)})
 
     def held_volume(self, name, instance, key):
         profile, inner = self.prefix + '-hold', f'inner-{instance}'
@@ -591,10 +666,13 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             self.terminal(operation, expect='failed')
             summary, removal = self.operation(operation, 'engine'), self.removal(operation)
             resources, runtime = self.resources(instance), self.runtime(instance)
-            require(summary['error_code'] == 'instance.removal_incomplete' and summary['steps'][0]['status'] == 'failed'
+            failed = [row for row in summary['steps'] if row['status'] == 'failed']
+            require(summary['error_code'] == 'instance.removal_incomplete' and [row['name'] for row in failed] == ['inner']
                     and any(item['record'] == 'done' and item['outcome']['status'] == 'failed' for item in summary['journal'])
                     and removal['removal_status'] == 'failed' and runtime['status'] == 'removing' and not resources['incus']
-                    and resources['volumes'] == [f'custom:{inner}'] and resources['snapshots'] == ['proof'],
+                    and resources['volumes'] == [f'custom:{inner}'] and resources['snapshots'] == ['proof']
+                    # What main left after its inner volume refused: the ACL, the ufw rules and the Node files stay.
+                    and resources['acl'] and resources['firewall'] and set(resources['artifact_paths']) == set(self.artifacts(instance)),
                     f'Destroy {operation} did not stop after deleting the container with an owned volume still held')
             self.record(name + '-after-delete', {'operation': summary, 'removal': removal, 'resources': resources, 'runtime': runtime})
             return removal
@@ -602,26 +680,34 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             self.incus('profile', 'delete', profile, '--project', POOL)
 
     def destroy(self, name, via, sibling, fault=None):
-        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-volume'))), 'invalid destroy case')
+        require(via in ('engine', 'swamp') and (fault is None or (via == 'engine' and fault in ('receipt', 'held-volume', 'failed-create'))), 'invalid destroy case')
+        failed_create = fault == 'failed-create'
+        require(failed_create == bool(self.clones[name].get('failed_create')), 'a failed-create destroy needs a clone whose create failed')
         instance, live_sibling = self.clones[name]['instance'], self.clones[sibling]['instance']
         require(self.reachable(live_sibling) and instance != live_sibling, 'the live sibling is not reachable before removal')
         sibling_resources = self.resources(live_sibling)
         advertised = self.set_capability(via == 'engine')
-        self.add_artifacts(instance)
+        if not failed_create:
+            self.add_artifacts(instance)
         before = self.resources(instance)
         self.record(name + '-before-destroy', before)
-        require(before['incus'] == ['Running'] and f'container:instance-{instance}' in before['volumes']
+        # The fixture: a running clone with its inner volume and snapshot, its ACL, its ufw rules (T3's route rule) and its files.
+        require(failed_create or (before['incus'] == ['Running'] and f'container:instance-{instance}' in before['volumes']
                 and f'custom:inner-{instance}' in before['volumes'] and before['snapshots'] == ['proof'] and before['acl'] and before['firewall']
-                and set(before['artifact_paths']) == set(self.artifacts(instance)), f'Instance {instance} resource fixture is incomplete')
+                and set(before['artifact_paths']) == set(self.artifacts(instance))), f'Instance {instance} resource fixture is incomplete')
         path, key = f'instances/{instance}', name + '-destroy'
         count = self.db(f"SELECT count(*) AS total FROM operations WHERE kind='instance.destroy' AND target_id={instance}")
-        refusal = self.api('DELETE', path, {}, name + '-no-force')
+        refusal = self.api('DELETE', path, {}, name + '-no-force') if not failed_create else (409, None, 'instance.container_destroy_force_required')
         require(refusal[0] == 409 and refusal[2] == 'instance.container_destroy_force_required'
                 and count == self.db(f"SELECT count(*) AS total FROM operations WHERE kind='instance.destroy' AND target_id={instance}")
                 and self.resources(instance) == before, 'destroy without force did not refuse without effects')
         blocked = self.held_volume(name, instance, key) if fault == 'held-volume' else None
         started = time.monotonic()
-        admitted = self.discard_receipt(instance, key) if fault == 'receipt' else self.admitted('DELETE', path, {'force': True}, key)
+        if fault == 'receipt':
+            admitted, accepted_ms = self.discard_receipt(instance, key)
+        else:
+            admitted = self.admitted('DELETE', path, {'force': True}, key)
+            accepted_ms = round((time.monotonic() - started) * 1000)
         operation = int(admitted['id'])
         terminal = self.terminal(operation)
         elapsed = round((time.monotonic() - started) * 1000)
@@ -629,7 +715,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         removal, after = self.removal(operation), self.resources(instance)
         require(all(removal[key] == 0 for key in ('routes', 'processes', 'schedules', 'teardown', 'connections', 'servers', 'sqlite'))
                 and (removal['instance'], removal['project'], removal['name'], removal['pool'], removal['acl'], removal['inner_volume'])
-                == (instance, POOL, f'instance-{instance}', POOL, f'instance-{instance}', f'inner-{instance}'), 'admitted removal identity or scope changed')
+                == (instance, POOL, f'instance-{instance}', POOL, f'instance-{instance}', None if failed_create else f'inner-{instance}'),
+                'admitted removal identity or scope changed')
         if blocked:
             require({field: value for field, value in removal.items() if field not in ('lock_key', 'removal_status')}
                     == {field: value for field, value in blocked.items() if field not in ('lock_key', 'removal_status')},
@@ -643,15 +730,27 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         fresh = self.api('DELETE', path, {'force': True}, key + '-new-after-removal')
         require(fresh[0] == 404, 'a fresh admission of the deleted Instance did not refuse')
         if via == 'engine':
-            require(len(summary['steps']) == 1 and summary['steps'][0]['name'] == 'remove' and summary['steps'][0]['status'] == 'done',
-                    f'Destroy {operation} did not record its terminal engine receipt')
+            steps = {row['name']: row for row in summary['steps']}
+            # The bound steps follow the removal's plan: an inner volume's steps only with one, and exactly the steps its own reads made
+            # unneeded done without an order (a stopped or absent container's stop, an absent one's delete, the unused slots).
+            expected = {'read', 'check', 'guard', 'delete', 'acl', 'relist', 'verify', 'rules', 'ruleplan', 'discard', 'file-power'} | (
+                {'volumes', 'plan', 'inner', 'build'} if removal['inner_volume'] else set())
+            unsent = {name for name, row in steps.items() if row['target'] != 'gateway' and row['first_sent_ms'] is None and not row['on_failure']}
+            skips = removal_skips(summary['steps'])
+            require(all(row['status'] == 'done' for row in steps.values()) and expected <= set(steps)
+                    and bool(removal['inner_volume']) == ('inner' in steps) and unsent == skips & set(steps)
+                    and 'remove' not in steps and {row['action'] for row in steps.values()} <= self.REMOVAL_ACTIONS | {'instance.destroy_check'},
+                    f'Destroy {operation} did not record each composed step done as its plan bound and skipped them: unsent {sorted(unsent)}, '
+                    f'planned skips {sorted(skips & set(steps))}, steps {sorted(f"{name}:{row["status"]}" for name, row in steps.items())}')
             journal = summary['journal']
-            require(sum(item['record'] == 'open' for item in journal) == 1
-                    and [item['outcome']['status'] for item in journal if item['record'] == 'done'] == ['done'],
-                    f'Destroy {operation} did not execute once in the Node journal')
+            opened = [item['operation'] for item in journal if item['record'] == 'open']
+            require({item['action'] for item in journal} <= self.REMOVAL_ACTIONS and len(opened) == len(set(opened))
+                    and all(item['outcome']['status'] in ('done', 'applied', 'output') for item in journal if item['record'] == 'done'),
+                    f'Destroy {operation} journaled an action outside the catalogue, or ran a write twice')
             if fault == 'receipt':
-                require(summary['steps'][0]['sends'] >= 2 and sum(item['record'] == 'seen' for item in journal) >= 2,
-                        f'Destroy {operation} did not redeliver a new signed order')
+                require(steps['discard']['sends'] >= 2 and sum(item['record'] == 'seen' and item['operation'] == f'{operation}:discard' for item in journal) >= 2
+                        and opened.count(f'{operation}:discard') == 1,
+                        f'Destroy {operation} did not redeliver the discard as a new signed order answered from the journal')
         else:
             native_done = {step['name'] for step in summary['native_steps'] if step['status'] == 'succeeded'}
             require({'Stop the container', 'Delete the container', 'Clean container files'} <= native_done,
@@ -660,7 +759,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                   'force_refusal': refusal[2], 'advertisement': advertised, 'before': before, 'after': after,
                   'operation': summary, 'removal': removal, 'http_replay': {'id': replay['id'], 'status': replay['status']},
                   'fresh_http_after_removal': {'status': fresh[0], 'code': fresh[2]},
-                  'request_through_terminal_ms': elapsed}
+                  'request_to_202_ms': accepted_ms, 'request_through_terminal_ms': elapsed}
         self.clones[name]['destroy_result'] = result
         self.record(name + '-destroy', result)
 
@@ -672,10 +771,10 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
         comparison['swamp_minus_engine_ms'] = {phase: comparison['swamp'][phase] - comparison['engine'][phase] for phase in comparison['engine']}
         signed = self.clones[engine]['destroy_result']['operation']
         legacy = self.clones[swamp]['destroy_result']['operation']
-        step = signed['steps'][0]
-        node_start_ms = next(entry['at_ms'] for entry in signed['journal'] if entry['record'] == 'done')
-        comparison['signed_destroy_ms'] = {'send_to_node_start': node_start_ms - step['first_sent_ms'],
-                                           'send_to_gateway_done': step['done_ms'] - step['first_sent_ms']}
+        first, last = signed['steps'][0], max(signed['steps'], key=lambda row: row['done_ms'] or 0)
+        node_start_ms = min(entry['at_ms'] for entry in signed['journal'] if entry['record'] == 'done')
+        comparison['signed_destroy_ms'] = {'send_to_node_start': node_start_ms - first['first_sent_ms'],
+                                           'send_to_gateway_done': last['done_ms'] - first['first_sent_ms']}
         comparison['swamp_gateway_start_ms'] = legacy['dispatch_timing']
         named = {'Prepare container removal', 'Stop the container', 'Delete the container', 'Read container removal', 'Clean container files'}
         comparison['swamp_destroy_steps_ms'] = {
@@ -862,13 +961,32 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             caller.join(25)
         code, retried, error, wall = outcome['answer']
         orders, replies = self.bus_between(instance, started, int(time.time() * 1000))
-        first, second = orders[0], orders[1]
-        late = [reply for reply in replies if reply['send'] == first['send']]
-        answered = [reply for reply in replies if reply['send'] == second['send'] and reply['status'] == 'output']
-        require(code == 200 and (retried['state'], retried['reason']) == ('dirty', None) and len(orders) == 2 and first['nonce'] != second['nonce']
-                and second['at_ms'] - first['at_ms'] >= 2000 and answered and answered[0]['state'] == 'dirty'
-                and wall < WORK_REQUEST_MS and second['budget_ms'] < first['budget_ms'],
-                f'a lost first reply was not read again with a fresh nonce inside the budget (HTTP {code}, {len(orders)} orders, {wall} ms)')
+        first, second = (orders + [{}, {}])[:2]
+        late = [reply for reply in replies if first and reply['send'] == first['send']]
+        second_replies = [reply for reply in replies if second and reply['send'] == second['send']]
+        answered = [reply for reply in second_replies if reply['status'] == 'output']
+        # Each predicate by name, so a failure says which one held and keeps the second send's reply, budget and timing.
+        checks = {
+            'http 200': code == 200,
+            'answer dirty': isinstance(retried, dict) and (retried.get('state'), retried.get('reason')) == ('dirty', None),
+            'two orders': len(orders) == 2,
+            'fresh nonce': bool(first and second) and first.get('nonce') != second.get('nonce'),
+            'second after the first wait': bool(first and second) and second['at_ms'] - first['at_ms'] >= 2000,
+            'second answered dirty': bool(answered) and answered[0]['state'] == 'dirty',
+            'inside the request': wall < WORK_REQUEST_MS,
+            'second budget smaller': bool(first and second) and (second.get('budget_ms') or 0) < (first.get('budget_ms') or 0),
+        }
+        failed = [name for name, held in checks.items() if not held]
+        if failed:
+            self.record('work-read-lost-reply-failure', {'failed': failed, 'http': code, 'error': error, 'answer': retried, 'wall_ms': wall,
+                                                         'orders': orders, 'replies': replies,
+                                                         'second': {'state': second_replies[0]['state'] if second_replies else None,
+                                                                    'status': second_replies[0]['status'] if second_replies else None,
+                                                                    'budget_ms': second.get('budget_ms'),
+                                                                    'sent_after_first_ms': second['at_ms'] - first['at_ms'] if first and second else None,
+                                                                    'reply_after_send_ms': second_replies[0]['at_ms'] - second['at_ms'] if second_replies else None}})
+        require(not failed, f'a lost first reply was not read again with a fresh nonce inside the budget: {", ".join(failed)} '
+                f'(HTTP {code}, {len(orders)} orders, {wall} ms)')
         lost_reply = {'answer': retried, 'wall_ms': wall, 'orders': orders, 'replies': replies,
                       'first_reply_after_its_wait_ms': (late[0]['at_ms'] - first['at_ms']) if late else None}
 
@@ -925,6 +1043,160 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                                   'stalled_executor': {'answer': stalled, 'wall_ms': stalled_wall, 'orders': stalled_orders},
                                   'sleep': {'operation': sleep_row['id'], 'status': sleep_row['status'], 'answer': asleep, 'container': slept_container},
                                   'removals': removals})
+
+    # The catalogue reads of the composed workspace read and the families that hold them (docs/reference/gateway-engine.md#the-workspace-read).
+    COMPOSED = ('file.read', 'git.history.read', 'git.worktree.read', 'incus.instance.read')
+    COMPOSED_FAMILIES = 'git\nhost\nincus\n'
+
+    def set_composed(self, enabled):
+        """The Node reports the composition (its families on) or only the predating `instance.work_read`; waits for the report.
+        The executor restarts only when the switch changes, and the next read is marked as the first after that start (`cold`)."""
+        if getattr(self, 'composed_state', None) is enabled:
+            return None
+        self.composed_state, self.cold, self.restarted_at = enabled, True, int(time.time() * 1000)
+        self.put(self.node, '/etc/orbit/executor/enabled', self.FAMILY + '\n' + (self.COMPOSED_FAMILIES if enabled else '') + self.FAMILIES)
+        self.guest(self.node, 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
+        self.systemctl(self.node, 'restart', EXECUTOR_UNIT)
+        self.capability = None
+
+        def advertised():
+            found = self.helper('capabilities', self.node_id)
+            actions = found['actions']
+            return found if ('instance.work_read' in actions and all((action in actions) is enabled for action in self.COMPOSED)) else None
+
+        return wait_for(advertised, f'executor did not advertise the composed read ({enabled})', 15)
+
+    def work_compose(self, name, sibling):
+        """The composed workspace read against the predating `instance.work_read` on the same copy, through Conn's GET .../work: clean,
+        behind main, with local work and with names that are not UTF-8. Both answers must be equal, the composed read must send only
+        catalogue reads and the old one only `instance.work_read` (the bus watcher sees every order), and a sibling reads as before."""
+        instance, other = self.clones[name]['instance'], self.clones[sibling]['instance']
+        code, extensions, error = self.api('GET', 'extensions')
+        require(code == 200 and isinstance(extensions.get('conn'), bool), f'could not read the extension switches: HTTP {code} {error}')
+        if not extensions['conn']:
+            self.conn_before = False
+            code, row, error = self.api('POST', 'extensions/conn/enable', {})
+            require(code == 200 and row['enabled'], f'could not enable the Conn extension: HTTP {code} {error}')
+        self.watch_reads()
+        targets = {str(instance), str(other), str(self.node_id)}
+        self.timings, self.cold = [], getattr(self, 'cold', False)
+
+        def read(target):
+            started = int(time.time() * 1000)
+            code, answer, error, wall = self.conn('GET', f'instances/{target}/work')
+            ended = int(time.time() * 1000)
+            require(code == 200 and answer['instance_id'] == target, f'work read of {target}: HTTP {code} {error.get("code")}')
+            time.sleep(WORK_REPLY_GRACE)
+            with self.bus_lock:
+                orders = [event for event in self.bus if event['event'] == 'order' and event['target'] in targets and started <= event['at_ms'] <= ended]
+                sends = {order['send'] for order in orders}
+                replies = [event for event in self.bus if event['event'] == 'reply' and event['send'] in sends]
+            # The copy's pages of lost commits, apart from the default's list of its commits past the copy.
+            own = f'instance-{target}'
+            skips = [skip for order in orders if order.get('at') in (None, own) for skip in order.get('reachable_skips') or []]
+            elsewhere = [skip for order in orders if order.get('at') not in (None, own) for skip in order.get('reachable_skips') or []]
+            # Where the reader's time went: before the first order (the capability lookup and HTTP in), each order on the Node and
+            # back, after the last reply (shaping and HTTP out), HTTP's own share, and how long the executor had run.
+            answered = {reply['send']: reply['at_ms'] for reply in replies}
+            breakdown = {'before_first_order_ms': orders[0]['at_ms'] - started if orders else None,
+                         'orders_ms': [{'action': order['action'], 'ms': answered[order['send']] - order['at_ms'] if order['send'] in answered else None}
+                                       for order in orders],
+                         'after_last_reply_ms': ended - max(answered.values()) if answered else None,
+                         'http_ms': wall - answer['duration_ms'],
+                         'executor_age_ms': started - getattr(self, 'restarted_at', started)}
+            self.timings.append({'instance': target, 'composed': self.composed_state, 'cold': self.cold, 'duration_ms': answer['duration_ms'],
+                                 'wall_ms': wall, 'orders': [order['action'] for order in orders], 'breakdown': breakdown, 'default_skips': elsewhere})
+            self.cold = False
+            return ({key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')}, sorted({order['action'] for order in orders}),
+                    len(orders), wall, answer['duration_ms'], skips)
+
+        def healthy(label):
+            # The sibling is an untouched clone: its composed read must answer clean, the same before and after each state, within
+            # WORK_SIBLING_MS of the reader's own time, the margin inside the request's 4 s.
+            self.set_composed(True)
+            answer, _actions, count, _wall, duration, _skips = read(other)
+            failed = [name for name, held in (('clean', answer['state'] == 'clean' and answer['reason'] is None), ('one order', count == 1),
+                                              (f'within {WORK_SIBLING_MS} ms', duration <= WORK_SIBLING_MS)) if not held]
+            if failed:
+                self.record('work-read-sibling-failure', {'label': label, 'failed': failed, 'answer': answer, 'timing': self.timings[-1]})
+            require(not failed, f'{label}: the sibling read {answer["state"]}/{answer["reason"]} in {count} orders and {duration} ms: '
+                    f'{", ".join(failed)} failed ({self.timings[-1]["breakdown"]})')
+            return answer
+
+        neighbour = healthy('before')
+        rows = []
+
+        def compare(label, expect):
+            row = {'state': label}
+            for via in ('composed', 'work_read'):
+                self.set_composed(via == 'composed')
+                answer, actions, count, wall, duration, skips = read(instance)
+                row[via] = {'answer': answer, 'actions': actions, 'orders': count, 'wall_ms': wall, 'duration_ms': duration, 'reachable_skips': skips,
+                            'default_skips': self.timings[-1]['default_skips']}
+            composed, old = row['composed'], row['work_read']
+            if composed['answer'] != old['answer']:
+                self.record('work-read-composed-disagreement', row)
+            require(composed['answer'] == old['answer'], f'{label}: the composed and old reads disagree on '
+                    f'{sorted(key for key in old["answer"] if old["answer"][key] != composed["answer"].get(key))}')
+            require(composed['actions'] and set(composed['actions']) <= set(self.COMPOSED),
+                    f'{label}: the composed read sent {composed["actions"]}, not only catalogue reads')
+            require(old['actions'] == ['instance.work_read'], f'{label}: the old read sent {old["actions"]}')
+            require(old['answer']['state'] == expect and old['answer']['reason'] is None,
+                    f'{label}: read {old["answer"]["state"]}/{old["answer"]["reason"]}, expected {expect}')
+            # The reader's own duration holds the request's budget; HTTP adds its overhead on top, which the wall time bounds apart.
+            require(composed['duration_ms'] <= WORK_READ_MS, f'{label}: the composed read took {composed["duration_ms"]} ms in the Gateway')
+            require(composed['wall_ms'] < WORK_REQUEST_MS, f'{label}: the composed request took {composed["wall_ms"]} ms')
+            again = healthy(label)
+            require(again == neighbour, f'{label}: the sibling read changed ({neighbour} -> {again})')
+            rows.append(row)
+            return old['answer']
+
+        compare('clean', 'clean')
+        self.workspace(instance, 'git checkout --quiet -b orbit-proof-behind "$(git rev-list --max-count=1 --skip=3 HEAD)"')
+        behind = compare('behind main', 'clean')
+        require(behind['head'] == 'orbit-proof-behind', f'the copy behind main read head {behind["head"]}')
+        self.workspace(instance, 'git checkout --quiet -; git branch -D --quiet orbit-proof-behind')
+        self.workspace(instance, 'f=$(git ls-files | head -n 1); printf "proof\\n" >> "$f"; git stash push --quiet; printf "proof\\n" >> "$f";'
+                                 ' printf "proof\\n" > orbit-proof-untracked.txt; git checkout --quiet -b orbit-proof-work;'
+                                 ' git -c user.name=proof -c user.email=proof@invalid commit --quiet --allow-empty -m proof')
+        work = compare('local work', 'dirty')
+        require(work['unpushed'] == 1 and work['stashes']['count'] == 1 and work['untracked']['count'] == 1 and work['modified']['count'] == 1,
+                f'local work read as {work}')
+        self.workspace(instance, "printf 'proof\\n' > \"$(printf 'orbit-proof-\\377.txt')\"; git checkout --quiet -b \"$(printf 'orbit-proof-\\377')\"")
+        lossy = compare('names that are not UTF-8', 'dirty')
+        require(lossy['head'] == 'orbit-proof-\ufffd' and 'orbit-proof-\ufffd.txt' in lossy['untracked']['names'],
+                f'names that are not UTF-8 read as head {lossy["head"]}, untracked {lossy["untracked"]["names"]}')
+
+        # With no recorded baseline the copy reads against the default now. The default moves on past the commit the copy holds,
+        # so the held step lists the lost commits page by page, WORK_MOVED of them, and asks the default which it holds.
+        self.db(f'UPDATE instance_runtimes SET workspace_baseline = NULL, workspace_baseline_at = NULL WHERE instance_id = {instance}')
+        bulk = ('head=$(git rev-parse HEAD); i=1; while [ $i -le {count} ]; do printf "commit refs/heads/{branch}\\ncommitter proof <proof@invalid> %d +0000\\ndata 5\\nbulk\\n" '
+                '$((1700000000 + i)); [ $i -eq 1 ] && printf "from %s\\n" "$head"; printf "\\n"; i=$((i + 1)); done | git fast-import --quiet')
+        self.workspace(instance, bulk.format(count=WORK_MOVED, branch='orbit-proof-moved'))
+        self.workspace(self.default, 'git -c user.name=proof -c user.email=proof@invalid commit --quiet --allow-empty -m orbit-proof-moved')
+        try:
+            moved = compare('default moved, held step', 'dirty')
+        finally:
+            self.workspace(self.default, 'git reset --quiet --hard HEAD~1')
+            self.workspace(instance, 'git branch -D --quiet orbit-proof-moved')
+        # The held step lists the default's commits past the copy's branches in one page, in the default, beside the copy's first
+        # order, and one more copy order subtracts them: five orders in three round trips, and no page of the copy's lost commits.
+        composed = rows[-1]['composed']
+        past = composed['default_skips']
+        require(moved['baseline'] == 'default_now' and moved['unpushed'] >= WORK_MOVED and not composed['reachable_skips'] and past == [0]
+                and composed['orders'] == 5,
+                f'the moved default read {moved["baseline"]} with {moved["unpushed"]} commits in {composed["orders"]} orders, copy pages '
+                f'{composed["reachable_skips"]}, default pages {past}')
+
+        # The 5,000-lost shape with the default where the copy found it: nothing is inherited, so no page is read. The two work
+        # trees go together and one history order counts, WORK_PAGED commits on a branch over the local one.
+        self.workspace(instance, 'git checkout --quiet -b orbit-proof-bulk; ' + bulk.format(count=WORK_PAGED, branch='orbit-proof-bulk') + '; git reset --quiet --hard')
+        paged = compare('5,000 lost commits, nothing inherited', 'dirty')
+        composed = rows[-1]['composed']
+        require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and not composed['reachable_skips'] and composed['orders'] <= 4,
+                f'the 5,000-lost shape read {paged["baseline"]} with {paged["unpushed"]} commits in {composed["orders"]} orders, pages {composed["reachable_skips"]}')
+        self.stop_watch()
+        self.record('work-read-composed', {'instance': instance, 'sibling': other, 'sibling_answer': neighbour, 'states': rows, 'timings': self.timings})
 
     def cleanup(self):
         if not self.installed or self.closed:
@@ -1668,6 +1940,8 @@ class CancelLane(SyncLane):
             process.kill()
         stdout, _stderr = process.communicate(timeout=30)
         require(watch.done, f'cancel {cancel} or its CLI did not end')
+        ran = self.db(f"SELECT json_extract(state,'$.swamp_run_id') AS run FROM operations WHERE id={destroy}")[0]['run']
+        require(ran == f'engine-{destroy}', f'the copy destroy {destroy} did not run on the engine ({ran})')
         answer = parsed('task:cancel --json', stdout)
         ended = self.operation_times(cancel)
         # The CLI's own answer shows it waited: it printed the cancel as ended, as the Gateway recorded it.

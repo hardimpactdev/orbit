@@ -10,7 +10,6 @@ instance.t3
 instance.club_key
 instance.copy_volume
 instance.stop
-instance.destroy
 instance.spare_volume
 instance.fleet_ready
 instance.names

@@ -384,11 +384,11 @@ function connSignedReads(array $actions, array $replies = []): object
 
         public function __construct(public array $replies, public array $reported) {}
 
-        public function actions(int $node, float $deadline): array
+        public function capabilities(int $node, float $deadline): array
         {
             $this->lookups[] = $deadline - hrtime(true) / 1e9;
 
-            return $this->reported;
+            return ['actions' => $this->reported, 'features' => []];
         }
 
         public function features(int $node, float $deadline): ?array
@@ -408,6 +408,11 @@ function connSignedReads(array $actions, array $replies = []): object
             }
 
             return $this->acknowledged ? ['sha256' => hash('sha256', $content)] : null;
+        }
+
+        public function readAll(int $node, array $orders, float $deadline): array
+        {
+            return array_map(fn (SignedExecutorOrder $order): ?array => $this->read($node, $order, $deadline), $orders);
         }
 
         public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array
