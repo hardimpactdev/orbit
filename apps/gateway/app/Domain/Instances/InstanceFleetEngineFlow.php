@@ -10,6 +10,7 @@ use App\Domain\Engine\EngineRepeat;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineSkip;
 use App\Domain\Engine\EngineStepRefusal;
+use App\Domain\Engine\EngineWait;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Operations\OperationStatus;
@@ -36,7 +37,7 @@ use Throwable;
  *
  * One deadline, `ReadySeconds` from the run's start, bounds every order and every poll (EngineRepeat).
  */
-final readonly class InstanceFleetEngineFlow implements EngineDefinition, EngineRepeat, EngineSkip
+final readonly class InstanceFleetEngineFlow implements EngineDefinition, EngineRepeat, EngineSkip, EngineWait
 {
     /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
     public const array Binding = [
@@ -73,6 +74,20 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
     /** What a healthy Doctor answer starts with. */
     public const string Healthy = '{"data":{"healthy":true';
 
+    /** The plans of a wait ({@see plan()}). */
+    public const string Composed = 'composed';
+
+    public const string PredatingPlan = 'predating';
+
+    /** Each step's own engine budget, as main's one step had. */
+    private const int BudgetMs = (self::ReadySeconds + 120) * 1000;
+
+    /** A unit-file read's budget from its first send: its 30 s window and one read in flight. */
+    private const int FileBudgetMs = 55_000;
+
+    /** One range of the unit file. */
+    private const int Range = 32_768;
+
     /** How long the unit's files are read again, and how often. */
     private const int UnitReadMs = 30_000;
 
@@ -84,63 +99,75 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
     public function __construct(private InstanceFleetOperation $fleet, private MachineBus $bus) {}
 
     /**
-     * The composed steps on a Node that reports every primitive and feature they send. Any other Node runs main's one step on
-     * `instance.fleet_ready`, unchanged, until the agent that holds the primitives reaches it; admission then checks that action
-     * as before. The choice is made once, when the wait is admitted and when it starts, so a run keeps the steps it started with.
+     * The plan of a wait: `composed` on a Node that reports every primitive and feature of the composed steps, else `predating`,
+     * main's one step on `instance.fleet_ready`, until the agent that holds the primitives reaches it. Admission stores it on the
+     * Operation ({@see InstanceFleetOperation::admit()}), so the start binds the plan admission checked. A report it cannot read
+     * is a Node without the primitives.
      */
+    public function plan(Operation $operation): string
+    {
+        $stored = $operation->input['plan'] ?? null;
+        if (in_array($stored, [self::Composed, self::PredatingPlan], true)) {
+            return $stored;
+        }
+        $node = ValidatedData::integer($operation->node_id);
+        $steps = $this->composed($node, ValidatedData::integer($operation->target_id));
+        $actions = array_values(array_unique(array_map(static fn (StepSpec $step): string => $step->action, array_filter($steps, static fn (StepSpec $step): bool => $step->node > 0))));
+        $features = array_values(array_unique(array_merge(...array_map(static fn (StepSpec $step): array => $step->features, $steps))));
+        try {
+            return array_diff($actions, $this->bus->nodeActions($node)) === [] && array_diff($features, $this->bus->nodeFeatures($node)) === []
+                ? self::Composed : self::PredatingPlan;
+        } catch (Throwable) {
+            return self::PredatingPlan;
+        }
+    }
+
     public function steps(Operation $operation): array
     {
         $node = ValidatedData::integer($operation->node_id);
         $id = ValidatedData::integer($operation->target_id);
-        $target = "{$node}:fleet-{$id}";
-        $budget = (self::ReadySeconds + 120) * 1000;
-        $composed = $this->composed($node, $target, $budget);
 
-        return $this->reports($node, $composed) ? $composed : [new StepSpec('fleet', $node, self::Predating, $target, budgetMs: $budget, resendMs: 60_000)];
-    }
-
-    /**
-     * Whether the Node's executor reports every action and feature of these steps. A report it cannot read is a Node without them.
-     *
-     * @param  list<StepSpec>  $steps
-     */
-    private function reports(int $node, array $steps): bool
-    {
-        $actions = array_values(array_unique(array_map(static fn (StepSpec $step): string => $step->action, array_filter($steps, static fn (StepSpec $step): bool => $step->node > 0))));
-        $features = array_values(array_unique(array_merge(...array_map(static fn (StepSpec $step): array => $step->features, $steps))));
-        try {
-            return array_diff($actions, $this->bus->nodeActions($node)) === [] && array_diff($features, $this->bus->nodeFeatures($node)) === [];
-        } catch (Throwable) {
-            return false;
-        }
+        return $this->plan($operation) === self::Composed ? $this->composed($node, $id)
+            : [new StepSpec('fleet', $node, self::Predating, "{$node}:fleet-{$id}", budgetMs: self::BudgetMs, resendMs: 60_000)];
     }
 
     /** @return list<StepSpec> */
-    private function composed(int $node, string $target, int $budget): array
+    private function composed(int $node, int $id): array
     {
+        $target = "{$node}:fleet-{$id}";
+        $budget = self::BudgetMs;
         $incus = ['incus.socket_root'];
-        $steps = $starts = [];
+        $reads = $starts = $steps = [];
         foreach (NestedFleetLayout::Guests as $guest) {
-            $steps[] = new StepSpec("ready-{$guest}", $node, 'incus.instance.read', $target, budgetMs: $budget, resendMs: 100_000,
+            $reads[] = "ready-{$guest}";
+        }
+        foreach (NestedFleetLayout::Guests as $guest) {
+            // Every guest is read before any starts; each start has its own target, so the starts run side by side.
+            $steps[] = new StepSpec("ready-{$guest}", $node, 'incus.instance.read', "{$target}-{$guest}", budgetMs: $budget, resendMs: 100_000,
                 features: ['incus.instance.read_ready', ...$incus]);
-            $steps[] = new StepSpec("start-{$guest}", $node, 'incus.instance.ensure', $target, ["ready-{$guest}"], $budget, 130_000, features: $incus);
             $starts[] = "start-{$guest}";
         }
+        foreach (NestedFleetLayout::Guests as $guest) {
+            $steps[] = new StepSpec("start-{$guest}", $node, 'incus.instance.ensure', "{$target}-{$guest}", $reads, $budget, 130_000, features: $incus);
+        }
         $file = ['file.read_at', 'file.read_content'];
+        $unit = ['systemd.unit.read_at'];
 
         return [...$steps,
-            // A missing link or marker is no failure: the verdict answers `seed_without_tunnel`.
-            new StepSpec('link', $node, 'file.read', $target, $starts, $budget, 60_000, optional: true, features: $file),
-            new StepSpec('unit', $node, 'file.read', $target, $starts, $budget, 60_000, optional: true, features: $file),
-            new StepSpec('tunnel', $node, 'systemd.unit.read', $target, ['link', 'unit'], $budget, 30_000, features: ['systemd.unit.read_at']),
-            // A restart that fails leaves the verdict to read its code: a run that failed again is `seed_without_tunnel`.
+            // A missing link or marker is no failure: the verdict answers `seed_without_tunnel`. A read is bounded by its window.
+            new StepSpec('link', $node, 'file.read', $target, $starts, self::FileBudgetMs, 30_000, optional: true, features: $file),
+            new StepSpec('unit', $node, 'file.read', $target, $starts, self::FileBudgetMs, 30_000, optional: true, features: $file),
+            new StepSpec('tunnel', $node, 'systemd.unit.read', $target, ['link', 'unit'], $budget, 30_000, features: $unit),
             new StepSpec('restart', $node, 'systemd.unit.restart', $target, ['tunnel'], $budget, 320_000, optional: true,
                 features: ['systemd.unit.restart_at', 'systemd.unit.restart_reset_failed']),
-            new StepSpec('doctor', $node, 'http.probe', $target, ['tunnel', 'restart'], $budget, 70_000,
+            // After a restart that failed, the unit's state is read again: only a second `failed` is `seed_without_tunnel`.
+            new StepSpec('retunnel', $node, 'systemd.unit.read', $target, ['restart'], $budget, 30_000, features: $unit),
+            new StepSpec('doctor', $node, 'http.probe', $target, ['tunnel', 'restart', 'retunnel'], $budget, 30_000,
                 features: ['http.probe.at', 'http.probe.request', 'http.probe.prefix']),
             new StepSpec('nodes', $node, 'http.probe', $target, ['doctor'], $budget, 30_000,
                 features: ['http.probe.at', 'http.probe.request', 'http.probe.body']),
-            new StepSpec('fleet', 0, 'instance.fleet_verdict', 'gateway', ['nodes']),
+            // A Gateway step a lost worker left sent runs again from the recorded receipts (EngineWait).
+            new StepSpec('fleet', 0, 'instance.fleet_verdict', 'gateway', ['nodes'], $budget),
         ];
     }
 
@@ -155,7 +182,11 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
         $project = ValidatedData::string($operation->input['project'] ?? null);
         $name = ValidatedData::string($operation->input['name'] ?? null);
         $at = ['instance' => ['project' => $project, 'name' => $name]];
-        $left = max(1_000, self::deadlineMs($run) - self::nowMs());
+        // The one deadline holds before every send, a resend and a poll included: an order past it is never sent.
+        $left = self::deadlineMs($run) - self::nowMs();
+        if ($left < 1_000) {
+            throw self::check(self::checkOf($step));
+        }
         // Incus's own layout of an instance's root: `<project>_<name>`, the project left out for `default`.
         $root = '/var/lib/incus/containers/'.($project === 'default' ? '' : "{$project}_")."{$name}/rootfs";
         $socket = ['project' => 'default', 'socket' => self::InnerSocket, 'socket_root' => $root];
@@ -167,8 +198,8 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
             str_starts_with($step, 'ready-') => [...$socket, 'name' => substr($step, 6), 'timeout_seconds' => $seconds(90), 'ready' => true],
             str_starts_with($step, 'start-') => [...$socket, 'name' => substr($step, 6), 'state' => 'running', 'timeout_seconds' => $seconds(120)],
             $step === 'link' => ['path' => '/etc/systemd/system/multi-user.target.wants/'.self::TunnelUnit, 'at' => $at],
-            $step === 'unit' => ['path' => '/etc/systemd/system/'.self::TunnelUnit, 'content' => ['offset' => 0, 'length' => 32_768], 'at' => $at],
-            $step === 'tunnel' => ['unit' => self::TunnelUnit, 'budget_ms' => min(15_000, $left), 'at' => $at],
+            $step === 'unit' => ['path' => '/etc/systemd/system/'.self::TunnelUnit, 'content' => ['offset' => self::nextOffset(self::json($run, 'unit')), 'length' => self::Range], 'at' => $at],
+            $step === 'tunnel', $step === 'retunnel' => ['unit' => self::TunnelUnit, 'budget_ms' => min(15_000, $left), 'at' => $at],
             $step === 'restart' => ['unit' => self::TunnelUnit, 'budget_ms' => min(300_000, $left), 'reset_failed' => true, 'at' => $at],
             $step === 'doctor' => ['url' => $api('doctor'), 'budget_ms' => min(10_000, $left), 'at' => $at, 'method' => 'POST', 'body' => '{}',
                 'headers' => [...$headers, ['name' => 'Content-Type', 'value' => 'application/json']], 'insecure' => true, 'prefix' => self::Healthy],
@@ -184,11 +215,18 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
             // A guest that runs already is not started again; one that did not start by itself is.
             str_starts_with($step, 'start-') => (self::json($run, 'ready-'.substr($step, 6))['status'] ?? null) !== 'Running',
             $step === 'tunnel' => self::seeded($run),
-            $step === 'restart' => self::state($run) === 'failed',
-            $step === 'doctor' => self::state($run) === 'active' || self::restarted($run),
+            $step === 'restart' => self::state($run, 'tunnel') === 'failed',
+            $step === 'retunnel' => ($run->steps['restart'] ?? null)?->status === 'failed' && str_starts_with((string) $run->steps['restart']->error_code, 'unit.'),
+            $step === 'doctor' => self::state($run, 'tunnel') === 'active' || self::ran($run, 'restart') || self::state($run, 'retunnel') === 'active',
             $step === 'nodes' => self::ran($run, 'doctor'),
             default => true,
         };
+    }
+
+    /** The verdict step may run again at once after a lost worker: it holds no wait of its own. */
+    public function waitUntilMs(Operation $operation, string $step, EngineRun $run): ?int
+    {
+        return $step === 'fleet' ? 0 : null;
     }
 
     public function againAtMs(Operation $operation, string $step, array $line, EngineRun $run): ?int
@@ -197,16 +235,22 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
         $deadline = self::deadlineMs($run);
         $output = is_string($line['stdout'] ?? null) ? json_decode($line['stdout'], true) : null;
         $output = is_array($output) ? $output : [];
-        $failed = ($line['status'] ?? null) !== 'output';
+        $answered = ($line['status'] ?? null) === 'output';
+        $code = is_string($line['code'] ?? null) ? $line['code'] : null;
+        // Only an answer or the primitive's own miss is read again; a terminal refusal ends the poll with its own code.
+        $miss = static fn (array $codes): bool => $answered || in_array($code, $codes, true);
         $first = isset($run->steps[$step]) ? $run->steps[$step]->first_sent_ms ?? $now : $now;
 
-        return match ($step) {
+        return match (true) {
+            // A unit larger than one range is read on from the next range at once, until the marker or the end of the file.
+            $step === 'unit' && $answered && ! self::marked($output) && self::nextOffset($output) > 0 && $now < $deadline => $now,
             // Right after the start, the copy's `incus file` may not answer yet, and a file the copy is still writing has no marker.
-            'link', 'unit' => ($step === 'link' ? self::linked($output) : self::marked($output)) || $now >= min($first + self::UnitReadMs, $deadline)
-                ? null : $now + self::UnitPollMs,
+            in_array($step, ['link', 'unit'], true) => ! $miss(['file.read_failed']) || ($step === 'link' ? self::linked($output) : self::marked($output))
+                || $now + self::UnitPollMs >= min($first + self::UnitReadMs, $deadline) ? null : $now + self::UnitPollMs,
             // An activating or inactive unit, and a systemd that does not answer yet, are read again until the deadline.
-            'tunnel' => ! $failed && in_array($output['active_state'] ?? null, ['active', 'failed'], true) || $now >= $deadline ? null : $now + self::PollMs,
-            'doctor' => ! $failed || ($line['code'] ?? null) !== 'http.probe_unmet' || $now >= $deadline ? null : $now + self::PollMs,
+            in_array($step, ['tunnel', 'retunnel'], true) => ! $miss(['unit.read_failed', 'unit.missing'])
+                || $answered && in_array($output['active_state'] ?? null, ['active', 'failed'], true) || $now + self::PollMs >= $deadline ? null : $now + self::PollMs,
+            $step === 'doctor' => $answered || $code !== 'http.probe_unmet' || $now + self::PollMs >= $deadline ? null : $now + self::PollMs,
             default => null,
         };
     }
@@ -215,6 +259,13 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
     {
         if ($step !== 'fleet') {
             throw new LogicException("Step [{$step}] runs on a Node.");
+        }
+        // An optional step that the executor or the engine refused ends the wait with that code, as main's one step does.
+        foreach (['link', 'unit', 'restart'] as $optional) {
+            $row = $run->steps[$optional] ?? null;
+            if ($row?->status === 'failed' && self::terminal($row->error_code)) {
+                throw new EngineStepRefusal((string) $row->error_code, 'The executor refused a fleet order.');
+            }
         }
         $started = [];
         foreach (NestedFleetLayout::Guests as $guest) {
@@ -226,16 +277,23 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
         if (! self::seeded($run)) {
             return $without;
         }
-        $restart = $run->steps['restart'] ?? null;
-        // A unit that failed again after its restart leaves the tunnel to the Gateway's fleet start.
-        if ($restart?->status === 'failed') {
-            return $restart->error_code === 'unit.restart_failed' ? $without : throw self::check('tunnel');
+        // A unit that failed again after its one restart leaves the tunnel to the Gateway's fleet start.
+        if (self::state($run, 'retunnel') === 'failed') {
+            return $without;
         }
         if (! self::ran($run, 'nodes')) {
-            throw self::check(self::ran($run, 'doctor') || self::state($run) === 'active' || self::restarted($run) ? 'doctor' : 'tunnel');
+            throw self::check(self::ran($run, 'doctor') || self::ran($run, 'restart') || in_array('active', [self::state($run, 'tunnel'), self::state($run, 'retunnel')], true)
+                ? 'doctor' : 'tunnel');
+        }
+        // No answer after the deadline makes the fleet ready.
+        if (($run->steps['nodes']->done_ms ?? PHP_INT_MAX) > self::deadlineMs($run)) {
+            throw self::check('agents');
         }
         $nodes = json_decode(ValidatedData::string(self::json($run, 'nodes')['body'] ?? ''), true);
-        $rows = is_array($nodes) && is_array($nodes['data'] ?? null) ? array_values(array_filter($nodes['data'], is_array(...))) : [];
+        if (! is_array($nodes) || ! is_array($nodes['data'] ?? null) || ! array_is_list($nodes['data'])) {
+            throw self::check('agents');
+        }
+        $rows = array_values(array_filter($nodes['data'], is_array(...)));
         $named = static fn (string $name): ?array => array_find($rows, static fn (array $row): bool => ($row['name'] ?? null) === $name);
         foreach (array_keys(NestedFleetLayout::Guests) as $node) {
             $agent = $named($node)['agent'] ?? null;
@@ -276,7 +334,43 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
             return $code;
         }
 
-        return preg_match('/\A(engine|executor|operation)\./', $code) === 1 || ! str_contains($code, '.') ? $code : self::Failed;
+        return self::terminal($code) ? $code : self::Failed;
+    }
+
+    /** Whether a code is the engine's or the executor's own: a refusal, not a primitive's answer about the copy. */
+    private static function terminal(?string $code): bool
+    {
+        return $code !== null && (preg_match('/\A(engine|executor|operation)\./', $code) === 1 || ! str_contains($code, '.'));
+    }
+
+    /** The check a step belongs to, as main named it. */
+    private static function checkOf(string $step): string
+    {
+        return match (true) {
+            str_starts_with($step, 'ready-') => 'incus',
+            str_starts_with($step, 'start-') => 'running',
+            in_array($step, ['link', 'unit', 'tunnel', 'restart', 'retunnel'], true) => 'tunnel',
+            $step === 'doctor' => 'doctor',
+            default => 'agents',
+        };
+    }
+
+    /**
+     * Where the next range of the unit file starts after `$read`: past it, overlapping by the marker's length less one so a marker
+     * across two ranges is found, while the file goes on; else 0.
+     *
+     * @param  array<string, mixed>  $read
+     */
+    private static function nextOffset(array $read): int
+    {
+        $content = $read['content'] ?? null;
+        if (($read['type'] ?? null) !== 'file' || ! is_array($content) || ! is_int($content['offset'] ?? null) || ! is_int($content['length'] ?? null)
+            || ! is_int($read['size'] ?? null) || self::marked($read)) {
+            return 0;
+        }
+        $end = $content['offset'] + $content['length'];
+
+        return $content['length'] === self::Range && $read['size'] > $end ? $end - strlen(self::Marker) + 1 : 0;
     }
 
     private static function check(string $check): EngineStepRefusal
@@ -333,15 +427,10 @@ final readonly class InstanceFleetEngineFlow implements EngineDefinition, Engine
         return is_string($bytes) && str_contains($bytes, self::Marker);
     }
 
-    private static function state(EngineRun $run): ?string
+    private static function state(EngineRun $run, string $step): ?string
     {
-        $state = self::ran($run, 'tunnel') ? self::json($run, 'tunnel')['active_state'] ?? null : null;
+        $state = self::ran($run, $step) ? self::json($run, $step)['active_state'] ?? null : null;
 
         return is_string($state) ? $state : null;
-    }
-
-    private static function restarted(EngineRun $run): bool
-    {
-        return self::ran($run, 'restart');
     }
 }

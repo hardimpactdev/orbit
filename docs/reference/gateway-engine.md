@@ -463,26 +463,46 @@ A cancel sends no new step. It waits for each published order's receipt, then ru
 
 ### instance.fleet
 
-`instance.fleet` waits for the inner fleet of a nested-fleet clone in the background alongside `instance.complete`, updating `fleet_ready_at`, `fleet_failed_at`, and `fleet_error_code` on the Instance without holding an Operation lock ([A clone starts its fleet](/reference/development-containers#a-clone-starts-its-fleet)). `InstanceFleetEngineFlow` composes it from catalogue primitives, each on the Node's part for the copy (`<node>:fleet-<id>`). It keeps the checks of `instance.fleet_ready`, the action it replaces, one for one:
+`instance.fleet` waits for the inner fleet of a nested-fleet clone in the background alongside `instance.complete`, updating `fleet_ready_at`, `fleet_failed_at`, and `fleet_error_code` on the Instance without holding an Operation lock ([A clone starts its fleet](/reference/development-containers#a-clone-starts-its-fleet)). `InstanceFleetEngineFlow` composes it from catalogue primitives on the Node's part for the copy (`<node>:fleet-<id>`), and each guest's read and start on its own part (`<node>:fleet-<id>-<guest>`). It keeps the checks of `instance.fleet_ready`, the action it replaces, one for one:
 
 | Step | Primitive and input | Polls |
 | --- | --- | --- |
 | `ready-<guest>`, one per nested guest | `incus.instance.read` of the guest in project `default`, through the copy's inner Incus: `socket` `/var/lib/incus/unix.socket` under `socket_root` `/var/lib/incus/containers/<project>_<name>/rootfs`, with `ready`, which waits as `incus admin waitready` does; 90 s | |
-| `start-<guest>` | `incus.instance.ensure` `running` through the same socket, 120 s; only for a guest that does not run (`EngineSkip`) | |
-| `link`, `unit` | `file.read` with `at`: the unit's wants link, and the unit with `content` for Orbit's marker | Every 1 s for up to 30 s, until the link is a link and the unit holds the marker |
+| `start-<guest>` | After every guest was read: `incus.instance.ensure` `running` through the same socket, 120 s, side by side; only for a guest that does not run (`EngineSkip`) | |
+| `link`, `unit` | `file.read` with `at`: the unit's wants link, and the unit with `content`, range by range up to its size, for Orbit's marker | Every 1 s for up to 30 s, until the link is a link and the unit holds the marker |
 | `tunnel` | `systemd.unit.read` of `orbit-inner-fleet-tunnel.service` with `at`, 15 s | Every 250 ms until `active` or `failed` |
-| `restart` | `systemd.unit.restart` with `at` and `reset_failed`, only for a unit that read `failed`; it waits for the new run | |
-| `doctor` | `http.probe` with `at`: `POST` `{}` to `https://<hub>/api/v1/doctor` with `Host: gateway.orbit`, `insecure` and `prefix` `{"data":{"healthy":true` | Every 250 ms after each miss (`http.probe_unmet`) |
-| `nodes` | `http.probe` with `at`: `GET` `https://<hub>/api/v1/nodes` with `answer: "body"`, once | |
-| `fleet` | Gateway step: the verdict `{"fleet": "ready"\|"seed_without_tunnel", "started": [...]}` | |
+| `restart` | `systemd.unit.restart` with `at` and `reset_failed`, only for a unit that read `failed`, once; it waits for the new run | |
+| `retunnel` | `systemd.unit.read` again, only after a restart that answered a `unit.*` error | As `tunnel` |
+| `doctor` | `http.probe` with `at`: `POST` `{}` to `https://<hub>/api/v1/doctor` with `Host: gateway.orbit`, `insecure` and `prefix` `{"data":{"healthy":true`, up to 10 s | Every 250 ms after each miss (`http.probe_unmet`) |
+| `nodes` | `http.probe` with `at`: `GET` `https://<hub>/api/v1/nodes` with `answer: "body"`, up to 10 s, once | |
+| `fleet` | Gateway step: the verdict `{"fleet": "ready"\|"seed_without_tunnel", "started": [...]}` from the recorded receipts | |
 
-One deadline, 300 s from the run's start, bounds every order's budget and every poll ([Repeated steps](#repeated-steps)). A missing link or marker, and a unit whose restart answers `unit.restart_failed`, answers `seed_without_tunnel`, which fails the wait with `instance.fleet_tunnel_failed`. The verdict checks that every nested Node's agent is online and that the nested Gateway knows the operator's key. Any other failure is `instance.container_fleet_resume_failed` with the failed step `fleet`, as on main; an engine or executor code stays its own. The composed steps run on a Node whose executor reports every action and every feature they use: `incus.instance.read_ready`, `incus.socket_root`, `file.read_at`, `file.read_content`, `systemd.unit.read_at`, `systemd.unit.restart_at`, `systemd.unit.restart_reset_failed`, `http.probe.at`, `http.probe.request`, `http.probe.prefix` and `http.probe.body`.
+One deadline, 300 s from the run's start, holds before every send, a resend and a poll included: each order gets only the time left, and a step that would be sent past it fails as `instance.container_fleet_resume_failed`. A Nodes answer that came after it never makes the fleet ready. The unit-file window ends at the deadline at the latest. A file read has no budget of its own, so its step's engine budget, 55 s from its first send, bounds it.
 
-A Node that lacks any one of them runs main's one step, `fleet` on `instance.fleet_ready`, with main's input, budget and answer, until the agent that holds the primitives reaches it. Admission then checks that action as before. A Node with neither admits no wait, and the completion runs `clone-fleet`. The choice is made when the wait is admitted and when it starts, so a run keeps the steps it started with.
+A missing link or marker answers `seed_without_tunnel`, and so does a unit whose state reads `failed` again after its one restart. Either fails the wait with `instance.fleet_tunnel_failed`. The verdict checks that the Nodes answer's `data` is a list, that every nested Node's agent is online, and that the nested Gateway knows the operator's key. Any other failure is `instance.container_fleet_resume_failed` with the failed step `fleet`, as on main.
 
-A ready fleet takes 8 orders in 5 rounds: the three reads together, the two file reads together, then the unit, Doctor and the Nodes. A stopped guest adds one start, and a failed unit one restart. Each poll is one more order.
+A refusal of the engine or the executor, such as `action_not_enabled`, `journal_write_failed` or an `executor.*` code, keeps its own code on any step, with the failed step `fleet`, and is never polled again. A verdict step that a lost worker left sent runs again from the recorded receipts.
 
-A seed without the unit takes up to about 60 file reads in its 30 s. The worst case, a unit or Doctor that never answers, polls every 250 ms plus one round trip until the deadline: up to about 1,200 orders.
+The composed steps run on a Node whose executor reports every action and every feature they use: `incus.instance.read_ready`, `incus.socket_root`, `file.read_at`, `file.read_content`, `systemd.unit.read_at`, `systemd.unit.restart_at`, `systemd.unit.restart_reset_failed`, `http.probe.at`, `http.probe.request`, `http.probe.prefix` and `http.probe.body`.
+
+A Node that lacks any one of them runs main's one step, `fleet` on `instance.fleet_ready`, with main's input, budget and answer, until the agent that holds the primitives reaches it. Admission then checks that action as before. A Node with neither admits no wait, and the completion runs `clone-fleet`. Admission stores its plan, `composed` or `predating`, in the wait's input and checks it once more. The start binds that plan, so a Node report that changes or cannot be read later never switches it.
+
+#### Named differences from instance.fleet_ready
+
+- A guest that is `Frozen` inside the copy fails the wait: `incus.instance.ensure` refuses it, where main's `incus start` unfreezes it. Only a hand freezes an inner guest.
+- An Incus configuration over the receipt limit fails the read, where main listed the guests.
+- A unit file over 1 MiB fails its read, where main's `grep` read it.
+- A Doctor or Nodes body over 61,440 encoded bytes fails the probe.
+- A unit path that is a link at the read answers `symlink`, so it holds no marker.
+- Doctor and the Nodes read retry within their order's budget. Main tried the Nodes once.
+- Doctor needs a 2xx status with the prefix. Main took any status with the prefix.
+- The engine's bus schedules a poll at 1 s granularity, so a poll of 250 ms runs about once a second.
+
+#### Orders
+
+A ready fleet takes 8 orders in 5 rounds: the three reads together, the two file reads together, then the unit, Doctor and the Nodes. A stopped guest adds one start, and a failed unit one restart, with one more read after a restart error. Each poll is one more order.
+
+A seed without the unit takes up to about 30 file reads of each file in its 30 s. The worst case, a unit or Doctor that never answers, polls about once a second until the deadline: up to about 300 orders.
 
 ### instance.complete
 

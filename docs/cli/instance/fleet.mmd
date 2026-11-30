@@ -21,28 +21,35 @@ sequenceDiagram
   Note over GW: Start on the engine<br/>after the commit
   %%> A cancel requested before the start ends the wait as cancelled: no step runs.
   %%> The reconciler's pass starts a wait whose start was lost after a minute.
-  alt the Node lacks a primitive or feature of the wait
+  alt the plan admission stored is `predating`: the Node lacks a primitive or feature
     EN->>N: Wait for the inner fleet<br/>fleet · instance.fleet_ready
     %%> Main's one step, with main's input, budget and answer, until the agent with the primitives reaches the Node.
     %%> The run keeps it to its end, also when the Node reports the primitives later.
-  else the Node reports every primitive and feature
+    N-->>EN: receipt<br/>the Node's answer
+    %%> The Node answers `{"fleet": "ready"|"seed_without_tunnel", "started": [...]}`, or fails the step.
+  else the plan is `composed`: the Node reports every primitive and feature
     EN->>N: Wait for inner Incus<br/>incus.instance.read
     %%> What it does:
-    %%> - on the Node's part for this copy, so it locks no step of the copy
+    %%> - on the Node's part for this copy, so it locks no step of the copy; each guest on its own part
+    %%> - every order gets only the time left of the one deadline; none is sent past it
     %%> - reads each nested guest through the copy's inner Incus socket inside the copy's root, after Incus is ready (`ready`), within 90 s
     %%> On failure:
     %%> - a failed read fails the wait with `instance.container_fleet_resume_failed`
     EN->>N: Start stopped guests<br/>incus.instance.ensure
-    %%> Only for a guest that did not start by itself; its name goes into `started`.
+    %%> After every guest was read, side by side, only for a guest that did not start by itself; its name goes into `started`.
     EN->>N: Read the unit files<br/>file.read
-    %%> - inside the copy (`at`): the wants link, and the unit's Orbit marker
+    %%> - inside the copy (`at`): the wants link, and the unit's Orbit marker over every range of the file
     %%> - each read again every second for up to 30 s
     %%> - a missing link or marker answers `seed_without_tunnel`: the wait fails with `instance.fleet_tunnel_failed`
     EN->>N: Read the tunnel's state<br/>tunnel · systemd.unit.read
     %%> Read inside the copy every 250 ms until `active` or `failed`, until the deadline.
     opt the unit failed at boot
       EN->>N: Restart the tunnel once<br/>restart · systemd.unit.restart
-      %%> With `reset_failed`, and it waits for the new run. A run that fails again answers `seed_without_tunnel`.
+      %%> With `reset_failed`, once, and it waits for the new run.
+      opt the restart answered an error
+        EN->>N: Read the state again<br/>retunnel · systemd.unit.read
+        %%> Polled as before; a second `failed` state answers `seed_without_tunnel`.
+      end
     end
     EN->>N: Wait for Doctor<br/>doctor · http.probe
     %%> - a POST from the copy's network (`at`) with the nested Gateway's Host header; the body must start with `{"data":{"healthy":true`
@@ -50,16 +57,18 @@ sequenceDiagram
     EN->>N: Read the Nodes<br/>nodes · http.probe
     %%> The body comes back to the Gateway.
     Note over EN: Decide the fleet<br/>fleet · Gateway step
-    %%> - every nested Node's agent is online, and the nested Gateway knows the operator's key
+    %%> - the Gateway, not the Node, answers `{"fleet": "ready"|"seed_without_tunnel", "started": [...]}` from the recorded receipts
+    %%> - the Nodes answer's `data` is a list, every nested Node's agent is online, and the nested Gateway knows the operator's key
+    %%> - a Nodes answer after the deadline never makes the fleet ready
+    %%> - a lost worker's verdict runs again from the same receipts
     %%> - one deadline, 300 s from the run's start, bounds every order and every poll
     %%> On failure:
     %%> - a failed check, or a primitive's failure, fails the wait with `instance.container_fleet_resume_failed` and failed step `fleet`
+    %%> - an engine or executor refusal keeps its own code, with failed step `fleet`
   end
-  alt the fleet is ready
-    N-->>EN: receipt<br/>fleet ready · started
+  alt the answer is ready
     Note over GW: Record the fleet<br/>fleet_ready_at on the runtime
-  else the step fails or the budget ends
-    N--xEN: failed receipt<br/>error_code
+  else a step fails, the answer is seed_without_tunnel, or the budget ends
     Note over GW: Record the failure<br/>fleet_failed_at · error code
     %%> The copy keeps running and its status does not change.
     %%> Fallback: once the Instance is active, awake and free, the Gateway admits `instance.start`, which checks and resumes the fleet as `clone-fleet` does; the reconciler's pass admits it when the completion still ran.

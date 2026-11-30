@@ -151,7 +151,8 @@ final readonly class Engine
         if ($at === null) {
             return null;
         }
-        $step->update(['status' => 'sent', 'done_ms' => null, 'output' => null, 'error_code' => null, 'error_detail' => null, 'resend_at_ms' => $at]);
+        // The step keeps its last answer as its output while it waits, so the next order's input can follow from it.
+        $step->update(['status' => 'sent', 'done_ms' => null, 'error_code' => null, 'error_detail' => null, 'resend_at_ms' => $at]);
 
         return [$step->sends, $at];
     }
@@ -639,10 +640,16 @@ final readonly class Engine
         $signer = ExecutorOrderSigner::fromConfig();
         $invalid = [];
         $unsent = [];
+        $refused = [];
         foreach (array_keys($attempts) as $name) {
             $step = $run->steps[$name];
             try {
                 $input = $definition->input($operation, $name, $run);
+            } catch (EngineStepRefusal $refusal) {
+                // A flow that refuses to send a step by design, such as past its own deadline, fails it with its code.
+                $refused[$name] = $refusal;
+
+                continue;
             } catch (Throwable $exception) {
                 report($exception);
                 $invalid[] = $name;
@@ -676,6 +683,11 @@ final readonly class Engine
         }
         $failed = $invalid !== [] && OperationEngineStep::query()->where('operation_id', $operation->id)->whereIn('name', $invalid)->where('status', 'sent')
             ->update(['status' => 'failed', 'done_ms' => self::nowMs(), 'error_code' => 'engine.order_invalid']) > 0;
+        foreach ($refused as $name => $refusal) {
+            $failed = OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', $name)->where('status', 'sent')
+                ->update(['status' => 'failed', 'done_ms' => self::nowMs(), 'error_code' => mb_strcut($refusal->errorCode, 0, 128),
+                    'error_detail' => mb_strcut($refusal->detail, 0, 4096)]) > 0 || $failed;
+        }
         if ($unsent !== []) {
             OperationEngineStep::query()->where('operation_id', $operation->id)->whereIn('name', $unsent)->where('status', 'sent')
                 ->update(['status' => 'pending']);

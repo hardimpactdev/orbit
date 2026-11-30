@@ -22,6 +22,7 @@ use App\Models\OperationEngineStep;
 use App\Support\ValidatedData;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
+use RuntimeException;
 use Throwable;
 
 /**
@@ -86,9 +87,15 @@ final readonly class InstanceFleetOperation implements OperationRecordCoordinato
     {
         try {
             // An admission the request did not ask for: it takes no idempotency key of the request.
-            $operation = DB::transaction(function () use ($create): Operation {
+            // The plan the Node's report allows is stored with the wait and checked once more, so its start binds what admission checked.
+            $draft = self::draft($create);
+            $draft->input = [...$draft->input, 'plan' => app(InstanceFleetEngineFlow::class)->plan($draft)];
+            if (! app(EngineKinds::class)->routes($draft)) {
+                throw new RuntimeException('The fleet wait\'s plan is no longer admitted on its Node.');
+            }
+            $operation = DB::transaction(function () use ($create, $draft): Operation {
                 $operation = app(OperationIdempotency::class)->suspended(fn (): Operation => $this->operations->create(
-                    self::Kind, 'instance', (int) $create->target_id, $create->node_id, self::draft($create)->input, $create->triggered_by, $create->request_id));
+                    self::Kind, 'instance', (int) $create->target_id, $create->node_id, $draft->input, $create->triggered_by, $create->request_id));
                 // The fleet is owed until a start proves it ready: a sleep before then makes the next wake start it.
                 InstanceRuntime::query()->where('instance_id', $create->target_id)->update(['fleet_start_pending' => true]);
 

@@ -6,6 +6,7 @@ use App\Domain\Engine\Engine;
 use App\Domain\Engine\EngineDefinition;
 use App\Domain\Engine\EngineRepeat;
 use App\Domain\Engine\EngineRun;
+use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
 use App\Domain\Executor\SignedExecutorOrder;
@@ -86,6 +87,10 @@ final readonly class RepeatDefinition implements EngineDefinition, EngineRepeat
 
     public function input(Operation $operation, string $step, EngineRun $run): array
     {
+        if ($step === 'next' && ($operation->input['refuse'] ?? false) === true) {
+            throw new EngineStepRefusal('flow.deadline_passed', 'The flow sends no order past its deadline.');
+        }
+
         return ['step' => $step];
     }
 
@@ -181,5 +186,15 @@ it('bounds every repeat by the step budget from its first send', function (): vo
     ($this->deadline)();
 
     expect([($this->step)('poll')->status, ($this->step)('poll')->error_code])->toBe(['failed', 'engine.step_budget_exceeded'])
+        ->and($this->operation->refresh()->status)->toBe(OperationStatus::Failed);
+});
+
+it('fails a step whose input the flow refuses by design with the flow\'s own code, and sends no order', function (): void {
+    $this->operation->refresh()->forceFill(['input' => ['refuse' => true]])->save();
+
+    ($this->receipt)('poll', ['status' => 'output', 'stdout' => 'ready']);
+
+    expect([($this->step)('next')->status, ($this->step)('next')->error_code])->toBe(['failed', 'flow.deadline_passed'])
+        ->and($this->bus->sent)->toBe(['poll'])
         ->and($this->operation->refresh()->status)->toBe(OperationStatus::Failed);
 });
