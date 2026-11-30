@@ -72,6 +72,7 @@ final readonly class NativeNodeRoleRuntimeInput
             $runtime['gateway'] = ['pool' => GatewayRuntimeFiles::Pool, 'release_units' => GatewayRuntimeFiles::ReleaseUnits, 'account' => $node->user,
                 'environment' => GatewayReleaseLayout::fromConfig()->sharedPath().'/gateway.env', 'retired_settings' => GatewayRuntimeFiles::RetiredSettings,
                 'tmpfiles' => GatewayRuntimeFiles::RuntimeTmpfiles,
+                'retired_host_units' => array_map(static fn (string $unit): string => '/etc/systemd/system/'.$unit, GatewayRuntimeFiles::RetiredHostUnits),
                 // The machine bus's server binary, pinned by its tarball's SHA-256, only on a Gateway that runs the bus (ADR 0271).
                 ...(GatewayBus::enabled() ? ['nats' => GatewayBus::artifact()] : [])];
             if (GatewayReleaseHost::inventory($node) !== null) {

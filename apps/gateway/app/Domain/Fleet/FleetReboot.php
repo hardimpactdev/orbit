@@ -13,6 +13,7 @@ use App\Domain\Nodes\RoleName;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Projects\ProjectSourceAccess;
 use App\Domain\Shared\LifecycleStatus;
+use App\Infrastructure\Engine\GatewayBus;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
 use App\Infrastructure\Processes\SystemdProcessRenderer;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
@@ -135,7 +136,7 @@ final readonly class FleetReboot
      * reboot also starts `systemd-networkd` again, so the hub's networkd drop-in takes effect.
      *
      * @param  list<string>  $roles
-     * @param  array{horizon: string, scheduler: string, release?:string}|null  $gateway
+     * @param  array{horizon: string, scheduler: string, release?:string, engine?:string}|null  $gateway
      * @return list<string>
      */
     private static function services(Node $node, array $roles, ?array $gateway): array
@@ -147,7 +148,7 @@ final readonly class FleetReboot
             static fn (string $unit): bool => $unit !== ''));
     }
 
-    /** @return array{horizon: string, scheduler: string, release?:string} The units the drain stops and the check finds running again. */
+    /** @return array{horizon: string, scheduler: string, release?:string, engine?:string} The units the drain stops and the check finds running again. */
     private static function gatewayUnits(Node $node): array
     {
         $unit = static function (string $name, string $fallback) use ($node): string {
@@ -158,7 +159,10 @@ final readonly class FleetReboot
 
         $target = GatewayReleaseHost::target($node);
 
-        return [...($target === null ? [] : ['release' => $target['release']]), 'horizon' => $unit('horizon', GatewayQueueRedis::configured() ? 'orbit-gateway-horizon.service' : ''),
+        // The configured bus says whether an engine consumer is wanted; the inventory says it runs in the live container.
+        $engine = GatewayBus::enabled() && GatewayReleaseHost::inventory($node)?->engineInContainer === true;
+
+        return [...($target === null ? [] : ['release' => $target['release'], ...($engine ? ['engine' => 'orbit-gateway-engine.service'] : [])]), 'horizon' => $unit('horizon', GatewayQueueRedis::configured() ? 'orbit-gateway-horizon.service' : ''),
             'scheduler' => $unit('schedule-work', 'orbit-gateway-schedule.service')];
     }
 

@@ -261,6 +261,18 @@
           until: gateway_services.rc == 0
           retries: 12
           delay: 5
+        # The host's installed orbit-gateway-unit predates the engine in live, and nothing updates it on a moved Gateway:
+        # read the live container's systemd through Incus.
+        - name: Wait for the engine consumer in the serving Gateway container
+          when: target.gateway.release is defined and target.gateway.engine is defined
+          ansible.builtin.command:
+            argv: [incus, --force-local, --project, orbit-releases, exec, "gateway-{{ target.gateway.release[:12] }}", --,
+                   systemctl, is-active, --quiet, "{{ target.gateway.engine }}"]
+          register: gateway_engine
+          changed_when: false
+          until: gateway_engine.rc == 0
+          retries: 12
+          delay: 5
         - name: Record the reboot
           ansible.builtin.include_tasks: tasks/fleet-reboot-record.yml
           vars:

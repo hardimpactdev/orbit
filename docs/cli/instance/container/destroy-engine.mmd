@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% A container clone's removal on the Gateway engine (ADR 0271, docs/reference/gateway-engine.md#instancedestroy, docs/reference/instance-removal.md): what #4211 shipped, InstanceDestroyEngineFlow with one step `remove` running the executor's `instance.destroy` (apps/agent/crates/instance/src/destroy.rs). Every other removal is instance/destroy.mmd on Swamp.
+  %% A container clone's removal on the Gateway engine (ADR 0271, docs/reference/gateway-engine.md#instancedestroy, docs/reference/instance-removal.md): InstanceDestroyEngineFlow composes the container's removal from catalogue primitives (ADR 0271 row 3); main's `instance.destroy` action is deleted. Every other removal is instance/destroy.mmd on Swamp.
   %% A clone that owns private Routes withdraws them on the engine first, with engine route.destroy's composition of host primitives (RouteWithdrawalSteps, route/engine/destroy.mmd) and no DNS grace.
   %% status: built
   %% command: instance:destroy
@@ -20,7 +20,7 @@ sequenceDiagram
   %%> Same admission as instance/destroy.mmd: consent, captures, Schedule trigger removal, then the removal intent in one transaction that marks Instance 42 removing
   alt the engine admits the whole Operation
     %%> Admission, one decision per Operation (EngineKinds::routes):
-    %%> - `instance.destroy` is in `ORBIT_ENGINE_KINDS`, and the Node reports `instance.destroy` in `$KV.NODES`, independently of `instance.create`
+    %%> - `instance.destroy` is in `ORBIT_ENGINE_KINDS`, and the Node reports in `$KV.NODES` every primitive the removal composes (`incus.instance.read`, `incus.instance.ensure`, `incus.device.ensure`, `incus.volume.list`, `incus.volume.ensure`, `incus.acl.ensure`, `ufw.rule.list`, `ufw.ensure_rule`, `discard`, `file.ensure`) and its features (`incus.instance.read_expanded`, `incus.instance.stop_frozen`, `incus.device.ensure_fenced`, `incus.acl.ensure_fenced`, `ufw.ensure_rule_tuple`, `ufw.ensure_rule_fenced`, `discard.fenced`, `discard.legacy`; with an inner volume `incus.volume.ensure_fenced`, `incus.volume.absent_snapshots`), independently of `instance.create`
     %%> - InstanceDestroyEngineFlow accepts the plan, all of it checked against the saved intent:
     %%> - the target is an Instance with a positive ID, equal to the intent's `instance_id` and, checked on its own, to `container_destroy.instance_id`, the field that becomes the signed step's target; a plan that names 43 there refuses; the Operation's Node is positive and equals both the intent's and the saved plan's `node_id`
     %%> - development, `--force`, not the default name; a positive clone source that is not the Instance itself
@@ -29,10 +29,10 @@ sequenceDiagram
     %%> - a member `route_id` or `additional_route_ids` only for private Routes with no LAN rule or Ingress edge, whose whole after-state the admission rendered (`route_engine`: each Node's Caddyfile, changed shared pools and DNS files without the Routes) and whose files it captured (`route_guards`, RouteFileGuards::capture: the digests route.destroy's guards read, the Caddyfile it puts back after a failed pool, the pools' PHP versions before and after); a PHP version whose pool empties refuses, as does a shared pool with more scopes than the guard renders; an account or leaf outside the executor's shape refuses; any order over the signer's 4 KB limit refuses; every Node with a step reports the host primitives it runs (`file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read`)
     %%> - exactly one teardown entry, for this Instance, with no steps; no Processes, Schedules, database connections, database servers or SQLite files
     %%> - the saved identity is the signed contract: container and ACL `instance-42`, project `orbit-instances` or `orbit-instances-nested`, pool `orbit-instances`, mirror `/var/lib/orbit/instance-repositories/42.git`, firewall prefix `orbit:instance-42-`, the asleep marker, inner volume `inner-42` when present
-    %%> - with a Route: the clone's Node has an active `app-dev` role and each DNS Node an active `vpn` role (route.destroy's production gate, checked again at the bind); each Node with a step reports the host primitives it runs (`file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read` for pools or leaves); never `dns.publish_records`, `route.publish_site` or `route.withdraw_site`
+    %%> - with a Route: the clone's Node has an active `app-dev` role and each DNS Node an active `vpn` role (route.destroy's production gate, checked again at the bind); each Node with a step reports the host primitives it runs (`file.read`, `file.ensure`, `config.apply`, `http.probe`, `account.read` for pools or leaves); never `dns.publish_records`, `route.publish_site`, `route.withdraw_site` or `instance.destroy`
     %%> - else `EngineUnsupported`, and the whole removal runs on Swamp before any write
-    Note over GW: Bind remove, take the lock<br/>commit, publish the start
-    %%> The Gateway binds step `remove` (budget 600 s, resend 15 s) and the Instance's Operation lock in one transaction before it publishes the start
+    Note over GW: Bind steps, take the lock<br/>commit, publish the start
+    %%> The Gateway binds every step (Node steps: resend 15 s) and the Instance's Operation lock in one transaction before it publishes the start
     %%> Cancel still works during order preparation, deadline scheduling and the Node consumer's setup; just before the first publish the Gateway checks cancel and records the first order's signed expiry under the same lock
     GW-->>CLI: 202 Accepted<br/>task #5132
     opt clone owns a Route
@@ -52,33 +52,40 @@ sequenceDiagram
       Note over EN: Probe a sibling Route<br/>Gateway TLS · sibling-node
       %%> Gateway-local: the Gateway's TLS handshake with another private Route on the Node, by its WireGuard address; with no other Route there, nothing to probe
       %%> Any withdrawal step failing fails the Operation as before: `route.withdrawal_failed` at "Withdraw the Route"; `withdrawal_error_code` is main's code (RouteWithdrawalSteps::mainCode): `dns.check_failed`, `dns.restart_failed`, `dns.write_failed`, `dns.publish_busy`, `dns.publish_lock_invalid`, `dns.publish_lock_failed` for the DNS files; `route.pool_failed` for the pools; `route.withdraw_unverified` for the Caddy read-back; `caddy.publish_busy`, `route.publish_lock_invalid`, `route.publish_lock_failed` for the publication lock; `route.withdraw_failed` for the other site steps; `owned_revision_conflict` for a guard; the journal keeps the primitive's code
-      %%> Every journaled write is receipt-bound like `remove`: a lost receipt resends the same step, the Node's journal answers its stored result, and the Instance stays fenced until a terminal receipt; a `blob.*` content failure comes before the journal, so it never ends a step
+      %%> Every journaled write is receipt-bound like the removal's writes: a lost receipt resends the same step, the Node's journal answers its stored result, and the Instance stays fenced until a terminal receipt; a `blob.*` content failure comes before the journal, so it never ends a step
       %%> The fresh reads and probes (`file.read`, `account.read`, `http.probe`) keep no journal entry: a resend reads again, and its Gateway receipt is the evidence; the Gateway-local steps (`identity`, `guard`, `sibling`, `release`) run on the Gateway and never reach a Node
       %%> Admitted only when every Route is served by the clone's own Node; the removal takes every Node whose whole files it replaces, its DNS Nodes too, alone from admission (an exclusive hold, not a shared withdrawal slot), so a second removal there waits; a removal that waited and was promoted, or that shares its Nodes, runs on Swamp, which merges from the live files
       %%> A retry of a removal whose earlier run withdrew the Route (`route_withdrawn`) has none of these steps, as the Swamp run skips its withdraw
-      %%> An Operation bound before this release still has main's steps (`dns-node` on `dns.publish_records`, `withdraw-node` on `route.withdraw_site`): while one is pending or sent, the engine fails it first (Engine::retire), before any receipt, deadline or retry settles or resends it, so it is never signed or published again and `remove` never unlocks; it fails `route.withdrawal_failed`, the Operation fails at "Withdraw the Route", and the Route and the clone stay, so the destroy runs again on the composed steps; a step that already ended keeps its outcome, and a published `remove` ends the Operation by its own receipt or deadline, as on main
+      %%> An Operation bound before this release still has main's steps (`dns-node` on `dns.publish_records`, `withdraw-node` on `route.withdraw_site`, `remove` on `instance.destroy`): while one was never published, the engine fails it first (Engine::retire), before any deadline or retry sends it; a published one keeps its fence until its own receipt, and no resend is signed; a withdrawal step fails `route.withdrawal_failed` at "Withdraw the Route", and the Route and the clone stay, so the destroy runs again on the composed steps; a step that already ended keeps its outcome
       Note over EN: Record the withdrawal<br/>free the Route Nodes
       %%> Gateway step `release`, as the Swamp run's release step: `route_withdrawn_at` on the removal, then every Route Node hold of the removal is freed and the waiting writes are woken; `route_hold_released` is true only when a hold row was freed; the Instance's own lock stays until the removal's receipt; a refused release never fails the removal, and its line (`route_hold_released`, `route_hold_release_status`) is in the result, also after a later container failure
-      %%> `remove` waits for it; a failed withdrawal fails the Operation as `route.withdrawal_failed` at "Withdraw the Route" (removal step `route_target_clear`) before the container is touched
+      %%> The container's removal (`read`) waits for it; a failed withdrawal fails the Operation as `route.withdrawal_failed` at "Withdraw the Route" (removal step `route_target_clear`) before the container is touched
     end
-    EN->>N: Remove the clone<br/>instance.destroy · step remove
-    %%> Input: `project`, `name`, `pool`, `acl`, `inner_volume`; the executor checks it again (`instance.destroy_input_invalid`)
-    %%> Holds the same target lock as sleep and wake; checks that `instance-42` is a container on the admitted pool
-    %%> Force-stops it unless Incus reports Stopped (`instance.removal_stop_failed`), deletes it with `--force`; a failed delete restores the snapshots' missing datasets and deletes again
-    %%> Removes the inner volume and its owned unused `build-` and `spare-` volumes, then the ACL
-    %%> Read-back: the container, the ACL and every owned volume are gone, else `instance.removal_incomplete`
-    %%> Then the `orbit:instance-42-` ufw rules: an owned rule that shares its specification with a foreign rule refuses (`instance.removal_incomplete`); each is deleted by specification and their absence is read back
-    %%> Then the power helper's legacy `discard` (`instance.power_discard_failed`), then the mail folder, the mirror, `/var/tmp/orbit-task-base-42` and the hibernation asleep, cold, log and awake files; an absent one counts as removed
-    %%> Last, the executor discards its own freeze state for Instance 42 (`discard_destroyed`); a failure there is `instance.power_discard_failed`, never success
-    N-->>EN: One terminal receipt<br/>after the whole sequence
-    %%> Sent only after every part above held, or with the first failure's code; the executor appends its `done` record first. A refusal such as `instance.removal_dataset_taken` is kept as a result too
-    opt the receipt is lost
+    EN->>N: Read and stop the clone<br/>incus.instance.read · ensure
+    %%> One chain in main's order: each step waits for the one before it, so a failure leaves what main's left
+    %%> `read`: `incus.instance.read` with `expanded` (fresh, no journal); every read and list must be the typed answer, else `instance.removal_incomplete`, never counted as empty
+    %%> Gateway step `check`: an instance that is not a container on the admitted pool, or a custom volume a profile attaches, refuses `instance.removal_incomplete` before any change
+    %%> `stop`: `incus.instance.ensure` `stopped` + `force`, only when present and not Stopped (Frozen after a sleep included); a failure is `Stop the container`
+    %%> Gateway step `guard`: a container whose own configuration sets `security.protection.delete` (`true`, `1`, `yes`, `on`, any case) refuses after its stop and before any detach, as main's delete refused it
+    %%> `detach-0`…`detach-3`: `incus.device.ensure` absent for each of the container's own custom-volume disks (`inner-pool`)
+    EN->>N: Delete the clone<br/>incus.instance.ensure absent
+    %%> `delete`: forced, as main's `incus delete --force`, the container with its snapshots; the forced delete of a running ephemeral container fails as `Stop the container`; no dataset repair
+    EN->>N: Remove what it owned<br/>volume.list · rule.list · absent
+    %%> With an inner volume: `volumes` lists the spares by the prefix `spare-inner-42-`, Gateway step `plan` caps them; `inner`, `build`, `spare-0`…`spare-3` (`incus.volume.ensure` absent `with_snapshots`)
+    %%> `acl` (`incus.acl.ensure` absent in `default`); `relist` (`incus.volume.list` by the prefix `instance-42`) and Gateway step `verify`: the container's volume still listed refuses
+    %%> `rules` (`ufw.rule.list`, prefix `orbit:instance-42-`); Gateway step `ruleplan` refuses an `unaddressable` rule or more than 16; `rule-0`…`rule-15` (`ufw.ensure_rule` absent, each as listed)
+    EN->>N: Discard, remove its files<br/>discard · file.ensure absent
+    %%> `discard` with `legacy` on the Instance's target lock: the legacy helper's state, then the executor's; then `file-*` (`file.ensure` absent, `recursive`) in main's order, the emptied executor power folder last
+    N-->>EN: A terminal receipt each<br/>one per Node step
+    %%> Every write is receipt-fenced: an order that expires before its target lock settles nothing; each receipt goes back after its `done` record
+    opt a receipt is lost
       EN->>N: Resend the same step<br/>fresh nonce · same step ID
-      %%> The journal repeats the stored result with `repeat: true`; the deletion never runs twice
-      %%> A lost acknowledgement, cancel, expiry or order refusal never releases the Instance lock: none proves the Node did not act. An `expired` refusal keeps the fence and the scheduled retry
-      %%> Resends stop once one could expire after the first order's expiry minus 10 s plus 24 h of journal retention; then Instance 42 stays fenced until a matching terminal receipt or authoritative recovery; an absent record after compaction settles nothing
+      %%> The journal repeats the stored result with `repeat: true`; the change never runs twice. Reads are read again
+      %%> A lost acknowledgement, cancel, expiry or order refusal never releases the Instance lock: none proves the Node did not act
+      %%> Resends stop once one could expire after the first order's expiry minus 10 s plus 24 h of journal retention; then Instance 42 stays fenced until a matching terminal receipt or authoritative recovery
       N-->>EN: Stored result<br/>repeat: true
     end
+    %%> An Operation bound before this release still has main's `remove` on the deleted `instance.destroy`: never published, the engine fails it as `instance.removal_incomplete` at `Delete the container` (Engine::retire) and the retry runs the composed steps; published, it keeps the fence and is never resent: its own receipt decides the Operation as on main, and with no receipt by its order's expiry plus its budget it fails `instance.removal_incomplete`, retryable
     %%> A receipt counts only when its Node, Operation step ID, action and target match
     alt the removal held
       EN->>GW: Project the removal<br/>applyEngine
@@ -86,12 +93,12 @@ sequenceDiagram
     else a terminal failure
       EN--xGW: Failed step<br/>error_code · redacted detail
       Note over GW: Keep Instance, mark failed<br/>removal intent kept
-      %%> `error.detail` is a bounded, redacted tail of whole lines, or says the diagnostic was omitted
+      %%> `error.detail` is a bounded, redacted tail when a receipt carries one; the primitives log theirs on the Node (known difference); code and step stay main's
       %%> Retry: the same command; the existing retry rules apply
     end
   else the engine does not admit it
     Note over GW: Start the Swamp run<br/>operation-instance-destroy
-    %%> The kind is not enabled, the Node lacks `instance.destroy`, `$KV.NODES` is unreadable, a Node with a Route step lacks a host primitive, or the flow throws `EngineUnsupported` (LAN rule, Ingress edge, emptied PHP version, missing render or digests, a Route on another Node, an inactive app-dev or vpn role, a shared or promoted hold): the whole removal runs instance/destroy.mmd; an Operation never splits across engines
+    %%> The kind is not enabled, the Node lacks a composed primitive or feature, `$KV.NODES` is unreadable, a Node with a Route step lacks a host primitive, or the flow throws `EngineUnsupported` (LAN rule, Ingress edge, emptied PHP version, missing render or digests, a Route on another Node, an inactive app-dev or vpn role, a shared or promoted hold): the whole removal runs instance/destroy.mmd; an Operation never splits across engines
   end
   loop every 2 s until terminal
     CLI->>GW: operation:show TASK

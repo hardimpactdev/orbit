@@ -172,16 +172,38 @@ final class EngineBus implements MachineBus, NodeReadBus
         return is_array($line) ? ValidatedData::object($line) : [];
     }
 
-    public function actions(int $node, float $deadline): array
+    public function readAll(int $node, array $orders, float $deadline): array
+    {
+        $host = GatewayBus::address() ?? throw new RuntimeException('engine.read_failed');
+        try {
+            $bodies = DeadlineRequest::sendAll($host, GatewayBus::port(), GatewayBus::gatewaySeed(), "orbit.node.{$node}.reads",
+                array_map(static fn (SignedExecutorOrder $order): string => $order->wire, $orders), $deadline);
+        } catch (NotSent $exception) {
+            throw new RuntimeException('engine.read_failed', previous: $exception);
+        }
+
+        return array_map(static function (?string $body): ?array {
+            if ($body === null) {
+                return null;
+            }
+            $line = json_decode($body, true);
+
+            return is_array($line) ? ValidatedData::object($line) : [];
+        }, $bodies);
+    }
+
+    public function capabilities(int $node, float $deadline): array
     {
         try {
             $body = $this->deadlineRequest("\$JS.API.DIRECT.GET.KV_NODES.\$KV.NODES.n{$node}", '', $deadline);
         } catch (Throwable) {
-            return [];
+            return ['actions' => [], 'features' => []];
         }
         $report = json_decode($body ?? '', true);
+        $listed = static fn (string $key): array => is_array($report) && is_array($report[$key] ?? null)
+            ? array_values(array_filter($report[$key], is_string(...))) : [];
 
-        return is_array($report) && is_array($report['actions'] ?? null) ? array_values(array_filter($report['actions'], is_string(...))) : [];
+        return ['actions' => $listed('actions'), 'features' => $listed('features')];
     }
 
     public function features(int $node, float $deadline): ?array
@@ -289,14 +311,15 @@ final class EngineBus implements MachineBus, NodeReadBus
      * @param  Closure(string, array<string, mixed>): void  $event
      * @param  Closure(string): string  $authorize
      */
-    public function consume(Closure $receipt, Closure $event, Closure $authorize): never
+    /** @param  (Closure(): void)|null  $ready  Called once the durable consumers exist and every subscription was sent. */
+    public function consume(Closure $receipt, Closure $event, Closure $authorize, ?Closure $ready = null): never
     {
         $this->consumer('RECEIPTS', 'gateway-receipts', ['filter_subject' => 'orbit.receipts.*', 'deliver_subject' => self::ReceiptsDeliver,
             'ack_policy' => 'explicit', 'ack_wait' => 30 * self::Second, 'max_deliver' => -1]);
         $this->consumer('ENGINE', 'gateway-engine', ['filter_subjects' => ['orbit.engine.start', 'orbit.engine.deadline'],
             'deliver_subject' => self::EventsDeliver, 'ack_policy' => 'explicit', 'ack_wait' => 30 * self::Second, 'max_deliver' => -1,
             'deliver_policy' => 'new']);
-        $subscriber = self::connect();
+        $subscriber = $this->connector !== null ? ($this->connector)() : self::connect();
         $subscriber->subscribe(self::ReceiptsDeliver, self::settle(static fn (Payload $payload) => $receipt(self::receipt($payload))));
         $subscriber->subscribe(self::EventsDeliver, self::settle(static fn (Payload $payload) => $event((string) $payload->subject, self::decode($payload))));
         // The auth callout: `nats-server` asks here about every Node connection, and the reply is the answer.
@@ -309,6 +332,10 @@ final class EngineBus implements MachineBus, NodeReadBus
                 return '';
             }
         });
+        // A failed subscription throws above. No ping: deliveries queued during a handover gap can arrive before its answer.
+        if ($ready !== null) {
+            $ready();
+        }
         while (true) {
             $subscriber->process(1);
         }

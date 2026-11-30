@@ -1,0 +1,49 @@
+file = "swamp/tests/gateway_release_engine_failure_test.py"
+cost = 130
+inputs = [
+  "swamp/tests/gateway_release_engine_test.py",
+  "bin/gateway-container-move",
+  "bin/gateway-horizon-ready",
+  "bin/gateway-container-rollback",
+  "bin/gateway-container-site",
+  "bin/gateway-release-check",
+  "bin/gateway-release-phase",
+  "bin/gateway-rollback",
+  "swamp/scripts/gateway-release-container.sh",
+  "swamp/scripts/gateway-release-drain.sh",
+  "swamp/scripts/gateway-release-host-check.py",
+  "swamp/scripts/gateway-release-horizons.py",
+  "swamp/scripts/gateway-release-switch.sh",
+  "swamp/workflows/workflow-production-release-activate.yaml",
+  "swamp/tests/gateway_release_recovery_test.py",
+  "swamp/ansible/files/gateway-web/orbit-gateway-engine.service",
+]
+cases = [
+  "test_a_failed_stop_lookup_keeps_the_candidate_consumer_stopped",
+  "test_a_candidate_without_an_engine_unit_is_refused_before_the_switch",
+  "test_a_failed_start_on_the_first_takeover_gives_the_engine_back_to_the_host_and_never_verifies",
+  "test_a_failed_start_on_a_forward_release_gives_the_engine_back_to_the_former_live",
+  "test_a_failed_start_on_the_move_gives_the_engine_back_to_the_host",
+  "test_a_crash_looping_consumer_is_not_ready",
+  "test_a_consumer_at_another_commit_is_not_ready",
+  "test_an_interrupted_drain_then_reboot_never_keeps_a_former_live_whose_engine_is_still_enabled",
+  "test_recover_after_a_deferred_public_failure_never_verifies_without_a_consumer",
+  "test_a_failed_public_check_on_the_takeover_with_an_old_release_leaves_a_recoverable_gateway",
+  "test_a_failed_candidate_check_after_the_host_stopped_hands_the_engine_back",
+  "test_a_bus_query_failing_after_the_switch_cannot_waive_the_required_engine",
+  "test_the_quiet_marker_is_durable_before_quiesce_ends_and_its_removal_before_a_hand_back",
+]
+[case_costs]
+"test_a_failed_stop_lookup_keeps_the_candidate_consumer_stopped" = 10
+"test_a_candidate_without_an_engine_unit_is_refused_before_the_switch" = 10
+"test_a_failed_start_on_the_first_takeover_gives_the_engine_back_to_the_host_and_never_verifies" = 10
+"test_a_failed_start_on_a_forward_release_gives_the_engine_back_to_the_former_live" = 10
+"test_a_failed_start_on_the_move_gives_the_engine_back_to_the_host" = 10
+"test_a_crash_looping_consumer_is_not_ready" = 10
+"test_a_consumer_at_another_commit_is_not_ready" = 10
+"test_an_interrupted_drain_then_reboot_never_keeps_a_former_live_whose_engine_is_still_enabled" = 10
+"test_recover_after_a_deferred_public_failure_never_verifies_without_a_consumer" = 10
+"test_a_failed_public_check_on_the_takeover_with_an_old_release_leaves_a_recoverable_gateway" = 10
+"test_a_failed_candidate_check_after_the_host_stopped_hands_the_engine_back" = 10
+"test_a_bus_query_failing_after_the_switch_cannot_waive_the_required_engine" = 10
+"test_the_quiet_marker_is_durable_before_quiesce_ends_and_its_removal_before_a_hand_back" = 10

@@ -2,7 +2,7 @@
 title: "Executor"
 description: "How orbit-executor verifies callers and signed orders, maintains its journal, connects to the machine bus, handles signed container sleep and wake, and rolls out across Nodes."
 covers:
-  - apps/agent/{crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-destroy,executor-instance-work-read}.json}
+  - apps/agent/{crates/executor-core/**,crates/executor/**,crates/instance/**,crates/host/**,crates/power/**,crates/firewall/**,crates/route/**,clippy.toml,contract/fixtures/{executor-order,executor-instance-work-read}.json}
   - apps/gateway/app/{Domain/Nodes/NodeExecutorInput.php,Domain/Executor/**,Infrastructure/Executor/**,Console/Commands/ExecutorParityCommand.php}
   - tools/swamp-proof-guest/executor-order.php
   - bin/check-executor-actions
@@ -94,7 +94,7 @@ Orders use the wire format `base64(payload).base64(signature)` (max 4 KB). Paylo
 
 Orders for the same target execute serially under a per-target lock; different targets run in parallel.
 
-`discard` and `instance.destroy` accept a canonical positive Instance ID even after Incus has removed its container. Destroy verifies that the saved Incus project, container, pool, ACL, and optional inner volume belong to that ID before taking any action. This lets a new order recover a lost receipt or finish cleanup without weakening the live-target check for sleep, wake, or graceful stop.
+`discard` accepts a canonical positive Instance ID even after Incus has removed its container. This lets a new order recover a lost receipt or finish cleanup without weakening the live-target check for sleep, wake, or graceful stop.
 
 ## Primitives
 
@@ -1110,7 +1110,7 @@ The refused configuration keys apply inside an instance exactly as on the Node (
 
 Every Git call, on the Node and inside an instance, has `protocol.allow=never`. Only a fetch adds the one transport its order names, after `transfer.bundleURI=false` and an empty `fetch.bundleURI`. Git 2.53, tested here, downloads a configured `fetch.bundleURI` before it asks the remote, whatever the protocol settings say, and only the empty value turns that off. The fetch's transport is `https` for a URL source, and `file` for a bundle source, whose path is the order's validated plain file. So no other call reaches any transport, such as a checkout that would fetch a promisor's missing objects from a `file://` path the order never named.
 
-This differs from today's `instance.work_read`, which honours such configuration. The `tasks.sync` and work read moves must account for it.
+This differs from `instance.work_read`, which honours such configuration. `tasks.sync` and [the composed workspace read](/reference/gateway-engine#the-workspace-read) accept it as a known difference.
 
 `git.worktree.read` and `git.history.read` take `budget_ms`, 1 to 10,000 (optional on `git.worktree.read`). On the Node each call runs under `timeout --signal=KILL` with what is left of the budget, to the millisecond, in a process group of its own. That group is killed at the deadline, as `instance.work_read` does.
 
@@ -1287,7 +1287,7 @@ A rule takes `action` (`allow`, `allow-stateless`, `drop` or `reject`) and `stat
 
 Incus itself refuses to delete a volume that an instance uses, so `absent` has no switch to override `incus.volume_in_use`. A flow first removes the disk with `incus.device.ensure` and then the volume.
 
-Their receipts are fenced like `incus.instance.ensure`'s and `instance.destroy`'s, because they replace steps of the receipt-bound removal in `instance.destroy`. An order that expires before it takes its target lock settles nothing, so a resend of the step acts. A resend after a lost receipt answers the first result. The result goes back only after its `done` record is written. An executor with this reports `incus.acl.ensure_fenced`, `incus.device.ensure_fenced` and `incus.volume.ensure_fenced`, one feature each. An earlier one journals the expiry as the step's result, so the Gateway composes them into a receipt-bound run only on a Node that reports them. The features have no version gate.
+Their receipts are fenced like `incus.instance.ensure`'s, because they are steps of the receipt-bound removal in [`instance.destroy`](/reference/gateway-engine#instancedestroy). An order that expires before it takes its target lock settles nothing, so a resend of the step acts. A resend after a lost receipt answers the first result. The result goes back only after its `done` record is written. An executor with this reports `incus.acl.ensure_fenced`, `incus.device.ensure_fenced` and `incus.volume.ensure_fenced`, one feature each. An earlier one journals the expiry as the step's result, so the Gateway composes them into a receipt-bound run only on a Node that reports them. The features have no version gate.
 
 Every input is typed. An unknown field, a name that is not one plain path part (`[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`), a socket that is not a plain absolute path, or a `timeout_ms` outside its range refuses `incus.input_invalid` before any request. Each primitive reads the resource back after a change and answers `applied` with its number of changes. When the read-back differs from the input, it fails `incus.not_converged`. A socket it cannot open, an API error or a failed operation answers `incus.api_failed`; its detail goes only to the executor's log.
 
@@ -1295,7 +1295,7 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incu
 
 #### No ZFS dataset repair
 
-Main's `instance.destroy` gives back the missing ZFS datasets of a container or inner volume, empty, after a refused delete, then deletes again. No primitive holds that repair, and `incus.instance.ensure` and `incus.volume.ensure` take no input for it.
+The deleted `instance.destroy` action gave back the missing ZFS datasets of a container or inner volume, empty, after a refused delete, then deletes again. No primitive holds that repair, and `incus.instance.ensure` and `incus.volume.ensure` take no input for it.
 
 Real runs on Incus 7.0.2, the version on the Nodes, decided it. A delete succeeds without a refusal when the container's dataset is outside Incus's view, when one of its snapshot datasets is, or when a custom volume's dataset or snapshot dataset is. A refusal comes only from another cause, such as delete protection or a held snapshot. A repair cannot lift such a cause, and it adds writes to a dataset another holder may own. So a refused delete fails with its own code, `incus.operation_failed` or `incus.api_failed`.
 
@@ -1465,8 +1465,7 @@ The `instance` family (enabled on `app-dev`) executes clone lifecycle steps from
 | `instance.start` | Verifies NIC guards, unshifts ID maps, boots the copy, configures hostname and `/etc/hosts`, and runs `/usr/local/libexec/orbit-app-user` |
 | `instance.checkout` | Checks out the branch inside the copy, merges `.env` from the seed and Gateway render, and excludes `.env` in `info/exclude` |
 | `instance.t3` | Starts T3, waits up to 30 seconds for readiness, registers the project, and returns sessions (plus optional reserved-clone pairing) sealed to `seal_to` |
-| `instance.destroy` | Force-stops the saved clone, removes its owned Incus storage, ACL and firewall rules, and discards both engines' freeze state before returning `done` |
-| `instance.work_read` | Read-only [signed read](#signed-reads) of the copy's workspace Git state beyond its baseline, as `agent` inside the container; answers the reader's JSON (`output`) |
+| `instance.work_read` | Read-only [signed read](#signed-reads) of the copy's workspace Git state beyond its baseline, as `agent`; answers the reader's JSON. Sent only where [the composed read](/reference/gateway-engine#the-workspace-read) is not reported |
 
 [`tasks.sync`](/reference/gateway-engine#taskssync) composes the git family, `file.ensure` and `account.read` for the import and cleanup that `instance.sync_base` and `instance.clear_base` held; both actions are deleted.
 
@@ -1540,7 +1539,7 @@ At startup, the executor creates the `journal.accepts` marker, marks any `seen`-
 
 An `open`-without-`done` `conn.session.issue` or `conn.pairing.issue` is never replayed: it may have made its item. Recovery records `conn.issue_outcome_unknown` for it instead ([The Conn Server primitives](#the-conn-server-primitives)).
 
-For the fenced actions (`instance.destroy`, `discard`, `instance.fetch_branch`, the fenced steps of `tasks.sync`, and the Route update's steps), an order that expires before taking the target lock never settles the step, and a result goes back only after its `done` record is durable. A terminal receipt is sent only after the executor appends its `done` record. It retains a terminal refusal, such as `instance.removal_dataset_taken`, just like a successful removal. After a lost receipt, a fresh order for the same step returns that stored result without repeating the deletion, as long as the order expires within the [journal's replay window](/reference/gateway-engine#instancedestroy).
+The fenced actions are every write of [`instance.destroy`](/reference/gateway-engine#instancedestroy)'s removal, `discard`, `instance.fetch_branch`, the fenced steps of `tasks.sync`, and the Route update's steps. For each, an order that expires before taking the target lock never settles the step. Its result goes back only after its `done` record is durable. A terminal receipt is sent only after the executor appends its `done` record. It retains a terminal refusal, such as `incus.volume_in_use`, just like a success. After a lost receipt, a fresh order for the same step returns that stored result without repeating the change, as long as the order expires within the [journal's replay window](/reference/gateway-engine#instancedestroy).
 
 ### Repeated receipts of a copy sync
 
@@ -1611,7 +1610,7 @@ Signed `sleep` saves every non-`max` `memory.swap.max` limit in the container cg
 
 ### The legacy helper's discard
 
-With `"legacy": true` (feature `discard.legacy`), `discard` first runs main's fixed call of the legacy Python helper, as `instance.destroy` does: `timeout 60 systemd-run --unit=orbit-instance-power-<id> --wait --pipe --collect --quiet /usr/local/libexec/orbit-instance-power discard --instance <id>`. The helper's own unit serializes the call with a helper still at work. While that unit is loaded, the call starts again every 250 ms, 40 starts at most.
+With `"legacy": true` (feature `discard.legacy`), `discard` first runs the fixed call of the legacy Python helper that the deleted `instance.destroy` action ran: `timeout 60 systemd-run --unit=orbit-instance-power-<id> --wait --pipe --collect --quiet /usr/local/libexec/orbit-instance-power discard --instance <id>`. The helper's own unit serializes the call with a helper still at work. While that unit is loaded, the call starts again every 250 ms, 40 starts at most.
 
 The helper must answer `{"outcome": "discarded"}`. Any other answer or failure refuses `instance.power_discard_failed` before this engine's state changes, and the executor logs the redacted error. The id is the order's target, a checked number. The order supplies nothing else, so the call stays inside the power family's [named exception](#primitives-that-span-more-than-one-file-or-call). An order without `legacy`, or with `false`, runs no helper, as before the feature; any other value refuses `instance.power_discard_failed`. `discard` keeps the folder `/var/lib/orbit/executor/power/<id>` itself; a removal flow removes it with `file.ensure`.
 
