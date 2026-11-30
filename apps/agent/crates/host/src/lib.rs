@@ -33,6 +33,7 @@ mod account;
 mod account_ensure;
 mod acl;
 mod at;
+mod guest;
 mod conn;
 mod config;
 mod dotenv;
@@ -44,6 +45,7 @@ mod line;
 mod lock;
 mod probe;
 mod read;
+mod statfs;
 mod trust;
 mod unit;
 mod unit_once;
@@ -60,6 +62,8 @@ mod account_tests;
 #[cfg(test)]
 mod at_tests;
 #[cfg(test)]
+mod guest_tests;
+#[cfg(test)]
 mod probe_tests;
 #[cfg(test)]
 mod probe_curl_tests;
@@ -69,6 +73,10 @@ mod unit_tests;
 mod unit_parity_tests;
 #[cfg(test)]
 mod unit_at_tests;
+#[cfg(test)]
+mod unit_ensure_at_tests;
+#[cfg(test)]
+mod row2_tests;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -320,6 +328,39 @@ pub trait System {
         rustix::system::sethostname(name.as_bytes()).map_err(|error| error.to_string())
     }
 
+    /// The host name in the UTS namespace of process `pid`, set to `name` first when it is given: a thread of its own joins
+    /// that namespace (`setns` on `/proc/<pid>/ns/uts`), reads it with `uname` and ends, so no other thread leaves the
+    /// executor's own namespace.
+    ///
+    /// # Errors
+    ///
+    /// The system error of the open, the `setns`, the `sethostname`, or a name that is not UTF-8.
+    fn uts_hostname(&self, pid: u32, name: Option<&str>) -> Result<String, String> {
+        let path = self.path(&format!("/proc/{pid}/ns/uts"));
+        let name = name.map(str::to_owned);
+        std::thread::spawn(move || -> Result<String, String> {
+            let namespace = std::fs::File::open(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            rustix::thread::move_into_link_name_space(std::os::fd::AsFd::as_fd(&namespace), Some(rustix::thread::LinkNameSpaceType::HostNameAndNISDomainName))
+                .map_err(|error| format!("setns: {error}"))?;
+            if let Some(name) = name {
+                rustix::system::sethostname(name.as_bytes()).map_err(|error| error.to_string())?;
+            }
+            rustix::system::uname().nodename().to_str().map(str::to_owned).map_err(|error| error.to_string())
+        })
+        .join()
+        .map_err(|_| "the namespace thread panicked".to_owned())?
+    }
+
+    /// The inner Incus behind `socket`, resolved under the Node folder `socket_root`: the root is opened once, without following
+    /// its final component, and kept for every request.
+    ///
+    /// # Errors
+    ///
+    /// Why the root or the paths are refused.
+    fn inner_incus(&self, socket_root: &str, socket: &str) -> Result<Box<dyn InnerIncus>, String> {
+        orbit_executor_incus::Inner::open(socket_root, socket).map(|inner| -> Box<dyn InnerIncus> { Box::new(inner) }).map_err(|failure| failure.detail)
+    }
+
     /// The ids of `root`, which every Linux host fixes at 0:0, so no name lookup runs.
     fn root_ids(&self) -> (u32, u32) {
         (0, 0)
@@ -487,6 +528,43 @@ pub(crate) fn mode(value: &str) -> Option<u32> {
     (value.len() <= 4 && !value.is_empty()).then(|| u32::from_str_radix(value, 8).ok()).flatten().filter(|bits| *bits <= 0o7777)
 }
 
+/// One inner Incus, reached at a socket under a Node folder ([`System::inner_incus`]).
+pub trait InnerIncus {
+    /// The instance's status, such as `Running`, within `limit`; `None` when that Incus has no such instance.
+    ///
+    /// # Errors
+    ///
+    /// Why the request failed or came too late.
+    fn status(&self, project: &str, name: &str, limit: Duration) -> Result<Option<String>, String>;
+
+    /// Runs `argv` inside the instance through the exec API within `limit`, and answers its standard output.
+    ///
+    /// # Errors
+    ///
+    /// The command's standard error when it exits other than 0, or why the request failed or came too late.
+    fn exec(&self, project: &str, name: &str, limit: Duration, argv: &[String]) -> Result<String, String>;
+}
+
+impl InnerIncus for orbit_executor_incus::Inner {
+    fn status(&self, project: &str, name: &str, limit: Duration) -> Result<Option<String>, String> {
+        orbit_executor_incus::Inner::status(self, project, name, Instant::now() + limit).map_err(|failure| failure.detail)
+    }
+
+    fn exec(&self, project: &str, name: &str, limit: Duration, argv: &[String]) -> Result<String, String> {
+        let executed = orbit_executor_incus::Inner::exec(self, project, name, argv, Instant::now() + limit).map_err(|failure| failure.detail)?;
+        if executed.code == 0 {
+            Ok(String::from_utf8_lossy(&executed.stdout).into_owned())
+        } else {
+            Err(format!("exit {}: {}", executed.code, String::from_utf8_lossy(&executed.stderr).trim()))
+        }
+    }
+}
+
+/// [`absolute`], with each component at most 255 bytes and at most 4096 bytes in all, as a Linux file system admits.
+pub(crate) fn bounded(value: &str) -> bool {
+    orbit_executor_incus::plain_path(value) && absolute(value)
+}
+
 /// An absolute path in its one spelling: below `/`, with no empty, `.` or `..` part, no trailing `/`, no line break and no
 /// NUL. Two such paths name the same place only when they are equal, apart from links, so the root and its aliases fail.
 pub(crate) fn absolute(value: &str) -> bool {
@@ -556,5 +634,21 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "systemd.unit.restart", &["systemd.unit.restart_at"]),
         // `systemd.unit.restart` takes `reset_failed: true`: a unit the first read finds `failed` is reset before its restart.
         (5, "systemd.unit.restart", &["systemd.unit.restart_reset_failed"]),
+        // `systemd.unit.signal` takes `at`: the unit inside one running Incus instance, signalled as root through `incus exec`.
+        (5, "systemd.unit.signal", &["systemd.unit.signal_at"]),
+        // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
+        // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
+        // `file.read` takes `filesystem: true`: the type of the file system that holds the path (`fstatfs`), also inside one
+        // running Incus instance under its init's root.
+        (5, "file.read", &["file.read_filesystem"]),
+        // `file.read` takes `seal_to` with `content`: the range comes back sealed to that X25519 key, never in clear.
+        (5, "file.read", &["file.read_sealed"]),
+        // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in
+        // its init's UTS namespace.
+        (5, "hostname.ensure", &["hostname.ensure_at"]),
+        // `systemd.unit.restart` takes `at: {instance, socket_root, socket}`: the unit inside an instance of an inner Incus,
+        // restarted through that Incus's exec API.
+        (5, "systemd.unit.restart", &["systemd.unit.restart_at_nested"]),
     ]
 }

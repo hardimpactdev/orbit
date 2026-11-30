@@ -8,8 +8,9 @@ description = "Host-resource primitives of the Orbit executor: files, dotenv and
 [dependencies]
 base64 = "0.22"
 orbit-executor-core = { path = "../executor-core" }
+orbit-executor-incus = { path = "../incus" }
 regex = "1"
-rustix = { version = "1", features = ["fs", "system"] }
+rustix = { version = "1", features = ["fs", "system", "thread"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -20,7 +21,7 @@ crypto_box = { version = "0.9", default-features = false, features = ["seal", "s
 # Signs a Gateway-shaped order for the json.ensure wire test.
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
 # Raises the open-file limit for the large-tree test.
-rustix = { version = "1", features = ["fs", "process", "system"] }
+rustix = { version = "1", features = ["fs", "process", "system", "thread"] }
 tempfile = "3"
 
 [lints]

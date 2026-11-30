@@ -1,6 +1,7 @@
 //! `at`: one Incus instance on the Node that `file.ensure`, `file.read` and `account.read` act inside instead of the Node.
 //! They reach it through `incus file` alone, never `incus exec`, so nothing in the instance runs: the Incus daemon reads and
-//! writes the path itself, with the numeric owner and mode the order names.
+//! writes the path itself, with the numeric owner and mode the order names. `file.read` `filesystem` and `seal_to`, and
+//! `hostname.ensure` act instead through the verified root of a local container ([`crate::guest`]).
 //!
 //! `systemd.unit.read` and `systemd.unit.restart` with `at` run their fixed `systemctl` calls inside the instance instead,
 //! as root through `incus exec`, after `incus query` has read the instance as running ([`At::exec`], [`At::state`]).
@@ -39,6 +40,61 @@ pub(crate) struct At {
 struct Instance {
     project: String,
     name: String,
+}
+
+/// `{"instance": {"project": "…", "name": "…"}, "socket_root": "…", "socket": "…"}`: one instance of an inner Incus, reached
+/// through that Incus's exec API at `socket`, resolved under the Node folder `socket_root` (`openat2(RESOLVE_IN_ROOT)`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Nested {
+    instance: Instance,
+    socket_root: String,
+    socket: String,
+}
+
+impl Nested {
+    /// Whether the names are names Incus admits and both paths are plain: absolute, no empty, `.` or `..` component, and
+    /// within the file system's bounds.
+    pub(crate) fn valid(&self) -> bool {
+        At { instance: self.instance.clone() }.valid() && crate::bounded(&self.socket_root) && crate::bounded(&self.socket)
+    }
+
+    /// The inner Incus, its root opened once without following its final component.
+    pub(crate) fn open<'s>(&self, system: &'s impl System) -> Result<Box<dyn crate::InnerIncus + 's>, String> {
+        system.inner_incus(&self.socket_root, &self.socket)
+    }
+
+    /// `/usr/bin/env -i /usr/bin/timeout <limit> <argv…>`: the command the exec API runs, as [`At::exec`] runs it.
+    pub(crate) fn command(limit: std::time::Duration, argv: &[String]) -> Vec<String> {
+        [ENV.to_owned(), "-i".to_owned(), TIMEOUT.to_owned(), seconds(limit)].into_iter().chain(argv.iter().cloned()).collect()
+    }
+
+    /// The instance's status through the inner Incus, such as `Running`, within `limit`.
+    pub(crate) fn status(&self, inner: &dyn crate::InnerIncus, limit: std::time::Duration) -> Result<String, String> {
+        inner.status(&self.instance.project, &self.instance.name, limit)?.ok_or_else(|| format!("{} is not there", self.instance.name))
+    }
+
+    /// Runs the command inside the instance within `limit`: its standard output, or its standard error when it fails.
+    pub(crate) fn run(&self, inner: &dyn crate::InnerIncus, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        inner.exec(&self.instance.project, &self.instance.name, limit, &Self::command(limit, argv))
+    }
+}
+
+/// The order without its `at`, and the nested `at` it named: an `at` that holds `socket_root` names an instance of an inner
+/// Incus, else `None` and the order is unchanged.
+pub(crate) fn take_nested(input: &Value) -> Result<(Value, Option<Nested>), Failure> {
+    let Some(fields) = input.as_object().filter(|fields| fields.get("at").and_then(|at| at.get("socket_root")).is_some()) else {
+        return Ok((input.clone(), None));
+    };
+    if !objects(input, &[&["at"], &["at", "instance"]]) {
+        return Err(invalid("at is an object"));
+    }
+    let mut fields = fields.clone();
+    let nested: Nested = crate::parse(&fields.remove("at").unwrap_or_default())?;
+    if !nested.valid() {
+        return Err(invalid("at"));
+    }
+    Ok((Value::Object(fields), Some(nested)))
 }
 
 /// A numeric owner and mode inside the instance, as `incus file` sets them: names there are the instance's own, which
@@ -137,6 +193,33 @@ impl At {
             text
         });
         [INCUS.to_owned(), "query".to_owned(), format!("/1.0/instances/{}/state?project={project}", self.instance.name)].to_vec()
+    }
+
+    /// `incus query /1.0/instances/<instance>?project=<project>`: the instance itself, with its `type`.
+    pub(crate) fn info(&self) -> Vec<String> {
+        let mut argv = self.state();
+        argv[2] = argv[2].replacen("/state?", "?", 1);
+        argv
+    }
+
+    /// `incus query /1.0`: this host's own Incus server, with its name and whether it is clustered.
+    pub(crate) fn server() -> Vec<String> {
+        [INCUS, "query", "/1.0"].iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    /// The instance's name.
+    pub(crate) fn name(&self) -> &str {
+        &self.instance.name
+    }
+
+    /// The cgroup Incus runs the container's payload in: `lxc.payload.<name>`, or `lxc.payload.<project>_<name>` outside the
+    /// `default` project.
+    pub(crate) fn payload(&self) -> String {
+        if self.instance.project == "default" {
+            format!("lxc.payload.{}", self.instance.name)
+        } else {
+            format!("lxc.payload.{}_{}", self.instance.project, self.instance.name)
+        }
     }
 
     /// Whether the state `incus query` answered is a running instance; else why not.
