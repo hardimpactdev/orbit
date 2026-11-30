@@ -33,6 +33,40 @@ final readonly class AiRouterSnapshotStore
     }
 
     /**
+     * The snapshot the collector published, only when it is whole: a JSON object with its collection time and lists of accounts,
+     * pools and models. Unlike self::snapshot it synthesizes nothing from raw accounts and reads no malformed part as empty, so a
+     * removal it implies is the router's own (docs/decisions/0274-provision-routed-agent-clients-on-agent-nodes.md#r7-trigger).
+     */
+    public function authoritative(): ?AiRouterSnapshot
+    {
+        $encoded = $this->cache->get(AiRouterKeys::Snapshot);
+        // The wire shape first, read as JSON objects, so `{}` is no empty list; then every row with the fields its hydration keeps,
+        // so no row is dropped on the way and a removal is never one the data did not say.
+        $wire = is_string($encoded) ? json_decode($encoded, false) : null;
+        if (! $wire instanceof \stdClass || ! is_string($wire->collected_at ?? null)) {
+            return null;
+        }
+        $required = ['accounts' => ['id', 'provider', 'label'], 'providers' => ['provider'], 'models' => ['id', 'provider']];
+        foreach ($required as $part => $fields) {
+            $rows = $wire->{$part} ?? null;
+            if (! is_array($rows) || array_filter($rows, static fn (mixed $row): bool => ! $row instanceof \stdClass
+                || array_filter($fields, static fn (string $field): bool => ! is_string($row->{$field} ?? null) || $row->{$field} === '') !== []) !== []) {
+                return null;
+            }
+        }
+        $decoded = json_decode((string) $encoded, true);
+        $snapshot = is_array($decoded) ? $this->hydrateSnapshot($decoded) : null;
+        // The pools it publishes and the pools its accounts make must agree: a published pool its accounts do not hold, or the
+        // reverse, contradicts the removal it would imply.
+        $published = array_values(array_unique(array_map(static fn (\stdClass $row): string => (string) $row->provider, $wire->providers)));
+        $compiled = array_values(array_unique(array_map(static fn (AiRouterProviderPool $pool): string => $pool->provider, $snapshot->providers ?? [])));
+        sort($published);
+        sort($compiled);
+
+        return $published === $compiled ? $snapshot : null;
+    }
+
+    /**
      * @return list<AiRouterAccount>
      */
     public function accounts(): array
@@ -164,7 +198,7 @@ final readonly class AiRouterSnapshotStore
             $row['id'],
             $row['provider'],
             $row['label'],
-            $row['disabled'] === true,
+            ($row['disabled'] ?? false) === true,
             is_string($row['status'] ?? null) ? $row['status'] : null,
             $windows,
             is_string($row['error'] ?? null) ? $row['error'] : null,

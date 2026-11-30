@@ -108,12 +108,21 @@ Tools run on active SSH-managed Nodes with a WireGuard IP and pinned SSH host fi
 | `brew` | Linux, macOS | Homebrew Core bottle | `/home/linuxbrew/.linuxbrew` (Linux) or existing prefix (macOS) | Linux: pinned revision on first use; macOS: verified in place |
 | `brew-cask` | Linux (with Homebrew), macOS | Official Homebrew cask | Homebrew prefix (shares `brew` lock) | Linux: once agent reports Homebrew; macOS: verified in place |
 | `conn-server` | Linux x64, macOS arm64 | `conn-server` | Configured host service, not a container shared folder | After the Node has a trusted Conn Server topology record |
+| `release` | Linux x64 | A pin of the recipe's agent folder with one binary, such as `antigravity`, `claude-code` or `codex`, checked by its SHA-256 or SHA-512 | `/opt/orbit-clients/<package>` and the link `/opt/orbit-clients/bin/<bin>` | Always: it needs no manager setup |
 
 Unsupported platform/manager pairs return `tool.manager_unsupported` (422); absent or conflicting scopes return `tool.manager_unavailable` (409). `orbit tool:manager:list --node=<id>` reports each supported manager as `uninstalled`, `provisioning`, `active`, or `failed`. Managers stay installed after their last Tool is removed.
 
 Linux Tool Manager setup installs only the missing OS prerequisites of its manager, such as Homebrew's `build-essential procps curl file git ca-certificates`, with `apt-get install --no-upgrade`. A prerequisite installed at any version counts as present. Installed prerequisites are never upgraded, and held packages never move. apt may still upgrade an unheld dependency that a missing prerequisite needs.
 
 Linux `apt` installs and updates wait up to 300 seconds for busy dpkg locks (`-o DPkg::Lock::Timeout=300`); `apt-get update` and `dpkg --remove` fail immediately if locked. Linux `vp` launchers in `/usr/local/bin` export `VP_HOME` for the resolved store.
+
+### Release Tools
+
+A `release` Tool installs a CLI from a checksummed tarball of the recipe's agent folder, such as `agy`, `claude` or `codex` ([ADR 0274](/decisions/0274-provision-routed-agent-clients-on-agent-nodes#release-tool-manager)). Its package is a pin of the recipe's agent folder with one binary, other than `conn-server`, and its version is that pin's version alone (`tool.release_pin_unavailable`, 409). An install, update or removal runs as `tool.release`, its own Ansible phase `operation-tool-release`, under the Node's `release` lock.
+
+The phase downloads the pinned tarball and checks the pin's SHA-256 or SHA-512 before it unpacks anything (`tool.release_checksum_mismatch`). It unpacks into a new version folder under `/opt/orbit-clients/<package>`, checks the binary (`tool.release_layout_mismatch`), and moves a new link onto `/opt/orbit-clients/bin/<bin>` with one rename. A link that already points at the pinned version is `unchanged`.
+
+Any failure removes the new folder and keeps the old link. A removal drops the link and the version folders. `tool:converge` hands a release Tool that failed its install or update, or links another version than it desires, to the same phase. Package discovery and inventory scans leave release Tools out: only their phase reads the linked version.
 
 ### Host Conn Server membership
 

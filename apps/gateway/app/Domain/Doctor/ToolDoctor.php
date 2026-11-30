@@ -39,7 +39,7 @@ final readonly class ToolDoctor
                 } catch (ResourceOperationException $error) {
                     throw new UnexpectedValueException(previous: $error);
                 }
-                if ($name === ToolManagerName::ConnServer) {
+                if ($name === ToolManagerName::ConnServer || $name === ToolManagerName::Release) {
                     $version = $tool->installed_version ?? throw new UnexpectedValueException;
                 } else {
                     if (! array_key_exists($name->value, $facts)) {

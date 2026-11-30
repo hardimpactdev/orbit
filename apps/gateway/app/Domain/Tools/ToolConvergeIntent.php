@@ -59,7 +59,8 @@ final readonly class ToolConvergeIntent
                 continue;
             }
             $manager = $this->managers->find($tool->manager->name);
-            if ($manager === null || $manager->name() === ToolManagerName::ConnServer) {
+            // A release Tool converges through its own phase, which the client converge admits (ReleaseToolManager).
+            if ($manager === null || $manager->name() === ToolManagerName::ConnServer || $manager->name() === ToolManagerName::Release) {
                 continue;
             }
             $protected = $protectedPackages[$manager->name()->value] ??= $this->protection->forNode($node, $manager->name());

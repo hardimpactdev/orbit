@@ -581,6 +581,10 @@
    "Read the .env check": "read-only",
    "Read the copy check": "read-only"
   },
+  "operation-tool-release": {
+   "result": "read-only",
+   "cleanup": "idempotent"
+  },
   "operation-tool-manager-setup": {
    "Check Composer manifest": "idempotent",
    "Check pinned APT packages": "idempotent",

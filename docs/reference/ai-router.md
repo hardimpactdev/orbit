@@ -3,6 +3,8 @@ title: "AI router"
 description: "The optional Orbit extension that collects CLIProxyAPI quota and model lists into shared Valkey, publishes collector.ai-router.orbit, and guards model access from containers."
 covers:
   - apps/gateway/extensions/ai-router/**
+  - apps/gateway/app/{Domain/RoutedClients/**,Models/RoutedClientInstance.php}
+  - apps/gateway/database/migrations/2027_03_29_000000_create_routed_client_instances_table.php
   - swamp/ansible/ai-router-model-forwarder.yml
   - apps/web/src/extensions/ai-router/**
 ---
@@ -34,7 +36,7 @@ orbit extension:enable ai-router
 orbit ai-router:setup --node=<collector-node> --cache-connection=ai-router-cache --cliproxy-url=http://127.0.0.1:8317 --cliproxy-management-key-file=./management.key
 ```
 
-Setup deploys `/usr/local/bin/orbit-agent service ai-router-collector` as systemd Process `ai-router-collector` listening on `127.0.0.1:8787`, stores the management key and generated read/control tokens as Gateway secrets, publishes the Orbit CA leaf and Caddy site for reserved hostname `collector.ai-router.orbit` (`route.domain_conflict` on manual Route creation), and publishes its private DNS record. Re-running setup on the same Node updates the Process in place while keeping its ID and tokens.
+Setup deploys `/usr/local/bin/orbit-agent service ai-router-collector` as systemd Process `ai-router-collector` listening on `127.0.0.1:8787`, stores the management key and generated read/control tokens as Gateway secrets, publishes the Orbit CA leaf and Caddy site for reserved hostname `collector.ai-router.orbit` (`route.domain_conflict` on manual Route creation), and publishes its private DNS record. Re-running setup on the same Node updates the Process in place while keeping its ID and tokens. Setup also takes `cliproxy_client_key`, an entry of CLIProxyAPI's `api-keys`: the direct-client key that agent Nodes' [routed clients](#routed-agent-clients) carry. It is kept as a Gateway secret, kept by a setup without it, and removed with the router.
 
 While setup is active, `process:destroy` refuses (`process.required_by_ai_router`) and `database:destroy` refuses (`database_connection.required_by_ai_router`, HTTP 409) even when the extension switch is off.
 
@@ -104,6 +106,47 @@ Apply or remove the guard with `orbit ai-router:task-guard [--remove]` (`POST /a
 ### The guard follows its config
 
 Each guard or forwarder run records a config digest (Caddyfile, UFW rules, state, and playbooks; no secrets). After a Gateway release's fleet phase settles, its `ai_router_guard` [follow-up phase](/reference/gateway-recovery#follow-up-phases) compares the rendered digest and automatically re-applies the guard if it changed (reporting `current`, `pending`, `absent`, `disabled`, or `failed` with `release_follow_up_failed` on error).
+
+## Routed agent clients
+
+`AiRouterClientMap` is the one mapping from a router provider to the Conn client that uses it ([ADR 0274](/decisions/0274-provision-routed-agent-clients-on-agent-nodes)). Core reads it through `App\Domain\RoutedClients\RoutedAgentClients`.
+
+| CLI | Conn driver and instance ID | Tool | Base URL | Key |
+| --- | --- | --- | --- | --- |
+| `claude` | `claudeAgent` | `release` package `claude-code` | `ANTHROPIC_BASE_URL`, the origin | `ANTHROPIC_AUTH_TOKEN` |
+| `codex` | `codex` | `release` package `codex` | launch arguments `model_provider="orbit"` and `model_providers.orbit`, `base_url` the origin with `/v1` | `ORBIT_MODEL_KEY` through `env_key` |
+| `antigravity` | `antigravity` | `release` package `antigravity`, binary `agy` | `GOOGLE_GEMINI_BASE_URL`, the origin without `/v1` | `config.apiKey` with `authMethod: gemini-api-key` |
+| `grok` | `grok` | `release` package `grok` | `GROK_MODELS_BASE_URL`, the origin with `/v1` | `XAI_API_KEY` |
+
+A container's settings get a task copy's per-effort Claude and Codex instances and, on the Conn Server, the Antigravity instance, as before. Every key in an Orbit-owned instance is the router's direct-client key from setup, never the guard's anchor or the containers' task key; the writer puts it in place of `#orbit-model-key`, as a sensitive value. Without one, the Node reports `router_client_key_missing` and nothing is written.
+
+The `agent` role's `clients` input selects the CLIs: the role-add request's `clients`, kept as the Node setting `agent.clients`, and updated by the same request with `converge_existing`. Without it, every routed CLI with a mapping entry is selected. On a Linux agent Node that runs a registered host Conn Server, the converge installs the selected CLIs through their Tools and applies one Orbit-owned instance for each one the router serves. It skips the others with a reason:
+
+- `not_routed`: the router does not serve the CLI now.
+- `cli_not_pinned`: the machine-software recipe does not pin the CLI.
+- `grok_binary_compressed`: grok, whose release ships its binary only brotli-compressed ([ADR 0274](/decisions/0274-provision-routed-agent-clients-on-agent-nodes#r4-cli-installs)).
+
+Every CLI is a `release` Tool of its agent-folder pin, linked at `/opt/orbit-clients/bin/<bin>`, which the Conn service can run.
+
+kimi has no mapping entry and is skipped.
+
+`ai-router:client-converge --changed` runs each minute while the extension is enabled. When the snapshot's routed providers or their models change, a Node's `clients` or host registrations change, or the last full pass is a day old, it converges every active Linux agent Node and prints one outcome per Node:
+
+| Outcome | Meaning |
+| --- | --- |
+| `applied` | Conn took the planned provider-instance mutations. |
+| `unchanged` | Conn already held the profile; nothing was sent. |
+| `conn_update_required` | The Node's Conn Server has no provider-instance route ([Conn route contract](/decisions/0274-provision-routed-agent-clients-on-agent-nodes#conn-route-contract)); nothing changed. |
+| `conn_not_registered` | The Node has no registered host Conn Server; nothing changed. |
+| `conn_unreadable` | The route answered with something other than an object of instances; nothing changed. |
+| `clis_installing` | The pass started, or waits for, the Tool installs of the named CLIs. |
+| `router_client_key_missing` | Setup holds no direct-client key; nothing changed. |
+| `instance_conflict` | A user's instances hold the profile ID and `<id>_orbit`, or an owned instance holds a secret of its own; nothing changed. |
+| `cli_policy_conflict` | In file mode the Tool catalog names no version, or another one, for the named CLIs. |
+
+Without an authoritative snapshot every Node fails with `ai_router.snapshot_missing` and nothing changes. A Node that fails or waits leaves the pass unrecorded, so the next minute tries again.
+
+The converge enables each selected, routed instance. It disables only an owned instance whose CLI the role stopped selecting or the router stopped routing. It never adopts an instance it has no ownership record of, whatever that instance routes to: such an instance at a profile ID stays as it is, and the managed one goes beside it as `<id>_orbit`. Writes to an owned instance keep the settings a user added to it.
 
 ## Container model forwarder
 

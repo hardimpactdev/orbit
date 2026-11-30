@@ -17,6 +17,7 @@ use App\Domain\Nodes\NodeRemovalHook;
 use App\Domain\Operations\DirectOperationContribution;
 use App\Domain\Operations\OperationRecordCoordinator;
 use App\Domain\Operations\OperationSecretSource;
+use App\Domain\RoutedClients\RoutedClientApply;
 use App\Infrastructure\Gateway\GatewayQueueRedis;
 use App\Providers\ExtensionServiceProvider;
 use Illuminate\Console\Scheduling\Schedule;
@@ -46,6 +47,7 @@ use Orbit\Extensions\Conn\Domain\Push\ApnsClient;
 use Orbit\Extensions\Conn\Domain\Push\ApnsJwtProvider;
 use Orbit\Extensions\Conn\Domain\T3ServerClient;
 use Orbit\Extensions\Conn\Infrastructure\ConnActivityInputRedaction;
+use Orbit\Extensions\Conn\Infrastructure\ConnRoutedClientApply;
 use Orbit\Extensions\Conn\Infrastructure\HttpApnsClient;
 use Orbit\Extensions\Conn\Infrastructure\HttpConnServerLifetimes;
 use Orbit\Extensions\Conn\Infrastructure\HttpT3ServerClient;
@@ -59,6 +61,7 @@ final class ConnServiceProvider extends ExtensionServiceProvider
         T3ServerClient::class => HttpT3ServerClient::class,
         ConnServerLifetimes::class => HttpConnServerLifetimes::class,
         ConnManagedNoticePublisher::class => ReverbConnManagedNoticePublisher::class,
+        RoutedClientApply::class => ConnRoutedClientApply::class,
     ];
 
     /** @var array<class-string, class-string> */

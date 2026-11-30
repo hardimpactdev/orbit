@@ -73,6 +73,7 @@ Core calls extensions exclusively through these typed interfaces:
 | `App\Domain\Projects\ProjectAgentInstructionSource` | Container clone create, `project:show` | Supply Project agent instructions (`documents` returns none when off). |
 | `App\Domain\GatewayReleases\GatewayReleaseCleanup` | `gateway:release:cleanup` | Reconcile and resume extension cleanup after release switch. |
 | `App\Domain\GatewayReleases\GatewayReleaseFollowUp` | Post-fleet release pass | Advance release follow-up phases (`ai-router` guard). |
+| `App\Domain\RoutedClients\RoutedAgentClients` (binding) | Container create, agent-role converge | Map each router provider to its Conn client and build an agent Node's client profile (`ai-router`; answers while off, as container settings need it). |
 | `App\Domain\Activity\ActivityInputRedaction` | Activity recorder | Redact or skip request body parsing before authorization (`conn`, `documents`). |
 | `App\Infrastructure\Firewall\ContributedNodeFirewallRules` | Desired firewall catalog | Declare UFW rules managed by an extension (`ai-router`). |
 | `App\Infrastructure\Caddy\Build\ContributedCaddySiteSource` | [Node Caddy build](/reference/caddy-configuration#node-caddy-build) | Render extension Caddy sites and Orbit CA certificate slugs (`ai-router`). |

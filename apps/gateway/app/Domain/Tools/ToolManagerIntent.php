@@ -18,7 +18,8 @@ final readonly class ToolManagerIntent
     public function nativeInput(Node $node, ToolManagerName $manager): ?array
     {
         // A cask uses the Homebrew prefix the Node already has; its install never provisions Homebrew.
-        if ($node->platform !== 'linux' || $manager === ToolManagerName::Apt || $manager === ToolManagerName::BrewCask) {
+        // A release Tool needs no manager: its own phase unpacks the checked tarball (ReleaseToolManager).
+        if ($node->platform !== 'linux' || in_array($manager, [ToolManagerName::Apt, ToolManagerName::BrewCask, ToolManagerName::Release], true)) {
             return null;
         }
         $recipe = new RecipeLoader()->source();
