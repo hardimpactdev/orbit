@@ -172,16 +172,38 @@ final class EngineBus implements MachineBus, NodeReadBus
         return is_array($line) ? ValidatedData::object($line) : [];
     }
 
-    public function actions(int $node, float $deadline): array
+    public function readAll(int $node, array $orders, float $deadline): array
+    {
+        $host = GatewayBus::address() ?? throw new RuntimeException('engine.read_failed');
+        try {
+            $bodies = DeadlineRequest::sendAll($host, GatewayBus::port(), GatewayBus::gatewaySeed(), "orbit.node.{$node}.reads",
+                array_map(static fn (SignedExecutorOrder $order): string => $order->wire, $orders), $deadline);
+        } catch (NotSent $exception) {
+            throw new RuntimeException('engine.read_failed', previous: $exception);
+        }
+
+        return array_map(static function (?string $body): ?array {
+            if ($body === null) {
+                return null;
+            }
+            $line = json_decode($body, true);
+
+            return is_array($line) ? ValidatedData::object($line) : [];
+        }, $bodies);
+    }
+
+    public function capabilities(int $node, float $deadline): array
     {
         try {
             $body = $this->deadlineRequest("\$JS.API.DIRECT.GET.KV_NODES.\$KV.NODES.n{$node}", '', $deadline);
         } catch (Throwable) {
-            return [];
+            return ['actions' => [], 'features' => []];
         }
         $report = json_decode($body ?? '', true);
+        $listed = static fn (string $key): array => is_array($report) && is_array($report[$key] ?? null)
+            ? array_values(array_filter($report[$key], is_string(...))) : [];
 
-        return is_array($report) && is_array($report['actions'] ?? null) ? array_values(array_filter($report['actions'], is_string(...))) : [];
+        return ['actions' => $listed('actions'), 'features' => $listed('features')];
     }
 
     public function features(int $node, float $deadline): ?array

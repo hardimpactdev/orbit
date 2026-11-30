@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 import traceback
+from pathlib import Path
 
 from clone_lifecycle import (
     EXECUTOR,
@@ -21,13 +22,17 @@ from clone_lifecycle import (
     CloneLane,
     ProofFailure,
     ProofInfrastructure,
+    removal_skips,
     require,
     wait_for,
 )
 
 VPN_NODE = 1
 # Node actions that change nothing and keep no journal entry.
-READS = ('file.read', 'http.probe', 'account.read')
+READS = ('file.read', 'http.probe', 'account.read', 'incus.instance.read', 'incus.volume.list', 'ufw.rule.list')
+# Every action that predates the catalogue rule, as the repository lists it, and the ones deleted since: none may run in a removal.
+PREDATING = frozenset(line.strip() for line in (Path(__file__).resolve().parents[2] / 'docs/reference/executor-actions-predating.txt').read_text().splitlines()
+                      if line.strip() and not line.startswith('#'))
 GRACE_MS = 31_000
 RECORDS = '/etc/dnsmasq.d/orbit-records.conf'
 CATALOG = '/var/lib/orbit/private-dns/catalog.json'
@@ -128,7 +133,7 @@ def traced(method):
 
 
 # Predating Node actions no engine Route flow may send (bin/check-executor-actions).
-FORBIDDEN_ACTIONS = ('dns.publish_records', 'route.publish_site', 'route.withdraw_site')
+FORBIDDEN_ACTIONS = ('dns.publish_records', 'instance.destroy', 'route.publish_site', 'route.withdraw_site')
 
 
 def site_hosts(content):
@@ -351,8 +356,12 @@ class RouteLane(CloneLane):
             mine = [entry for entry in journal if entry['operation'] == f'{operation}:{step["name"]}']
             require(sum(entry['record'] == 'open' for entry in mine) == 1 and [entry['outcome']['status'] for entry in mine if entry['record'] == 'done'] in (['applied'], ['done']),
                     f'step {step["name"]} of {operation} did not execute once in the Node journal: {mine}')
+        predating = sorted({entry['action'] for entry in journal} & (PREDATING | set(FORBIDDEN_ACTIONS)))
+        require(not predating, f'{operation} journaled a predating action: {predating}')
         skipped = [step['name'] for step in summary['steps'] if step['target'] != 'gateway' and step['first_sent_ms'] is None and not step['on_failure']]
-        require(all(name.startswith(('dnsunlink-', 'caddyunlink-', 'pools-')) for name in skipped), f'{operation} skipped Node steps other than a link removal or an unneeded pool write: {skipped}')
+        planned = removal_skips(summary['steps'])
+        require(all(name.startswith(('dnsunlink-', 'caddyunlink-', 'pools-')) or name in planned for name in skipped),
+                f'{operation} skipped Node steps that neither a link removal, an unneeded pool write nor the removal plan explains: {skipped}')
         return journal
 
     @traced
@@ -797,9 +806,9 @@ print("\\n".join(sorted(names)))'''
             steps = {step['name']: step for step in summary['steps'] if not step['on_failure']}
             require(all(step['status'] == 'done' for step in steps.values())
                     and {'dnsread-0-records', 'dnsread-0-catalog', 'dns-0', f'caddyread-{self.node_id}', f'guard-{self.node_id}', f'withdraw-{self.node_id}',
-                         f'poll-{self.node_id}', f'sibling-{self.node_id}', 'release', 'remove'} <= set(steps) and 'grace' not in steps,
+                         f'poll-{self.node_id}', f'sibling-{self.node_id}', 'release', 'read', 'delete'} <= set(steps) and 'grace' not in steps,
                     f'Destroy {operation} did not run the Route withdrawal on host primitives before the signed removal')
-            require(steps['remove']['first_sent_ms'] >= steps[f'withdraw-{self.node_id}']['done_ms'], f'Destroy {operation} removed the container before the withdrawal')
+            require(steps['read']['first_sent_ms'] >= steps[f'withdraw-{self.node_id}']['done_ms'], f'Destroy {operation} removed the container before the withdrawal')
             result['journal'] = self.engine_receipts(summary, operation)
             # Every declared step, failure-only ones included, and both Nodes' journals for this Operation.
             found = forbidden_actions(summary['steps'], result['journal'])
@@ -835,7 +844,7 @@ print("\\n".join(sorted(names)))'''
             steps = {row['name']: row['status'] for row in self.steps(operation)}
             # DNS and Caddy are withdrawn; the leaf removal follows the poll, which the stopped engine never sent.
             require(state['caddy_lines'] == 0 and state['dns_record_lines'] == 0 and state['dns_answers'] == 0 and state['leaf_paths'] == 1
-                    and resources['incus'] == ['Running'] and steps.get('remove') == 'pending' and steps.get(step) != 'done'
+                    and resources['incus'] == ['Running'] and steps.get('read') == 'pending' and steps.get(step) != 'done'
                     and self.runtime(instance) is not None,
                     f'Destroy {operation} did not stand between the withdrawal and the removal: {state} {resources["incus"]} {steps}')
             capture = {'state_with_clone_present': state, 'container': resources['incus'], 'steps': steps, 'dropped': dropped,
