@@ -54,6 +54,10 @@ struct ReadInput {
     /// Stash commits whose entries `stashes` leaves out, before any bound: a list, or a blob of a JSON list.
     #[serde(default, deserialize_with = "crate::given")]
     stashes_except: Option<Except>,
+    /// The file of ignore patterns every call reads as `core.excludesFile`, an absolute path (feature
+    /// `git.worktree.excludes_file`).
+    #[serde(default, deserialize_with = "crate::given")]
+    excludes_file: Option<String>,
 }
 
 /// The paths of `untracked_except`, or the commits of `stashes_except`.
@@ -217,8 +221,15 @@ pub fn worktree_read(system: &NodeSystem, input: &Value) -> Result<Worktree, Fai
     if input.counts_only && against.is_some() {
         return Err(crate::invalid("against does not go with counts_only"));
     }
+    let excludes_file = input
+        .excludes_file
+        .as_deref()
+        .map(|file| crate::path(file, "excludes_file"))
+        .transpose()?;
     let (except, stashes_except) = options(system, &input)?;
-    let system = &system.targeted(input.at.as_ref(), input.budget_ms)?;
+    let system = &system
+        .targeted(input.at.as_ref(), input.budget_ms)?
+        .excluding(excludes_file.as_deref());
     if system.probe(CODE, &tree)?.0 == crate::Entry::Missing {
         return Ok(Worktree::Absent);
     }

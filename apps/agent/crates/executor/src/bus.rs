@@ -757,6 +757,9 @@ mod tests {
             "git.history.reachable_sets",
             "git.fetch.objects_only",
             "git.at_safe_directory",
+            "git.checkout.recreate",
+            "git.checkout.clean_excludes",
+            "git.worktree.excludes_file",
             "git.at_overridden_keys",
         ]),
         ("incus", &[

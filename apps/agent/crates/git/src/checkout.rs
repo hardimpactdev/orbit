@@ -40,6 +40,29 @@ struct CheckoutInput {
     /// The instance and user Git runs as, instead of the Node.
     #[serde(default, deserialize_with = "crate::given")]
     at: Option<crate::At>,
+    /// With `start`: the branch is made at `start` even when it exists (`switch --force-create`), carrying local changes or
+    /// refused by Git, never discarding them (feature `git.checkout.recreate`).
+    #[serde(default)]
+    recreate: bool,
+    /// With `clean`: the file of ignore patterns that every call reads as `core.excludesFile`, an absolute path (feature
+    /// `git.checkout.clean_excludes`).
+    #[serde(default, deserialize_with = "crate::given")]
+    excludes_file: Option<String>,
+}
+
+/// Checks the options of ADR 0271 row 2 against the rest of the order, before anything runs; answers `excludes_file`.
+fn row_two(input: &CheckoutInput) -> Result<Option<std::path::PathBuf>, Failure> {
+    if input.recreate && (input.start.is_none() || input.rename_from.is_some()) {
+        return Err(invalid("recreate needs start and takes no rename_from"));
+    }
+    if input.excludes_file.is_some() && !input.clean {
+        return Err(invalid("excludes_file goes only with clean"));
+    }
+    input
+        .excludes_file
+        .as_deref()
+        .map(|file| path(file, "excludes_file"))
+        .transpose()
 }
 
 /// What a checkout answers: the branch, its commit and the changes made.
@@ -83,6 +106,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         .transpose()?;
     let rename_from = input.rename_from.as_deref().map(branch).transpose()?;
     let reset = input.reset.as_deref().map(commit).transpose()?;
+    let excludes_file = row_two(&input)?;
     if (reset.is_some() || input.clean) && !input.destructive {
         return Err(Failure::new(
             "git.destructive_not_allowed",
@@ -97,7 +121,9 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
             "clean is an order of its own, after the switch or reset",
         ));
     }
-    let system = &system.targeted(input.at.as_ref(), None)?;
+    let system = &system
+        .targeted(input.at.as_ref(), None)?
+        .excluding(excludes_file.as_deref());
     require_repository(system, CODE, &tree, crate::Kind::WorkTree)?;
     if input.clean && head_branch(system, CODE, &tree)?.as_deref() != Some(wanted) {
         return Err(invalid(
@@ -106,6 +132,8 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     }
     // No step runs while another repository sits anywhere below the work tree's root.
     nested_repositories(system, &tree)?;
+    // `recreate` reads its destination and its start before anything changes.
+    let recreated = recreate_plan(system, &tree, &input, wanted, start, reset)?;
     if reset.is_some() || input.clean {
         guard_index(system, &tree)?;
     }
@@ -113,7 +141,10 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         // The reset's target is checked before the switch moves anything.
         guard_tree(system, &tree, reset)?;
     }
-    let mut changes = switch(system, &tree, wanted, start, rename_from)?;
+    let mut changes = match recreated {
+        Some(plan) => recreate(system, &tree, wanted, &plan)?,
+        None => switch(system, &tree, wanted, start, rename_from)?,
+    };
     if let Some(reset) = reset {
         if head(system, &tree)?.as_deref() != Some(reset) || dirty(system, &tree)? {
             guard_tree(system, &tree, reset)?;
@@ -231,6 +262,91 @@ fn switch(
             ],
         )?;
     }
+    Ok(1)
+}
+
+/// What `recreate` read before any change: the start as given, its commit, and whether the order is a repeat.
+struct Recreate {
+    start: String,
+    commit: String,
+    repeat: bool,
+}
+
+/// Without `recreate`, nothing. Otherwise reads `recreate`'s destination ref first, whichever branch is current: a symbolic one, dangling or not, refuses
+/// `git.ref_symbolic`. Then peels `start`, a full ref or an object id, to its commit, and refuses a `reset` to any other
+/// commit with `git.input_invalid`.
+fn recreate_plan(
+    system: &NodeSystem,
+    tree: &Path,
+    input: &CheckoutInput,
+    wanted: &str,
+    start: Option<&str>,
+    reset: Option<&str>,
+) -> Result<Option<Recreate>, Failure> {
+    let (true, Some(start)) = (input.recreate, start) else {
+        return Ok(None);
+    };
+    let destination = resolve(system, CODE, tree, &format!("refs/heads/{wanted}"))?;
+    if start.starts_with("refs/") {
+        resolve(system, CODE, tree, start)?
+            .ok_or_else(|| Failure::new(CODE, "start names no ref"))?;
+    }
+    let peeled = format!("{start}^{{commit}}");
+    let ran = system.git(
+        LOCAL_SECONDS,
+        tree,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &peeled,
+        ],
+    )?;
+    if ran.code != Some(0) {
+        return Err(Failure::new(CODE, "start names no commit"));
+    }
+    let commit = String::from_utf8_lossy(&ran.stdout).trim().to_owned();
+    if reset.is_some_and(|reset| reset != commit) {
+        return Err(invalid(
+            "recreate with a reset to another commit than start",
+        ));
+    }
+    let repeat = head_branch(system, CODE, tree)?.as_deref() == Some(wanted)
+        && destination.as_deref() == Some(commit.as_str());
+    Ok(Some(Recreate {
+        start: start.to_owned(),
+        commit,
+        repeat,
+    }))
+}
+
+/// `recreate`: puts `HEAD` on the branch made again at `start` with `switch --force-create`, as main's `checkout -B`: no
+/// `--no-track`, so a remote-tracking start sets the upstream as Git's own default does. A repeat, `HEAD` on the branch at
+/// `start`'s commit, answers 0. Local changes carry over or Git refuses; nothing discards them.
+fn recreate(
+    system: &NodeSystem,
+    tree: &Path,
+    wanted: &str,
+    plan: &Recreate,
+) -> Result<u32, Failure> {
+    if plan.repeat {
+        return Ok(0);
+    }
+    guard_tree(system, tree, &plan.commit)?;
+    system.text(
+        CODE,
+        tree,
+        &[
+            "switch",
+            "--quiet",
+            "--no-guess",
+            "--force-create",
+            wanted,
+            "--end-of-options",
+            &plan.start,
+        ],
+    )?;
     Ok(1)
 }
 
