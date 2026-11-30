@@ -409,7 +409,8 @@ jobs:
     # tree does not already hold, in any object new in the range or in the pull request text. Both references count: the copy's file,
     # which the agent can change, and the render of the Instance's stored values (docs/reference/tasks.md#task-copy). An error refuses
     # too. A refusal names a path only when the path holds no value. A nested-fleet copy's Club key is one more value. The cleanup
-    # job's "Remove local scratch" removes these files after a failure too.
+    # job's "Remove local scratch" removes these files after a failure too. A public mode word is no value when every line of both
+    # references that carries it, comment lines included, assigns it to its mode key: the list below is the one list of these words.
     labels:
       role: swamp
     queueTimeout: 30
@@ -452,8 +453,22 @@ jobs:
             { cat "$ORBIT_DIRECTORY/pull-title"; printf '\n'; cat "$ORBIT_DIRECTORY/pull-body"; printf '\n'; } >"$work/pull"
           fi
           # Each value as written and unescaped: KEY=VALUE also in a comment line, quotes and inline comments removed; other lines whole.
+          # The public mode words: a framework's environment and mode switches, each key with the public words its framework defines.
+          # Only words of 8 bytes or more matter: APP_ENV (Orbit's render writes development; Laravel local, testing, production),
+          # NODE_ENV (Node's development, production, test), LOG_LEVEL (PSR-3 levels), LOG_CHANNEL (Laravel's logging channels). A word
+          # stays a value when any other line carries it: under another key, under a key whose words lack it, or as a whole line.
           awk -v quote="'" '
-            function out(text, parts, count, i) { count = split(text, parts, /\\n/); for (i = 1; i <= count; i++) if (length(parts[i]) >= 8) print parts[i] }
+            function mode(name, list, all, count, i) { count = split(list, all, " "); for (i = 1; i <= count; i++) public[name, all[i]] = 1 }
+            BEGIN {
+              mode("APP_ENV", "local development testing staging production")
+              mode("NODE_ENV", "development production test")
+              mode("LOG_LEVEL", "debug info notice warning error critical alert emergency")
+              mode("LOG_CHANNEL", "stack single daily slack syslog errorlog stderr papertrail null emergency")
+            }
+            function out(text, parts, count, i) {
+              count = split(text, parts, /\\n/)
+              for (i = 1; i <= count; i++) if (length(parts[i]) >= 8) { seen[parts[i]] = 1; if (!((key, parts[i]) in public)) other[parts[i]] = 1 }
+            }
             function value(text, opening, i, c, raw, plain) {
               opening = substr(text, 1, 1)
               if (opening == "\"") {
@@ -472,11 +487,15 @@ jobs:
               if (opening == quote) { i = index(substr(text, 2), quote); out(i ? substr(text, 2, i - 1) : substr(text, 2)); return }
               sub(/[ \t]+#.*$/, "", text); out(text)
             }
-            { sub(/\r$/, ""); line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line) }
+            { sub(/\r$/, ""); line = $0; sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line); key = "" }
             line == "" { next }
             substr(line, 1, 1) == "#" { line = substr(line, 2); sub(/^[ \t]+/, "", line) }
-            match(line, /^(export[ \t]+)?[A-Za-z_][A-Za-z0-9_.-]*[ \t]*=[ \t]*/) { value(substr(line, RLENGTH + 1)); next }
+            match(line, /^(export[ \t]+)?[A-Za-z_][A-Za-z0-9_.-]*[ \t]*=[ \t]*/) {
+              key = substr(line, 1, RLENGTH); sub(/^export[ \t]+/, "", key); sub(/[ \t]*=[ \t]*$/, "", key)
+              value(substr(line, RLENGTH + 1)); next
+            }
             { out(line); last = substr(line, length(line), 1); if (last == "\"" || last == quote) out(substr(line, 1, length(line) - 1)) }
+            END { for (text in seen) if (text in other) print text }
           ' "$ORBIT_FILE" "$work/rendered" >"$work/all"
           sort -u "$work/all" >"$work/values"
           : >"$work/checked"
