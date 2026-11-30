@@ -405,7 +405,7 @@ Nested-fleet clones start their inner fleet and operator tunnel at boot in paral
 
 ### Workspace work state
 
-The Gateway inspects container Git state (`ContainerWorkspaceRead`, `workspace-git-read.py`) over pinned SSH without running repository code to detect unpushed commits or dirty files before destroy or cancel. A Node that reports `instance.work_read` answers that [signed read](/reference/executor#signed-reads), built from fixed Git calls; for now it wins wherever the Node reports it. A Node without it whose executor reports the catalogue reads of [the workspace read](/reference/gateway-engine#the-workspace-read) answers it as signed reads that the Gateway composes. The answer is the same.
+The Gateway inspects container Git state (`ContainerWorkspaceRead`, `workspace-git-read.py`) over pinned SSH without running repository code to detect unpushed commits or dirty files before destroy or cancel. A Node whose executor reports the catalogue reads of [the workspace read](/reference/gateway-engine#the-workspace-read) answers it as signed reads that the Gateway composes; one that reports only `instance.work_read` answers that [signed read](/reference/executor#signed-reads), built from the same fixed Git calls. The answer is the same.
 
 The create-time baseline is still recorded over SSH, before the create's end takes the database writer. A failed create records its copy's `power_state` in the same transaction as its end, so a failed write leaves the end to the engine's retry.
 
