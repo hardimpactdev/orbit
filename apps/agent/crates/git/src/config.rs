@@ -1,11 +1,11 @@
 //! `git.config.ensure`: one key of one Git configuration file inside an instance, as desired state.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{invalid, parse, path, Failure, NodeSystem, Tool, LOCAL_SECONDS};
+use crate::{invalid, parse, path, Failure, NodeSystem, LOCAL_SECONDS};
 
 const CODE: &str = "git.config_failed";
 
@@ -42,14 +42,15 @@ enum State {
 pub struct Configured {
     /// The key's values, in the file's order, read back.
     pub values: Vec<String>,
-    /// 1 when the file was replaced, 0 on a repeat.
+    /// The `git config` writes this run made: 0 on a repeat.
     pub changes: u32,
 }
 
-/// Puts one key of one configuration file inside an instance into its desired state: `present` makes the key hold exactly
-/// `values` (with `keep_existing`, only when it holds none), `absent` removes every value. A change is written to a full copy
-/// of the file beside it (`cp --preserve=mode,ownership`), through fixed `git config --file <copy>` calls, read back, checked
-/// to keep the file's owner and mode, and renamed into place (`mv`), so the file holds the prior or the full state.
+/// Puts one key of one configuration file inside an instance into its desired state through Git's own
+/// `git config --file` writes, each under Git's lockfile: `present` makes the key hold exactly `values` (with
+/// `keep_existing`, only when it holds none), `absent` removes every value. Each run reads the key first and does only the
+/// missing work: when the values held are the first of the wanted ones, it adds the rest; otherwise it removes them all and
+/// adds the wanted ones. So a run after an interruption completes the set, and answers 0 only when the file holds it.
 ///
 /// # Errors
 ///
@@ -79,139 +80,54 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
         .to_path_buf();
     let system = &system.targeted(Some(&input.at), None)?;
     let key = input.key.as_str();
-    let held = system.owner_mode(CODE, &file)?;
-    if held.as_deref().is_some_and(|held| !held.starts_with("f ")) {
-        return Err(Failure::new(CODE, "the file is no plain file"));
-    }
-    let before = match held {
-        Some(_) => read(system, &folder, &file, key)?,
-        None => Vec::new(),
-    };
+    let name = file.display().to_string();
+    let before = read(system, &folder, &file, key)?;
     let wanted: Vec<String> = match input.state {
         State::Absent => Vec::new(),
         State::Present if input.keep_existing && !before.is_empty() => before.clone(),
         State::Present => input.values.clone(),
     };
-    if before == wanted {
-        return Ok(Configured {
-            values: before,
-            changes: 0,
-        });
-    }
-    let copy = copy_path(&file)?;
-    let published = publish(
-        system,
-        &folder,
-        &file,
-        &copy,
-        held.as_deref(),
-        key,
-        &before,
-        &wanted,
-    );
-    if published.is_err() {
-        // The copy never replaced the file; a failure leaves the file as it was.
-        let _ = system.tool(
+    let mut changes = 0;
+    let missing = if wanted.starts_with(&before) {
+        &wanted[before.len()..]
+    } else {
+        system.bytes(
             CODE,
-            Tool::Remove,
-            &["-f", "--", &copy.display().to_string()],
-        );
+            &folder,
+            &["config", "--file", &name, "--unset-all", "--", key],
+        )?;
+        changes += 1;
+        &wanted[..]
+    };
+    for value in missing {
+        system.bytes(
+            CODE,
+            &folder,
+            &["config", "--file", &name, "--add", "--", key, value],
+        )?;
+        changes += 1;
     }
-    published?;
     let after = read(system, &folder, &file, key)?;
     if after != wanted {
         return Err(Failure::new(CODE, "the key does not read back as asked"));
     }
     Ok(Configured {
         values: after,
-        changes: 1,
+        changes,
     })
 }
 
-/// The copy's path beside the file, unique to this run.
-fn copy_path(file: &Path) -> Result<PathBuf, Failure> {
-    let name = file
-        .file_name()
-        .ok_or_else(|| invalid("file has no name"))?
-        .to_string_lossy()
-        .into_owned();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    Ok(file.with_file_name(format!(".{name}.{}.{nanos}.tmp", std::process::id())))
-}
-
-/// Writes the full desired file as `copy`, reads it back, checks its owner and mode against the file's, and renames it into
-/// place.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one publish step over the order's checked operands"
-)]
-fn publish(
-    system: &NodeSystem,
-    folder: &Path,
-    file: &Path,
-    copy: &Path,
-    held: Option<&str>,
-    key: &str,
-    before: &[String],
-    wanted: &[String],
-) -> Result<(), Failure> {
-    let name = file.display().to_string();
-    let copied = copy.display().to_string();
-    if held.is_some() {
-        system.tool(
-            CODE,
-            Tool::Copy,
-            &[
-                "--preserve=mode,ownership",
-                "--no-dereference",
-                "--no-target-directory",
-                "--",
-                &name,
-                &copied,
-            ],
-        )?;
-    }
-    if !before.is_empty() {
-        system.bytes(
-            CODE,
-            folder,
-            &["config", "--file", &copied, "--unset-all", "--", key],
-        )?;
-    }
-    for value in wanted {
-        system.bytes(
-            CODE,
-            folder,
-            &["config", "--file", &copied, "--add", "--", key, value],
-        )?;
-    }
-    if read(system, folder, copy, key)? != wanted {
-        return Err(Failure::new(CODE, "the copy does not read back as asked"));
-    }
-    if let Some(held) = held {
-        if system.owner_mode(CODE, copy)?.as_deref() != Some(held) {
-            return Err(Failure::new(
-                CODE,
-                "the copy would not keep the file's owner and mode",
-            ));
-        }
-    }
-    system.tool(
-        CODE,
-        Tool::Move,
-        &["--force", "--no-target-directory", "--", &copied, &name],
-    )
-}
-
-/// Every value of the key in a file, NUL-delimited and never following an include; an empty value stays a value.
+/// Every value of the key in the file, NUL-delimited and never following an include; an empty value stays a value. A
+/// missing file holds none.
 fn read(
     system: &NodeSystem,
     folder: &Path,
     file: &Path,
     key: &str,
 ) -> Result<Vec<String>, Failure> {
+    if !system.exists(CODE, file)? {
+        return Ok(Vec::new());
+    }
     let name = file.display().to_string();
     let ran = system.git(
         LOCAL_SECONDS,

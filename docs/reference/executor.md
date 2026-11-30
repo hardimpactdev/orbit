@@ -907,7 +907,7 @@ The `git` family (`crates/git`, agent 0.42.0, app-dev Nodes) holds the Git primi
 | Action | Input | Answer |
 | --- | --- | --- |
 | `git.fetch` | `repository`, `ref`, optional `into` (left out: feature `git.fetch.objects_only`), `source`, `create` | `{"commit", "changes"}` |
-| `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive`, `recreate`, `clear_index_flags`, `excludes_file`, `budget_ms` (features `git.checkout.recreate`, `git.checkout.clear_flags`, `git.checkout.clean_excludes`, `git.checkout.budget`) | `{"branch", "head", "changes"}` |
+| `git.checkout` | `worktree`, `branch`, optional `start`, `rename_from`, `reset`, `clean`, `destructive`, `recreate`, `excludes_file` (features `git.checkout.recreate`, `git.checkout.clean_excludes`) | `{"branch", "head", "changes"}` |
 | `git.config.ensure` | `file`, `key`, `state`, `values` with `present`, the required `at`, optional `keep_existing` | `{"values", "changes"}` |
 | `git.ref.ensure` | `repository`, `ref`, `state`, `commit` with `present`, and the required `expect` | `{"commit", "changes"}` |
 | `git.worktree.read` | `worktree`, optional `against`, `budget_ms`, `renames` (feature `git.worktree.renames`), `counts_only` (feature `git.worktree.counts_only`), `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except` (features `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.heads_bound`, `git.worktree.stashes_except`), `excludes_file` (feature `git.worktree.excludes_file`) | `{"state": "absent"}`, or the state of the work tree, or with `counts_only` its counts |
@@ -959,17 +959,19 @@ A Project whose copies hold nested repositories keeps the predating `instance.ch
 
 It then makes `branch` at `start` with `switch --quiet --no-guess --force-create <branch> --end-of-options <start>`, as main's `checkout -B`, also when the branch exists. It passes no `--no-track`, so a remote-tracking start sets the upstream as Git's default does, and no `--discard-changes`, so a local change carries over or Git refuses (`git.checkout_failed`) and nothing moves. The target tree is checked against the disk first, as for any switch. `HEAD` on `branch` at the peeled commit is a repeat and answers 0.
 
-`budget_ms` (feature `git.checkout.budget`), 1 to 10,000, bounds the whole order as it bounds `git.worktree.read`: every Git call and every call inside an instance runs under what is left of it, and the walk on the Node checks it folder by folder. A spent budget fails `git.read_timeout`. Without it nothing is bounded but each call's own limit, as before.
+`git.checkout` takes no `budget_ms`: a deadline that fired during a Git write would strand the repository. It keeps main's bounds, the walk's entry cap and the executor's own order handling.
 
 `excludes_file` (feature `git.checkout.clean_excludes`), an absolute path, goes only with `clean`, else `git.input_invalid`. Every call of the order then adds `-c core.excludesFile=<path>` after the fixed settings, so the clean keeps, and its count leaves out, what that file hides. `git.worktree.read` takes the same `excludes_file` (feature `git.worktree.excludes_file`) for every call of the read. Without it neither action adds a setting.
 
-A reset or clean also refuses a work tree with assume-unchanged or skip-worktree entries, unless the order sets `clear_index_flags: true` (feature `git.checkout.clear_flags`), which needs `reset` or `clean`, else `git.input_invalid`. Then every other check runs first: the walk, the submodule check and, for a reset, the target tree, whose missing object fails `git.checkout_failed`. A refusal leaves every mark as it was. Only then `update-index -z --no-skip-worktree --stdin` clears every skip-worktree mark and `update-index -z --no-assume-unchanged --stdin` every assume-unchanged mark. Each reads, as raw NUL-terminated bytes on standard input, exactly the paths `ls-files -z -v` lists with its mark, so no path goes into an argument list and any name works. Clearing counts as one change.
+A reset or clean also refuses a work tree with assume-unchanged or skip-worktree entries. The check before a reset, the reset and the read-back measure the same tracked state: `status --untracked-files=no --ignore-submodules=all`. A supported repeat answers 0 changes. No option clears those marks, so the composed create's task-copy clean refuses such a copy, and that copy stays on the predating create.
 
 `git.config.ensure` puts one key of one configuration file inside an instance into its state. `at` is required: the file, an absolute path, is the guest's, and every program runs as the order's user. `key` is exactly `safe.directory`, `user.name` or `user.email`; any other key fails `git.input_invalid`. `values` are literal data, a leading `-` and an empty string included; only a NUL byte refuses.
 
 It reads the key with `config --file <file> --no-includes --null --get-all -- <key>`, never following an include, and splits the answer at each NUL, so an empty value stays a value; a missing file holds no value. `present` makes the key hold exactly `values`, in order; with `keep_existing: true`, a key that holds any value keeps it and only a missing key is written. `absent` takes no `values` and no `keep_existing`, and removes every value. A repeat answers 0 changes.
 
-A change never edits the file in place. It copies the file beside itself (`cp --preserve=mode,ownership --no-dereference --no-target-directory`), runs `config --file <copy> --unset-all -- <key>` and `--add -- <key> <value>` on the copy, reads the copy back, and checks that its owner, group and mode equal the file's. Then `mv --force --no-target-directory` renames it into place, so the file holds the prior or the full state. Any failure removes the copy and leaves the file as it was (`git.config_failed`).
+A change is Git's own `config --file <file> --unset-all -- <key>` and `--add -- <key> <value>` writes, each under Git's lockfile, so another Git writer's edit of another key is never lost. The file's owner and mode are what Git's own config write gives them.
+
+Each run converges by read-back: when the values held are the first of the wanted ones, it adds only the rest; otherwise it removes every value and adds the wanted ones. So a run after an interruption completes the set and answers 0 only when the file holds all of it. `changes` counts the writes. A held lock or a failed write leaves the file as Git left it, and the next run completes it.
 
 `git.ref.ensure` takes `state` `present` with `commit`, or `absent`. `expect` is the object id the ref must hold first, or `null` for a ref that must not exist. Every object id must be 40 or 64 lowercase hex digits and is never the null id, so only `absent` deletes. A ref that already holds the desired state answers 0 changes.
 
@@ -1266,9 +1268,7 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 | `git.history.reachable_sets` | `git.history.read` | `tips_refs` and blob lists in the `reachable` query |
 | `git.fetch.objects_only` | `git.fetch` | A bundle source without `into` |
 | `git.checkout.recreate` | `git.checkout` | `recreate` |
-| `git.checkout.clear_flags` | `git.checkout` | `clear_index_flags` |
 | `git.checkout.clean_excludes` | `git.checkout` | `excludes_file` with `clean` |
-| `git.checkout.budget` | `git.checkout` | `budget_ms` |
 | `git.worktree.excludes_file` | `git.worktree.read` | `excludes_file` |
 
 ### The incus family

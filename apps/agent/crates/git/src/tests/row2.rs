@@ -120,48 +120,6 @@ fn recreate_needs_start_and_takes_no_rename_from() {
     }
 }
 
-// B17: clear_index_flags.
-
-#[test]
-fn clear_index_flags_clears_skip_worktree_and_assume_unchanged_before_a_reset_or_clean() {
-    let s = scratch();
-    let (tree, first, second) = work(&s);
-    git(&tree, &["update-index", "--skip-worktree", "a.txt"]);
-    let reset = json!({"worktree": tree, "branch": "main", "reset": first, "destructive": true});
-    assert_eq!(
-        code(checkout(&s.system, &reset)),
-        "git.checkout_refused",
-        "without the option: refused as today"
-    );
-    let mut cleared = reset;
-    cleared["clear_index_flags"] = json!(true);
-    let done = checkout(&s.system, &cleared).expect("cleared and reset");
-    assert_eq!((done.head.as_str(), done.changes), (first.as_str(), 2));
-    assert_eq!(git(&tree, &["ls-files", "-v"]), "H a.txt");
-    assert_eq!(head_of(&tree), first);
-    // assume-unchanged before a clean.
-    git(&tree, &["reset", "--quiet", "--hard", &second]);
-    git(&tree, &["update-index", "--assume-unchanged", "a.txt"]);
-    std::fs::write(tree.join("junk"), "x").expect("junk");
-    let clean = json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true});
-    assert_eq!(code(checkout(&s.system, &clean)), "git.checkout_refused");
-    let mut cleared = clean;
-    cleared["clear_index_flags"] = json!(true);
-    assert_eq!(checkout(&s.system, &cleared).expect("cleaned").changes, 2);
-    assert!(!tree.join("junk").exists());
-    assert_eq!(git(&tree, &["ls-files", "-v"]), "H a.txt");
-    // A repeat answers 0.
-    assert_eq!(checkout(&s.system, &cleared).expect("repeat").changes, 0);
-    // Without a reset or clean it is invalid.
-    assert_eq!(
-        code(checkout(
-            &s.system,
-            &json!({"worktree": tree, "branch": "main", "clear_index_flags": true})
-        )),
-        "git.input_invalid"
-    );
-}
-
 // B18 and B19: excludes_file.
 
 #[test]
@@ -397,167 +355,26 @@ fn recreate_with_a_reset_to_another_commit_refuses_before_any_change() {
         assert_eq!(git(&tree, &["symbolic-ref", "HEAD"]), "refs/heads/main");
         assert_eq!(git(&tree, &["rev-parse", "refs/heads/other"]), first);
     }
+    // start as a tag's object id: the reset is compared with the commit it peels to.
+    let tag_object = git(&tree, &["rev-parse", "refs/tags/v1"]);
+    assert_ne!(tag_object, first);
+    let order = json!({"worktree": tree, "branch": "other", "start": tag_object, "recreate": true,
+        "reset": second, "destructive": true});
+    assert_eq!(
+        code(checkout(&s.system, &order)),
+        "git.input_invalid",
+        "a tag object id"
+    );
+    assert_eq!(git(&tree, &["rev-parse", "refs/heads/other"]), first);
+    let order = json!({"worktree": tree, "branch": "other", "start": tag_object, "recreate": true,
+        "reset": first, "destructive": true});
+    let done = checkout(&s.system, &order).expect("a tag object id with its own commit");
+    assert_eq!((done.head.as_str(), done.changes), (first.as_str(), 1));
+    assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
     // A reset to start's own commit goes with it.
     let order = json!({"worktree": tree, "branch": "other", "start": "refs/tags/v1", "recreate": true,
         "reset": first, "destructive": true});
     assert_eq!(checkout(&s.system, &order).expect("recreated").head, first);
-}
-
-// budget_ms on git.checkout.
-
-#[test]
-fn a_checkout_budget_stops_git_calls_guest_calls_and_the_walk() {
-    let s = scratch();
-    let (tree, first, second) = with_other(&s);
-    let path = tree.to_str().expect("UTF-8").to_owned();
-    let order = json!({"worktree": path, "branch": "other", "budget_ms": 1});
-    assert_eq!(
-        code(checkout(&s.system, &order)),
-        "git.read_timeout",
-        "Git calls on the Node"
-    );
-    let mut guest_order = order;
-    guest_order["at"] = at();
-    assert_eq!(
-        code(checkout(&foreign_guest(), &guest_order)),
-        "git.read_timeout",
-        "calls inside an instance"
-    );
-    // The walk on the Node checks the budget folder by folder.
-    let mut timed = s.system.clone();
-    timed.expire_at = Some(("walk", std::sync::Arc::default()));
-    let walk = json!({"worktree": path, "branch": "other", "budget_ms": 10_000});
-    assert_eq!(
-        code(checkout(&timed, &walk)),
-        "git.read_timeout",
-        "the walk"
-    );
-    assert_eq!(head_of(&tree), second, "nothing moved");
-    for bad in [json!(0), json!(10_001), json!(null), json!("5")] {
-        let order = json!({"worktree": path, "branch": "other", "budget_ms": bad});
-        assert_eq!(
-            code(checkout(&s.system, &order)),
-            "git.input_invalid",
-            "{bad}"
-        );
-    }
-    // Within its budget the order runs as without it.
-    let fine = json!({"worktree": path, "branch": "other", "budget_ms": 10_000});
-    assert_eq!(checkout(&s.system, &fine).expect("switched").head, first);
-}
-
-// B17: every refusal comes before a flag is cleared; paths go through stdin.
-
-#[test]
-fn clear_index_flags_leaves_every_flag_when_another_check_refuses() {
-    let s = scratch();
-    let (tree, first, second) = work(&s);
-    git(&tree, &["update-index", "--skip-worktree", "a.txt"]);
-    let flags = |tree: &Path| git(tree, &["ls-files", "-v", "a.txt"]);
-    // A reset to an object the repository lacks.
-    let missing = "1".repeat(40);
-    let order = json!({"worktree": tree, "branch": "main", "reset": missing, "destructive": true, "clear_index_flags": true});
-    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_failed");
-    assert_eq!(flags(&tree), "S a.txt", "a missing object");
-    // Another repository below the work tree.
-    let inner = tree.join("inner");
-    std::fs::create_dir(&inner).expect("inner");
-    git(&inner, &["init", "--quiet"]);
-    let order = json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true, "clear_index_flags": true});
-    assert_eq!(code(checkout(&s.system, &order)), "git.nested_repository");
-    assert_eq!(flags(&tree), "S a.txt", "a nested repository");
-    std::fs::remove_dir_all(&inner).expect("gone");
-    // A submodule in the index.
-    git(
-        &tree,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("160000,{first},sub"),
-        ],
-    );
-    let order = json!({"worktree": tree, "branch": "main", "reset": first, "destructive": true, "clear_index_flags": true});
-    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_refused");
-    assert_eq!(flags(&tree), "S a.txt", "a submodule");
-    // A reset whose target collides with an untracked file.
-    git(&tree, &["update-index", "--force-remove", "sub"]);
-    git(&tree, &["switch", "--quiet", "-c", "side"]);
-    std::fs::write(tree.join("b.txt"), "tracked\n").expect("b");
-    git(&tree, &["add", "b.txt"]);
-    git(&tree, &["commit", "--quiet", "-m", "b"]);
-    let with_b = head_of(&tree);
-    git(&tree, &["switch", "--quiet", "main"]);
-    git(&tree, &["update-index", "--skip-worktree", "a.txt"]);
-    std::fs::write(tree.join("b.txt"), "mine\n").expect("untracked");
-    let order = json!({"worktree": tree, "branch": "main", "reset": with_b, "destructive": true, "clear_index_flags": true});
-    assert_eq!(code(checkout(&s.system, &order)), "git.checkout_refused");
-    assert_eq!(flags(&tree), "S a.txt", "a collision");
-    assert_eq!(head_of(&tree), second);
-}
-
-#[test]
-fn clear_index_flags_reads_raw_paths_from_stdin_for_non_utf8_and_many_paths() {
-    let s = scratch();
-    let (tree, _, second) = work(&s);
-    let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
-    std::fs::write(tree.join(odd), "odd\n").expect("odd");
-    let many = tree.join("many");
-    std::fs::create_dir(&many).expect("many");
-    for n in 0..1500 {
-        std::fs::write(many.join(format!("{}-{n:04}", "x".repeat(120))), "m\n").expect("file");
-    }
-    git(&tree, &["add", "."]);
-    git(&tree, &["commit", "--quiet", "-m", "many"]);
-    let head = head_of(&tree);
-    let flagged = Command::new(GIT)
-        .args(["-C", tree.to_str().expect("path"), "ls-files", "-z"])
-        .output()
-        .expect("ls-files")
-        .stdout;
-    let skip: Vec<u8> = flagged
-        .split(|byte| *byte == 0)
-        .filter(|path| *path != b"a.txt" && !path.is_empty())
-        .flat_map(|path| path.iter().copied().chain([0]))
-        .collect();
-    let mut marked = Command::new(GIT)
-        .args([
-            "-C",
-            tree.to_str().expect("path"),
-            "update-index",
-            "-z",
-            "--skip-worktree",
-            "--stdin",
-        ])
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .expect("mark");
-    std::io::Write::write_all(&mut marked.stdin.take().expect("stdin"), &skip).expect("paths");
-    assert!(marked.wait().expect("marked").success());
-    git(&tree, &["update-index", "--assume-unchanged", "a.txt"]);
-    let node = real_node();
-    let order = json!({"worktree": tree, "branch": "main", "clean": true, "destructive": true, "clear_index_flags": true});
-    assert_eq!(checkout(&node, &order).expect("cleared").changes, 1);
-    let tags = git(&tree, &["ls-files", "-v"]);
-    assert_eq!(tags.lines().count(), 1502);
-    assert!(
-        tags.lines().all(|line| line.starts_with("H ")),
-        "every flag cleared"
-    );
-    // One call per flag, with no path in its argv.
-    let updates: Vec<String> = operands(&node)
-        .into_iter()
-        .filter(|call| call.starts_with("update-index"))
-        .collect();
-    assert_eq!(
-        updates,
-        [
-            "update-index -z --no-skip-worktree --stdin",
-            "update-index -z --no-assume-unchanged --stdin"
-        ]
-    );
-    assert_eq!(head_of(&tree), head);
-    assert_ne!(head, second);
 }
 
 // B20: git.config.ensure, inside an instance only.
@@ -602,7 +419,7 @@ fn config_ensure_writes_one_key_reads_it_back_and_repeats_with_no_change() {
     let done = ensure(&guest, &file, &literal).expect("literal");
     assert_eq!(
         (done.values, done.changes),
-        (vec!["-Team".to_owned(), String::new()], 1)
+        (vec!["-Team".to_owned(), String::new()], 2)
     );
     assert_eq!(ensure(&guest, &file, &literal).expect("repeat").changes, 0);
     // keep_existing keeps any value, an empty one included; a missing key is written.
@@ -629,85 +446,59 @@ fn config_ensure_writes_one_key_reads_it_back_and_repeats_with_no_change() {
         0
     );
     assert!(!s.at("none").exists());
-    // No copy is left beside the file.
-    let names: Vec<_> = std::fs::read_dir(s.dir.path())
-        .expect("dir")
-        .map(|e| e.expect("entry").file_name())
-        .collect();
-    assert!(
-        names
-            .iter()
-            .all(|name| !name.to_string_lossy().ends_with(".tmp")),
-        "{names:?}"
-    );
 }
 
 #[test]
-fn config_ensure_replaces_the_file_whole_keeping_its_mode_and_leaves_it_on_a_failed_rename() {
-    use std::os::unix::fs::PermissionsExt as _;
+fn config_ensure_converges_by_read_back_and_writes_through_gits_own_config_edits() {
     let s = scratch();
     let file = s.at("gitconfig");
-    std::fs::write(&file, "[user]\n\tname = Someone\n[core]\n\tabbrev = 9\n").expect("file");
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("mode");
-    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&file).expect("meta"));
+    // Another key and a comment, which Git's own edit of this one key keeps.
+    std::fs::write(
+        &file,
+        "# mine\n[core]\n\tabbrev = 9\n[safe]\n\tdirectory = /a\n",
+    )
+    .expect("file");
     let guest = foreign_guest();
-    let order = json!({"key": "user.name", "values": ["Agent"], "state": "present"});
-    assert_eq!(ensure(&guest, &file, &order).expect("written").changes, 1);
-    let meta = std::fs::metadata(&file).expect("meta");
-    assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
-    assert_ne!(
-        std::os::unix::fs::MetadataExt::ino(&meta),
-        inode,
-        "renamed into place, never rewritten in place"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&file).expect("file"),
-        "[core]\n\tabbrev = 9\n[user]\n\tname = Agent\n"
-    );
-    // The calls: a copy, git config on the copy only, a read-back, and one rename.
-    let calls: Vec<String> = calls(&guest).iter().map(|argv| argv.join(" ")).collect();
-    let copy_at = calls
-        .iter()
-        .position(|call| call.contains("/usr/bin/cp --preserve=mode,ownership"))
-        .expect("cp");
-    let move_at = calls
-        .iter()
-        .position(|call| call.contains("/usr/bin/mv --force --no-target-directory --"))
-        .expect("mv");
-    assert!(copy_at < move_at);
-    for call in calls
-        .iter()
-        .filter(|call| call.contains("--unset-all") || call.contains("--add"))
-    {
-        assert!(call.contains(".tmp --"), "{call}");
-    }
-    // A rename that fails leaves the file as it was and removes the copy.
-    let mut failing = foreign_guest();
-    failing.script.as_mut().expect("script").rules.insert(
-        0,
-        (
-            "/usr/bin/mv".to_owned(),
-            Some(1),
-            String::new(),
-            "mv: failed".to_owned(),
-        ),
-    );
-    let order = json!({"key": "user.name", "values": ["Other"], "state": "present"});
-    assert_eq!(code(ensure(&failing, &file, &order)), "git.config_failed");
-    assert_eq!(
-        std::fs::read_to_string(&file).expect("file"),
-        "[core]\n\tabbrev = 9\n[user]\n\tname = Agent\n"
-    );
-    let names: Vec<_> = std::fs::read_dir(s.dir.path())
-        .expect("dir")
-        .map(|e| e.expect("entry").file_name())
+    let order = json!({"key": "safe.directory", "values": ["/a", "/b", "/c"], "state": "present"});
+    // The held values are the first of the wanted ones, as after an interrupted run: only the rest are added.
+    let done = ensure(&guest, &file, &order).expect("completed");
+    assert_eq!((done.values.len(), done.changes), (3, 2));
+    let writes: Vec<String> = operands(&guest)
+        .into_iter()
+        .filter(|call| call.contains("--add") || call.contains("--unset-all"))
         .collect();
-    assert!(
-        names
-            .iter()
-            .all(|name| !name.to_string_lossy().ends_with(".tmp")),
-        "{names:?}"
+    let name = file.display();
+    assert_eq!(
+        writes,
+        [
+            format!("config --file {name} --add -- safe.directory /b"),
+            format!("config --file {name} --add -- safe.directory /c"),
+        ]
     );
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("file"),
+        "# mine\n[core]\n\tabbrev = 9\n[safe]\n\tdirectory = /a\n\tdirectory = /b\n\tdirectory = /c\n"
+    );
+    assert_eq!(ensure(&guest, &file, &order).expect("repeat").changes, 0);
+    // Values that are not the start of the wanted set are removed, then the set is written whole.
+    std::fs::write(&file, "[safe]\n\tdirectory = /c\n\tdirectory = /x\n").expect("file");
+    let done = ensure(&guest, &file, &order).expect("rewritten");
+    assert_eq!(
+        (done.values, done.changes),
+        (vec!["/a".to_owned(), "/b".to_owned(), "/c".to_owned()], 4)
+    );
+    // A run after only the removal completes the set and never answers 0 while a value is missing.
+    std::fs::write(&file, "[safe]\n").expect("file");
+    assert_eq!(ensure(&guest, &file, &order).expect("completed").changes, 3);
+    assert_eq!(ensure(&guest, &file, &order).expect("repeat").changes, 0);
+    // Git's lockfile is in the way: the write fails and the file stays as it was.
+    std::fs::write(PathBuf::from(format!("{}.lock", file.display())), "").expect("lock");
+    let other = json!({"key": "user.name", "values": ["A"], "state": "present"});
+    // Git exits 255 on a held lock, which the family reads inside an instance as an exec failure.
+    ensure(&guest, &file, &other).expect_err("the lock refuses");
+    assert!(!std::fs::read_to_string(&file)
+        .expect("file")
+        .contains("[user]"));
 }
 
 #[test]

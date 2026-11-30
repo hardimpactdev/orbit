@@ -18,10 +18,6 @@ const WALK_LIMIT: usize = 1_000_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is one optional field of the order's typed input"
-)]
 struct CheckoutInput {
     worktree: String,
     /// The branch the work tree must be on.
@@ -48,40 +44,16 @@ struct CheckoutInput {
     /// refused by Git, never discarding them (feature `git.checkout.recreate`).
     #[serde(default)]
     recreate: bool,
-    /// With `reset` or `clean`: skip-worktree and assume-unchanged marks are cleared once every other check passed (feature
-    /// `git.checkout.clear_flags`).
-    #[serde(default)]
-    clear_index_flags: bool,
     /// With `clean`: the file of ignore patterns that every call reads as `core.excludesFile`, an absolute path (feature
     /// `git.checkout.clean_excludes`).
     #[serde(default, deserialize_with = "crate::given")]
     excludes_file: Option<String>,
-    /// The order's budget, 1 ms to 10 s: every call and the walk stop at it, `git.read_timeout` (feature
-    /// `git.checkout.budget`).
-    #[serde(default, deserialize_with = "crate::given")]
-    budget_ms: Option<u64>,
 }
 
 /// Checks the options of ADR 0271 row 2 against the rest of the order, before anything runs; answers `excludes_file`.
-fn row_two(
-    input: &CheckoutInput,
-    start: Option<&str>,
-    reset: Option<&str>,
-) -> Result<Option<std::path::PathBuf>, Failure> {
-    if input.recreate && (start.is_none() || input.rename_from.is_some()) {
+fn row_two(input: &CheckoutInput) -> Result<Option<std::path::PathBuf>, Failure> {
+    if input.recreate && (input.start.is_none() || input.rename_from.is_some()) {
         return Err(invalid("recreate needs start and takes no rename_from"));
-    }
-    if input.recreate
-        && reset.is_some_and(|reset| {
-            start.is_some_and(|start| !start.starts_with("refs/") && start != reset)
-        })
-    {
-        return Err(invalid(
-            "recreate with a reset to another commit than start",
-        ));
-    }
-    if input.clear_index_flags && reset.is_none() && !input.clean {
-        return Err(invalid("clear_index_flags needs reset or clean"));
     }
     if input.excludes_file.is_some() && !input.clean {
         return Err(invalid("excludes_file goes only with clean"));
@@ -134,7 +106,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         .transpose()?;
     let rename_from = input.rename_from.as_deref().map(branch).transpose()?;
     let reset = input.reset.as_deref().map(commit).transpose()?;
-    let excludes_file = row_two(&input, start, reset)?;
+    let excludes_file = row_two(&input)?;
     if (reset.is_some() || input.clean) && !input.destructive {
         return Err(Failure::new(
             "git.destructive_not_allowed",
@@ -150,7 +122,7 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         ));
     }
     let system = &system
-        .targeted(input.at.as_ref(), input.budget_ms)?
+        .targeted(input.at.as_ref(), None)?
         .excluding(excludes_file.as_deref());
     require_repository(system, CODE, &tree, crate::Kind::WorkTree)?;
     if input.clean && head_branch(system, CODE, &tree)?.as_deref() != Some(wanted) {
@@ -161,16 +133,15 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
     // No step runs while another repository sits anywhere below the work tree's root.
     nested_repositories(system, &tree)?;
     // `recreate` reads its destination and its start before anything changes.
-    let recreated = input
-        .recreate
-        .then(|| recreate_plan(system, &tree, wanted, start.unwrap_or_default(), reset))
-        .transpose()?;
-    let mut changes = guard_destructive(system, &tree, &input, reset)?;
+    let recreated = recreate_plan(system, &tree, &input, wanted, start, reset)?;
+    if reset.is_some() || input.clean {
+        guard_index(system, &tree)?;
+    }
     if let Some(reset) = reset {
         // The reset's target is checked before the switch moves anything.
         guard_tree(system, &tree, reset)?;
     }
-    changes += match recreated {
+    let mut changes = match recreated {
         Some(plan) => recreate(system, &tree, wanted, &plan)?,
         None => switch(system, &tree, wanted, start, rename_from)?,
     };
@@ -294,22 +265,27 @@ fn switch(
     Ok(1)
 }
 
-/// What `recreate` read before any change: the start as given, its commit, and whether the branch is there already.
+/// What `recreate` read before any change: the start as given, its commit, and whether the order is a repeat.
 struct Recreate {
     start: String,
     commit: String,
     repeat: bool,
 }
 
-/// Reads `recreate`'s destination ref first, whichever branch is current: a symbolic one, dangling or not, refuses
-/// `git.ref_symbolic`. Then peels `start` to its commit, and refuses a `reset` to another commit with `git.input_invalid`.
+/// Without `recreate`, nothing. Otherwise reads `recreate`'s destination ref first, whichever branch is current: a symbolic one, dangling or not, refuses
+/// `git.ref_symbolic`. Then peels `start`, a full ref or an object id, to its commit, and refuses a `reset` to any other
+/// commit with `git.input_invalid`.
 fn recreate_plan(
     system: &NodeSystem,
     tree: &Path,
+    input: &CheckoutInput,
     wanted: &str,
-    start: &str,
+    start: Option<&str>,
     reset: Option<&str>,
-) -> Result<Recreate, Failure> {
+) -> Result<Option<Recreate>, Failure> {
+    let (true, Some(start)) = (input.recreate, start) else {
+        return Ok(None);
+    };
     let destination = resolve(system, CODE, tree, &format!("refs/heads/{wanted}"))?;
     if start.starts_with("refs/") {
         resolve(system, CODE, tree, start)?
@@ -338,11 +314,11 @@ fn recreate_plan(
     }
     let repeat = head_branch(system, CODE, tree)?.as_deref() == Some(wanted)
         && destination.as_deref() == Some(commit.as_str());
-    Ok(Recreate {
+    Ok(Some(Recreate {
         start: start.to_owned(),
         commit,
         repeat,
-    })
+    }))
 }
 
 /// `recreate`: puts `HEAD` on the branch made again at `start` with `switch --force-create`, as main's `checkout -B`: no
@@ -372,72 +348,6 @@ fn recreate(
         ],
     )?;
     Ok(1)
-}
-
-/// The index checks before a reset or a clean. With `clear_index_flags` every other check refuses first, and the marks are
-/// cleared only once nothing else stops the order; answers the changes that made.
-fn guard_destructive(
-    system: &NodeSystem,
-    tree: &Path,
-    input: &CheckoutInput,
-    reset: Option<&str>,
-) -> Result<u32, Failure> {
-    let mut changes = 0;
-    if reset.is_some() || input.clean {
-        if input.clear_index_flags {
-            guard_submodules(system, tree)?;
-            if let Some(reset) = reset {
-                guard_tree(system, tree, reset)?;
-            }
-            changes += clear_flags(system, tree)?;
-        }
-        guard_index(system, tree)?;
-    }
-    Ok(changes)
-}
-
-/// `clear_index_flags`: clears every skip-worktree mark, then every assume-unchanged mark, each with one
-/// `update-index -z --stdin` that reads exactly the paths carrying that mark, as raw bytes. Answers 1 when it cleared any.
-fn clear_flags(system: &NodeSystem, tree: &Path) -> Result<u32, Failure> {
-    let tagged = system.bytes(CODE, tree, &["ls-files", "-z", "-v"])?;
-    let mut skipped = Vec::new();
-    let mut assumed = Vec::new();
-    for entry in entries(&tagged) {
-        let (Some(tag), Some(path)) = (entry.first(), entry.get(2..)) else {
-            continue;
-        };
-        if tag.eq_ignore_ascii_case(&b'S') {
-            skipped.extend_from_slice(path);
-            skipped.push(0);
-        }
-        if tag.is_ascii_lowercase() {
-            assumed.extend_from_slice(path);
-            assumed.push(0);
-        }
-    }
-    for (flag, paths) in [
-        ("--no-skip-worktree", &skipped),
-        ("--no-assume-unchanged", &assumed),
-    ] {
-        if paths.is_empty() {
-            continue;
-        }
-        let ran = system.run_fed(
-            LOCAL_SECONDS,
-            tree,
-            &[],
-            &[],
-            &["update-index", "-z", flag, "--stdin"],
-            paths,
-        )?;
-        if ran.code != Some(0) {
-            return Err(Failure::new(
-                CODE,
-                format!("update-index: {}", ran.stderr.trim()),
-            ));
-        }
-    }
-    Ok(u32::from(!skipped.is_empty() || !assumed.is_empty()))
 }
 
 /// What the disk holds at one path of a work tree, without following a final link: from the instance's listing with `at`.
@@ -546,9 +456,7 @@ pub(crate) fn nested_repositories(system: &NodeSystem, tree: &Path) -> Result<()
     let failed = |error: std::io::Error| Failure::new(CODE, error.to_string());
     let mut pending = vec![tree.to_path_buf()];
     let mut seen = 0;
-    system.mark("walk");
     while let Some(folder) = pending.pop() {
-        system.within_budget()?;
         if folder != tree && repository(&folder) {
             return Err(Failure::new(
                 "git.nested_repository",
@@ -606,7 +514,10 @@ fn nested_in(disk: &Disk) -> Result<(), Failure> {
 /// A reset or clean refuses a work tree whose state the dirt count could not measure: submodules, and entries marked
 /// assume-unchanged or skip-worktree.
 fn guard_index(system: &NodeSystem, tree: &Path) -> Result<(), Failure> {
-    guard_submodules(system, tree)?;
+    let staged = system.bytes(CODE, tree, &["ls-files", "-z", "--stage"])?;
+    if entries(&staged).any(|entry| entry.starts_with(b"160000 ")) {
+        return Err(Failure::new(REFUSED, "the work tree has submodules"));
+    }
     let tagged = system.bytes(CODE, tree, &["ls-files", "-z", "-v"])?;
     if entries(&tagged).any(|entry| {
         entry
@@ -617,15 +528,6 @@ fn guard_index(system: &NodeSystem, tree: &Path) -> Result<(), Failure> {
             REFUSED,
             "the work tree has assume-unchanged or skip-worktree entries",
         ));
-    }
-    Ok(())
-}
-
-/// Refuses a work tree whose index holds a submodule.
-fn guard_submodules(system: &NodeSystem, tree: &Path) -> Result<(), Failure> {
-    let staged = system.bytes(CODE, tree, &["ls-files", "-z", "--stage"])?;
-    if entries(&staged).any(|entry| entry.starts_with(b"160000 ")) {
-        return Err(Failure::new(REFUSED, "the work tree has submodules"));
     }
     Ok(())
 }
