@@ -129,6 +129,26 @@ impl Incus {
     fn reset(&self) {
         self.calls.borrow_mut().clear();
     }
+
+    /// `incus file create --type=symlink --force <instance><path> <target>`: a link in a folder parent, never over a file or a
+    /// folder.
+    fn create_link(&self, argv: &[String]) -> Exit {
+        let done = Exit { code: Some(0), stdout: Vec::new(), stderr: Vec::new() };
+        let error = |message: &str| Exit { code: Some(1), stdout: Vec::new(), stderr: format!("Error: {message}\n").into_bytes() };
+        if argv[6] != "--force" {
+            return error("a link replaces one that is there only with --force");
+        }
+        let path = argv[7].find('/').map_or_else(String::new, |slash| argv[7][slash..].to_owned());
+        let parent = path.rsplit_once('/').map(|(parent, _)| parent.to_owned()).unwrap_or_default();
+        if !matches!(self.followed(&parent), Some(Entry::Folder { .. })) {
+            return error("file does not exist");
+        }
+        if matches!(self.entry(&path), Some(Entry::Folder { .. } | Entry::File { .. })) {
+            return error("an entry that is not a link is there");
+        }
+        self.link(&path, &argv[8]);
+        done
+    }
 }
 
 impl System for Incus {
@@ -197,19 +217,7 @@ impl System for Incus {
                 self.entries.borrow_mut().insert(path, Entry::File { bytes: stdin.expect("content on standard input").to_vec(), uid, gid, mode });
                 done(Vec::new())
             }
-            ("create", "--type=symlink") => {
-                assert_eq!(argv[6], "--force", "a link replaces one that is there");
-                let path = inside(&argv[7]);
-                let parent = path.rsplit_once('/').map(|(parent, _)| parent.to_owned()).unwrap_or_default();
-                if !matches!(self.followed(&parent), Some(Entry::Folder { .. })) {
-                    return Ok(error("file does not exist".to_owned()));
-                }
-                if matches!(self.entry(&path), Some(Entry::Folder { .. } | Entry::File { .. })) {
-                    return Ok(error("an entry that is not a link is there".to_owned()));
-                }
-                self.link(&path, last);
-                done(Vec::new())
-            }
+            ("create", "--type=symlink") => self.create_link(argv),
             ("create", _) => {
                 let (uid, gid) = if self.unmapped.get() { (0, 0) } else { (flag("--uid").parse().expect("uid"), flag("--gid").parse().expect("gid")) };
                 self.entries.borrow_mut().insert(inside(last), Entry::Folder { uid, gid, mode: u32::from_str_radix(&flag("--mode"), 8).expect("mode") });
@@ -750,11 +758,11 @@ fn a_link_at_refuses_orders_outside_its_shape_and_without_at_links_on_the_node_a
     ] {
         assert_eq!(code(file_ensure(&incus, &input)), Err("host.input_invalid"), "{input}");
     }
-    assert!(incus.calls().is_empty());
+    assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
     // Without `at` the Node's link form runs: names, not ids, and no `incus` call.
     let node = json!({"state": "link", "path": "/tmp/node-link", "target": "/etc/hosts", "user": "root", "group": "root"});
     let _ = file_ensure(&incus, &node);
-    assert!(incus.calls().is_empty());
+    assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
 }
 
 fn hostname_order(name: &str) -> Value {
@@ -822,5 +830,5 @@ fn hostname_at_refuses_a_link_or_folder_a_stopped_instance_and_an_init_that_chan
     ] {
         assert_eq!(code(hostname_ensure(&incus, &input)), Err("host.input_invalid"), "{input}");
     }
-    assert!(incus.calls().is_empty());
+    assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
 }

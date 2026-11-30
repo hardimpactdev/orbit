@@ -184,9 +184,7 @@ fn file_read_seal_to_refuses_without_content_or_a_contributory_key_and_without_i
 
 /// The file system type of a Node path, as the test reads it itself.
 fn magic(path: &Path) -> u64 {
-    #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
-    let magic = rustix::fs::statfs(path).expect("statfs").f_type as u64;
-    magic
+    u64::try_from(rustix::fs::statfs(path).expect("statfs").f_type).expect("a positive magic number")
 }
 
 fn named(magic: u64) -> String {
@@ -201,6 +199,29 @@ fn named(magic: u64) -> String {
     }
 }
 
+/// The real root, for a read of the Node's own `/dev/shm`.
+struct Real(Host);
+impl System for Real {
+    fn root(&self) -> &Path {
+        Path::new("/")
+    }
+    fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.0.run(seconds, argv)
+    }
+    fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
+        self.0.change(seconds, argv)
+    }
+    fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
+        self.0.status(seconds, argv)
+    }
+    fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
+        self.0.run_clean(limit, argv)
+    }
+    fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        self.0.blob(sha256)
+    }
+}
+
 #[test]
 fn file_read_filesystem_answers_the_type_of_the_file_system_that_holds_the_path() {
     let host = Host::new();
@@ -210,28 +231,7 @@ fn file_read_filesystem_answers_the_type_of_the_file_system_that_holds_the_path(
     assert_eq!(answer(&host, &json!({"path": "/run/missing", "filesystem": true})), Ok(json!({"state": "absent"}).to_string()));
     // A tmpfs on this host answers `tmpfs`, by its own magic number.
     if Path::new("/dev/shm").is_dir() && magic(Path::new("/dev/shm")) == 0x0102_1994 {
-        struct Real(Host);
         let real = Real(Host::new());
-        impl System for Real {
-            fn root(&self) -> &Path {
-                Path::new("/")
-            }
-            fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
-                self.0.run(seconds, argv)
-            }
-            fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
-                self.0.change(seconds, argv)
-            }
-            fn status(&self, seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
-                self.0.status(seconds, argv)
-            }
-            fn run_clean(&self, limit: Duration, argv: &[String]) -> Result<String, String> {
-                self.0.run_clean(limit, argv)
-            }
-            fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
-                self.0.blob(sha256)
-            }
-        }
         assert_eq!(file_read(&real, &json!({"path": "/dev/shm", "filesystem": true})).map(|read| serde_json::to_value(read).expect("JSON")).map_err(|f| f.code), Ok(json!({"state": "present", "filesystem": "tmpfs"})));
     }
 }
@@ -268,7 +268,7 @@ fn file_read_filesystem_at_resolves_under_the_init_root_and_keeps_every_link_ins
     ] {
         assert_eq!(answer(&host, &input), Err("host.input_invalid"), "{input}");
     }
-    assert!(host.calls.borrow().is_empty());
+    assert_eq!(*host.calls.borrow(), Vec::<Vec<String>>::new());
 }
 
 fn nested() -> Value {
@@ -322,5 +322,5 @@ fn restart_at_nested_refuses_orders_outside_its_shape_before_any_call() {
         let failure = unit_restart(&host, &input, Attempt::Fresh, &|_| Err("no note".to_owned()));
         assert_eq!(failure.map_err(|failure| failure.code), Err("host.input_invalid"), "{input}");
     }
-    assert!(host.calls.borrow().is_empty());
+    assert_eq!(*host.calls.borrow(), Vec::<Vec<String>>::new());
 }

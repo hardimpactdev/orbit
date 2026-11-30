@@ -726,6 +726,13 @@ mod tests {
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",
+            "systemd.unit.signal_at",
+            "systemd.unit.ensure_at",
+            "file.read_filesystem",
+            "file.read_sealed",
+            "hostname.ensure_at",
+            "file.ensure_at_link",
+            "systemd.unit.restart_at_nested",
         ]),
         ("git", &[
             "git.worktree.renames",

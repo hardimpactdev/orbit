@@ -58,8 +58,8 @@ pub(crate) fn filesystem(system: &impl System, at: Option<&At>, shown: &str) -> 
         Err(error) => return Err(failed(error.to_string())),
     };
     let stat = rustix::fs::fstatfs(&fd).map_err(|error| failed(error.to_string()))?;
-    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
-    let magic = u64::try_from(stat.f_type as i64).unwrap_or(stat.f_type as u64);
+    // Every magic number is positive: `f_type` is signed on glibc and unsigned on musl.
+    let magic = u64::try_from(stat.f_type).unwrap_or_default();
     let filesystem = NAMES.iter().find(|(number, _)| *number == magic).map_or_else(|| format!("{magic:#x}"), |(_, name)| (*name).to_owned());
     Ok(Read::Filesystem { filesystem })
 }

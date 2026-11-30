@@ -189,7 +189,7 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
         }
         at.running(&String::from_utf8_lossy(&exit.stdout)).map_err(|detail| Failure::new("unit.apply_failed", detail))?;
     }
-    let mut before = shown(&systemctl, input, at.is_some(), "unit.apply_failed")?;
+    let mut before = shown(&systemctl, input, at, "unit.apply_failed")?;
     if before.reload {
         // `daemon-reload` takes no unit: systemd loads every changed unit file again.
         let exit = run(strings(&[SYSTEMCTL, "daemon-reload"]), "unit.apply_failed")?;
@@ -197,7 +197,7 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
             return Err(Failure::new("unit.apply_failed", format!("{}: daemon-reload exited {:?}", input.unit, exit.code)));
         }
         changes += 1;
-        before = shown(&systemctl, input, true, "unit.apply_failed")?;
+        before = shown(&systemctl, input, at, "unit.apply_failed")?;
     }
     if before.load != "loaded" {
         return Err(Failure::new("unit.missing", format!("{} load state {}", input.unit, before.load)));
@@ -218,7 +218,7 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
         // converge's stop does, and counts no change.
         systemctl(&["stop"], "unit.stop_failed")?;
     }
-    let after = shown(&systemctl, input, at.is_some(), "unit.read_failed")?;
+    let after = shown(&systemctl, input, at, "unit.read_failed")?;
     if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) {
         return Err(Failure::new(
             "unit.state_mismatch",
@@ -250,17 +250,17 @@ struct Shown {
 }
 
 /// One strict read, the process family's `systemctl show`. A failed read, or one that leaves out `LoadState`,
-/// `ActiveState`, `SubState`, `UnitFileState` or, with `report`, `NextElapseUSecRealtime`, is `code`. With `reload`, the read
+/// `ActiveState`, `SubState`, `UnitFileState` or, with `report`, `NextElapseUSecRealtime`, is `code`. With `at`, the read
 /// also asks for `NeedDaemonReload`.
-fn shown(systemctl: &impl Fn(&[&str], &'static str) -> Result<String, Failure>, input: &Input, reload: bool, code: &'static str) -> Result<Shown, Failure> {
+fn shown(systemctl: &impl Fn(&[&str], &'static str) -> Result<String, Failure>, input: &Input, at: Option<&At>, code: &'static str) -> Result<Shown, Failure> {
     let mut properties = vec!["show", "--property=LoadState", "--property=ActiveState", "--property=SubState", "--property=UnitFileState", "--property=NextElapseUSecRealtime"];
-    if reload {
+    if at.is_some() {
         properties.push("--property=NeedDaemonReload");
     }
     let shown = systemctl(&properties, code)?;
     let value = |name: &str| shown.lines().find_map(|line| line.strip_prefix(name).and_then(|rest| rest.strip_prefix('='))).map(|value| value.trim().to_owned());
     let next_elapse = value("NextElapseUSecRealtime");
-    let reload = reload && value("NeedDaemonReload").as_deref() == Some("yes");
+    let reload = at.is_some() && value("NeedDaemonReload").as_deref() == Some("yes");
     match (value("LoadState"), value("ActiveState"), value("SubState"), value("UnitFileState")) {
         (Some(load), Some(active), Some(sub), Some(file)) if input.report != Some(true) || next_elapse.is_some() => Ok(Shown { load, active, sub, file, next_elapse, reload }),
         _ => Err(Failure::new(code, format!("{}: systemd left a property out", input.unit))),
