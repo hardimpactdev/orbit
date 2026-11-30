@@ -17,6 +17,7 @@ The owner decided the open points: `review_before_pr` puts nothing on GitHub unt
 Principle: [Agents operate, humans steer](/mission#principles) and [Deterministic first](/mission#principles).
 
 - **Amended 2026-11-15:** the reviewer in the task copy writes the pull request's title and body; Orbit opens it. Nick decided this on 2026-11-15. The copy holds no Git token. The reviewer sends the text during its turn through the forwarder, with the copy's own key ([The copy key](/reference/development-containers#the-copy-key)). Orbit records it on the checked commit's check, with the turn. The publish takes the title and body from the done check when the reviewer thread's newest turn sent them, and adds `Closes #<n>` for a group that names its issue. Orbit no longer writes a body of its own, and there is no fallback: a done group without the text shows `waiting_for_pr_text`. The text is the reviewer's receipt that it approves; the done rule and the caller's completion stay as below. See [The reviewer's pull request text](/reference/tasks#the-reviewers-pull-request-text).
+- **Amended 2026-11-30:** the copy-publish hold, the allow list named under Done below, was removed; every Project's task copy publishes through the Gateway ([Task copy](/reference/tasks#task-copy)).
 
 ## Context
 

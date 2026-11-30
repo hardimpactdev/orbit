@@ -135,7 +135,7 @@ it('records the reviewer\'s text after the pull request opened, and the republis
         ->and($operation->input['pull_request'])->toBe(['title' => 'Keep every field', 'body' => "Round two fixed CI.\n\nCloses #9", 'draft' => false]);
 })->with(['a bare publish' => [false], 'a publish that names the done check' => [true]]);
 
-it('refuses the text outside a running reviewer turn on the checked commit, for a held Project, an ended group and a bad title', function (Closure $arrange, array $text, int $status, string $code): void {
+it('refuses the text outside a running reviewer turn on the checked commit, for an ended group and a bad title', function (Closure $arrange, array $text, int $status, string $code): void {
     $world = TaskDoneFixture::make(text: false);
     $key = copyKeyOf($world);
     $arrange($world);
@@ -151,10 +151,6 @@ it('refuses the text outside a running reviewer turn on the checked commit, for 
         copyReviewerTurnRuns($w);
         $w->check->update(['status' => TaskCheckStatus::Failed]);
     }, ['title' => 'T', 'body' => 'B'], 422, 'tasks.commit_not_checked'],
-    'a held Project' => [function (TaskDoneFixture $w): void {
-        copyReviewerTurnRuns($w);
-        config(['orbit.tasks.copy_publish_projects' => []]);
-    }, ['title' => 'T', 'body' => 'B'], 409, 'tasks.copy_publish_held'],
     'an ended group' => [function (TaskDoneFixture $w): void {
         copyReviewerTurnRuns($w);
         $w->group->update(['status' => TaskGroupStatus::Cancelled]);

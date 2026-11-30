@@ -414,3 +414,23 @@ it('shows the exact call that posts the review receipt in the prompt of a gated 
         ->and(TaskTurn::reviewReceiptRule())->toContain('"$ORBIT_COPY_API/handoff"')->toContain('{"verdict": "changes", "findings": ["regression", "docs"]}')
         ->and(strlen($prompt) < TaskTurnPrompt::Limit)->toBeTrue();
 })->with(['gated' => [true], 'ungated' => [false]]);
+
+it('lets the copy of a non-nested Project that no list names record its pull request text, hand off its review and publish', function (): void {
+    $world = reviewWorld();
+    expect($world->group->project->nested_fleet)->toBeFalse()->and(config('orbit.tasks'))->not->toHaveKey('copy_publish_projects');
+    $turn = reviewStart($world, 'reviewer');
+    expect($turn)->toBeInstanceOf(Operation::class);
+    $turn->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => 'run-turn']])->save();
+    $environment = app(InstanceContainer::class)->modelEnvironment(InstanceRuntime::query()->where('instance_id', $world->instance->id)->sole(), 'placeholder');
+    preg_match('/^ORBIT_COPY_KEY=([0-9a-f]{64})$/m', $environment, $key);
+
+    test()->withServerVariables(['REMOTE_ADDR' => $world->instance->node->wireguard_ip])->withToken($key[1] ?? '')
+        ->postJson('/api/v1/copy/pull-request', ['title' => 'Add the export', 'body' => 'Exports the board.'])->assertStatus(202);
+    reviewEnded($turn->refresh(), 'done', reviewReceipt('approve'));
+    $operation = app(StartTaskPublishAction::class)->execute($world->group->refresh(), new StartTaskPublishData($world->check->id), 'test', null);
+
+    expect($world->check->refresh()->pr_title)->toBe('Add the export')
+        ->and(TaskHandoff::query()->where('operation_id', $turn->id)->sole()->receipt)->toBe(['verdict' => 'approve', 'findings' => []])
+        ->and($operation->kind)->toBe('tasks.publish')
+        ->and($operation->input['check'])->toBe($world->check->id);
+});

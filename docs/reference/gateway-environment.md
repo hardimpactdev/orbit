@@ -105,7 +105,7 @@ Set `ORBIT_DEPENDENCY_DETECTION_SERVICES_NODE_ID` (mapped to `dependency_detecti
 | `ORBIT_GITHUB_PUBLIC_READ_REPOSITORY` | The public repository, covered by Orbit's GitHub App, that scopes containers' [GitHub read token](/reference/development-containers#github-read-token). Default `https://github.com/hardimpactdev/orbit`. |
 | `ORBIT_WEBSOCKET_REPOSITORY`, `ORBIT_WEBSOCKET_INSTALL_PATH`, `ORBIT_WEBSOCKET_PORT` | Defaults for the `websocket` role ([Reverb apps](/reference/websocket-apps#the-reverb-server)). |
 | `TYPESAFE_API_KEY` | API key for the Jev classifier in [Tasks](/reference/tasks). |
-| `ORBIT_TASKS_COPIES_MAX`, `ORBIT_TASKS_COPY_PUBLISH_PROJECTS`, `ORBIT_TASKS_PR_MODE`, `ORBIT_TASKS_RESERVED_TIMEOUT_SECONDS`, `ORBIT_TASKS_REVIEW_REQUEST_LOGINS`, `ORBIT_TASKS_PULL_REQUEST_AUTHORS`, `ORBIT_TASKS_GITHUB_REVIEWERS` | [Tasks](/reference/tasks) copy limits, publish allowlist, PR mode, claim timeout, and GitHub reviewer/author lists. |
+| `ORBIT_TASKS_COPIES_MAX`, `ORBIT_TASKS_PR_MODE`, `ORBIT_TASKS_RESERVED_TIMEOUT_SECONDS`, `ORBIT_TASKS_REVIEW_REQUEST_LOGINS`, `ORBIT_TASKS_PULL_REQUEST_AUTHORS`, `ORBIT_TASKS_GITHUB_REVIEWERS` | [Tasks](/reference/tasks) copy limits, PR mode, claim timeout, and GitHub reviewer/author lists. |
 | `ORBIT_TASKS_COPY_IMPLEMENTER_*`, `ORBIT_TASKS_COPY_REVIEWER_*` | Default `PROVIDER` (`claude`), `MODEL` (`claude-opus-5-5`), and `EFFORT` (`medium` / `high`) for [task copy threads](/reference/tasks#copy-turn-agents). |
 
 ### Feature and retention keys
