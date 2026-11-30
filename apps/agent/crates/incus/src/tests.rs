@@ -888,6 +888,24 @@ fn requests(fake: &Fake) -> Vec<String> {
     fake.state.lock().expect("state").requests.clone()
 }
 
+/// Each recorded request as its method and target, and its body parsed: a JSON value compares the same whatever key order
+/// `serde_json` keeps, sorted or with `preserve_order`.
+fn bodies(requests: &[String]) -> Vec<(String, Value)> {
+    requests
+        .iter()
+        .map(|request| {
+            let mut parts = request.splitn(3, ' ');
+            let line = format!("{} {}", parts.next().expect("a method"), parts.next().expect("a target"));
+            (line, serde_json::from_str(parts.next().expect("a body")).expect("a JSON body"))
+        })
+        .collect()
+}
+
+/// One expected request: its method and target, and its body.
+fn request(line: &str, body: Value) -> (String, Value) {
+    (line.to_owned(), body)
+}
+
 #[test]
 fn without_config_a_copy_sends_the_same_requests_as_before() {
     let fake = Fake::new();
@@ -895,17 +913,17 @@ fn without_config_a_copy_sends_the_same_requests_as_before() {
     let post = json!({"name": "copy-1", "type": "container", "profiles": ["default"], "config": {SOURCE_KEY: "seeds/seed/base"},
         "source": {"type": "copy", "source": "seed/base", "project": "seeds"}});
     assert_eq!(
-        requests(&fake),
+        bodies(&requests(&fake)),
         [
-            "GET /1.0/instances/copy-1?project=throwaway null".to_owned(),
-            "GET /1.0/instances/seed/snapshots/base?project=seeds null".to_owned(),
-            "GET /1.0/instances/seed?project=seeds null".to_owned(),
-            format!("POST /1.0/instances?project=throwaway {post}"),
-            "GET /1.0/operations/op-1/wait?timeout=4 null".to_owned(),
-            "GET /1.0/instances/copy-1?project=throwaway null".to_owned(),
-            format!("PUT /1.0/instances/copy-1/state?project=throwaway {}", json!({"action": "start", "force": false})),
-            "GET /1.0/operations/op-1/wait?timeout=4 null".to_owned(),
-            "GET /1.0/instances/copy-1?project=throwaway null".to_owned(),
+            request("GET /1.0/instances/copy-1?project=throwaway", Value::Null),
+            request("GET /1.0/instances/seed/snapshots/base?project=seeds", Value::Null),
+            request("GET /1.0/instances/seed?project=seeds", Value::Null),
+            request("POST /1.0/instances?project=throwaway", post),
+            request("GET /1.0/operations/op-1/wait?timeout=4", Value::Null),
+            request("GET /1.0/instances/copy-1?project=throwaway", Value::Null),
+            request("PUT /1.0/instances/copy-1/state?project=throwaway", json!({"action": "start", "force": false})),
+            request("GET /1.0/operations/op-1/wait?timeout=4", Value::Null),
+            request("GET /1.0/instances/copy-1?project=throwaway", Value::Null),
         ]
     );
     // An existing copy is never patched without `config`, whatever keys it holds.
@@ -944,7 +962,7 @@ fn config_converges_an_existing_copy_with_one_patch_under_the_etag_it_read() {
     let config = json!({"limits.memory": "4GiB", "limits.processes": "4096"});
     assert_eq!(instance_ensure(&config_order(&fake, "running", &config)), Ok(2), "the PATCH and the start");
     let changing = fake.changing();
-    assert_eq!(changing[0], format!("PATCH /1.0/instances/copy-1?project=throwaway {}", json!({"config": config})));
+    assert_eq!(bodies(&changing[..1]), [request("PATCH /1.0/instances/copy-1?project=throwaway", json!({"config": config}))]);
     assert!(changing[1].starts_with("PUT /1.0/instances/copy-1/state"), "the config converges before the start: {changing:?}");
     assert_eq!(fake.state.lock().expect("state").if_match, [Some("\"t1\"".to_owned())]);
     assert_eq!(
@@ -1060,7 +1078,7 @@ fn config_takes_each_admitted_key_with_its_grammar_and_reads_it_back() {
     let fake = Fake::new();
     fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/base"));
     assert_eq!(instance_ensure(&config_order(&fake, "stopped", &config)), Ok(1));
-    assert_eq!(fake.changing(), [format!("PATCH /1.0/instances/copy-1?project=throwaway {}", json!({"config": config}))]);
+    assert_eq!(bodies(&fake.changing()), [request("PATCH /1.0/instances/copy-1?project=throwaway", json!({"config": config}))]);
     assert_eq!(instance_ensure(&config_order(&fake, "stopped", &config)), Ok(0));
 }
 
