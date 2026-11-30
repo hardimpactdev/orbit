@@ -15,7 +15,7 @@ covers:
   - "apps/web/src/api/extensions.ts"
 ---
 
-An extension is an optional Gateway feature. Each extension has one switch, and the Gateway stores it. The switch decides for every client whether the extension's CLI commands, MCP tools, API operations, and web pages are available. A disabled extension is invisible in every client, and the Gateway refuses its operations. [Extensions](/reference/extensions) describes how an extension is built.
+An extension is an optional Gateway feature. Each extension has one switch, and the Gateway stores it. The switch decides for every client whether the extension's CLI commands, MCP tools, API operations, and web pages are available. A disabled extension is invisible in every client, and the Gateway refuses its operations. A switch also queues the [agent instruction refresh](/reference/development-containers#agent-instructions) of every container default, because an extension such as `documents` can supply a Project's agent instructions. [Extensions](/reference/extensions) describes how an extension is built.
 
 ## Commands
 
