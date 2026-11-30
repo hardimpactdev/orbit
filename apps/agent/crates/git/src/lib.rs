@@ -13,7 +13,8 @@
 //! Every path, ref, URL and credential reference comes from the order; none is an Orbit name. Git runs as
 //! `/usr/bin/git` with an argument list fixed here, never through a shell, in a cleared environment, and with `--` or
 //! `--end-of-options` before each operand where Git takes it. Every operand is checked first, so none can read as an option.
-//! A repository whose own configuration could redirect a transport or run a program is refused before anything runs.
+//! A repository whose own configuration could redirect a transport or run a program is refused before anything runs, unless
+//! a fixed setting of the same key overrides that configuration on every call.
 
 mod bundle;
 mod checkout;
@@ -1143,6 +1144,7 @@ pub(crate) enum Kind {
 /// Configuration a repository may not hold, by lowercase key prefix and suffix: each can redirect a transport, start a
 /// program, or make a read write. Git applies the repository's own value where no fixed `-c` covers every name (a
 /// `protocol.<name>.allow`, a `url.<base>.insteadOf`, a filter or merge driver), so such a repository is refused instead.
+/// The four keys of [`OVERRIDDEN`] alone are let through.
 const REFUSED: [(&str, &str); 22] = [
     ("url.", ".insteadof"),
     ("url.", ".pushinsteadof"),
@@ -1167,6 +1169,16 @@ const REFUSED: [(&str, &str); 22] = [
     ("uploadpack.", ""),
     // A bundle list, which a fetch downloads before it asks the remote and which no protocol setting covers.
     ("bundle.", ""),
+];
+
+/// Keys a repository may set, matched exactly once lowercased: a [`FIXED`] setting of the same key overrides each on every
+/// call, and Git takes the command line's value last, so the repository's value never takes effect (feature
+/// `git.at_overridden_keys`). Any longer name under the same prefix, such as `core.fsmonitorhookversion`, stays refused.
+const OVERRIDDEN: [&str; 4] = [
+    "core.hookspath",
+    "core.fsmonitor",
+    "core.sshcommand",
+    "core.askpass",
 ];
 
 /// Keys a repository may not hold, matched exactly once lowercased: a fetch downloads `fetch.bundleuri` whatever the
@@ -1387,6 +1399,9 @@ fn refuse_configuration(system: &NodeSystem, code: &'static str, at: &Path) -> R
             .unwrap_or_default()
             .to_ascii_lowercase();
         let key = String::from_utf8_lossy(&key);
+        if OVERRIDDEN.contains(&key.as_ref()) {
+            continue;
+        }
         if REFUSED
             .iter()
             .any(|(prefix, suffix)| key.starts_with(prefix) && key.ends_with(suffix))
@@ -1532,5 +1547,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // Every Git call of the family with `at` trusts the folder it runs in (`safe.directory`), so a repository the order's
         // user does not own reads as it does on the Node.
         (8, "git.worktree.read", &["git.at_safe_directory"]),
+        // Every Git call of the family reads a repository whose configuration sets a key that a fixed setting overrides on
+        // every call (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`) instead of refusing it.
+        (8, "git.worktree.read", &["git.at_overridden_keys"]),
     ]
 }

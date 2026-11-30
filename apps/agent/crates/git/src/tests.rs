@@ -647,8 +647,12 @@ fn repositories_whose_configuration_can_redirect_or_run_a_program_refuse() {
         ),
         ("protocol.ext.allow", "always"),
         ("filter.x.smudge", "touch /tmp/pwned"),
-        ("core.sshCommand", "touch /tmp/pwned"),
-        ("core.fsmonitor", "touch /tmp/pwned"),
+        ("core.gitProxy", "touch /tmp/pwned"),
+        // Longer names under the four overridden keys stay refused: only the exact keys are let through.
+        ("core.fsmonitorHookVersion", "2"),
+        ("core.hooksPathBackup", "/tmp/hooks"),
+        ("core.sshCommandBackup", "touch /tmp/pwned"),
+        ("core.askPassBackup", "touch /tmp/pwned"),
         ("diff.external", "touch /tmp/pwned"),
         ("credential.helper", "!touch /tmp/pwned"),
         ("include.path", "/tmp/other"),
@@ -678,6 +682,346 @@ fn repositories_whose_configuration_can_redirect_or_run_a_program_refuse() {
             "{key}"
         );
     }
+}
+
+/// The keys a repository may set because a fixed setting of the same key overrides them on every call, as a repository
+/// spells them.
+const OVERRIDDEN_KEYS: [&str; 4] = [
+    "core.hooksPath",
+    "core.fsmonitor",
+    "core.sshCommand",
+    "core.askPass",
+];
+
+/// An executable script at `path` that writes `marker` when anything runs it.
+fn marking(path: &Path, marker: &Path) {
+    std::fs::write(
+        path,
+        format!("#!/bin/sh\necho ran >> '{}'\n", marker.display()),
+    )
+    .expect("script");
+    std::fs::set_permissions(
+        path,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .expect("mode");
+}
+
+/// The four settings that override [`OVERRIDDEN`], spelled out here rather than read from [`FIXED`], so a call that lacks one
+/// fails the test whatever [`FIXED`] holds.
+const OVERRIDING: [&str; 4] = [
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.sshCommand=/bin/false",
+    "core.askPass=/bin/false",
+];
+
+#[test]
+fn the_keys_let_through_are_exactly_the_four_a_fixed_setting_overrides() {
+    for (key, setting) in OVERRIDDEN.iter().zip(OVERRIDING) {
+        assert!(FIXED.contains(&setting), "{setting} is a fixed setting");
+        assert!(
+            setting
+                .split_once('=')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key)),
+            "{setting} overrides {key}"
+        );
+    }
+}
+
+/// A system that runs every call for real: on the Node, or with `at` as a guest user who does not own the repository. Only
+/// the calls `remote` names are answered from it: a URL's remote, which no test reaches.
+fn real_system(place: Place, remote: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
+    let mut system = NodeSystem::new("/nonexistent");
+    system.script = Some(Script {
+        rules: std::iter::once(("incus query", Some(0), RUNNING, ""))
+            .chain(remote.iter().copied())
+            .map(|(needle, code, stdout, stderr)| {
+                (needle.to_owned(), code, stdout.to_owned(), stderr.to_owned())
+            })
+            .collect(),
+        real: Some(if place == Place::Instance {
+            vec![FOREIGN.to_owned()]
+        } else {
+            Vec::new()
+        }),
+        ..Script::default()
+    });
+    system
+}
+
+/// Every Git invocation `system` recorded carries each of the four overriding settings, and one of them runs `verb`, the
+/// action's own call.
+fn assert_overriding_on_every_call(name: &str, system: &NodeSystem, verb: &[&str]) {
+    let gits: Vec<Vec<String>> = calls(system)
+        .into_iter()
+        .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .collect();
+    assert!(
+        gits.iter().any(|argv| argv.windows(verb.len()).any(|window| window == verb)),
+        "{name} ran {verb:?}: {gits:?}"
+    );
+    for argv in &gits {
+        let settings = settings_of(argv);
+        for overriding in OVERRIDING {
+            assert!(
+                settings.iter().any(|setting| setting == overriding),
+                "{name}: a Git call without {overriding}: {argv:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding_settings() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    git(&tree, &["branch", "other", &first]);
+    git(&tree, &["update-ref", "refs/remotes/origin/main", &second]);
+    // The repository sets all four keys, so a call that lacked an override would run what they name.
+    let marker = s.at("marker");
+    let program = s.at("program");
+    marking(&program, &marker);
+    let hooks = tree.join(".vite-hooks/_");
+    std::fs::create_dir_all(&hooks).expect("hooks");
+    std::fs::write(tree.join(".git/info/exclude"), ".vite-hooks/\n").expect("exclude");
+    for hook in ["post-checkout", "reference-transaction", "post-index-change", "pre-auto-gc"] {
+        marking(&hooks.join(hook), &marker);
+    }
+    git(&tree, &["config", "core.hooksPath", ".vite-hooks/_"]);
+    for key in ["core.fsmonitor", "core.sshCommand", "core.askPass"] {
+        git(&tree, &["config", key, program.to_str().expect("UTF-8 path")]);
+    }
+    let path = tree.to_str().expect("UTF-8 path").to_owned();
+    let bundle = s.at("main.bundle");
+    git(
+        &tree,
+        &["bundle", "create", "--quiet", bundle.to_str().expect("path"), "main"],
+    );
+    // The URL's remote names `main` at the commit `refs/remotes/origin/main` already holds, and its fetch succeeds.
+    let listed = format!("{second}\trefs/heads/main\n");
+    let remote = [
+        ("ls-remote", Some(0), listed.as_str(), ""),
+        ("fetch --quiet", Some(0), "", ""),
+    ];
+    let tree_json = |read: read::Worktree| serde_json::to_value(read).expect("json");
+
+    for placement in [Place::Node, Place::Instance] {
+        let guest = placement == Place::Instance;
+        let place = if guest { "with at" } else { "on the Node" };
+        let with_at = |mut input: serde_json::Value| {
+            if guest {
+                input["at"] = at();
+            }
+            input
+        };
+        let system = real_system(placement, &[]);
+        let read = worktree_read(&system, &with_at(json!({"worktree": path, "budget_ms": 5000}))).expect("worktree.read");
+        assert_eq!(tree_json(read)["state"], "present", "{place}");
+        assert_overriding_on_every_call(&format!("worktree.read {place}"), &system, &["status"]);
+
+        let system = real_system(placement, &[]);
+        let history = history_read(&system, &with_at(json!({"repository": path, "budget_ms": 5000,
+            "queries": [{"ref": "refs/heads/main"}, {"count": {"from": first, "to": "refs/heads/main"}}]})))
+        .expect("history.read");
+        assert_eq!(serde_json::to_value(history).expect("json")["answers"], json!([second, 1]), "{place}");
+        assert_overriding_on_every_call(&format!("history.read {place}"), &system, &["rev-list"]);
+
+        let system = real_system(placement, &[]);
+        let branch = if guest { "main" } else { "other" };
+        let switched = checkout(&system, &with_at(json!({"worktree": path, "branch": branch}))).expect("checkout");
+        assert_eq!((switched.branch.as_str(), switched.changes), (branch, 1), "{place}");
+        assert_overriding_on_every_call(&format!("checkout {place}"), &system, &["switch"]);
+
+        let system = real_system(placement, &[]);
+        let made = format!("refs/made-{guest}");
+        let moved = ref_ensure(&system, &with_at(json!({"repository": path, "ref": made, "state": "present", "commit": first, "expect": null})))
+            .expect("ref.ensure");
+        assert_eq!(moved.changes, 1, "{place}");
+        assert_overriding_on_every_call(&format!("ref.ensure {place}"), &system, &["update-ref"]);
+
+        let system = real_system(placement, &[]);
+        let into = format!("refs/heads/bundled-{guest}");
+        let fetched = fetch(&system, &with_at(json!({"repository": path, "ref": "refs/heads/main", "into": into,
+            "source": {"bundle": {"path": bundle}}})))
+        .expect("bundle fetch");
+        assert_eq!((fetched.commit.as_deref(), fetched.changes), (Some(second.as_str()), 1), "{place}");
+        assert_overriding_on_every_call(&format!("bundle fetch {place}"), &system, &["fetch", "--quiet"]);
+
+        let system = real_system(placement, &remote);
+        let fetched = fetch(&system, &with_at(json!({"repository": path, "ref": "refs/heads/main", "into": "refs/remotes/origin/main",
+            "source": {"url": {"url": "https://example.invalid/r.git"}}})))
+        .expect("URL fetch");
+        assert_eq!((fetched.commit.as_deref(), fetched.changes), (Some(second.as_str()), 0), "{place}");
+        assert_overriding_on_every_call(&format!("URL fetch {place}"), &system, &["fetch", "--quiet"]);
+        assert_overriding_on_every_call(&format!("URL fetch {place}"), &system, &["ls-remote"]);
+    }
+    // `git.bundle.ensure` takes no `at`: it writes a bundle on the Node only.
+    let system = real_system(Place::Node, &[]);
+    let written = s.at("written.bundle");
+    bundle_ensure(&system, &json!({"repository": path, "ref": "refs/heads/main", "path": written, "mode": "0644"}))
+        .expect("bundle.ensure");
+    assert!(written.is_file());
+    assert_overriding_on_every_call("bundle.ensure on the Node", &system, &["bundle", "create"]);
+
+    assert!(!marker.exists(), "nothing the repository names ran");
+}
+
+/// Every Git call of `system` takes exactly the fixed settings, then `extra`, before its operands.
+fn assert_fixed_settings(system: &NodeSystem, extra: &[&str]) {
+    let expected: Vec<String> = FIXED.iter().chain(extra).map(|setting| (*setting).to_owned()).collect();
+    let gits: Vec<Vec<String>> = calls(system)
+        .into_iter()
+        .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
+        .collect();
+    assert!(gits.len() > 3, "{gits:?}");
+    for argv in &gits {
+        assert_eq!(settings_of(argv), expected, "{argv:?}");
+    }
+}
+
+#[test]
+fn a_repository_that_sets_an_overridden_key_reads_and_checks_out_and_nothing_it_names_runs() {
+    for key in OVERRIDDEN_KEYS {
+        let s = scratch();
+        let (tree, first, second) = work(&s);
+        git(&tree, &["branch", "other", &first]);
+        let marker = s.at("marker");
+        let script = s.at("program");
+        marking(&script, &marker);
+        // Vite+'s hooks: a folder of the work tree named relative to it, holding every hook a read, checkout or ref move fires.
+        let hooks = tree.join(".vite-hooks/_");
+        std::fs::create_dir_all(&hooks).expect("hooks");
+        std::fs::write(tree.join(".git/info/exclude"), ".vite-hooks/\n").expect("exclude");
+        for hook in [
+            "post-checkout",
+            "reference-transaction",
+            "post-index-change",
+            "pre-auto-gc",
+            "fsmonitor-watchman",
+        ] {
+            marking(&hooks.join(hook), &marker);
+        }
+        let value = if key == "core.hooksPath" {
+            ".vite-hooks/_".to_owned()
+        } else {
+            script.display().to_string()
+        };
+        git(&tree, &["config", key, &value]);
+        std::fs::write(tree.join("new.txt"), "new\n").expect("file");
+        let path = tree.to_str().expect("UTF-8 path").to_owned();
+        let bundle = s.at("main.bundle");
+        git(
+            &tree,
+            &["bundle", "create", "--quiet", bundle.to_str().expect("path"), "main"],
+        );
+
+        // On the Node: every Git call is main's whole argv, and the reads answer.
+        let mut node = NodeSystem::new("/nonexistent");
+        node.script = Some(Script {
+            real: Some(Vec::new()),
+            ..Script::default()
+        });
+        let tree_input = json!({"worktree": path, "budget_ms": 5000});
+        let history_input = json!({"repository": path, "budget_ms": 5000, "queries": [{"ref": "refs/heads/main"}, {"holds": [second]}]});
+        let tree_node = serde_json::to_value(worktree_read(&node, &tree_input).expect("node tree"))
+            .expect("json");
+        assert_eq!(tree_node["untracked"]["paths"], json!(["new.txt"]), "{key}");
+        let history_node =
+            serde_json::to_value(history_read(&node, &history_input).expect("node history"))
+                .expect("json");
+        assert_eq!(history_node["answers"][0], json!(second), "{key}");
+        assert!(assert_git_calls_are_mains(&node, &path, Place::Node) > 5, "{key}");
+        let writer = NodeSystem {
+            script: Some(Script {
+                real: Some(Vec::new()),
+                ..Script::default()
+            }),
+            ..NodeSystem::new("/nonexistent")
+        };
+        let switched = checkout(&writer, &json!({"worktree": path, "branch": "other"}))
+            .expect("node checkout");
+        assert_eq!((switched.head.as_str(), switched.changes), (first.as_str(), 1), "{key}");
+        ref_ensure(&writer, &json!({"repository": path, "ref": "refs/node", "state": "present", "commit": first, "expect": null}))
+            .expect("node ref");
+        assert_fixed_settings(&writer, &[]);
+        fetch(&s.system, &json!({"repository": path, "ref": "refs/heads/main", "into": "refs/heads/fetched-node",
+            "source": {"bundle": {"path": bundle}}})).expect("node fetch");
+
+        // Inside an instance, as a user who does not own the `.git`: the same answers, main's argv plus `safe.directory`.
+        let guest = foreign_guest();
+        let mut inside = tree_input.clone();
+        inside["at"] = at();
+        let tree_guest =
+            serde_json::to_value(worktree_read(&guest, &inside).expect("guest tree")).expect("json");
+        // The Node's checkout moved the work tree to `other`: compare what a read on `other` answers.
+        let tree_now =
+            serde_json::to_value(worktree_read(&s.system, &tree_input).expect("tree")).expect("json");
+        assert_eq!(tree_guest, tree_now, "{key}");
+        let mut inside = history_input;
+        inside["at"] = at();
+        let history_guest =
+            serde_json::to_value(history_read(&guest, &inside).expect("guest history")).expect("json");
+        assert_eq!(history_guest, history_node, "{key}");
+        assert!(assert_git_calls_are_mains(&guest, &path, Place::Instance) > 3, "{key}");
+        let guest = foreign_guest();
+        let back = checkout(&guest, &json!({"worktree": path, "branch": "main", "at": at()}))
+            .expect("guest checkout");
+        assert_eq!((back.head.as_str(), back.changes), (second.as_str(), 1), "{key}");
+        ref_ensure(&guest, &json!({"repository": path, "ref": "refs/guest", "state": "present", "commit": first, "expect": null, "at": at()}))
+            .expect("guest ref");
+        assert_fixed_settings(&guest, &[&format!("safe.directory={path}")]);
+        let fetcher = foreign_guest();
+        fetch(&fetcher, &json!({"repository": path, "ref": "refs/heads/main", "into": "refs/heads/fetched-guest",
+            "source": {"bundle": {"path": bundle}}, "at": at()})).expect("guest fetch");
+        assert_eq!(git(&tree, &["rev-parse", "refs/heads/fetched-guest"]), second, "{key}");
+
+        assert!(!marker.exists(), "{key}: nothing the repository names ran");
+        // The repository's own setting is live: plain Git, without the fixed settings, runs what it names.
+        if key == "core.hooksPath" {
+            git(&tree, &["checkout", "--quiet", "other"]);
+            assert!(marker.exists(), "{key}: plain Git runs the hook");
+        } else if key == "core.fsmonitor" {
+            git(&tree, &["status", "--porcelain"]);
+            assert!(marker.exists(), "{key}: plain Git runs the monitor");
+        }
+    }
+}
+
+#[test]
+fn an_overridden_key_reads_on_and_a_longer_name_or_another_refused_key_still_refuses() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    let path = tree.to_str().expect("UTF-8 path").to_owned();
+    let history = json!({"repository": path, "budget_ms": 5000, "at": at(), "queries": [{"ref": "refs/heads/main"}]});
+    git(&tree, &["config", "core.hooksPath", ".vite-hooks/_"]);
+    for (key, value) in [
+        ("core.gitProxy", "/tmp/pwned"),
+        ("include.path", "/dev/null"),
+        ("includeIf.gitdir:/.path", "/dev/null"),
+        ("url.https://elsewhere/.insteadOf", "https://example.com/"),
+        ("core.fsmonitorHookVersion", "2"),
+        ("core.hooksPathBackup", "/tmp/hooks"),
+        ("core.sshCommandBackup", "/tmp/pwned"),
+        ("core.askPassBackup", "/tmp/pwned"),
+    ] {
+        git(&tree, &["config", key, value]);
+        let mut on_node = history.clone();
+        on_node.as_object_mut().expect("object").remove("at");
+        for (name, refused) in [
+            ("worktree.read", worktree_read(&foreign_guest(), &json!({"worktree": path, "budget_ms": 5000, "at": at()})).map(drop)),
+            ("history.read", history_read(&foreign_guest(), &history).map(drop)),
+            ("checkout", checkout(&foreign_guest(), &json!({"worktree": path, "branch": "main", "at": at()})).map(drop)),
+            ("worktree.read on the Node", worktree_read(&s.system, &json!({"worktree": path, "budget_ms": 5000})).map(drop)),
+            ("history.read on the Node", history_read(&s.system, &on_node).map(drop)),
+            ("checkout on the Node", checkout(&s.system, &json!({"worktree": path, "branch": "main"})).map(drop)),
+        ] {
+            assert_eq!(code(refused), "git.repository_refused", "{name} with {key}");
+        }
+        git(&tree, &["config", "--unset-all", key]);
+    }
+    let read = history_read(&foreign_guest(), &history).expect("read");
+    assert_eq!(serde_json::to_value(read).expect("json")["answers"], json!([second]));
 }
 
 #[test]
@@ -2942,10 +3286,10 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
         "remote.origin.receivepack",
         "remote.origin.proxy",
         "uploadpack.packobjectshook",
-        "core.fsmonitor",
-        "core.hookspath",
-        "core.sshcommand",
-        "core.askpass",
+        "core.fsmonitorhookversion",
+        "core.hookspathbackup",
+        "core.sshcommandbackup",
+        "core.askpassbackup",
         "core.gitproxy",
         "core.worktree",
         "include.path",
