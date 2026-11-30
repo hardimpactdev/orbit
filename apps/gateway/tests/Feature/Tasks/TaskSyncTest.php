@@ -684,7 +684,9 @@ it('compares the copy\'s branch and top folder as main did: Unicode white space 
 })->with([
     'a branch with a no-break space after it' => [['branch' => "TASK\u{00A0}"], ''],
     'a top folder with a trailing line separator' => [['toplevel' => "/srv/workspace\u{2028}"], ''],
-    'a detached HEAD' => [['branch' => null, 'branch_exists' => false], 'the workspace holds '],
+    'a detached HEAD' => [['branch' => null, 'branch_exists' => false], 'the workspace holds another branch'],
+    // The branch the copy answered stays out of the recorded detail (Codex round 1).
+    'another branch, named like a credential' => [['branch' => 'ghp_SYNTHETIC0123456789'], 'the workspace holds another branch'],
     'another top folder' => [['toplevel' => '/srv/other'], 'the workspace is not the copy\'s'],
     'an unborn branch' => [['head' => null, 'branch_exists' => false], 'git rev-parse: HEAD names no commit'],
 ]);
@@ -721,7 +723,7 @@ it('fails a copy whose task branch shares its name with a tag, as main\'s short 
     $operation->refresh();
     expect($operation->error_code)->toBe('tasks.sync_failed')
         ->and(OperationEngineStep::query()->where('operation_id', $operation->id)->where('name', 'plan')->first()?->only(['error_code', 'error_detail']))
-        ->toBe(['error_code' => 'instance.sync_base_failed', 'error_detail' => 'the workspace holds heads/task-'.$group->id])
+        ->toBe(['error_code' => 'instance.sync_base_failed', 'error_detail' => 'the workspace holds another branch'])
         ->and(collect($bus->orders)->pluck('operation'))->not->toContain($operation->id.':move')->not->toContain($operation->id.':import');
 });
 

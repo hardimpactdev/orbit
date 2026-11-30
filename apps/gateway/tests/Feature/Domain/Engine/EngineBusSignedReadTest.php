@@ -120,3 +120,31 @@ it('sends nothing once the deadline has passed', function (): void {
     silentPeer();
     expect(fn () => (new EngineBus)->read(7, silentOrder(), hrtime(true) / 1e9 - 0.1))->toThrow(RuntimeException::class, 'engine.read_failed');
 });
+
+it('reads a Node\'s report on a connection of its own, where the engine\'s shared connection, closed by the server, answered no features (instance:destroy 2243)', function (): void {
+    silentPeer('report');
+    $bus = new EngineBus;
+
+    // The long-running engine's one connection answers once; the server then drops it, and inside the idle window nothing checks it.
+    expect($bus->nodeFeatures(9))->toBe(['file.read_content'])
+        ->and($bus->nodeFeatures(9))->toBe([])
+        // Each read of its own answers the report, however the last one ended.
+        ->and($bus->features(9, hrtime(true) / 1e9 + 1.0))->toBe(['file.read_content'])
+        ->and($bus->features(9, hrtime(true) / 1e9 + 1.0))->toBe(['file.read_content']);
+});
+
+it('tells a report that is missing or not answered from one without the feature', function (): void {
+    silentPeer('missing');
+    $bus = new EngineBus;
+
+    expect($bus->features(9, hrtime(true) / 1e9 + 1.0))->toBeNull()
+        ->and($bus->features(9, hrtime(true) / 1e9 + 1.0))->toBe(['file.read_content']);
+});
+
+it('answers no report from a bus that does not reply by the deadline', function (): void {
+    silentPeer();
+    $started = hrtime(true) / 1e9;
+
+    expect((new EngineBus)->features(9, $started + 0.3))->toBeNull()
+        ->and(hrtime(true) / 1e9 - $started)->toBeLessThan(0.5);
+});

@@ -3,9 +3,11 @@
 declare(strict_types=1);
 
 use App\Actions\Routes\AdmitRouteOperationAction;
+use App\Data\Operations\OperationData;
 use App\Domain\Certificates\LeafCertificateSigner;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineUnsupported;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Routes\NativeRoutePublicationInput;
@@ -27,11 +29,14 @@ use App\Models\Route;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Support\Facades\Queue;
 use Symfony\Component\Process\Process;
+use Tests\Support\ReportedNodeReads;
 
 uses(LazilyRefreshDatabase::class);
 
 beforeEach(function (): void {
     Queue::fake();
+    // The guard reads each Node's report as readable, with the features the test's bus reports.
+    app()->instance(NodeReadBus::class, new ReportedNodeReads);
     $this->mock(LeafCertificateSigner::class)->shouldReceive('rootCertificate')->andReturn('fixture-public-root');
     app()->instance(SwampDispatch::class, new class
     {
@@ -289,6 +294,23 @@ it('persists main\'s error code and failed step through the real projection when
     'the reload poll' => ['poll-{node}', 'http.probe_unmet', 'route.withdraw_failed', 'Withdraw site, remove cert-{node}'],
     'the sibling probe' => ['sibling-{node}', 'engine.sibling_failed', 'route.removal_check_failed', 'Check nothing is left-{node}'],
 ]);
+
+it('shows a Gateway step\'s refusal message as the Operation\'s error.detail, with main\'s code and failed step', function (): void {
+    config(['orbit.engine.kinds' => ['route.destroy']]);
+    [$node] = destroyFleet();
+    [$operation] = destroyAdmission(destroyFixture($node, 'gone', 'gone'));
+    $operation->update(['state' => [...$operation->state, 'swamp_run_id' => EngineRun::runIdOf($operation->id)]]);
+    // The guard's refusal as the engine records it (Engine::runLocal): its code and its message.
+    $failed = (new OperationEngineStep)->forceFill(['name' => "guard-{$node->id}", 'status' => 'failed', 'error_code' => 'owned_revision_conflict',
+        'error_detail' => "The Caddyfile on Node {$node->id} changed outside this Route.", 'on_failure' => false, 'optional' => false]);
+
+    app(RouteDestroyEngineFlow::class)->finish($operation, new EngineRun($operation->id, [$failed->name => $failed], 0, 1));
+
+    expect($operation->refresh()->error_code)->toBe('route.withdraw_failed')
+        ->and($operation->failed_step)->toBe("Withdraw site, remove cert-{$node->id}")
+        ->and(OperationData::fromModel($operation)->error)->toBe(['code' => 'route.withdraw_failed',
+            'detail' => "The Caddyfile on Node {$node->id} changed outside this Route.", 'stderr_recorded' => true]);
+});
 
 it('records no engine digests while route.destroy is not an engine kind', function (): void {
     config(['orbit.engine.kinds' => []]);

@@ -20,6 +20,14 @@ use LogicException;
  */
 final readonly class InstanceCompleteEngineFlow implements EngineDefinition
 {
+    /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
+    public const array Binding = [
+        'instance.complete' => self::class,
+    ];
+
+    /** It runs only on the engine, as part of `instance.create`'s flow: it is on whenever that kind is (`EngineKinds::Follows`). */
+    public const array Follows = ['instance.complete' => 'instance.create'];
+
     public function __construct(private InstanceCompleteProjection $projection) {}
 
     public function steps(Operation $operation): array

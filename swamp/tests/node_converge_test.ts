@@ -796,6 +796,35 @@ Deno.test("a record of the other kind's phases never matches and never refuses t
     await assertRejects(() => phaseDigests({ recorded_digests: { check: "1".repeat(64) } }, "1".repeat(64), roleSkippable));
 });
 
+// docs/reference/development-containers.md#idle-task-copies: a copy's abandoned runs hold no time, so a converge and a role Operation
+// that read the same list skip as before; the list moves a digest only when a turn ends abandoned or is settled.
+const abandonedT3 = (abandoned: unknown[]) => ({ project: "orbit-instances", container: "instance-2", program: "/opt/orbit-agent/current/bin/conn-server", abandoned,
+    files: [{ path: "/etc/systemd/system/t3.service.d/server.conf", mode: "0644", content: "ExecStart=t3 serve" }] });
+const abandonedRuns = [{ thread: "thread-a", run: "run-a" }, { thread: "thread-b", run: "run-b" }];
+
+Deno.test("a node converge whose host lists a copy's abandoned runs skips every phase on a repeat that reads the same list", async () => {
+    const host = (abandoned: unknown[]) => ({ roles: [{ assignment_id: 5, role: "app-dev", domain: "one.orbit", runtime: { instances: {
+        cidr: "10.46.0.0/24", ingress: [], machine_names: [], t3_files: [abandonedT3(abandoned)] } } }], selected_roles: ["app-dev"] });
+    const first = await prepared({}, { intent: host(abandonedRuns) });
+    assertEquals((await prepared(first.phases.digests, { intent: host(abandonedRuns), operationId: 42 })).phases.unchanged, [...skippable]);
+    assertEquals((await prepared(first.phases.digests, { intent: host([]) })).phases.unchanged, ["agent", "software", "tools", "network"]);
+});
+
+Deno.test("a role Operation whose runtime lists a copy's abandoned runs skips every role phase on a repeat that reads the same list", async () => {
+    const role = async (recorded: Record<string, string>, operationId: number) => {
+        const folder = await Deno.makeTempDir();
+        try {
+            await Deno.writeTextFile(`${folder}/intent.json`, JSON.stringify({ role: "app-dev", recorded_digests: recorded,
+                runtime: { instances: { t3_files: [abandonedT3(abandonedRuns)] } } }));
+            await Deno.writeTextFile(`${folder}/vars.yml`, "kind: node.role_converge\n");
+            await Deno.writeTextFile(`${folder}/inventory.yml`, "{}");
+            return await roleDigests(folder, operationId, []);
+        } finally { await Deno.remove(folder, { recursive: true }); }
+    };
+    const first = await role({}, 7);
+    assertEquals((await role(first.digests, 8)).unchanged, [...roleSkippable]);
+});
+
 Deno.test("a role Operation's digests skip every role phase only when its written input, kind and code did not move", async () => {
     const code = await Deno.makeTempDir();
     const role = async (recorded: Record<string, string>, { operationId = 7, vars = "kind: node.role_converge\nnote: operation-7\n" } = {}) => {

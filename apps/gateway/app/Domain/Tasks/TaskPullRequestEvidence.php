@@ -48,12 +48,13 @@ final readonly class TaskPullRequestEvidence
         if ($target->pull->draft) {
             throw new ResourceOperationException('tasks_pr.draft', 'The pull request is still a draft; take it out of draft first.', 409);
         }
-        $this->requireApproval($target, $head);
+        $this->requireApproval($group, $target, $head);
 
         return $target;
     }
 
-    private function requireApproval(TaskPullRequestTarget $target, string $head): void
+    /** The reviewer approved the head, or the approved commit whose approval carries to the head's check (docs/reference/tasks.md#a-carried-approval). */
+    private function requireApproval(Task $group, TaskPullRequestTarget $target, string $head): void
     {
         try {
             $reviews = $this->github->reviews($this->access->reviewsToken($target->repository), $target->repository, $target->number);
@@ -61,6 +62,13 @@ final readonly class TaskPullRequestEvidence
             throw $this->unreadable($exception);
         }
         $gate = PullRequestGate::manual($reviews, $head, self::reviewer());
+        // The reviewer's newest decision may approve any commit of the head's validated chain (TaskApprovalCarry::chain).
+        foreach ($gate === PullRequestGateState::Approved ? [] : array_slice(TaskApprovalCarry::onHead($group, $head), 1) as $source) {
+            if (is_string($source->commit_sha) && PullRequestGate::manual($reviews, $source->commit_sha, self::reviewer()) === PullRequestGateState::Approved) {
+                $gate = PullRequestGateState::Approved;
+                break;
+            }
+        }
         if ($gate !== PullRequestGateState::Approved) {
             throw new ResourceOperationException('tasks_pr.approval_missing', 'The reviewer has not approved this head.', 409, details: ['state' => $gate->value]);
         }

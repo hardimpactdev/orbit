@@ -23,6 +23,14 @@ interface NodeReadBus
     public function actions(int $node, float $deadline): array;
 
     /**
+     * The optional inputs the Node's executor last reported (its `features`); null when no report is readable by `$deadline`: the
+     * bus did not answer, or no report is under five minutes old. A readable report without the list answers it empty.
+     *
+     * @return list<string>|null
+     */
+    public function features(int $node, float $deadline): ?array;
+
+    /**
      * Content for one read's order, kept under `n<node>.<sha256>` as `MachineBus::putContent` keeps it; null when it went out and
      * no acknowledgement came by `$deadline`.
      *

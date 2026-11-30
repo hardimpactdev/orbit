@@ -5,13 +5,10 @@ declare(strict_types=1);
 namespace App\Domain\Engine;
 
 use App\Domain\Executor\ExecutorOrderSigner;
-use App\Domain\Instances\InstanceDestroyEngineFlow;
 use App\Domain\Operations\OperationBroadcaster;
 use App\Domain\Operations\OperationStatus;
 use App\Domain\Operations\OperationStore;
 use App\Domain\Operations\RoutePublicationHolds;
-use App\Domain\Processes\ProcessControlEngineFlow;
-use App\Domain\Routes\RouteUpdateEngineFlow;
 use App\Domain\Schedules\ScheduleEnableEngineFlow;
 use App\Domain\Tasks\TaskSyncEngineFlow;
 use App\Infrastructure\Executor\ExecutorJournalLookup;
@@ -47,43 +44,6 @@ final readonly class Engine
     public const string ProjectionFailed = 'engine.projection_failed';
 
     public const string ProjectionStep = 'projection';
-
-    /**
-     * Kinds whose target stays fenced until each sent step's terminal receipt: no budget fails a sent step, no expiry ends the
-     * Operation, and a lost receipt is sent again under the same step ID, so the executor's journal repeats the stored result.
-     */
-    private const array ReceiptBound = [InstanceDestroyEngineFlow::Kind, TaskSyncEngineFlow::Kind, ...ProcessControlEngineFlow::Kinds, ScheduleEnableEngineFlow::Kind, 'route.destroy',
-        RouteUpdateEngineFlow::Kind];
-
-    /**
-     * Actions a kind no longer sends, with the code a step bound to one ends with: an Operation bound before the release that retired
-     * them still names them. [retire] fails such a step while it is pending or sent, whatever its receipt, deadline or retry, so it
-     * never unlocks a later step, signs or publishes; a step that already ended keeps its outcome.
-     */
-    private const array RetiredActions = [InstanceDestroyEngineFlow::Kind => [InstanceDestroyEngineFlow::LegacyDns => 'route.withdrawal_failed',
-        InstanceDestroyEngineFlow::LegacyWithdraw => 'route.withdrawal_failed'],
-        RouteUpdateEngineFlow::Kind => RouteUpdateEngineFlow::RetiredActions, TaskSyncEngineFlow::Kind => TaskSyncEngineFlow::RetiredActions,
-        'process.start' => ProcessControlEngineFlow::RetiredActions, 'process.stop' => ProcessControlEngineFlow::RetiredActions,
-        'process.restart' => ProcessControlEngineFlow::RetiredActions,
-        ScheduleEnableEngineFlow::Kind => ScheduleEnableEngineFlow::RetiredActions];
-
-    /**
-     * The one successful receipt status each fenced action answers unless its step names another (`StepSpec::success`); any
-     * other success status is not its result.
-     */
-    private const array FencedSuccess = ['instance.destroy' => 'done', 'instance.fetch_branch' => 'output',
-        'tls.ensure_csr' => 'output',
-        // The fenced host primitives (ADR 0271 N3) each answer `applied` with their changes; `posix.acl.ensure` answers its
-        // changes and the paths its tree walk left out as output.
-        'file.ensure' => 'applied', 'dotenv.ensure' => 'applied', 'posix.acl.ensure' => 'output', 'ca.trust.ensure' => 'applied',
-        'systemd.unit.ensure' => 'applied', 'docker.container.ensure' => 'applied', 'config.apply' => 'applied', 'http.probe' => 'applied', 'file.read' => 'output', 'account.read' => 'output',
-        // The Incus reads (ADR 0271 N3) answer the instance or `absent`, and a pool's volumes, as output.
-        'incus.instance.read' => 'output', 'incus.volume.list' => 'output',
-        // A Process restart's unit and container reads answer the run they pin, and its restarts how they restarted, as output.
-        ProcessControlEngineFlow::UnitReadAction => 'output', ProcessControlEngineFlow::ContainerReadAction => 'output',
-        ProcessControlEngineFlow::UnitRestartAction => 'output', ProcessControlEngineFlow::ContainerRestartAction => 'output',
-        // The git family (ADR 0271 N3) answers its JSON as output.
-        'git.bundle.ensure' => 'output', 'git.fetch' => 'output', 'git.history.read' => 'output', 'git.ref.ensure' => 'output', 'git.worktree.read' => 'output'];
 
     public function __construct(private MachineBus $bus, private EngineKinds $kinds, private OperationStore $operations) {}
 
@@ -170,7 +130,7 @@ final readonly class Engine
      */
     private static function retire(Operation $operation, OperationEngineStep $step, int $now): bool
     {
-        $retired = self::RetiredActions[$operation->kind][$step->action] ?? null;
+        $retired = self::retiredActions($operation->kind)[$step->action] ?? null;
         if (is_array($retired)) {
             $field = (string) array_key_first($retired);
             $value = $operation->input[$field] ?? null;
@@ -224,9 +184,33 @@ final readonly class Engine
         return ($operation->state['swamp_run_id'] ?? null) === EngineRun::runIdOf($operation->id);
     }
 
+    /**
+     * The actions the kind's flow no longer sends, with their codes (`EngineDefinition::RetiredActions`).
+     *
+     * @return array<string, string|array<string, array<string, string>>>
+     */
+    private static function retiredActions(string $kind): array
+    {
+        $flow = EngineKinds::Definitions[$kind] ?? null;
+
+        return $flow === null ? [] : $flow::RetiredActions;
+    }
+
+    /** The one successful receipt status of a fenced action, as the flows that send it register it (`FencedSuccess`). */
+    private static function fencedSuccess(string $action): ?string
+    {
+        foreach (EngineKinds::Definitions as $flow) {
+            if (isset($flow::FencedSuccess[$action])) {
+                return $flow::FencedSuccess[$action];
+            }
+        }
+
+        return null;
+    }
+
     public static function receiptBound(string $kind): bool
     {
-        return in_array($kind, self::ReceiptBound, true);
+        return (EngineKinds::Definitions[$kind] ?? EngineDefinition::class)::ReceiptBound;
     }
 
     /**
@@ -282,7 +266,7 @@ final readonly class Engine
             return;
         }
         if ($receiptBound !== null) {
-            $success = $step->success ?? self::FencedSuccess[$step->action] ?? 'done';
+            $success = $step->success ?? self::fencedSuccess($step->action) ?? 'done';
             // An expired order and content the executor could not read never ran: only a terminal result settles the step.
             if (! in_array($status, [$success, 'failed', ...($success === 'done' ? [] : ['done', 'applied', 'output'])], true)
                 || ($line['action'] ?? null) !== $step->action || ($line['target'] ?? null) !== $step->target
@@ -710,7 +694,7 @@ final readonly class Engine
         try {
             $line = ['status' => 'output', 'stdout' => $definition->local($operation, $name, $this->run($operation->id))];
         } catch (EngineStepRefusal $refusal) {
-            $line = ['status' => 'failed', 'code' => $refusal->errorCode, ...($refusal->publicDetail ? ['detail' => mb_strcut($refusal->getMessage(), 0, 4096)] : [])];
+            $line = ['status' => 'failed', 'code' => $refusal->errorCode, 'detail' => mb_strcut($refusal->detail, 0, 4096)];
         } catch (Throwable $exception) {
             report($exception);
             $line = ['status' => 'failed', 'code' => 'engine.'.$name.'_failed'];

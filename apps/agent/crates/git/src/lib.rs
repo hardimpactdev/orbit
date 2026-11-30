@@ -1319,3 +1319,23 @@ pub(crate) fn ancestors(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub(crate) fn below(folder: &Path, relative: &[u8]) -> PathBuf {
     folder.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(relative))
 }
+
+/// The optional inputs that this family's actions take, each with its block of the capability report and the wire name of the
+/// action that takes it: the report (`features`) names those of the enabled actions, block by block, and the Gateway sends an
+/// input only to a Node that names it. The work tree read's block (6) comes before the docker family's (7), and the history
+/// read's and the fetch's (8) after it, as the report has always listed them.
+#[must_use]
+pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
+    &[
+        // `git.worktree.read` takes `renames`: a staged rename reads as one path, as `git status --porcelain=v1` lists it. And
+        // `counts_only`: `HEAD`, its branch, the top folder and the counts, with no path or other branch named. And
+        // `lossy_names`, `untracked_except`, `heads_bound` and `stashes_except`: names as U+FFFD, untracked paths left out,
+        // bounded branch and stash lists, and stash entries left out.
+        (6, "git.worktree.read", &["git.worktree.renames", "git.worktree.counts_only", "git.worktree.lossy_names", "git.worktree.untracked_except", "git.worktree.heads_bound", "git.worktree.stashes_except"]),
+        // `git.history.read` takes the queries `ref`, `common_paths`, `count_set` and `reached`, and `reachable` takes
+        // `not_remotes`, `skip`, and `tips_refs` with blob lists.
+        (8, "git.history.read", &["git.history.ref", "git.history.common_paths", "git.history.count_set", "git.history.reached", "git.history.reachable_not_remotes", "git.history.reachable_skip", "git.history.reachable_sets"]),
+        // `git.fetch` takes a bundle source without `into`: it imports the ref's objects and writes no ref.
+        (8, "git.fetch", &["git.fetch.objects_only"]),
+    ]
+}
