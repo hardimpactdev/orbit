@@ -4,12 +4,10 @@ description: "How development Instances and task copies run in unprivileged Incu
 covers:
   - apps/gateway/app/{Console/Commands/SyncKnownHostsCommand,Infrastructure/Ssh/KnownHostsStore,Infrastructure/Ssh/KnownHostsRepository,Models/ProofSeed,Domain/Proof/ProofSeeds,Models/InstanceRuntime,Actions/Nodes/AllocateInstanceBridgeAction,Domain/Nodes/NodeBridges,Console/Commands/RefreshNestedFleetsCommand,Console/Commands/InstanceIdMapSizeCommand,Console/Commands/InstanceInnerVolumeCommand,Console/Commands/InstancePhpIndexCommand,Domain/Tasks/TaskTurn,Domain/Tasks/TaskTurnProjection}.php
   - apps/gateway/app/Domain/Instances/{InstanceRuntimePowerState,ContainerNodes,InstanceHostIntent,InstanceImage,InstanceFolderPlan,InstanceNotes,InstanceAgentInstructions,InstanceContainer,InstanceEgress,DevelopmentMail,DevelopmentInstanceCreateProjection,ClonePublication,NestedFleetIntent,NestedFleetRefresh,PhpSymbolIndex,PhpSymbolIndexRefresh,IsolatedIdRanges,InstanceOperationAlerts,InstanceModelRoute,InstanceGitHubKey,PublicGitHubReadToken}.php
-  - apps/gateway/{app/Http/{Controllers/Api/InstanceGitHubTokenController,Middleware/RequireInstanceGitHubKey}.php,routes/api/github-token.php,database/migrations/2027_04_01_000000_add_github_key_to_instance_runtimes.php}
-  - swamp/{ansible/files/instance-github-token.py,tests/instance_github_token_test.py}
   - apps/gateway/app/Domain/{InstanceMigration/**,Instances/Environment/DevelopmentCreateEnvironment.php,Instances/Deployment/{ContainerDeployOutcome,DevelopmentDeploySteps}.php}
   - apps/gateway/database/migrations/2027_02_{04_000000_add_seed_commit_to_instance_runtimes,04_000002_add_operation_owner_to_instance_runtimes,05_000001_clear_completed_container_default_projections,05_000002_clear_completed_container_default_projections_by_route_target,25_000000_create_proof_seeds,26_000000_add_ci_bridge_to_nodes,26_000001_release_an_unused_instance_bridge,27_000000_add_seed_sender_id_to_nodes,28_000000_allow_a_proof_copy_clone_on_its_seed_node}.php
-  - swamp/{ansible/{instance-container.yml,instance_php_index.py,instance-container-destroy.yml,instance_node_runtime.py,instance_fleet_shrink.py,instance_fleet_runtime.py,tasks/instance-fleet-runtime.yml,instance_migrate_git.py,tasks/instance-node-runtime.yml,tasks/instance-container-phase.yml,tasks/instance-container-run-phase.yml},scripts/instance_clone{,_guest}.py,ansible/instance_{bridge,network,node_services}.py,extensions/behaviors/operations/instance-dev-command/result.ts,ansible/task-copy-turn.yml,workflows/workflow-operation-{task-copy-turn,instance-php-index}.yaml,extensions/behaviors/operations/task-copy-turn/*}
-  - apps/gateway/{config/instances.php,database/migrations/{2027_02_03_000000_create_instance_runtimes,2027_02_11_000001_add_workspace_baseline_to_instance_runtimes,2027_02_12_000000_add_idle_watch_started_at_to_instance_runtimes,2027_02_15_000000_add_t3_port_last_to_nodes,2027_02_16_000000_add_idmap_size_to_instance_runtimes,2027_02_16_000001_add_id_ranges_to_nodes}.php,resources/instances/{notes/**,frankenphp.Caddyfile,workspace-git-read.py,id-map-read.py},app/Infrastructure/Instances/{ContainerWorkspaceRead,NodeIdMapRead}.php}
+  - swamp/{tests/instance_github_token_test.py,ansible/{files/instance-github-token.py,instance-container.yml,instance_php_index.py,instance-container-destroy.yml,instance_node_runtime.py,instance_fleet_shrink.py,instance_fleet_runtime.py,tasks/instance-fleet-runtime.yml,instance_migrate_git.py,tasks/instance-node-runtime.yml,tasks/instance-container-phase.yml,tasks/instance-container-run-phase.yml},scripts/instance_clone{,_guest}.py,ansible/instance_{bridge,network,node_services}.py,extensions/behaviors/operations/instance-dev-command/result.ts,ansible/task-copy-turn.yml,workflows/workflow-operation-{task-copy-turn,instance-php-index}.yaml,extensions/behaviors/operations/task-copy-turn/*}
+  - apps/gateway/{config/instances.php,database/migrations/{2027_02_03_000000_create_instance_runtimes,2027_02_11_000001_add_workspace_baseline_to_instance_runtimes,2027_02_12_000000_add_idle_watch_started_at_to_instance_runtimes,2027_02_15_000000_add_t3_port_last_to_nodes,2027_02_16_000000_add_idmap_size_to_instance_runtimes,2027_02_16_000001_add_id_ranges_to_nodes}.php,resources/instances/{notes/**,frankenphp.Caddyfile,workspace-git-read.py,id-map-read.py},app/Infrastructure/Instances/{ContainerWorkspaceRead,NodeIdMapRead}.php,app/Http/{Controllers/Api/InstanceGitHubTokenController,Middleware/RequireInstanceGitHubKey}.php,routes/api/github-token.php,database/migrations/2027_04_01_000000_add_github_key_to_instance_runtimes.php}
   - swamp/ansible/tasks/{instance-host,instance-folder,instance-image,instance-egress,instance-network-check,instance-network-nic-check,instance-network-move,instance-network-move-nic,instance-bridge-rules,instance-bridge-refresh,instance-mail}.yml
   - '{bin/conn-release-pin,apps/gateway/app/{Domain/ConnServer/**,Models/ConnServerNode.php,Http/Requests/Fleet/AdmitConnServerRolloutRequest.php,Infrastructure/MachineSoftware/ConnServerRelease*.php},apps/gateway/resources/machine-software/conn-server-releases.yaml,apps/gateway/database/migrations/{2027_03_25_000000_create_conn_server_nodes_table,2027_03_26_000000_rename_node_8_conn_server_service,2027_03_27_000001_add_conn_server_withdrawal}.php,swamp/{workflows/workflow-operation-fleet-conn-server-rollout.yaml,ansible/{t3_copy_rpc.mjs,conn-server-rollout.yml,files/conn-server-probe.py,tasks/conn-server-*.yml},tests/workflow_conn_server_rollout_test.ts}}'
 ---
@@ -185,15 +183,32 @@ Containers have no direct DNS (`raw.dnsmasq=port=0`). All outbound HTTP/HTTPS go
 
 ### GitHub read token
 
-Every container on a Node leaves through the Node's one egress address, and Composer downloads GitHub dists through `api.github.com`, so anonymous containers share that address's 60 calls an hour. Each container's Composer instead uses a token of Orbit's [GitHub App](/reference/github-app):
+Every container on a Node leaves through the Node's one egress address. Composer downloads GitHub dists through `api.github.com`, so anonymous containers would share that address's 60 calls an hour. Each container's Composer uses a token of Orbit's [GitHub App](/reference/github-app) instead. npm and Bun install from their registries and never call `api.github.com`, so they get no token.
 
-- **Key.** Every container's model environment (`~/.config/orbit/model.env`) holds `ORBIT_GITHUB_KEY` and `ORBIT_GITHUB_API`, written at each create, clone and migrate. The key opens only the token route; a task copy's [copy key](#the-copy-key) stays apart. The Gateway keeps its SHA-256 hash on the runtime, and a destroy deletes it.
-- **Route.** `GET /orbit/v1/github/token` on the Node's [model forwarder](/reference/ai-router#orbit-routes-for-task-copies) goes to `/api/v1/github/token`. It requires the container's key from its own Node's WireGuard address and allows 12 calls an hour per container. It returns `token` and `expires_at`: an App installation token with only `metadata: read`, on one repository GitHub reports public (`ORBIT_GITHUB_PUBLIC_READ_REPOSITORY`, default `hardimpactdev/orbit`). Such a token reads only public data, at the App's rate limit; Composer's public dists need no `contents` scope. Every container shares one token for 15 minutes, so an answer keeps at least 45 minutes.
-- **Refresher.** Root's `orbit-github-token.timer` runs `/usr/local/libexec/orbit-github-token` 30 seconds after boot and every 40 minutes. It sets `github-oauth.github.com` in `auth.json` under `~/.config/composer` and `~/.composer` of root, `agent` and `www-data` (mode `0600`, owned by each user), and under `/opt/orbit/composer` where it exists. Other entries stay. It keeps the token and expiry in root's `/var/lib/orbit/github-token.json`. A failed refresh keeps the token until it expires, then removes the entry, and Composer reads anonymously again. Nothing lands in the workspace.
-- **Nested fleet.** On a host with Incus, the refresher also writes the token into every running container: the nested fleet's Nodes, and through them their Instances, up to three levels. A nested Gateway mints no token.
-- **npm.** npm and Bun install from their registries and do not call `api.github.com`, so they get no token.
+#### The GitHub key
 
-The image and the Node converge write the program and its units. A clone gets the units with its boot files and the program from its seed. A container that was running at the converge, or a copy of an older seed, starts the timer at its next boot or seed retake.
+Every container's model environment (`~/.config/orbit/model.env`) holds `ORBIT_GITHUB_KEY` and `ORBIT_GITHUB_API`. Each create, clone and migrate writes a new key. The key opens only the token route; a task copy's [copy key](#the-copy-key) stays apart. The Gateway keeps only its SHA-256 hash on the runtime, and a destroy deletes it.
+
+#### The token route
+
+`GET /orbit/v1/github/token` on the Node's [model forwarder](/reference/ai-router#orbit-routes-for-task-copies) goes to `/api/v1/github/token`. The route requires the container's key, sent from its own Node's WireGuard address. It allows 12 calls an hour per container.
+
+The answer holds `token` and `expires_at`. The token is an App installation token with only `metadata: read`. Its one repository must be public on GitHub: `ORBIT_GITHUB_PUBLIC_READ_REPOSITORY`, by default `hardimpactdev/orbit`. Such a token reads only public data, at the App's rate limit. Composer's public dists need no `contents` scope. All containers share one token for 15 minutes, so each answer has at least 45 minutes left.
+
+#### The refresher
+
+Root's `orbit-github-token.timer` runs `/usr/local/libexec/orbit-github-token` 30 seconds after boot and every 40 minutes. The refresher sets `github-oauth.github.com` in each global Composer `auth.json`:
+
+| Folder | Users |
+| --- | --- |
+| `~/.config/composer` and `~/.composer` | root, `agent` and `www-data`, each file `0600` and owned by its user |
+| `/opt/orbit/composer` | its owner, when the folder exists |
+
+Other entries in the file stay, and nothing lands in the workspace. Root's `/var/lib/orbit/github-token.json` keeps the token and its expiry. When a refresh fails, the old token stays until it expires. Then the refresher removes the entry, and Composer reads anonymously again.
+
+On a host with Incus, the refresher also writes the token into every running container, up to three levels down. This covers a nested fleet's Nodes and, through them, its Instances. A nested Gateway mints no token.
+
+The image and the Node converge write the program and its units. A clone gets the units with its boot files and the program from its seed. A container that was running at the converge starts the timer at its next boot. A copy of an older seed starts it after the seed is retaken.
 
 ### Model access
 
