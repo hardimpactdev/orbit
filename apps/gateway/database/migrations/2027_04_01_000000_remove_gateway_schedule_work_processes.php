@@ -18,7 +18,8 @@ return new class extends Migration
             ->where('name', 'schedule-work')->get(['id', 'runtime_config']);
         foreach ($rows as $row) {
             $config = json_decode((string) $row->runtime_config, true);
-            if (is_array($config) && ($config['command'][2] ?? null) === 'schedule:work') {
+            $command = is_array($config) ? ($config['command'] ?? null) : null;
+            if (is_array($command) && ($command[2] ?? null) === 'schedule:work') {
                 DB::table('processes')->where('id', $row->id)->delete();
             }
         }
