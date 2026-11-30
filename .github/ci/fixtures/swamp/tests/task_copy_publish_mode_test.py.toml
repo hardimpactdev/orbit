@@ -1,0 +1,20 @@
+file = "swamp/tests/task_copy_publish_mode_test.py"
+slices = false
+cost = 18
+cases = [
+  "test_a_public_mode_word_carried_only_by_mode_keys_is_no_value",
+  "test_a_public_mode_word_that_another_line_also_carries_is_still_a_value",
+  "test_a_mode_key_holds_no_exempt_value_outside_its_public_words",
+  "test_the_whole_file_of_mode_keys_alone_is_still_refused"
+]
+inputs = [
+  "swamp/tests/task_copy_publish_test.py",
+  "swamp/workflows/workflow-operation-task-publish.yaml"
+]
+
+# ESTIMATE: local python3 -I, one case at a time (load 18-30): 1.29s, 2.06s, 2.34s, 0.33s, each x 2.1, rounded up, plus 1.
+[case_costs]
+"test_a_public_mode_word_carried_only_by_mode_keys_is_no_value" = 4
+"test_a_public_mode_word_that_another_line_also_carries_is_still_a_value" = 6
+"test_a_mode_key_holds_no_exempt_value_outside_its_public_words" = 6
+"test_the_whole_file_of_mode_keys_alone_is_still_refused" = 2
