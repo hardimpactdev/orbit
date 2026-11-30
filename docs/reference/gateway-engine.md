@@ -47,6 +47,37 @@ An admitted `instance.finalize` bypasses `EngineKinds::routes()` and calls `Engi
 | `tasks.sync` (task copies) | `fetch`, the import and work reads, `move`, `clear-*`, `clear_after_failure-*` | `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure`, `account.read` |
 
 
+### A plan inside a kind, chosen per Project
+
+`instance.create`, `instance.complete` and `instance.finalize` each move to composed catalogue primitives (ADR 0271 row 2) through two plans: `composed`, and `predating`, which is main's steps unchanged. A Project chooses the plan per kind with its `engine_composed` list ([Projects](/reference/projects#fields); `orbit project:update <project> --engine-composed <kind,...>`). The list is empty by default, so every Project starts dark. The allowed kinds are `EngineKinds::Composable`, which gathers each flow's `Composable` constant, as `Binding` and `Follows` are gathered.
+
+One rule, `EngineKinds::composes()`, says whether an Operation's own kind is in its target Instance's Project list. A kind that follows another counts by its own name, not by the kind it follows. A flow's `plan()` (`EnginePlans`) answers `composed` only when all of these hold:
+
+- `composes()` holds for the Operation.
+- The Node reports every action and feature of the composed steps.
+- For `instance.create`: the default's `seed_composable` is true.
+- For `instance.complete`: the completion has no `database`, `server_database` or `server_valkey`, and its create recorded `services: seed`.
+
+Otherwise the plan is `predating`. A Project, Node report or seed it cannot read also gives `predating`.
+
+A seed take records `seed_composable` on the default's runtime, beside `seed_commit` and `seed_taken_at`. It is true when the seed writer reports that the seed holds `/etc/orbit/seed-manifest.json` (`seed_manifest`) and a converted app account (`app_account_converted`). A take that reports neither leaves it null, and a default with no fact is not composable.
+
+Admission stores the plan in the Operation's input before `Engine::start()`. For `instance.create` and `instance.complete`, `StartSwampRun` stores it after `EngineKinds::routes()`, which checks the steps of the plan it binds. For `instance.finalize`, the finalize admission stores it. The steps read only the stored plan (`EngineKinds::planOf`), so a Project toggle, a Node report or a seed change after admission never switches a running Operation.
+
+For `instance.create` and `instance.complete`, the gates apply in this order:
+
+1. With no `instance.create` in `ORBIT_ENGINE_KINDS`, the Operation runs on Swamp, whatever the Project says.
+2. With the kind on and the Project dark, it runs the predating plan.
+3. With the kind on, the Project enabled and every condition true, it runs the composed plan.
+
+A completion with work runs on Swamp under either plan, because its steps throw `EngineUnsupported`.
+
+`instance.finalize` has no Swamp workflow and no Swamp fallback. Its admission (`InstanceFinalize`, from a [reserved clone](/reference/conn#reserve-a-clone)'s finalize) reads neither `ORBIT_ENGINE_KINDS` nor `EngineKinds::routes()`. It chooses the plan from the Project and the Node, stores it with the Operation, and calls `Engine::start()`. A dark Project, or a Node without the composed steps' primitives, gets the predating plan, main's `fetch` and `names`.
+
+No composition has landed yet, so each kind's composed plan still holds main's steps. Each composition replaces them in its own pull request. The predating plans, `engine_composed`, `Composable` and `seed_composable`'s role in admission are a rollout record. They are deleted in the pull request that moves the last Project.
+
+`instance.fleet` keeps its admission by capability and takes no Project switch. Its composed steps are live, and a Node without their primitives already runs its predating plan ([instance.fleet](#instancefleet)). A Project switch would turn every Project's live fleet wait back to the predating plan by default.
+
 Each flow declares what the engine needs of its kind beside its steps (`EngineDefinition`): whether it is `ReceiptBound`, its `RetiredActions`, and the `FencedSuccess` status of each fenced action it sends. The engine gathers them through `EngineKinds::Definitions`, so a new flow or action edits its own flow and no list in `Engine.php`.
 
 ### route.create
@@ -235,6 +266,8 @@ The engine runs container clone creation (including task copies, Conn clones, Pr
 
 The Gateway unseals the sessions without using a vault and records `route_publication: deferred` (`engine_completion`), leaving Route publication to `instance.complete` on Swamp.
 
+It has two plans ([A plan inside a kind](#a-plan-inside-a-kind-chosen-per-project)). `predating` runs the steps above. `composed` runs for a Project with `instance.create` in `engine_composed` whose default's seed is composable. Until its composition lands, `composed` holds the same steps.
+
 ### instance.destroy
 
 The engine accepts `--force` for one container clone in development. The clone cannot be the default and must have a saved Incus identity. The plan cannot require database or Valkey cleanup, Process or Schedule teardown, custom teardown, a CI hold release, or waiting for a create or completion. The Node must report every catalogue primitive the removal composes, and each feature it needs of them (below), independently of `instance.create`. Other removals keep their full Swamp workflow.
@@ -393,7 +426,9 @@ While the run holds its lock, any admission for that Schedule, a create's reserv
 
 The engine runs `task:sync` of a [task copy](/reference/tasks#bring-main-into-a-copy) (an intent with `copy`) as the chart `docs/cli/task/engine/sync.mmd` draws it. After `instance.fetch_branch` it composes [catalogue primitives](/reference/executor#primitives) alone, on the Node or in the copy (`at`, user `agent`).
 
-The copy's Node must report these actions: `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`. It must also report the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only`, `git.worktree.renames`, `git.worktree.counts_only` and `git.at_safe_directory`, which every git step with `at` needs to read the copy's work tree as `agent`. An executor without one of the git features, such as the 0.44.0 pin, runs the whole sync on Swamp. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
+The copy's Node must report these actions: `instance.fetch_branch`, `git.history.read`, `git.worktree.read`, `git.ref.ensure`, `git.bundle.ensure`, `git.fetch`, `file.ensure` and `account.read`. It must also report the features `instance.fetch_seed`, `git.history.ref`, `git.history.common_paths`, `git.fetch.objects_only`, `git.worktree.renames`, `git.worktree.counts_only`, `git.at_safe_directory` and `git.at_overridden_keys`. Every git step with `at` needs the last two to read the copy's work tree as `agent`, also when its configuration sets `core.hooksPath`, as Vite+'s hooks do.
+
+An executor without one of the git features, such as the 0.44.0 pin, runs the whole sync on Swamp. The intent must name the group's own running copy on that Node, with its runtime, branch, mirrors and published commits in the flow's shape. Any other intent, a Project that reads with the Gateway's GitHub CLI login, or a Node without one of them runs the whole `operation-task-sync-copy` workflow.
 
 | Step | After | What it does |
 | --- | --- | --- |
@@ -520,9 +555,13 @@ A seed without the unit takes up to about 30 file reads of each file in its 30 s
 
 When `instance.create` recorded `services: seed` and no database, Valkey ACL user, deferred Route, custom Process, or nested fleet start remains on the Node, `instance.complete` settles immediately on the engine with zero steps ([A completion with nothing left](/reference/development-containers#a-completion-with-nothing-left)).
 
+It has two plans ([A plan inside a kind](#a-plan-inside-a-kind-chosen-per-project)). `predating` is this zero-step completion, and any other completion runs on Swamp. `composed` runs for a Project with `instance.complete` in `engine_composed`, for a completion with no database or Valkey whose create recorded `services: seed`. Until its composition lands, `composed` holds the same steps.
+
 ### instance.finalize
 
 For a [reserved clone](/reference/conn#reserve-a-clone), `instance.finalize` runs `fetch` (`instance.fetch_branch`) when switching branches, then `names` (`instance.names`) to update the copy's branch and machine names. `names` sends `SIGHUP` first to live-reload Conn Server and preserve active connections, restarting T3 once only if reload fails, then polls until the new label appears.
+
+It has two plans ([A plan inside a kind](#a-plan-inside-a-kind-chosen-per-project)). `predating` runs `fetch` and `names` on the instance actions above. `composed` runs for a Project with `instance.finalize` in `engine_composed`. Until its composition lands, `composed` holds the same steps.
 
 ### The workspace read
 
@@ -534,7 +573,7 @@ The workspace unsaved-work read (`ContainerWorkspaceRead`) is no kind. Conn's Re
 | `instance.work_read` without all of the above | The predating signed read |
 | Neither, or a Gateway without a bus | The SSH reader, exactly as before |
 
-The features are `git.at_safe_directory` (guest Git reads a `.git` that `agent` does not own, as in ordinary copies, only with `safe.directory` for the order's path), `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.counts_only`, `git.worktree.heads_bound`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_sets` and `git.history.reachable_skip`. The composed read keeps main's answer, field for field, and its reasons:
+Two features let the read reach a copy's work tree. With `git.at_overridden_keys` the git family reads a work tree whose configuration sets `core.hooksPath`, as Vite+'s hooks do, instead of refusing it. With `git.at_safe_directory` guest Git reads a `.git` that `agent` does not own, as in ordinary copies, only with `safe.directory` for the order's path. The other features are `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.counts_only`, `git.worktree.heads_bound`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_sets` and `git.history.reachable_skip`. The composed read keeps main's answer, field for field, and its reasons:
 
 | Step | Read | Failure |
 | --- | --- | --- |

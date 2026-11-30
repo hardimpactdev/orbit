@@ -46,6 +46,8 @@ final readonly class UpdateProjectData
         public bool $defaultAutoDeploy = true,
         /** The server of the Project's containers that Orbit reserves after the change; null leaves it. */
         public ?ContainerServer $containerServer = null,
+        /** @var list<string>|null the kinds whose composed plan the Project runs (EngineKinds::composes); null leaves them, `[]` clears them */
+        public ?array $engineComposed = null,
     ) {}
 
     public function hasChanges(): bool
@@ -62,7 +64,7 @@ final readonly class UpdateProjectData
             || $this->taskWorkspaceRoutedProvided
             || $this->reviewAndMergeProvided
             || $this->mergeCheckProvided || $this->nestedFleetProvided || $this->taskAgents !== [] || $this->taskPrModeProvided || $this->defaultAutoDeployProvided
-            || $this->containerServer !== null;
+            || $this->containerServer !== null || $this->engineComposed !== null;
     }
 
     /** The nested-fleet flag travels alone, so its refusal has no other write to undo. */
@@ -71,7 +73,7 @@ final readonly class UpdateProjectData
         return $this->code !== null || $this->name !== null || $this->typeProvided || $this->sourceAccessProvided
             || $this->taskCheckProvided || $this->taskWorkspaceRoutedProvided || $this->reviewAndMergeProvided || $this->mergeCheckProvided
             || $this->taskAgents !== [] || $this->taskPrModeProvided || $this->defaultAutoDeployProvided || $this->hasReconcilableChanges()
-            || $this->containerServer !== null;
+            || $this->containerServer !== null || $this->engineComposed !== null;
     }
 
     /** Settings that change only the Project row, under the Instance operation lock. */
@@ -79,7 +81,7 @@ final readonly class UpdateProjectData
     {
         return $this->name !== null || $this->taskCheckProvided || $this->taskWorkspaceRoutedProvided
             || $this->reviewAndMergeProvided || $this->mergeCheckProvided || $this->nestedFleetProvided || $this->taskAgents !== [] || $this->taskPrModeProvided || $this->defaultAutoDeployProvided
-            || $this->containerServer !== null;
+            || $this->containerServer !== null || $this->engineComposed !== null;
     }
 
     public function hasReconcilableChanges(): bool
@@ -109,6 +111,8 @@ final readonly class UpdateProjectData
             'default_auto_deploy' => $this->defaultAutoDeployProvided ? $this->defaultAutoDeploy : null,
             'task_agents' => $this->taskAgents,
             'container_server' => $this->containerServer?->value,
+            // Only when given: an update without it keeps the fingerprint of the revision before it, so an update in flight resumes.
+            ...($this->engineComposed === null ? [] : ['engine_composed' => $this->engineComposed]),
             'provided' => [
                 $this->typeProvided,
                 $this->slugProvided,

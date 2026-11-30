@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Domain\Certificates\LeafCertificateSigner;
+use App\Domain\Engine\EngineKinds;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\StepSpec;
@@ -206,6 +207,33 @@ it('finalizes a ready reservation: the name at once under the Instance lock, the
         ->and($instance->refresh()->branch)->toBe('fix-login')
         ->and(reservationCall($this->phone, 'GET', "reservations/{$reservation->id}")->json('data.state'))->toBe('finalized');
 });
+
+it('binds the finalize\'s plan at its admission from the Project and the Node, and the stored plan outlives a toggle', function (array $composed, ?string $missing, string $plan): void {
+    $bus = Mockery::mock(MachineBus::class)->shouldIgnoreMissing();
+    $bus->shouldReceive('nodeActions')->andReturn(array_values(array_diff(ExecutorOrderSigner::Actions, [$missing])));
+    $bus->shouldReceive('nodeFeatures')->andReturn([]);
+    $bus->shouldReceive('nodeTargetActions')->andReturn([]);
+    $bus->shouldReceive('putContent')->andReturn(['sha256' => str_repeat('a', 64)]);
+    app()->instance(MachineBus::class, $bus);
+    $default = reservationDefault($this->beast);
+    $reservation = reserve($this->phone, $default);
+    reservationCreated($reservation);
+    $default->project->update(['engine_composed' => $composed]);
+
+    $response = reservationCall($this->phone, 'POST', "reservations/{$reservation->id}/finalize", ['name' => 'fix-login'])->assertAccepted();
+
+    $id = $response->json('data.id');
+    expect(Operation::query()->findOrFail($id)->input['plan'])->toBe($plan);
+    // After admission the Project's switch flips: the finalize reads back the plan admission stored.
+    $default->project->update(['engine_composed' => $composed === [] ? ['instance.finalize'] : []]);
+    expect(Operation::query()->findOrFail($id)->input['plan'])->toBe($plan)
+        ->and(EngineKinds::planOf(Operation::query()->findOrFail($id)))->toBe($plan);
+})->with([
+    'a dark Project' => [[], null, EngineKinds::Predating],
+    'an enabled Project' => [['instance.finalize'], null, EngineKinds::Composed],
+    'an enabled Project on a Node without instance.names' => [['instance.finalize'], 'instance.names', EngineKinds::Predating],
+    'another kind enabled' => [['instance.create'], null, EngineKinds::Predating],
+]);
 
 it('refuses a finalize under a name another Instance holds, and keeps the reservation', function (): void {
     $default = reservationDefault($this->beast);
