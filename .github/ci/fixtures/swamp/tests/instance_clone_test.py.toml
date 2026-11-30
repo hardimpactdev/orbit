@@ -128,7 +128,7 @@ cases = [
   "test_refuses_without_a_vault_copy_or_value_and_runs_nothing",
 ]
 file = "swamp/tests/instance_clone_test.py"
-cost = 151
+cost = 150
 inputs = [
   "bin/swamp-shape-gate",
   "swamp/ansible/ansible.cfg",
@@ -165,7 +165,7 @@ inputs = [
   "test_deleted_existing_branch_never_falls_back_to_seed_or_local_ref" = 2
   "test_deleted_base_is_not_a_new_branch_at_seed" = 2
   "test_unreadable_remote_fails_without_creating_a_branch" = 2
-  "test_unreachable_frozen_commit_fails_without_using_current_tip" = 2
+  "test_unreachable_frozen_commit_fails_without_using_current_tip" = 1 # the whole file ran 126 cases in 25.5 s locally on 2026-11-30
   "test_clone_writes_proxy_and_own_acl_and_reject_defaults_before_start" = 2
   "test_clone_launch_applies_mail_without_another_playbook" = 2
   "test_clone_uses_the_admitted_common_acl_name" = 1
