@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace App\Domain\Routes;
 
 use App\Domain\Engine\EngineStepRefusal;
-use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\ExecutorOrderSigner;
 use Throwable;
@@ -26,12 +25,29 @@ final readonly class CaddyfileContentRead
     /** One read's budget on the bus. */
     private const float SendSeconds = 4.0;
 
-    public function __construct(private NodeReadBus $reads, private MachineBus $bus) {}
+    /** The pause before the executor's report is asked again. */
+    private const int ReportPauseMicroseconds = 500_000;
 
-    /** Whether the Node's executor reads a file's content. */
-    public function available(int $node): bool
+    public function __construct(private NodeReadBus $reads) {}
+
+    /**
+     * Whether the Node's executor reads a file's content, by its report read on a connection of its own. A report the bus does not
+     * answer, or none under five minutes old, is asked again until `$deadline`: it says nothing about the feature, so it never
+     * stands for a Node without it. Still unreadable then, it refuses as an unread Caddyfile does (`route.withdraw_failed`).
+     */
+    public function available(int $node, float $deadline): bool
     {
-        return in_array(self::Feature, $this->bus->nodeFeatures($node), true);
+        $now = static fn (): float => hrtime(true) / 1e9;
+        while (true) {
+            $features = $this->reads->features($node, min($deadline, $now() + self::SendSeconds));
+            if ($features !== null) {
+                return in_array(self::Feature, $features, true);
+            }
+            if ($now() + self::ReportPauseMicroseconds / 1e6 >= $deadline) {
+                throw new EngineStepRefusal('route.withdraw_failed', "The executor report of Node {$node} could not be read.");
+            }
+            usleep(self::ReportPauseMicroseconds);
+        }
     }
 
     /**
@@ -64,7 +80,7 @@ final readonly class CaddyfileContentRead
             }
             if (($line['status'] ?? null) !== 'output') {
                 $code = is_string($line['code'] ?? null) ? $line['code'] : (is_string($line['reason'] ?? null) ? $line['reason'] : 'no answer');
-                throw new EngineStepRefusal('route.withdraw_failed', "The Caddyfile on Node {$node} could not be read: {$code}.");
+                throw new EngineStepRefusal('route.withdraw_failed', "The Caddyfile on Node {$node} could not be read.", "The Caddyfile on Node {$node} could not be read: {$code}.");
             }
             $read = is_string($line['stdout'] ?? null) ? json_decode($line['stdout'], true) : null;
             if (is_array($read) && ($read['state'] ?? null) === 'absent') {

@@ -679,3 +679,13 @@ it('leaves no more access than main\'s break_when after one failed or cancelled 
     expect(array_diff($ran, $main))->toBe([])
         ->and(array_values(array_diff(array_map(static fn (int $index): string => "site-3-acl-{$index}", ($order < 11 ? range($order + 1, 11) : [])), $later)))->toBe([]);
 })->with(['the deny defaults' => 0, 'the deny' => 1, 'a passage' => 4, 'the grant defaults' => 8, 'the grant' => 10, 'the storage grant' => 11]);
+
+it('keeps the paths a Node\'s access order named out of the refusal\'s detail (Codex round 1)', function (): void {
+    $secret = '/home/orbit/apps/shop/.env.sk_live_SYNTHETIC0123456789';
+    $run = routeRun(['site-3-acl-0' => aclAnswer(['skipped_foreign_owner' => 1], [['path' => $secret, 'reason' => 'foreign_owner']])]);
+
+    expect(fn () => app(RouteEngineFlow::class)->local(routeOperation(routePlan(['acl' => routeAccess()])), 'site-3-aclcheck-0', $run))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('route.publish_failed')
+            ->and($refusal->detail)->toBe('Step [site-3-acl-0] left out paths the access command changes.')
+            ->and($refusal->getMessage())->toContain($secret));
+});

@@ -15,6 +15,7 @@ use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\EngineStepRefusal;
 use App\Domain\Engine\EngineUnsupported;
 use App\Domain\Engine\MachineBus;
+use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\ExecutorOrderSigner;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Extensions\ExtensionStore;
@@ -69,6 +70,7 @@ use Mockery\MockInterface;
 use Orbit\Extensions\Conn\Domain\ConnInstanceLifecycle;
 use Orbit\Extensions\Conn\Models\ConnEnvironment;
 use Orbit\Extensions\Conn\Models\ConnPairing;
+use Tests\Support\ReportedNodeReads;
 
 uses(LazilyRefreshDatabase::class);
 require_once __DIR__.'/ContainerInstanceHelpers.php';
@@ -248,6 +250,8 @@ function configureDestroyEngine(): void
 {
     $pair = sodium_crypto_sign_keypair();
     config(['orbit.engine.kinds' => ['instance.destroy'], 'orbit.executor.signing_key' => base64_encode(sodium_crypto_sign_secretkey($pair))]);
+    // A read of a Node's report on a connection of its own answers what the test's bus reports.
+    app()->instance(NodeReadBus::class, new ReportedNodeReads);
 }
 
 function destroyBus(): MockInterface
@@ -1716,13 +1720,16 @@ it('projects a failed withdrawal step as the Swamp run\'s Route withdrawal failu
     destroyBus();
     $operation = routeOwningDestroy($clone);
     $operation->forceFill(['status' => 'running', 'state' => ['swamp_run_id' => EngineRun::runIdOf($operation->id)]])->save();
-    $failed = (new OperationEngineStep)->forceFill(['name' => str_replace('<node>', (string) $clone->node_id, $name), 'node_id' => $clone->node_id, 'status' => 'failed', 'error_code' => 'owned_revision_conflict']);
+    // The guard's refusal as the engine records it: its code and its message.
+    $failed = (new OperationEngineStep)->forceFill(['name' => str_replace('<node>', (string) $clone->node_id, $name), 'node_id' => $clone->node_id, 'status' => 'failed', 'error_code' => 'owned_revision_conflict',
+        'error_detail' => "The Caddyfile on Node {$clone->node_id} changed outside this Route."]);
 
     app(DevelopmentInstanceDestroyProjection::class)->applyEngine($operation, new EngineRun($operation->id, [$failed->name => $failed], 1_800_000_000_000, 1_800_000_001_000));
 
     $operation->refresh();
     expect($operation->error_code)->toBe('route.withdrawal_failed')
         ->and($operation->result)->toMatchArray(['failed_step' => 'Withdraw the Route', 'withdrawal_error_code' => 'owned_revision_conflict'])
+        ->and(OperationData::fromModel($operation)->error['detail'])->toBe("The Caddyfile on Node {$clone->node_id} changed outside this Route.")
         ->and(InstanceRemoval::query()->findOrFail($operation->input['removal_id'])->failed_step)->toBe(InstanceRemovalStep::RouteTargetClear)
         ->and(Instance::query()->find($clone->id))->not->toBeNull();
 })->with(['withdraw-<node>', 'dnsread-0-records', 'dns-0', 'guard-<node>', 'pools-<node>', 'leafhome-<node>-0', 'sibling-<node>']);

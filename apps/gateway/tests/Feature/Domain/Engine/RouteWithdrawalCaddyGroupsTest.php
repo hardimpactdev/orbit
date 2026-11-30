@@ -8,6 +8,7 @@ use App\Domain\Engine\MachineBus;
 use App\Domain\Engine\NodeReadBus;
 use App\Domain\Executor\SignedExecutorOrder;
 use App\Domain\Nodes\RoleName;
+use App\Domain\Routes\CaddyfileContentRead;
 use App\Domain\Routes\CaddyfileGroups;
 use App\Domain\Routes\RouteDestroyEngineFlow;
 use App\Domain\Routes\RouteWithdrawalSteps;
@@ -66,8 +67,10 @@ function groupsOperation(?string $before = null, ?string $after = null): Operati
 }
 
 /**
- * The Node's executor: it reports `$features`, and answers each signed `file.read` range from the next file of `$files` that a
- * range asks of (`$swaps` maps a range's number to the file that replaced the Caddyfile before it was read).
+ * The Node's executor: it reports `$features` on a read of its own, after `$unreadable` reads its report did not answer, and
+ * answers each signed `file.read` range from the next file of `$files` that a range asks of (`$swaps` maps a range's number to the
+ * file that replaced the Caddyfile before it was read). The engine process's shared connection answers no features, as a closed
+ * one did in instance:destroy 2243's guard.
  *
  * @param  list<string>  $features
  * @param  array<int, string>  $swaps
@@ -87,6 +90,18 @@ function groupsNode(array $features, string $file, array $swaps = []): object
         /** What is at the path: a plain `file`, `absent`, or another kind (`symlink`), whose content the executor fails to read. */
         public string $kind = 'file';
 
+        /** The code a failed range answers, as the executor reports it. */
+        public string $code = 'file.read_failed';
+
+        /** Whether no range is ever answered, as a Node that does not reply. */
+        public bool $silent = false;
+
+        /** How many reads of the executor's report answer nothing before one answers it. */
+        public int $unreadable = 0;
+
+        /** @var list<float> each read of the report, by the seconds it was given */
+        public array $reports = [];
+
         public function __construct(private array $features, public string $file, private array $swaps) {}
 
         public function read(int $node, SignedExecutorOrder $order, float $deadline): ?array
@@ -95,6 +110,9 @@ function groupsNode(array $features, string $file, array $swaps = []): object
             $this->file = $this->swaps[count($this->ranges)] ?? $this->file;
             $this->ranges[] = $payload['input'];
             $this->lifetimes[] = $payload['expires_ms'] - (int) now()->getTimestampMs();
+            if ($this->silent) {
+                return null;
+            }
             // As apps/agent/crates/host/src/read.rs answers: a range is exactly `offset` and a `length` of 1 to 32768, read by name.
             $range = $payload['input']['content'] ?? null;
             if (! is_array($range) || array_keys($range) !== ['offset', 'length'] || ! is_int($range['offset']) || $range['offset'] < 0
@@ -105,7 +123,7 @@ function groupsNode(array $features, string $file, array $swaps = []): object
                 return ['status' => 'output', 'action' => 'file.read', 'stdout' => json_encode(['state' => 'absent'])];
             }
             if ($this->kind !== 'file') {
-                return ['status' => 'failed', 'action' => 'file.read', 'code' => 'file.read_failed'];
+                return ['status' => 'failed', 'action' => 'file.read', 'code' => $this->code];
             }
             $bytes = substr($this->file, $range['offset'], $range['length']);
 
@@ -116,12 +134,19 @@ function groupsNode(array $features, string $file, array $swaps = []): object
 
         public function nodeFeatures(int $node): array
         {
-            return $this->features;
+            return [];
         }
 
         public function actions(int $node, float $deadline): array
         {
             return [];
+        }
+
+        public function features(int $node, float $deadline): ?array
+        {
+            $this->reports[] = $deadline - hrtime(true) / 1e9;
+
+            return count($this->reports) <= $this->unreadable ? null : $this->features;
         }
 
         public function content(int $node, string $content, float $deadline): ?array
@@ -201,6 +226,32 @@ it('withdraws the Route after Swamp\'s merge publish of another Route, keeping t
         ->and($node->ranges[0])->toBe(['path' => '/etc/caddy/Caddyfile', 'content' => ['offset' => 0, 'length' => 32_768]])
         // Each range order lives as long as its own request, within the executor's 10 s ceiling with room for a Node's clock.
         ->and(max($node->lifetimes))->toBeLessThanOrEqual(4_000);
+});
+
+it('waits for a report its read did not answer, then withdraws from the live bytes instead of refusing (instance:destroy 2243, Op 38284)', function (): void {
+    $live = groupsCaddyfile(GroupsShop, GroupsOther, groupsTaskRoute());
+    $node = groupsNode(['file.read_content'], $live);
+    $node->unreadable = 2;
+
+    [$written, $from] = groupsWithdraw($live);
+
+    expect($written)->toBe(groupsCaddyfile(GroupsOther, groupsTaskRoute()))
+        ->and($from)->toBe(hash('sha256', $live))
+        ->and($node->reports)->toHaveCount(3)
+        ->and(max($node->reports))->toBeLessThanOrEqual(4.0);
+});
+
+it('refuses a guard whose report stays unreadable as an unread Caddyfile, never as a conflict, and records why', function (): void {
+    $node = groupsNode(['file.read_content'], groupsCaddyfile(GroupsShop, GroupsOther));
+    $node->unreadable = PHP_INT_MAX;
+    $started = hrtime(true) / 1e9;
+
+    expect(fn () => app(CaddyfileContentRead::class)->available(3, $started + 1.2))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect([$refusal->errorCode, $refusal->getMessage()])
+            ->toBe(['route.withdraw_failed', 'The executor report of Node 3 could not be read.']))
+        ->and(hrtime(true) / 1e9 - $started)->toBeLessThan(1.5)
+        ->and(count($node->reports))->toBeGreaterThan(1)
+        ->and($node->ranges)->toBe([]);
 });
 
 it('refuses the same file on a Node that reads no content, as before: its guard compares whole renders', function (): void {
@@ -403,4 +454,42 @@ it('reads a site opener behind a trailing comment, skips a comment-only line and
         ->and(CaddyfileGroups::hosts($note))->toBe([])
         // The quoted `#` and braces are a directive's arguments: no comment, no block, so the next opener still counts.
         ->and(CaddyfileGroups::hosts($quoted.GroupsOwned))->toBe(['merged.proof-clones-95efde14.nested-dev', 'owned-95efde14.proof.test']);
+});
+
+it('ends a guard run again 29 s after its first send within its 30 s budget, the report or the content unread (Codex round 1)', function (bool $report): void {
+    $live = groupsCaddyfile(GroupsShop, GroupsOther);
+    $node = groupsNode(['file.read_content'], $live);
+    $report ? $node->unreadable = PHP_INT_MAX : $node->silent = true;
+    // A worker lost the step 29 s after its first send; the engine runs it again with what is left of its budget.
+    $run = new EngineRun(51, [...groupsRun($live)->steps, 'guard-3' => (new OperationEngineStep)->forceFill(['name' => 'guard-3', 'status' => 'sent', 'sends' => 1,
+        'first_sent_ms' => (int) now()->getTimestampMs() - 29_000, 'budget_ms' => RouteWithdrawalSteps::GuardBudgetMs])], 0, null);
+    $started = hrtime(true) / 1e9;
+
+    expect(fn () => app(RouteDestroyEngineFlow::class)->local(groupsOperation(), 'guard-3', $run))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->errorCode)->toBe('route.withdraw_failed'))
+        ->and(hrtime(true) / 1e9 - $started)->toBeLessThan(1.1);
+})->with(['the report unread' => [true], 'the content unread' => [false]]);
+
+/** A synthetic credential, as a writer may leave one in what the Gateway reads from a Node. */
+const GroupsSecret = 'sk_live_SYNTHETIC0123456789';
+
+it('keeps a string read from the live Caddyfile out of a refusal\'s detail: a marker that holds a credential (Codex round 1)', function (): void {
+    $live = groupsCaddyfile(GroupsMerged, '# orbit: app-dev token='.GroupsSecret."\nhttps://owned-95efde14.proof.test {\n}\n");
+
+    expect(fn () => CaddyfileGroups::withdraw(groupsCaddyfile(GroupsOwned, GroupsMerged), groupsCaddyfile(GroupsMerged), $live, 3))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->detail)->toBe('The Caddyfile on Node 3 still serves a host of this Route outside the blocks it wrote.')
+            ->and($refusal->getMessage())->toContain(GroupsSecret));
+});
+
+it('keeps what a Node answered out of a refusal\'s detail: a read\'s code and a kind in the file\'s place (Codex round 1)', function (): void {
+    $node = groupsNode(['file.read_content'], groupsCaddyfile(GroupsShop));
+    $node->kind = 'symlink';
+    $node->code = 'file.read_failed '.GroupsSecret;
+    $run = new EngineRun(51, ['caddyread-3' => (new OperationEngineStep)->forceFill(['name' => 'caddyread-3', 'status' => 'done',
+        'output' => json_encode(['state' => 'present', 'type' => GroupsSecret])])], 0, null);
+
+    expect(fn () => app(CaddyfileContentRead::class)->read(3, hrtime(true) / 1e9 + 1.0))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->detail)->toBe('The Caddyfile on Node 3 could not be read.'))
+        ->and(fn () => app(RouteDestroyEngineFlow::class)->input(groupsOperation(), 'caddyunlink-3', $run))
+        ->toThrow(fn (EngineStepRefusal $refusal) => expect($refusal->detail)->toBe('Step [caddyunlink-3] found no file or link in the file\'s place.'));
 });

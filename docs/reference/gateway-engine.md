@@ -137,6 +137,8 @@ The engine runs the admitted withdrawal plan (`route_lifecycle.plan`, the plan o
 
 Each read is its step's output, so a retry sends the same guard. A DNS file must still hold the bytes the Gateway rendered from at admission, unless its read already found the desired bytes. A file that another publisher changed after admission refuses with `owned_revision_conflict`, as on main.
 
+The guard reads the Node's executor report on a connection of its own, never the engine's shared one. While no report answers, it asks again for up to 8 seconds: a lost reply or a missing report says nothing about the feature. Still unanswered then, the guard fails with `route.withdraw_failed`, never `owned_revision_conflict`. Both this wait and the content read end by the guard's 30-second budget, counted from its first send, so a run of the guard again after a lost worker has only what is left.
+
 On a Node that reports `file.read_content`, the guard reads the Caddyfile's bytes with signed `file.read` orders in 32 KiB ranges (`CaddyfileContentRead`). Every range must report the same digest, and the joined bytes must hold it; a range of another file reads the file again from its start, within 20 seconds. Each range's order lives as long as its own request, at most 4 seconds. A range the executor fails, such as `file.read_failed` for a link or folder in the file's place, fails the guard with `route.withdraw_failed`, the code of main's failed site read; a missing file refuses `owned_revision_conflict`.
 
 The withdrawal then removes only the Route's own site blocks (`CaddyfileGroups`): each block the admission render holds and the desired render lacks, such as the block of a clone's web-root Route, which shares one `# orbit:` marker with the clone's main Route. Each is cut out of the live bytes with the separator before it, so every other byte keeps its place: another Route's blocks that Swamp's merge mode published, their order, blank lines and the global options.
@@ -299,6 +301,8 @@ The Gateway binds the steps and takes the Instance's Operation lock in the same 
 The removal can still be cancelled during order preparation, deadline scheduling, and setup of the Node's order consumer. After setup and just before publishing, the Gateway checks cancellation and records the first order's signed expiry under the same Operation lock. From then on, a lost order acknowledgement, cancellation, expiry, or order refusal cannot release the Instance lock: none proves that the Node did not act.
 
 The Gateway resends the same step with a fresh nonce only within the Node journal's guaranteed replay window. A repeat must expire by the first order's expiry minus the Node's 10-second acceptance window plus 24 hours of journal retention. After that, the Operation stops issuing orders and stays fenced pending a matching terminal receipt or authoritative recovery. An absent record after compaction does not settle the removal.
+
+A Gateway step that refuses (`EngineStepRefusal`) records its code and its detail as the step's `error_detail` and the Operation's `error.detail`. The detail is a fixed sentence with only numeric IDs, step names and fixed codes. A string read from a file, a Node's reply, an exception or user input stays in the exception's message, which nothing records.
 
 A terminal receipt, including the original result in a nonce replay, must match the Node, Operation step ID, action and target. A terminal failure keeps the removal intent for the existing retry rules and exposes a bounded, redacted diagnostic in `error.detail` when the receipt carries one. If no complete line fits in the tail, the error records that the diagnostic was omitted rather than exposing part of a line.
 
@@ -467,6 +471,8 @@ The workspace unsaved-work read (`ContainerWorkspaceRead`, which Conn's Remove a
 ### Capability reporting
 
 An executor reports `{actions, node_targets, features, version, clock_synchronized}` to key `n<node>` in the `NODES` bucket when it connects and every minute after (`node_targets` lets actions like `instance.club_key` run beside `checkout` and `t3` under `<node>:<part>` targets, and `features` advertises optional action inputs such as `instance.t3_pairing`). Entries expire after five minutes, so a stopped executor stops receiving engine Operations. `EngineBus::client()` opens publish connections with `reconnect: false`, pings connections idle for 10 seconds, and replaces failed sockets immediately.
+
+A failed read of a report on that connection answers no report, as an absent one does. A Gateway step that branches on a feature therefore reads the report with `NodeReadBus::features`. It reads on a connection of its own by a deadline, and tells an unanswered or missing report (null) from one without the feature.
 
 If the Gateway cannot read the bucket (for example during a `nats-server` restart), Operations with Node steps routed through `StartSwampRun` fall back to Swamp and `instance.fleet` checks admit no wait. A zero-step `instance.complete` never reads `KV_NODES`, so with `instance.create` in `ORBIT_ENGINE_KINDS` it still selects the engine and fails through `StartSwampRun` if publishing its start event fails, with no Swamp fallback. An already-admitted `instance.finalize` also bypasses the bucket read and keeps nudging through its sweep until the bus recovers or `operation.timed_out`.
 
