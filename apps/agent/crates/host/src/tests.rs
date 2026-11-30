@@ -184,6 +184,10 @@ impl System for Fake {
         }
     }
 
+    fn status_input(&self, seconds: u32, argv: &[String], _stdin: Option<&[u8]>) -> Result<(Option<i32>, Vec<u8>), String> {
+        Ok(self.run(seconds, argv).map_or((Some(22), Vec::new()), |out| (Some(0), out.into_bytes())))
+    }
+
     fn user(&self, name: &str) -> Result<u32, String> {
         if let Some((dest, source)) = self.relink.borrow_mut().take() {
             fs::remove_file(&dest).expect("remove the destination");
@@ -633,7 +637,7 @@ fn probe_waits_for_the_expectation_within_its_budget() {
     fake.answers.borrow_mut().push(("/usr/bin/curl", "{\"a.test\"}".to_owned()));
     let input = json!({"url": "http://127.0.0.1:2019/config/", "budget_ms": 600, "lacks": ["\"a.test\""]});
     assert_eq!(probe(&fake, &input).expect_err("still served").code, "http.probe_unmet");
-    assert_eq!(probe(&fake, &json!({"url": "http://127.0.0.1:2019/config/", "budget_ms": 600, "contains": ["a.test"]})), Ok(0));
+    assert_eq!(probe(&fake, &json!({"url": "http://127.0.0.1:2019/config/", "budget_ms": 600, "contains": ["a.test"]})), Ok(Probed { output: None }));
     assert_eq!(probe(&fake, &json!({"url": "file:///etc/shadow", "budget_ms": 1000})).expect_err("scheme").code, "host.input_invalid");
 }
 
@@ -754,7 +758,7 @@ fn dotenv_ensure_refuses_a_key_named_twice() {
 fn probe_passes_the_url_literally_and_refuses_an_answer_after_its_budget() {
     let fake = Fake::new();
     fake.answers.borrow_mut().push(("/usr/bin/curl", "ok".to_owned()));
-    assert_eq!(probe(&fake, &json!({"url": "http://127.0.0.1/{a,b}", "budget_ms": 600, "contains": ["ok"]})), Ok(0));
+    assert_eq!(probe(&fake, &json!({"url": "http://127.0.0.1/{a,b}", "budget_ms": 600, "contains": ["ok"]})), Ok(Probed { output: None }));
     assert!(fake.ran.borrow().iter().all(|argv| argv.contains(&"--globoff".to_owned())));
     let late = Late { fake, reads: RefCell::new(0) };
     assert_eq!(probe(&late, &json!({"url": "http://127.0.0.1/", "budget_ms": 600, "contains": ["ok"]})).expect_err("late").code, "http.probe_unmet");
@@ -786,6 +790,11 @@ impl System for Late {
 
     fn run_clean(&self, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
         self.run(u32::try_from(limit.as_secs()).unwrap_or(u32::MAX), argv)
+    }
+
+    fn status_input(&self, seconds: u32, argv: &[String], stdin: Option<&[u8]>) -> Result<(Option<i32>, Vec<u8>), String> {
+        *self.reads.borrow_mut() += 1;
+        self.fake.status_input(seconds, argv, stdin)
     }
 
     fn blob(&self, digest: &str) -> Result<Vec<u8>, String> {

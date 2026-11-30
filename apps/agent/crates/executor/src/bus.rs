@@ -784,6 +784,10 @@ mod tests {
             "systemd.unit.restart_parity",
             "systemd.unit.read_replay",
             "file.read_content",
+            "http.probe.at",
+            "http.probe.request",
+            "http.probe.prefix",
+            "http.probe.body",
         ]);
     }
 
