@@ -77,7 +77,6 @@ pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     if !absolute(&input.path) || !input.owner.valid() || input.keys.is_empty() || input.from_sha256.as_ref().is_some_and(|digest| !DIGEST.is_match(digest)) {
         return Err(invalid("json"));
     }
-    crate::own::outside(system, &input.path, crate::own::Reach::Path)?;
     if !input.keys.iter().all(|key| match key {
         Key::Present { value, .. } => exact(value),
         Key::Absent { .. } => true,

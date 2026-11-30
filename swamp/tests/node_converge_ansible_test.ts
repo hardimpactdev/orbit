@@ -823,13 +823,9 @@ Deno.test("the base converge installs the executor only from its intent, after t
     assertEquals((replace.vars as Record<string, Record<string, string>>).converge_replacement.sha256, "{{ intent.executor.sha256 }}");
     const sudoers = tasks.find((task) => task.name === "Allow the Node user the one relay command")!["ansible.builtin.copy"] as Record<string, string>;
     assertEquals([sudoers.mode, sudoers.validate], ["0440", "/usr/sbin/visudo -cf %s"]);
-    const reconcile = tasks.find((task) => task.name === "Reconcile the executor's keys, Node id, allowlist, restore pool, link policy and unit")!;
-    const files = (reconcile.loop as Array<{ path: string }>).map((file) => file.path);
+    const files = (tasks.find((task) => task.name === "Reconcile the executor's keys, Node id, allowlist, restore pool and unit")!.loop as Array<{ path: string }>).map((file) => file.path);
     assertEquals(files, ["/etc/orbit/executor/gateway.pub", "/etc/orbit/executor/node", "/etc/orbit/executor/enabled", "/etc/orbit/executor/restore-threads",
-        "/etc/orbit/executor/link-destinations", "/etc/systemd/system/orbit-executor.service"]);
-    // The link policy is the Gateway's rendered list, root's alone: the executor refuses one a group or other user can write.
-    assertEquals((reconcile.loop as Array<{ path: string; content: string }>)[4].content, "{{ intent.executor.link_destinations }}");
-    assertEquals(reconcile["ansible.builtin.copy"], { dest: "{{ item.path }}", content: "{{ item.content }}", owner: "root", group: "root", mode: "0644" });
+        "/etc/systemd/system/orbit-executor.service"]);
 });
 
 Deno.test("a converge before the executor's rollout records why it skips the install and changes nothing", async () => {

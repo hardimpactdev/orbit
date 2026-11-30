@@ -1,7 +1,7 @@
-//! A verified local container, reached through its init's root on this host: what `file.ensure` `link`, `file.read`
-//! `filesystem` and `seal_to`, and `hostname.ensure` with `at` act inside. No `incus file` call reads or writes the entry, so no
-//! probe is ever separate from the act: every path walks from one descriptor of the container's root with `openat2`, and the
-//! entry itself is opened, read, linked or renamed through the descriptor of its verified parent.
+//! A verified local container, reached through its init's root on this host: what `file.read` `filesystem` and `seal_to`, and
+//! `hostname.ensure` with `at` act inside. No `incus file` call reads or writes the entry, so no probe is ever separate from the
+//! act: every path walks from one descriptor of the container's root with `openat2`, and the entry itself is opened, read or
+//! renamed through the descriptor of its verified parent.
 //!
 //! [`At::guest`] establishes the container before any action:
 //! - `incus query /1.0/instances/<name>` reads `type: container`, and its `location` is this host's own Incus server name
@@ -16,7 +16,7 @@
 
 use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use serde_json::Value;
 
@@ -91,39 +91,6 @@ pub(crate) fn split(path: &str) -> Option<(&str, &str)> {
 pub(crate) fn temporary(leaf: &str) -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.subsec_nanos());
     format!(".{leaf}.{}-{nanos}", std::process::id())
-}
-
-/// The one staging name of the link `leaf` in its folder: `.<leaf>.stage`. Every `file.ensure` `link` order for `leaf` uses
-/// it, so a link an interrupted order left there is the next order's to remove ([`clear_link`]).
-pub(crate) fn staging(leaf: &str) -> String {
-    format!(".{leaf}.stage")
-}
-
-/// Removes the entry `name` in `folder` when it is a link, and answers whether it did; a missing entry is left as it is, and
-/// any other type fails.
-pub(crate) fn clear_link(folder: &OwnedFd, name: &str) -> Result<bool, String> {
-    match stat_of(folder, name)? {
-        None => Ok(false),
-        Some(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
-            rustix::fs::unlinkat(folder, name, AtFlags::empty()).map_err(|error| format!("{name}: {error}"))?;
-            Ok(true)
-        }
-        Some(stat) => Err(format!("{name} is a {}, not a link", kind_name(FileType::from_raw_mode(stat.st_mode)))),
-    }
-}
-
-/// The link `name` in `folder` that this call just made with `symlinkat`, opened `O_PATH | O_NOFOLLOW` with [`WALK`]: through
-/// `fstat` it must be a link owned by the executor's own user, with one name only and `target` as its bytes, so a link the
-/// container put there in its place, or a second name of another link, fails. The owner then changes through this descriptor.
-pub(crate) fn own_link(folder: &OwnedFd, name: &str, target: &str) -> Result<OwnedFd, String> {
-    let failed = |error: Errno| format!("{name}: {error}");
-    let entry = rustix::fs::openat2(folder, name, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), WALK).map_err(failed)?;
-    let stat = rustix::fs::fstat(&entry).map_err(failed)?;
-    let held = rustix::fs::readlinkat(&entry, "", Vec::new()).map_err(failed)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Symlink || stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_nlink != 1 || held.as_bytes() != target.as_bytes() {
-        return Err(format!("{name} is not the link this call made"));
-    }
-    Ok(entry)
 }
 
 impl At {
@@ -244,12 +211,6 @@ impl Guest {
         }
     }
 
-    /// The owner of the container's own `/` as this host sees it: the container's root, through its id map.
-    pub(crate) fn root_owner(&self) -> Result<(u32, u32), String> {
-        let stat = rustix::fs::fstat(&self.root).map_err(|error| format!("the root: {error}"))?;
-        Ok((stat.st_uid, stat.st_gid))
-    }
-
     /// The entry at `path` itself, opened `O_PATH | O_NOFOLLOW` from the root with `openat2(RESOLVE_BENEATH |
     /// RESOLVE_NO_SYMLINKS)`: no link on the way, a final link opened as itself, and mounts crossed, so the file system that
     /// holds the entry is the one it is on. `None` when it is missing.
@@ -289,29 +250,6 @@ pub(crate) fn read_plain(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<F
     }
     let bytes = read_up_to(&file, bound).map_err(|error| format!("{leaf}: {error}"))?.ok_or_else(|| format!("{leaf} is larger than the read bound"))?;
     Ok(Found::Plain(Plain { bytes, uid: again.st_uid, gid: again.st_gid, mode: again.st_mode & 0o7777 }))
-}
-
-/// The target of the link `leaf` in `folder` as its bytes, read with `readlinkat`; `Ok(None)` when nothing is there, and the
-/// type of any other entry.
-pub(crate) fn read_link(folder: &OwnedFd, leaf: &str) -> Result<Result<Option<Vec<u8>>, &'static str>, String> {
-    match rustix::fs::readlinkat(folder, leaf, Vec::new()) {
-        Ok(target) => Ok(Ok(Some(target.into_bytes()))),
-        Err(Errno::NOENT) => Ok(Ok(None)),
-        Err(Errno::INVAL) => {
-            let stat = stat_of(folder, leaf)?;
-            Ok(Err(stat.map_or("absent", |stat| kind_name(FileType::from_raw_mode(stat.st_mode)))))
-        }
-        Err(error) => Err(format!("{leaf}: {error}")),
-    }
-}
-
-/// The entry `leaf` in `folder` itself, `None` when it is missing.
-pub(crate) fn stat_of(folder: &OwnedFd, leaf: &str) -> Result<Option<Stat>, String> {
-    match rustix::fs::statat(folder, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) => Ok(Some(stat)),
-        Err(Errno::NOENT) => Ok(None),
-        Err(error) => Err(format!("{leaf}: {error}")),
-    }
 }
 
 /// Writes `bytes` to a new entry `temporary` in `folder` (`O_CREAT | O_EXCL | O_NOFOLLOW`, so a name that is there, a link or

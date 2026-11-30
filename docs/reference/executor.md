@@ -379,7 +379,7 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 
 | Primitive | Input | Work |
 | --- | --- | --- |
-| `file.ensure` | `state` `file`, `directory`, `link` (with `at`: feature `file.ensure_at_link`) or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
@@ -480,14 +480,6 @@ Only an account or group that neither NSS nor its local file holds is absent and
 
 So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one account and its primary group, no Orbit name or path, every name, id and path from the Gateway, desired state with a read-back, and typed input with no command or argument from the order.
 
-#### The executor's own configuration
-
-No Node file order acts on the executor's own configuration folder, where the link policy lives, or on anything under it. The folder is the one that holds the executor's `enabled` file, `/etc/orbit/executor` on a Node; the executor names it to the host family itself, so the Rust host code holds no path for it.
-
-`file.ensure` in every state, `file.line.ensure`, `json.ensure`, `dotenv.ensure`, `config.apply` (each file, the lock and `recovery_dir`) and `posix.acl.ensure` refuse a path that is the folder or under it, as spelled or resolved through every link on the way and a final link, a dangling one included. A recursive removal and a `scope: tree` access list also refuse a path that holds the folder.
-
-The executor applies the same rule (`orbit_executor_host::own_config_outside`) before it hands an order of another family that writes a Node path to that family: `git.bundle.ensure` (`path`), `git.checkout` (`worktree`, which also refuses a worktree that holds the folder) and `tls.ensure_csr` (`directory` and `key`). The refusal is `host.own_config`, before any lookup, command or change. An order with `at` acts inside the instance and is not affected.
-
 #### Inside an instance
 
 `file.ensure`, `file.read` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
@@ -584,7 +576,9 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one unit
 
 ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) composes from these options. Each is optional, has its own feature in the host family's `features()`, and has no `FamilySince` entry or version gate. Without it, the action runs and answers byte for byte as before, and an earlier executor refuses the field with `host.input_invalid`, so the Gateway sends it only to a Node that reports the feature. No flow sends them yet.
 
-**Inside a verified local container.** `file.ensure` `link`, `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. Before any action, the executor establishes the container:
+`file.ensure` `state: "link"` with `at` (B7 of the row 2 list) is split out to a follow-up task. `file.ensure` is as on main and refuses `at` with `link` as `host.input_invalid`.
+
+**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. Before any action, the executor establishes the container:
 
 1. `incus query /1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
 2. `incus query /1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
@@ -595,52 +589,15 @@ ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) com
 
 Incus names the payload cgroup `lxc.payload.<name>` in the `default` project and `lxc.payload.<project>_<name>` in any other. Anything that does not match fails before any action. At the end the pid is read again, and the process is read through the `/proc/<pid>` descriptor opened at the verification. A pid that changed, a process that ended, or a process outside the payload cgroup fails. A process that ended answers nothing through that descriptor, even when its pid number now names another process.
 
-Every path inside walks from the root descriptor with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`. No link on the way is followed, inside the root or out of it, and no mount is crossed. `filesystem` alone crosses mounts, because the mount is what it reports. The entry itself is then read, linked or renamed through the descriptor of its parent:
+Every path inside walks from the root descriptor with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV)`. No link on the way is followed, inside the root or out of it, and no mount is crossed. `filesystem` alone crosses mounts, because the mount is what it reports. The entry itself is then read or renamed through the descriptor of its parent:
 
 - A read opens the entry `O_PATH | O_NOFOLLOW` with the walk's `openat2` flags and checks it with `fstat`.
 - An entry on another mount fails, such as a file bind-mounted at the leaf.
 - Only a regular file is then opened for reading, through `/proc/self/fd/<n>`, and checked again. Nothing else is ever opened for reading.
 - A read stops at its cap plus one byte. A larger file is refused.
-- A link's target is read with `readlinkat`.
 - A write creates a fresh entry in the parent with `O_CREAT | O_EXCL | O_NOFOLLOW`. A name that is there fails, whether it is a link or another hard link of some file.
 
-**Path bounds.** The path of a link with `at`, of `filesystem` and of `seal_to` is absolute in its one spelling, each component at most 255 bytes and at most 4096 bytes in all. Anything else fails `host.input_invalid` before any I/O.
-
-**`file.ensure` `state: "link"` with `at`** (feature `file.ensure_at_link`): `{"state": "link", "at", "path", "target"}`. The path must be a destination that the Node's link policy names. The Rust code holds no destination. The executor reads the policy from `link-destinations` in its configuration folder, beside `enabled`, which is `/etc/orbit/executor/link-destinations` on a Node. The Gateway renders the file (`NodeExecutorInput::linkDestinations`), and the Node's converge writes it as `root:root 0644` with the executor's other files. No order can change it: see [The executor's own configuration](#the-executors-own-configuration).
-
-The file is opened `O_NOFOLLOW` on every order. It must be a regular file owned by root, writable by no group or other user, and at most 64 KiB. Each line is blank, a `#` comment, or one absolute destination:
-
-- Its parent folder is exact, with no `*`, `?` or `[`, and no empty, `.` or `..` component.
-- Its leaf name is exact, or a pattern.
-- In a pattern, `*` matches one or more bytes.
-- In a pattern, `[…]` matches one byte of a set such as `[0-9a-f]`.
-- A pattern never matches a name that starts with `.`, unless the pattern itself does.
-
-A missing, unreadable or unsafe file, or a line outside this grammar, admits no destination: the order fails `file.ensure_failed` before any call. A destination the policy does not name fails `host.input_invalid`. The match runs on the leaf name, and the parent is the verified folder that the walk opens, so a link on the way cannot move the destination elsewhere.
-
-The Gateway renders exactly the destinations that `instance.create` links into:
-
-- the four agent instruction links: `/home/agent/.claude/CLAUDE.md`, `/home/agent/.codex/AGENTS.md`, `/home/agent/.claude/skills` and `/home/agent/.agents/skills`;
-- a mail socket, `/etc/systemd/system/sockets.target.wants/*.socket`;
-- the trust name `/etc/ssl/certs/*.pem`;
-- the trust hash name in `/etc/ssl/certs`: `[0-9a-f]` eight times, then `.[0-9]` or `.[0-9][0-9]`.
-
-The target is 1 to 4095 bytes in the spelling the Incus client keeps. It has no leading `-`, NUL or line break, no empty or `.` component and no trailing `/`, and `..` only as the leading components of a relative target. Any other target fails `host.input_invalid` before any call.
-
-The parent opens as described above, inside a verified local container. Each destination has one staging name in its parent, `.<leaf>.stage`. Before anything else, a link at that name, which an interrupted order left there, is removed through the parent's descriptor; anything else at that name stays, and the order fails. The entry is read with `readlinkat` and compared as bytes, so any other target, one that is not UTF-8 included, is replaced. A link with the target answers 0. A file, folder, device or FIFO in its place fails `file.ensure_failed`, and nothing changes.
-
-A missing entry or another target is handled as follows:
-
-1. `symlinkat` makes the new link at the staging name; it fails for a name that is there.
-2. The staging entry is opened `O_PATH | O_NOFOLLOW` and checked with `fstat`. It must be the link just made: a link of the executor's user, with one name and the order's target.
-3. A second name of another link in its place fails. Only that name goes, and the other link is unchanged.
-4. The link takes the owner of the container's `/`, as `incus file` made links. The change runs through that descriptor (`fchownat(AT_EMPTY_PATH)`), never by name.
-5. `renameat2` moves it into place: with `RENAME_NOREPLACE` where nothing was, else with `RENAME_EXCHANGE`.
-6. After an exchange, the old entry is at the staging name and must still be a link. Otherwise the exchange is undone and the call fails.
-7. The old link is then removed. An order stopped before this step leaves it for the next order to remove.
-8. The folder is synced, and the target is read back as bytes. A read-back that differs fails `file.ensure_failed`.
-
-It answers 1.
+**Path bounds.** The path of `filesystem` and of `seal_to` is absolute in its one spelling, each component at most 255 bytes and at most 4096 bytes in all. Anything else fails `host.input_invalid` before any I/O.
 
 **`file.read` `filesystem: true`** (feature `file.read_filesystem`): `{"path", "filesystem": true}`, alone, with an optional `at`, and with no `content` or `seal_to`. It answers `{"state": "present", "filesystem"}`, where `filesystem` is the type that `fstatfs` reports for the path itself, opened `O_PATH | O_NOFOLLOW`. The names are `tmpfs`, `ext4`, `btrfs`, `xfs`, `zfs`, `overlayfs`, `fuse`, `proc`, `sysfs`, `cgroup2`, `devtmpfs` or `ramfs`, else the magic number in hex. A missing path answers `absent`.
 
@@ -688,20 +645,20 @@ Incus names the records `exec_<operation id>.stdout` and `.stderr`. The executor
 
 The answers, codes and limits are those of the restart with `at`; it is at most once per order, and takes no `parity`. `instance.create`'s `club_key` step restarts the nested Gateway's serve unit this way, and the Gateway maps any failure to `changed_serve_pending`, as main does.
 
-They meet the [five conditions](#what-a-primitive-may-be). Each acts on one resource: one link, one path's file system, one file's range, one machine's host name, or one unit. Every name and path comes in the order. The Rust code holds `/etc/hostname`, part of every Linux host, and the fixed `incus`, `env`, `timeout` and `systemctl` paths. It also holds Incus's own `lxc.payload.` cgroup prefix. The link destinations come from the Node's link policy, which the Gateway renders.
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one resource: one path's file system, one file's range, one machine's host name, or one unit. Every name and path comes in the order. The Rust code holds `/etc/hostname`, part of every Linux host, and the fixed `incus`, `env`, `timeout` and `systemctl` paths. It also holds Incus's own `lxc.payload.` cgroup prefix.
 
 A read only reads; a change is desired state with a read-back; a restart or a signal is once per order. The input is typed with `deny_unknown_fields`, and no order carries a command or an argument list.
 
-Real check, 2026-11-30, on a nested fleet with Incus 7.0.2: every option ran with the production `System` against its guests, and its commands and answers were recorded. `/run` read `tmpfs`, and a link in `/run` answered `symlink`. A link whose target was the byte `0xff` was replaced. A hard link of `/etc/hostname` kept the old name and inode. A changed unit file read `NeedDaemonReload=yes` and was reloaded. The inner Incus kept no recorded exec output.
+Real check, 2026-11-30, on a nested fleet with Incus 7.0.2: every option ran with the production `System` against its guests, and its commands and answers were recorded. `/run` read `tmpfs`, and a link in `/run` answered `symlink`. A hard link of `/etc/hostname` kept the old name and inode. A changed unit file read `NeedDaemonReload=yes` and was reloaded. The inner Incus kept no recorded exec output.
 
-Real check after the round-3 review, 2026-11-30: the host primitives ran on the nested Node `nested-app-dev` against its guest `instance-2`, through `file_ensure`, `file_read` and `hostname_ensure` with the production `NodeSystem`, as the executor dispatches them. Each of these was refused, or left unaffected:
+Real check after the round-3 review, 2026-11-30: the host primitives ran on the nested Node `nested-app-dev` against its guest `instance-2`, through `file_read` and `hostname_ensure` with the production `NodeSystem`, as the executor dispatches them. Each of these was refused, or left unaffected:
 
-- an ancestor swapped for a link, with nothing made where it pointed;
-- a link, a FIFO, a folder or a character device at `/etc/hostname`, at a sealed path or at a link destination;
+- a link, a FIFO, a folder or a character device at `/etc/hostname` or at a sealed path;
 - a file past 1 MiB, and `/dev/null`;
-- `/root/.ssh/authorized_keys` and `.githooks`.
 
-Over 200 sealed reads, while a link and a file were swapped at the path, every sealed answer held the file's digest and none held the link target's. A hard link of the old `/etc/hostname` kept its bytes, and the new links were owned by the container's root.
+Over 200 sealed reads, while a link and a file were swapped at the path, every sealed answer held the file's digest and none held the link target's. A hard link of the old `/etc/hostname` kept its bytes.
+
+Real check after the round-4 review, 2026-11-30, on the same guest: a regular file bind-mounted inside the container at a sealed path failed `file.read_failed`, and the same path read sealed once unmounted.
 
 #### One line of a file
 
@@ -1039,7 +996,6 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
-| `file.ensure_at_link` | `file.ensure` | `state: "link"` with `at`: a link inside one Incus instance |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 
 ### The git family

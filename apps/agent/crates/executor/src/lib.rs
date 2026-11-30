@@ -19,16 +19,12 @@ use orbit_executor_core::journal::Outcome;
 use orbit_executor_core::order::{PinnedKeys, PowerCheck, VerifiedOrder};
 use orbit_executor_core::server::{self, Settings, SOCKET_PATH};
 use orbit_executor_core::{ids::NodeId, relay};
-use orbit_executor_host::Reach;
 
 const KEYS_PATH: &str = "/etc/orbit/executor/gateway.pub";
 const ENABLED_PATH: &str = "/etc/orbit/executor/enabled";
 const NODE_PATH: &str = "/etc/orbit/executor/node";
 const JOURNAL_PATH: &str = "/var/lib/orbit/executor/journal";
 const RELAY_USER: &str = "orbit-executor-relay";
-/// The Node's link policy, beside the allowlist in the executor's configuration folder: the destinations `file.ensure` `link`
-/// with `at` admits (docs/reference/executor.md#row-2-options).
-const LINK_POLICY: &str = "link-destinations";
 /// The restore pool's size, which the role writes (ADR 0266: one pool per Node, sized by the swap device, floor 16).
 const POOL_PATH: &str = "/etc/orbit/executor/restore-threads";
 /// The wake input's `web.ready_seconds`, within 1..=120 s. An order without it gets the power family's default (30 s).
@@ -89,8 +85,8 @@ impl Run for Families {
             Action::FileEnsure => host(order, orbit_executor_host::file_ensure, applied),
             Action::FileLineEnsure => host(order, orbit_executor_host::line_ensure, applied),
             Action::FileRead => host(order, orbit_executor_host::file_read, json),
-            Action::GitBundleEnsure => outside_own(order, &[("path", Reach::Path)], || git(order, orbit_executor_git::bundle_ensure)),
-            Action::GitCheckout => outside_own(order, &[("worktree", Reach::Below)], || git(order, orbit_executor_git::checkout)),
+            Action::GitBundleEnsure => git(order, orbit_executor_git::bundle_ensure),
+            Action::GitCheckout => git(order, orbit_executor_git::checkout),
             Action::GitConfigEnsure => git(order, orbit_executor_git::config_ensure),
             Action::GitFetch => git(order, orbit_executor_git::fetch),
             Action::GitHistoryRead => git(order, orbit_executor_git::history_read),
@@ -127,7 +123,7 @@ impl Run for Families {
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),
             Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
-            Action::TlsEnsureCsr => outside_own(order, &[("directory", Reach::Path), ("key", Reach::Path)], || route(order, orbit_executor_route::ensure_csr, output)),
+            Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),
             Action::UfwRuleList => ufw_list(order),
             Action::Wake => self.wake(order),
@@ -470,8 +466,7 @@ fn host<T>(
     primitive: fn(&orbit_executor_host::NodeSystem, &serde_json::Value) -> Result<T, orbit_executor_host::Failure>,
     answer: fn(T) -> Outcome,
 ) -> Outcome {
-    let own = own_config();
-    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH).with_link_policy(own.join(LINK_POLICY)).with_own_config(own);
+    let system = orbit_executor_host::NodeSystem::new(bus::BLOBS_PATH);
     primitive(&system, order.input()).map_or_else(
         |failure| {
             log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
@@ -479,30 +474,6 @@ fn host<T>(
         },
         answer,
     )
-}
-
-/// The executor's own configuration folder, where the allowlist and the link policy live: no Node file order acts on it.
-fn own_config() -> &'static Path {
-    Path::new(ENABLED_PATH).parent().unwrap_or(Path::new(ENABLED_PATH))
-}
-
-/// An order of a family outside the host family that writes a Node path: each input field in `fields`, with what the order
-/// reaches at it, passes the host family's own-configuration rule ([`orbit_executor_host::own_config_outside`]) before `run`.
-fn outside_own(order: &VerifiedOrder, fields: &[(&str, Reach)], run: impl FnOnce() -> Outcome) -> Outcome {
-    match own_refusal(own_config(), order.input(), fields) {
-        Some(failure) => {
-            log(&format!("{} {} failed: {} {}", order.action(), order.operation(), failure.code, failure.detail));
-            Outcome::failed(failure.code)
-        }
-        None => run(),
-    }
-}
-
-/// The refusal of the first field in `fields` whose path is, resolves into, or (reaching below it) holds `own`.
-fn own_refusal(own: &Path, input: &serde_json::Value, fields: &[(&str, Reach)]) -> Option<orbit_executor_host::Failure> {
-    fields.iter().find_map(|(field, reach)| {
-        input.get(field).and_then(serde_json::Value::as_str).and_then(|path| orbit_executor_host::own_config_outside(own, path, *reach).err())
-    })
 }
 
 /// The incus family (ADR 0271 N3): one Incus resource per order through the Incus API, every name from the input. A
@@ -643,28 +614,6 @@ fn instance<T>(
 
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn a_git_bundle_checkout_or_csr_order_on_the_executor_configuration_is_refused() {
-        let scratch = std::env::temp_dir().join(format!("own-refusal-{}", std::process::id()));
-        let own = scratch.join("etc/exec");
-        std::fs::create_dir_all(&own).expect("own");
-        std::os::unix::fs::symlink(&own, scratch.join("alias")).expect("alias");
-        let at = |path: &str| scratch.join(path).to_string_lossy().into_owned();
-        let refused = |input: serde_json::Value, fields: &[(&str, super::Reach)]| super::own_refusal(&own, &input, fields).map(|failure| failure.code);
-        let bundle = [("path", super::Reach::Path)];
-        let checkout = [("worktree", super::Reach::Below)];
-        let csr = [("directory", super::Reach::Path), ("key", super::Reach::Path)];
-        assert_eq!(refused(serde_json::json!({"path": at("etc/exec/gateway.pub")}), &bundle), Some("host.own_config"));
-        assert_eq!(refused(serde_json::json!({"path": at("alias/enabled")}), &bundle), Some("host.own_config"));
-        assert_eq!(refused(serde_json::json!({"worktree": at("etc")}), &checkout), Some("host.own_config"));
-        assert_eq!(refused(serde_json::json!({"directory": at("etc/exec"), "key": at("srv/key")}), &csr), Some("host.own_config"));
-        assert_eq!(refused(serde_json::json!({"directory": at("srv/v1"), "key": at("alias/key")}), &csr), Some("host.own_config"));
-        assert_eq!(refused(serde_json::json!({"path": at("srv/x.bundle")}), &bundle), None);
-        assert_eq!(refused(serde_json::json!({"worktree": at("srv/work")}), &checkout), None);
-        assert_eq!(refused(serde_json::json!({"directory": at("srv/v1"), "key": at("srv/v1/key")}), &csr), None);
-        std::fs::remove_dir_all(&scratch).expect("cleanup");
-    }
 
     #[test]
     fn a_discard_runs_the_legacy_helper_only_for_legacy_true_and_refuses_another_value() {

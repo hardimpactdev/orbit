@@ -731,7 +731,6 @@ mod tests {
             "file.read_filesystem",
             "file.read_sealed",
             "hostname.ensure_at",
-            "file.ensure_at_link",
             "systemd.unit.restart_at_nested",
         ]),
         ("git", &[

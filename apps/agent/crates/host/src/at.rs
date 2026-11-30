@@ -1,7 +1,7 @@
 //! `at`: one Incus instance on the Node that `file.ensure`, `file.read` and `account.read` act inside instead of the Node.
 //! They reach it through `incus file` alone, never `incus exec`, so nothing in the instance runs: the Incus daemon reads and
-//! writes the path itself, with the numeric owner and mode the order names. `file.ensure` `link`, `file.read` `filesystem` and
-//! `seal_to`, and `hostname.ensure` act instead through the verified root of a local container ([`crate::guest`]).
+//! writes the path itself, with the numeric owner and mode the order names. `file.read` `filesystem` and `seal_to`, and
+//! `hostname.ensure` act instead through the verified root of a local container ([`crate::guest`]).
 //!
 //! `systemd.unit.read` and `systemd.unit.restart` with `at` run their fixed `systemctl` calls inside the instance instead,
 //! as root through `incus exec`, after `incus query` has read the instance as running ([`At::exec`], [`At::state`]).
