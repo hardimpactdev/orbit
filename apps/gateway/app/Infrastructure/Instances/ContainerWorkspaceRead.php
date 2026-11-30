@@ -29,10 +29,10 @@ use Throwable;
 
 /**
  * The read-only Git state of a container workspace, beyond its recorded baseline
- * (docs/reference/development-containers.md#workspace-work-state). A Node whose executor reports every catalogue read and
- * feature the composition uses (`ComposedActions`, `ComposedFeatures`) answers it as a chain of signed reads over the machine
- * bus (docs/reference/executor.md#signed-reads, docs/reference/gateway-engine.md#the-workspace-read), composed here. A Node that
- * reports only the predating `instance.work_read` answers that one signed read; any other Node gets one bounded SSH call that runs
+ * (docs/reference/development-containers.md#workspace-work-state). A Node that reports the predating `instance.work_read`
+ * answers that one signed read (a temporary fallback, see read()). A Node without it whose executor reports every catalogue read
+ * and feature the composition uses (`ComposedActions`, `ComposedFeatures`) answers it as a chain of signed reads over the machine
+ * bus (docs/reference/executor.md#signed-reads, docs/reference/gateway-engine.md#the-workspace-read), composed here. Any other Node gets one bounded SSH call that runs
  * the fixed reader, as the container Process read does (docs/reference/node-agent.md#commands). All give the same answer.
  */
 final readonly class ContainerWorkspaceRead
@@ -137,10 +137,13 @@ final readonly class ContainerWorkspaceRead
             // The signed read's whole request budget counts from here: the capability lookup is part of it.
             $deadline = $started / 1e9 + self::RequestSeconds;
             $reported = $this->reads->capabilities($instance->node_id, min($deadline, hrtime(true) / 1e9 + self::LookupSeconds));
-            if (array_diff(self::ComposedActions, $reported['actions']) === [] && array_diff(self::ComposedFeatures, $reported['features']) === []) {
-                $answer = $this->composed($instance, $runtime, $default, $baseline, $published, $deadline);
-            } elseif (in_array(self::ReadAction, $reported['actions'], true)) {
+            // Temporary fallback: the predating `instance.work_read` wins wherever the Node reports it. On real copies the
+            // composed read answered `not_a_repository` (the guest Git refuses a `.git` that `agent` does not own), so it runs
+            // only on a Node without the predating read until that is fixed and proven on real copies.
+            if (in_array(self::ReadAction, $reported['actions'], true)) {
                 $answer = $this->signed($instance, $runtime, $default, $baseline, $published, $deadline);
+            } elseif (array_diff(self::ComposedActions, $reported['actions']) === [] && array_diff(self::ComposedFeatures, $reported['features']) === []) {
+                $answer = $this->composed($instance, $runtime, $default, $baseline, $published, $deadline);
             } else {
                 $arguments = ['read', $runtime->incus_project, $runtime->container_name, RuntimeHibernation::asleepPath(RuntimeHibernation::key($instance->id))];
                 if ($default !== null) {
