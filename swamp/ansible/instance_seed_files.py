@@ -62,8 +62,26 @@ def write(path, data, uid, gid, mode):
     os.chmod(path, int(mode, 8))
 
 
+def resolved(path, target):
+    """A link target as the absolute path it names from the link's folder, without following any link: a relative and an absolute
+    form of the same file are equal."""
+    return os.path.normpath(os.path.join(os.path.dirname(path), target))
+
+
+def held_target(path):
+    """The resolved target of the link at `path`, or None when nothing is there. Anything else there, or a failed read, raises: a
+    failed inspection is never taken for a missing link."""
+    try:
+        return resolved(path, os.readlink(path))
+    except FileNotFoundError:
+        return None
+
+
 def link(path, target):
-    if os.path.islink(path) or os.path.exists(path):
+    """Writes the link only when it is missing or names another file: a correct link is never unlinked and made again."""
+    if held_target(path) == resolved(path, target):
+        return
+    if os.path.lexists(path):
         os.remove(path)
     os.symlink(target, path)
 
@@ -154,7 +172,7 @@ def record(items, ca):
         if kind == "file" and os.path.isfile(path) and not os.path.islink(path):
             files[path] = held_file(path)
         elif kind == "link" and os.path.islink(path):
-            links[path] = os.readlink(path)
+            links[path] = held_target(path)
         elif kind == "folder" and os.path.isdir(path):
             held = {}
             for top, _, names in os.walk(path):
@@ -169,7 +187,7 @@ def record(items, ca):
                 files[path] = held_file(path)
             for name in (named, f"{folder}/{subject_hash(ca.encode())}.0"):
                 if os.path.islink(name):
-                    links[name] = os.readlink(name)
+                    links[name] = held_target(name)
             bundle = folder + "/ca-certificates.crt"
             if os.path.isfile(bundle):
                 bundles[bundle] = certificates(open(bundle).read())
@@ -189,7 +207,7 @@ def mail_links():
         for name in sorted(os.listdir(MAIL_WANTS)):
             path = MAIL_WANTS + "/" + name
             if name.startswith("orbit-mail-") and name.endswith(".socket") and os.path.islink(path):
-                held[path] = os.readlink(path)
+                held[path] = held_target(path)
     return held
 
 

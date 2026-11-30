@@ -1012,11 +1012,16 @@ def main():
                             changes.append("incus")
                 for item in boot:
                     if "link" in item:
-                        # A link the seed holds with this target stays as it is: only a missing or different one is written.
-                        held = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
-                                    + "&path=" + urllib.parse.quote(item["link"])], check=False)
-                        if held.returncode == 0 and held.stdout.rstrip("\n") == item["target"]:
-                            continue
+                        # A link the seed holds naming this file stays as it is, in a relative or an absolute form: only a missing or
+                        # different one is written. A failed inspection fails the copy; it is never taken for a missing link.
+                        if file_type(item["link"], "instance.clone_trust_unavailable") == "symlink":
+                            held = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
+                                        + "&path=" + urllib.parse.quote(item["link"])], check=False)
+                            if held.returncode:
+                                raise RuntimeError("instance.clone_trust_unavailable")
+                            here = os.path.dirname(item["link"])
+                            if os.path.normpath(os.path.join(here, held.stdout.rstrip("\n"))) == os.path.normpath(os.path.join(here, item["target"])):
+                                continue
                         change(project + ["file", "create", "--type=symlink", "--force", name + item["link"], item["target"]])
                         continue
                     if "entry" in item:

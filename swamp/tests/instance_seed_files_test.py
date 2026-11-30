@@ -66,6 +66,28 @@ class SeedFilesTest(unittest.TestCase):
         with mock.patch.object(seed, 'MAIL_WANTS', self.path('absent')):
             self.assertEqual(seed.mail_links(), {})
 
+    def test_a_correct_link_is_left_alone_in_either_form_and_a_wrong_one_is_replaced(self):
+        os.makedirs(self.path('certs'))
+        relative, absolute, wrong = self.path('certs/rel.0'), self.path('certs/abs.0'), self.path('certs/wrong.0')
+        os.symlink('ca.pem', relative)
+        os.symlink(self.path('certs/ca.pem'), absolute)
+        os.symlink('other.pem', wrong)
+        before = {p: os.lstat(p).st_ino for p in (relative, absolute)}
+        for path in (relative, absolute, wrong):
+            seed.link(path, self.path('certs/ca.pem'))
+        # Same inode: neither correct link was unlinked and made again, and the manifest names the file they resolve to.
+        self.assertEqual({p: os.lstat(p).st_ino for p in (relative, absolute)}, before)
+        self.assertEqual(os.readlink(relative), 'ca.pem')
+        self.assertEqual(os.readlink(wrong), self.path('certs/ca.pem'))
+        self.assertEqual(seed.held_target(relative), self.path('certs/ca.pem'))
+
+    def test_a_failed_link_inspection_fails_instead_of_counting_as_missing(self):
+        os.makedirs(self.path('plain'))
+        Path(self.path('plain/file')).write_text('x')
+        with self.assertRaises(OSError):
+            seed.link(self.path('plain/file'), '/target')
+        self.assertEqual(Path(self.path('plain/file')).read_text(), 'x')
+
     def test_a_seed_of_an_older_image_gets_the_github_token_units_in_the_folder_it_lacks(self):
         # An image before the GitHub read token has /etc/systemd/system but no timers.target.d.
         os.makedirs(self.path('etc/systemd/system'))
