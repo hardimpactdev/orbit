@@ -36,6 +36,12 @@ struct State {
     slow: Option<String>,
     /// A delete finds the instance already gone: the fake removes it and answers 404.
     gone_on_delete: bool,
+    /// Instance names to their own configuration keys besides the recorded source.
+    config: BTreeMap<String, BTreeMap<String, String>>,
+    /// A `PATCH` succeeds but leaves the configuration as it was.
+    patch_ignored: bool,
+    /// The `If-Match` of each `PATCH`.
+    if_match: Vec<Option<String>>,
 }
 
 /// What a background operation does to the fake when it finishes.
@@ -67,6 +73,9 @@ impl Fake {
             devices: BTreeMap::new(),
             slow: None,
             gone_on_delete: false,
+            config: BTreeMap::new(),
+            patch_ignored: false,
+            if_match: Vec::new(),
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -159,11 +168,15 @@ fn serve(mut stream: UnixStream, state: &Mutex<State>) {
     } else {
         serde_json::from_str(&body).expect("a JSON body")
     };
+    if method == "PATCH" {
+        let if_match = head.lines().find_map(|line| line.strip_prefix("If-Match: ")).map(str::to_owned);
+        state.lock().expect("state").if_match.push(if_match);
+    }
     let (code, envelope) = answer(&mut state.lock().expect("state"), method, target, &body);
     let slow = state.lock().expect("state").slow.as_ref().is_some_and(|slow| format!("{method} {target}").starts_with(slow.as_str()));
     let text = envelope.to_string();
     let reply = format!(
-        "HTTP/1.0 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+        "HTTP/1.0 {code} X\r\nContent-Type: application/json\r\nETag: \"t1\"\r\nContent-Length: {}\r\n\r\n{text}",
         text.len()
     );
     if slow {
@@ -191,6 +204,25 @@ fn error(code: u16, message: &str) -> (u16, Value) {
         code,
         json!({"type": "error", "error": message, "error_code": code}),
     )
+}
+
+/// Merges the given keys into the instance's own, as Incus's `PATCH` does, unless the fake ignores it.
+fn patch(state: &mut State, name: &str, body: &Value) -> (u16, Value) {
+    if !state.patch_ignored {
+        state.config.entry(name.to_owned()).or_default().extend(strings(&body["config"]));
+    }
+    sync(&json!({}))
+}
+
+/// A configuration as the fake keeps it: each string key but the recorded source.
+fn strings(config: &Value) -> BTreeMap<String, String> {
+    config
+        .as_object()
+        .expect("a config")
+        .iter()
+        .filter(|(key, _)| key.as_str() != SOURCE_KEY)
+        .map(|(key, value)| (key.clone(), value.as_str().expect("a string").to_owned()))
+        .collect()
 }
 
 fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, Value) {
@@ -235,9 +267,10 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, 
         ("GET", ["instances", _, "snapshots", _]) => error(404, "Not Found"),
         ("GET", ["instances", name]) => match state.instances.get(&(project, (*name).to_owned())) {
             Some((status, source)) => {
-                let config = source
-                    .as_ref()
-                    .map_or_else(|| json!({}), |source| json!({SOURCE_KEY: source}));
+                let mut config = json!(state.config.get(*name).cloned().unwrap_or_default());
+                if let Some(source) = source {
+                    config[SOURCE_KEY] = json!(source);
+                }
                 let ephemeral = state.ephemeral.contains(*name);
                 let devices = state.devices.get(*name).cloned().unwrap_or_else(|| json!({"root": {"type": "disk", "path": "/", "pool": "default"}}));
                 sync(&json!({"name": name, "type": "container", "status": status, "config": config, "ephemeral": ephemeral, "expanded_devices": devices}))
@@ -247,6 +280,7 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, 
         ("POST", ["instances"]) => {
             let name = body["name"].as_str().expect("a name").to_owned();
             let source = body["config"][SOURCE_KEY].as_str().map(str::to_owned);
+            state.config.insert(name.clone(), strings(&body["config"]));
             state.pending = Some(Box::new(move |state: &mut State| {
                 state
                     .instances
@@ -270,6 +304,7 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, 
             }));
             accepted
         }
+        ("PATCH", ["instances", name]) => patch(state, name, body),
         ("DELETE", ["instances", name]) => {
             let key = (project, (*name).to_owned());
             if state.gone_on_delete {
@@ -837,4 +872,137 @@ fn socket_root_refuses_a_path_that_is_not_plain_or_not_a_folder() {
         fake.state.lock().expect("state").requests.is_empty(),
         "a refused input sends nothing"
     );
+}
+
+fn config_order(fake: &Fake, state: &str, config: &Value) -> Value {
+    let mut order = copy_order(fake, state);
+    order["config"] = config.clone();
+    order
+}
+
+fn requests(fake: &Fake) -> Vec<String> {
+    fake.state.lock().expect("state").requests.clone()
+}
+
+#[test]
+fn without_config_a_copy_sends_the_same_requests_as_before() {
+    let fake = Fake::new();
+    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(2));
+    let post = json!({"name": "copy-1", "type": "container", "profiles": ["default"], "config": {SOURCE_KEY: "seeds/seed/base"},
+        "source": {"type": "copy", "source": "seed/base", "project": "seeds"}});
+    assert_eq!(
+        requests(&fake),
+        [
+            "GET /1.0/instances/copy-1?project=throwaway null".to_owned(),
+            "GET /1.0/instances/seed/snapshots/base?project=seeds null".to_owned(),
+            "GET /1.0/instances/seed?project=seeds null".to_owned(),
+            format!("POST /1.0/instances?project=throwaway {post}"),
+            "GET /1.0/operations/op-1/wait?timeout=4 null".to_owned(),
+            "GET /1.0/instances/copy-1?project=throwaway null".to_owned(),
+            format!("PUT /1.0/instances/copy-1/state?project=throwaway {}", json!({"action": "start", "force": false})),
+            "GET /1.0/operations/op-1/wait?timeout=4 null".to_owned(),
+            "GET /1.0/instances/copy-1?project=throwaway null".to_owned(),
+        ]
+    );
+    // An existing copy is never patched without `config`, whatever keys it holds.
+    fake.state.lock().expect("state").config.insert("copy-1".to_owned(), BTreeMap::from([("limits.memory".to_owned(), "1GiB".to_owned())]));
+    assert_eq!(instance_ensure(&copy_order(&fake, "running")), Ok(0));
+    assert!(fake.changing().iter().all(|request| !request.starts_with("PATCH")), "{:?}", fake.changing());
+}
+
+#[test]
+fn config_is_set_in_the_copys_create_and_a_repeat_changes_nothing() {
+    let fake = Fake::new();
+    let config = json!({"user.seed_take": "spare-3", "limits.memory": "4GiB", "security.nesting": "true"});
+    assert_eq!(instance_ensure(&config_order(&fake, "running", &config)), Ok(2));
+    let changing = fake.changing();
+    assert_eq!(changing.len(), 2, "the copy and the start, no PATCH: {changing:?}");
+    let post: Value = serde_json::from_str(changing[0].splitn(3, ' ').nth(2).expect("a body")).expect("JSON");
+    assert_eq!(
+        post["config"],
+        json!({SOURCE_KEY: "seeds/seed/base", "user.seed_take": "spare-3", "limits.memory": "4GiB", "security.nesting": "true"})
+    );
+    assert_eq!(fake.status("throwaway", "copy-1").as_deref(), Some("Running"));
+    let before = fake.changing().len();
+    assert_eq!(instance_ensure(&config_order(&fake, "running", &config)), Ok(0));
+    assert_eq!(fake.changing().len(), before, "a repeat writes nothing");
+}
+
+#[test]
+fn config_converges_an_existing_copy_with_one_patch_under_the_etag_it_read() {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/base"));
+    // As a real copy: other keys of its own, which the PATCH leaves as they are.
+    fake.state.lock().expect("state").config.insert(
+        "copy-1".to_owned(),
+        BTreeMap::from([("limits.memory".to_owned(), "2GiB".to_owned()), ("volatile.uuid".to_owned(), "u".to_owned()), ("raw.idmap".to_owned(), "both 1000 1000".to_owned())]),
+    );
+    let config = json!({"limits.memory": "4GiB", "user.seed_take": "spare-3"});
+    assert_eq!(instance_ensure(&config_order(&fake, "running", &config)), Ok(2), "the PATCH and the start");
+    let changing = fake.changing();
+    assert_eq!(changing[0], format!("PATCH /1.0/instances/copy-1?project=throwaway {}", json!({"config": config})));
+    assert!(changing[1].starts_with("PUT /1.0/instances/copy-1/state"), "the config converges before the start: {changing:?}");
+    assert_eq!(fake.state.lock().expect("state").if_match, [Some("\"t1\"".to_owned())]);
+    assert_eq!(
+        fake.state.lock().expect("state").config["copy-1"],
+        BTreeMap::from([
+            ("limits.memory".to_owned(), "4GiB".to_owned()),
+            ("raw.idmap".to_owned(), "both 1000 1000".to_owned()),
+            ("user.seed_take".to_owned(), "spare-3".to_owned()),
+            ("volatile.uuid".to_owned(), "u".to_owned()),
+        ])
+    );
+    assert_eq!(instance_ensure(&config_order(&fake, "running", &config)), Ok(0));
+    assert_eq!(fake.changing().len(), 2, "a repeat writes nothing");
+}
+
+#[test]
+fn config_that_does_not_read_back_fails_readback_mismatch() {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/base"));
+    fake.state.lock().expect("state").patch_ignored = true;
+    assert_eq!(
+        instance_ensure(&config_order(&fake, "stopped", &json!({"user.seed_take": "spare-3"}))).map_err(|failure| failure.code),
+        Err("incus.readback_mismatch")
+    );
+}
+
+#[test]
+fn config_on_a_copy_from_another_source_refuses_before_any_write() {
+    let fake = Fake::new();
+    fake.with("throwaway", "copy-1", "Stopped", Some("seeds/seed/other"));
+    assert_eq!(
+        instance_ensure(&config_order(&fake, "stopped", &json!({"user.seed_take": "spare-3"}))).map_err(|failure| failure.code),
+        Err("incus.source_conflict")
+    );
+    assert!(fake.changing().is_empty(), "a refusal changes nothing");
+}
+
+#[test]
+fn config_refuses_its_input_before_any_request() {
+    let fake = Fake::new();
+    for config in [
+        json!({SOURCE_KEY: "seeds/seed/base"}),
+        json!({"volatile.uuid": "u"}),
+        json!({"volatile.idmap.next": "[]"}),
+        json!({"limits.memory": ""}),
+        json!({"limits.memory": " 4GiB"}),
+        json!({"a key": "v"}),
+        json!({"limits/memory": "v"}),
+        json!({"limits.memory": 4}),
+        json!(null),
+        json!(["limits.memory"]),
+    ] {
+        assert_eq!(
+            instance_ensure(&config_order(&fake, "running", &config)).map_err(|failure| failure.code),
+            Err("incus.input_invalid"),
+            "{config}"
+        );
+    }
+    // `config` only comes with `source`: not alone, and never with `absent`, which takes no source.
+    for state in ["running", "stopped", "absent"] {
+        let order = fake.order(&json!({"state": state, "config": {"user.seed_take": "spare-3"}}));
+        assert_eq!(instance_ensure(&order).map_err(|failure| failure.code), Err("incus.input_invalid"), "{state}");
+    }
+    assert!(requests(&fake).is_empty(), "no request before the input is valid");
 }

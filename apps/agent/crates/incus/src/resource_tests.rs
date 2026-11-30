@@ -974,3 +974,261 @@ fn volume_list_refuses_its_input_and_a_foreign_or_broken_url() {
     let fake = Fake::new(vec![missing()]);
     assert_eq!(volume_list(&listing(&fake, None)).map_err(|failure| failure.code), Err("incus.api_failed"));
 }
+
+/// A spare as the Gateway leaves one: a complete copy of the same snapshot, unused.
+fn spare(source: &str) -> Value {
+    json!({"name": "spare-1", "type": "custom", "content_type": "filesystem", "config": {"size": "1GiB", "user.source": source, "volatile.uuid": "w"}, "used_by": []})
+}
+
+fn taking(fake: &Fake) -> Value {
+    let mut input = volume(fake, "present");
+    input["take_from"] = json!("spare-1");
+    input
+}
+
+#[test]
+fn volume_take_renames_a_spare_of_the_same_source_and_copies_nothing() {
+    let fake = Fake::new(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), queued(), finished(200), ok(stored_volume("p1/pool1/v1/s1", json!([])))]);
+    assert_eq!(volume_ensure(&taking(&fake)), Ok(1));
+    let seen = fake.seen();
+    assert_eq!(seen[2].path, "/1.0/storage-pools/pool1/volumes/custom/spare-1?project=p1");
+    assert_eq!((seen[3].method.as_str(), seen[3].path.as_str()), ("POST", "/1.0/storage-pools/pool1/volumes/custom/spare-1?project=p1"));
+    assert_eq!(seen[3].body, json!({"name": "v2"}));
+    assert_eq!(seen[5].path, "/1.0/storage-pools/pool1/volumes/custom/v2?project=p1", "read back under its new name");
+    assert_eq!(writes(&fake), ["POST /1.0/storage-pools/pool1/volumes/custom/spare-1?project=p1"], "one rename, no copy");
+}
+
+#[test]
+fn volume_take_sets_a_differing_key_after_the_rename() {
+    let mut grown = stored_volume("p1/pool1/v1/s1", json!([]));
+    grown["config"]["size"] = json!("2GiB");
+    let fake = Fake::new(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), ok(json!({})), ok(stored_volume("p1/pool1/v1/s1", json!([]))), ok(json!({})), ok(grown)]);
+    let mut input = taking(&fake);
+    input["config"] = json!({"size": "2GiB"});
+    assert_eq!(volume_ensure(&input), Ok(2), "the rename and the key");
+    assert_eq!(writes(&fake), ["POST /1.0/storage-pools/pool1/volumes/custom/spare-1?project=p1", "PUT /1.0/storage-pools/pool1/volumes/custom/v2?project=p1"]);
+}
+
+#[test]
+fn volume_take_copies_when_the_spare_is_missing_or_not_a_complete_unused_copy_of_the_same_source() {
+    let mut marked_spare = spare("p1/pool1/v1/s1");
+    marked_spare["config"]["user.source.copying"] = json!("true");
+    let mut used_spare = spare("p1/pool1/v1/s1");
+    used_spare["used_by"] = json!(["/1.0/instances/c1?project=p1"]);
+    let mut iso_spare = spare("p1/pool1/v1/s1");
+    iso_spare["content_type"] = json!("iso");
+    let mut unrecorded = spare("p1/pool1/v1/s1");
+    unrecorded["config"].as_object_mut().expect("a map").remove("user.source");
+    for found in [missing(), ok(spare("p1/pool1/v1/s0")), ok(spare("p1/pool1/v9")), ok(marked_spare), ok(used_spare), ok(iso_spare), ok(unrecorded)] {
+        let fake = Fake::new(then(vec![project("true"), missing(), found, parent(), snapshot(), missing()]));
+        assert_eq!(volume_ensure(&taking(&fake)), Ok(1));
+        assert_eq!(fake.seen()[2].path, "/1.0/storage-pools/pool1/volumes/custom/spare-1?project=p1");
+        assert_eq!(
+            writes(&fake),
+            ["POST /1.0/storage-pools/pool1/volumes/custom?project=p1", "PUT /1.0/storage-pools/pool1/volumes/custom/v2?project=p1"],
+            "a copy from the source, the spare untouched"
+        );
+    }
+}
+
+#[test]
+fn volume_take_on_an_existing_volume_reads_no_spare_and_a_repeat_answers_zero() {
+    let fake = Fake::new(vec![project("true"), ok(stored_volume("p1/pool1/v1/s1", json!([]))), parent(), snapshot(), ok(stored_volume("p1/pool1/v1/s1", json!([])))]);
+    assert_eq!(volume_ensure(&taking(&fake)), Ok(0));
+    assert!(fake.seen().iter().all(|seen| !seen.path.contains("spare-1")), "the spare stays unread");
+    assert!(writes(&fake).is_empty(), "a repeat writes nothing");
+    // An existing volume from another source still refuses, before the spare is read.
+    let fake = Fake::new(vec![project("true"), ok(stored_volume("p1/pool1/v9", json!([])))]);
+    assert_eq!(codes(volume_ensure(&taking(&fake))), Err("incus.volume_source_conflict"));
+    assert!(writes(&fake).is_empty(), "a refusal writes nothing");
+}
+
+#[test]
+fn volume_take_fails_a_refused_rename() {
+    let fake = Fake::new(vec![project("true"), missing(), ok(spare("p1/pool1/v1/s1")), Reply::Json(409, json!({"type": "error", "error_code": 409, "error": "exists"}))]);
+    assert_eq!(codes(volume_ensure(&taking(&fake))), Err("incus.api_failed"));
+}
+
+#[test]
+fn volume_take_refuses_its_input_before_any_request() {
+    let fake = Fake::new(vec![]);
+    let socket = fake.socket();
+    for take in [json!("v2"), json!("v1"), json!("a/b"), json!(".."), json!(""), json!(null), json!(7)] {
+        let mut input = taking(&fake);
+        input["take_from"] = take.clone();
+        // `v1` is the source volume itself only when the source is a volume, not one of its snapshots.
+        if take == json!("v1") {
+            input["source"] = json!({"pool": "pool1", "volume": "v1"});
+        }
+        assert_eq!(codes(volume_ensure(&input)), Err("incus.input_invalid"), "{take}");
+    }
+    let absent = json!({"socket": socket, "project": "p1", "pool": "pool1", "name": "v2", "state": "absent", "timeout_ms": 2000, "take_from": "spare-1"});
+    assert_eq!(codes(volume_ensure(&absent)), Err("incus.input_invalid"), "absent takes no take_from");
+    assert!(fake.seen().is_empty());
+}
+
+#[test]
+fn volume_without_take_from_sends_the_same_requests_as_before() {
+    let replies = || then(vec![project("true"), missing(), parent(), snapshot(), missing()]);
+    let fake = Fake::new(replies());
+    assert_eq!(volume_ensure(&volume(&fake, "present")), Ok(1));
+    let paths: Vec<(String, String, Value)> = fake.seen().into_iter().map(|seen| (seen.method, seen.path, seen.body)).collect();
+    assert_eq!(
+        paths.iter().map(|(method, path, _)| format!("{method} {path}")).collect::<Vec<_>>(),
+        [
+            "GET /1.0/projects/p1",
+            "GET /1.0/storage-pools/pool1/volumes/custom/v2?project=p1",
+            "GET /1.0/storage-pools/pool1/volumes/custom/v1?project=p1",
+            "GET /1.0/storage-pools/pool1/volumes/custom/v1/snapshots/s1?project=p1",
+            "GET /1.0/storage-pools/pool1/volumes/custom/v2?project=p1",
+            "POST /1.0/storage-pools/pool1/volumes/custom?project=p1",
+            "GET /1.0/operations/op1/wait?timeout=1",
+            "GET /1.0/storage-pools/pool1/volumes/custom/v2?project=p1",
+            "PUT /1.0/storage-pools/pool1/volumes/custom/v2?project=p1",
+            "GET /1.0/storage-pools/pool1/volumes/custom/v2?project=p1",
+        ]
+    );
+}
+
+fn pool_order(fake: &Fake) -> Value {
+    json!({"socket": fake.socket(), "pool": "pool1", "timeout_ms": 2000})
+}
+
+#[test]
+fn pool_read_answers_the_driver_and_config_of_one_pool() {
+    for (driver, config) in [
+        ("zfs", json!({"source": "tank/incus", "zfs.pool_name": "tank/incus", "volume.size": "20GiB"})),
+        ("btrfs", json!({"source": "/srv/inner-pool/pool", "volatile.initial_source": "/srv/inner-pool/pool"})),
+        ("dir", json!({})),
+    ] {
+        let fake = Fake::new(vec![ok(json!({"name": "pool1", "driver": driver, "config": config, "status": "Created", "used_by": ["/1.0/instances/c1"]}))]);
+        let read = pool_read(&pool_order(&fake)).expect("a read");
+        assert_eq!(json!(read), json!({"driver": driver, "config": config}));
+        assert_eq!(fake.seen().iter().map(|seen| (seen.method.as_str(), seen.path.as_str())).collect::<Vec<_>>(), [("GET", "/1.0/storage-pools/pool1")]);
+    }
+}
+
+#[test]
+fn pool_read_fails_a_missing_pool_and_an_answer_without_the_fields_read() {
+    let fake = Fake::new(vec![missing()]);
+    assert_eq!(pool_read(&pool_order(&fake)).map_err(|failure| failure.code), Err("incus.pool_missing"));
+    for answer in [
+        json!({"name": "pool2", "driver": "zfs", "config": {}}),
+        json!({"name": "pool1", "config": {}}),
+        json!({"name": "pool1", "driver": 1, "config": {}}),
+        json!({"name": "pool1", "driver": "zfs"}),
+        json!({"name": "pool1", "driver": "zfs", "config": {"size": 7}}),
+    ] {
+        let fake = Fake::new(vec![ok(answer.clone())]);
+        assert_eq!(pool_read(&pool_order(&fake)).map_err(|failure| failure.code), Err("incus.api_failed"), "{answer}");
+    }
+    let fake = Fake::new(vec![Reply::Json(500, json!({"type": "error", "error_code": 500, "error": "boom"}))]);
+    assert_eq!(pool_read(&pool_order(&fake)).map_err(|failure| failure.code), Err("incus.api_failed"));
+}
+
+#[test]
+fn pool_read_refuses_its_input_before_any_request() {
+    let fake = Fake::new(vec![]);
+    for (field, value) in [("pool", json!("a/b")), ("pool", json!("")), ("timeout_ms", json!(999)), ("timeout_ms", json!(600_001)), ("socket", json!("relative")), ("project", json!("p1")), ("command", json!("ls"))] {
+        let mut input = pool_order(&fake);
+        input[field] = value.clone();
+        assert_eq!(pool_read(&input).map_err(|failure| failure.code), Err("incus.input_invalid"), "{field} {value}");
+    }
+    assert!(fake.seen().is_empty());
+}
+
+fn volume_read_order(fake: &Fake) -> Value {
+    json!({"socket": fake.socket(), "project": "p1", "pool": "pool1", "type": "custom", "name": "inner-1", "timeout_ms": 2000})
+}
+
+const VOLUME: &str = "/1.0/storage-pools/pool1/volumes/custom/inner-1";
+
+fn read_volume() -> Value {
+    json!({"name": "inner-1", "type": "custom", "description": "", "content_type": "filesystem", "project": "p1",
+        "config": {"user.seed_take": "take-7", "zfs.delegate": "true", "volatile.uuid": "u"},
+        "used_by": ["/1.0/instances/c1?project=p1"]})
+}
+
+#[test]
+fn volume_read_answers_the_volume_and_each_snapshot_one_at_a_time() {
+    let fake = Fake::new(vec![
+        ok(read_volume()),
+        ok(json!([format!("{VOLUME}/snapshots/take-7?project=p1"), format!("{VOLUME}/snapshots/a%41#b?project=p1")])),
+        ok(json!({"name": "take-7", "created_at": "2026-11-30T09:00:00Z", "config": {}})),
+        ok(json!({"name": "a%41#b", "created_at": "2026-11-30T09:01:00Z", "config": {}})),
+    ]);
+    let read = volume_read(&volume_read_order(&fake)).expect("a read");
+    assert_eq!(
+        json!(read),
+        json!({"state": "present", "description": "", "config": {"user.seed_take": "take-7", "volatile.uuid": "u", "zfs.delegate": "true"},
+            "used_by": ["/1.0/instances/c1?project=p1"],
+            "snapshots": [{"name": "take-7", "created_at": "2026-11-30T09:00:00Z"}, {"name": "a%41#b", "created_at": "2026-11-30T09:01:00Z"}]})
+    );
+    // Incus unescapes a volume snapshot's name once, so `a%41#b` goes encoded once.
+    assert_eq!(
+        fake.seen().iter().map(|seen| seen.path.clone()).collect::<Vec<_>>(),
+        [
+            format!("{VOLUME}?project=p1"),
+            format!("{VOLUME}/snapshots?project=p1"),
+            format!("{VOLUME}/snapshots/take-7?project=p1"),
+            format!("{VOLUME}/snapshots/a%2541%23b?project=p1"),
+        ]
+    );
+    assert!(fake.seen().iter().all(|seen| seen.method == "GET"), "it only reads");
+}
+
+#[test]
+fn volume_read_answers_absent_and_a_container_volume_without_snapshots() {
+    let fake = Fake::new(vec![missing()]);
+    assert_eq!(json!(volume_read(&volume_read_order(&fake)).expect("a read")), json!({"state": "absent"}));
+    assert_eq!(fake.seen().len(), 1);
+
+    let fake = Fake::new(vec![ok(json!({"name": "c1", "type": "container", "description": "d", "config": {}, "used_by": null})), ok(Value::Null)]);
+    let mut order = volume_read_order(&fake);
+    order["type"] = json!("container");
+    order["name"] = json!("c1");
+    assert_eq!(json!(volume_read(&order).expect("a read")), json!({"state": "present", "description": "d", "config": {}, "used_by": [], "snapshots": []}));
+    assert_eq!(fake.seen()[0].path, "/1.0/storage-pools/pool1/volumes/container/c1?project=p1");
+    // In `default`, Incus lists a snapshot without the project.
+    let fake = Fake::new(vec![ok(read_volume()), ok(json!([format!("{VOLUME}/snapshots/s1")])), ok(json!({"name": "s1", "created_at": "t"}))]);
+    let mut order = volume_read_order(&fake);
+    order["project"] = json!("default");
+    let read = json!(volume_read(&order).expect("a read"));
+    assert_eq!(read["snapshots"], json!([{"name": "s1", "created_at": "t"}]));
+}
+
+#[test]
+fn volume_read_fails_an_answer_without_the_fields_read() {
+    let mut cases: Vec<Vec<Reply>> = Vec::new();
+    for (pointer, value) in [("/name", json!("other")), ("/type", json!("container")), ("/description", json!(null)), ("/config", json!(null)), ("/config/zfs.delegate", json!(true)), ("/used_by", json!("c1")), ("/used_by", json!([1]))] {
+        let mut answer = read_volume();
+        *answer.pointer_mut(pointer).expect("the field") = value;
+        cases.push(vec![ok(answer), ok(json!([]))]);
+    }
+    cases.push(vec![ok(read_volume()), ok(json!(["/1.0/storage-pools/pool1/volumes/custom/other/snapshots/s1?project=p1"]))]);
+    cases.push(vec![ok(read_volume()), ok(json!([format!("{VOLUME}/snapshots/..?project=p1")]))]);
+    cases.push(vec![ok(read_volume()), ok(json!({"s1": 1}))]);
+    cases.push(vec![ok(read_volume()), missing()]);
+    cases.push(vec![ok(read_volume()), ok(json!([format!("{VOLUME}/snapshots/s1?project=p1")])), missing()]);
+    cases.push(vec![ok(read_volume()), ok(json!([format!("{VOLUME}/snapshots/s1?project=p1")])), ok(json!({"name": "s2", "created_at": "t"}))]);
+    cases.push(vec![ok(read_volume()), ok(json!([format!("{VOLUME}/snapshots/s1?project=p1")])), ok(json!({"name": "s1"}))]);
+    cases.push(vec![Reply::Json(500, json!({"type": "error", "error_code": 500, "error": "boom"}))]);
+    for (index, replies) in cases.into_iter().enumerate() {
+        let fake = Fake::new(replies);
+        assert_eq!(volume_read(&volume_read_order(&fake)).map_err(|failure| failure.code), Err("incus.api_failed"), "case {index}");
+    }
+}
+
+#[test]
+fn volume_read_refuses_its_input_before_any_request() {
+    let fake = Fake::new(vec![]);
+    for (field, value) in [("name", json!("a/b")), ("type", json!("custom/x")), ("type", json!("")), ("pool", json!("..")), ("project", json!(null)), ("timeout_ms", json!(0)), ("argv", json!(["zfs"]))] {
+        let mut input = volume_read_order(&fake);
+        input[field] = value.clone();
+        assert_eq!(volume_read(&input).map_err(|failure| failure.code), Err("incus.input_invalid"), "{field} {value}");
+    }
+    let mut input = volume_read_order(&fake);
+    input.as_object_mut().expect("an object").remove("type");
+    assert_eq!(volume_read(&input).map_err(|failure| failure.code), Err("incus.input_invalid"), "type is required");
+    assert!(fake.seen().is_empty());
+}

@@ -151,10 +151,12 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`); through a socket inside a root (feature `incus.socket_root`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
-| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
-| `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
+| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`); through a socket inside a root (feature `incus.socket_root`); with `config` keys set in the copy and converged on it (feature `incus.instance.ensure_config`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`) its expanded configuration and every expanded device; also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
+| `incus.pool.read` | The driver and configuration of one Incus storage pool, read only | Built; [its contract](#incuspoolread) | The pool driver check of `instance.clone`; the root size and the unshift's driver and `source` of `instance.start` |
+| `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`); on `present`, a missing volume taken by a rename from another of the same source (`take_from`, feature `incus.volume.ensure_take`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
+| `incus.volume.read` | The state, description, configuration, users and snapshots of one Incus storage volume, read only | Built; [its contract](#incusvolumeread) | The seed take of `instance.copy_volume`, the take of `instance.spare_volume`, the volume keys of `instance.start` |
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
@@ -1242,12 +1244,12 @@ An executor with the `git` family reports these features (`orbit_executor_git::f
 
 ### The incus family
 
-The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.instance.read` and `incus.volume.list` only read.
+The `incus` family (`crates/incus`) holds the Incus primitives of the [catalogue](#the-catalogue). App-dev enables it from agent 0.39.0 (`NodeExecutorInput::FamilySince`), because its Incus holds the instances; vpn and the Gateway's Node hold none. No flow sends it yet. Each primitive talks to the Incus REST API over its unix socket, one HTTP/1.0 request per connection, and never runs the `incus` command. It targets the Node, because the instance may not exist yet. Every write's receipt is fenced like the host primitives that change a resource; `incus.instance.read`, `incus.pool.read`, `incus.volume.list` and `incus.volume.read` only read.
 
 | Action | Input | What it does |
 | --- | --- | --- |
-| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles`, `force`, `socket` and `socket_root` | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
-| `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket`, `socket_root`, `expanded` and `ready` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` also its type, `ephemeral` and expanded disks; with `ready` it first waits until Incus is ready. Reads only, outside the journal. |
+| `incus.instance.ensure` | `project`, `name`, `state` (`running`, `stopped` or `absent`), `timeout_seconds` (1 to 600), and optionally `source` (`project`, `instance`, `snapshot`) with `profiles` and `config`, `force`, `socket` and `socket_root` | Converges one instance to the state, copying it from the snapshot first when it is missing, reads it back, and answers its changes (`applied`). |
+| `incus.instance.read` | `project`, `name`, `timeout_seconds` (1 to 600), and optionally `socket`, `socket_root`, `expanded`, `devices` and `ready` | Answers the instance's status, configuration and snapshots, or `absent`, as JSON (`output`); with `expanded` also its type, `ephemeral` and expanded disks; with `devices` its expanded configuration and every expanded device; with `ready` it first waits until Incus is ready. Reads only, outside the journal. |
 
 The input refuses an unknown field, so it carries no command and no argument list. Every name is one Incus name with no wildcard or separator: an instance is `[A-Za-z][A-Za-z0-9-]{0,62}`, a project, snapshot or profile `[A-Za-z0-9][A-Za-z0-9_.-]{0,62}`. `source` needs at least one profile and is refused with `absent`. `socket` is an absolute path, and the Incus default `/var/lib/incus/unix.socket` without it. Anything else fails `incus.input_invalid` before any request.
 
@@ -1294,6 +1296,18 @@ A repeat changes nothing and answers 0. `absent` succeeds only when the final re
 The order has one absolute deadline, `timeout_seconds` after it starts. The connect, every write, every read and the acceptance of each answer must finish before it, so an answer that arrives in slow fragments still fails at the deadline. Each background operation is awaited with `GET /1.0/operations/<uuid>/wait?timeout=<seconds left>`. An operation still running at the deadline fails `incus.operation_timeout` and is left to Incus. A failed or cancelled operation fails `incus.operation_failed`. An Incus error, an unreachable socket or an answer that is not an Incus envelope fails `incus.api_failed`. A final read that is not the ordered state fails `incus.readback_mismatch`.
 
 It does not hold the id-map shift of the root filesystem yet. That joins it in the `instance.clone` rewrite group, before any flow uses it ([the catalogue's notes](#the-catalogue)). It holds no ZFS dataset repair: see [No ZFS dataset repair](#no-zfs-dataset-repair).
+
+#### Instance configuration
+
+`incus.instance.ensure` takes `config` with `source` (feature `incus.instance.ensure_config`): a map of instance keys to string values, such as `limits.memory` or a `user.` key, from the Gateway.
+
+- A missing instance gets the keys in the copy's `POST /1.0/instances`, beside `user.source_snapshot`. The copy's read-back must show them.
+- An existing copy of that same snapshot is read; when a key differs, one `PATCH /1.0/instances/<name>` with `{"config": <the keys>}` under the `ETag` read merges them into its own configuration, before any start or stop. Every other key, device and profile stays as it was. The instance is read again, and a key that does not read back fails `incus.readback_mismatch`. That change counts one.
+- The final read-back after a start or stop checks the keys too. A repeat reads them back equal and answers 0.
+- `config` without `source`, `null`, a value that is not a string, a key that is not a plain name, an empty or padded value, `user.source_snapshot` or a `volatile.` key fails `incus.input_invalid` before any request. `absent` takes no `source`, so it takes no `config` either.
+- An existing instance from another source still refuses `incus.source_conflict` before any write.
+
+Without `config`, the requests and the answer are byte-identical to an executor without the feature: the create carries only `user.source_snapshot`, and an existing copy is never patched. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
 
 Two limits stay for the flow that first sends it. An instance that today's `instance.clone` made has no `user.source_snapshot`, so an order with a `source` refuses it with `incus.source_conflict` and changes nothing. Profiles are set only when the instance is copied; an existing instance keeps the profiles it has.
 
@@ -1345,6 +1359,16 @@ With `"ready": true` (feature `incus.instance.read_ready`) the read first waits,
 - Once Incus answers, the read runs as without the option, within the same `timeout_seconds`.
 - When the deadline ends the wait, it fails `incus.operation_timeout`. Every other failure is the plain read's.
 
+With `"devices": true` (feature `incus.instance.read_devices`) the answer adds two fields, both from the first request's answer, so the read makes no further request:
+
+- `expanded_config` is the configuration as Incus applies it, its profiles' keys under the instance's own, as a map of strings.
+- `expanded_devices` maps every device key of the expanded devices, of any type (`disk`, `nic`, `proxy`, `unix-char` and the rest), to that device's string map, such as a NIC's `network`, `name` and `security.acls`. Both maps are sorted by key.
+- The read decides nothing about them: the Gateway's flow keeps every rule, such as the network guard or the refusal of a legacy egress ACL.
+- An answer without an object `expanded_config` and `expanded_devices`, or with a value in them that is not a string, fails `incus.api_failed`.
+- `devices` and `expanded` may come together; each adds its own fields.
+
+Without `devices`, or with `false`, the answer is byte-identical to that of an executor without the feature. The option takes only a boolean, else `incus.input_invalid` before any request. An earlier executor refuses the unknown field, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate. The answer is bounded like every read of the family, at 60 KiB.
+
 Without `ready`, or with `false`, the read sends no ready request and is byte-identical to that of an executor without the feature. The option takes only a boolean, else `incus.input_invalid` before any request. An earlier executor refuses the unknown field, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
 
 Without `expanded`, or with `false`, the answer is byte-identical to that of an executor without the feature. The option takes only a boolean, else `incus.input_invalid` before any request. With `expanded`, an answer without a string `type`, a boolean `ephemeral`, an object `devices` and `expanded_devices`, or with a disk field that is not a string, fails `incus.api_failed`. An earlier executor refuses the unknown field with `incus.input_invalid`, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
@@ -1365,7 +1389,7 @@ Each speaks the Incus REST API over its unix socket and runs no command. The soc
 | --- | --- | --- |
 | `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket`; `present` also takes `description`, `config` (string map) and `ingress` and `egress` rules | Reads `/1.0/network-acls/<name>`. Creates it, or replaces description, configuration and rules with `PUT` under the `ETag` it read, only when one differs. `absent` deletes it only when `used_by` is empty, else `incus.acl_in_use`. |
 | `incus.device.ensure` | `project`, `instance`, `device` (the device key), `state`, `timeout_ms`, optional `socket`; `present` takes `config`, a string map with a `type` | Reads the instance's own devices and writes them back with `PUT` under the `ETag` it read, with only that key set or removed |
-| `incus.volume.ensure` | `project`, `pool`, `name` (a custom volume), `state`, `timeout_ms`, optional `socket`; `present` takes `source` (`pool`, `volume`, optional `snapshot` and `project`) and optional `config`; `absent` takes optional `with_snapshots` | `present` copies the source without its snapshots and sets each given key that differs; `absent` deletes exactly that custom volume when nothing uses it and, without `with_snapshots`, it holds no snapshot or backup |
+| `incus.volume.ensure` | `project`, `pool`, `name` (a custom volume), `state`, `timeout_ms`, optional `socket`; `present` takes `source` (`pool`, `volume`, optional `snapshot` and `project`) and optional `config` and `take_from`; `absent` takes optional `with_snapshots` | `present` copies the source without its snapshots, or with `take_from` first renames a spare of the same source, and sets each given key that differs; `absent` deletes exactly that custom volume when nothing uses it and, without `with_snapshots`, it holds no snapshot or backup |
 
 `incus.device.ensure` never touches a profile's devices. Every other device and every other field of the instance stays as it was read. A missing instance answers `incus.instance_missing`. Incus removes a dependent disk's volume with the device, so a change cannot stay within the device key. So a `config` with a true `dependent` refuses `incus.input_invalid`, and an existing dependent disk refuses `incus.device_dependent` and is never changed or removed.
 
@@ -1390,6 +1414,16 @@ The ACL's `project` comes from the input, and Incus decides where the ACL lives.
 A rule takes `action` (`allow`, `allow-stateless`, `drop` or `reject`) and `state` (`enabled`, `disabled` or `logged`), and optionally `description`, `source`, `destination`, `protocol`, `source_port`, `destination_port`, `icmp_type` and `icmp_code`. The ACL compares every rule field by field, an unset field as the empty string that Incus stores, so a repeat answers 0. A value Incus would store in another form refuses `incus.input_invalid` before any request: a padded string, a comma list with spaces or an empty part, and in any primitive an empty configuration value, which Incus reads as unset.
 
 `incus.volume.ensure` records its source in the volume's configuration at creation, as `user.source` = `<project>/<pool>/<volume>[/<snapshot>]`. A volume of that name whose record differs, or that has none, refuses `incus.volume_source_conflict` before any write, also when it is marked. A source that does not exist refuses `incus.volume_source_missing` before the copy. A `config` that sets `user.source`, `user.source.copying` or a `volatile.` key refuses.
+
+`incus.volume.ensure` takes `take_from` on `present` (feature `incus.volume.ensure_take`): the name of another custom volume in the same pool and project, such as a spare the Gateway made earlier.
+
+- It acts only when the destination is missing. It then reads `take_from`. When that volume is a complete copy recorded with the same `user.source`, not ISO, not marked `user.source.copying` and used by nothing, one `POST …/volumes/custom/<take_from>` with `{"name": <name>}` renames it to the destination. That counts one, and no copy runs. The destination is read back under its name, and each given `config` key that differs is then set as after a copy.
+- A `take_from` that is missing or fails any of those checks is left untouched, and the order copies from `source` as without the option.
+- An existing destination never reads `take_from`: a repeat answers 0, and one from another source still refuses `incus.volume_source_conflict`.
+- A rename that Incus refuses fails `incus.api_failed`.
+- A `take_from` that is not a name, `null`, the destination itself or the source volume, or that comes with `absent`, fails `incus.input_invalid` before any request.
+
+Without `take_from`, the requests and the answer are byte-identical to an executor without the feature. An earlier executor refuses the unknown field, so the Gateway sends it only to a Node that reports the feature. The feature has no version gate.
 
 Incus itself refuses to delete a volume that an instance uses, so `absent` has no switch to override `incus.volume_in_use`. A flow first removes the disk with `incus.device.ensure` and then the volume.
 
@@ -1419,6 +1453,30 @@ The answer is bounded like `incus.instance.read`'s: at most 60 KiB as a JSON str
 
 It meets the [five conditions](#what-a-primitive-may-be). It reads one Incus pool's volume list in one project and holds no Orbit name or pattern: the Gateway matches the names it owns. The project, pool and prefix come from the Gateway, it only reads, and its one request is fixed.
 
+#### incus.pool.read
+
+`incus.pool.read` takes `pool`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as the other primitives of the family check them. A pool is global in Incus, so it takes no project. An unknown field fails `incus.input_invalid` before any request. It never writes and runs outside the journal.
+
+It sends one `GET /1.0/storage-pools/<pool>` and answers `{"driver", "config"}`: Incus's driver, such as `zfs`, `btrfs` or `dir`, and the pool's configuration as a map of strings, such as `source` and `zfs.pool_name`. The Gateway decides what a driver means, such as whether a root disk takes a size. A missing pool fails `incus.pool_missing`. An answer for another pool, without a string `driver`, or with a configuration value that is not a string, and any other Incus error, fail `incus.api_failed`. The answer is bounded at 60 KiB like the other reads.
+
+It meets the [five conditions](#what-a-primitive-may-be): one Incus pool, no Orbit name, the pool from the Gateway, read only, and one fixed request.
+
+#### incus.volume.read
+
+`incus.volume.read` takes `project`, `pool`, `type` (Incus's volume type, such as `custom` or `container`), `name`, `timeout_ms` (1000 to 600000) and optionally `socket`. Each name is one plain path part. An unknown field fails `incus.input_invalid` before any request. It never writes and runs outside the journal.
+
+It reads in three steps, none of them recursive:
+
+1. `GET /1.0/storage-pools/<pool>/volumes/<type>/<name>?project=<project>` answers the volume.
+2. `GET …/snapshots?project=<project>` lists the snapshot URLs.
+3. `GET …/snapshots/<snapshot>?project=<project>` answers each snapshot's creation time, one at a time. Incus unescapes a volume snapshot's name once, so the read percent-encodes it once, and the answer must name the same snapshot.
+
+A 404 on the first request answers `{"state": "absent"}`. Otherwise it answers `{"state": "present", "description", "config", "used_by", "snapshots"}`. `config` holds every key as a string, `user.` and `volatile.` keys included, such as a `user.seed_take` the Gateway set or `zfs.delegate`. `used_by` lists Incus's URLs of the instances and profiles that use the volume. `snapshots` lists `{"name", "created_at"}` in Incus's order; a snapshot URL is `<volume>/snapshots/<name>` followed by `?project=<project>` or by nothing.
+
+An answer for another name or type, without a string description, with a configuration value that is not a string, with a `used_by` that is not a list of strings, a snapshot URL outside the volume, a snapshot that is gone during the read, a snapshot answer for another name or without `created_at`, and any other Incus error fail `incus.api_failed`. The answer is bounded at 60 KiB like the other reads.
+
+It meets the [five conditions](#what-a-primitive-may-be): one Incus volume, no Orbit name or key, every name from the Gateway, read only, and fixed requests.
+
 #### Features of the incus family
 
 An executor with the `incus` family reports these features (`orbit_executor_incus::features`; [Features](#features)). One row per feature, in the report's order.
@@ -1433,6 +1491,9 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 | `incus.volume.absent_snapshots` | `incus.volume.ensure` | `with_snapshots` on `absent` |
 | `incus.instance.read_ready` | `incus.instance.read` | `ready: true` |
 | `incus.socket_root` | `incus.instance.read` and `incus.instance.ensure` | `socket_root` |
+| `incus.instance.ensure_config` | `incus.instance.ensure` | `config` with `source` |
+| `incus.instance.read_devices` | `incus.instance.read` | `devices: true` |
+| `incus.volume.ensure_take` | `incus.volume.ensure` | `take_from` on `present` |
 
 ### The docker family
 

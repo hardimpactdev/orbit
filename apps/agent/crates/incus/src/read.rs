@@ -23,6 +23,9 @@ struct Input {
     /// Also answer the type, `ephemeral` and the expanded disk devices.
     #[serde(default)]
     expanded: bool,
+    /// Also answer the expanded configuration and every expanded device.
+    #[serde(default)]
+    devices: bool,
     /// Wait, within `timeout_seconds`, until Incus answers `GET /internal/ready`, then read.
     #[serde(default)]
     ready: bool,
@@ -49,7 +52,20 @@ pub enum InstanceRead {
         /// With `expanded` only: its type, whether it is ephemeral and its expanded disk devices.
         #[serde(flatten)]
         expanded: Option<Expanded>,
+        /// With `devices` only: the expanded configuration and every expanded device.
+        #[serde(flatten)]
+        devices: Option<Devices>,
     },
+}
+
+/// What `devices` adds to a present instance: the configuration and devices as Incus applies them, its profiles' included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct Devices {
+    /// The expanded configuration, the profiles' keys under the instance's own.
+    pub expanded_config: BTreeMap<String, String>,
+    /// Every expanded device, of any type, by its key, each as its string map.
+    pub expanded_devices: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// What `expanded` adds to a present instance.
@@ -147,6 +163,11 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         .collect::<Option<BTreeMap<_, _>>>()
         .ok_or_else(|| malformed(&url, "a config value that is not a string"))?;
     let expanded = if input.expanded { Some(expanded(&metadata).ok_or_else(|| malformed(&url, "no type, ephemeral or devices"))?) } else { None };
+    let devices = if input.devices {
+        Some(devices(&metadata).ok_or_else(|| malformed(&url, "no expanded config or devices of strings"))?)
+    } else {
+        None
+    };
 
     // The list answers one URL per snapshot, `/1.0/instances/<name>/snapshots/<snapshot>`, its name not escaped.
     let list = format!("/1.0/instances/{}/snapshots?project={}", input.name, input.project);
@@ -178,7 +199,7 @@ pub fn instance_read(input: &Value) -> Result<InstanceRead, Failure> {
         };
         snapshots.push(Snapshot { name, created_at });
     }
-    Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots, expanded })
+    Ok(InstanceRead::Present { status: status.to_owned(), config, snapshots, expanded, devices })
 }
 
 /// The type, `ephemeral` and the expanded disk devices of one instance answer, or `None` when one of them is missing or a disk
@@ -204,6 +225,22 @@ fn expanded(metadata: &Value) -> Option<Expanded> {
     Some(Expanded { kind, ephemeral, disks })
 }
 
+/// The expanded configuration and devices of one instance answer, or `None` when one is missing or holds a value that is not
+/// a string.
+fn devices(metadata: &Value) -> Option<Devices> {
+    let strings = |map: &Value| -> Option<BTreeMap<String, String>> {
+        map.as_object()?.iter().map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned()))).collect()
+    };
+    let expanded_config = strings(metadata.get("expanded_config")?)?;
+    let expanded_devices = metadata
+        .get("expanded_devices")?
+        .as_object()?
+        .iter()
+        .map(|(key, device)| Some((key.clone(), strings(device)?)))
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    Some(Devices { expanded_config, expanded_devices })
+}
+
 /// The snapshot name in one URL of the list, exactly as Incus lists it: Incus does not escape it, so a `%` is a `%`. The URL must
 /// be `<prefix><name>` followed by exactly `?project=<project>`, which Incus adds unless the project is `default`. A name is
 /// refused only when it cannot be one path part: empty, `.`, `..`, or holding a `/`.
@@ -214,7 +251,7 @@ fn snapshot_name(url: &str, prefix: &str, project: &str) -> Option<String> {
 }
 
 /// Percent-encodes a snapshot name as one path part: every byte but the unreserved ones.
-fn encode(name: &str) -> String {
+pub(crate) fn encode(name: &str) -> String {
     name.bytes()
         .map(|byte| {
             if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {

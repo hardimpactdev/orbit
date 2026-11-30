@@ -1,5 +1,6 @@
 //! `incus.instance.ensure`: one Incus instance, copied from a snapshot, running, stopped or absent.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,9 @@ struct Input {
     /// The Node folder under which `socket` is resolved, such as another Incus's instance root.
     #[serde(default, deserialize_with = "given")]
     socket_root: Option<String>,
+    /// With `source`: instance keys set in the copy's create, and converged and read back on an existing copy.
+    #[serde(default, deserialize_with = "map")]
+    config: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -70,6 +74,10 @@ impl Source {
 struct Found {
     status: String,
     source: Option<String>,
+    /// Its own configuration's string values.
+    config: BTreeMap<String, String>,
+    /// The `ETag` of the read, for a configuration change under it.
+    etag: Option<String>,
     /// Whether stopping it deletes it.
     ephemeral: bool,
     /// The custom storage volumes its devices attach, as `<pool>/<volume>`, `dependent` or not.
@@ -160,7 +168,11 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
         (Some(_), _) => {}
     }
 
-    let instance = found.ok_or_else(|| Failure::new("incus.readback_mismatch", format!("{url} is missing after its copy")))?;
+    let mut instance = found.ok_or_else(|| Failure::new("incus.readback_mismatch", format!("{url} is missing after its copy")))?;
+    if let Some(config) = input.config.as_ref().filter(|config| !holds(&instance, config)) {
+        instance = configure(&incus, &url, &instance, config)?;
+        changes += 1;
+    }
     let status = instance.status;
     if input.state == State::Stopped && (status == "Running" || status == "Frozen" && input.force) && instance.ephemeral {
         return Err(Failure::new("incus.instance_ephemeral", format!("{url} is ephemeral: stopping it would delete it")));
@@ -182,13 +194,9 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
         change(&incus, &input, action)?;
         changes += 1;
     }
-    let want = if input.state == State::Running {
-        "Running"
-    } else {
-        "Stopped"
-    };
+    let want = if input.state == State::Running { "Running" } else { "Stopped" };
     match read(&incus, &url)? {
-        Some(instance) if instance.status == want => Ok(changes),
+        Some(instance) if instance.status == want && input.config.as_ref().is_none_or(|config| holds(&instance, config)) => Ok(changes),
         other => Err(Failure::new(
             "incus.readback_mismatch",
             format!(
@@ -197,6 +205,23 @@ pub fn instance_ensure(input: &Value) -> Result<u32, Failure> {
             ),
         )),
     }
+}
+
+/// Sets the given keys with one `PATCH` under the `ETag` read, which merges them into the instance's own configuration and
+/// leaves every other key and field as it was, then reads the instance back.
+fn configure(incus: &NodeSystem, url: &str, instance: &Found, config: &BTreeMap<String, String>) -> Result<Found, Failure> {
+    let body = json!({"config": config});
+    let (answer, _) = incus.send("PATCH", url, Some(&body), instance.etag.as_deref())?;
+    settle(incus, answer, url)?;
+    match read(incus, url)? {
+        Some(instance) if holds(&instance, config) => Ok(instance),
+        _ => Err(Failure::new("incus.readback_mismatch", format!("{url} does not read back the ordered config"))),
+    }
+}
+
+/// Whether the instance's own configuration holds every given key with its value.
+fn holds(instance: &Found, config: &BTreeMap<String, String>) -> bool {
+    config.iter().all(|(key, value)| instance.config.get(key) == Some(value))
 }
 
 pub(crate) fn invalid(detail: &str) -> Failure {
@@ -208,6 +233,11 @@ pub(crate) fn given<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+/// A string map that may be omitted but, when given, must be a map: `null` refuses, unlike an omitted field.
+fn map<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    BTreeMap::deserialize(deserializer).map(Some)
 }
 
 /// `socket` as the order gives it.
@@ -316,6 +346,15 @@ fn validate(input: &Input) -> Result<(), Failure> {
         &input.name,
         input.timeout_seconds,
     )?;
+    if let Some(config) = &input.config {
+        if input.source.is_none()
+            || config.iter().any(|(key, value)| {
+                key == SOURCE_KEY || key.starts_with("volatile.") || !NAME.is_match(key) || !crate::plain(value)
+            })
+        {
+            return Err(invalid("config needs source, a plain key and value, and no user.source_snapshot or volatile. key"));
+        }
+    }
     match (&input.source, &input.profiles) {
         (None, None) => Ok(()),
         (Some(_), _) if input.state == State::Absent => Err(invalid("source with absent")),
@@ -334,8 +373,8 @@ fn validate(input: &Input) -> Result<(), Failure> {
 
 /// The instance, or `None` when Incus does not hold it.
 fn read(incus: &NodeSystem, url: &str) -> Result<Option<Found>, Failure> {
-    match incus.request("GET", url, None)? {
-        Answer::Sync(metadata) => {
+    match incus.send("GET", url, None, None)? {
+        (Answer::Sync(metadata), etag) => {
             let status = metadata
                 .get("status")
                 .and_then(Value::as_str)
@@ -358,10 +397,17 @@ fn read(incus: &NodeSystem, url: &str) -> Result<Option<Found>, Failure> {
                     Some(format!("{pool}/{volume}"))
                 })
                 .collect();
-            Ok(Some(Found { status: status.to_owned(), source, ephemeral, volumes }))
+            let config = metadata
+                .get("config")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+                .collect();
+            Ok(Some(Found { status: status.to_owned(), source, config, etag, ephemeral, volumes }))
         }
-        Answer::Error(404, _) => Ok(None),
-        other => Err(unexpected(url, &other)),
+        (Answer::Error(404, _), _) => Ok(None),
+        (other, _) => Err(unexpected(url, &other)),
     }
 }
 
@@ -414,11 +460,13 @@ fn copy(incus: &NodeSystem, input: &Input, source: &Source) -> Result<(), Failur
         other => return Err(unexpected(&origin, &other)),
     };
     let url = format!("/1.0/instances?project={}", input.project);
+    let mut config = input.config.clone().unwrap_or_default();
+    config.insert(SOURCE_KEY.to_owned(), source.marker());
     let body = json!({
         "name": input.name,
         "type": kind,
         "profiles": input.profiles,
-        "config": {SOURCE_KEY: source.marker()},
+        "config": config,
         "source": {"type": "copy", "source": format!("{}/{}", source.instance, source.snapshot), "project": source.project},
     });
     settle(incus, incus.request("POST", &url, Some(&body))?, &url)

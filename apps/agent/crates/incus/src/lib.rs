@@ -8,6 +8,9 @@
 //! - [`device_ensure`] (`incus.device.ensure`): one device key of one instance, or its absence.
 //! - [`volume_ensure`] (`incus.volume.ensure`): one custom storage volume copied from a source volume or snapshot, or its absence.
 //! - [`volume_list`] (`incus.volume.list`): the type and name of each storage volume of one pool in one project, read only.
+//! - [`pool_read`] (`incus.pool.read`): the driver and configuration of one storage pool, read only.
+//! - [`volume_read`] (`incus.volume.read`): the state, description, configuration, users and snapshots of one storage volume,
+//!   read only.
 //!
 //! The Gateway sends every project, instance, snapshot and profile name. The socket is the Incus default unless the input
 //! names another one. `incus.instance.ensure` and `incus.instance.read` also take `socket_root`: the socket is then resolved
@@ -18,8 +21,10 @@ mod api;
 mod device;
 mod instance;
 mod list;
+mod pool;
 mod read;
 mod volume;
+mod volume_read;
 
 #[cfg(test)]
 mod read_tests;
@@ -40,8 +45,10 @@ pub use api::NodeSystem;
 pub use device::device_ensure;
 pub use instance::instance_ensure;
 pub use list::{volume_list, Volume, VolumeList};
-pub use read::{instance_read, Disk, Expanded, InstanceRead, Origin, Snapshot};
+pub use pool::{pool_read, PoolRead};
+pub use read::{instance_read, Devices, Disk, Expanded, InstanceRead, Origin, Snapshot};
 pub use volume::volume_ensure;
+pub use volume_read::{volume_read, VolumeRead};
 
 /// Why a primitive failed: a stable code, and a detail for the executor's log only.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,5 +157,11 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `incus.instance.read` and `incus.instance.ensure` take `socket_root`: the socket resolved inside that folder. One family
         // enables both actions, so the feature is registered once.
         (9, "incus.instance.read", &["incus.socket_root"]),
+        // `incus.instance.ensure` takes `config` with `source`: keys set in the copy's create, converged on an existing copy.
+        (9, "incus.instance.ensure", &["incus.instance.ensure_config"]),
+        // `incus.instance.read` takes `devices: true`: the expanded configuration and every expanded device.
+        (9, "incus.instance.read", &["incus.instance.read_devices"]),
+        // `incus.volume.ensure` takes `take_from` on `present`: a missing volume is first renamed from that one of the same source.
+        (9, "incus.volume.ensure", &["incus.volume.ensure_take"]),
     ]
 }
