@@ -474,6 +474,26 @@ hand_back_engine() {
   fi
   fail "the engine consumer did not start at $sha in $candidate and $owner cannot consume again: no consumer runs. Fix the cause and run --recover"
 }
+# A candidate whose scheduler timer does not start stops it again, confirmed, and the former live schedules again with
+# the units it ran, so the Gateway never stays without a scheduler; the release fails with its handover open, as for the
+# engine, and --recover hands the scheduler over once the cause is fixed.
+hand_back_scheduler() {
+  local unit back=false
+  printf '%s\n' "${scheduler[0]}" > "$journal/scheduler-unit"
+  stop_background "$candidate" "$journal/scheduler-unit"
+  if [[ $prev != host ]] && [[ $running == true ]]; then
+    back=true
+    while IFS= read -r unit; do
+      [[ $unit == "${scheduler[0]}" ]] || legacy_scheduler "$unit" || continue
+      run_on "$prev" systemctl cat -- "$unit" </dev/null >/dev/null 2>&1 || continue
+      if ! run_on "$prev" systemctl enable --now -- "$unit" </dev/null >&2; then back=false; fi
+    done < "$journal/background"
+  fi
+  if [[ $back == true ]]; then
+    fail "the scheduler did not start in $candidate; $prev schedules again. The open handover refuses builds and rollbacks: fix the cause and run --recover"
+  fi
+  fail "the scheduler did not start in $candidate and $prev cannot schedule again: no scheduler runs. Fix the cause and run --recover"
+}
 # The handover marker sits in the state directory that every release container mounts. It names this operation and
 # candidate from before the candidate fences until the inventory names the candidate as live. While it exists the
 # outgoing release's scheduled fence repair skips, also after a crash between routing and the inventory write.
@@ -617,6 +637,11 @@ finish_forward() {
   else
     cp "$journal/background" "$journal/retry-background"
     service_failed=true
+    # Another unit's failure stops the list early; the scheduler still starts, or goes back to the former live.
+    if ! { run_on "$candidate" systemctl enable --now -- "${scheduler[0]}" </dev/null >&2 &&
+        run_on "$candidate" systemctl is-active --quiet -- "${scheduler[0]}" </dev/null; }; then
+      hand_back_scheduler
+    fi
   fi
   if [[ -f $journal/engine ]]; then
     if ! engine_serves "$candidate" "$sha" yes; then hand_back_engine; fi

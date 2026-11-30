@@ -89,16 +89,36 @@ class GatewayReleaseScheduler(GatewayReleaseFixture):
         self.assertEqual(self.scheduler_events()[0], f"stop {self.retained} {TIMER}")
         self.assertFalse(self.running(self.retained))
 
-    def test_a_failed_candidate_start_leaves_none_running_and_fails_the_release(self):
+    def test_a_candidate_timer_that_does_not_start_hands_the_scheduler_back_to_the_former_live(self):
         self.serving_former()
         self.scheduling(self.retained)
+        (self.state / f"{self.retained}-{TIMER}.unit").touch()
         (self.state / f"broken-start-{TIMER}").touch()
         result = self.release()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("a background service needs a corrective deployment", result.stderr)
-        self.assertFalse(self.running(self.retained))
+        self.assertIn(f"{self.retained} schedules again", result.stderr)
+        # Exactly one scheduler: the former live's, enabled again; the candidate's is stopped and the handover stays open.
+        self.assertTrue(self.running(self.retained) and self.enabled(self.retained))
+        self.assertFalse(self.running(self.candidate) or self.enabled(self.candidate))
+        self.assertTrue((self.journal / "operation").exists())
+        self.assertEqual(self.scheduler_events(), [f"stop {self.retained} {TIMER}", f"stop {self.candidate} {TIMER}",
+                                                   f"start {self.retained} {TIMER}"])
+        # Once the cause is fixed, --recover hands it over again.
+        (self.state / f"broken-start-{TIMER}").unlink()
+        self.assert_ok(self.run_script(self.phase, "recover", self.sha, OPERATION))
+        self.assert_one_scheduler_in_live()
+
+    def test_the_first_release_hands_schedule_work_back_when_the_candidate_timer_does_not_start(self):
+        self.serving_former()
+        self.scheduling(self.retained, LEGACY)
+        (self.state / f"{self.retained}-{LEGACY}.unit").touch()
+        (self.state / f"broken-start-{TIMER}").touch()
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{self.retained} schedules again", result.stderr)
+        self.assertTrue(self.running(self.retained, LEGACY) and self.enabled(self.retained, LEGACY))
         self.assertFalse(self.running(self.candidate))
-        self.assertIn(TIMER, (self.journal / "retry-background").read_text().splitlines())
+        self.assertFalse(self.running(self.retained))
 
     def test_a_former_live_kept_as_old_has_its_timer_not_enabled(self):
         self.serving_former()
