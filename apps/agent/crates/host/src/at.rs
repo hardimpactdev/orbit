@@ -41,6 +41,56 @@ struct Instance {
     name: String,
 }
 
+/// `{"instance": {"project": "…", "name": "…"}, "socket_root": "…", "socket": "…"}`: one instance of an inner Incus, reached
+/// through that Incus's exec API at `socket`, resolved under the Node folder `socket_root` (`openat2(RESOLVE_IN_ROOT)`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Nested {
+    instance: Instance,
+    socket_root: String,
+    socket: String,
+}
+
+impl Nested {
+    /// Whether the names are names Incus admits and both paths are absolute, without a NUL.
+    pub(crate) fn valid(&self) -> bool {
+        let path = |value: &str| value.starts_with('/') && !value.contains('\0');
+        At { instance: self.instance.clone() }.valid() && path(&self.socket_root) && path(&self.socket)
+    }
+
+    /// `/usr/bin/env -i /usr/bin/timeout <limit> <argv…>`: the command the exec API runs, as [`At::exec`] runs it.
+    pub(crate) fn command(limit: std::time::Duration, argv: &[String]) -> Vec<String> {
+        [ENV.to_owned(), "-i".to_owned(), TIMEOUT.to_owned(), seconds(limit)].into_iter().chain(argv.iter().cloned()).collect()
+    }
+
+    /// The instance's status through the inner Incus, such as `Running`, within `limit`.
+    pub(crate) fn status(&self, system: &impl System, limit: std::time::Duration) -> Result<String, String> {
+        system.nested_status(&self.socket_root, &self.socket, &self.instance.project, &self.instance.name, limit)?.ok_or_else(|| format!("{} is not there", self.instance.name))
+    }
+
+    /// Runs the command inside the instance within `limit`: its standard output, or its standard error when it fails.
+    pub(crate) fn run(&self, system: &impl System, limit: std::time::Duration, argv: &[String]) -> Result<String, String> {
+        system.nested_exec(&self.socket_root, &self.socket, &self.instance.project, &self.instance.name, limit, &Self::command(limit, argv))
+    }
+}
+
+/// The order without its `at`, and the nested `at` it named: an `at` that holds `socket_root` names an instance of an inner
+/// Incus, else `None` and the order is unchanged.
+pub(crate) fn take_nested(input: &Value) -> Result<(Value, Option<Nested>), Failure> {
+    let Some(fields) = input.as_object().filter(|fields| fields.get("at").and_then(|at| at.get("socket_root")).is_some()) else {
+        return Ok((input.clone(), None));
+    };
+    if !objects(input, &[&["at"], &["at", "instance"]]) {
+        return Err(invalid("at is an object"));
+    }
+    let mut fields = fields.clone();
+    let nested: Nested = crate::parse(&fields.remove("at").unwrap_or_default())?;
+    if !nested.valid() {
+        return Err(invalid("at"));
+    }
+    Ok((Value::Object(fields), Some(nested)))
+}
+
 /// A numeric owner and mode inside the instance, as `incus file` sets them: names there are the instance's own, which
 /// `account.read` with `at` resolves.
 #[derive(Debug, Clone, Deserialize)]
@@ -249,6 +299,24 @@ impl At {
             return Err(format!("{path} is not a plain file"));
         }
         read(&copy).map(Some)
+    }
+
+    /// The target of the link at `path`, which the caller has read as a link with [`At::kind`], from its `incus file pull
+    /// --archive` copy in a private folder on the Node that is removed again; `None` when nothing is there.
+    pub(crate) fn link_target(&self, system: &impl System, path: &str) -> Result<Option<String>, String> {
+        let scratch = Scratch::new(system)?;
+        let copy = scratch.0.join("held");
+        let pulled = self.call(system, &["pull", "--archive", &self.target(path), &copy.display().to_string()], None);
+        if self.found(pulled)?.is_none() {
+            return Ok(None);
+        }
+        let target = std::fs::read_link(&copy).map_err(|error| format!("{path} is not a link: {error}"))?;
+        target.into_os_string().into_string().map(Some).map_err(|_| format!("{path}: a target that is not UTF-8"))
+    }
+
+    /// Makes `path` a link to `target` with `incus file create --type=symlink --force`, which replaces a link that is there.
+    pub(crate) fn symlink(&self, system: &impl System, path: &str, target: &str) -> Result<(), String> {
+        self.call(system, &["create", "--type=symlink", "--force", &self.target(path), target], None).map(drop).map_err(|error| format!("{}: {error}", self.instance.name))
     }
 
     /// The uid, gid and mode of the folder at `path`, which the caller has just made, so `--archive` copies it empty.

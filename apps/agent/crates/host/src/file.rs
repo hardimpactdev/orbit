@@ -2,7 +2,8 @@
 //! and `replace` of the route family. A file's content is a blob, or the bytes of another plain file on the same host.
 //!
 //! With `at`, the path is inside one Incus instance on the Node, reached through `incus file` alone ([`crate::at`]): a file
-//! with a numeric owner and content from a blob or a plain file on the Node (`node_file`), a folder, or the absence of either.
+//! with a numeric owner and content from a blob or a plain file on the Node (`node_file`), a folder, a link, or the absence of
+//! any of them.
 
 use std::fs as stdfs;
 use std::io::Read as _;
@@ -58,6 +59,9 @@ enum InInput {
     /// A folder, made with the owner and mode when missing; its parent must be a folder. A folder that is there answers 0
     /// without an owner or mode check.
     Directory { at: At, path: String, owner: Ids },
+    /// A link to `target`, made with `incus file create --type=symlink --force` when nothing is there or a link there points
+    /// elsewhere; its parent must be a folder. A file or a folder in its place fails, and nothing changes.
+    Link { at: At, path: String, target: String },
     /// Nothing at the path. A folder goes with its tree only when `recursive` is set.
     Absent {
         at: At,
@@ -266,6 +270,22 @@ fn file_in(system: &impl System, input: &serde_json::Value) -> Result<u32, Failu
             }
             at.directory(system, &path, owner.uid, owner.gid, mode).map_err(failed)?;
             if at.kind(system, &path).map_err(failed)? != Some(Kind::Folder) || at.folder(system, &path).map_err(failed)? != (owner.uid, owner.gid, mode) {
+                return Err(failed(format!("{path} read-back")));
+            }
+            Ok(1)
+        }
+        InInput::Link { at, path, target } => {
+            if !at.valid() || !absolute(&path) || target.is_empty() || target.contains(['\n', '\0']) {
+                return Err(invalid("link"));
+            }
+            match at.kind(system, &path).map_err(failed)? {
+                Some(Kind::Link) if at.link_target(system, &path).map_err(failed)?.as_deref() == Some(target.as_str()) => return Ok(0),
+                Some(Kind::Link) => {}
+                Some(kind) => return Err(failed(format!("{path} is a {kind:?}, not a link"))),
+                None => parent(&at, &path)?,
+            }
+            at.symlink(system, &path, &target).map_err(failed)?;
+            if at.kind(system, &path).map_err(failed)? != Some(Kind::Link) || at.link_target(system, &path).map_err(failed)?.as_deref() != Some(target.as_str()) {
                 return Err(failed(format!("{path} read-back")));
             }
             Ok(1)

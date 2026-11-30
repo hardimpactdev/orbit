@@ -1162,7 +1162,7 @@ fn noise(length: usize, seed: u8) -> Vec<u8> {
 /// The bytes of a `content` answer, and the answer's digest and size.
 fn range_of(read: &Read) -> (Vec<u8>, String, u64) {
     let Read::Present { kind: "file", sha256: Some(sha256), content: Some(content), size: Some(size), .. } = read else { panic!("a range: {read:?}") };
-    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &content.base64).expect("base64");
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, content.base64.as_deref().expect("clear bytes")).expect("base64");
     assert_eq!(usize::try_from(content.length).expect("length"), bytes.len(), "length counts the bytes");
     (bytes, sha256.clone(), *size)
 }

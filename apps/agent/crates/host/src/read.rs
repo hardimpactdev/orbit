@@ -47,8 +47,12 @@ pub struct Content {
     pub offset: u64,
     /// How many bytes it holds.
     pub length: u32,
-    /// The bytes, in standard base64 with padding.
-    pub base64: String,
+    /// The bytes, in standard base64 with padding; `None` when the order names `seal_to`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base64: Option<String>,
+    /// With `seal_to`, the bytes sealed to that key (an X25519 sealed box, in standard base64); never their clear form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
 }
 
 /// What the path holds. `sha256` is set for a plain file only; owner, group and mode are those of the path itself, also of
@@ -80,6 +84,13 @@ pub enum Read {
         #[serde(skip_serializing_if = "Option::is_none")]
         size: Option<u64>,
     },
+    /// With `filesystem: true`: the type of the file system that holds the path, from `fstatfs`, such as `tmpfs`, or the
+    /// magic number in hex for a type without a name here.
+    #[serde(rename = "present")]
+    Filesystem {
+        /// The file system's type.
+        filesystem: String,
+    },
     /// Something is at the path inside an instance (`at`): `file`, `directory` or `symlink`, the entry itself. Only a plain
     /// file has a digest, owner, group and mode, which no `incus file` subcommand reads for a folder or a link.
     #[serde(rename = "present")]
@@ -109,21 +120,43 @@ pub enum Read {
 }
 
 /// Reads the path without following a final link and answers what it holds, with `content` also the bytes of one range of a
-/// plain file. Changes nothing. With `at`, see [`read_in`].
+/// plain file. Changes nothing. With `at`, see [`read_in`]. With `seal_to`, which takes `content`, the range comes back sealed
+/// to that X25519 key in `content.sealed`, and its bytes appear in no clear answer or detail.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for an input outside the admitted shape, and `file.read_failed` for any read that fails or `content`
-/// on anything but a plain file: only a path that is not there answers absent.
+/// on anything but a plain file: only a path that is not there answers absent. `seal_to` without `content`, or a key that is
+/// not a contributory X25519 key, is `host.input_invalid`; a range that cannot be sealed is `file.read_failed`.
 pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read, Failure> {
     let (input, at) = crate::at::take(input)?;
-    let (input, range) = match &input {
-        serde_json::Value::Object(fields) if fields.contains_key("content") => {
+    let (input, range, seal_to, filesystem) = match &input {
+        serde_json::Value::Object(fields) if ["content", "seal_to", "filesystem"].iter().any(|field| fields.contains_key(*field)) => {
             let mut fields = fields.clone();
+            let filesystem = fields.remove("filesystem");
             let range = fields.remove("content");
-            (serde_json::Value::Object(fields), range)
+            let seal_to = fields.remove("seal_to");
+            (serde_json::Value::Object(fields), range, seal_to, filesystem)
         }
-        _ => (input, None),
+        _ => (input, None, None, None),
+    };
+    // Present at all, `filesystem` is `true`, alone: no range and no seal.
+    match filesystem {
+        None => {}
+        Some(serde_json::Value::Bool(true)) if range.is_none() && seal_to.is_none() => {
+            let input: Input = parse(&input)?;
+            if !absolute(&input.path) {
+                return Err(invalid("path"));
+            }
+            return crate::statfs::filesystem(system, at.as_ref(), &input.path);
+        }
+        Some(_) => return Err(invalid("filesystem: true, without content or seal_to")),
+    }
+    // Present at all, `seal_to` is a contributory X25519 key, and asks for a range to seal.
+    let seal_to = match seal_to {
+        None => None,
+        Some(serde_json::Value::String(key)) if range.is_some() && orbit_executor_core::seal::contributory(&key) => Some(key),
+        Some(_) => return Err(invalid("seal_to: an X25519 key, with content")),
     };
     let input: Input = parse(&input)?;
     if !absolute(&input.path) {
@@ -138,10 +171,28 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     if range.as_ref().is_some_and(|range| range.length == 0 || range.length > MOST) {
         return Err(invalid("content length: 1 to 32768"));
     }
-    if let Some(at) = at {
-        return read_in(system, &at, &input.path, range.as_ref());
+    let read = match at {
+        Some(at) => read_in(system, &at, &input.path, range.as_ref())?,
+        None => read_node(system, &input.path, range.as_ref())?,
+    };
+    match seal_to {
+        Some(key) => seal(read, &key, &input.path),
+        None => Ok(read),
     }
-    let shown = &input.path;
+}
+
+/// The read with its range's bytes sealed to `key`, and their clear form dropped.
+fn seal(mut read: Read, key: &str, shown: &str) -> Result<Read, Failure> {
+    if let Read::Present { content: Some(content), .. } | Read::Inside { content: Some(content), .. } = &mut read {
+        let clear = content.base64.take().unwrap_or_default();
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, clear).map_err(|_| Failure::new("file.read_failed", format!("{shown}: the range does not decode")))?;
+        content.sealed = Some(orbit_executor_core::seal::seal(key, &bytes).map_err(|_| Failure::new("file.read_failed", format!("{shown}: the range cannot be sealed")))?);
+    }
+    Ok(read)
+}
+
+/// The Node's own path, read without following a final link.
+fn read_node(system: &impl System, shown: &str, range: Option<&Range>) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let path = system.path(shown);
     let held = match stdfs::File::options().read(true).custom_flags(PATH | NOFOLLOW).open(&path) {
@@ -176,7 +227,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
         if (again.dev(), again.ino()) != (meta.dev(), meta.ino()) {
             return Err(failed(std::io::Error::other("the path changed during the read")));
         }
-        let (sha256, content, size) = pass(&mut stream, range.as_ref()).map_err(failed)?;
+        let (sha256, content, size) = pass(&mut stream, range).map_err(failed)?;
         (Some(sha256), content, size)
     } else {
         (None, None, None)
@@ -227,7 +278,8 @@ fn pass(stream: &mut impl std::io::Read, range: Option<&Range>) -> std::io::Resu
         Some(range) => Some(Content {
             offset: range.offset,
             length: u32::try_from(tee.bytes.len()).map_err(std::io::Error::other)?,
-            base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &tee.bytes),
+            base64: Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &tee.bytes)),
+            sealed: None,
         }),
         None => None,
     };

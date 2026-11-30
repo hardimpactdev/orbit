@@ -4,7 +4,9 @@
 //!
 //! With `at`, a restart or a signal runs the same calls inside one Incus instance on the Node, as root through `incus exec`, once `incus
 //! query` has read the instance as running ([`crate::at::At::exec`]). With `reset_failed`, a unit the first read finds
-//! `failed` is reset before its restart.
+//! `failed` is reset before its restart. With `at: {instance, socket_root, socket}`, a restart runs the same calls inside an
+//! instance of an inner Incus, through that Incus's exec API at `socket` under the Node folder `socket_root`, once that Incus
+//! reads the instance as running ([`crate::at::Nested`]).
 
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -12,7 +14,7 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde::Deserialize;
 
-use crate::at::At;
+use crate::at::{At, Nested};
 use crate::unit_parity::{self, Attempt, Parity};
 use crate::{invalid, parse, strings, Failure, System};
 
@@ -163,6 +165,8 @@ pub(crate) struct Unit<'a, S: System> {
     pub(crate) deadline: Instant,
     /// The instance whose unit it is; `None` for the Node's own.
     pub(crate) at: Option<&'a At>,
+    /// The instance of an inner Incus whose unit it is, reached through that Incus's exec API.
+    pub(crate) nested: Option<&'a Nested>,
 }
 
 impl<S: System> Unit<'_, S> {
@@ -179,7 +183,10 @@ impl<S: System> Unit<'_, S> {
             return Err(Call::Late);
         }
         let call = [strings(&[SYSTEMCTL]), strings(args), strings(&["--", self.name])].concat();
-        let answer = self.system.run_clean(left, &self.at.map_or_else(|| call.clone(), |at| at.exec(left, &call)));
+        let answer = match self.nested {
+            Some(nested) => nested.run(self.system, left, &call),
+            None => self.system.run_clean(left, &self.at.map_or_else(|| call.clone(), |at| at.exec(left, &call))),
+        };
         // `timeout` ends a call at the deadline; an answer at or past it came too late to count.
         if self.system.now() >= self.deadline {
             return Err(Call::Late);
@@ -199,6 +206,23 @@ impl<S: System> Unit<'_, S> {
             return Err(Call::Late);
         }
         at.running(&answer.map_err(Call::Failed)?).map_err(Call::Failed)
+    }
+
+    /// The inner Incus's status of the nested instance within what is left of the budget: `Running`, else
+    /// [`Call::Failed`]. It never starts the instance.
+    fn nested_running(&self, nested: &Nested) -> Result<(), Call> {
+        let left = Duration::from_millis(u64::try_from(self.left().as_millis()).unwrap_or(u64::MAX));
+        if left.is_zero() {
+            return Err(Call::Late);
+        }
+        let status = nested.status(self.system, left);
+        if self.system.now() >= self.deadline {
+            return Err(Call::Late);
+        }
+        match status.map_err(Call::Failed)?.as_str() {
+            "Running" => Ok(()),
+            other => Err(Call::Failed(format!("the nested instance is not running: {other}"))),
+        }
     }
 
     fn read(&self) -> Result<Run, Call> {
@@ -246,7 +270,7 @@ fn unit<'a, S: System>(system: &'a S, name: &'a str, names: Names, budget_ms: u6
     if !shaped || name.len() > MAX_UNIT || name.starts_with(['-', '.']) || !(MIN_BUDGET_MS..=MAX_BUDGET_MS).contains(&budget_ms) {
         return Err(invalid("unit"));
     }
-    Ok(Unit { system, name, deadline, at })
+    Ok(Unit { system, name, deadline, at, nested: None })
 }
 
 /// Restarts the unit once and reads back a new run: `active`, with an `InvocationID` other than the one before, or a later
@@ -273,9 +297,11 @@ pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: At
     if parity && (input.get("at").is_some() || input.get("reset_failed").is_some()) {
         return Err(invalid("at and reset_failed take no parity"));
     }
-    let (input, at) = crate::at::take(input)?;
+    let (input, nested) = crate::at::take_nested(input)?;
+    let (input, at) = crate::at::take(&input)?;
     let input: RestartInput = parse(&input)?;
-    let unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms, at.as_ref())?;
+    let mut unit = unit(system, &input.unit, if input.template { Names::Templates } else { Names::Plain }, input.budget_ms, at.as_ref())?;
+    unit.nested = nested.as_ref();
     if let Some(parity) = input.parity()? {
         return unit_parity::restart(system, &input.unit, input.budget_ms, &parity, attempt, note);
     }
@@ -283,6 +309,9 @@ pub fn unit_restart(system: &impl System, input: &serde_json::Value, attempt: At
     let call = |call: Call| call.into_failure("unit.restart_failed", "unit.restart_timeout", &input.unit);
     if let Some(at) = &at {
         unit.running(at).map_err(call)?;
+    }
+    if let Some(nested) = &nested {
+        unit.nested_running(nested).map_err(call)?;
     }
     let before = unit.loaded("unit.restart_failed", "unit.restart_timeout")?;
     if input.reset_failed && before.active == "failed" {

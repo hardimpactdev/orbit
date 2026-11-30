@@ -297,6 +297,21 @@ impl NodeSystem {
 
     /// Waits for one background operation within the deadline: Incus holds each wait at most the whole seconds left.
     pub(crate) fn wait(&self, operation: &str) -> Result<(), Failure> {
+        self.finished(operation).map(drop)
+    }
+
+    /// The body of one plain answer, such as a log file, that is not an Incus envelope: HTTP 200, else a failure.
+    pub(crate) fn body(&self, path: &str) -> Result<Vec<u8>, Failure> {
+        let raw = self.exchange("GET", path, None, None)?;
+        let split = raw.windows(4).position(|window| window == b"\r\n\r\n").ok_or_else(|| Failure::new(API_FAILED, format!("GET {path}: an answer without headers")))?;
+        if status(&raw) != Some(200) {
+            return Err(Failure::new(API_FAILED, format!("GET {path}: HTTP {:?}", status(&raw))));
+        }
+        Ok(raw[split + 4..].to_vec())
+    }
+
+    /// [`NodeSystem::wait`], answering the finished operation's metadata.
+    pub(crate) fn finished(&self, operation: &str) -> Result<Value, Failure> {
         loop {
             let path = format!("{operation}/wait?timeout={}", self.seconds_left());
             let metadata = match self.request("GET", &path, None)? {
@@ -304,7 +319,7 @@ impl NodeSystem {
                 answer => return Err(Failure::new(API_FAILED, format!("GET {path}: {answer:?}"))),
             };
             match metadata["status_code"].as_u64() {
-                Some(200) => return Ok(()),
+                Some(200) => return Ok(metadata),
                 // Created, started, running, pending: not finished within this wait.
                 Some(100..=106) => {
                     if self.remaining().is_none() {

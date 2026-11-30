@@ -32,6 +32,12 @@ struct Incus {
     bounds: RefCell<Vec<Option<u64>>>,
     /// What goes wrong in the next pull, if anything.
     fault: RefCell<Option<Fault>>,
+    /// The instance's status and its init's pid, as `incus query` answers its state, one pid per query; the last stays.
+    status: RefCell<&'static str>,
+    pids: RefCell<Vec<u32>>,
+    /// The kernel's host name in the instance's UTS namespace, and every pid a thread joined that namespace of.
+    uts: RefCell<String>,
+    joined: RefCell<Vec<u32>>,
 }
 
 /// One failure a test sets up for `file.read` with `at`.
@@ -58,6 +64,10 @@ impl Incus {
             unmapped: Cell::new(false),
             bounds: RefCell::default(),
             fault: RefCell::default(),
+            status: RefCell::new("Running"),
+            pids: RefCell::new(vec![4242]),
+            uts: RefCell::new("copy-1".to_owned()),
+            joined: RefCell::default(),
         };
         std::fs::create_dir_all(incus.path("/tmp")).expect("tmp");
         std::fs::create_dir_all(incus.path("/var/scratch")).expect("scratch");
@@ -77,6 +87,9 @@ impl Incus {
         self.calls()
             .iter()
             .map(|argv| {
+                if argv[1] == "query" {
+                    return "query".to_owned();
+                }
                 let verb = match (argv[4].as_str(), argv[5].as_str()) {
                     ("pull", "--archive") if argv[7].ends_with("/none/held") => "probe",
                     ("pull", "--archive") => "held",
@@ -124,7 +137,21 @@ impl System for Incus {
     }
 
     fn run(&self, _seconds: u32, argv: &[String]) -> Result<String, String> {
-        Err(format!("unexpected {argv:?}"))
+        if argv != ["/usr/bin/incus", "query", "/1.0/instances/copy-1/state?project=copies"] {
+            return Err(format!("unexpected {argv:?}"));
+        }
+        self.calls.borrow_mut().push(argv.to_vec());
+        let mut pids = self.pids.borrow_mut();
+        let pid = if pids.len() > 1 { pids.remove(0) } else { pids[0] };
+        Ok(json!({"status": *self.status.borrow(), "pid": pid}).to_string())
+    }
+
+    fn uts_hostname(&self, pid: u32, name: Option<&str>) -> Result<String, String> {
+        self.joined.borrow_mut().push(pid);
+        if let Some(name) = name {
+            *self.uts.borrow_mut() = name.to_owned();
+        }
+        Ok(self.uts.borrow().clone())
     }
 
     fn status(&self, _seconds: u32, argv: &[String]) -> Result<(Option<i32>, Vec<u8>), String> {
@@ -168,6 +195,19 @@ impl System for Incus {
                 }
                 let (uid, gid, mode) = (flag("--uid").parse().expect("uid"), flag("--gid").parse().expect("gid"), u32::from_str_radix(&flag("--mode"), 8).expect("mode"));
                 self.entries.borrow_mut().insert(path, Entry::File { bytes: stdin.expect("content on standard input").to_vec(), uid, gid, mode });
+                done(Vec::new())
+            }
+            ("create", "--type=symlink") => {
+                assert_eq!(argv[6], "--force", "a link replaces one that is there");
+                let path = inside(&argv[7]);
+                let parent = path.rsplit_once('/').map(|(parent, _)| parent.to_owned()).unwrap_or_default();
+                if !matches!(self.followed(&parent), Some(Entry::Folder { .. })) {
+                    return Ok(error("file does not exist".to_owned()));
+                }
+                if matches!(self.entry(&path), Some(Entry::Folder { .. } | Entry::File { .. })) {
+                    return Ok(error("an entry that is not a link is there".to_owned()));
+                }
+                self.link(&path, last);
                 done(Vec::new())
             }
             ("create", _) => {
@@ -647,4 +687,140 @@ fn file_read_at_answers_absent_only_for_a_path_that_is_gone_and_fails_every_othe
     if std::fs::metadata("/proc/self").map(|meta| std::os::unix::fs::MetadataExt::uid(&meta)).expect("own uid") != 0 {
         assert_eq!(read(Fault::Bytes).0, Err("file.read_failed"));
     }
+}
+
+fn link_order(path: &str, target: &str) -> Value {
+    json!({"state": "link", "at": at(), "path": path, "target": target})
+}
+
+#[test]
+fn a_link_at_is_made_when_missing_replaced_when_its_target_differs_and_kept_when_it_matches() {
+    let incus = Incus::new();
+    incus.folder("/etc", 0o755);
+    incus.folder("/etc/systemd", 0o755);
+    // Missing: its parent is read as a folder, the link is made and read back.
+    assert_eq!(code(file_ensure(&incus, &link_order("/etc/systemd/mail.socket", "/lib/systemd/system/mail.socket"))), Ok(1));
+    assert_eq!(incus.entry("/etc/systemd/mail.socket"), Some(Entry::Link { target: "/lib/systemd/system/mail.socket".to_owned() }));
+    assert_eq!(
+        incus.verbs(),
+        ["probe /etc/systemd/mail.socket", "probe /etc/systemd", "create /etc/systemd/mail.socket", "probe /etc/systemd/mail.socket", "held /etc/systemd/mail.socket"]
+    );
+    let create = incus.calls().into_iter().find(|argv| argv[4] == "create").expect("a create");
+    assert_eq!(create, ["/usr/bin/incus", "--project", "copies", "file", "create", "--type=symlink", "--force", "copy-1/etc/systemd/mail.socket", "/lib/systemd/system/mail.socket"]);
+    // The same target: read with one archive pull, nothing changes.
+    incus.reset();
+    assert_eq!(code(file_ensure(&incus, &link_order("/etc/systemd/mail.socket", "/lib/systemd/system/mail.socket"))), Ok(0));
+    assert_eq!(incus.verbs(), ["probe /etc/systemd/mail.socket", "held /etc/systemd/mail.socket"]);
+    // Another target: replaced with --force, a relative target as it is.
+    incus.reset();
+    assert_eq!(code(file_ensure(&incus, &link_order("/etc/systemd/mail.socket", "../other.socket"))), Ok(1));
+    assert_eq!(incus.entry("/etc/systemd/mail.socket"), Some(Entry::Link { target: "../other.socket".to_owned() }));
+    assert_eq!(
+        incus.verbs(),
+        ["probe /etc/systemd/mail.socket", "held /etc/systemd/mail.socket", "create /etc/systemd/mail.socket", "probe /etc/systemd/mail.socket", "held /etc/systemd/mail.socket"]
+    );
+}
+
+#[test]
+fn a_link_at_never_replaces_a_file_or_a_folder_and_needs_a_folder_parent() {
+    let incus = Incus::new();
+    incus.folder("/etc", 0o755);
+    incus.file("/etc/held", b"x", 0, 0, 0o644);
+    incus.folder("/etc/dir", 0o755);
+    incus.link("/etc/linked", "/etc");
+    for path in ["/etc/held", "/etc/dir", "/nowhere/link", "/etc/held/link", "/etc/linked/link"] {
+        incus.reset();
+        assert_eq!(code(file_ensure(&incus, &link_order(path, "/target"))), Err("file.ensure_failed"), "{path}");
+        assert!(!incus.verbs().iter().any(|verb| verb.starts_with("create")), "{path}");
+    }
+    assert_eq!(incus.entry("/etc/held"), Some(Entry::File { bytes: b"x".to_vec(), uid: 0, gid: 0, mode: 0o644 }));
+}
+
+#[test]
+fn a_link_at_refuses_orders_outside_its_shape_and_without_at_links_on_the_node_as_before() {
+    let incus = Incus::new();
+    for input in [
+        json!({"state": "link", "at": at(), "path": "relative", "target": "/t"}),
+        json!({"state": "link", "at": at(), "path": "/etc/l", "target": ""}),
+        json!({"state": "link", "at": at(), "path": "/etc/l", "target": "a\nb"}),
+        json!({"state": "link", "at": at(), "path": "/etc/l", "target": "/t", "user": "root", "group": "root"}),
+        json!({"state": "link", "at": at(), "path": "/etc/l", "target": "/t", "owner": {"uid": 0, "gid": 0}}),
+        json!({"state": "link", "at": {"instance": {"project": "copies", "name": "copy_1"}}, "path": "/etc/l", "target": "/t"}),
+        json!({"state": "link", "at": null, "path": "/etc/l", "target": "/t"}),
+    ] {
+        assert_eq!(code(file_ensure(&incus, &input)), Err("host.input_invalid"), "{input}");
+    }
+    assert!(incus.calls().is_empty());
+    // Without `at` the Node's link form runs: names, not ids, and no `incus` call.
+    let node = json!({"state": "link", "path": "/tmp/node-link", "target": "/etc/hosts", "user": "root", "group": "root"});
+    let _ = file_ensure(&incus, &node);
+    assert!(incus.calls().is_empty());
+}
+
+fn hostname_order(name: &str) -> Value {
+    json!({"hostname": name, "at": at()})
+}
+
+#[test]
+fn hostname_at_writes_etc_hostname_through_incus_file_and_the_kernel_name_in_the_init_uts_namespace() {
+    let incus = Incus::new();
+    incus.folder("/etc", 0o755);
+    incus.file("/etc/hostname", b"copy-1\n", 0, 0, 0o644);
+    assert_eq!(code(hostname_ensure(&incus, &hostname_order("task-6611"))), Ok(2));
+    assert_eq!(incus.entry("/etc/hostname"), Some(Entry::File { bytes: b"task-6611\n".to_vec(), uid: 0, gid: 0, mode: 0o644 }));
+    assert_eq!(*incus.uts.borrow(), "task-6611");
+    assert_eq!(
+        incus.verbs(),
+        ["query", "probe /etc/hostname", "held /etc/hostname", "push /etc/hostname", "probe /etc/hostname", "held /etc/hostname", "query"]
+    );
+    // Every namespace join is the init's, and the read-back joins it again.
+    assert_eq!(*incus.joined.borrow(), [4242, 4242, 4242]);
+    // A repeat changes nothing; a file with another owner and mode keeps them.
+    incus.reset();
+    assert_eq!(code(hostname_ensure(&incus, &hostname_order("task-6611"))), Ok(0));
+    assert!(!incus.verbs().iter().any(|verb| verb.starts_with("push")));
+    incus.file("/etc/hostname", b"old\n", 1000, 1000, 0o600);
+    assert_eq!(code(hostname_ensure(&incus, &hostname_order("task-6611"))), Ok(1));
+    assert_eq!(incus.entry("/etc/hostname"), Some(Entry::File { bytes: b"task-6611\n".to_vec(), uid: 1000, gid: 1000, mode: 0o600 }));
+    // A missing file is made 0:0 0644; only the file differed, so the kernel name is not set again.
+    incus.entries.borrow_mut().remove("/etc/hostname");
+    incus.joined.borrow_mut().clear();
+    assert_eq!(code(hostname_ensure(&incus, &hostname_order("task-6611"))), Ok(1));
+    assert_eq!(incus.entry("/etc/hostname"), Some(Entry::File { bytes: b"task-6611\n".to_vec(), uid: 0, gid: 0, mode: 0o644 }));
+    assert_eq!(incus.joined.borrow().len(), 2);
+}
+
+#[test]
+fn hostname_at_refuses_a_link_or_folder_a_stopped_instance_and_an_init_that_changed() {
+    let incus = Incus::new();
+    incus.folder("/etc", 0o755);
+    incus.link("/etc/hostname", "/run/hostname");
+    assert_eq!(code(hostname_ensure(&incus, &hostname_order("task-6611"))), Err("hostname.state_ambiguous"));
+    incus.folder("/etc/hostname", 0o755);
+    assert_eq!(code(hostname_ensure(&incus, &hostname_order("task-6611"))), Err("hostname.state_ambiguous"));
+    assert!(incus.joined.borrow().is_empty() || *incus.uts.borrow() == "copy-1", "nothing was set");
+    // A stopped instance fails before any file call or namespace join.
+    let incus = Incus::new();
+    *incus.status.borrow_mut() = "Stopped";
+    assert_eq!(code(hostname_ensure(&incus, &hostname_order("task-6611"))), Err("hostname.ensure_failed"));
+    assert_eq!(incus.verbs(), ["query"]);
+    assert!(incus.joined.borrow().is_empty());
+    // An init that restarted between the first and the last query fails: the name may sit in a namespace that is gone.
+    let incus = Incus::new();
+    incus.folder("/etc", 0o755);
+    incus.file("/etc/hostname", b"task-6611\n", 0, 0, 0o644);
+    *incus.uts.borrow_mut() = "task-6611".to_owned();
+    *incus.pids.borrow_mut() = vec![4242, 5151];
+    assert_eq!(code(hostname_ensure(&incus, &hostname_order("task-6611"))), Err("hostname.ensure_failed"));
+    // Orders outside the shape are refused before any call.
+    let incus = Incus::new();
+    for input in [
+        json!({"hostname": "Upper", "at": at()}),
+        json!({"hostname": "ok", "at": null}),
+        json!({"hostname": "ok", "at": {"instance": {"project": "copies", "name": "copy_1"}}}),
+        json!({"hostname": "ok", "at": at(), "path": "/etc/hostname"}),
+    ] {
+        assert_eq!(code(hostname_ensure(&incus, &input)), Err("host.input_invalid"), "{input}");
+    }
+    assert!(incus.calls().is_empty());
 }
