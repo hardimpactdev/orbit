@@ -39,6 +39,14 @@ WORK_WATCH_SECONDS = 900
 WORK_REPLY_GRACE = 0.3
 # The signed read's request budget, ContainerWorkspaceRead::RequestSeconds, and a margin for HTTP.
 WORK_REQUEST_MS = 4000 + 600
+# The workspace read's own budget inside the request, as the Gateway measures it (`duration_ms`).
+WORK_READ_MS = 4000
+# The reader's own time a clean sibling's composed read may take on the real Node: the margin inside WORK_READ_MS.
+WORK_SIBLING_MS = 2000
+# Lost commits the composed read's held step lists page by page: main hands the default at most 5,000.
+WORK_PAGED = 4990
+# Lost commits of the moved-default state: more than one reachable page (about 1,090 SHA-1 ids) holds.
+WORK_MOVED = 1200
 
 
 class ProofFailure(Exception):
@@ -953,13 +961,32 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
             caller.join(25)
         code, retried, error, wall = outcome['answer']
         orders, replies = self.bus_between(instance, started, int(time.time() * 1000))
-        first, second = orders[0], orders[1]
-        late = [reply for reply in replies if reply['send'] == first['send']]
-        answered = [reply for reply in replies if reply['send'] == second['send'] and reply['status'] == 'output']
-        require(code == 200 and (retried['state'], retried['reason']) == ('dirty', None) and len(orders) == 2 and first['nonce'] != second['nonce']
-                and second['at_ms'] - first['at_ms'] >= 2000 and answered and answered[0]['state'] == 'dirty'
-                and wall < WORK_REQUEST_MS and second['budget_ms'] < first['budget_ms'],
-                f'a lost first reply was not read again with a fresh nonce inside the budget (HTTP {code}, {len(orders)} orders, {wall} ms)')
+        first, second = (orders + [{}, {}])[:2]
+        late = [reply for reply in replies if first and reply['send'] == first['send']]
+        second_replies = [reply for reply in replies if second and reply['send'] == second['send']]
+        answered = [reply for reply in second_replies if reply['status'] == 'output']
+        # Each predicate by name, so a failure says which one held and keeps the second send's reply, budget and timing.
+        checks = {
+            'http 200': code == 200,
+            'answer dirty': isinstance(retried, dict) and (retried.get('state'), retried.get('reason')) == ('dirty', None),
+            'two orders': len(orders) == 2,
+            'fresh nonce': bool(first and second) and first.get('nonce') != second.get('nonce'),
+            'second after the first wait': bool(first and second) and second['at_ms'] - first['at_ms'] >= 2000,
+            'second answered dirty': bool(answered) and answered[0]['state'] == 'dirty',
+            'inside the request': wall < WORK_REQUEST_MS,
+            'second budget smaller': bool(first and second) and (second.get('budget_ms') or 0) < (first.get('budget_ms') or 0),
+        }
+        failed = [name for name, held in checks.items() if not held]
+        if failed:
+            self.record('work-read-lost-reply-failure', {'failed': failed, 'http': code, 'error': error, 'answer': retried, 'wall_ms': wall,
+                                                         'orders': orders, 'replies': replies,
+                                                         'second': {'state': second_replies[0]['state'] if second_replies else None,
+                                                                    'status': second_replies[0]['status'] if second_replies else None,
+                                                                    'budget_ms': second.get('budget_ms'),
+                                                                    'sent_after_first_ms': second['at_ms'] - first['at_ms'] if first and second else None,
+                                                                    'reply_after_send_ms': second_replies[0]['at_ms'] - second['at_ms'] if second_replies else None}})
+        require(not failed, f'a lost first reply was not read again with a fresh nonce inside the budget: {", ".join(failed)} '
+                f'(HTTP {code}, {len(orders)} orders, {wall} ms)')
         lost_reply = {'answer': retried, 'wall_ms': wall, 'orders': orders, 'replies': replies,
                       'first_reply_after_its_wait_ms': (late[0]['at_ms'] - first['at_ms']) if late else None}
 
@@ -1016,6 +1043,160 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('laravel*.log'), reverse=True)
                                   'stalled_executor': {'answer': stalled, 'wall_ms': stalled_wall, 'orders': stalled_orders},
                                   'sleep': {'operation': sleep_row['id'], 'status': sleep_row['status'], 'answer': asleep, 'container': slept_container},
                                   'removals': removals})
+
+    # The catalogue reads of the composed workspace read and the families that hold them (docs/reference/gateway-engine.md#the-workspace-read).
+    COMPOSED = ('file.read', 'git.history.read', 'git.worktree.read', 'incus.instance.read')
+    COMPOSED_FAMILIES = 'git\nhost\nincus\n'
+
+    def set_composed(self, enabled):
+        """The Node reports the composition (its families on) or only the predating `instance.work_read`; waits for the report.
+        The executor restarts only when the switch changes, and the next read is marked as the first after that start (`cold`)."""
+        if getattr(self, 'composed_state', None) is enabled:
+            return None
+        self.composed_state, self.cold, self.restarted_at = enabled, True, int(time.time() * 1000)
+        self.put(self.node, '/etc/orbit/executor/enabled', self.FAMILY + '\n' + (self.COMPOSED_FAMILIES if enabled else '') + self.FAMILIES)
+        self.guest(self.node, 'sh', '-c', 'systemctl reset-failed "$1" 2>/dev/null || :', 'sh', EXECUTOR_UNIT)
+        self.systemctl(self.node, 'restart', EXECUTOR_UNIT)
+        self.capability = None
+
+        def advertised():
+            found = self.helper('capabilities', self.node_id)
+            actions = found['actions']
+            return found if ('instance.work_read' in actions and all((action in actions) is enabled for action in self.COMPOSED)) else None
+
+        return wait_for(advertised, f'executor did not advertise the composed read ({enabled})', 15)
+
+    def work_compose(self, name, sibling):
+        """The composed workspace read against the predating `instance.work_read` on the same copy, through Conn's GET .../work: clean,
+        behind main, with local work and with names that are not UTF-8. Both answers must be equal, the composed read must send only
+        catalogue reads and the old one only `instance.work_read` (the bus watcher sees every order), and a sibling reads as before."""
+        instance, other = self.clones[name]['instance'], self.clones[sibling]['instance']
+        code, extensions, error = self.api('GET', 'extensions')
+        require(code == 200 and isinstance(extensions.get('conn'), bool), f'could not read the extension switches: HTTP {code} {error}')
+        if not extensions['conn']:
+            self.conn_before = False
+            code, row, error = self.api('POST', 'extensions/conn/enable', {})
+            require(code == 200 and row['enabled'], f'could not enable the Conn extension: HTTP {code} {error}')
+        self.watch_reads()
+        targets = {str(instance), str(other), str(self.node_id)}
+        self.timings, self.cold = [], getattr(self, 'cold', False)
+
+        def read(target):
+            started = int(time.time() * 1000)
+            code, answer, error, wall = self.conn('GET', f'instances/{target}/work')
+            ended = int(time.time() * 1000)
+            require(code == 200 and answer['instance_id'] == target, f'work read of {target}: HTTP {code} {error.get("code")}')
+            time.sleep(WORK_REPLY_GRACE)
+            with self.bus_lock:
+                orders = [event for event in self.bus if event['event'] == 'order' and event['target'] in targets and started <= event['at_ms'] <= ended]
+                sends = {order['send'] for order in orders}
+                replies = [event for event in self.bus if event['event'] == 'reply' and event['send'] in sends]
+            # The copy's pages of lost commits, apart from the default's list of its commits past the copy.
+            own = f'instance-{target}'
+            skips = [skip for order in orders if order.get('at') in (None, own) for skip in order.get('reachable_skips') or []]
+            elsewhere = [skip for order in orders if order.get('at') not in (None, own) for skip in order.get('reachable_skips') or []]
+            # Where the reader's time went: before the first order (the capability lookup and HTTP in), each order on the Node and
+            # back, after the last reply (shaping and HTTP out), HTTP's own share, and how long the executor had run.
+            answered = {reply['send']: reply['at_ms'] for reply in replies}
+            breakdown = {'before_first_order_ms': orders[0]['at_ms'] - started if orders else None,
+                         'orders_ms': [{'action': order['action'], 'ms': answered[order['send']] - order['at_ms'] if order['send'] in answered else None}
+                                       for order in orders],
+                         'after_last_reply_ms': ended - max(answered.values()) if answered else None,
+                         'http_ms': wall - answer['duration_ms'],
+                         'executor_age_ms': started - getattr(self, 'restarted_at', started)}
+            self.timings.append({'instance': target, 'composed': self.composed_state, 'cold': self.cold, 'duration_ms': answer['duration_ms'],
+                                 'wall_ms': wall, 'orders': [order['action'] for order in orders], 'breakdown': breakdown, 'default_skips': elsewhere})
+            self.cold = False
+            return ({key: value for key, value in answer.items() if key not in ('read_at', 'duration_ms')}, sorted({order['action'] for order in orders}),
+                    len(orders), wall, answer['duration_ms'], skips)
+
+        def healthy(label):
+            # The sibling is an untouched clone: its composed read must answer clean, the same before and after each state, within
+            # WORK_SIBLING_MS of the reader's own time, the margin inside the request's 4 s.
+            self.set_composed(True)
+            answer, _actions, count, _wall, duration, _skips = read(other)
+            failed = [name for name, held in (('clean', answer['state'] == 'clean' and answer['reason'] is None), ('one order', count == 1),
+                                              (f'within {WORK_SIBLING_MS} ms', duration <= WORK_SIBLING_MS)) if not held]
+            if failed:
+                self.record('work-read-sibling-failure', {'label': label, 'failed': failed, 'answer': answer, 'timing': self.timings[-1]})
+            require(not failed, f'{label}: the sibling read {answer["state"]}/{answer["reason"]} in {count} orders and {duration} ms: '
+                    f'{", ".join(failed)} failed ({self.timings[-1]["breakdown"]})')
+            return answer
+
+        neighbour = healthy('before')
+        rows = []
+
+        def compare(label, expect):
+            row = {'state': label}
+            for via in ('composed', 'work_read'):
+                self.set_composed(via == 'composed')
+                answer, actions, count, wall, duration, skips = read(instance)
+                row[via] = {'answer': answer, 'actions': actions, 'orders': count, 'wall_ms': wall, 'duration_ms': duration, 'reachable_skips': skips,
+                            'default_skips': self.timings[-1]['default_skips']}
+            composed, old = row['composed'], row['work_read']
+            if composed['answer'] != old['answer']:
+                self.record('work-read-composed-disagreement', row)
+            require(composed['answer'] == old['answer'], f'{label}: the composed and old reads disagree on '
+                    f'{sorted(key for key in old["answer"] if old["answer"][key] != composed["answer"].get(key))}')
+            require(composed['actions'] and set(composed['actions']) <= set(self.COMPOSED),
+                    f'{label}: the composed read sent {composed["actions"]}, not only catalogue reads')
+            require(old['actions'] == ['instance.work_read'], f'{label}: the old read sent {old["actions"]}')
+            require(old['answer']['state'] == expect and old['answer']['reason'] is None,
+                    f'{label}: read {old["answer"]["state"]}/{old["answer"]["reason"]}, expected {expect}')
+            # The reader's own duration holds the request's budget; HTTP adds its overhead on top, which the wall time bounds apart.
+            require(composed['duration_ms'] <= WORK_READ_MS, f'{label}: the composed read took {composed["duration_ms"]} ms in the Gateway')
+            require(composed['wall_ms'] < WORK_REQUEST_MS, f'{label}: the composed request took {composed["wall_ms"]} ms')
+            again = healthy(label)
+            require(again == neighbour, f'{label}: the sibling read changed ({neighbour} -> {again})')
+            rows.append(row)
+            return old['answer']
+
+        compare('clean', 'clean')
+        self.workspace(instance, 'git checkout --quiet -b orbit-proof-behind "$(git rev-list --max-count=1 --skip=3 HEAD)"')
+        behind = compare('behind main', 'clean')
+        require(behind['head'] == 'orbit-proof-behind', f'the copy behind main read head {behind["head"]}')
+        self.workspace(instance, 'git checkout --quiet -; git branch -D --quiet orbit-proof-behind')
+        self.workspace(instance, 'f=$(git ls-files | head -n 1); printf "proof\\n" >> "$f"; git stash push --quiet; printf "proof\\n" >> "$f";'
+                                 ' printf "proof\\n" > orbit-proof-untracked.txt; git checkout --quiet -b orbit-proof-work;'
+                                 ' git -c user.name=proof -c user.email=proof@invalid commit --quiet --allow-empty -m proof')
+        work = compare('local work', 'dirty')
+        require(work['unpushed'] == 1 and work['stashes']['count'] == 1 and work['untracked']['count'] == 1 and work['modified']['count'] == 1,
+                f'local work read as {work}')
+        self.workspace(instance, "printf 'proof\\n' > \"$(printf 'orbit-proof-\\377.txt')\"; git checkout --quiet -b \"$(printf 'orbit-proof-\\377')\"")
+        lossy = compare('names that are not UTF-8', 'dirty')
+        require(lossy['head'] == 'orbit-proof-\ufffd' and 'orbit-proof-\ufffd.txt' in lossy['untracked']['names'],
+                f'names that are not UTF-8 read as head {lossy["head"]}, untracked {lossy["untracked"]["names"]}')
+
+        # With no recorded baseline the copy reads against the default now. The default moves on past the commit the copy holds,
+        # so the held step lists the lost commits page by page, WORK_MOVED of them, and asks the default which it holds.
+        self.db(f'UPDATE instance_runtimes SET workspace_baseline = NULL, workspace_baseline_at = NULL WHERE instance_id = {instance}')
+        bulk = ('head=$(git rev-parse HEAD); i=1; while [ $i -le {count} ]; do printf "commit refs/heads/{branch}\\ncommitter proof <proof@invalid> %d +0000\\ndata 5\\nbulk\\n" '
+                '$((1700000000 + i)); [ $i -eq 1 ] && printf "from %s\\n" "$head"; printf "\\n"; i=$((i + 1)); done | git fast-import --quiet')
+        self.workspace(instance, bulk.format(count=WORK_MOVED, branch='orbit-proof-moved'))
+        self.workspace(self.default, 'git -c user.name=proof -c user.email=proof@invalid commit --quiet --allow-empty -m orbit-proof-moved')
+        try:
+            moved = compare('default moved, held step', 'dirty')
+        finally:
+            self.workspace(self.default, 'git reset --quiet --hard HEAD~1')
+            self.workspace(instance, 'git branch -D --quiet orbit-proof-moved')
+        # The held step lists the default's commits past the copy's branches in one page, in the default, beside the copy's first
+        # order, and one more copy order subtracts them: five orders in three round trips, and no page of the copy's lost commits.
+        composed = rows[-1]['composed']
+        past = composed['default_skips']
+        require(moved['baseline'] == 'default_now' and moved['unpushed'] >= WORK_MOVED and not composed['reachable_skips'] and past == [0]
+                and composed['orders'] == 5,
+                f'the moved default read {moved["baseline"]} with {moved["unpushed"]} commits in {composed["orders"]} orders, copy pages '
+                f'{composed["reachable_skips"]}, default pages {past}')
+
+        # The 5,000-lost shape with the default where the copy found it: nothing is inherited, so no page is read. The two work
+        # trees go together and one history order counts, WORK_PAGED commits on a branch over the local one.
+        self.workspace(instance, 'git checkout --quiet -b orbit-proof-bulk; ' + bulk.format(count=WORK_PAGED, branch='orbit-proof-bulk') + '; git reset --quiet --hard')
+        paged = compare('5,000 lost commits, nothing inherited', 'dirty')
+        composed = rows[-1]['composed']
+        require(paged['baseline'] == 'default_now' and paged['unpushed'] >= WORK_PAGED and not composed['reachable_skips'] and composed['orders'] <= 4,
+                f'the 5,000-lost shape read {paged["baseline"]} with {paged["unpushed"]} commits in {composed["orders"]} orders, pages {composed["reachable_skips"]}')
+        self.stop_watch()
+        self.record('work-read-composed', {'instance': instance, 'sibling': other, 'sibling_answer': neighbour, 'states': rows, 'timings': self.timings})
 
     def cleanup(self):
         if not self.installed or self.closed:

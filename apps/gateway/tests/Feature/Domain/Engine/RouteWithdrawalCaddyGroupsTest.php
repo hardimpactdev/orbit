@@ -137,9 +137,14 @@ function groupsNode(array $features, string $file, array $swaps = []): object
             return [];
         }
 
-        public function actions(int $node, float $deadline): array
+        public function capabilities(int $node, float $deadline): array
         {
-            return [];
+            return ['actions' => [], 'features' => []];
+        }
+
+        public function readAll(int $node, array $orders, float $deadline): array
+        {
+            return array_map(fn (SignedExecutorOrder $order): ?array => $this->read($node, $order, $deadline), $orders);
         }
 
         public function features(int $node, float $deadline): ?array

@@ -466,7 +466,51 @@ For a [reserved clone](/reference/conn#reserve-a-clone), `instance.finalize` run
 
 ### The workspace read
 
-The workspace unsaved-work read (`ContainerWorkspaceRead`, which Conn's Remove and the unacknowledged destroy call) is no kind: it is a synchronous [signed read](/reference/executor#signed-reads) of `instance.work_read`, decided on each read by the Node's report. A Node that reports the action answers it; any other Node, or a Gateway without a bus, is read over SSH exactly as before. Both paths give the same answer (`instance/container/work-read-engine.mmd`).
+The workspace unsaved-work read (`ContainerWorkspaceRead`) is no kind. Conn's Remove, the unacknowledged destroy and the task start, work and end call it. It is a synchronous chain of [signed reads](/reference/executor#signed-reads) inside one 4 s request (`instance/container/work-read-engine.mmd`). The Node's report decides its path on each read. It has no step, so a cutover has no bound step to retire: the next read takes the path the Node reports.
+
+| The Node reports | The read |
+| --- | --- |
+| `incus.instance.read`, `file.read`, `git.worktree.read` and `git.history.read`, with every feature below | Composed in Gateway PHP from those catalogue reads |
+| `instance.work_read` without all of the above | The predating signed read |
+| Neither, or a Gateway without a bus | The SSH reader, exactly as before |
+
+The features are `git.worktree.lossy_names`, `git.worktree.untracked_except`, `git.worktree.counts_only`, `git.worktree.heads_bound`, `git.history.count_set`, `git.history.reached`, `git.history.reachable_not_remotes`, `git.history.reachable_sets` and `git.history.reachable_skip`. The composed read keeps main's answer, field for field, and its reasons:
+
+| Step | Read | Failure |
+| --- | --- | --- |
+| The work tree | `git.worktree.read` of `/srv/workspace` as `agent`, with `lossy_names` and `untracked_except`; never `renames`. It reads the instance's state first and never starts it | Absent or failed is `not_a_repository` |
+| The copy does not run | `git.instance_unavailable`, then `file.read` of its asleep marker: present is `asleep`, else `stopped` | Failed is `stopped` |
+| The state cannot be read | `git.instance_unreachable`, then `incus.instance.read`: a running copy is `not_a_repository` | Absent or failed is `unreachable` |
+| `HEAD`'s short name | The full read's branch; `counts_only`, main's `symbolic-ref --short`, only when `refs/stash`, a Git folder name or `heads/` could share it | A name that is not UTF-8 keeps the decoded name |
+| Names the bound cut | The work tree again with `heads_bound` `first: 0`, when a class holds fewer than its first five names | As the work tree |
+| No recorded baseline | The default's work tree, sent together with the copy's on one connection so the Node reads both at once, as main's `default_now` | A default that does not run or cannot be read leaves `baseline: none` |
+| The commit counts | `git.history.read` `count_set`: `tips: []`, `tips_refs` `heads`, `not_remotes`, `ignore_missing` | Failed is `not_a_repository` |
+| The held step | In the default, beside the copy's first order: `reachable` of its heads past those that are also the copy's branch commits. Then one copy order subtracts those commits (`minus`) | A default that cannot answer inherits nothing |
+
+`untracked_except` carries the baseline's untracked set and the root `.env` and `.env.testing`. The baseline's stashes are left out in PHP, as main compares them. `count_set`'s `not` holds the baseline heads and the published commits of the repository's own object format, as main's `--ignore-missing` skips the others. Above 5,000 of them, only those the copy holds stay, by `reached` of the list from itself. While they still pass 5,000, those another of them reaches are dropped, since main's `--not` excludes them anyway: `reached` checks each part of 5,000 against every other, in up to three partitions.
+
+The first history order asks everything that needs no earlier answer. That is the count, whether the copy holds every head of the default (`reached` of them from themselves), and each branch's membership and own count when they fit the same order.
+
+A lost commit the default reaches from a head that is also one of the copy's branch commits is reached in the copy too, from an exclusion, so it is not lost. The inherited commits are therefore the lost ones among the default's commits past the copy's branches, which the default lists in one page. When that list passes a page, the copy's lost commits are paged instead, as before.
+
+A copy that holds every head of the default inherits nothing, and the held step needs no list. The 5,000-lost shape with no baseline takes two round trips: the two work trees together, then that order.
+
+With no lost commit, nothing more is read. Up to 5,000, `reachable` lists main's set page by page, so a branch counts exactly when the set holds its commit. For `default_now`, `reached` on the default then answers main's held step, and `count_set` subtracts it (`minus`). Above 5,000, main inherits nothing and lists nothing: each branch's membership is one commit less with its commit as `minus`. Own counts are read only for the five branches the answer names and the checked-out one, in main's byte order of names.
+
+A failure of the read's own family (`git.*`, `incus.*`, `file.*`) means the executor read and found the resource unreadable. Any other failure, such as a blob it could not fetch, is `unreachable`, as on main's signed read. The default and held steps fall back only on the first kind.
+
+A clean copy takes one read: when every branch's commit is itself a recorded head or a published commit, nothing is lost, exactly, and no history is read. Every page and query batch is its own signed read, and each takes what is left of the request's 4 s, not a fixed slice. A list too long for the 4 KiB order goes as content named by its hash. `git.read_timeout`, `incus.operation_timeout`, an expired order or a missing reply is `timeout`.
+
+The git family's rules give accepted differences from `instance.work_read`, named in the change's gap map:
+
+- G5: a refused configuration key, a global ignore or attributes file, `safe.directory` and a split index.
+- G7: a symbolic ref under `refs/heads/` or at `refs/stash`.
+- G9: an `incus.instance.read` that fails on a snapshot read.
+- The default's index: main reads the default's refs and stash log without `git status`, and the composition reads its work tree. A default whose index Git cannot read leaves `baseline: none`.
+- Independent exclusions: more than 5,000 held exclusions that none of the others reaches read `not_a_repository`, where main reads the work.
+- Such a copy cannot be cancelled without discard. Exclusions on one line, as publishes leave them, reduce to fewer and read as main.
+
+Two known limits stay. `head` can differ for a branch name that is not UTF-8, or that a tag or a remote-tracking ref shares, which the full read does not list. A shown name is cut at 200 characters. A copy whose branches and stash labels pass the full read's 48 KiB bound reads `not_a_repository`.
 
 ### Capability reporting
 
