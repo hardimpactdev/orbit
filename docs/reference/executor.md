@@ -151,7 +151,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent; a forced stop also from `Frozen` (feature `incus.instance.stop_frozen`); through a socket inside a root (feature `incus.socket_root`); a copy's root shifted back by its source's id map before its first start (feature `incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
+| `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
 | `incus.volume.ensure` | One storage volume; on `absent`, with its snapshots and backups (`with_snapshots`, feature `incus.volume.absent_snapshots`) | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.volume.list` | The type and name of each storage volume of one pool in one project, read only | Built; [its contract](#incusvolumelist) | The volume inventory and read-back of `instance.destroy` |
@@ -1310,7 +1310,8 @@ An executor whose `incus.instance.ensure` stops a frozen instance reports the fe
 `incus.instance.ensure` takes `unshift` and `rootfs` together (feature `incus.instance.unshift`), only with `running`:
 
 - `unshift` names the source whose recorded id map applies: `{project, instance}`, the instance the copy's snapshot belongs to.
-- `rootfs` is the copy's root folder as a Node path, from Incus's layout, such as `<pool source>/containers/<project>_<name>/rootfs`. The Gateway sends it as it sends `socket_root`; the Rust code holds no layout path.
+- `rootfs` is the copy's root folder as a Node path, from Incus's layout, such as `<pool source>/containers/<project>_<name>/rootfs`.
+- The Gateway sends `rootfs` as it sends `socket_root`. The Rust code holds no layout path.
 - `rootfs` is a plain absolute path: no empty, `.` or `..` part, so no trailing `/`, and no NUL byte.
 - One without the other, `null` for either, another state, a name Incus would not admit or an unknown field in `unshift` fails `incus.input_invalid` before any request.
 
@@ -1319,9 +1320,14 @@ The shift runs only when the order starts a `Stopped` instance, after the copy a
 1. It reads the copy. A copy that records a map already ran: nothing to do.
 2. It reads the source, `GET /1.0/instances/<instance>?project=<project>`. A source that records no map, such as one on idmapped mounts, has unshifted files: nothing to do.
 3. It reads the copy's root pool, `GET /1.0/storage-pools/<pool>` for `expanded_devices.root.pool`. Only btrfs keeps the source's files as they are in the copy. Another driver fails `incus.idmap_unshift_unsupported` before any file changes and leaves the copy stopped.
-4. It walks `rootfs` without following a link. For each file it shifts the owner and group in the map's ranges back to their namespace ids, restores the mode that the `chown` clears, and shifts the root id of a version 3 file capability and the named users and groups of the POSIX ACLs. An id outside the ranges stays.
+4. It walks `rootfs` without following a link. An id outside the map's ranges stays. For each file it shifts back:
+   - the owner and the group, to their namespace ids, then restores the mode that the `chown` clears;
+   - the root id of a version 3 file capability;
+   - the named users and groups of the POSIX ACLs.
 
-The walk checks the order's deadline before each file. At the deadline it fails `incus.operation_timeout` and keeps the copy. Every file it reached is whole, and a shifted id lies outside the map's host ranges, so the next order's walk goes on where this one stopped. A source or pool Incus lacks, or a recorded map that does not parse, fails `incus.idmap_unshift_failed` before any file and keeps the copy. A walk that fails otherwise may have lost a file's mode or capability, which a retry cannot tell. So it deletes the copy, with `DELETE /1.0/instances/<name>?project=<project>`, and fails `incus.idmap_unshift_failed`; the next order copies the snapshot again. A flow that sends `unshift` maps them to `instance.clone_idmap_unshift_failed` and `instance.clone_idmap_unshift_unsupported`, the codes of the predating `instance.start`.
+The walk checks the order's deadline before each file. At the deadline it fails `incus.operation_timeout` and keeps the copy. Every file it reached is whole, and a shifted id lies outside the map's host ranges, so the next order's walk goes on where this one stopped.
+
+A source or pool Incus lacks, or a recorded map that does not parse, fails `incus.idmap_unshift_failed` before any file and keeps the copy. A walk that fails otherwise may have lost a file's mode or capability, which a retry cannot tell. So it deletes the copy, with `DELETE /1.0/instances/<name>?project=<project>`, and fails `incus.idmap_unshift_failed`; the next order copies the snapshot again. A flow that sends `unshift` maps them to `instance.clone_idmap_unshift_failed` and `instance.clone_idmap_unshift_unsupported`, the codes of the predating `instance.start`.
 
 A repeat changes nothing: the started copy records its map, and a running copy is not walked. The shift counts as one change only when a file changed.
 
