@@ -390,7 +390,9 @@ it('sends exactly the two Orbit routes to their fixed Gateway paths, and every o
     $caddies = [];
     try {
         expect($adapted->exitCode())->toBe(0, $adapted->errorOutput())
-            ->and(substr_count($forwarder, 'reverse_proxy http://127.0.0.1:'.$gatewayPort))->toBe(3);
+            // The three task copy routes and the fourth, every container's GitHub token route: exactly its one path, rewritten to its one Gateway path.
+            ->and(substr_count($forwarder, 'reverse_proxy http://127.0.0.1:'.$gatewayPort))->toBe(4)
+            ->and($forwarder)->toContain("\thandle /orbit/v1/github/token {\n\t\trewrite * /api/v1/github/token\n\t\treverse_proxy http://127.0.0.1:{$gatewayPort} {\n");
         foreach (['forwarder' => $forwarder, 'upstreams' => $upstreams] as $name => $content) {
             file_put_contents("{$directory}/{$name}.Caddyfile", $content);
             $caddies[$name] = Process::start(['caddy', 'run', '--adapter', 'caddyfile', '--config', "{$directory}/{$name}.Caddyfile"]);
