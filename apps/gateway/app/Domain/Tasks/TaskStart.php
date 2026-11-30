@@ -21,6 +21,7 @@ use App\Domain\Proof\ProofSeeds;
 use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Instances\ContainerWorkspaceRead;
 use App\Infrastructure\Instances\NodeIdMapRead;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
 use App\Models\InstanceRuntime;
 use App\Models\Node;
@@ -66,7 +67,7 @@ final readonly class TaskStart
      * of its CI places.
      *
      * @param  list<int>  $nodeIds
-     * @return array{asleep: bool, hosts: array<int, array{ranges: IsolatedIdRanges, containers: list<string>}|null>}
+     * @return array{asleep: bool, hosts: array<int, array{ranges: IsolatedIdRanges, containers: list<string>}|null>, agent?: array{digest: string|null}}
      */
     public function read(Project $project, array $nodeIds = []): array
     {
@@ -75,7 +76,9 @@ final readonly class TaskStart
             app(CaptureProjectSourceFactsAction::class)->execute($project);
         }
 
-        return ['asleep' => $this->assertDefaultRuns($project), 'hosts' => $this->readIds($project, $nodeIds)];
+        // The agent instructions the copy's seed must hold, read before the transaction (docs/reference/development-containers.md#agent-instructions).
+        return ['asleep' => $this->assertDefaultRuns($project), 'hosts' => $this->readIds($project, $nodeIds),
+            'agent' => ['digest' => RefreshDefaultAgentInstructions::wanted($project)]];
     }
 
     /**
@@ -83,7 +86,7 @@ final readonly class TaskStart
      * counts the first as live and as an open create on the Node. A task copy goes to the default's Node, within `orbit.tasks.copies_max`.
      * A proof copy goes to the Node of its free CI place (`$place`, ProofCopies), which counted it already: it reads no copy cap.
      *
-     * @param  array{asleep: bool, hosts: array<int, array{ranges: IsolatedIdRanges, containers: list<string>}|null>}  $read
+     * @param  array{asleep: bool, hosts: array<int, array{ranges: IsolatedIdRanges, containers: list<string>}|null>, agent?: array{digest: string|null}}  $read
      */
     public function admitRead(Task $group, string $caller, ?string $request, array $read, ?Node $place = null): Operation
     {
@@ -117,7 +120,7 @@ final readonly class TaskStart
         self::seed($runtime, $node);
         $this->assertIdRanges($node, $runtime, $read['hosts'][$node->id] ?? null);
         $operation = app(StartDevelopmentInstanceCreateAction::class)->execute(
-            new CreateInstanceData($project->id, $node->id, $name, null, null, $name), $caller, $request, $group, $place !== null);
+            new CreateInstanceData($project->id, $node->id, $name, null, null, $name), $caller, $request, $group, $place !== null, agent: $read['agent'] ?? null);
         $group->taskable()->associate(Instance::query()->findOrFail($operation->target_id));
         $group->fill(['status' => TaskGroupStatus::Reserved, 'reserved_at' => now(), 'capacity_wait_reason' => null])->save();
 

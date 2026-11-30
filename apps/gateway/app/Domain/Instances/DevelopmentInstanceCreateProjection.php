@@ -192,6 +192,7 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
                     // A container default runs, and clones start at the seed snapshot the run took of its commit.
                     $instance->runtime()->firstOrFail()->update(['power_state' => InstanceRuntimePowerState::Running, 'seed_commit' => ValidatedData::string($result['commit']), 'seed_taken_at' => now(),
                         'seed_composable' => InstanceSeedFact::composable($result), 'seed_agent_digest' => null]);
+                    RefreshDefaultAgentInstructions::recordSeed($operation, $result);
                     // The first seed holds no agent folder: the refresh places it and retakes the seed (development-containers.md#agent-instructions).
                     RefreshDefaultAgentInstructions::dispatch($instance->project_id);
                 }

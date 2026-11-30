@@ -88,6 +88,19 @@ class SeedFilesTest(unittest.TestCase):
             seed.link(self.path('plain/file'), '/target')
         self.assertEqual(Path(self.path('plain/file')).read_text(), 'x')
 
+    def test_the_agent_digest_reads_the_folder_and_its_links_from_disk_in_the_gateways_form(self):
+        folder = self.path('agent')
+        items = [{'folder': {'path': folder, 'files': [{'path': 'AGENTS.md', 'content': 'x\n'}, {'path': '.skills/a/SKILL.md', 'content': 's\n'}]}},
+                 {'link': {'path': self.path('l'), 'target': folder + '/AGENTS.md', 'owner': {'uid': UID, 'gid': GID}}},
+                 {'link': {'path': self.path('other'), 'target': '/etc/x', 'owner': {'uid': UID, 'gid': GID}}}]
+        for item in items:
+            seed.place(item, '')
+        # RefreshDefaultAgentInstructions::digest hashes the same canonical JSON (RefreshDefaultAgentInstructionsTest).
+        canonical = ('{"files":{".skills/a/SKILL.md":"%s","AGENTS.md":"%s"},"folder":"%s","links":{"%s":"%s"}}'
+                     % (digest('s\n'), digest('x\n'), folder, self.path('l'), folder + '/AGENTS.md'))
+        self.assertEqual(seed.agent_digest(items), digest(canonical))
+        self.assertIsNone(seed.agent_digest(items[1:]))
+
     def test_a_seed_of_an_older_image_gets_the_github_token_units_in_the_folder_it_lacks(self):
         # An image before the GitHub read token has /etc/systemd/system but no timers.target.d.
         os.makedirs(self.path('etc/systemd/system'))

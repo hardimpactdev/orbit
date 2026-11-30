@@ -75,7 +75,9 @@ final readonly class PhpSymbolIndexRefresh implements DirectOperationProjection
             // The seed that clones copy: the run refuses with `instance.php_index_seed_moved` before any snapshot when the container's
             // HEAD is another commit, as after a failed deployment, since its seed phase would retake `seed-<HEAD>` and delete this one.
             return app(StartOperationAction::class)->execute(self::Kind, 'instance', $instance->id, $instance->node_id,
-                ['container' => InstanceDeploymentIntent::container($instance, $runtime, $agentFolder), 'seed_commit' => $runtime->seed_commit,
+                // An instruction refresh never builds the index: an index failure cannot hold the instructions back.
+                ['container' => array_diff_key(InstanceDeploymentIntent::container($instance, $runtime, $agentFolder), $seedRefresh ? ['php_index' => true] : []),
+                    'seed_commit' => $runtime->seed_commit,
                     ...($seedRefresh ? ['seed_refresh' => true] : [])], $caller, $requestId,
                 lockKey: OperationStore::lockKey('instance', $instance->id));
         });
@@ -92,10 +94,9 @@ final readonly class PhpSymbolIndexRefresh implements DirectOperationProjection
     public function apply(Operation $operation, array $data): Operation
     {
         $result = is_array($data['result'] ?? null) ? $data['result'] : [];
-        // A seed refresh always took the seed when it succeeded: the runtime records the agent folder and links it holds.
-        if (($operation->input['seed_refresh'] ?? false) === true && ($data['status'] ?? null) === 'succeeded') {
-            InstanceRuntime::query()->where('instance_id', $operation->target_id)->update(['seed_taken_at' => now(),
-                'seed_agent_digest' => RefreshDefaultAgentInstructions::digest(ValidatedData::object($operation->input['container'] ?? [])['seed_files'] ?? [])]);
+        // A run that promoted a seed: the runtime records its time and the agent digest its manifest holds.
+        if (($data['status'] ?? null) === 'succeeded') {
+            RefreshDefaultAgentInstructions::recordSeed($operation, $result, takenAt: true);
         }
 
         return app(DirectOperation::class)->project($operation,

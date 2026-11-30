@@ -196,6 +196,28 @@ def record(items, ca):
     return {"files": files, "links": links, "folders": folders, "bundles": bundles, "nss": nss}
 
 
+def agent_digest(items):
+    """The digest of the agent folder and the links into it as this default holds them, read from disk: the folder's path, each
+    file's content digest, and each link's resolved target (RefreshDefaultAgentInstructions::digest renders the same form). None
+    without a folder item."""
+    folder = next((value["path"] for item in items for kind, value in item.items() if kind == "folder"), None)
+    if folder is None or not os.path.isdir(folder):
+        return None
+    files = {}
+    for top, _, names in os.walk(folder):
+        for name in names:
+            full = os.path.join(top, name)
+            files[os.path.relpath(full, folder)] = digest(open(full, "rb").read())
+    links = {}
+    for item in items:
+        for kind, value in item.items():
+            if kind == "link" and os.path.islink(value["path"]):
+                target = held_target(value["path"])
+                if target.startswith(folder + "/"):
+                    links[value["path"]] = target
+    return digest(json.dumps({"folder": folder, "files": files, "links": links}, sort_keys=True, separators=(",", ":")).encode())
+
+
 # The mail sockets' wants links (DevelopmentMail): the manifest records those the default holds after its mail setup, read from disk, so
 # a clone finds them held. None is placed here: mail decides which socket is enabled.
 MAIL_WANTS = "/etc/systemd/system/sockets.target.wants"
@@ -248,7 +270,7 @@ def main():
     # nothing else to start, skips that part.
     recorded = record(data["items"], data["ca"])
     recorded["links"].update(mail_links())
-    manifest = {"version": 1, **recorded, "units": units(), "workspace_clean": False,
+    manifest = {"version": 1, **recorded, "units": units(), "workspace_clean": False, "agent_digest": agent_digest(data["items"]),
                 "services_digest": data.get("services_digest")}
     os.makedirs(os.path.dirname(MANIFEST), exist_ok=True)
     write(MANIFEST, (json.dumps(manifest, sort_keys=True) + "\n").encode(), 0, 0, "0644")

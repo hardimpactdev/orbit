@@ -185,9 +185,9 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
                 $runtime = $instance->runtime()->firstOrFail();
                 $runtime->update([...($payload['started'] ?? false) === true ? ['power_state' => InstanceRuntimePowerState::Running] : [],
                     ...$status === 'succeeded' && ! $alreadyNewer ? ['seed_commit' => $facts['commit'], 'seed_taken_at' => now(),
-                        'seed_composable' => InstanceSeedFact::composable($payload),
-                        // The agent folder and links this run placed before its snapshot (RefreshDefaultAgentInstructions::digest).
-                        'seed_agent_digest' => RefreshDefaultAgentInstructions::digest(ValidatedData::object($admitted['container'] ?? [])['seed_files'] ?? [])] : []]);
+                        'seed_composable' => InstanceSeedFact::composable($payload)] : []]);
+                // The agent digest of the seed this run promoted, as its manifest holds it.
+                RefreshDefaultAgentInstructions::recordSeed($locked, $payload);
                 if (! $alreadyNewer) {
                     app(ContainerProcesses::class)->complete($instance, ValidatedData::object($admitted['container'])['processes'] ?? [],
                         $status === 'succeeded', ValidatedData::nullableString($data['error_code'] ?? null),

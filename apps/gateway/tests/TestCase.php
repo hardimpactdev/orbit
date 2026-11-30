@@ -13,6 +13,7 @@ use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Illuminate\Foundation\Testing\WithCachedConfig;
 use Illuminate\Foundation\Testing\WithCachedRoutes;
 use Tests\Support\FakeRemoteProgramRunner;
+use Tests\Support\SeededAgentDigest;
 use Tests\Support\TestDatabaseGuard;
 
 abstract class TestCase extends BaseTestCase
@@ -41,6 +42,7 @@ abstract class TestCase extends BaseTestCase
         }
 
         TestDatabaseGuard::register($app);
+        SeededAgentDigest::register($app);
         $app->make(Kernel::class)->bootstrap();
         $app->instance(RemoteProgramRunner::class, new FakeRemoteProgramRunner);
         // Each test gets its own handshake ledger: parallel test processes and earlier tests must not share a serve window.

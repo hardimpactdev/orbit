@@ -40,6 +40,7 @@ use App\Domain\Routes\NativeRouteAdmission;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\SourceControl\ProjectRoot;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
+use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
 use App\Models\Instance;
@@ -73,10 +74,14 @@ final readonly class StartDevelopmentInstanceCreateAction
      *
      * A Conn launch wraps only the admission in its fence, after source and branch preflight.
      *
+     * `$agent`: the digest of the Project's agent instructions as they render now, which a caller in its own transaction read before
+     * it (TaskStart::read); null reads it here, before the admission transaction. A clone is admitted only from a seed that holds it.
+     *
      * @param  (Closure(Closure(): Operation): Operation)|null  $within
+     * @param  array{digest: string|null}|null  $agent
      */
     public function execute(CreateInstanceData $data, ?string $caller, ?string $requestId, ?Task $taskOwner = null,
-        bool $proofPlace = false, ?int $connLaunchId = null, ?Closure $within = null): Operation
+        bool $proofPlace = false, ?int $connLaunchId = null, ?Closure $within = null, ?array $agent = null): Operation
     {
         if (($replay = $this->idempotency->replay('instance.create')) !== null) {
             return $replay;
@@ -90,10 +95,15 @@ final readonly class StartDevelopmentInstanceCreateAction
         }
 
         $observed = $project;
+        // The agent instructions a clone's seed must hold, read outside the transaction (docs/reference/development-containers.md#agent-instructions).
+        // A default's own first create places the agent folder and its links before its first seed instead (seedAgentFolder).
+        $ownDefault = DefaultInstanceName::resolve($project, $data->name) === DefaultInstanceName::Name;
+        $agentDigest = $ownDefault ? null : ($agent ?? ['digest' => RefreshDefaultAgentInstructions::wanted($project)])['digest'];
+        $agentFolder = $ownDefault ? app(InstanceContainer::class)->seedAgentFolder($project) : null;
         $selection = $data->branchSelection === null ? null
             : app(DevelopmentInstanceBranchAdmission::class)->prepare($project, $data->name, $data->branchSelection, $caller);
 
-        $record = fn (): Operation => DB::transaction(function () use ($data, $caller, $requestId, $selection, $observed, $taskOwner, $proofPlace, $connLaunchId): Operation {
+        $record = fn (): Operation => DB::transaction(function () use ($data, $caller, $requestId, $selection, $observed, $taskOwner, $proofPlace, $connLaunchId, $agentDigest, $agentFolder): Operation {
             $project = Project::query()->findOrFail($data->projectId);
             $this->admission->assertSourceAccess($project);
             $node = Node::query()->findOrFail($data->nodeId);
@@ -105,7 +115,7 @@ final readonly class StartDevelopmentInstanceCreateAction
                 : app(DevelopmentInstanceBranchAdmission::class)->reserve($project, $observed, $selection, $instance, $caller);
             $created = ! $instance instanceof Instance;
             // A container Instance is the Project's default, or a clone of that default ($source).
-            [$container, $source] = $this->container($project, $node, $name, $instance, $data, $taskOwner instanceof Task);
+            [$container, $source] = $this->container($project, $node, $name, $instance, $data, $taskOwner instanceof Task, $agentDigest);
             InstancePlacement::place($project, $node, $container);
             if ($taskOwner instanceof Task && ($instance instanceof Instance || ! $source instanceof Instance)) {
                 throw new ResourceOperationException('tasks.copy_name_taken', "A task copy is a new clone of the default; Instance [{$name}] cannot be one.", 409);
@@ -236,7 +246,7 @@ final readonly class StartDevelopmentInstanceCreateAction
             $steps = $container && $provisioning['already_active'] !== true
                 ? ($source instanceof Instance ? [] : app(DevelopmentDeploySteps::class)->capture($project)) : null;
             $containerIntent = $steps === null ? null : $this->containerIntent($instance, $node, $steps, $source, $server['connection'] ?? null,
-                ValidatedData::string(ValidatedData::object($provisioning['resolve'])['branch']), $route?->domain);
+                ValidatedData::string(ValidatedData::object($provisioning['resolve'])['branch']), $route?->domain, $agentFolder);
             if ($selection !== null && $containerIntent !== null) {
                 $containerIntent['branch_selection'] = $selection->toArray();
             }
@@ -367,7 +377,7 @@ final readonly class StartDevelopmentInstanceCreateAction
      *
      * @return array{0: bool, 1: Instance|null} Whether it is a container, and the default it clones
      */
-    private function container(Project $project, Node $node, string $name, ?Instance $instance, CreateInstanceData $data, bool $taskCopy): array
+    private function container(Project $project, Node $node, string $name, ?Instance $instance, CreateInstanceData $data, bool $taskCopy, ?string $agentDigest = null): array
     {
         if ($instance instanceof Instance) {
             $runtime = $instance->runtime()->first();
@@ -384,7 +394,7 @@ final readonly class StartDevelopmentInstanceCreateAction
                 throw new ResourceOperationException('instance.default_missing',
                     "The Project's default Instance runs on Node [{$default->node_id}]. Create its other Instances there.", 409);
             }
-            $this->admission->readyDefault($project, $default);
+            $this->admission->readyDefault($project, $default, $agentDigest);
             $this->assertContainerProject($project);
             $this->admission->assertRuntime();
 
@@ -435,13 +445,20 @@ final readonly class StartDevelopmentInstanceCreateAction
      * @param  list<array{name:string,phase:string,required:bool,timeout_seconds:int,command_digest:string,inputs:list<string>}>  $steps
      * @return array<string,mixed>
      */
-    private function containerIntent(Instance $instance, Node $node, array $steps, ?Instance $source, ?DatabaseConnection $database, string $branch, ?string $domain): array
+    /** @param  list<array<string, mixed>>|null  $agentFolder  The default's agent folder item, read before the transaction (seedAgentFolder). */
+    private function containerIntent(Instance $instance, Node $node, array $steps, ?Instance $source, ?DatabaseConnection $database, string $branch, ?string $domain, ?array $agentFolder = null): array
     {
         $containers = app(InstanceContainer::class);
+        $runtime = $containers->reserve($instance, $node, $source);
 
         // The default stays on the Project's default branch, which its deployments follow; a clone takes its own branch.
-        $intent = [...$containers->intent($instance, $containers->reserve($instance, $node, $source), $database, $source instanceof Instance ? $branch : '',
+        $intent = [...$containers->intent($instance, $runtime, $database, $source instanceof Instance ? $branch : '',
             $domain === null ? null : 'https://'.$domain), 'steps' => $steps];
+        // A default's first seed already holds the clone files, the agent folder, its skills and its four links among them
+        // (docs/reference/development-containers.md#agent-instructions).
+        if (! $source instanceof Instance && $instance->name === DefaultInstanceName::Name) {
+            $intent['seed_files'] = $containers->seedFiles($instance, $runtime, $agentFolder);
+        }
         // A Laravel default on an app-dev Node prepares its PHP symbol index before its first seed (PhpSymbolIndex).
         if (! $source instanceof Instance && ($index = PhpSymbolIndex::intent($instance)) !== null) {
             $intent['php_index'] = $index;

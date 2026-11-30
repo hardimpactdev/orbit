@@ -43,7 +43,9 @@ function refreshedAgents(Operation $refresh): string
 function refreshSettled(Operation $refresh): void
 {
     $refresh->forceFill(['status' => OperationStatus::Running, 'state' => ['swamp_run_id' => 'seed-run']])->save();
-    app(PhpSymbolIndexRefresh::class)->apply($refresh, ['run_id' => 'seed-run', 'status' => 'succeeded', 'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(), 'result' => []]);
+    app(PhpSymbolIndexRefresh::class)->apply($refresh, ['run_id' => 'seed-run', 'status' => 'succeeded', 'started_at' => now()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        // The play's word on the seed it promoted, read from that snapshot's manifest: here, what the run placed.
+        'result' => ['seed_promoted' => true, 'seed_agent_digest' => RefreshDefaultAgentInstructions::digest($refresh->input['container']['seed_files'])]]);
     $refresh->refresh()->forceFill(['lock_key' => null])->save();
 }
 
@@ -138,4 +140,40 @@ it('digests the agent folder and the four links, and nothing for a seed without 
 
     expect(RefreshDefaultAgentInstructions::digest($items))->toBe(RefreshDefaultAgentInstructions::digest(array_reverse($owned)))
         ->and(RefreshDefaultAgentInstructions::digest(array_slice($items, 1)))->toBeNull();
+});
+
+it('digests the render in the form the seed placement reads from disk, so the gate compares like with like', function (): void {
+    $items = [['folder' => ['path' => '/f', 'files' => [['path' => 'AGENTS.md', 'content' => "x\n"], ['path' => '.skills/a/SKILL.md', 'content' => "s\n"]]]],
+        ['link' => ['path' => '/l', 'target' => '/f/AGENTS.md', 'owner' => ['uid' => 1, 'gid' => 1]]], ['link' => ['path' => '/other', 'target' => '/etc/x']]];
+    // instance_seed_files.py `agent_digest`: json.dumps(sort_keys=True, separators=(",", ":")) of the same three keys.
+    $canonical = '{"files":{".skills/a/SKILL.md":"'.hash('sha256', "s\n").'","AGENTS.md":"'.hash('sha256', "x\n").'"},"folder":"/f","links":{"/l":"/f/AGENTS.md"}}';
+
+    expect(RefreshDefaultAgentInstructions::digest($items))->toBe(hash('sha256', $canonical));
+});
+
+it('records a promoted seed\'s digest from the run\'s result, and never lets an older run overwrite a newer seed', function (): void {
+    $default = instructedDefault();
+    $runtime = $default->runtime()->firstOrFail();
+    $older = Operation::query()->create(['kind' => PhpSymbolIndexRefresh::Kind, 'target_type' => 'instance', 'target_id' => $default->id, 'status' => 'running',
+        'node_id' => $default->node_id, 'input' => [], 'started_at' => now()->subMinutes(10)]);
+    $runtime->forceFill(['seed_taken_at' => now()->subMinute(), 'seed_agent_digest' => 'newer'])->saveQuietly();
+
+    RefreshDefaultAgentInstructions::recordSeed($older, ['seed_promoted' => true, 'seed_agent_digest' => 'older']);
+    expect($runtime->refresh()->seed_agent_digest)->toBe('newer');
+
+    $newer = Operation::query()->create(['kind' => PhpSymbolIndexRefresh::Kind, 'target_type' => 'instance', 'target_id' => $default->id, 'status' => 'running',
+        'node_id' => $default->node_id, 'input' => [], 'started_at' => now()]);
+    RefreshDefaultAgentInstructions::recordSeed($newer, ['seed_agent_digest' => 'not promoted']);
+    expect($runtime->refresh()->seed_agent_digest)->toBe('newer');
+    RefreshDefaultAgentInstructions::recordSeed($newer, ['seed_promoted' => true, 'seed_agent_digest' => 'promoted'], takenAt: true);
+    expect($runtime->refresh()->seed_agent_digest)->toBe('promoted');
+});
+
+it('never builds the PHP index in an instruction refresh', function (): void {
+    $default = instructedDefault();
+    instructedDocument($this, $default->project_id, 'agent/AGENTS.md', "First.\n");
+
+    refreshPass($default);
+
+    expect(Operation::query()->where('kind', PhpSymbolIndexRefresh::Kind)->sole()->input['container'])->not->toHaveKey('php_index');
 });

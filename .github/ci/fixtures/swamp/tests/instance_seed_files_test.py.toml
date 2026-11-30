@@ -7,11 +7,12 @@ cases = [
   "test_a_clone_keeps_the_operator_tunnels_boot_unit_and_loses_the_defaults_other_orbit_units",
   "test_the_bundle_records_each_certificate_by_the_digest_of_its_body",
   "test_the_manifest_records_the_mail_sockets_wants_links",
+  "test_the_agent_digest_reads_the_folder_and_its_links_from_disk_in_the_gateways_form",
   "test_a_failed_link_inspection_fails_instead_of_counting_as_missing",
   "test_a_correct_link_is_left_alone_in_either_form_and_a_wrong_one_is_replaced",
 ]
 file = "swamp/tests/instance_seed_files_test.py"
-cost = 9
+cost = 10
 # The default's clone files and its seed's manifest.
 inputs = [
   "swamp/ansible/instance_seed_files.py",
@@ -26,3 +27,4 @@ inputs = [
 "test_the_manifest_records_the_mail_sockets_wants_links" = 1
 "test_a_correct_link_is_left_alone_in_either_form_and_a_wrong_one_is_replaced" = 1
 "test_a_failed_link_inspection_fails_instead_of_counting_as_missing" = 1
+"test_the_agent_digest_reads_the_folder_and_its_links_from_disk_in_the_gateways_form" = 1

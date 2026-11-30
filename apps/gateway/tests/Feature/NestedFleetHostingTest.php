@@ -1699,7 +1699,7 @@ describe('the id map size', function (): void {
     it('refuses a size, Instance or moment the conversion record does not fit, and changes nothing', function (string $case, string $code): void {
         $node = nestedSwitch(containerDefaultNode(), true);
         $default = recordedNestedInstance(otherProject('refused', true), $node);
-        InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('a', 40)]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('a', 40)]);
         $target = match ($case) {
             'a clone' => recordedNestedInstance($default->project, $node, 'feature', $default),
             'a normal default' => (function () use ($node): Instance {
@@ -1773,7 +1773,7 @@ describe('the id map size', function (): void {
 
         DB::table('nodes')->where('id', $node->id)->update(['id_ranges' => json_encode(['full' => 0, 'small' => 0, 'read_at' => '2026-11-14T13:00:00+00:00'])]);
         // An old copy keeps the full size but retakes no seed, so only the default's own size counts.
-        InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('a', 40)]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('a', 40)]);
         $copy = recordedNestedInstance($default->project, $node, 'feature', $default);
         expect($issues())->toHaveCount(1);
         InstanceRuntime::query()->where('instance_id', $default->id)->update(['idmap_size' => 1165536]);
@@ -1838,7 +1838,7 @@ function windowDefault(): array
 {
     $node = nestedSwitch(containerDefaultNode(), true);
     $default = recordedNestedInstance(otherProject('window', true), $node);
-    InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('a', 40)]);
+    InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('a', 40)]);
     $old = recordedNestedInstance($default->project, $node, 'old', $default);
 
     return [$node, $default, $old];
@@ -1911,7 +1911,7 @@ describe('the inner volume of a converted default', function (): void {
         [$node, $default] = windowDefault();
         $volume = 'inner-'.$default->id;
         $this->artisan('gateway:instance-inner-volume', ['instance' => (string) $default->id, 'volume' => $volume])->assertSuccessful();
-        InstanceRuntime::query()->where('instance_id', $default->id)->update(['seed_commit' => str_repeat('b', 40)]);
+        InstanceRuntime::query()->where('instance_id', $default->id)->get()->each->update(['seed_commit' => str_repeat('b', 40)]);
         // A repeat after the deployment's seed changes nothing and keeps that seed.
         $this->artisan('gateway:instance-inner-volume', ['instance' => (string) $default->id, 'volume' => $volume])
             ->expectsOutputToContain('instance.inner_volume_unchanged')->assertFailed();

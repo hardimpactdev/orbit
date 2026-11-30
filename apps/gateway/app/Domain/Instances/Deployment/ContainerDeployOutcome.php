@@ -104,6 +104,11 @@ final readonly class ContainerDeployOutcome
                     $payload[$fact] = $file[$fact];
                 }
             }
+            // The promoted seed's agent digest, read from its own manifest in the play (RefreshDefaultAgentInstructions::recordSeed).
+            if (($file['seed_promoted'] ?? null) === true) {
+                $payload['seed_promoted'] = true;
+                $payload['seed_agent_digest'] = is_string($file['seed_agent_digest'] ?? null) ? $file['seed_agent_digest'] : null;
+            }
             // The probe found the checkout already past the commit: the run kept it as it was and changed nothing, so `commit` is the
             // checkout's HEAD, which the probe read.
             if (($file['outcome'] ?? null) === self::AlreadyNewer && is_string($file['kept_commit'] ?? null) && is_string($file['target_commit'] ?? null)) {
