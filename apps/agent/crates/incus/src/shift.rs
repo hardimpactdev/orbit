@@ -5,11 +5,45 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::time::Instant;
 
 /// One range of an ID map.
-pub(crate) trait Map {
+pub trait Map {
     /// The namespace id of a host id in this range, or None when the id is outside it.
     fn back(&self, id: u32) -> Option<u32>;
+}
+
+/// One range of an Incus ID map, as Incus records it in `volatile.last_state.idmap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Range {
+    /// Whether the range maps user ids.
+    pub isuid: bool,
+    /// Whether the range maps group ids.
+    pub isgid: bool,
+    /// The first host id.
+    pub hostid: u32,
+    /// The first namespace id.
+    pub nsid: u32,
+    /// The number of ids.
+    pub maprange: u32,
+}
+
+impl Map for Range {
+    fn back(&self, id: u32) -> Option<u32> {
+        (self.hostid <= id && id - self.hostid < self.maprange).then(|| id - self.hostid + self.nsid)
+    }
+}
+
+/// Shifts every file under `root` back by an Incus map: its user ranges for owners, its group ranges for groups.
+///
+/// # Errors
+///
+/// As [`back`].
+pub fn back_by(root: &Path, ranges: &[Range], deadline: Option<Instant>) -> io::Result<bool> {
+    let uids: Vec<&Range> = ranges.iter().filter(|range| range.isuid).collect();
+    let gids: Vec<&Range> = ranges.iter().filter(|range| range.isgid).collect();
+    back(root, &uids, &gids, deadline)
 }
 
 const CAPABILITY: &str = "security.capability";
@@ -21,13 +55,24 @@ const ACL_USER: u16 = 0x02;
 const ACL_GROUP: u16 = 0x08;
 
 /// Shifts every file under `root`, and `root` itself, without following a link. Answers whether a file changed.
-pub(crate) fn back<M: Map>(root: &Path, uids: &[&M], gids: &[&M]) -> io::Result<bool> {
+///
+/// With a `deadline`, the walk checks it before each file and stops with [`io::ErrorKind::TimedOut`] once it has passed.
+/// Each file is shifted whole before the check, owner, mode and attributes together, so a walk that stopped there can run
+/// again: a file already shifted back holds ids outside the map's host ranges and stays as it is.
+///
+/// # Errors
+///
+/// A root that is not a directory, a file the walk cannot read or change, or a passed deadline.
+pub fn back<M: Map>(root: &Path, uids: &[&M], gids: &[&M], deadline: Option<Instant>) -> io::Result<bool> {
     if !std::fs::symlink_metadata(root)?.is_dir() {
         return Err(io::Error::other("rootfs is not a directory"));
     }
     let mut changed = false;
     let mut pending = vec![root.to_path_buf()];
     while let Some(path) = pending.pop() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("the deadline passed before {}", path.display())));
+        }
         changed |= one(&path, uids, gids)?;
         let meta = std::fs::symlink_metadata(&path)?;
         if meta.is_dir() {
@@ -117,7 +162,7 @@ fn c_path(path: &Path) -> io::Result<CString> {
 }
 
 /// An extended attribute of the path itself, or None when it has none or its file system keeps none.
-fn get(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn get(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let (path, name) = (c_path(path)?, CString::new(name).map_err(io::Error::other)?);
     let mut buffer = vec![0_u8; 256];
     loop {
@@ -137,7 +182,7 @@ fn get(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn set(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+pub(crate) fn set(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
     let (path, name) = (c_path(path)?, CString::new(name).map_err(io::Error::other)?);
     // SAFETY: both names are NUL-terminated strings that outlive the call; the value pointer and length describe one live
     // allocation that the call only reads.
@@ -149,9 +194,9 @@ fn set(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    struct Range(u32, u32, u32);
+    struct Plain(u32, u32, u32);
 
-    impl Map for Range {
+    impl Map for Plain {
         fn back(&self, id: u32) -> Option<u32> {
             (self.0 <= id && id - self.0 < self.2).then(|| id - self.0 + self.1)
         }
@@ -159,14 +204,14 @@ mod tests {
 
     #[test]
     fn ids_inside_a_range_go_back_and_others_stay() {
-        let map = Range(131_072, 0, 65_536);
+        let map = Plain(131_072, 0, 65_536);
         assert_eq!(shifted(131_072 + 2750, &[&map]), 2750);
         assert_eq!(shifted(42, &[&map]), 42);
     }
 
     #[test]
     fn a_v3_capability_gets_its_root_id_back_and_an_acl_its_named_ids() {
-        let map = Range(131_072, 0, 65_536);
+        let map = Plain(131_072, 0, 65_536);
         let mut cap = 0x0300_0000_u32.to_le_bytes().to_vec();
         cap.extend([0; 16]);
         cap.extend(131_072_u32.to_le_bytes());

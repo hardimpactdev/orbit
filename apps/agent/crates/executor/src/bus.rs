@@ -761,6 +761,7 @@ mod tests {
             "incus.volume.absent_snapshots",
             "incus.instance.read_ready",
             "incus.socket_root",
+            "incus.instance.unshift",
         ]),
         ("proof", &[
         ]),

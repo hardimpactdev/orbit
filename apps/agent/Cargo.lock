@@ -1776,6 +1776,7 @@ dependencies = [
 name = "orbit-executor-incus"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "regex",
  "rustix",
  "serde",
@@ -1791,6 +1792,7 @@ dependencies = [
  "crypto_box",
  "libc",
  "orbit-executor-core",
+ "orbit-executor-incus",
  "serde",
  "serde_json",
  "sha2",

@@ -36,19 +36,23 @@ struct State {
     slow: Option<String>,
     /// A delete finds the instance already gone: the fake removes it and answers 404.
     gone_on_delete: bool,
+    /// Instance names to config keys their reads add, such as a recorded id map.
+    config: BTreeMap<String, Value>,
+    /// Storage pool names to their metadata.
+    pools: BTreeMap<String, Value>,
 }
 
 /// What a background operation does to the fake when it finishes.
 type Pending = Box<dyn FnOnce(&mut State) + Send>;
 
-struct Fake {
+pub(super) struct Fake {
     _dir: tempfile::TempDir,
-    socket: String,
+    pub(super) socket: String,
     state: Arc<Mutex<State>>,
 }
 
 impl Fake {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().expect("a scratch folder");
         let socket = dir.path().join("unix.socket");
         let listener = UnixListener::bind(&socket).expect("the fake socket");
@@ -67,6 +71,8 @@ impl Fake {
             devices: BTreeMap::new(),
             slow: None,
             gone_on_delete: false,
+            config: BTreeMap::new(),
+            pools: BTreeMap::new(),
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -82,14 +88,14 @@ impl Fake {
         }
     }
 
-    fn with(&self, project: &str, name: &str, status: &str, source: Option<&str>) {
+    pub(super) fn with(&self, project: &str, name: &str, status: &str, source: Option<&str>) {
         self.state.lock().expect("state").instances.insert(
             (project.to_owned(), name.to_owned()),
             (status.to_owned(), source.map(str::to_owned)),
         );
     }
 
-    fn status(&self, project: &str, name: &str) -> Option<String> {
+    pub(super) fn status(&self, project: &str, name: &str) -> Option<String> {
         self.state
             .lock()
             .expect("state")
@@ -98,7 +104,7 @@ impl Fake {
             .map(|found| found.0.clone())
     }
 
-    fn changing(&self) -> Vec<String> {
+    pub(super) fn changing(&self) -> Vec<String> {
         self.state
             .lock()
             .expect("state")
@@ -109,7 +115,22 @@ impl Fake {
             .collect()
     }
 
-    fn order(&self, extra: &Value) -> Value {
+    /// Every request the fake answered, as `<method> <target> <body>`.
+    pub(super) fn requests(&self) -> Vec<String> {
+        self.state.lock().expect("state").requests.clone()
+    }
+
+    /// Adds config keys to an instance's reads.
+    pub(super) fn config(&self, name: &str, config: &Value) {
+        self.state.lock().expect("state").config.insert(name.to_owned(), config.clone());
+    }
+
+    /// Adds a storage pool.
+    pub(super) fn pool(&self, name: &str, metadata: &Value) {
+        self.state.lock().expect("state").pools.insert(name.to_owned(), metadata.clone());
+    }
+
+    pub(super) fn order(&self, extra: &Value) -> Value {
         let mut order = json!({"socket": self.socket, "project": "throwaway", "name": "copy-1", "timeout_seconds": 5});
         for (key, value) in extra.as_object().expect("an object") {
             order[key] = value.clone();
@@ -118,7 +139,7 @@ impl Fake {
     }
 }
 
-fn copy_order(fake: &Fake, state: &str) -> Value {
+pub(super) fn copy_order(fake: &Fake, state: &str) -> Value {
     fake.order(&json!({"state": state, "source": {"project": "seeds", "instance": "seed", "snapshot": "base"}, "profiles": ["default"]}))
 }
 
@@ -235,15 +256,19 @@ fn answer(state: &mut State, method: &str, target: &str, body: &Value) -> (u16, 
         ("GET", ["instances", _, "snapshots", _]) => error(404, "Not Found"),
         ("GET", ["instances", name]) => match state.instances.get(&(project, (*name).to_owned())) {
             Some((status, source)) => {
-                let config = source
+                let mut config = source
                     .as_ref()
                     .map_or_else(|| json!({}), |source| json!({SOURCE_KEY: source}));
+                for (key, value) in state.config.get(*name).and_then(Value::as_object).into_iter().flatten() {
+                    config[key] = value.clone();
+                }
                 let ephemeral = state.ephemeral.contains(*name);
                 let devices = state.devices.get(*name).cloned().unwrap_or_else(|| json!({"root": {"type": "disk", "path": "/", "pool": "default"}}));
                 sync(&json!({"name": name, "type": "container", "status": status, "config": config, "ephemeral": ephemeral, "expanded_devices": devices}))
             }
             None => error(404, "Instance not found"),
         },
+        ("GET", ["storage-pools", name]) => state.pools.get(*name).map_or_else(|| error(404, "Storage pool not found"), sync),
         ("POST", ["instances"]) => {
             let name = body["name"].as_str().expect("a name").to_owned();
             let source = body["config"][SOURCE_KEY].as_str().map(str::to_owned);
