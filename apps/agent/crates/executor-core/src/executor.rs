@@ -580,20 +580,21 @@ mod tests {
     const N2: &str = "00000000000000000000000000000002";
     const N3: &str = "00000000000000000000000000000003";
 
-    fn destroy_order(nonce: &str) -> VerifiedOrder {
-        destroy_order_at(nonce, NOW, NOW + 5000)
+    fn fenced_discard(nonce: &str) -> VerifiedOrder {
+        fenced_discard_at(nonce, NOW, NOW + 5000)
     }
 
-    fn destroy_order_at(nonce: &str, now: u64, expiry: u64) -> VerifiedOrder {
+    /// A removal's fenced `discard` on Instance 12, the fenced action that takes an Instance's target lock.
+    fn fenced_discard_at(nonce: &str, now: u64, expiry: u64) -> VerifiedOrder {
         let mut fields = payload();
-        fields["action"] = "instance.destroy".into();
+        fields["action"] = "discard".into();
         fields["target"] = "12".into();
-        fields["operation"] = "42:remove".into();
+        fields["operation"] = "42:discard".into();
         fields["nonce"] = nonce.into();
         fields["expires_ms"] = expiry.into();
-        fields["input"] = serde_json::json!({"project":"orbit-instances-nested","name":"instance-12","pool":"orbit-instances","acl":"instance-12","inner_volume":"inner-12"});
+        fields["input"] = serde_json::json!({"legacy": true});
         let keys = pinned(1);
-        let enabled = Enabled::parse("instance").expect("valid");
+        let enabled = Enabled::parse("power").expect("valid");
         let node = "7".parse().expect("id");
         crate::order::check_with_target(
             &sign(1, &fields),
@@ -603,9 +604,9 @@ mod tests {
                 node: &node,
             },
             now,
-            |action, target| action == Action::InstanceDestroy && target.as_str() == "12",
+            |action, target| action == Action::Discard && target.as_str() == "12",
         )
-        .expect("valid destroy")
+        .expect("valid discard")
     }
 
     fn sync_order(action: &str, step: &str, nonce: &str, expiry: u64) -> VerifiedOrder {
@@ -961,7 +962,6 @@ mod tests {
         assert!(fenced(Action::IncusDeviceEnsure), "IncusDeviceEnsure is fenced");
         assert!(fenced(Action::IncusInstanceEnsure), "IncusInstanceEnsure is fenced");
         assert!(fenced(Action::IncusVolumeEnsure), "IncusVolumeEnsure is fenced");
-        assert!(fenced(Action::InstanceDestroy), "InstanceDestroy is fenced");
         assert!(fenced(Action::InstanceFetchBranch), "InstanceFetchBranch is fenced");
         assert!(fenced(Action::JsonEnsure), "JsonEnsure is fenced");
         assert!(fenced(Action::PosixAclEnsure), "PosixAclEnsure is fenced");
@@ -1045,12 +1045,12 @@ mod tests {
     }
 
     #[test]
-    fn destroy_an_expired_order_does_not_settle_a_fresh_nonce_even_after_restart() {
+    fn a_fenced_expired_order_does_not_settle_a_fresh_nonce_even_after_restart() {
         let directory = tempfile::tempdir().expect("scratch");
         let path = directory.path().join("journal");
         let runs = Arc::new(AtomicUsize::new(0));
         let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
-        let expired = destroy_order(N1);
+        let expired = fenced_discard(N1);
         let reply = executor.handle(&expired, expired.expires_ms()).expect("expires waiting for the lock");
         assert_eq!(reply.outcome, Outcome::failed(ORDER_EXPIRED));
         assert_eq!(runs.load(Ordering::SeqCst), 0);
@@ -1058,17 +1058,17 @@ mod tests {
 
         let (executor, recovered) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart");
         assert_eq!(recovered, vec![]);
-        let reply = executor.handle(&destroy_order(N2), NOW).expect("fresh order can act");
+        let reply = executor.handle(&fenced_discard(N2), NOW).expect("fresh order can act");
         assert_eq!(reply.outcome, Outcome::Done);
         assert!(!reply.repeat);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn destroy_repeat_after_a_lost_receipt_waits_for_its_target_recovery() {
+    fn a_fenced_repeat_after_a_lost_receipt_waits_for_its_target_recovery() {
         let directory = tempfile::tempdir().expect("scratch");
         let path = directory.path().join("journal");
-        let first = destroy_order(N1);
+        let first = fenced_discard(N1);
         let key = DoneKey { operation: first.operation().clone(), action: first.action(), target: first.target().clone() };
         let open = Record::Open { nonce: first.nonce(), key, expires_ms: first.expires_ms(), power_check: crate::order::PowerCheck::Default,
             input: first.input().clone() };
@@ -1078,7 +1078,7 @@ mod tests {
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let runner = Gated { runs: Arc::clone(&runs), started: Mutex::new(started), gate: Arc::clone(&gate) };
         let (executor, pending) = Executor::open(&path, runner, || NOW, |_| {}).expect("open");
-        let fresh = destroy_order(N2);
+        let fresh = fenced_discard(N2);
         std::thread::scope(|scope| {
             let recovery = scope.spawn(|| executor.recover(pending, || {}));
             on_start.recv().expect("recovery holds the Instance lock");
@@ -1104,30 +1104,30 @@ mod tests {
         drop(executor);
         let (executor, recovered) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("restart after stored result");
         assert_eq!(recovered, vec![]);
-        let reply = executor.handle(&destroy_order(N3), NOW).expect("replay stored receipt");
+        let reply = executor.handle(&fenced_discard(N3), NOW).expect("replay stored receipt");
         assert!(reply.repeat);
         assert_eq!(reply.outcome, Outcome::Done);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn destroy_repeats_a_journaled_terminal_refusal_with_its_detail_after_restart() {
+    fn a_fenced_step_repeats_a_journaled_terminal_refusal_with_its_detail_after_restart() {
         const REPLAY: u64 = NOW + DONE_RETENTION_MS - 1;
-        struct DatasetTaken;
-        impl Run for DatasetTaken {
+        struct DiscardFailed;
+        impl Run for DiscardFailed {
             fn run(&self, _order: &VerifiedOrder) -> Outcome {
                 Outcome::Failed {
-                    code: "instance.removal_dataset_taken".to_owned(),
-                    detail: Some("The saved dataset name is already held.".to_owned()),
+                    code: "instance.power_discard_failed".to_owned(),
+                    detail: Some("The legacy helper did not answer discarded.".to_owned()),
                 }
             }
         }
 
         let directory = tempfile::tempdir().expect("scratch");
         let path = directory.path().join("journal");
-        let (executor, _) = Executor::start(&path, DatasetTaken, || NOW, |_| {}).expect("start");
+        let (executor, _) = Executor::start(&path, DiscardFailed, || NOW, |_| {}).expect("start");
         let first = executor
-            .handle(&destroy_order(N1), NOW)
+            .handle(&fenced_discard(N1), NOW)
             .expect("terminal refusal");
         drop(executor);
 
@@ -1137,11 +1137,11 @@ mod tests {
                 .expect("restart");
         assert_eq!(recovered, vec![]);
         let repeat = executor
-            .handle(&destroy_order_at(N2, REPLAY, REPLAY + 1), REPLAY)
+            .handle(&fenced_discard_at(N2, REPLAY, REPLAY + 1), REPLAY)
             .expect("repeat stored refusal");
         assert!(repeat.repeat);
         assert_eq!(repeat.outcome, first.outcome);
-        assert_eq!(repeat.operation.as_str(), "42:remove");
+        assert_eq!(repeat.operation.as_str(), "42:discard");
         assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
@@ -1167,7 +1167,7 @@ mod tests {
         let path = dir.path().join("j");
         let runs = Arc::new(AtomicUsize::new(0));
         let (executor, _) = Executor::start(&path, Counting(Arc::clone(&runs)), || NOW, |_| {}).expect("start");
-        // A destroy of the same target holds its lock; the read does not wait for it.
+        // A discard of the same target holds its lock; the read does not wait for it.
         let lock = {
             let mut targets = executor.targets.lock().expect("targets");
             Arc::clone(targets.entry("12".parse().expect("target")).or_default())

@@ -26,6 +26,8 @@ class ProcessLane(CloneLane):
     # and holds no action. The family lines of the executor's `enabled` file.
     FAMILY, PRESENT, ABSENT = 'host\nprocess\ndocker', 'systemd.unit.ensure', 'systemd.unit.read'
     ALSO = ('docker.container.ensure',)
+    # The Process lanes remove no Instance on the engine: they keep their own families.
+    REMOVAL = ''
     # The process family's actions, deleted with ADR 0271 row 5: an executor with the family enabled reports none of them.
     DELETED = ('process.ensure_state', 'process.read_instance', 'process.restart', 'schedule.ensure_timer')
     UNIT_ACTION, CONTAINER_ACTION = 'systemd.unit.ensure', 'docker.container.ensure'
