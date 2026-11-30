@@ -1,17 +1,23 @@
-//! `at`: one Incus instance on the Node that `file.ensure` and `account.read` act inside instead of the Node. They reach it
-//! through `incus file` alone, never `incus exec`, so nothing in the instance runs: the Incus daemon reads and writes the
-//! path itself, with the numeric owner and mode the order names.
+//! `at`: one Incus instance on the Node that `file.ensure`, `file.read` and `account.read` act inside instead of the Node.
+//! They reach it through `incus file` alone, never `incus exec`, so nothing in the instance runs: the Incus daemon reads and
+//! writes the path itself, with the numeric owner and mode the order names.
+//!
+//! `systemd.unit.read` and `systemd.unit.restart` with `at` run their fixed `systemctl` calls inside the instance instead,
+//! as root through `incus exec`, after `incus query` has read the instance as running ([`At::exec`], [`At::state`]).
 
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{sha256, System};
+use crate::{invalid, sha256, Failure, System};
 
 const INCUS: &str = "/usr/bin/incus";
+/// What runs a command inside the instance with an empty environment, and the bound it gets there.
+const ENV: &str = "/usr/bin/env";
+const TIMEOUT: &str = "/usr/bin/timeout";
 /// The time limit of one `incus file` call; a pushed file can be large.
 const SECONDS: u32 = 300;
 /// Where a pulled copy is read on the Node, in a private folder of its own that is removed again.
@@ -84,7 +90,62 @@ pub(crate) fn objects(input: &Value, members: &[&[&str]]) -> bool {
         })
 }
 
+/// The order without its `at`, and the `at` it named. Only an omitted `at` selects the Node: an `at` that is not an object
+/// of an `instance` object, `null` included, is refused, and a positional order holds no `at`.
+pub(crate) fn take(input: &Value) -> Result<(Value, Option<At>), Failure> {
+    let Some(fields) = input.as_object().filter(|fields| fields.contains_key("at")) else {
+        return Ok((input.clone(), None));
+    };
+    if !objects(input, &[&["at"], &["at", "instance"]]) {
+        return Err(invalid("at is an object"));
+    }
+    let mut fields = fields.clone();
+    let at: At = crate::parse(&fields.remove("at").unwrap_or_default())?;
+    if !at.valid() {
+        return Err(invalid("at"));
+    }
+    Ok((Value::Object(fields), Some(at)))
+}
+
+/// A time limit as `timeout` reads it: whole seconds and milliseconds.
+pub(crate) fn seconds(limit: std::time::Duration) -> String {
+    let millis = limit.as_millis();
+    format!("{}.{:03}", millis / 1000, millis % 1000)
+}
+
 impl At {
+    /// `incus --project <project> exec --disable-stdin <instance> -- /usr/bin/env -i /usr/bin/timeout <limit> <argv…>`: the
+    /// fixed command runs as root inside the instance, with an empty environment and its own bound. `incus exec` answers the
+    /// command's exit code.
+    pub(crate) fn exec(&self, limit: std::time::Duration, argv: &[String]) -> Vec<String> {
+        let head = [INCUS, "--project", &self.instance.project, "exec", "--disable-stdin", &self.instance.name, "--", ENV, "-i", TIMEOUT];
+        head.iter().map(|part| (*part).to_owned()).chain([seconds(limit)]).chain(argv.iter().cloned()).collect()
+    }
+
+    /// `incus query /1.0/instances/<instance>/state?project=<project>`: `incus query` refuses `--project`, so the project goes
+    /// in the request, percent-encoded. It reads and never starts the instance.
+    pub(crate) fn state(&self) -> Vec<String> {
+        use std::fmt::Write as _;
+        let project = self.instance.project.bytes().fold(String::new(), |mut text, byte| {
+            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                text.push(char::from(byte));
+            } else {
+                let _ = write!(text, "%{byte:02X}");
+            }
+            text
+        });
+        [INCUS.to_owned(), "query".to_owned(), format!("/1.0/instances/{}/state?project={project}", self.instance.name)].to_vec()
+    }
+
+    /// Whether the state `incus query` answered is a running instance; else why not.
+    pub(crate) fn running(&self, answer: &str) -> Result<(), String> {
+        let state: Value = serde_json::from_str(answer).map_err(|error| format!("{}: the state does not read: {error}", self.instance.name))?;
+        match state.get("status").and_then(Value::as_str) {
+            Some("Running") => Ok(()),
+            status => Err(format!("{} is not running: {}", self.instance.name, status.unwrap_or("no status"))),
+        }
+    }
+
     /// Whether the project and instance names are names Incus admits, and can travel as one argument each.
     pub(crate) fn valid(&self) -> bool {
         instance_name(&self.instance.name) && project_name(&self.instance.project) && !self.instance.project.contains('\0')
@@ -155,6 +216,17 @@ impl At {
     /// The file at `path` as `incus file pull --archive` keeps it, with its owner and mode, in a private folder on the Node
     /// that is removed again; `None` when nothing is there. The caller has read the entry as a file with [`At::kind`].
     pub(crate) fn held(&self, system: &impl System, path: &str) -> Result<Option<Held>, String> {
+        self.archived(system, path, |copy| {
+            let (uid, gid, mode) = system.owner_of(copy)?;
+            let bytes = std::fs::read(copy).map_err(|error| error.to_string())?;
+            Ok(Held { sha256: sha256(&bytes), uid, gid, mode })
+        })
+    }
+
+    /// `read` of the plain file at `path` as `incus file pull --archive` copies it, with its owner and mode, into a private
+    /// folder on the Node that is removed again; `None` when nothing is there. The caller has read the entry as a file with
+    /// [`At::kind`].
+    pub(crate) fn archived<R>(&self, system: &impl System, path: &str, read: impl FnOnce(&Path) -> Result<R, String>) -> Result<Option<R>, String> {
         let scratch = Scratch::new(system)?;
         let copy = scratch.0.join("held");
         if self.found(self.call(system, &["pull", "--archive", &self.target(path), &copy.display().to_string()], None))?.is_none() {
@@ -163,9 +235,7 @@ impl At {
         if !std::fs::symlink_metadata(&copy).map_err(|error| error.to_string())?.file_type().is_file() {
             return Err(format!("{path} is not a plain file"));
         }
-        let (uid, gid, mode) = system.owner_of(&copy)?;
-        let bytes = std::fs::read(&copy).map_err(|error| error.to_string())?;
-        Ok(Some(Held { sha256: sha256(&bytes), uid, gid, mode }))
+        read(&copy).map(Some)
     }
 
     /// The uid, gid and mode of the folder at `path`, which the caller has just made, so `--archive` copies it empty.

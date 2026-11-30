@@ -784,6 +784,10 @@ mod tests {
             "systemd.unit.restart_parity",
             "systemd.unit.read_replay",
             "file.read_content",
+            "file.read_at",
+            "systemd.unit.read_at",
+            "systemd.unit.restart_at",
+            "systemd.unit.restart_reset_failed",
         ]);
     }
 

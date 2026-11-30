@@ -370,7 +370,9 @@ An executor with the `firewall` family reports these features (`orbit_executor_f
 
 ### The host family
 
-The `host` family (`crates/host`) holds the host-resource primitives of the [catalogue](#the-catalogue). App-dev and vpn enable it from agent 0.36.0 (`NodeExecutorInput::FamilySince`), because the Route steps run there. `route.create`'s, `route.destroy`'s and `route.update`'s flows compose them; `route.create` composes Caddy's access as `posix.acl.ensure` tree orders on a Node that reports `posix.acl.tree`, `posix.acl.tree_options` and `posix.acl.tree_hard_links` ([gateway engine](/reference/gateway-engine#routecreate)). The Route rewrite moves `route.create`, `route.destroy` and `route.update` onto them ([ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#actions-that-predate-the-rule)). Each targets the Node; `file.ensure` and `account.read` may instead act inside one Incus instance on it ([Inside an instance](#inside-an-instance)). The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
+The `host` family (`crates/host`) holds the host-resource primitives of the [catalogue](#the-catalogue). App-dev and vpn enable it from agent 0.36.0 (`NodeExecutorInput::FamilySince`), because the Route steps run there. `route.create`'s, `route.destroy`'s and `route.update`'s flows compose them; `route.create` composes Caddy's access as `posix.acl.ensure` tree orders on a Node that reports `posix.acl.tree`, `posix.acl.tree_options` and `posix.acl.tree_hard_links` ([gateway engine](/reference/gateway-engine#routecreate)). The Route rewrite moves `route.create`, `route.destroy` and `route.update` onto them ([ADR 0271](/decisions/0271-run-operations-on-a-gateway-state-machine-over-nats#actions-that-predate-the-rule)).
+
+Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead act inside one Incus instance on it ([Inside an instance](#inside-an-instance)), and `systemd.unit.read` and `systemd.unit.restart` may act on a unit inside one ([A unit inside an instance](#a-unit-inside-an-instance)). The Gateway sends every path, owner, mode, unit, lock and digest. Content arrives as a blob whose bytes must hash to its SHA-256 reference.
 
 | Primitive | Input | Work |
 | --- | --- | --- |
@@ -381,12 +383,12 @@ The `host` family (`crates/host`) holds the host-resource primitives of the [cat
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state` | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
-| `systemd.unit.read` | Plain `unit`, `budget_ms` from 1 s to 300 s for each call, and optionally `replay: "first"` | Reads the unit and changes nothing; answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`output`) |
-| `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; with `"parity": true` also `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
+| `systemd.unit.read` | Plain `unit`, `budget_ms` from 1 s to 300 s for each call, and optionally `replay: "first"` and `at` (feature `systemd.unit.read_at`) | Reads the unit and changes nothing; answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`output`) |
+| `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.restart_at`) and `reset_failed` (feature `systemd.unit.restart_reset_failed`); with `"parity": true` instead `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
 | `systemd.unit.signal` | `unit`, optional `template`, `signal` from a fixed set, and `budget_ms` from 1 s to 300 s | Sends the signal to the unit's main process once per order; answers it as delivered (`output`) |
 | `config.apply` | Lock path, `recovery_dir`, the whole rendered files with `from_sha256` and owner, validators, and units with `reload` or `restart` | See below. |
 | `http.probe` | `http(s)` URL, a budget up to 60 s, `contains` and `lacks` | Reads the URL with `curl` until an answer meets the expectation, within the budget. Reads only, outside the journal. |
-| `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}` | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal, and runs no command. |
+| `file.read` | `path`, absolute, and optionally `content` `{"offset", "length"}` and `at` (feature `file.read_at`) | Opens the path without following a final link and answers what it holds as JSON (`output`), with `content` one range of its bytes. Reads only, outside the journal, and runs no command. |
 | `account.read` | `{"user": name}`, a user name, and optional `at` | Resolves the user through the host's NSS via `getent` (fixed argv), or with `at` from the instance's files, and answers it as JSON (`output`). Reads only, outside the journal. |
 | `hostname.ensure` | `{"hostname": name}`, an RFC 1123 host name | Sets the kernel's host name and `/etc/hostname` where each differs, reads both back, and answers its changes. Runs no command. |
 | `account.ensure` | `present`: user, uid, group, gid, home, shell and `allow_id_change`. `absent`: user and group | Changes only what differs with fixed shadow tools and reads it back through `account.read`'s lookup. See below. |
@@ -475,7 +477,7 @@ So `account.ensure` meets the [five conditions](#what-a-primitive-may-be): one a
 
 #### Inside an instance
 
-`file.ensure` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+`file.ensure`, `file.read` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
 
 Only an omitted `at` selects the Node. An `at` of `null`, and a positional array for `at`, `instance`, `owner`, `content` or `blob`, fails `host.input_invalid` before any lookup or write. The names must be ones Incus admits.
 
@@ -525,7 +527,33 @@ Known limits of `incus file`, which no subcommand can lift:
 
 The entry is read in one call and changed in the next, so an entry swapped in between is not seen.
 
+##### file.read inside an instance
+
+`file.read` with `at` (feature `file.read_at`) reads what the entry at the path is, itself, as [above](#how-the-entry-is-read), and changes nothing in the instance. It answers `{"state": "absent"}` for a missing path, or `{"state": "present", "type"}` with `type` `file`, `directory` or `symlink`. A final link is never followed. A plain file is copied once with `incus file pull --archive` into a private folder under the Node's `/tmp`, which is removed again. That copy gives `sha256`, `uid`, `gid` and `mode`, the file's numeric owner and permission bits inside the instance, and the asked `content` range and `size` under the rules of `content` above. A folder or a link answers its type alone, because no `incus file` subcommand reads its own owner or mode.
+
+`content` on a folder or a link fails `file.read_failed`, and so does a failed `incus file` call, such as for an instance that is not there. A refused `at` or path fails `host.input_invalid` before any call. Without `at`, the answer is byte for byte the Node's read above.
+
+Named limits, beside those of `incus file` above: a device or a pipe reads as a file, and a folder or a link has no owner or mode in the answer. A link at the path answers `symlink`. A reader that follows the link, such as `grep` on the path, would read its target instead. Driver decision, 2026-11-30: this divergence is accepted, because only a hand-made link of that name meets it. A Gateway flow that looks for a marker in the file reads `symlink` as no marker.
+
 `account.read` with `at` pulls the instance's `/etc/passwd` and `/etc/group` with `incus file pull` and answers the same shape as on the Node. It takes the line of the user's name, then the group line whose gid, read as a number, is the primary gid. Only these files are its source inside the instance. No line of the name answers absent. A missing file, bytes that are not UTF-8, a line it cannot parse, or no group of the gid fails `account.read_failed`. The Gateway uses the uid and gid it answers as the numeric owner of a `file.ensure` with `at`.
+
+#### A unit inside an instance
+
+`systemd.unit.read` (feature `systemd.unit.read_at`) and `systemd.unit.restart` (feature `systemd.unit.restart_at`) take the same optional `at`, `{"instance": {"project", "name"}}`, with the same naming rules and refusals as [Inside an instance](#inside-an-instance). The unit is then the unit of that instance's system manager. Only an omitted `at` selects the Node. An `at` of `null`, an array, or an extra field fails `host.input_invalid` before any call.
+
+Each call runs the same fixed `systemctl` argv as on the Node, as root inside the instance with an empty environment:
+
+`incus --project <project> exec --disable-stdin <name> -- /usr/bin/env -i /usr/bin/timeout <limit> /usr/bin/systemctl <fixed verb and properties> -- <unit>`
+
+`<limit>` is the call's own limit, in seconds and milliseconds: the read's `budget_ms`, or what is left of the restart's budget. The outer `incus` runs under the same limit. Driver decision, 2026-11-30: this is targeting under decision (a) of [Git inside an instance](#git-inside-an-instance). The argv is fixed, the unit name is checked, and no field of the order names a user. It runs as root, unlike Git's `at`, because the system manager needs root for a restart.
+
+Before the first `systemctl` call, `incus query /1.0/instances/<name>/state?project=<project>` reads the instance's state, with the project percent-encoded because `incus query` takes no `--project`. It never starts the instance. A state other than `Running`, an instance or project that is not there, or a state that does not read fails `unit.read_failed` for the read and `unit.restart_failed` for the restart, before any call inside. The answers, codes, limits and order of calls are the same as on the Node. A restart with `at` is at most once per order, as on the Node. The parity restart runs on the Node only: `at` with `parity` fails `host.input_invalid`.
+
+`systemd.unit.restart` takes an optional `reset_failed` (feature `systemd.unit.restart_reset_failed`), a boolean. With `true`, when the first `show` reads `ActiveState=failed`, the restart runs `systemctl reset-failed -- <unit>` before `systemctl restart --no-block -- <unit>`, under the same deadline. This is the order of calls `instance.fleet_ready` makes. A unit in any other state is not reset. A reset that fails, or that answers at or after the deadline, fails `unit.restart_failed` or `unit.restart_timeout`, and no restart runs.
+
+`false` or an omitted field restarts exactly as before. `null` or a value of another type fails `host.input_invalid`, and so does `reset_failed` with `parity`. It also applies with `at`. It matters for a unit at its start limit, whose plain restart systemd refuses ("Start request repeated too quickly") until the failed state is reset.
+
+They meet the [five conditions](#what-a-primitive-may-be). Each acts on one unit, in one named instance or on the Node. They hold no Orbit name: the Gateway sends the instance, the unit and every limit. A read only reads, and a restart is one per order as before. The input is typed: `incus`, `env`, `timeout`, `systemctl` and every verb are fixed in Rust, and the order carries no command or argument list.
 
 #### One line of a file
 
@@ -819,6 +847,10 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.restart_parity` | `systemd.unit.restart` | `parity`, the unit branch of `process.restart` |
 | `systemd.unit.read_replay` | `systemd.unit.read` | `replay: "first"` |
 | `file.read_content` | `file.read` | `content: {offset, length}` |
+| `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
+| `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
+| `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |
+| `systemd.unit.restart_reset_failed` | `systemd.unit.restart` | `reset_failed: true`: a `failed` unit is reset before its restart |
 
 ### The git family
 

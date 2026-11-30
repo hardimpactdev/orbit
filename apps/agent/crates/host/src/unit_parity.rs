@@ -2,12 +2,16 @@
 //! `process.read_instance` and `process.restart`, call for call. Each call is its own `systemctl ... -- <unit>` in the
 //! executor's environment with its own limit, as each of the process family's calls had its own `timeout`; no deadline spans
 //! the order. The Gateway names the unit, its boot policy, the pinned run and every limit.
+//!
+//! With `at`, the read runs the same calls inside one Incus instance on the Node, as root through `incus exec`, each with the
+//! same limit there too, once `incus query` has read the instance as running ([`crate::at::At::exec`]).
 
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::at::At;
 use crate::{invalid, parse, strings, Failure, System};
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
@@ -75,18 +79,22 @@ struct Shown {
     file: String,
 }
 
-/// One `systemctl <args> -- <unit>` with its own limit. A call that fails, or that `timeout` ended, is `code`.
+/// One `systemctl <args> -- <unit>` with its own limit, on the Node or with `at` inside the instance. A call that fails, or
+/// that `timeout` ended, is `code`.
 fn systemctl(
     system: &impl System,
+    at: Option<&At>,
     unit: &str,
     limit_ms: u64,
     args: &[&str],
     code: &'static str,
 ) -> Result<String, Failure> {
+    let limit = Duration::from_millis(limit_ms);
+    let call = [strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat();
     let exit = system
         .run_for(
-            Duration::from_millis(limit_ms),
-            &[strings(&[SYSTEMCTL]), strings(args), strings(&["--", unit])].concat(),
+            limit,
+            &at.map_or_else(|| call.clone(), |at| at.exec(limit, &call)),
         )
         .map_err(|error| Failure::new(code, error))?;
     match exit.code {
@@ -106,12 +114,14 @@ fn systemctl(
 /// The process family's `show`: `LoadState`, `ActiveState`, `SubState` and `UnitFileState` must all be answered.
 fn show(
     system: &impl System,
+    at: Option<&At>,
     unit: &str,
     limit_ms: u64,
     code: &'static str,
 ) -> Result<Shown, Failure> {
     let shown = systemctl(
         system,
+        at,
         unit,
         limit_ms,
         &[
@@ -155,13 +165,15 @@ fn show(
 /// The unit's properties, then its `InvocationID` by its own call, both `code` when they fail.
 fn invocation(
     system: &impl System,
+    at: Option<&At>,
     unit: &str,
     limit_ms: u64,
     code: &'static str,
 ) -> Result<(Shown, String), Failure> {
-    let shown = show(system, unit, limit_ms, code)?;
+    let shown = show(system, at, unit, limit_ms, code)?;
     let id = systemctl(
         system,
+        at,
         unit,
         limit_ms,
         &["show", "--property=InvocationID", "--value"],
@@ -175,20 +187,42 @@ fn describe(unit: &str, shown: &Shown, invocation: &str) -> String {
 }
 
 /// Reads one plain unit and changes nothing: the read `process.read_instance` pins. Answers `{"load_state",
-/// "active_state", "unit_file_state", "invocation_id"}`, the invocation empty while the unit runs none.
+/// "active_state", "unit_file_state", "invocation_id"}`, the invocation empty while the unit runs none. With `at`, the unit
+/// inside that instance: `incus query` reads its state first, within the budget, and never starts it.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` for a unit name or budget outside the admitted shape, `unit.read_failed` for a failed `show` or one
-/// that leaves a property out, and `unit.missing` for a unit systemd has not loaded.
+/// `host.input_invalid` for a unit name, budget or `at` outside the admitted shape, `unit.read_failed` for a failed `show` or
+/// one that leaves a property out, or with `at` an instance that is not running or whose state does not read, and
+/// `unit.missing` for a unit systemd has not loaded.
 pub fn unit_read(system: &impl System, input: &Value) -> Result<String, Failure> {
-    let input: ReadInput = parse(&without_replay(input)?)?;
+    let (input, at) = crate::at::take(&without_replay(input)?)?;
+    let input: ReadInput = parse(&input)?;
     if !crate::unit_once::plain(&input.unit)
         || !(MIN_CALL_MS..=MAX_CALL_MS).contains(&input.budget_ms)
     {
         return Err(invalid("unit"));
     }
-    let (shown, id) = invocation(system, &input.unit, input.budget_ms, "unit.read_failed")?;
+    if let Some(at) = &at {
+        let limit = Duration::from_millis(input.budget_ms);
+        let failed =
+            |detail: String| Failure::new("unit.read_failed", format!("{}: {detail}", input.unit));
+        let exit = system.run_for(limit, &at.state()).map_err(failed)?;
+        if exit.code != Some(0) {
+            return Err(failed(
+                String::from_utf8_lossy(&exit.stderr).trim().to_owned(),
+            ));
+        }
+        at.running(&String::from_utf8_lossy(&exit.stdout))
+            .map_err(failed)?;
+    }
+    let (shown, id) = invocation(
+        system,
+        at.as_ref(),
+        &input.unit,
+        input.budget_ms,
+        "unit.read_failed",
+    )?;
     if shown.load != "loaded" {
         return Err(Failure::new(
             "unit.missing",
@@ -228,7 +262,7 @@ pub(crate) fn restart(
     attempt: Attempt<'_>,
     note: &dyn Fn(&Value) -> Result<(), String>,
 ) -> Result<String, Failure> {
-    let before = show(system, unit, budget_ms, "unit.apply_failed")?;
+    let before = show(system, None, unit, budget_ms, "unit.apply_failed")?;
     if before.load != "loaded" {
         return Err(Failure::new("unit.missing", describe(unit, &before, "")));
     }
@@ -240,6 +274,7 @@ pub(crate) fn restart(
     if before.file != file {
         systemctl(
             system,
+            None,
             unit,
             budget_ms,
             &[if parity.enabled { "enable" } else { "disable" }],
@@ -247,7 +282,7 @@ pub(crate) fn restart(
         )?;
     }
     // The run is read after the boot policy, so a run that changed meanwhile is left alone.
-    let (_, current) = invocation(system, unit, budget_ms, "unit.apply_failed")?;
+    let (_, current) = invocation(system, None, unit, budget_ms, "unit.apply_failed")?;
     let pinned = parity.expect_invocation.as_str();
     let restarted = if matches!(attempt, Attempt::Recovered(Some(_))) {
         "recovered"
@@ -260,6 +295,7 @@ pub(crate) fn restart(
         // Blocking: systemctl answers once the restart job has finished, and fails when it failed.
         systemctl(
             system,
+            None,
             unit,
             parity.call_ms,
             &["restart"],
@@ -270,7 +306,7 @@ pub(crate) fn restart(
     // An empty invocation is no run yet: the wait goes on for it.
     let new = |id: &str| !id.is_empty() && id != pinned;
     let read = || -> Result<(Shown, String, bool, bool), Failure> {
-        let (shown, id) = invocation(system, unit, budget_ms, "unit.read_failed")?;
+        let (shown, id) = invocation(system, None, unit, budget_ms, "unit.read_failed")?;
         let ready = !id.is_empty()
             && shown.load == "loaded"
             && shown.active == "active"

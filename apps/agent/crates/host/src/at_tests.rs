@@ -463,3 +463,77 @@ fn account_read_inside_an_instance_parses_its_own_files_through_incus_file_pull(
     incus.entries.borrow_mut().remove("/etc/passwd");
     assert_eq!(read(json!({"user": "agent", "at": at()})), Err("account.read_failed"));
 }
+
+/// `file.read` of `path` inside the instance, as its wire JSON.
+fn read_in(incus: &Incus, input: &Value) -> Result<Value, &'static str> {
+    file_read(incus, input).map(|answer| serde_json::to_value(answer).expect("json")).map_err(|failure| failure.code)
+}
+
+#[test]
+fn file_read_at_answers_a_plain_files_digest_owner_and_mode_from_one_archive_copy() {
+    let incus = Incus::new();
+    incus.file("/etc/systemd/system/tunnel.service", b"# Managed\n[Unit]\n", 0, 0, 0o4644);
+    let answer = read_in(&incus, &json!({"path": "/etc/systemd/system/tunnel.service", "at": at()}));
+    assert_eq!(answer, Ok(json!({"state": "present", "type": "file", "sha256": sha256(b"# Managed\n[Unit]\n"), "uid": 0, "gid": 0, "mode": "4644"})));
+    assert_eq!(incus.verbs(), ["probe /etc/systemd/system/tunnel.service", "held /etc/systemd/system/tunnel.service"]);
+    // A range comes from the same copy as the digest, with the file's size.
+    incus.reset();
+    let answer = read_in(&incus, &json!({"path": "/etc/systemd/system/tunnel.service", "at": at(), "content": {"offset": 2, "length": 7}}));
+    assert_eq!(
+        answer,
+        Ok(json!({"state": "present", "type": "file", "sha256": sha256(b"# Managed\n[Unit]\n"), "uid": 0, "gid": 0, "mode": "4644", "content": {"offset": 2, "length": 7, "base64": "TWFuYWdlZA=="}, "size": 17}))
+    );
+    assert_eq!(incus.verbs().len(), 2);
+    // The pulled copies are gone from the Node.
+    assert_eq!(std::fs::read_dir(incus.path("/tmp")).expect("tmp").count(), 0);
+}
+
+#[test]
+fn file_read_at_answers_absent_a_folder_and_a_link_itself_and_never_follows_a_link() {
+    let incus = Incus::new();
+    assert_eq!(read_in(&incus, &json!({"path": "/etc/gone.service", "at": at()})), Ok(json!({"state": "absent"})));
+    assert_eq!(incus.verbs(), ["probe /etc/gone.service"]);
+    // The link at the unit path answers `symlink`, also when its target is a plain file: main's grep follows it (accepted).
+    incus.file("/opt/unit.service", b"# Managed\n", 0, 0, 0o644);
+    incus.link("/etc/systemd/system/tunnel.service", "/opt/unit.service");
+    incus.reset();
+    assert_eq!(read_in(&incus, &json!({"path": "/etc/systemd/system/tunnel.service", "at": at()})), Ok(json!({"state": "present", "type": "symlink"})));
+    assert_eq!(incus.verbs(), ["probe /etc/systemd/system/tunnel.service"], "nothing past the link is read");
+    incus.reset();
+    assert_eq!(read_in(&incus, &json!({"path": "/tmp/scratch", "at": at()})), Ok(json!({"state": "present", "type": "directory"})));
+    assert_eq!(incus.verbs(), ["probe /tmp/scratch"]);
+    // `content` of a folder or a link fails, and never answers absent.
+    for path in ["/tmp/scratch", "/etc/systemd/system/tunnel.service"] {
+        assert_eq!(read_in(&incus, &json!({"path": path, "at": at(), "content": {"offset": 0, "length": 1}})), Err("file.read_failed"), "{path}");
+    }
+}
+
+#[test]
+fn file_read_at_refuses_orders_outside_the_shape_before_any_call_and_without_it_runs_no_incus() {
+    let incus = Incus::new();
+    let instance = |project: &str, name: &str| json!({"instance": {"project": project, "name": name}});
+    for input in [
+        json!({"path": "/etc/hostname", "at": null}),
+        json!({"path": "/etc/hostname", "at": [instance("copies", "copy-1")]}),
+        json!({"path": "/etc/hostname", "at": {"instance": ["copies", "copy-1"]}}),
+        json!({"path": "/etc/hostname", "at": {"instance": {"project": "copies", "name": "copy-1", "user": "root"}}}),
+        json!({"path": "/etc/hostname", "at": instance("copies", "copy_1")}),
+        json!({"path": "/etc/hostname", "at": instance("my_copies", "copy-1")}),
+        json!({"path": "etc/hostname", "at": at()}),
+        json!({"path": "/etc/../hostname", "at": at()}),
+        json!({"path": "/etc/hostname", "at": at(), "content": {"offset": 0, "length": 0}}),
+        json!({"path": "/etc/hostname", "at": at(), "content": null}),
+        json!({"path": "/etc/hostname", "at": at(), "follow": true}),
+    ] {
+        assert_eq!(read_in(&incus, &input), Err("host.input_invalid"), "{input}");
+    }
+    assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
+    // Without `at`, the Node's path is read as before: no `incus` call, and the answer of the Node's own read.
+    std::fs::write(incus.path("/tmp/node.conf"), b"node\n").expect("a node file");
+    let answer = read_in(&incus, &json!({"path": "/tmp/node.conf"})).expect("the Node's read");
+    assert_eq!((answer["state"].clone(), answer["type"].clone(), answer["sha256"].clone()), (json!("present"), json!("file"), json!(sha256(b"node\n"))));
+    let mut keys: Vec<&str> = answer.as_object().expect("an object").keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["gid", "mode", "sha256", "state", "type", "uid"]);
+    assert_eq!(incus.calls(), Vec::<Vec<String>>::new());
+}
