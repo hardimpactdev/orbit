@@ -487,45 +487,44 @@ jobs:
           # of this fixed list, and only when no other raw line holds it, so the most it newly passes is one of these words. A value
           # over several lines keeps every other fragment the extraction gives it; fragments under 8 bytes were never checked.
           # The keys and their framework's public words: APP_ENV (Orbit's render writes development; Laravel local, testing,
-          # production), NODE_ENV (Node), LOG_LEVEL (PSR-3), LOG_CHANNEL (Laravel's logging channels). The list above stays as it is
-          # unless this pass ends cleanly: a reference with a NUL byte, an error of a command, or a result that is not the list less
-          # exactly the exempt words it holds leaves it whole.
-          : >"$work/exempt"
-          if [ "$(cat "$ORBIT_FILE" "$work/rendered" | tr -d -c '\000' | wc -c)" -eq 0 ]; then
+          # production), NODE_ENV (Node), LOG_LEVEL (PSR-3), LOG_CHANNEL (Laravel's logging channels).
+          # On any failure of this pass the base list is used unchanged: one command per line, each must succeed, no pipeline, and
+          # the list is replaced only by the last one. The base's own failures stay the base's: nothing above or below changed.
+          # A reference with a NUL byte differs from its copy without NUL bytes and gets no exemption; the result of the subtraction
+          # must be byte-identical to a second, independent one (awk and grep).
+          public_words() {
+            tr -d '\000' <"$ORBIT_FILE" >"$work/plain-file" &&
+            cmp -s "$ORBIT_FILE" "$work/plain-file" &&
+            tr -d '\000' <"$work/rendered" >"$work/plain-rendered" &&
+            cmp -s "$work/rendered" "$work/plain-rendered" &&
             awk -v quote="'" '
-              function mode(name, list, all, count, i) { count = split(list, all, " "); for (i = 1; i <= count; i++) { public[name, all[i]] = 1; word[all[i]] = 1 } }
-              BEGIN {
-                mode("APP_ENV", "local development testing staging production")
-                mode("NODE_ENV", "development production test")
-                mode("LOG_LEVEL", "debug info notice warning error critical alert emergency")
-                mode("LOG_CHANNEL", "stack single daily slack syslog errorlog stderr papertrail null emergency")
-              }
-              {
-                line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line); carried = ""
-                if (match(line, /^(#[ \t]*)?(export[ \t]+)?[A-Z_]+[ \t]*=[ \t]*/)) {
-                  name = substr(line, 1, RLENGTH); text = substr(line, RLENGTH + 1)
-                  sub(/^#[ \t]*/, "", name); sub(/^export[ \t]+/, "", name); sub(/[ \t]*=[ \t]*$/, "", name)
-                  if (text ~ /^"[^"]*"$/ || text ~ ("^" quote "[^" quote "]*" quote "$")) text = substr(text, 2, length(text) - 2)
-                  if ((name, text) in public) carried = text
+                function mode(name, list, all, count, i) { count = split(list, all, " "); for (i = 1; i <= count; i++) { public[name, all[i]] = 1; word[all[i]] = 1 } }
+                BEGIN {
+                  mode("APP_ENV", "local development testing staging production")
+                  mode("NODE_ENV", "development production test")
+                  mode("LOG_LEVEL", "debug info notice warning error critical alert emergency")
+                  mode("LOG_CHANNEL", "stack single daily slack syslog errorlog stderr papertrail null emergency")
                 }
-                for (each in word) if (each != carried && index($0, each)) other[each] = 1
-                if (carried != "") exempting[carried] = 1
-              }
-              END { for (each in exempting) if (!(each in other)) print each }
-            ' "$ORBIT_FILE" "$work/rendered" >"$work/exempt" || : >"$work/exempt"
-          fi
-          if [ -s "$work/exempt" ]; then
-            kept=0; grep -a -v -x -F -f "$work/exempt" "$work/values" >"$work/kept" || kept=$?
-            # Every kept line is a line of the list and no exempt word; the list lost exactly the exempt words it held.
-            if [ "$kept" -le 1 ] && awk '
-              FILENAME == ARGV[1] { base[$0] = 1; lines++; next }
-              FILENAME == ARGV[2] { word[$0] = 1; next }
-              { if (!($0 in base) || ($0 in word)) wrong = 1; kept++ }
-              END { for (each in word) if (each in base) gone++; exit (wrong || lines - kept != gone) }
-            ' "$work/values" "$work/exempt" "$work/kept"; then
-              mv "$work/kept" "$work/values"
-            fi
-          fi
+                {
+                  line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line); sub(/[ \t]+$/, "", line); carried = ""
+                  if (match(line, /^(#[ \t]*)?(export[ \t]+)?[A-Z_]+[ \t]*=[ \t]*/)) {
+                    name = substr(line, 1, RLENGTH); text = substr(line, RLENGTH + 1)
+                    sub(/^#[ \t]*/, "", name); sub(/^export[ \t]+/, "", name); sub(/[ \t]*=[ \t]*$/, "", name)
+                    if (text ~ /^"[^"]*"$/ || text ~ ("^" quote "[^" quote "]*" quote "$")) text = substr(text, 2, length(text) - 2)
+                    if ((name, text) in public) carried = text
+                  }
+                  for (each in word) if (each != carried && index($0, each)) other[each] = 1
+                  if (carried != "") exempting[carried] = 1
+                }
+                END { for (each in exempting) if (!(each in other)) print each }
+              ' "$ORBIT_FILE" "$work/rendered" >"$work/exempt" &&
+            [ -s "$work/exempt" ] &&
+            awk 'FILENAME == ARGV[1] { drop[$0] = 1; next } !($0 in drop)' "$work/exempt" "$work/values" >"$work/kept" &&
+            { grep -a -v -x -F -f "$work/exempt" "$work/values" >"$work/grepped" || [ $? -eq 1 ]; } &&
+            cmp -s "$work/kept" "$work/grepped" &&
+            mv "$work/kept" "$work/values"
+          }
+          public_words || :
           : >"$work/checked"
           if [ -s "$work/values" ]; then
             timeout 60 git -C "$ORBIT_REPOSITORY" grep -a -h -o -F -f "$work/values" "$ORBIT_START" -- >"$work/public" || [ $? -eq 1 ]
