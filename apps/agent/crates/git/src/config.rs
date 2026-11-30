@@ -22,6 +22,10 @@ const KEYS: [&str; 3] = [SAFE_DIRECTORY, "user.name", "user.email"];
 /// `git config`'s exit when the value to unset is not in the file it writes.
 const NOTHING_TO_UNSET: i32 = 5;
 
+/// The `reason` of a `keep_existing` no-op: a global file has an `includeIf` section, whose condition a work tree may
+/// meet, so the identity cannot be proved missing from `/`.
+pub(crate) const CONDITIONAL_INCLUDE: &str = "include_if";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigInput {
@@ -62,6 +66,9 @@ pub struct Configured {
     pub values: Vec<String>,
     /// The `git config` writes this run made: 0 on a repeat.
     pub changes: u32,
+    /// Why a `keep_existing` write was not made, when it was not: only [`CONDITIONAL_INCLUDE`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 /// Puts one key of the `at` user's global Git configuration inside an instance into its desired state through Git's own
@@ -74,7 +81,9 @@ pub struct Configured {
 /// `--add`, and `absent` removes only the exact value with `--unset-all --fixed-value`: no other entry, an empty one
 /// that cancels an inherited `*` included, is ever removed. An identity key's `present` sets its one value with
 /// `--replace-all` unless Git's effective value is it already, or, with `keep_existing`, any value; `absent` removes
-/// only the exact value. Each run reads the key as Git does, both global files and their includes, writes only what is
+/// only the exact value. With `keep_existing`, a missing identity is written only when no global file, include
+/// included, has an `includeIf` section: such a section may set it in a work tree, so the run writes nothing and
+/// answers the reason. Each run reads the key as Git does, both global files and their includes, writes only what is
 /// missing, and reads it back, so a repeat answers 0.
 ///
 /// # Errors
@@ -108,12 +117,16 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
     unlinked(&guest, &home)?;
     let system = &guest.with_home(&home);
     let mut changes = 0;
+    let mut reason = None;
     if identity {
         let value = &input.values[0];
         let before = effective(system, key)?;
         match input.state {
             State::Present if before.as_ref() == Some(value) => {}
             State::Present if input.keep_existing && before.is_some() => {}
+            State::Present if input.keep_existing && conditional(system)? => {
+                reason = Some(CONDITIONAL_INCLUDE);
+            }
             State::Present => {
                 write(system, &["--replace-all", "--", key, value])?;
                 changes += 1;
@@ -133,6 +146,7 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
         return Ok(Configured {
             values: effective(system, key)?.into_iter().collect(),
             changes,
+            reason,
         });
     }
     let mut held = all(system, key)?;
@@ -162,6 +176,7 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
     Ok(Configured {
         values: after,
         changes,
+        reason,
     })
 }
 
@@ -261,31 +276,35 @@ fn effective(system: &NodeSystem, key: &str) -> Result<Option<String>, Failure> 
 }
 
 /// Every value of the key in the user's global configuration as Git reads it, in order: both global files and their
-/// includes, as `git config --global` reads only the one file it writes. One scoped read of every file Git reads, with
-/// the system file off and no repository at `/`, keeps the values whose scope is `global`; an empty value stays a value.
+/// includes, as `git config --global` reads only the one file it writes. An empty value stays a value.
 fn all(system: &NodeSystem, key: &str) -> Result<Vec<String>, Failure> {
-    let ran = system.git(
-        LOCAL_SECONDS,
-        Path::new("/"),
-        &[
-            "config",
-            "--includes",
-            "--show-scope",
-            "--null",
-            "--get-all",
-            "--",
-            key,
-        ],
-    )?;
+    global(system, &["--get-all", "--", key])?
+        .into_iter()
+        .map(|value| {
+            String::from_utf8(value).map_err(|_| Failure::new(CODE, "a value is not UTF-8"))
+        })
+        .collect()
+}
+
+/// Whether any global file, or a file it includes, has an `includeIf` section: Git reads each one's condition (`gitdir`,
+/// `gitdir/i`, `onbranch`, `hasconfig:remote.*.url`) against the repository it runs in, which `/` is not.
+fn conditional(system: &NodeSystem) -> Result<bool, Failure> {
+    Ok(!global(system, &["--get-regexp", "--", r"^includeif\."])?.is_empty())
+}
+
+/// The answers of one scoped read of every file Git reads, with the system file off and no repository at `/`, that come
+/// from the `global` scope, in order; none when Git finds nothing. With `--null`, each answer is the scope and the
+/// value, or the name, a newline and the value, each ended by NUL.
+fn global(system: &NodeSystem, operands: &[&str]) -> Result<Vec<Vec<u8>>, Failure> {
+    let mut argv = vec!["config", "--includes", "--show-scope", "--null"];
+    argv.extend_from_slice(operands);
+    let ran = system.git(LOCAL_SECONDS, Path::new("/"), &argv)?;
     match ran.code {
         Some(0) => {
             let mut fields = Vec::new();
             let mut rest = ran.stdout.as_slice();
             while let Some(end) = rest.iter().position(|byte| *byte == 0) {
-                fields.push(
-                    String::from_utf8(rest[..end].to_vec())
-                        .map_err(|_| Failure::new(CODE, "a value is not UTF-8"))?,
-                );
+                fields.push(rest[..end].to_vec());
                 rest = &rest[end + 1..];
             }
             if !rest.is_empty() || fields.len() % 2 != 0 {
@@ -298,7 +317,7 @@ fn all(system: &NodeSystem, key: &str) -> Result<Vec<String>, Failure> {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .filter(|[scope, _]| scope == "global")
+                .filter(|[scope, _]| scope == b"global")
                 .map(|[_, value]| value.clone())
                 .collect())
         }

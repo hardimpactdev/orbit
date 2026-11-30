@@ -707,6 +707,86 @@ fn config_ensure_keep_existing_writes_a_missing_identity_once() {
 }
 
 #[test]
+fn config_ensure_keep_existing_writes_nothing_when_a_global_include_if_may_set_the_identity() {
+    let s = scratch();
+    let order =
+        json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true});
+    let included = "[user]\n\tname = Someone\n\temail = someone@example.test\n";
+    // Each condition Git reads against the repository it runs in, which `/` is not: the identity reads as missing
+    // there, yet the work tree may have it.
+    for (index, condition) in [
+        "gitdir:/srv/workspace/",
+        "gitdir/i:/SRV/WORKSPACE/",
+        "onbranch:main",
+        "hasconfig:remote.*.url:https://example.test/**",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (home, file) = global(&s, &format!("home{index}"));
+        let identity = home.join("identity");
+        std::fs::write(&identity, included).expect("identity");
+        let held = format!(
+            "[includeIf \"{condition}\"]\n\tpath = {}\n",
+            identity.display()
+        );
+        std::fs::write(&file, &held).expect("file");
+        assert_eq!(git_reads(&home, "--get", "user.name"), "", "{condition}");
+        let guest = guest_at(&home);
+        let done = ensure(&guest, &order).expect("kept");
+        assert_eq!(
+            (done.values, done.changes, done.reason),
+            (
+                Vec::<String>::new(),
+                0,
+                Some(crate::config::CONDITIONAL_INCLUDE)
+            ),
+            "{condition}"
+        );
+        assert!(writes(&guest).is_empty(), "{condition}");
+        assert_eq!(std::fs::read_to_string(&file).expect("file"), held);
+        assert_eq!(
+            serde_json::to_value(ensure(&guest_at(&home), &order).expect("repeat")).expect("json"),
+            json!({"values": [], "changes": 0, "reason": "include_if"}),
+            "{condition}"
+        );
+    }
+    // A section in the XDG file, or in a file a plain include names, is a global one too.
+    let (home, file) = global(&s, "xdg");
+    std::fs::create_dir_all(home.join(".config/git")).expect("xdg");
+    std::fs::write(
+        home.join(".config/git/config"),
+        "[includeIf \"gitdir:/srv/workspace/\"]\n\tpath = identity\n",
+    )
+    .expect("xdg");
+    let guest = guest_at(&home);
+    assert_eq!(
+        ensure(&guest, &order).expect("kept").reason,
+        Some(crate::config::CONDITIONAL_INCLUDE)
+    );
+    assert_eq!(writes(&guest), Vec::<String>::new());
+    assert!(!file.exists());
+    let (home, file) = global(&s, "nested");
+    let plain = home.join("plain");
+    std::fs::write(&plain, "[includeIf \"onbranch:main\"]\n\tpath = identity\n").expect("plain");
+    std::fs::write(&file, format!("[include]\n\tpath = {}\n", plain.display())).expect("file");
+    let guest = guest_at(&home);
+    assert_eq!(
+        ensure(&guest, &order).expect("kept").reason,
+        Some(crate::config::CONDITIONAL_INCLUDE)
+    );
+    assert_eq!(writes(&guest), Vec::<String>::new());
+    // Without `keep_existing`, the given value is set as before.
+    let guest = guest_at(&home);
+    let set = json!({"key": "user.name", "values": ["Agent"], "state": "present"});
+    let done = ensure(&guest, &set).expect("set");
+    assert_eq!(
+        (done.values, done.changes, done.reason),
+        (vec!["Agent".to_owned()], 1, None)
+    );
+}
+
+#[test]
 fn config_ensure_refuses_bad_input_before_anything_runs() {
     let s = scratch();
     let (home, file) = global(&s, "home");
