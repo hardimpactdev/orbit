@@ -6,6 +6,7 @@ namespace App\Domain\Instances\Deployment;
 
 use App\Domain\Instances\ContainerProcesses;
 use App\Domain\Instances\InstanceRuntimePowerState;
+use App\Domain\Instances\InstanceSeedFact;
 use App\Domain\Instances\NestedFleetClubKey;
 use App\Domain\Instances\Power\ExecutorPowerIntent;
 use App\Domain\Instances\VpEnvironment\InstanceVpEnvironmentMaterial;
@@ -182,7 +183,8 @@ final readonly class InstanceDeployProjection implements DirectOperationProjecti
                 // past the commit took no snapshot and installed no Process, so the seed and the Processes stay as they are.
                 $runtime = $instance->runtime()->firstOrFail();
                 $runtime->update([...($payload['started'] ?? false) === true ? ['power_state' => InstanceRuntimePowerState::Running] : [],
-                    ...$status === 'succeeded' && ! $alreadyNewer ? ['seed_commit' => $facts['commit'], 'seed_taken_at' => now()] : []]);
+                    ...$status === 'succeeded' && ! $alreadyNewer ? ['seed_commit' => $facts['commit'], 'seed_taken_at' => now(),
+                        'seed_composable' => InstanceSeedFact::composable($payload)] : []]);
                 if (! $alreadyNewer) {
                     app(ContainerProcesses::class)->complete($instance, ValidatedData::object($admitted['container'])['processes'] ?? [],
                         $status === 'succeeded', ValidatedData::nullableString($data['error_code'] ?? null),

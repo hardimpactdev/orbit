@@ -41,6 +41,7 @@ use SensitiveParameter;
  * @property string|null $task_reviewer_model
  * @property string|null $task_reviewer_effort
  * @property bool $nested_fleet
+ * @property list<string> $engine_composed The kinds whose composed plan the Project runs (EngineKinds::composes).
  * @property bool $default_auto_deploy
  * @property ContainerServer $container_server
  * @property bool $task_workspace_routed
@@ -70,11 +71,12 @@ final class Project extends Model
         'source_access' => 'github_app',
         'review_and_merge' => false,
         'maintenance' => false,
+        'engine_composed' => '[]',
     ];
 
     /** @var list<string> */
     #[\Override]
-    protected $fillable = ['name', 'code', 'slug', 'type', 'repository_url', 'source_access', 'default_branch', 'root', 'task_check', 'task_implementer_provider', 'task_implementer_model', 'task_implementer_effort', 'task_reviewer_provider', 'task_reviewer_model', 'task_reviewer_effort', 'task_workspace_routed', 'nested_fleet', 'default_auto_deploy', 'container_server', 'review_and_merge', 'task_pr_mode', 'merge_check', 'maintenance', 'php_version', 'is_laravel', 'source_profile_error', 'source_facts_captured_at', 'node_id'];
+    protected $fillable = ['name', 'code', 'slug', 'type', 'repository_url', 'source_access', 'default_branch', 'root', 'task_check', 'task_implementer_provider', 'task_implementer_model', 'task_implementer_effort', 'task_reviewer_provider', 'task_reviewer_model', 'task_reviewer_effort', 'task_workspace_routed', 'nested_fleet', 'engine_composed', 'default_auto_deploy', 'container_server', 'review_and_merge', 'task_pr_mode', 'merge_check', 'maintenance', 'php_version', 'is_laravel', 'source_profile_error', 'source_facts_captured_at', 'node_id'];
 
     /** @var list<string> */
     #[\Override]
@@ -210,6 +212,7 @@ final class Project extends Model
             'source_access' => ProjectSourceAccess::class,
             'task_workspace_routed' => 'boolean',
             'nested_fleet' => 'boolean',
+            'engine_composed' => 'array',
             'default_auto_deploy' => 'boolean',
             'container_server' => ContainerServer::class,
             'review_and_merge' => 'boolean',

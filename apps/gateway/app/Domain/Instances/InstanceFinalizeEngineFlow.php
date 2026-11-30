@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Domain\Instances;
 
 use App\Domain\Engine\EngineDefinition;
+use App\Domain\Engine\EngineKinds;
+use App\Domain\Engine\EnginePlans;
 use App\Domain\Engine\EngineRun;
 use App\Domain\Engine\StepSpec;
 use App\Models\Operation;
@@ -16,7 +18,7 @@ use LogicException;
  * selected branch into the Node's mirror; then `names` (`instance.names`) moves the copy's branch, writes its names and restarts T3
  * until it shows its new label.
  */
-final readonly class InstanceFinalizeEngineFlow implements EngineDefinition
+final readonly class InstanceFinalizeEngineFlow implements EngineDefinition, EnginePlans
 {
     /** The kinds this flow runs, each bound to it (`EngineKinds::Definitions` gathers them). */
     public const array Binding = [
@@ -26,6 +28,9 @@ final readonly class InstanceFinalizeEngineFlow implements EngineDefinition
     /** It runs only on the engine, as part of `instance.create`'s flow: it is on whenever that kind is (`EngineKinds::Follows`). */
     public const array Follows = ['instance.finalize' => 'instance.create'];
 
+    /** Its plan is chosen per Project (`EngineKinds::Composable`). */
+    public const array Composable = ['instance.finalize'];
+
     /** The success status of each fenced action this flow sends (`Engine::fencedSuccess`). */
     public const array FencedSuccess = [
         'instance.fetch_branch' => 'output',
@@ -33,7 +38,33 @@ final readonly class InstanceFinalizeEngineFlow implements EngineDefinition
 
     public function __construct(private InstanceFinalize $finalize) {}
 
+    /** `composed` for a Project that runs the kind composed on a Node that reports the composed steps' primitives (`EngineKinds::plan`). */
+    public function plan(Operation $operation): string
+    {
+        return app(EngineKinds::class)->plan($operation, static fn (): bool => true, fn (): array => $this->composed($operation));
+    }
+
     public function steps(Operation $operation): array
+    {
+        return EngineKinds::planOf($operation) === EngineKinds::Composed ? $this->composed($operation) : $this->predating($operation);
+    }
+
+    /**
+     * The composed plan's steps. Until its composition lands (ADR 0271 row 2, G-finalize), they are main's.
+     *
+     * @return list<StepSpec>
+     */
+    private function composed(Operation $operation): array
+    {
+        return $this->predating($operation);
+    }
+
+    /**
+     * Main's steps, unchanged.
+     *
+     * @return list<StepSpec>
+     */
+    private function predating(Operation $operation): array
     {
         $node = ValidatedData::integer($operation->node_id);
         $id = (string) ValidatedData::integer($operation->target_id);
