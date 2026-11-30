@@ -648,6 +648,11 @@ fn repositories_whose_configuration_can_redirect_or_run_a_program_refuse() {
         ("protocol.ext.allow", "always"),
         ("filter.x.smudge", "touch /tmp/pwned"),
         ("core.gitProxy", "touch /tmp/pwned"),
+        // Longer names under the four overridden keys stay refused: only the exact keys are let through.
+        ("core.fsmonitorHookVersion", "2"),
+        ("core.hooksPathBackup", "/tmp/hooks"),
+        ("core.sshCommandBackup", "touch /tmp/pwned"),
+        ("core.askPassBackup", "touch /tmp/pwned"),
         ("diff.external", "touch /tmp/pwned"),
         ("credential.helper", "!touch /tmp/pwned"),
         ("include.path", "/tmp/other"),
@@ -679,8 +684,9 @@ fn repositories_whose_configuration_can_redirect_or_run_a_program_refuse() {
     }
 }
 
-/// The keys a repository may set because a fixed setting of the same key overrides them on every call.
-const OVERRIDDEN: [&str; 4] = [
+/// The keys a repository may set because a fixed setting of the same key overrides them on every call, as a repository
+/// spells them.
+const OVERRIDDEN_KEYS: [&str; 4] = [
     "core.hooksPath",
     "core.fsmonitor",
     "core.sshCommand",
@@ -701,62 +707,164 @@ fn marking(path: &Path, marker: &Path) {
     .expect("mode");
 }
 
+/// The four settings that override [`OVERRIDDEN`], spelled out here rather than read from [`FIXED`], so a call that lacks one
+/// fails the test whatever [`FIXED`] holds.
+const OVERRIDING: [&str; 4] = [
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.sshCommand=/bin/false",
+    "core.askPass=/bin/false",
+];
+
 #[test]
-fn every_call_overrides_each_key_the_configuration_read_lets_through() {
-    for key in OVERRIDDEN {
-        let lower = key.to_ascii_lowercase();
-        let fixed: Vec<&str> = FIXED
-            .iter()
-            .filter(|setting| {
-                setting
-                    .split_once('=')
-                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key))
-            })
-            .copied()
-            .collect();
-        assert_eq!(fixed.len(), 1, "{key}: one fixed setting overrides it");
+fn the_keys_let_through_are_exactly_the_four_a_fixed_setting_overrides() {
+    for (key, setting) in OVERRIDDEN.iter().zip(OVERRIDING) {
+        assert!(FIXED.contains(&setting), "{setting} is a fixed setting");
         assert!(
-            !REFUSED
-                .iter()
-                .any(|(prefix, suffix)| lower.starts_with(prefix) && lower.ends_with(suffix))
-                && !REFUSED_EXACT.contains(&lower.as_str()),
-            "{key} is not refused"
+            setting
+                .split_once('=')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case(key)),
+            "{setting} overrides {key}"
         );
     }
-    // Every Git call of every action, with `at` and on the Node, carries the four settings before its operands, whatever
-    // case the repository spells the key in.
-    let listing = "local\0core.HooksPath\n.vite-hooks/_\0local\0core.fsmonitor\n/tmp/m\0local\0core.SSHCommand\n/tmp/m\0local\0core.askpass\n/tmp/m\0";
-    let system = recording(&[
-        ("incus query", Some(0), RUNNING, ""),
-        ("-printf %y%Y", Some(0), "dd", ""),
-        ("config --list --null --show-scope --includes", Some(0), listing, ""),
-    ]);
-    let _ = worktree_read(&system, &json!({"worktree": "/srv/workspace", "at": at()}));
-    let _ = checkout(&system, &json!({"worktree": "/srv/workspace", "branch": "main", "at": at()}));
-    let _ = ref_ensure(&system, &json!({"repository": "/srv/workspace", "ref": "refs/heads/x", "state": "absent", "expect": null, "at": at()}));
-    let _ = fetch(&system, &json!({"repository": "/srv/workspace", "ref": "refs/heads/main", "into": "refs/heads/x",
-        "source": {"url": {"url": "https://example.com/r.git"}}, "at": at()}));
-    let _ = history_read(&system, &json!({"repository": "/srv/workspace", "budget_ms": 5000, "queries": [{"holds": []}], "at": at()}));
-    let gits: Vec<Vec<String>> = calls(&system)
+}
+
+/// A system that runs every call for real: on the Node, or with `at` as a guest user who does not own the repository. Only
+/// the calls `remote` names are answered from it: a URL's remote, which no test reaches.
+fn real_system(place: Place, remote: &[(&str, Option<i32>, &str, &str)]) -> NodeSystem {
+    let mut system = NodeSystem::new("/nonexistent");
+    system.script = Some(Script {
+        rules: std::iter::once(("incus query", Some(0), RUNNING, ""))
+            .chain(remote.iter().copied())
+            .map(|(needle, code, stdout, stderr)| {
+                (needle.to_owned(), code, stdout.to_owned(), stderr.to_owned())
+            })
+            .collect(),
+        real: Some(if place == Place::Instance {
+            vec![FOREIGN.to_owned()]
+        } else {
+            Vec::new()
+        }),
+        ..Script::default()
+    });
+    system
+}
+
+/// Every Git invocation `system` recorded carries each of the four overriding settings, and one of them runs `verb`, the
+/// action's own call.
+fn assert_overriding_on_every_call(name: &str, system: &NodeSystem, verb: &[&str]) {
+    let gits: Vec<Vec<String>> = calls(system)
         .into_iter()
         .filter(|argv| argv.iter().any(|part| part == "/usr/bin/git"))
         .collect();
-    // The configuration is read, and no action stops there.
-    assert!(gits.len() > 5, "{gits:?}");
+    assert!(
+        gits.iter().any(|argv| argv.windows(verb.len()).any(|window| window == verb)),
+        "{name} ran {verb:?}: {gits:?}"
+    );
     for argv in &gits {
         let settings = settings_of(argv);
-        for overriding in [
-            "core.hooksPath=/dev/null",
-            "core.fsmonitor=false",
-            "core.sshCommand=/bin/false",
-            "core.askPass=/bin/false",
-        ] {
+        for overriding in OVERRIDING {
             assert!(
-                settings.contains(&overriding.to_owned()),
-                "{overriding}: {argv:?}"
+                settings.iter().any(|setting| setting == overriding),
+                "{name}: a Git call without {overriding}: {argv:?}"
             );
         }
     }
+}
+
+#[test]
+fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding_settings() {
+    let s = scratch();
+    let (tree, first, second) = work(&s);
+    git(&tree, &["branch", "other", &first]);
+    git(&tree, &["update-ref", "refs/remotes/origin/main", &second]);
+    // The repository sets all four keys, so a call that lacked an override would run what they name.
+    let marker = s.at("marker");
+    let program = s.at("program");
+    marking(&program, &marker);
+    let hooks = tree.join(".vite-hooks/_");
+    std::fs::create_dir_all(&hooks).expect("hooks");
+    std::fs::write(tree.join(".git/info/exclude"), ".vite-hooks/\n").expect("exclude");
+    for hook in ["post-checkout", "reference-transaction", "post-index-change", "pre-auto-gc"] {
+        marking(&hooks.join(hook), &marker);
+    }
+    git(&tree, &["config", "core.hooksPath", ".vite-hooks/_"]);
+    for key in ["core.fsmonitor", "core.sshCommand", "core.askPass"] {
+        git(&tree, &["config", key, program.to_str().expect("UTF-8 path")]);
+    }
+    let path = tree.to_str().expect("UTF-8 path").to_owned();
+    let bundle = s.at("main.bundle");
+    git(
+        &tree,
+        &["bundle", "create", "--quiet", bundle.to_str().expect("path"), "main"],
+    );
+    // The URL's remote names `main` at the commit `refs/remotes/origin/main` already holds, and its fetch succeeds.
+    let listed = format!("{second}\trefs/heads/main\n");
+    let remote = [
+        ("ls-remote", Some(0), listed.as_str(), ""),
+        ("fetch --quiet", Some(0), "", ""),
+    ];
+    let tree_json = |read: read::Worktree| serde_json::to_value(read).expect("json");
+
+    for placement in [Place::Node, Place::Instance] {
+        let guest = placement == Place::Instance;
+        let place = if guest { "with at" } else { "on the Node" };
+        let with_at = |mut input: serde_json::Value| {
+            if guest {
+                input["at"] = at();
+            }
+            input
+        };
+        let system = real_system(placement, &[]);
+        let read = worktree_read(&system, &with_at(json!({"worktree": path, "budget_ms": 5000}))).expect("worktree.read");
+        assert_eq!(tree_json(read)["state"], "present", "{place}");
+        assert_overriding_on_every_call(&format!("worktree.read {place}"), &system, &["status"]);
+
+        let system = real_system(placement, &[]);
+        let history = history_read(&system, &with_at(json!({"repository": path, "budget_ms": 5000,
+            "queries": [{"ref": "refs/heads/main"}, {"count": {"from": first, "to": "refs/heads/main"}}]})))
+        .expect("history.read");
+        assert_eq!(serde_json::to_value(history).expect("json")["answers"], json!([second, 1]), "{place}");
+        assert_overriding_on_every_call(&format!("history.read {place}"), &system, &["rev-list"]);
+
+        let system = real_system(placement, &[]);
+        let branch = if guest { "main" } else { "other" };
+        let switched = checkout(&system, &with_at(json!({"worktree": path, "branch": branch}))).expect("checkout");
+        assert_eq!((switched.branch.as_str(), switched.changes), (branch, 1), "{place}");
+        assert_overriding_on_every_call(&format!("checkout {place}"), &system, &["switch"]);
+
+        let system = real_system(placement, &[]);
+        let made = format!("refs/made-{guest}");
+        let moved = ref_ensure(&system, &with_at(json!({"repository": path, "ref": made, "state": "present", "commit": first, "expect": null})))
+            .expect("ref.ensure");
+        assert_eq!(moved.changes, 1, "{place}");
+        assert_overriding_on_every_call(&format!("ref.ensure {place}"), &system, &["update-ref"]);
+
+        let system = real_system(placement, &[]);
+        let into = format!("refs/heads/bundled-{guest}");
+        let fetched = fetch(&system, &with_at(json!({"repository": path, "ref": "refs/heads/main", "into": into,
+            "source": {"bundle": {"path": bundle}}})))
+        .expect("bundle fetch");
+        assert_eq!((fetched.commit.as_deref(), fetched.changes), (Some(second.as_str()), 1), "{place}");
+        assert_overriding_on_every_call(&format!("bundle fetch {place}"), &system, &["fetch", "--quiet"]);
+
+        let system = real_system(placement, &remote);
+        let fetched = fetch(&system, &with_at(json!({"repository": path, "ref": "refs/heads/main", "into": "refs/remotes/origin/main",
+            "source": {"url": {"url": "https://example.invalid/r.git"}}})))
+        .expect("URL fetch");
+        assert_eq!((fetched.commit.as_deref(), fetched.changes), (Some(second.as_str()), 0), "{place}");
+        assert_overriding_on_every_call(&format!("URL fetch {place}"), &system, &["fetch", "--quiet"]);
+        assert_overriding_on_every_call(&format!("URL fetch {place}"), &system, &["ls-remote"]);
+    }
+    // `git.bundle.ensure` takes no `at`: it writes a bundle on the Node only.
+    let system = real_system(Place::Node, &[]);
+    let written = s.at("written.bundle");
+    bundle_ensure(&system, &json!({"repository": path, "ref": "refs/heads/main", "path": written, "mode": "0644"}))
+        .expect("bundle.ensure");
+    assert!(written.is_file());
+    assert_overriding_on_every_call("bundle.ensure on the Node", &system, &["bundle", "create"]);
+
+    assert!(!marker.exists(), "nothing the repository names ran");
 }
 
 /// Every Git call of `system` takes exactly the fixed settings, then `extra`, before its operands.
@@ -774,7 +882,7 @@ fn assert_fixed_settings(system: &NodeSystem, extra: &[&str]) {
 
 #[test]
 fn a_repository_that_sets_an_overridden_key_reads_and_checks_out_and_nothing_it_names_runs() {
-    for key in OVERRIDDEN {
+    for key in OVERRIDDEN_KEYS {
         let s = scratch();
         let (tree, first, second) = work(&s);
         git(&tree, &["branch", "other", &first]);
@@ -881,7 +989,7 @@ fn a_repository_that_sets_an_overridden_key_reads_and_checks_out_and_nothing_it_
 }
 
 #[test]
-fn inside_an_instance_an_overridden_key_reads_on_and_a_refused_key_still_refuses() {
+fn an_overridden_key_reads_on_and_a_longer_name_or_another_refused_key_still_refuses() {
     let s = scratch();
     let (tree, _, second) = work(&s);
     let path = tree.to_str().expect("UTF-8 path").to_owned();
@@ -892,13 +1000,21 @@ fn inside_an_instance_an_overridden_key_reads_on_and_a_refused_key_still_refuses
         ("include.path", "/dev/null"),
         ("includeIf.gitdir:/.path", "/dev/null"),
         ("url.https://elsewhere/.insteadOf", "https://example.com/"),
+        ("core.fsmonitorHookVersion", "2"),
+        ("core.hooksPathBackup", "/tmp/hooks"),
+        ("core.sshCommandBackup", "/tmp/pwned"),
+        ("core.askPassBackup", "/tmp/pwned"),
     ] {
         git(&tree, &["config", key, value]);
+        let mut on_node = history.clone();
+        on_node.as_object_mut().expect("object").remove("at");
         for (name, refused) in [
             ("worktree.read", worktree_read(&foreign_guest(), &json!({"worktree": path, "budget_ms": 5000, "at": at()})).map(drop)),
             ("history.read", history_read(&foreign_guest(), &history).map(drop)),
             ("checkout", checkout(&foreign_guest(), &json!({"worktree": path, "branch": "main", "at": at()})).map(drop)),
             ("worktree.read on the Node", worktree_read(&s.system, &json!({"worktree": path, "budget_ms": 5000})).map(drop)),
+            ("history.read on the Node", history_read(&s.system, &on_node).map(drop)),
+            ("checkout on the Node", checkout(&s.system, &json!({"worktree": path, "branch": "main"})).map(drop)),
         ] {
             assert_eq!(code(refused), "git.repository_refused", "{name} with {key}");
         }
@@ -3149,6 +3265,10 @@ fn inside_an_instance_a_folder_is_compared_as_exact_bytes() {
 type Action = dyn Fn(&NodeSystem) -> Result<(), Failure>;
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every refused key against every action that takes at"
+)]
 fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
     let keys = [
         "url.ext::sh -c touch% /tmp/pwned.insteadof",
@@ -3166,6 +3286,10 @@ fn inside_an_instance_every_refused_key_refuses_before_any_other_git_call() {
         "remote.origin.receivepack",
         "remote.origin.proxy",
         "uploadpack.packobjectshook",
+        "core.fsmonitorhookversion",
+        "core.hookspathbackup",
+        "core.sshcommandbackup",
+        "core.askpassbackup",
         "core.gitproxy",
         "core.worktree",
         "include.path",
