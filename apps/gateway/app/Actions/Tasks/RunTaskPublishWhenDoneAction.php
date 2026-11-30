@@ -86,8 +86,8 @@ final readonly class RunTaskPublishWhenDoneAction
         if (TaskGroupDone::prText($group, $check) === null) {
             return self::result($group, $check->id, 'waiting', TaskDonePublication::TextMissingCode);
         }
-        if (($group->publish_refusal['check_id'] ?? null) === $check->id) {
-            return self::result($group, $check->id, 'skipped', $group->publish_refusal['code'] ?? null);
+        if (($refusal = TaskDonePublication::refusal($group, $check)) !== null) {
+            return self::result($group, $check->id, 'skipped', $refusal);
         }
         // A publish of this check that failed or was cancelled, whoever started it, is not started again by the tick; one that timed out
         // on a lock is, with attempts left, under the key of the attempt. An open retry replays under its key; admission refuses any other

@@ -641,3 +641,24 @@ it('shows a lock timeout of a group that the tick does not publish as refused at
         ->and(whenDoneTick()[0])->toMatchArray(['result' => 'waiting'])
         ->and(whenDonePublishes($world->group))->toBe(1);
 });
+
+it('counts a stored refusal of the removed copy-publish hold as none: the tick publishes that check and the group shows no refusal; any other refusal stays', function (): void {
+    $held = TaskDoneFixture::make();
+    $stopped = TaskDoneFixture::make();
+    foreach ([[$held, 'tasks.copy_publish_held'], [$stopped, 'tasks.instance_not_running']] as [$world, $code]) {
+        $world->group->update(['pr_mode' => TaskPrMode::PrWhenDone, 'publish_refusal' => ['code' => $code, 'check_id' => $world->check->id, 'at' => now()->toIso8601String()]]);
+    }
+    expect(TaskPublicationData::fromModel($held->group->refresh())?->state)->toBe('publishing')
+        ->and(TaskPublicationData::fromModel($held->group)?->errorCode)->toBeNull();
+
+    expect(Artisan::call('task:pr-when-done'))->toBe(0);
+    $results = collect(json_decode(Artisan::output(), true)['groups'])->keyBy('group');
+
+    expect($results[$held->group->id])->toMatchArray(['result' => 'admitted', 'check' => $held->check->id])
+        ->and(whenDonePublishes($held->group))->toBe(1)
+        ->and($held->group->refresh()->publish_refusal)->toBeNull()
+        ->and($results[$stopped->group->id])->toMatchArray(['result' => 'skipped', 'code' => 'tasks.instance_not_running'])
+        ->and(whenDonePublishes($stopped->group))->toBe(0)
+        ->and(TaskPublicationData::fromModel($stopped->group->refresh())?->state)->toBe('refused')
+        ->and(TaskPublicationData::fromModel($stopped->group)?->errorCode)->toBe('tasks.instance_not_running');
+});

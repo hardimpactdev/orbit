@@ -31,7 +31,7 @@ sequenceDiagram
   %%> What it does:
   %%> - starts the `tasks.publish` admission of `task:publish` with the done check, the reviewer's title and body that its newest turn recorded on the done check (with `Closes #N` for a group that names issue N), and a ready pull request
   %%> Requirements:
-  %%> - every guard of a manual publish: the group lock, the copy publish allow list, the eligible candidate, the running container
+  %%> - every guard of a manual publish: the group lock, the eligible candidate, the running container
   %%> - the key `pr-when-done:GROUP:CHECK` was not admitted before, and no publish of this check failed or was cancelled; a repeat tick starts nothing
   %%> - after a lock timeout, the key adds its attempt, `pr-when-done:GROUP:CHECK:2` or `:3`, while fewer than 3 publishes of this check timed out on a lock
   %%> - inside the admission's transaction, after the group's row lock, the group is still done with this check and still in `pr_when_done`, else `tasks.not_done`
@@ -72,8 +72,7 @@ sequenceDiagram
     SW--xGW: Run failed<br/>error_code, failed step
     %%> When:
     %%> - a step failed, such as `tasks.publish_secret_content` or `tasks.push_failed`; any failure but a lock timeout
-    %%> - an admission refusal, such as `tasks.commit_not_checked` or `tasks.pr_text_missing`, starts no run and ends here too
-    %%> - a stopped task copy refuses at admission with `tasks.instance_not_running` and is stored too
+    %%> - an admission refusal, such as `tasks.instance_not_running` or `tasks.commit_not_checked`, starts no run and ends here too
     %%> - only `operation.target_busy`, `tasks.copy_turn_unended` and `tasks.not_done` are no refusal: the next tick reads the group again and stores nothing
     %%> - a fault that is no refusal is stored as `tasks.publish_failed`; a refusal is never stored over a publish admitted in between
     Note over GW: Show the refusal<br/>state refused · error_code
@@ -82,5 +81,6 @@ sequenceDiagram
     %%> - the group keeps its status, and the task copy and its checked commit stay
     %%> Retry:
     %%> - the tick does not start the same done check again; a new handoff check or `task:publish GROUP` tries again
+    %%> - a refusal stored with `tasks.copy_publish_held`, the code of the removed copy-publish hold, counts as none: the tick publishes that check, and the publication shows no refusal
     %%> - a hand `task:publish GROUP` of the same check is admitted at any time no Operation of the group runs
   end
