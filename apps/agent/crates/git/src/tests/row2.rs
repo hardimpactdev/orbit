@@ -422,16 +422,13 @@ fn config_ensure_writes_one_key_reads_it_back_and_repeats_with_no_change() {
         (vec!["-Team".to_owned(), String::new()], 2)
     );
     assert_eq!(ensure(&guest, &file, &literal).expect("repeat").changes, 0);
-    // keep_existing keeps every value, an empty one included, and adds the requested one it lacks.
+    // keep_existing keeps any value, an empty one included; a missing key is written.
     let kept = ensure(&guest, &file, &json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true}),
     )
     .expect("kept");
     assert_eq!(
         (kept.values, kept.changes),
-        (
-            vec!["-Team".to_owned(), String::new(), "Agent".to_owned()],
-            1
-        )
+        (vec!["-Team".to_owned(), String::new()], 0)
     );
     let email =
         json!({"key": "user.email", "values": ["a@b"], "state": "present", "keep_existing": true});
@@ -505,20 +502,60 @@ fn config_ensure_converges_by_read_back_and_writes_through_gits_own_config_edits
 }
 
 #[test]
-fn config_ensure_keep_existing_adds_each_missing_value_and_keeps_every_held_one() {
+fn config_ensure_keep_existing_takes_exactly_one_value() {
     let s = scratch();
     let file = s.at("gitconfig");
-    let order = json!({"key": "safe.directory", "values": ["/a", "/b", "/c"], "state": "present",
-        "keep_existing": true});
-    // An order interrupted after Git wrote /a, on a key that already held /x: the replay adds only /b and /c, one change
-    // each, through Git's own --add, and keeps /x.
-    std::fs::write(&file, "[safe]\n\tdirectory = /x\n\tdirectory = /a\n").expect("file");
+    let held = "[user]\n\tname = Someone\n";
+    std::fs::write(&file, held).expect("file");
+    for values in [json!(["Agent", "Other"]), json!([])] {
+        let guest = foreign_guest();
+        let order = json!({"file": file, "key": "user.name", "values": values, "state": "present",
+            "keep_existing": true, "at": at()});
+        assert_eq!(
+            code(config_ensure(&guest, &order)),
+            "git.input_invalid",
+            "{order}"
+        );
+        assert!(calls(&guest).is_empty(), "nothing ran: {order}");
+        assert_eq!(std::fs::read_to_string(&file).expect("file"), held);
+    }
+}
+
+#[test]
+fn config_ensure_keep_existing_leaves_a_foreign_identity_alone() {
+    let s = scratch();
+    let file = s.at("gitconfig");
+    let held = "[user]\n\tname = Someone\n";
+    std::fs::write(&file, held).expect("file");
+    let order =
+        json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true});
     let guest = foreign_guest();
-    let done = ensure(&guest, &file, &order).expect("completed");
-    assert_eq!(
-        (done.values, done.changes),
-        (["/x", "/a", "/b", "/c"].map(str::to_owned).to_vec(), 2)
-    );
+    let kept = ensure(&guest, &file, &order).expect("kept");
+    assert_eq!((kept.values, kept.changes), (vec!["Someone".to_owned()], 0));
+    assert!(!operands(&guest)
+        .iter()
+        .any(|call| call.contains("--add") || call.contains("--unset-all")));
+    assert_eq!(std::fs::read_to_string(&file).expect("file"), held);
+    // Git's effective user.name, the last value it reads, is still the foreign one.
+    let effective = std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(&file)
+        .args(["--get", "user.name"])
+        .output()
+        .expect("git");
+    assert_eq!(String::from_utf8_lossy(&effective.stdout), "Someone\n");
+}
+
+#[test]
+fn config_ensure_keep_existing_writes_a_missing_key_once() {
+    let s = scratch();
+    let file = s.at("gitconfig");
+    std::fs::write(&file, "[user]\n\temail = a@b\n").expect("file");
+    let order =
+        json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true});
+    let guest = foreign_guest();
+    let done = ensure(&guest, &file, &order).expect("written");
+    assert_eq!((done.values, done.changes), (vec!["Agent".to_owned()], 1));
     let name = file.display();
     let writes: Vec<String> = operands(&guest)
         .into_iter()
@@ -526,30 +563,18 @@ fn config_ensure_keep_existing_adds_each_missing_value_and_keeps_every_held_one(
         .collect();
     assert_eq!(
         writes,
-        [
-            format!("config --file {name} --add -- safe.directory /b"),
-            format!("config --file {name} --add -- safe.directory /c"),
-        ]
+        [format!("config --file {name} --add -- user.name Agent")]
     );
-    // A repeat on the complete key writes nothing.
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("file"),
+        "[user]\n\temail = a@b\n\tname = Agent\n"
+    );
+    // A repeat changes nothing.
     let guest = foreign_guest();
     assert_eq!(ensure(&guest, &file, &order).expect("repeat").changes, 0);
     assert!(!operands(&guest)
         .iter()
         .any(|call| call.contains("--add") || call.contains("--unset-all")));
-    // A foreign value, in any place, survives; the requested values are added after it.
-    std::fs::write(&file, "[user]\n\tname = Someone\n").expect("file");
-    let name_order =
-        json!({"key": "user.name", "values": ["Agent"], "state": "present", "keep_existing": true});
-    let done = ensure(&foreign_guest(), &file, &name_order).expect("added");
-    assert_eq!(
-        (done.values, done.changes),
-        (vec!["Someone".to_owned(), "Agent".to_owned()], 1)
-    );
-    assert_eq!(
-        std::fs::read_to_string(&file).expect("file"),
-        "[user]\n\tname = Someone\n\tname = Agent\n"
-    );
 }
 
 #[test]
