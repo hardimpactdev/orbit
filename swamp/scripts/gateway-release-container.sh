@@ -671,7 +671,7 @@ finish_forward() {
   sync -f "$journal"
   clear_switch
   [[ $service_failed == false ]] || fail 'Gateway selected; a background service needs a corrective deployment'
-  [[ $verified == true ]] || fail 'Gateway selected but its public check failed. Roll back to old if one is kept (a first engine takeover keeps none), or fix the cause and release a corrective descendant commit or run --recover; it keeps the earlier releases until then'
+  [[ $verified == true ]] || fail 'Gateway selected but its public check failed; it keeps the earlier releases until then. With a retained old release: roll back to old, or restore HTTP and run --recover (a corrective build stops at the same failing public check). After a first engine takeover, which keeps no release: build a corrective descendant commit, which may build while HTTP still fails, or restore HTTP and run --recover'
 }
 
 case "$action" in
