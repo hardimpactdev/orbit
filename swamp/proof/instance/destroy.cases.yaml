@@ -32,6 +32,26 @@ cases:
     expect:
       - clone_compare: {engine: signed, swamp: fallback}
       - clone_cleanup: {}
+  - id: unaddressable-rule-refused-before-stop
+    batch: fresh-fleet
+    covers: ["path:admitted", "path:removal-failed", "path:succeeded"]
+    summary: >-
+      Destroy a running clone that holds an extra owned deny rule, `ufw route deny from 192.0.2.0/24 to any comment
+      'orbit:instance-<id>-x'`, which `ufw.rule.list` answers as unaddressable (Instance 2243's legacy task-VM rule, Op 38634, which
+      refused at `ruleplan` after its container was gone). The engine refuses at `ruleplan` before `stop`: only the read and the lists
+      reach the Node, nothing is journaled, and the container stays present and running with its volume, ACL, rules and files; the live
+      sibling is unaffected. With the rule gone, the same destroy removes the clone.
+    exclusive: true
+    fails_on_base: true
+    timeout: 600
+    setup:
+      - clone_fixture: {repository: "https://github.com/laravel/prompts.git", branch: main}
+    act:
+      - clone_create: {name: sibling, via: engine}
+      - clone_create: {name: ruled, via: engine}
+      - clone_destroy: {name: ruled, via: engine, sibling: sibling, fault: unaddressable-rule}
+    expect:
+      - clone_cleanup: {}
   - id: route-owning-clone
     batch: fresh-fleet
     covers: ["path:admitted", "path:route-withdrawal", "path:succeeded"]

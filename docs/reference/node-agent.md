@@ -19,7 +19,7 @@ The agent binary also serves signed executor orders in a separate service mode. 
 `orbit-agent` is a Rust binary installed on managed Linux Nodes. It operates in four modes:
 
 - **Observer (`orbit-agent`):** A long-running systemd service that reports presence, Process states, facts, task workspaces, and live logs, and forwards `executor-order` events.
-- **Executor (`orbit-agent execute serve` / `relay`):** Runs signed orders on the local socket and the [Gateway engine](/reference/gateway-engine) machine bus. It is pinned at `cli-v0.11089.0` / agent `0.54.0`.
+- **Executor (`orbit-agent execute serve` / `relay`):** Runs signed orders on the local socket and the [Gateway engine](/reference/gateway-engine) machine bus. It is pinned at `cli-v0.11111.0` / agent `0.55.0`.
 - **Command mode (`orbit-agent command <name>`):** Runs one typed Node action over pinned SSH (or locally on the Gateway Node) and exits.
 - **Service entry points (`orbit-agent service <name>`):** Fixed systemd helpers such as `schedules-run <uuid>` and `schedules-complete <uuid>` ([Schedules](/reference/schedules#node-timers)).
 
@@ -71,6 +71,8 @@ Agent `0.52.0` adds `content` to `file.read`: a byte range of the file (1 to 327
 Agent `0.53.0` gives `ufw.ensure_rule` a full tuple owned by its exact comment (feature `ufw.ensure_rule_tuple`) and a receipt fence (feature `ufw.ensure_rule_fenced`), and adds the read-only `ufw.rule.list`. Both are in the known firewall family, so family gates are unchanged.
 
 Agent `0.54.0` gives `git.history.read`'s `reachable` query `not_remotes` (feature `git.history.reachable_not_remotes`), `skip` paging with `next_skip` (feature `git.history.reachable_skip`), and `tips_refs` with blob lists for `tips` and `not` (feature `git.history.reachable_sets`). All are in the known git family, so family gates are unchanged.
+
+Agent `0.55.0` gives `incus.instance.read` a `ready` wait (feature `incus.instance.read_ready`) and `incus.instance.read` and `incus.instance.ensure` a `socket_root` (feature `incus.socket_root`); gives `http.probe` `at`, `request`, `prefix` and `body` (features `http.probe.at`, `http.probe.request`, `http.probe.prefix`, `http.probe.body`); gives `file.read` and `systemd.unit` reads and restarts an instance `at` (features `file.read_at`, `systemd.unit.read_at`, `systemd.unit.restart_at`) and restart `reset_failed` (feature `systemd.unit.restart_reset_failed`); and deletes `instance.destroy`, which the Gateway now composes from catalogue primitives. All are in the known incus, host and instance families, so family gates are unchanged.
 
 Agent `0.40.0` adds `incus.acl.ensure`, `incus.device.ensure` and `incus.volume.ensure` to the [incus family](/reference/executor#the-incus-family) on app-dev. They speak the Incus API over its socket.
 
@@ -255,7 +257,7 @@ The subscriber also acts as the [executor result listener](/reference/executor#t
 
 ## Delivery
 
-Gateway releases pin one verified delivery manifest in `apps/gateway/resources/agent/frozen-manifest.json` (currently `cli-v0.11089.0` / agent `0.54.0`, overrideable via `ORBIT_AGENT_DELIVERY`). Its format is:
+Gateway releases pin one verified delivery manifest in `apps/gateway/resources/agent/frozen-manifest.json` (currently `cli-v0.11111.0` / agent `0.55.0`, overrideable via `ORBIT_AGENT_DELIVERY`). Its format is:
 
 ```json
 {

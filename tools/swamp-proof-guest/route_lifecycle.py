@@ -29,6 +29,8 @@ from clone_lifecycle import (
 
 VPN_NODE = 1
 # Node actions that change nothing and keep no journal entry.
+# The container removal's steps that read before any write of a destroy (InstanceDestroyEngineFlow::removal).
+REMOVAL_FIRST = ('read', 'volumes', 'rules')
 READS = ('file.read', 'http.probe', 'account.read', 'incus.instance.read', 'incus.volume.list', 'ufw.rule.list')
 # Every action that predates the catalogue rule, as the repository lists it, and the ones deleted since: none may run in a removal.
 PREDATING = frozenset(line.strip() for line in (Path(__file__).resolve().parents[2] / 'docs/reference/executor-actions-predating.txt').read_text().splitlines()
@@ -808,7 +810,12 @@ print("\\n".join(sorted(names)))'''
                     and {'dnsread-0-records', 'dnsread-0-catalog', 'dns-0', f'caddyread-{self.node_id}', f'guard-{self.node_id}', f'withdraw-{self.node_id}',
                          f'poll-{self.node_id}', f'sibling-{self.node_id}', 'release', 'read', 'delete'} <= set(steps) and 'grace' not in steps,
                     f'Destroy {operation} did not run the Route withdrawal on host primitives before the signed removal')
-            require(steps['read']['first_sent_ms'] >= steps[f'withdraw-{self.node_id}']['done_ms'], f'Destroy {operation} removed the container before the withdrawal')
+            # The container's read and list checks come before any write of the destroy; its first change waits for the release.
+            stop = steps['stop']['first_sent_ms']
+            require(stop is not None and stop >= steps['release']['done_ms'], f'Destroy {operation} stopped the container before the withdrawal')
+            withdrawal = [step['first_sent_ms'] for step in steps.values() if step['target'] != 'gateway' and step['name'] not in REMOVAL_FIRST
+                          and step['first_sent_ms'] is not None and step['first_sent_ms'] < stop]
+            require(withdrawal and steps['ruleplan']['done_ms'] <= min(withdrawal), f'Destroy {operation} withdrew the Route before its list checks')
             result['journal'] = self.engine_receipts(summary, operation)
             # Every declared step, failure-only ones included, and both Nodes' journals for this Operation.
             found = forbidden_actions(summary['steps'], result['journal'])
@@ -844,7 +851,7 @@ print("\\n".join(sorted(names)))'''
             steps = {row['name']: row['status'] for row in self.steps(operation)}
             # DNS and Caddy are withdrawn; the leaf removal follows the poll, which the stopped engine never sent.
             require(state['caddy_lines'] == 0 and state['dns_record_lines'] == 0 and state['dns_answers'] == 0 and state['leaf_paths'] == 1
-                    and resources['incus'] == ['Running'] and steps.get('read') == 'pending' and steps.get(step) != 'done'
+                    and resources['incus'] == ['Running'] and steps.get('ruleplan') == 'done' and steps.get('stop') == 'pending' and steps.get(step) != 'done'
                     and self.runtime(instance) is not None,
                     f'Destroy {operation} did not stand between the withdrawal and the removal: {state} {resources["incus"]} {steps}')
             capture = {'state_with_clone_present': state, 'container': resources['incus'], 'steps': steps, 'dropped': dropped,

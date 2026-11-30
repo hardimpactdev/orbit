@@ -34,5 +34,15 @@ class DestroyCasesTest(unittest.TestCase):
         self.assertTrue(all(step.args['sibling'] == 'sibling' for step in spec.case_steps(case) if step.name == 'clone_destroy'))
 
 
+    def test_an_unaddressable_rule_refuses_before_the_stop_beside_a_sibling(self):
+        case = next(case for case in spec.load(PROOF / 'instance' / 'destroy.cases.yaml', PROOF / 'batches.yaml').cases
+                    if case.id == 'unaddressable-rule-refused-before-stop')
+        destroys = [(step.args['name'], step.args['via'], step.args.get('fault'), step.args['sibling'])
+                    for step in spec.case_steps(case) if step.name == 'clone_destroy']
+
+        self.assertEqual(destroys, [('ruled', 'engine', 'unaddressable-rule', 'sibling')])
+        self.assertEqual([step.args['name'] for step in spec.case_steps(case) if step.name == 'clone_create'], ['sibling', 'ruled'])
+
+
 if __name__ == '__main__':
     unittest.main()
