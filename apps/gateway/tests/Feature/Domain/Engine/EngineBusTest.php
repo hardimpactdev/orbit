@@ -20,6 +20,30 @@ final class IdleTestClient extends Client
 
     public bool $refuseDispatch = false;
 
+    /** @var array<string, callable> */
+    public array $handlers = [];
+
+    /** @var list<string> */
+    public array $log = [];
+
+    public function subscribe(string $name, ?callable $handler = null): self
+    {
+        $this->handlers[$name] = $handler;
+
+        return $this;
+    }
+
+    /** Delivers one queued engine event on the first read, then ends the consumer's loop. */
+    public function process(null|int|float $timeout = 0, bool $reply = true): mixed
+    {
+        $this->log[] = 'process';
+        if (count(array_keys($this->log, 'process', true)) > 1) {
+            throw new LogicException('end of the fixture');
+        }
+
+        return ($this->handlers[EngineBus::EventsDeliver])(new Payload('{"queued":true}'));
+    }
+
     public array $requests = [];
 
     public function ping(): bool
@@ -143,4 +167,17 @@ it('reports the consumer ready only after its durable consumers were created', f
         $ready = true;
     }))->toThrow(RuntimeException::class, 'engine.consumer_failed')
         ->and($ready)->toBeFalse();
+});
+
+it('reports ready once it subscribed, also when a queued delivery arrives first', function (): void {
+    $client = new IdleTestClient;
+    $bus = new EngineBus(static fn (): Client => $client);
+
+    expect(fn () => $bus->consume(static fn () => null, function (string $subject, array $event) use ($client): void {
+        $client->log[] = 'event '.json_encode($event);
+    }, static fn (): string => '', function () use ($client): void {
+        $client->log[] = 'ready';
+    }))->toThrow(LogicException::class, 'end of the fixture')
+        ->and($client->log)->toBe(['ready', 'process', 'event {"queued":true}', 'process'])
+        ->and($client->pings)->toBe(0);
 });

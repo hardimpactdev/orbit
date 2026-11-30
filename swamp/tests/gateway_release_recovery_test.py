@@ -87,6 +87,8 @@ def stub(name, args):
             print('{"generations":[]}' if "gateway:release:cleanup" in command else (state / "receipt").read_text())
         else:
             return subprocess.call(command)
+    elif name == "sync":
+        event(f"sync quiet={(root / 'var/gateway-release-switch/quiet').exists()}")
     elif name == "orbit-gateway-environment":
         assert action == "refresh"
     elif name == "orbit-gateway-site":
@@ -149,8 +151,10 @@ def stub(name, args):
             # Only the engine can be missing: a release from before it moved has no engine unit.
             found = not unit.startswith("orbit-gateway-engine") or active.exists() or enabled.exists() or \
                 (state / f"{machine}-{unit}.unit").exists()
+            # A unit file removed under a running process: systemd no longer finds the unit, the process still runs.
+            found = found and not (state / f"fragment-removed-{machine}").exists()
             print(f"LoadState={'loaded' if found else 'not-found'}\nActiveState={'active' if active.exists() else 'inactive'}"
-                  f"\nUnitFileState={'enabled' if enabled.exists() else 'disabled'}")
+                  f"\nUnitFileState={('enabled' if enabled.exists() else 'disabled') if found else ''}")
         elif action == "show" and "ActiveState" in args:
             interrupt(f"after {machine} drain")
             print("active" if active.exists() else "inactive")
@@ -237,6 +241,8 @@ def stub(name, args):
                 if count:
                     busy.write_text(str(count - 1))
                 return 0
+            elif command[0] == "/bin/sh" and any("NRestarts" in arg for arg in command) and (state / "broken-probe").exists():
+                return 1
             elif command[0] in ("systemctl", "/bin/sh", "bash"):
                 return subprocess.call(command, env=env)
             if any(arg.endswith("/bin/gateway-horizon-ready") for arg in command):
@@ -255,6 +261,8 @@ def stub(name, args):
             if "gateway:release:cleanup" in command:
                 print('{"generations":[]}')
             elif "-r" in command and any("GatewayBus" in arg for arg in command):
+                if (state / "broken-bus").exists():
+                    return 1
                 print("yes" if (state / "bus").exists() else "no")
             elif "-r" in command:
                 print("no" if (state / "unconfigured-queue").exists() else "yes")
@@ -373,7 +381,7 @@ class GatewayReleaseFixture(unittest.TestCase):
         self.env.pop("ORBIT_GATEWAY_RELEASE_LOCK_HELD", None)
         self.env.pop("ORBIT_RELEASE_BASE", None)
 
-        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install"):
+        for name in ("runuser", "systemctl", "incus", "curl", "chown", "install", "sync"):
             self.make_stub(self.stubs / name)
         for name in ("orbit-gateway-site", "orbit-gateway-unit", "orbit-gateway-environment"):
             self.make_stub(self.libexec / name)

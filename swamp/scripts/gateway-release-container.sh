@@ -224,10 +224,16 @@ three_containers() {
     ($owned|length) <= 3 and ([$owned[].name] - ($allowed | split(" "))) == []' <<< "$records" >/dev/null
 }
 gateway_slot() {
-  local live='' old='' earlier='' changed=false legacy
+  local live='' old='' earlier='' changed=false legacy corrective
   [[ ! -e $journal/operation ]] || fail 'finish the interrupted Gateway handover first'
   # A forward release first finishes what recovery markers record: an interrupted rollback, an owed preparation.
-  if [[ ${1:-} != rollback ]] && [[ -f $journal/rollback || -f $journal/prep-owed ]]; then settle_all; fi
+  # When only preparation is owed, nothing stopped is left to free and live never verified (a first engine takeover whose
+  # public check failed), a corrective build proceeds: it seeds preparation from live itself and verifies nothing.
+  corrective=false
+  if [[ ! -f $journal/rollback ]] && [[ -f $journal/prep-owed ]] && [[ -f $inventory ]]; then
+    if [[ -z $(field '.old // ""') ]] && [[ -z $(field '.earlier // ""') ]] && ! is_verified "$(field '.live')" "$inventory"; then corrective=true; fi
+  fi
+  if [[ ${1:-} != rollback ]] && [[ $corrective == false ]] && [[ -f $journal/rollback || -f $journal/prep-owed ]]; then settle_all; fi
   if [[ -f $inventory ]]; then
     live=$(field '.live | select(test("^[0-9a-f]{40}$"))')
     old=$(field '.old // ""')
@@ -367,21 +373,29 @@ start_background() {
   while IFS= read -r unit; do
     [[ -n $unit ]] || continue
     unit_wanted "$unit" || continue
+    # The former engine stops with the other units; only a configured bus, recorded at the switch, starts one here.
+    if [[ $unit == "$engine" ]] && [[ ! -f $journal/engine ]]; then continue; fi
     run_on "$machine" systemctl enable --now "$unit" </dev/null >&2 || return 1
     run_on "$machine" systemctl is-active --quiet "$unit" </dev/null || return 1
   done < "${2:-$journal/background}"
 }
 # The exclusive background units (agent view, hibernator, scheduler, engine) run only in live. Each stops confirmed:
-# a successful query must show it inactive and not enabled, so it cannot start again with its container. A unit the
-# machine does not have counts as stopped; a failed query stops the phase.
+# a successful query must show it inactive and not enabled, so it cannot start again with its container. A unit whose
+# file is gone cannot start again, but its process may still run: it stops too. A failed query stops the phase.
 stop_background() {
-  local machine=$1 unit state
+  local machine=$1 unit state stop
   while IFS= read -r unit; do
     [[ -n $unit ]] || continue
     state=$(run_on "$machine" systemctl show -p LoadState -p ActiveState -p UnitFileState -- "$unit" </dev/null) ||
       fail "cannot read $unit on $machine; it may still run"
-    case $state in *LoadState=not-found*) continue ;; esac
-    run_on "$machine" systemctl disable --now -- "$unit" </dev/null >&2 || fail "cannot stop and disable $unit on $machine"
+    stop=present
+    case $state in *LoadState=not-found*) stop=gone ;; esac
+    case $state in *LoadState=not-found*ActiveState=inactive*|*LoadState=not-found*ActiveState=failed*) continue ;; esac
+    if [[ $stop == gone ]]; then
+      run_on "$machine" systemctl stop -- "$unit" </dev/null >&2 || fail "cannot stop $unit on $machine"
+    else
+      run_on "$machine" systemctl disable --now -- "$unit" </dev/null >&2 || fail "cannot stop and disable $unit on $machine"
+    fi
     state=$(run_on "$machine" systemctl show -p ActiveState -p UnitFileState -- "$unit" </dev/null) ||
       fail "cannot confirm that $unit stopped on $machine"
     case $state in *UnitFileState=enabled*) fail "$unit on $machine is still enabled" ;; esac
@@ -401,8 +415,9 @@ bus_state() {
 # REVISION is the release's commit; read-only. A Gateway without the bus needs none. A notify unit's start already waited
 # for the consumer's ready notice, sent once its subscriptions were confirmed.
 engine_serves() {
-  local machine=$1 revision=$2 bus answer
-  bus=$(bus_state "$machine") || fail "cannot read whether the Gateway runs the machine bus"
+  local machine=$1 revision=$2 bus=${3:-} answer
+  # A switch that recorded an engine owner passes yes: the engine is required, and no further query can waive it.
+  if [[ -z $bus ]]; then bus=$(bus_state "$machine") || return 1; fi
   if [[ $bus != yes ]]; then return 0; fi
   # The child shell expands this program.
   # shellcheck disable=SC2016
@@ -422,6 +437,7 @@ hand_back_engine() {
   local owner back
   owner=$(cat "$journal/engine")
   rm -f -- "$journal/quiet"
+  sync -f "$journal"
   printf '%s\n' "$engine" > "$journal/engine-unit"
   stop_background "$candidate" "$journal/engine-unit"
   back=false
@@ -579,7 +595,9 @@ finish_forward() {
     cp "$journal/background" "$journal/retry-background"
     service_failed=true
   fi
-  if [[ -f $journal/engine ]] && ! engine_serves "$candidate" "$sha"; then hand_back_engine; fi
+  if [[ -f $journal/engine ]]; then
+    if ! engine_serves "$candidate" "$sha" yes; then hand_back_engine; fi
+  fi
   if [[ $prev == host ]]; then
     drain_active_horizons host
     # The host's on-demand Gateway pool exits after its last request and idle timeout.
@@ -606,6 +624,7 @@ finish_forward() {
     done
     # The former live may be kept for rollback only now: none of its exclusive units can start with it again.
     touch "$journal/quiet"
+    sync -f "$journal"
   fi
   # The quiesce phase ends here; the workflow's bounded wait follows before retire.
   if [[ $mode == quiesce ]]; then

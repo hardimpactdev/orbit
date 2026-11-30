@@ -289,7 +289,7 @@ final class EngineBus implements MachineBus, NodeReadBus
      * @param  Closure(string, array<string, mixed>): void  $event
      * @param  Closure(string): string  $authorize
      */
-    /** @param  (Closure(): void)|null  $ready  Called once the durable consumers exist and the server confirmed every subscription. */
+    /** @param  (Closure(): void)|null  $ready  Called once the durable consumers exist and every subscription was sent. */
     public function consume(Closure $receipt, Closure $event, Closure $authorize, ?Closure $ready = null): never
     {
         $this->consumer('RECEIPTS', 'gateway-receipts', ['filter_subject' => 'orbit.receipts.*', 'deliver_subject' => self::ReceiptsDeliver,
@@ -297,7 +297,7 @@ final class EngineBus implements MachineBus, NodeReadBus
         $this->consumer('ENGINE', 'gateway-engine', ['filter_subjects' => ['orbit.engine.start', 'orbit.engine.deadline'],
             'deliver_subject' => self::EventsDeliver, 'ack_policy' => 'explicit', 'ack_wait' => 30 * self::Second, 'max_deliver' => -1,
             'deliver_policy' => 'new']);
-        $subscriber = self::connect();
+        $subscriber = $this->connector !== null ? ($this->connector)() : self::connect();
         $subscriber->subscribe(self::ReceiptsDeliver, self::settle(static fn (Payload $payload) => $receipt(self::receipt($payload))));
         $subscriber->subscribe(self::EventsDeliver, self::settle(static fn (Payload $payload) => $event((string) $payload->subject, self::decode($payload))));
         // The auth callout: `nats-server` asks here about every Node connection, and the reply is the answer.
@@ -310,10 +310,7 @@ final class EngineBus implements MachineBus, NodeReadBus
                 return '';
             }
         });
-        // The server handles a connection's messages in order: its answer to this ping follows every subscription above.
-        if (! $subscriber->ping()) {
-            throw new RuntimeException('engine.subscribe_failed');
-        }
+        // A failed subscription throws above. No ping: deliveries queued during a handover gap can arrive before its answer.
         if ($ready !== null) {
             $ready();
         }
