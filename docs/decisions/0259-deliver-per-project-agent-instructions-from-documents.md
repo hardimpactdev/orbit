@@ -1,18 +1,20 @@
 ---
 title: "ADR 0259: Deliver a Project's agent instructions from its Documents"
 sidebarTitle: "0259 Agent instructions"
-description: "In progress. A Project keeps its own agent instructions, an AGENTS.md and skills, in the reserved agent/ folder of its Project Documents. Each clone's create writes them, after the note of the Project's type, into a folder in the copy's own agent home, and links Claude Code and Codex to it. A copy keeps the version of its create."
+description: "In progress. A Project keeps its own agent instructions, an AGENTS.md and skills, in the reserved agent/ folder of its Project Documents. The Project's container default holds them, after the note of the Project's type, in its agent home with the links of Claude Code and Codex, before its seed. A copy inherits them from the seed; a Documents change updates the default and retakes the seed."
 ---
 
 # ADR 0259: Deliver a Project's agent instructions from its Documents
 
-A Project keeps its own agent instructions in Orbit: an `AGENTS.md` and a `.skills` folder in the reserved `agent/` folder of its [Project Documents](/reference/project-documents#agent-instructions). Every clone of the Project's container default, a task copy among them, gets them at its create, so the implementer and the reviewer in the copy follow them.
+A Project keeps its own agent instructions in Orbit: an `AGENTS.md` and a `.skills` folder in the reserved `agent/` folder of its [Project Documents](/reference/project-documents#agent-instructions). The Project's container default holds them before its seed, and every clone of it, a task copy among them, inherits them, so the implementer and the reviewer in the copy follow them.
 
 ## Status
 
 In progress.
 
 The owner decided on 2026-11-15: each Project has its own instructions, stored in Orbit, and every task copy gets them. A live copy that reads them as `agent` proves the release.
+
+The owner decided on 2026-11-30 that Orbit copies nothing into a new copy: the default is configured completely before its seed, and a copy inherits it unchanged. That replaces the clone-time write of the first version (Folder, Links and Version below).
 
 Principle: [Agents operate, humans steer](/mission#principles) and [One way, one name](/mission#principles).
 
@@ -27,11 +29,12 @@ Project Documents are per Project, stored in Orbit, versioned, and edited throug
 ## Decision
 
 - **Store.** The Project's Documents, reserved folder `agent/` at the root: `agent/AGENTS.md`, and `agent/.skills/<skill>/SKILL.md` with the files beside it. An archived entry, or one below an archived folder, is absent. Other files in `agent/` are not instructions. While the `documents` extension is off, no Project has instructions.
-- **Limits.** At most 32 files and 32 KiB in all, text in UTF-8 with no control character but a tab or a line end, each name after `.skills` of letters, digits, `.`, `_` and `-`. A create of a clone whose folder breaks a limit is refused before any record: `projects.agent_instructions_too_large` or `projects.agent_instructions_invalid` (422). The create intent crosses as one command argument, which Linux holds to 128 KiB, and JSON escapes text to at most three times its size.
-- **Read.** The create of a clone reads the bodies before its admission transaction. A store failure refuses the create with the store's own error.
-- **Folder.** The intent carries the folder's whole content. The copy's agent part makes `/home/agent/.config/orbit/agent` again, owned by root and readable by `agent`, with exactly those files: `AGENTS.md` is the note of the Project's type, then the Project's own text under `# This Project`; the skills follow as they are.
-- **Links.** A clone links `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to the folder's `AGENTS.md`, and `~/.claude/skills` and `~/.agents/skills` to its `.skills`.
-- **Version.** A copy keeps the version of its create. A Documents change reaches the next copy. Only the create writes the folder; a clone made before this decision keeps its links to the type note.
+- **Limits.** At most 32 files and 32 KiB in all, text in UTF-8 with no control character but a tab or a line end, each name after `.skills` of letters, digits, `.`, `_` and `-`. Instructions that break a limit, `projects.agent_instructions_too_large` or `projects.agent_instructions_invalid`, give the default's seed no folder: the default keeps the folder its last seed placed.
+- **Read.** A deployment of the default, and its PHP index run, read the bodies before their admission transaction. A clone's create reads none.
+- **Folder.** The default's seed phase makes `/home/agent/.config/orbit/agent` again, owned by root and readable by `agent`, with exactly the Project's files: `AGENTS.md` is the note of the Project's type, then the Project's own text under `# This Project`; the skills follow as they are. The seed's manifest records it.
+- **Links.** The same phase links `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to the folder's `AGENTS.md`, and `~/.claude/skills` and `~/.agents/skills` to its `.skills`.
+- **Inherit.** A clone copies the seed and writes, rewrites or links no instruction file. Its create carries no folder content and no instruction link.
+- **Update.** A change in the Project's Documents queues a refresh of the default. When the folder the instructions render differs from the one the default's last succeeded seed run placed, it deploys the default again at its seed's commit; that deployment places the folder and retakes the seed. A busy default is tried again. A copy keeps the version of its seed; a Documents change reaches the next copy.
 - **Show.** `project:show` reports `agent_instructions`: `source` (`project` or `type_note`), the current version number of `AGENTS.md`, and the skill names, from the records alone. It does not check the limits; the next create does.
 
 ## Rejected alternatives
@@ -40,12 +43,13 @@ Project Documents are per Project, stored in Orbit, versioned, and edited throug
 - The Project's repository. The text would change with each branch and need a commit to change, and the owner wants it stored in Orbit.
 - A new table or a Project setting. Documents already holds per-Project, versioned text with every client.
 - Rewrite the folder at each task turn. The owner decided that a copy keeps the version it started with.
+- Write the folder and links at each clone's create (this decision's first version). The owner decided on 2026-11-30 that a copy inherits its configuration from the default and Orbit copies nothing into it.
 - The Project's text in place of the type note. The note carries the container facts that change with Orbit releases; a Project's own copy of them would go stale.
 
 ## Consequences
 
 - Project Documents enter an agent's context for one reserved folder only.
-- A Project's text that changes during a task group reaches the group's next copy, not its running one.
+- A Project's text that changes during a task group reaches the group's next copy, not its running one, once the default's refresh retook the seed.
 - An Orbit default skill, such as the reviewer's pull request skill, is not part of this decision. The slice that lets the reviewer write the pull request text adds it.
 
 ## Affects
@@ -53,4 +57,4 @@ Project Documents are per Project, stored in Orbit, versioned, and edited throug
 - Components: apps/gateway, apps/cli, packages/php-sdk, apps/docs
 - ADRs: [0250](/decisions/0250-run-instances-and-task-groups-in-incus-containers)
 - Detail: [Agent instructions](/reference/development-containers#agent-instructions), [Project Documents](/reference/project-documents#agent-instructions)
-- Verify: Gateway Pest tests of the intent, the limits and the version; the Documents contribution test; the guest test of the folder; the clone script test of the agent part's argument; a live copy of a fixture Project that reads both files as `agent`
+- Verify: Gateway Pest tests of the seed's folder, the clone intent without it and the default's refresh; the Documents contribution test; the seed files test; the guest test of the agent part; a live copy of a fixture Project that reads both files as `agent`

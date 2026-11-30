@@ -254,7 +254,9 @@ final readonly class InstanceDeploymentIntent
             return $container;
         }
 
-        return [...$container, 'seed_files' => app(InstanceContainer::class)->seedFiles($instance, $runtime, $agentFolder),
+        // The mail sockets' wants links too: the default holds them, and its seed's manifest records them for each clone.
+        return [...$container, 'seed_files' => [...app(InstanceContainer::class)->seedFiles($instance, $runtime, $agentFolder),
+            ...InstanceContainer::mailWantsLinks(is_array($container['mail_units'] ?? null) ? array_values($container['mail_units']) : [])],
             'services_digest' => InstanceContainer::servicesDigest($container),
             ...(($index = PhpSymbolIndex::intent($instance)) === null ? [] : ['php_index' => $index])];
     }

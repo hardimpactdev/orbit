@@ -610,11 +610,11 @@ final readonly class InstanceContainer
                     'content' => $file['content']], self::t3DropIns($runtime, $this->folders())),
             ],
             // A checkout that moved into a container links the agents' instructions to the note of the Project's type, which states facts
-            // about the container only. A clone links them into its own agent folder, which its create fills from the note and the
-            // Project's own instructions (docs/reference/development-containers.md#agent-instructions).
+            // about the container only. A clone writes none: it inherits the agent folder and its links from the default's seed
+            // (docs/reference/development-containers.md#agent-instructions).
             'links' => $source === null
                 ? [['path' => '/home/agent/.claude/CLAUDE.md', 'target' => $note], ['path' => '/home/agent/.codex/AGENTS.md', 'target' => $note]]
-                : InstanceAgentInstructions::links(),
+                : [],
         ];
     }
 
@@ -649,7 +649,8 @@ final readonly class InstanceContainer
      * The files that every clone of this default gets, in the items of the executor's `instance.prepare`: the boot and trust files,
      * Codex's settings for the default's Node, T3's drop-ins for the Conn Server (a task copy's server), the agent folder with the
      * Project's instructions, and its links. The default's seed phase places them before the seed and records the seed's manifest, so
-     * a clone places only what differs (swamp/ansible/instance_seed_files.py). Per-copy files stay with the clone: its identity, model
+     * a clone places only what differs (swamp/ansible/instance_seed_files.py); the agent folder and its links a clone only inherits, and
+     * places none (docs/reference/development-containers.md#agent-instructions). Per-copy files stay with the clone: its identity, model
      * key, settings with providers, proxy bypass and Instance file.
      *
      * `$agentFolder`: the agent folder that a caller in its own transaction read before it (seedAgentFolder); null reads it here.
@@ -692,9 +693,31 @@ final readonly class InstanceContainer
     }
 
     /**
+     * The `sockets.target.wants` links of a container's mail sockets (DevelopmentMail::units), as `instance.prepare` items. A default's
+     * seed holds them and its manifest records them, so a clone of that seed finds them held and places them only when the seed lacks them
+     * (docs/reference/development-containers.md#the-seed-manifest).
+     *
+     * @param  list<mixed>  $mailUnits
+     * @return list<array{link: array{path: string, target: string, owner: array{uid: int, gid: int}}}>
+     */
+    public static function mailWantsLinks(array $mailUnits): array
+    {
+        $links = [];
+        foreach ($mailUnits as $raw) {
+            $name = ValidatedData::string(ValidatedData::object($raw)['name']);
+            if (str_ends_with($name, '.socket')) {
+                $links[] = ['link' => ['path' => '/etc/systemd/system/sockets.target.wants/'.$name, 'target' => '/etc/systemd/system/'.$name,
+                    'owner' => ['uid' => 0, 'gid' => 0]]];
+            }
+        }
+
+        return $links;
+    }
+
+    /**
      * The agent folder item of a default's seed (seedFiles), with the Project's instructions. Their bodies cannot be read inside a
-     * database transaction (docs/reference/development-containers.md#agent-instructions). Instructions that cannot be read leave the
-     * folder to each clone, whose create reads and checks them again: no item.
+     * database transaction (docs/reference/development-containers.md#agent-instructions). Instructions that cannot be read give no
+     * item: the default keeps the folder its last seed placed, and its clones inherit that.
      *
      * @return list<array{folder: array{path: string, files: list<array{path: string, content: string}>}}>
      */

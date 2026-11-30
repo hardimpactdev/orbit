@@ -2288,14 +2288,8 @@ console.log(created.stdout);
             return receipt["failed_step"], receipt["error_code"]
 
     def test_runs_the_checkout_beside_the_agent_and_t3_then_checks_the_sessions(self):
-        content = {"folder": "/home/agent/.config/orbit/agent", "files": [{"path": "AGENTS.md", "content": "PROJECT-TEXT"}]}
-        code, guest, output, error = self.phase(clone={"agent_instructions": content})
+        code, guest, output, error = self.phase()
         self.assertEqual((code, error), (0, ""))
-        # Only the agent part gets the agent folder's content in its one argument (development-containers.md#agent-instructions).
-        intents = {argv[argv.index("python3") + 3]: json.loads(argv[argv.index("python3") + 4]) for argv, _ in self.calls if "python3" in argv}
-        self.assertEqual(intents["agent"]["clone"]["agent_instructions"], content)
-        for member in ("checkout", "t3", "sessions"):
-            self.assertNotIn("agent_instructions", intents[member]["clone"], member)
         members = [member for member, _ in guest]
         # The checkout runs beside the agent part and T3; the agent part comes before T3, and the sessions check comes last.
         self.assertEqual(sorted(members), ["agent", "checkout", "sessions", "t3"])

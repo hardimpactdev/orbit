@@ -161,7 +161,11 @@ Clone preparation installs the Orbit root CA from `/etc/orbit/agent/ca.pem` into
 
 ### Agent instructions
 
-`InstanceAgentInstructions` renders up to 32 files (32 KiB total) into the container's instruction folder owned by root, alongside an empty `.skills` directory.
+`InstanceAgentInstructions` renders up to 32 files (32 KiB total) into the agent folder `/home/agent/.config/orbit/agent`, owned by root, alongside an empty `.skills` directory ([ADR 0259](/decisions/0259-deliver-per-project-agent-instructions-from-documents)).
+
+The container default holds the folder and the four links of Claude Code and Codex (`~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to its `AGENTS.md`, `~/.claude/skills` and `~/.agents/skills` to its `.skills`). Its seed phase places them before the snapshot, and the [seed manifest](#the-seed-manifest) records them. A clone inherits them from the seed: its create carries no folder content and no instruction link, and its prepare writes, rewrites or links no instruction file.
+
+A change in the Project's Documents queues `RefreshDefaultAgentInstructions` for the Project. When the folder that the instructions render differs from the one in the default's last succeeded deployment or PHP index run, it deploys the default at its seed's commit (`triggered_by` `agent-instructions`); that deployment places the folder and [retakes the seed](#a-retake-keeps-the-seed). A default busy with another run is tried again every two minutes, for up to an hour. Instructions that cannot be read or break a limit leave the default's folder as its last seed placed it.
 
 ### The machine name
 
@@ -402,6 +406,8 @@ Before deploy steps and the seed snapshot, a default deployment removes untracke
 #### The seed manifest
 
 Right before snapshotting `seed-<commit>`, the default writes shared clone files (`seed_files`) and records `/etc/orbit/seed-manifest.json` (`files`, `links`, `folders`, `bundles`, `nss`, `units`, `workspace_clean`, `services_digest`). Clone preparation reads the manifest and writes only what differs; task copies skip workspace cleaning when `workspace_clean` is true and the commit matches the seed.
+
+`links` holds the agent instruction links, the two trust links in `/etc/ssl/certs`, and the `sockets.target.wants` links of the mail sockets. Clone preparation still renders the trust and mail-socket links, because the copy's trust and mail depend on them. A copy of a seed that holds them as rendered finds them in the manifest and writes nothing. A copy gets them placed only when its seed lacks them or differs, such as a seed taken before them or after the Node's Orbit root or mail changed. The agent folder and its links are only inherited.
 
 The default's runtime records whether its seed is composable, `seed_composable`, when a seed take sets `seed_commit` and `seed_taken_at`. It is true when the run's result reports the manifest (`seed_manifest`) and a converted app account (`app_account_converted`). A result that reports neither leaves it null. Only a composable seed lets a clone run [the composed `instance.create` plan](/reference/gateway-engine#a-plan-inside-a-kind-chosen-per-project).
 

@@ -55,6 +55,20 @@ class SeedFilesTest(unittest.TestCase):
                          {'files': {'AGENTS.md': digest('# Note\n'), '.skills/one/SKILL.md': digest('skill\n')}, 'skills': True})
         self.assertEqual(manifest['links'], {self.path('home/.claude/CLAUDE.md'): self.path('agent/AGENTS.md')})
 
+    def test_the_manifest_records_the_mail_sockets_wants_links(self):
+        # The default holds its mail sockets' wants links before the seed; a clone's prepare finds them in the manifest's links.
+        unit = self.path('etc/systemd/system/orbit-mail-1025.socket')
+        os.makedirs(os.path.dirname(unit))
+        Path(unit).write_text('[Socket]\n')
+        wants = self.path('etc/systemd/system/sockets.target.wants/orbit-mail-1025.socket')
+        items = [{'link': {'path': wants, 'target': unit, 'owner': {'uid': UID, 'gid': GID}}}]
+
+        for item in items:
+            seed.place(item, '')
+
+        self.assertEqual(os.readlink(wants), unit)
+        self.assertEqual(seed.record(items, '')['links'], {wants: unit})
+
     def test_a_seed_of_an_older_image_gets_the_github_token_units_in_the_folder_it_lacks(self):
         # An image before the GitHub read token has /etc/systemd/system but no timers.target.d.
         os.makedirs(self.path('etc/systemd/system'))

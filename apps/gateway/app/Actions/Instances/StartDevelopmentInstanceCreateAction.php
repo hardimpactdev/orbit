@@ -17,7 +17,6 @@ use App\Domain\Instances\Deployment\DevelopmentDeploySteps;
 use App\Domain\Instances\DevelopmentInstanceBranchAdmission;
 use App\Domain\Instances\DevelopmentInstanceCreateAdmission;
 use App\Domain\Instances\Environment\DevelopmentCreateEnvironment;
-use App\Domain\Instances\InstanceAgentInstructions;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Instances\InstanceModelRoute;
 use App\Domain\Instances\InstancePlacement;
@@ -69,17 +68,15 @@ final readonly class StartDevelopmentInstanceCreateAction
      * written, as the database allows an owner only then. Every other create passes none.
      */
     /**
-     * `$agentFiles`: the Project's agent instructions that a caller in its own transaction read before it (TaskStart::read); null
-     * reads them here, before the admission transaction. `$proofPlace`: the copy takes a CI place on its Node for a proof run
-     * (TaskStart, ProofRunIntent), so its create holds that place first.
+     * `$proofPlace`: the copy takes a CI place on its Node for a proof run (TaskStart, ProofRunIntent), so its create holds that place
+     * first.
      *
      * A Conn launch wraps only the admission in its fence, after source and branch preflight.
      *
-     * @param  array<string, string>|null  $agentFiles
      * @param  (Closure(Closure(): Operation): Operation)|null  $within
      */
     public function execute(CreateInstanceData $data, ?string $caller, ?string $requestId, ?Task $taskOwner = null,
-        ?array $agentFiles = null, bool $proofPlace = false, ?int $connLaunchId = null, ?Closure $within = null): Operation
+        bool $proofPlace = false, ?int $connLaunchId = null, ?Closure $within = null): Operation
     {
         if (($replay = $this->idempotency->replay('instance.create')) !== null) {
             return $replay;
@@ -93,13 +90,10 @@ final readonly class StartDevelopmentInstanceCreateAction
         }
 
         $observed = $project;
-        // A clone's agent instructions: their bodies are read before the admission transaction
-        // (docs/reference/development-containers.md#agent-instructions). Only a clone of a container default takes them.
-        $agentFiles ??= $this->clonesDefault($project, $data->name) ? app(InstanceAgentInstructions::class)->read($project) : [];
         $selection = $data->branchSelection === null ? null
             : app(DevelopmentInstanceBranchAdmission::class)->prepare($project, $data->name, $data->branchSelection, $caller);
 
-        $record = fn (): Operation => DB::transaction(function () use ($data, $caller, $requestId, $selection, $observed, $taskOwner, $agentFiles, $proofPlace, $connLaunchId): Operation {
+        $record = fn (): Operation => DB::transaction(function () use ($data, $caller, $requestId, $selection, $observed, $taskOwner, $proofPlace, $connLaunchId): Operation {
             $project = Project::query()->findOrFail($data->projectId);
             $this->admission->assertSourceAccess($project);
             $node = Node::query()->findOrFail($data->nodeId);
@@ -242,7 +236,7 @@ final readonly class StartDevelopmentInstanceCreateAction
             $steps = $container && $provisioning['already_active'] !== true
                 ? ($source instanceof Instance ? [] : app(DevelopmentDeploySteps::class)->capture($project)) : null;
             $containerIntent = $steps === null ? null : $this->containerIntent($instance, $node, $steps, $source, $server['connection'] ?? null,
-                ValidatedData::string(ValidatedData::object($provisioning['resolve'])['branch']), $route?->domain, $agentFiles);
+                ValidatedData::string(ValidatedData::object($provisioning['resolve'])['branch']), $route?->domain);
             if ($selection !== null && $containerIntent !== null) {
                 $containerIntent['branch_selection'] = $selection->toArray();
             }
@@ -409,20 +403,6 @@ final readonly class StartDevelopmentInstanceCreateAction
         return [true, null];
     }
 
-    /**
-     * Whether this create is a clone of the container default, read before the transaction as container() decides it inside: an
-     * existing Instance by its runtime's clone source, a new one by its name and the default's runtime.
-     */
-    private function clonesDefault(Project $project, string $name): bool
-    {
-        $name = DefaultInstanceName::resolve($project, $name);
-        $instance = Instance::query()->where('project_id', $project->id)->where('name', $name)->first();
-        if ($instance instanceof Instance) {
-            return $instance->runtime()->whereNotNull('clone_source_instance_id')->exists();
-        }
-
-        return $name !== 'default' && Instance::query()->where('project_id', $project->id)->where('name', 'default')->whereHas('runtime')->exists();
-    }
 
     private function assertContainerProject(Project $project): void
     {
@@ -454,10 +434,9 @@ final readonly class StartDevelopmentInstanceCreateAction
      * The container, its runtime row and, for the Project's default, its development deploy steps, which the run copies to the vault.
      *
      * @param  list<array{name:string,phase:string,required:bool,timeout_seconds:int,command_digest:string,inputs:list<string>}>  $steps
-     * @param  array<string, string>  $agentFiles  The Project's agent instructions (InstanceAgentInstructions::read)
      * @return array<string,mixed>
      */
-    private function containerIntent(Instance $instance, Node $node, array $steps, ?Instance $source, ?DatabaseConnection $database, string $branch, ?string $domain, array $agentFiles): array
+    private function containerIntent(Instance $instance, Node $node, array $steps, ?Instance $source, ?DatabaseConnection $database, string $branch, ?string $domain): array
     {
         $containers = app(InstanceContainer::class);
 
@@ -468,11 +447,6 @@ final readonly class StartDevelopmentInstanceCreateAction
         if (! $source instanceof Instance && ($index = PhpSymbolIndex::intent($instance)) !== null) {
             $intent['php_index'] = $index;
         }
-        // A clone's create fills its agent folder once: the copy keeps this version (docs/reference/development-containers.md#agent-instructions).
-        if ($source instanceof Instance && is_array($intent['clone'] ?? null)) {
-            $intent['clone']['agent_instructions'] = app(InstanceAgentInstructions::class)->intent($instance->project, $agentFiles);
-        }
-
         return $intent;
     }
 

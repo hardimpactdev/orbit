@@ -1584,7 +1584,6 @@ class CloneGuestTest(unittest.TestCase):
                         }
                     ],
                     "links": [],
-                    "agent_instructions": {"folder": "/home/agent/.config/orbit/agent", "files": []},
                     "model_environment": {
                         "path": "/home/agent/.config/orbit/model.env",
                         "uid": os.getuid(),
@@ -1656,11 +1655,16 @@ class CloneGuestTest(unittest.TestCase):
             settings.write_text(json.dumps({"theme": "dark", "providerInstances": {
                 **own, "antigravity": {"driver": "antigravity", "enabled": False, "config": {"binaryPath": "/x"}}}}))
             (base / "home/agent/.config/orbit/model.env").write_text("ANTHROPIC_AUTH_TOKEN=seeded\nORBIT_MODEL_KEY=seeded\n")
+            # The agent folder and its link as the default's seed holds them: the copy inherits them (development-containers.md#agent-instructions).
+            (base / "home/agent/.config/orbit/agent").mkdir()
+            (base / "home/agent/.config/orbit/agent/AGENTS.md").write_text("SEED\n")
+            (base / "home/agent/.claude/CLAUDE.md").symlink_to("/home/agent/.config/orbit/agent/AGENTS.md")
+            seeded = {p: os.lstat(p).st_mtime_ns for p in [base / "home/agent/.config/orbit/agent/AGENTS.md", base / "home/agent/.claude/CLAUDE.md"]}
             antigravity = {"driver": "antigravity", "enabled": True, "config": {"authMethod": "gemini-api-key", "apiKey": "#orbit-model-key"}}
             container = {"workspace": "/srv/workspace", "clone": {
                 "files": [{"path": "/home/agent/.t3/userdata/settings.json", "uid": os.getuid(), "gid": os.getgid(), "mode": "0600",
                            "json": {"linkedEnvironmentsEnabled": True, "providerInstances": {"antigravity": antigravity}}}],
-                "links": [], "agent_instructions": {"folder": "/home/agent/.config/orbit/agent", "files": []},
+                "links": [],
                 "model_environment": {"path": "/home/agent/.config/orbit/model.env", "uid": os.getuid(), "gid": os.getgid(),
                                       "mode": "0600", "key_value": "#orbit-model-key"}}}
 
@@ -1677,7 +1681,12 @@ class CloneGuestTest(unittest.TestCase):
                 self.assertNotIn("seeded", output.getvalue())
                 return json.loads(output.getvalue())["changes"]
 
-            self.assertIn("/home/agent/.t3/userdata/settings.json", run())
+            changes = run()
+            self.assertIn("/home/agent/.t3/userdata/settings.json", changes)
+            # The agent part writes no agent-instruction file or link: the seed's stay as they were.
+            self.assertEqual([c for c in changes if "/orbit/agent" in c or c.endswith(("CLAUDE.md", "AGENTS.md", "skills"))], [])
+            self.assertEqual({p: os.lstat(p).st_mtime_ns for p in seeded}, seeded)
+            self.assertEqual(os.readlink(base / "home/agent/.claude/CLAUDE.md"), "/home/agent/.config/orbit/agent/AGENTS.md")
             written = json.loads(settings.read_text())
             self.assertNotIn("#orbit-model-key", settings.read_text())
             self.assertEqual(written["providerInstances"], {**own, "antigravity": {"driver": "antigravity", "enabled": True,
@@ -1695,98 +1704,6 @@ class CloneGuestTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 run()
             self.assertEqual(settings.read_text(), "{}")
-
-
-class AgentFolderTest(unittest.TestCase):
-    """A clone's agent folder (development-containers.md#agent-instructions), written by the agent part under a temporary root."""
-
-    FOLDER = "/home/agent/.config/orbit/agent"
-    LINKS = (
-        {"path": "/home/agent/.claude/CLAUDE.md", "target": FOLDER + "/AGENTS.md"},
-        {"path": "/home/agent/.codex/AGENTS.md", "target": FOLDER + "/AGENTS.md"},
-        {"path": "/home/agent/.claude/skills", "target": FOLDER + "/.skills"},
-        {"path": "/home/agent/.agents/skills", "target": FOLDER + "/.skills"},
-    )
-
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.base = Path(folder.name)
-        (self.base / "home/agent/.config/orbit").mkdir(parents=True)
-        (self.base / "home/agent/.config/orbit/model.env").write_text("ORBIT_MODEL_KEY=seeded\n")
-        self.made = []
-
-    def run_agent(self, clone):
-        container = {"workspace": "/srv/workspace", "clone": {"files": [], "model_environment": {"path": "/home/agent/.config/orbit/model.env"},
-                                                               "links": list(self.LINKS), **clone}}
-
-        def command(argv, **_kwargs):
-            # `mkdir` as agent makes a link's missing folder; Git answers as a configured agent.
-            actual = argv[4:] if argv[0] == "runuser" else argv
-            if actual[0] == "mkdir":
-                # The guest names the folder by its path under the patched root.
-                self.made.append(actual[-1].replace(str(self.base), ""))
-                Path(actual[-1]).mkdir(parents=True, exist_ok=True)
-                return subprocess.CompletedProcess(argv, 0, "", "")
-            return subprocess.CompletedProcess(argv, 0, "/srv/workspace\n" if actual[-1] == "safe.directory" else "Agent\n", "")
-
-        output = io.StringIO()
-        with (
-            patch.object(GUEST.pathlib, "Path", lambda value: self.base / str(value).lstrip("/")),
-            patch.object(GUEST.subprocess, "run", command),
-            patch.object(GUEST.os, "chown"),
-            patch.object(GUEST.os, "lchown"),
-            patch.object(GUEST.sys, "stdin", io.StringIO("")),
-            contextlib.redirect_stdout(output),
-        ):
-            GUEST.phase_main("agent", json.dumps(container))
-        return json.loads(output.getvalue())["changes"]
-
-    def tree(self):
-        root = self.base / self.FOLDER.lstrip("/")
-        return {str(p.relative_to(root)): (p.read_text() if p.is_file() else None, p.stat().st_mode & 0o777) for p in sorted(root.rglob("*"))}
-
-    def instructions(self, files):
-        return {"agent_instructions": {"folder": self.FOLDER, "files": [{"path": p, "content": c} for p, c in files.items()]}}
-
-    def test_the_create_writes_exactly_its_files_and_links_both_agents_to_them(self):
-        # The seed's folder holds a skill the Project has since removed.
-        (self.base / (self.FOLDER + "/.skills/old").lstrip("/")).mkdir(parents=True)
-        (self.base / (self.FOLDER + "/.skills/old/SKILL.md").lstrip("/")).write_text("removed")
-        changes = self.run_agent(self.instructions({"AGENTS.md": "note\n\n# This Project\n\nRun the tests.\n",
-                                                     ".skills/release-notes/SKILL.md": "Write the notes.\n"}))
-
-        self.assertEqual(self.tree(), {
-            ".skills": (None, 0o755), ".skills/release-notes": (None, 0o755), ".skills/release-notes/SKILL.md": ("Write the notes.\n", 0o644),
-            "AGENTS.md": ("note\n\n# This Project\n\nRun the tests.\n", 0o644)})
-        for link in self.LINKS:
-            self.assertEqual(os.readlink(self.base / link["path"].lstrip("/")), link["target"])
-        self.assertIn("/home/agent/.agents", self.made)
-        self.assertIn(self.FOLDER, [c.replace(str(self.base), "") for c in changes])
-
-    def test_a_rerun_with_the_same_content_changes_nothing_and_new_content_replaces_the_folder(self):
-        files = {"AGENTS.md": "one\n", ".skills/a/SKILL.md": "a\n"}
-        self.run_agent(self.instructions(files))
-        self.assertNotIn(self.FOLDER, [c.replace(str(self.base), "") for c in self.run_agent(self.instructions(files))])
-        self.run_agent(self.instructions({"AGENTS.md": "two\n"}))
-        self.assertEqual(self.tree(), {".skills": (None, 0o755), "AGENTS.md": ("two\n", 0o644)})
-
-    def test_a_path_out_of_the_folder_is_refused(self):
-        with self.assertRaisesRegex(RuntimeError, "instance.agent_folder_refused"):
-            self.run_agent(self.instructions({"../model.env": "x"}))
-        self.assertEqual((self.base / "home/agent/.config/orbit/model.env").read_text(), "ORBIT_MODEL_KEY=seeded\n")
-
-    def test_a_folder_reached_through_a_link_is_refused_and_its_target_stays(self):
-        # The agent owns ~/.config/orbit: a link there must not make root remove or write another folder.
-        elsewhere = self.base / "srv/elsewhere"
-        (elsewhere / "agent").mkdir(parents=True)
-        (elsewhere / "agent/keep").write_text("kept")
-        (self.base / "home/agent/.config/orbit").rename(self.base / "home/agent/.config/held")
-        (self.base / "home/agent/.config/orbit").symlink_to(elsewhere)
-        (elsewhere / "model.env").write_text("ORBIT_MODEL_KEY=seeded\n")
-        with self.assertRaisesRegex(RuntimeError, "instance.agent_folder_refused"):
-            self.run_agent(self.instructions({"AGENTS.md": "x"}))
-        self.assertEqual((elsewhere / "agent/keep").read_text(), "kept")
 
 
 if __name__ == "__main__":

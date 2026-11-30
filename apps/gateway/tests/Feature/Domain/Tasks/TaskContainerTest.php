@@ -483,12 +483,11 @@ describe('a task start on the copy path', function (): void {
             ->and($group->taskable_id)->toBe($copy->id);
     });
 
-    it('reads the Project\'s agent instructions before its admission transaction and gives the copy them', function (): void {
+    it('reads no agent instruction for a task copy, which inherits them from the default\'s seed', function (): void {
         $default = copySource('app', nested: false);
         $group = copyGroup($default->project);
         // A source that reads its bodies as Documents does: never inside a transaction deeper than the test's own.
         $levels = [];
-        $outer = DB::transactionLevel();
         $source = new class($levels) implements ProjectAgentInstructionSource
         {
             /** @param list<int> $levels */
@@ -512,8 +511,9 @@ describe('a task start on the copy path', function (): void {
 
         $operation = startCopy($group);
 
-        expect($levels)->toBe([$outer])
-            ->and(containerIntentOf($operation)['clone']['agent_instructions']['files'][0]['content'])->toEndWith("# This Project\n\nTest.\n");
+        expect($levels)->toBe([])
+            ->and(containerIntentOf($operation)['clone'])->not->toHaveKey('agent_instructions')
+            ->and(containerIntentOf($operation)['clone']['links'])->toBe([]);
     });
 
     it('replays the same create for a retry with the request\'s key', function (): void {
