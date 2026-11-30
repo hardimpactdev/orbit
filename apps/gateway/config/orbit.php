@@ -66,6 +66,11 @@ return [
         // key rotation the committed root does not hold yet (docs/reference/gateway-recovery.md#release-provenance).
         'trusted_root' => trim((string) env('ORBIT_CLI_RELEASE_TRUSTED_ROOT', '')) ?: resource_path('sigstore/trusted_root.json'),
     ],
+    // The public repository whose `metadata: read` App token development containers give Composer
+    // (docs/reference/development-containers.md#github-read-token). GitHub must report it public, and the App must cover it.
+    'github_public_read' => [
+        'repository' => env(key: 'ORBIT_GITHUB_PUBLIC_READ_REPOSITORY', default: 'https://github.com/hardimpactdev/orbit'),
+    ],
     // PHP-FPM and Caddy end a Gateway request after 600 seconds. The command deadline ends remote
     // work 30 seconds earlier, so a slow command fails with an error and records its Activity.
     'command_timeout' => 570.0,

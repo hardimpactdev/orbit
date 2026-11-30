@@ -1,0 +1,38 @@
+order = 1554
+cases = [
+  "test_writes_the_token_where_composer_names_its_home_and_keeps_every_other_entry",
+  "test_refuses_a_composer_home_inside_a_checkout_or_outside_agents_home",
+  "test_never_overrides_agents_own_credential_from_auth_or_config",
+  "test_an_update_made_during_the_fetch_wins",
+  "test_replaces_and_removes_only_its_own_expired_token_even_when_the_fetch_fails",
+  "test_a_full_disk_on_the_state_write_writes_nothing_and_the_next_run_recovers",
+  "test_refuses_an_answer_without_a_valid_unexpired_token",
+  "test_refuses_when_agents_home_is_a_checkout_root_or_inside_one",
+  "test_a_config_json_credential_set_after_orbits_token_stands_orbit_down_and_real_composer_uses_it",
+  "test_a_user_credential_set_during_the_fetch_stands_orbit_down_before_the_write",
+  "test_a_linked_auth_json_with_a_user_credential_in_the_global_home_stands_orbit_down",
+  "test_a_linked_auth_json_alone_stands_orbit_down_and_writes_no_token",
+  "test_a_github_credential_in_agents_composer_auth_stands_orbit_down_and_removes_only_orbits_entry",
+]
+file = "swamp/tests/instance_github_token_test.py"
+cost = 13
+# One case runs real Composer.
+php = true
+# A container's public GitHub read token refresher (docs/reference/development-containers.md#github-read-token).
+inputs = [
+  "swamp/ansible/files/instance-github-token.py",
+]
+[case_costs]
+"test_writes_the_token_where_composer_names_its_home_and_keeps_every_other_entry" = 1
+"test_refuses_a_composer_home_inside_a_checkout_or_outside_agents_home" = 1
+"test_never_overrides_agents_own_credential_from_auth_or_config" = 1
+"test_an_update_made_during_the_fetch_wins" = 1
+"test_replaces_and_removes_only_its_own_expired_token_even_when_the_fetch_fails" = 1
+"test_a_full_disk_on_the_state_write_writes_nothing_and_the_next_run_recovers" = 1
+"test_refuses_an_answer_without_a_valid_unexpired_token" = 1
+"test_refuses_when_agents_home_is_a_checkout_root_or_inside_one" = 1
+"test_a_config_json_credential_set_after_orbits_token_stands_orbit_down_and_real_composer_uses_it" = 1
+"test_a_user_credential_set_during_the_fetch_stands_orbit_down_before_the_write" = 1
+"test_a_linked_auth_json_with_a_user_credential_in_the_global_home_stands_orbit_down" = 1
+"test_a_linked_auth_json_alone_stands_orbit_down_and_writes_no_token" = 1
+"test_a_github_credential_in_agents_composer_auth_stands_orbit_down_and_removes_only_orbits_entry" = 1
