@@ -62,18 +62,36 @@ struct Raw {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Body {
-    File { mode: u32, sha256: String },
-    Dir { mode: u32 },
-    Symlink { target: PathBuf },
-    Hardlink { target: PathBuf },
+    File {
+        mode: u32,
+        size: u64,
+        sha256: String,
+    },
+    Dir {
+        mode: u32,
+    },
+    Symlink {
+        target: PathBuf,
+    },
+    Hardlink {
+        target: PathBuf,
+    },
 }
 
 /// What a path in the destination must hold for the archive to be there already.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
-    File { mode: u32, sha256: String },
-    Dir { mode: u32 },
-    Symlink { target: PathBuf },
+    File {
+        mode: u32,
+        size: u64,
+        sha256: String,
+    },
+    Dir {
+        mode: u32,
+    },
+    Symlink {
+        target: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,6 +162,7 @@ impl Snapshot {
 }
 
 /// A directory beside the destination. Dropping it armed removes the stage, never the destination.
+/// `archive.restore_failed` disarms it so the previous tree at that path is kept.
 struct Stage {
     path: PathBuf,
     armed: bool,
@@ -185,8 +204,9 @@ impl Drop for Stage {
 /// `host.input_invalid` for an input outside the admitted shape, `archive.digest_mismatch` when the
 /// snapshot's hash differs, `archive.entry_refused` for an entry that is not a safe file, directory
 /// or link inside the destination, `archive.unpack_failed` for a failed read, write or read-back
-/// before the commit point, `archive.restore_failed` when the previous tree cannot be restored, and
-/// `archive.cleanup_failed` when removing the previous tree fails after the commit.
+/// before the commit point, `archive.restore_failed` when the previous tree cannot be restored (its
+/// copy stays beside the destination when the exchange back fails), and `archive.cleanup_failed`
+/// when removing the previous tree fails after the commit.
 pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let input: Input = parse(input)?;
     if !absolute(&input.archive) || !absolute(&input.destination) || !DIGEST.is_match(&input.sha256)
@@ -223,13 +243,12 @@ pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result
     }
 }
 
-/// The anchored archive and destination, or `host.input_invalid` when one location contains the other.
+/// The anchored archive and destination, or `host.input_invalid` when one location contains the other
+/// or a mount hides whether the two are disjoint.
 fn distinct(archive: &Path, dest: &Path) -> Result<(PathBuf, PathBuf), Failure> {
     let archive = anchor(archive)?;
     let dest = anchor(dest)?;
-    if overlaps(&archive, &dest)? {
-        return Err(invalid("the archive and the destination overlap"));
-    }
+    prove_disjoint(&archive, &dest, &load_mounts()?)?;
     Ok((archive, dest))
 }
 
@@ -252,23 +271,25 @@ fn anchor(path: &Path) -> Result<PathBuf, Failure> {
     Ok(resolved.join(name))
 }
 
-/// Whether the anchored paths are the same location, one path contains the other, or a directory
-/// inode of one is an ancestor of the other.
-fn overlaps(archive: &Path, dest: &Path) -> Result<bool, Failure> {
-    if archive.starts_with(dest) || dest.starts_with(archive) {
-        return Ok(true);
+/// Refuses when the paths nest, when one directory inode contains the other, or when a mount on the
+/// walk has no visible source. A bind of a descendant is followed back to that source, so the
+/// destination root is not hidden by the path the caller spelled.
+fn prove_disjoint(archive: &Path, dest: &Path, mounts: &[Mount]) -> Result<(), Failure> {
+    if archive.starts_with(dest) || dest.starts_with(archive) || same_tree(archive, dest, mounts)? {
+        return Err(invalid("the archive and the destination overlap"));
     }
-    if let Some(id) = directory_id(dest)? {
-        if ancestor_ids(archive)?.contains(&id) {
-            return Ok(true);
-        }
-    }
-    if let Some(id) = directory_id(archive)? {
-        if ancestor_ids(dest)?.contains(&id) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(())
+}
+
+fn same_tree(archive: &Path, dest: &Path, mounts: &[Mount]) -> Result<bool, Failure> {
+    Ok(holds(archive, dest, mounts)? || holds(dest, archive, mounts)?)
+}
+
+fn holds(path: &Path, dir: &Path, mounts: &[Mount]) -> Result<bool, Failure> {
+    let Some(id) = directory_id(dir)? else {
+        return Ok(false);
+    };
+    Ok(ancestor_ids(path, mounts)?.contains(&id))
 }
 
 fn directory_id(path: &Path) -> Result<Option<(u64, u64)>, Failure> {
@@ -280,21 +301,165 @@ fn directory_id(path: &Path) -> Result<Option<(u64, u64)>, Failure> {
     }
 }
 
-fn ancestor_ids(path: &Path) -> Result<Vec<(u64, u64)>, Failure> {
+/// How far a chain of bind mounts is followed. The next one cannot be proved disjoint.
+const MAX_BIND: usize = 40;
+
+/// One row of `/proc/self/mountinfo`: the device, the path inside that filesystem, and the mount point.
+#[derive(Debug)]
+struct Mount {
+    device: String,
+    root: PathBuf,
+    point: PathBuf,
+}
+
+/// A parent walked from the caller's path, or from a bind mount's source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Chain {
+    Visible,
+    Source,
+}
+
+fn undetermined() -> Failure {
+    invalid("the archive and the destination cannot be proved disjoint")
+}
+
+fn load_mounts() -> Result<Vec<Mount>, Failure> {
+    let text = fs::read_to_string("/proc/self/mountinfo").map_err(|_| undetermined())?;
+    let mounts: Vec<Mount> = text.lines().filter_map(parse_mount_line).collect();
+    if mounts.is_empty() {
+        return Err(undetermined());
+    }
+    Ok(mounts)
+}
+
+fn parse_mount_line(line: &str) -> Option<Mount> {
+    let mut fields = line.split_whitespace();
+    let _id = fields.next()?;
+    let _parent = fields.next()?;
+    let device = fields.next()?.to_owned();
+    let root = unescape(fields.next()?);
+    let point = canonical_mount(unescape(fields.next()?));
+    if !fields.any(|field| field == "-") {
+        return None;
+    }
+    Some(Mount {
+        device,
+        root,
+        point,
+    })
+}
+
+fn canonical_mount(path: PathBuf) -> PathBuf {
+    fs::canonicalize(&path).unwrap_or(path)
+}
+
+/// Mountinfo writes a space, tab, newline or backslash in a path as an octal escape.
+fn unescape(field: &str) -> PathBuf {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(value) = escaped_byte(bytes, index) {
+            out.push(value);
+            index += 4;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    PathBuf::from(OsStr::from_bytes(&out))
+}
+
+fn escaped_byte(bytes: &[u8], index: usize) -> Option<u8> {
+    if bytes.get(index) != Some(&b'\\') || index + 4 > bytes.len() {
+        return None;
+    }
+    let digits = &bytes[index + 1..index + 4];
+    if digits.iter().any(|digit| !(b'0'..=b'7').contains(digit)) {
+        return None;
+    }
+    let value = digits
+        .iter()
+        .fold(0u16, |acc, digit| acc * 8 + u16::from(digit - b'0'));
+    u8::try_from(value).ok()
+}
+
+fn ancestor_ids(path: &Path, mounts: &[Mount]) -> Result<Vec<(u64, u64)>, Failure> {
     let mut ids = Vec::new();
+    let mut seen = BTreeSet::new();
+    collect_ancestors(path, mounts, &mut ids, &mut seen, Chain::Visible, 0)?;
+    Ok(ids)
+}
+
+fn collect_ancestors(
+    path: &Path,
+    mounts: &[Mount],
+    ids: &mut Vec<(u64, u64)>,
+    seen: &mut BTreeSet<PathBuf>,
+    chain: Chain,
+    depth: usize,
+) -> Result<(), Failure> {
+    if depth > MAX_BIND {
+        return Err(undetermined());
+    }
     let mut current = path.parent().map(Path::to_path_buf);
     while let Some(dir) = current {
-        if dir.as_os_str().is_empty() {
+        if dir.as_os_str().is_empty() || !seen.insert(dir.clone()) {
             break;
         }
-        let meta = fs::symlink_metadata(&dir).map_err(|error| failed(error.to_string()))?;
-        if !meta.is_dir() {
-            return Err(failed(format!("{} is not a directory", dir.display())));
+        ids.push(directory_inode(&dir, chain)?);
+        if let Some(mount) = mount_at(&dir, mounts) {
+            if let Some(source) = bind_source(mount, mounts)? {
+                collect_ancestors(&source, mounts, ids, seen, Chain::Source, depth + 1)?;
+            }
         }
-        ids.push((meta.dev(), meta.ino()));
         current = dir.parent().map(Path::to_path_buf);
     }
-    Ok(ids)
+    Ok(())
+}
+
+fn directory_inode(dir: &Path, chain: Chain) -> Result<(u64, u64), Failure> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(_) if chain == Chain::Source => return Err(undetermined()),
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    if !meta.is_dir() {
+        return Err(if chain == Chain::Source {
+            undetermined()
+        } else {
+            failed(format!("{} is not a directory", dir.display()))
+        });
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn mount_at<'a>(dir: &Path, mounts: &'a [Mount]) -> Option<&'a Mount> {
+    mounts.iter().rev().find(|mount| mount.point == dir)
+}
+
+/// The host path of a bind whose filesystem root is a subdirectory, or `None` when the mount is
+/// that filesystem's own root. No visible mount of the same device means the source is hidden.
+fn bind_source(mount: &Mount, mounts: &[Mount]) -> Result<Option<PathBuf>, Failure> {
+    if mount.root == Path::new("/") {
+        return Ok(None);
+    }
+    let base = mounts
+        .iter()
+        .filter(|other| {
+            other.device == mount.device
+                && other.root != mount.root
+                && mount.root.starts_with(&other.root)
+        })
+        .max_by_key(|other| other.root.as_os_str().len());
+    let Some(base) = base else {
+        return Err(undetermined());
+    };
+    let rest = mount
+        .root
+        .strip_prefix(&base.root)
+        .map_err(|_| undetermined())?;
+    Ok(Some(base.point.join(rest)))
 }
 
 fn open_archive(path: &Path) -> Result<File, Failure> {
@@ -392,12 +557,7 @@ fn install(
     publish(&stage.path, dest, place)?;
     if let Err(error) = confirm(system, parent, dest, want) {
         return Err(restore_after(
-            system,
-            parent,
-            &stage.path,
-            dest,
-            place,
-            error,
+            system, parent, &mut stage, dest, place, error,
         ));
     }
     // Commit point. The destination holds the new tree, the read-back matched, and the parent
@@ -431,16 +591,29 @@ fn confirm(
 fn restore_after(
     system: &impl System,
     parent: &Path,
-    stage: &Path,
+    stage: &mut Stage,
     dest: &Path,
     place: Place,
     error: Failure,
 ) -> Failure {
-    match undo(system, parent, stage, dest, place) {
+    match undo(system, parent, &stage.path, dest, place) {
         Ok(()) => error,
-        Err(restore) => Failure::new(
+        Err(Undo::Kept(detail)) => {
+            // The reverse exchange failed. The stage path still holds the previous tree, and
+            // dropping an armed stage would delete that recovery copy.
+            stage.disarm();
+            Failure::new(
+                "archive.restore_failed",
+                format!(
+                    "{}; {detail}; the previous tree remains at {}",
+                    error.detail,
+                    stage.path.display()
+                ),
+            )
+        }
+        Err(Undo::Lost(detail)) => Failure::new(
             "archive.restore_failed",
-            format!("{}; {}", error.detail, restore.detail),
+            format!("{}; {detail}", error.detail),
         ),
     }
 }
@@ -454,25 +627,37 @@ fn publish(stage: &Path, dest: &Path, place: Place) -> Result<(), Failure> {
     }
 }
 
+/// Why putting the previous tree back failed. `Kept` means that tree is still at the stage path.
+enum Undo {
+    Kept(String),
+    Lost(String),
+}
+
 fn undo(
     system: &impl System,
     parent: &Path,
     stage: &Path,
     dest: &Path,
     place: Place,
-) -> Result<(), Failure> {
+) -> Result<(), Undo> {
     match place {
         Place::Create => {
-            fs::remove_dir_all(dest).map_err(|error| failed(format!("restore: {error}")))?;
+            fs::remove_dir_all(dest).map_err(|error| Undo::Lost(format!("restore: {error}")))?;
         }
-        Place::Exchange => exchange(stage, dest)?,
+        Place::Exchange => {
+            exchange(stage, dest).map_err(|error| Undo::Kept(error.detail))?;
+        }
     }
     system
         .sync_dir(parent)
-        .map_err(|error| failed(format!("restore: {error}")))
+        .map_err(|error| Undo::Lost(format!("restore: {error}")))
 }
 
 fn exchange(left: &Path, right: &Path) -> Result<(), Failure> {
+    #[cfg(test)]
+    if block_reverse_exchange() {
+        return Err(failed("exchange: the reverse exchange was interrupted"));
+    }
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         left,
@@ -653,6 +838,7 @@ fn materialize(
             }
             Ok(Body::File {
                 mode: prepared.mode,
+                size,
                 sha256,
             })
         }
@@ -949,14 +1135,16 @@ fn finish(items: Vec<Raw>) -> Result<BTreeMap<PathBuf, Node>, Failure> {
     let mut links = Vec::new();
     for item in items {
         match item.body {
-            Body::File { mode, sha256 } => place(&mut map, item.path, Node::File { mode, sha256 })?,
+            Body::File { mode, size, sha256 } => {
+                place(&mut map, item.path, Node::File { mode, size, sha256 })?;
+            }
             Body::Dir { mode } => place(&mut map, item.path, Node::Dir { mode })?,
             Body::Symlink { target } => place(&mut map, item.path, Node::Symlink { target })?,
             Body::Hardlink { target } => links.push((item.path, target)),
         }
     }
     for (path, target) in links {
-        let Some(Node::File { mode, sha256 }) = map.get(&target) else {
+        let Some(Node::File { mode, size, sha256 }) = map.get(&target) else {
             return Err(refused(format!(
                 "{} is a hard link to a non-file",
                 path.display()
@@ -970,6 +1158,7 @@ fn finish(items: Vec<Raw>) -> Result<BTreeMap<PathBuf, Node>, Failure> {
         }
         let node = Node::File {
             mode: *mode,
+            size: *size,
             sha256: sha256.clone(),
         };
         place(&mut map, path, node)?;
@@ -1026,7 +1215,7 @@ fn installed_owner() -> (u32, u32) {
 }
 
 /// Whether `root` holds `want`, including the root directory. The walk stops at the first
-/// difference and does not read a file once its name, type, owner or mode already differs.
+/// difference and does not read a file once its name, type, owner, mode or length already differs.
 fn agrees(root: &Path, want: &BTreeMap<PathBuf, Node>) -> Result<bool, Failure> {
     let owner = installed_owner();
     let meta = fs::symlink_metadata(root).map_err(|error| failed(error.to_string()))?;
@@ -1107,11 +1296,18 @@ fn entry_agrees(
             }
             walk_agree(path, rel, want, kids, owner)
         }
-        Node::File { mode, sha256 } => {
-            if !meta.is_file() || !same_owner || meta.mode() & COMPARE_MODE != *mode {
+        Node::File { mode, size, sha256 } => {
+            if !meta.is_file()
+                || !same_owner
+                || meta.mode() & COMPARE_MODE != *mode
+                || meta.len() != *size
+            {
                 return Ok(false);
             }
-            Ok(&hash_path(path)? == sha256)
+            match file_digest(path, *size)? {
+                Some(digest) => Ok(digest == *sha256),
+                None => Ok(false),
+            }
         }
         Node::Symlink { target } => {
             if !meta.file_type().is_symlink() || !same_owner {
@@ -1124,27 +1320,33 @@ fn entry_agrees(
     }
 }
 
-fn hash_path(path: &Path) -> Result<String, Failure> {
+/// The digest of the opened file when it is still a regular file of `size` bytes. A different
+/// length returns `None` before any byte is read. The read itself stops at `size`.
+fn file_digest(path: &Path, size: u64) -> Result<Option<String>, Failure> {
     let mut file = File::options()
         .read(true)
         .custom_flags(NOFOLLOW)
         .open(path)
         .map_err(|error| failed(format!("{}: {error}", path.display())))?;
-    hash_file(&mut file).map_err(|error| failed(format!("{}: {error}", path.display())))
+    let meta = file
+        .metadata()
+        .map_err(|error| failed(format!("{}: {error}", path.display())))?;
+    if !meta.is_file() || meta.len() != size {
+        return Ok(None);
+    }
+    match hash_bounded(&mut file, size) {
+        Ok(digest) => Ok(Some(digest)),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(error) => Err(failed(format!("{}: {error}", path.display()))),
+    }
 }
 
-fn hash_file(file: &mut File) -> io::Result<String> {
+fn hash_bounded(file: &mut File, size: u64) -> io::Result<String> {
     file.seek(io::SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; CHUNK];
-    loop {
-        let count = file.read(&mut buf)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buf[..count]);
-    }
-    Ok(hex(&hasher.finalize()))
+    let digest = drain(file, None, size)?;
+    #[cfg(test)]
+    note_hashed(size);
+    Ok(digest)
 }
 
 fn sync_tree(dir: &Path) -> Result<(), Failure> {
@@ -1187,7 +1389,37 @@ enum Fault {
 thread_local! {
     static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
     static WRITTEN: Cell<usize> = const { Cell::new(0) };
+    static REVERSE: Cell<bool> = const { Cell::new(false) };
+    static EXCHANGES: Cell<usize> = const { Cell::new(0) };
+    static HASHED: Cell<u64> = const { Cell::new(0) };
     static SWAP: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn block_reverse_exchange() -> bool {
+    if !REVERSE.with(Cell::get) {
+        return false;
+    }
+    EXCHANGES.with(|cell| {
+        let seen = cell.get();
+        cell.set(seen.saturating_add(1));
+        seen > 0
+    })
+}
+
+#[cfg(test)]
+fn note_hashed(bytes: u64) {
+    HASHED.with(|cell| cell.set(cell.get().saturating_add(bytes)));
+}
+
+#[cfg(test)]
+fn reset_hashed() {
+    HASHED.with(|cell| cell.set(0));
+}
+
+#[cfg(test)]
+fn hashed_bytes() -> u64 {
+    HASHED.with(Cell::get)
 }
 
 #[cfg(test)]
@@ -1221,6 +1453,7 @@ fn finish_files(count: usize) -> Result<(), Failure> {
             path: PathBuf::from(format!("f{index:06}")),
             body: Body::File {
                 mode: 0o644,
+                size: 1,
                 sha256: digest.clone(),
             },
         });
@@ -1247,6 +1480,14 @@ impl Interrupt {
         Self
     }
 
+    /// Fail the read-back, then fail the exchange that would put the previous tree back.
+    pub(crate) fn reverse_exchange() -> Self {
+        FAULT.with(|cell| cell.set(Some(Fault::BeforeCommit)));
+        REVERSE.with(|cell| cell.set(true));
+        EXCHANGES.with(|cell| cell.set(0));
+        Self
+    }
+
     /// Fail while removing the previous tree, after read-back and the parent sync.
     pub(crate) fn during_cleanup() -> Self {
         FAULT.with(|cell| cell.set(Some(Fault::Cleanup)));
@@ -1258,6 +1499,8 @@ impl Interrupt {
 impl Drop for Interrupt {
     fn drop(&mut self) {
         FAULT.with(|cell| cell.set(None));
+        REVERSE.with(|cell| cell.set(false));
+        EXCHANGES.with(|cell| cell.set(0));
     }
 }
 

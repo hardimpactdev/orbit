@@ -540,6 +540,50 @@ fn a_failed_read_back_restores_the_previous_tree() {
 }
 
 #[test]
+fn a_failed_reverse_exchange_keeps_the_previous_tree() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest")).expect("dest");
+    write_file(&root, "/work/dest/keep", b"stay");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let directory = inode(&root, "/work/dest");
+    let file = inode(&root, "/work/dest/keep");
+    let _guard = Interrupt::reverse_exchange();
+    let input = order("/work/release.tar", &digest, "/work/dest", "tar");
+    let failure = archive_unpack(&root, &input).expect_err("the exchange back fails");
+    assert_eq!(failure.code, "archive.restore_failed");
+    assert!(
+        failure.detail.contains("the previous tree remains at"),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+    assert!(!root.path("/work/dest/keep").exists());
+    let left = hidden(&root, "/work");
+    assert_eq!(
+        left.len(),
+        1,
+        "the recovery copy stays beside the destination"
+    );
+    let saved = root.path("/work").join(&left[0]);
+    assert_eq!(
+        fs::read_to_string(saved.join("keep")).expect("keep"),
+        "stay"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&saved).expect("saved").ino(),
+        directory
+    );
+    assert_eq!(
+        fs::symlink_metadata(saved.join("keep"))
+            .expect("file")
+            .ino(),
+        file
+    );
+    assert!(failure.detail.contains(&left[0]), "{}", failure.detail);
+}
+
+#[test]
 fn a_failed_read_back_on_create_removes_the_new_tree() {
     let root = root();
     fs::create_dir_all(root.path("/work")).expect("parent");
@@ -725,4 +769,191 @@ fn replay_requires_the_installed_owner_and_full_mode() {
             .gid(),
         gid
     );
+}
+
+#[test]
+fn a_longer_file_is_rejected_before_it_is_hashed() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let input = order("/work/release.tar", &digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &input).expect("first"), 1);
+    let grown = fs::OpenOptions::new()
+        .write(true)
+        .open(root.path("/work/dest/file"))
+        .expect("open");
+    grown.set_len(8 * 1024 * 1024).expect("grow");
+    drop(grown);
+    super::reset_hashed();
+    assert_eq!(archive_unpack(&root, &input).expect("replace"), 1);
+    assert!(
+        super::hashed_bytes() < 1024 * 1024,
+        "hashed {} bytes of a longer file",
+        super::hashed_bytes()
+    );
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+    assert_eq!(
+        fs::metadata(root.path("/work/dest/file"))
+            .expect("meta")
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn a_same_length_change_is_hashed_and_replaced() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let input = order("/work/release.tar", &digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &input).expect("first"), 1);
+    fs::write(root.path("/work/dest/file"), b"xxxx").expect("drift");
+    super::reset_hashed();
+    assert_eq!(archive_unpack(&root, &input).expect("replace"), 1);
+    assert!(
+        super::hashed_bytes() > 0,
+        "the same-length file was not hashed"
+    );
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+}
+
+#[test]
+fn a_size_mismatch_does_not_hash_the_opened_file() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let path = root.path("/work/file");
+    fs::write(&path, b"abcdefghij").expect("write");
+    super::reset_hashed();
+    assert_eq!(super::file_digest(&path, 4).expect("digest"), None);
+    assert_eq!(super::hashed_bytes(), 0);
+}
+
+#[test]
+fn the_opened_file_is_hashed_only_up_to_its_expected_length() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let path = root.path("/work/file");
+    fs::write(&path, b"abcdefghij").expect("write");
+    let mut file = fs::File::open(&path).expect("open");
+    super::reset_hashed();
+    let digest = super::hash_bounded(&mut file, 4).expect("hash");
+    assert_eq!(digest, sha256(b"abcd"));
+    assert_ne!(digest, sha256(b"abcdefghij"));
+    assert_eq!(super::hashed_bytes(), 4);
+}
+
+#[test]
+fn an_unresolved_bind_is_not_treated_as_disjoint() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest")).expect("dest");
+    fs::create_dir_all(root.path("/work/alias")).expect("alias");
+    fs::write(root.path("/work/alias/pkg.tar"), b"x").expect("archive");
+    let mounts = vec![super::Mount {
+        device: "9:9".to_owned(),
+        root: Path::new("/hidden/nested").to_path_buf(),
+        point: root.path("/work/alias"),
+    }];
+    let failure = super::prove_disjoint(
+        &root.path("/work/alias/pkg.tar"),
+        &root.path("/work/dest"),
+        &mounts,
+    )
+    .expect_err("disjointness is unknown");
+    assert_eq!(failure.code, "host.input_invalid");
+    assert!(
+        failure.detail.contains("cannot be proved disjoint"),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(
+        fs::read(root.path("/work/alias/pkg.tar")).expect("archive"),
+        b"x"
+    );
+}
+
+#[test]
+fn a_descendant_bind_hides_the_destination_from_the_path_walk() {
+    use std::fmt::Write as _;
+    let test = std::env::current_exe().expect("the test binary");
+    let inner = [
+        "--exact",
+        "archive::archive_tests::a_descendant_bind_in_a_namespace",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ];
+    let mut tried = String::new();
+    for launcher in [
+        &["unshare", "--user", "--map-root-user", "--mount", "--"][..],
+        &[
+            "sudo",
+            "-n",
+            "unshare",
+            "--mount",
+            "--propagation",
+            "private",
+            "--",
+        ][..],
+    ] {
+        let held = std::process::Command::new(launcher[0])
+            .args(&launcher[1..])
+            .arg(&test)
+            .args(inner)
+            .output()
+            .expect("a launcher");
+        let (out, err) = (
+            String::from_utf8_lossy(&held.stdout),
+            String::from_utf8_lossy(&held.stderr),
+        );
+        if out.contains("bind mounts made") {
+            assert!(
+                held.status.success() && out.contains("1 passed"),
+                "{launcher:?}: {out}{err}"
+            );
+            return;
+        }
+        let _ = writeln!(tried, "{launcher:?}: {out}{err}");
+    }
+    panic!("no launcher could make the bind mounts:\n{tried}");
+}
+
+/// The archive is reached through a bind of a directory inside the destination. The path walk
+/// never sees the destination root, and the unpack is refused before it writes.
+#[test]
+#[ignore = "runs inside the namespace that a_descendant_bind_hides_the_destination_from_the_path_walk makes"]
+fn a_descendant_bind_in_a_namespace() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest/nested")).expect("nested");
+    fs::write(root.path("/work/dest/keep"), b"stay").expect("keep");
+    let (bytes, digest) = release("tar");
+    fs::write(root.path("/work/dest/nested/pkg.tar"), &bytes).expect("archive");
+    fs::create_dir_all(root.path("/work/alias")).expect("alias");
+    let mounted = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg(root.path("/work/dest/nested"))
+        .arg(root.path("/work/alias"))
+        .status()
+        .expect("mount");
+    assert!(mounted.success(), "bind mount");
+    println!("bind mounts made");
+    let input = order("/work/alias/pkg.tar", &digest, "/work/dest", "tar");
+    let failure = archive_unpack(&root, &input).expect_err("overlap");
+    assert_eq!(failure.code, "host.input_invalid");
+    assert!(failure.detail.contains("overlap"), "{}", failure.detail);
+    assert_eq!(
+        fs::read(root.path("/work/dest/keep")).expect("keep"),
+        b"stay"
+    );
+    assert_eq!(
+        fs::read(root.path("/work/dest/nested/pkg.tar")).expect("archive"),
+        bytes
+    );
+    assert_eq!(hidden(&root, "/work"), Vec::<String>::new());
+    assert!(std::process::Command::new("umount")
+        .arg(root.path("/work/alias"))
+        .status()
+        .expect("umount")
+        .success());
 }
