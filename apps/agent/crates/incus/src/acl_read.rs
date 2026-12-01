@@ -30,7 +30,7 @@ pub enum AclRead {
         egress: Vec<AclRule>,
         /// The URL of each resource that uses it, as Incus answers them.
         used_by: Vec<String>,
-        /// The `ETag` of this GET. `incus.acl.ensure` sends it back as the write's `If-Match`.
+        /// The `ETag` of this GET. `incus.acl.ensure` sends it back as the `PUT`'s `If-Match`.
         etag: String,
     },
 }
@@ -480,12 +480,12 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_etag_does_not_delete_and_a_bad_etag_sends_nothing() {
+    fn an_etag_on_a_delete_is_refused_before_any_delete_and_a_bad_etag_sends_nothing() {
         let fake = Fake::new();
         let target = "/1.0/network-acls/a1?project=p1";
         fake.insert(target, document(json!([])));
         fake.revise(target, document(json!([endpoint("80", "concurrent")])));
-        let stale = json!({
+        let mut order = json!({
             "socket": fake.socket(),
             "project": "p1",
             "name": "a1",
@@ -493,14 +493,36 @@ mod tests {
             "timeout_ms": 2000,
             "etag": "\"t1\""
         });
-        assert_eq!(code(acl_ensure(&stale)).err(), Some("incus.acl_changed"));
+        // "t1" is the ETag from before the revise; "t2" is the live one. Both are the same input refusal.
+        for etag in ["\"t1\"", "\"t2\""] {
+            order["etag"] = json!(etag);
+            let before = fake.calls().len();
+            let failure = acl_ensure(&order).expect_err("etag on a delete");
+            assert_eq!(failure.code, "incus.input_invalid");
+            assert_eq!(failure.detail, "absent takes no etag");
+            assert_eq!(fake.calls().len(), before, "refused before any DELETE");
+        }
         assert_eq!(
             ports(&fake.doc(target).expect("not deleted")),
             vec!["80".to_owned()]
         );
-        let mut bad = stale;
-        bad["etag"] = json!("\"t2\"\r\nX: y");
-        bad["state"] = json!("present");
+        order.as_object_mut().expect("an object").remove("etag");
+        assert_eq!(code(acl_ensure(&order)).ok(), Some(1));
+        let calls = fake.calls();
+        let delete = calls
+            .iter()
+            .find(|call| call.method == "DELETE")
+            .expect("one delete");
+        assert_eq!(delete.if_match, None, "DELETE carries no If-Match");
+        assert!(fake.doc(target).is_none(), "the revised ACL is deleted");
+        let bad = json!({
+            "socket": fake.socket(),
+            "project": "p1",
+            "name": "a1",
+            "state": "present",
+            "timeout_ms": 2000,
+            "etag": "\"t2\"\r\nX: y"
+        });
         let before = fake.calls().len();
         assert_eq!(code(acl_ensure(&bad)).err(), Some("incus.input_invalid"));
         assert_eq!(fake.calls().len(), before, "a bad etag sends no request");

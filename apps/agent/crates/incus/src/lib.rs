@@ -196,7 +196,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (9, "incus.instance.read", &["incus.instance.read_devices"]),
         // `incus.volume.ensure` takes `take_from` on `present`: a missing volume is first renamed from that one of the same source.
         (9, "incus.volume.ensure", &["incus.volume.ensure_take"]),
-        // `incus.acl.ensure` takes `etag`: the `If-Match` of the read the write was planned from.
+        // `incus.acl.ensure` takes `etag` on `present`: the `PUT`'s `If-Match`. A delete takes none.
         (9, "incus.acl.ensure", &["incus.acl.ensure_etag"]),
     ]
 }

@@ -70,8 +70,9 @@ struct Rule {
 ///
 /// Present: creates the ACL, or replaces its description, configuration and rules when any differs. The `PUT` uses the
 /// order's `etag` when the Gateway sends the one its read planned from, and the `ETag` of this call's own read otherwise.
-/// A live `ETag` that is not the order's fails `incus.acl_changed` and writes nothing. Absent: deletes it only when
-/// nothing uses it, and only under `etag` when the order sends one. Answers the number of changes, 0 on a repeat.
+/// A live `ETag` that is not the order's fails `incus.acl_changed` and writes nothing. Absent deletes an unused ACL.
+/// `etag` applies to the `PUT` only. A delete is not conditional on Incus 7.0.2, so an order that sets `etag` and
+/// deletes fails `incus.input_invalid` before any request. Answers the number of changes, 0 on a repeat.
 ///
 /// # Errors
 ///
@@ -111,6 +112,10 @@ pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
             "absent takes no description, config or rules",
         ));
     }
+    // Incus 7.0.2's DELETE never checks If-Match, so an etag here would promise a condition the backend cannot keep.
+    if input.state == State::Absent && input.etag.is_some() {
+        return Err(Failure::new("incus.input_invalid", "absent takes no etag"));
+    }
     if input.etag.as_ref().is_some_and(|etag| !etag_token(etag)) {
         return Err(Failure::new(
             "incus.input_invalid",
@@ -126,10 +131,7 @@ pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
     let found = client.get(&path)?;
     match input.state {
         State::Absent => {
-            let Some((acl, etag)) = found else { return Ok(0) };
-            if !same_version(input.etag.as_deref(), etag.as_deref()) {
-                return Err(changed(&path));
-            }
+            let Some((acl, _)) = found else { return Ok(0) };
             if acl["used_by"]
                 .as_array()
                 .is_some_and(|used| !used.is_empty())
@@ -139,7 +141,7 @@ pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
                     format!("{} is used by {}", input.name, acl["used_by"]),
                 ));
             }
-            write(&client, "DELETE", &path, None, input.etag.as_deref())?;
+            write(&client, "DELETE", &path, None, None)?;
             match client.get(&path)? {
                 None => Ok(1),
                 Some(_) => Err(not_converged(&input.name)),

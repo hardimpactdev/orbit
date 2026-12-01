@@ -1681,7 +1681,7 @@ Each speaks the Incus REST API over its unix socket and runs no command. The soc
 
 | Primitive | Input | Work |
 | --- | --- | --- |
-| `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket` and `etag`; `present` also takes `description`, `config` and rules | Creates the ACL, or replaces a differing description, configuration or rules with `PUT` under the given `ETag`, else its own read. `absent` deletes an unused ACL, else `incus.acl_in_use`. |
+| `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket`; `present` also takes `description`, `config`, rules and `etag` | Creates the ACL, or replaces a differing description, configuration or rules with `PUT` under the given `ETag`, else its own read. `absent` deletes an unused ACL, else `incus.acl_in_use`. |
 | `incus.device.ensure` | `project`, `instance`, `device` (the device key), `state`, `timeout_ms`, optional `socket`; `present` takes `config`, a string map with a `type` | Reads the instance's own devices and writes them back with `PUT` under the `ETag` it read, with only that key set or removed |
 | `incus.volume.ensure` | `project`, `pool`, `name` (a custom volume), `state`, `timeout_ms`, optional `socket`; `present` takes `source` and optional `config` and `take_from`; `absent` takes optional `with_snapshots` | `present` copies the source without its snapshots and sets each given key that differs; `absent` deletes exactly that custom volume when nothing uses it and, without `with_snapshots`, it holds no snapshot or backup |
 
@@ -1762,7 +1762,7 @@ An answer for another name or project, without a string description, with a conf
 
 The read is how a flow learns the rules it does not own. `instance.connection_environment` adds connection rules and reconciles the descriptions it owns. `instance.node_service_detach` replaces the rules whose description starts with its own prefix. The bridge writer adds and removes endpoint rules on one ACL. Each of those steps reads one ACL, decides the full desired rules in the Gateway, and writes them with `incus.acl.ensure`.
 
-`incus.acl.ensure` takes optional `etag` (feature `incus.acl.ensure_etag`). The Gateway sends the `ETag` from this read. The `PUT` and a delete use it as `If-Match`. A live `ETag` that differs fails `incus.acl_changed` and writes nothing, so the caller reads again and plans again. Without `etag`, the `PUT` uses the `ETag` of ensure's own read. An earlier executor refuses the unknown field. The feature has no version gate.
+`incus.acl.ensure` takes optional `etag` (feature `incus.acl.ensure_etag`). `etag` applies to the `PUT` only. The Gateway sends the `ETag` from this read, and that `PUT` uses it as `If-Match`. A live `ETag` that differs fails `incus.acl_changed` and writes nothing, so the caller reads again and plans again. Without `etag`, the `PUT` uses the `ETag` of ensure's own read. A delete is not conditional on this Incus, so `etag` with `absent` fails `incus.input_invalid` before any DELETE. An earlier executor refuses the unknown field. The feature has no version gate.
 
 The bridge writer also keeps host files and reads Docker's DNAT table. Those are not Incus resources, and no primitive holds them. Withdrawal discovery is an open migration step. It still lists every live ACL whose name is `instance-` and a number, including a leftover the Gateway does not know. `incus.acl.read` is not that inventory. Checking only names the Gateway knows can remove a shared bridge rule while another live ACL still admits the endpoint. That live list stays until a replacement is proved.
 
@@ -1863,7 +1863,7 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 | `incus.instance.ensure_config` | `incus.instance.ensure` | `config` with `source` |
 | `incus.instance.read_devices` | `incus.instance.read` | `devices: true` |
 | `incus.volume.ensure_take` | `incus.volume.ensure` | `take_from` on `present` |
-| `incus.acl.ensure_etag` | `incus.acl.ensure` | `etag` on a present or absent write |
+| `incus.acl.ensure_etag` | `incus.acl.ensure` | `etag` on the `PUT` only |
 
 ### The docker family
 
