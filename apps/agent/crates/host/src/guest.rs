@@ -1,6 +1,7 @@
 //! A verified local container, reached through its init's root on this host: what `file.read` `filesystem` and `seal_to`,
 //! `hostname.ensure`, `file.line.ensure` and `json.ensure` with `at` act inside. `dotenv.ensure` with `at` uses the same root
-//! for its type check, the read of that inode and its rename. No `incus file` call reads or writes through these walks, so no
+//! for its type check, the read of that inode, the hard link it reads the owner from and its rename. No `incus file` call reads
+//! or writes through these walks, so no
 //! probe is ever separate from the act: every path walks from one descriptor of the container's root with `openat2`, and the
 //! entry itself is opened, read or renamed through the descriptor of its verified parent.
 //!
