@@ -20,7 +20,9 @@ case $action in
         printf 'source='; cat "$release/source"
         fx up "$NAME"
         fx in "$NAME" -- "$B/proof/control" "$D" "$release" "$leg"
-        fx target "$NAME" -- sh -ec 'rm -f /usr/local/share/ca-certificates/orbit-managed-root-ca.crt; cat >/etc/caddy/Caddyfile; systemctl reload caddy.service' <"$D/catalog.Caddyfile"
+        # Replace inherited public trust only inside the disposable target overlay.
+        fx target "$NAME" -- sh -ec 'cat >/usr/local/share/ca-certificates/orbit-managed-root-ca.crt; chmod 0644 /usr/local/share/ca-certificates/orbit-managed-root-ca.crt; update-ca-certificates --fresh >/dev/null' <"$D/ca/root.pem"
+        fx target "$NAME" -- sh -ec 'cat >/etc/caddy/Caddyfile; systemctl reload caddy.service' <"$D/catalog.Caddyfile"
         ;;
     before)
         test "$(fx in "$NAME" -- getent ahostsv4 "$domain" | awk 'NR==1 {print $1}')" = 10.231.0.2
@@ -49,6 +51,7 @@ case $action in
         printf 'elapsed_ms=%d\n' "$elapsed"
         if [[ $status != succeeded ]]; then
             sqlite3 -json "$D/gateway.sqlite" "select name,action,status,sends,error_code,case when action = 'posix.acl.ensure' then output end as acl_output from operation_engine_steps where operation_id=$id"
+            grep '^{' "$D/tap.log" | jq -sc --arg p "$id:" '[.[] | select((.body.line.operation? // "") | tostring | startswith($p)) | .body.line | select(.status=="failed") | {action,operation,status,code,detail}]' 
             tail -15 "$D/queue.log" | sed -E 's#(/home/orbit/rc-r2/[^ ]*/keys/)[^ ]+#\1[redacted]#g'
             exit 1
         fi
@@ -56,10 +59,10 @@ case $action in
         fx in "$NAME" -- curl --noproxy '*' -fsS --max-time 5 --cacert "$D/routing/cert" "$api/api/v1/routes/$route" \
             | jq -e --arg d "$domain" '.data | select(.status=="active" and .publication=="private" and .domain==$d and .target.instance_id==1) | {id,domain,status,publication,target}'
         # The tap never acknowledges the executor queue. Restrict its evidence to this Operation.
-        jq -sc --arg p "$id:" '[.[] | select((.body.payload.operation? // .body.line.operation? // "") | tostring | startswith($p))]
+        grep '^{' "$D/tap.log" | jq -sc --arg p "$id:" '[.[] | select((.body.payload.operation? // .body.line.operation? // "") | tostring | startswith($p))]
             | {orders:[.[] | select(.subject | endswith(".orders")) | .body.payload | {action,operation,nonce}],
                receipts:[.[] | select(.subject | startswith("orbit.receipts.")) | .body.line | {operation,action,status}]}
-            | . + {signed_orders:(.orders|length), receipt_count:(.receipts|length)}' "$D/tap.log"
+            | . + {signed_orders:(.orders|length), receipt_count:(.receipts|length)}' 
         sqlite3 "$D/gateway.sqlite" "select 'bound_run='||coalesce(json_extract(state,'$.swamp_run_id'),'none')||
             ' owner='||coalesce(json_extract(state,'$.engine.owner'),'php') from operations where id=$id"
         ;;
