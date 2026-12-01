@@ -15,7 +15,7 @@ cases:
     and orders are unchanged after a 1 s settle; the first Operation still has exactly one order.
   native: {workflow: fw-proof-admission, job: retry-key, step: retry-key}
   preconditions: [retry-key-success-accepted, retry-key-success-done]
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: changed-input
   baseline:
   - {section: "== same-key retry (HTTP, then MCP, key k-success)", check: "the same key with another input: 409 operation.idempotency_conflict"}
@@ -25,7 +25,7 @@ cases:
     also sends the same call over MCP and expects the error result {"status":409,"error":{"code":"operation.idempotency_conflict"}}
     (not in the baseline).
   native: {workflow: fw-proof-admission, job: changed-input, step: changed-input}
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: repeat-rule
   baseline:
   - {section: "== repeat with a fresh key (MCP, key k-repeat)", check: "MCP: a new queued Operation"}
@@ -40,7 +40,7 @@ cases:
     numbered` and the ufw-user-input iptables chain are the same as before.
   native: {workflow: fw-proof-admission, job: repeat-rule, step: repeat-rule}
   preconditions: [repeat-rule-accepted]
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: protected-ssh
   baseline:
   - {section: "== protected access", check: "HTTP 22 from any: 202, succeeded, skipped"}
@@ -55,7 +55,7 @@ cases:
     no new order.
   native: {workflow: fw-proof-admission, job: protected-ssh, step: protected-ssh}
   preconditions: [protected-ssh-ids]
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: invalid-input
   baseline:
   - {section: "== rejected admission", check: "validation (port 70000, protocol any)"}
@@ -65,7 +65,7 @@ cases:
     422 validation.failed with details {"protocol":["The selected protocol is invalid."],"port":["The port must be from 1
     to 65535 or an ordered bounded range."]}, over HTTP and as an MCP error result; nothing recorded or sent.
   native: {workflow: fw-proof-admission, job: invalid-input, step: invalid-input}
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: malformed-key
   baseline:
   - {section: "== rejected admission", check: "a malformed Idempotency-Key"}
@@ -74,14 +74,14 @@ cases:
     Idempotency-Key "bad key!": 422 validation.failed with details on Idempotency-Key, over HTTP and as an MCP error result;
     nothing recorded or sent.
   native: {workflow: fw-proof-admission, job: malformed-key, step: malformed-key}
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: unsupported-node
   baseline:
   - {section: "== rejected admission", check: "not a Linux Node"}
   - {section: "== rejected admission", check: "nothing recorded or sent"}
   expectation: Node 3 (darwin), 422 firewall.platform_unsupported over HTTP and MCP; nothing recorded or sent.
   native: {workflow: fw-proof-admission, job: unsupported-node, step: unsupported-node}
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: missing-grant
   baseline:
   - {section: "== rejected admission", check: "no access to Node 2"}
@@ -90,7 +90,7 @@ cases:
     From 127.0.0.2 (Node 4, no access edge): 403 node_access.required over HTTP and over MCP from the same address;
     nothing recorded or sent.
   native: {workflow: fw-proof-admission, job: missing-grant, step: missing-grant}
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: conflicting-rule
   baseline:
   - {section: "== rejected admission", check: "conflicts with the deny on 9000/tcp"}
@@ -98,21 +98,21 @@ cases:
   - {section: "== rejected admission", check: "nothing recorded or sent"}
   expectation: 9000/tcp from any, 409 firewall.rule_conflict over HTTP and as the MCP error result `true {"status":409,...}`; nothing recorded or sent.
   native: {workflow: fw-proof-admission, job: conflicting-rule, step: conflicting-rule}
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: overlapping-rule
   baseline:
   - {section: "== rejected admission", check: "overlaps 8443/tcp from 10.231.0.1"}
   - {section: "== rejected admission", check: "nothing recorded or sent"}
   expectation: 8443 from 10.231.0.1 (no protocol), 409 firewall.rule_overlap over HTTP and MCP; nothing recorded or sent.
   native: {workflow: fw-proof-admission, job: overlapping-rule, step: overlapping-rule}
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 - id: busy-node
   baseline:
   - {section: "== rejected admission", check: "Node 5's firewall is busy"}
   - {section: "== rejected admission", check: "nothing recorded or sent"}
   expectation: Node 5, whose lock the fixture's open Operation holds, 409 operation.target_busy over HTTP and MCP; nothing recorded or sent.
   native: {workflow: fw-proof-admission, job: busy-node, step: busy-node}
-  status: pending
+  status: passed  # native batch b1, fw-proof-admission run c84b868c-0eb8-4bb2-9291-ff9585bc842f
 
 # Differences from the baseline, kept visible.
 deviations:

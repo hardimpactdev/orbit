@@ -5,17 +5,20 @@ description: Migrates one Gateway operation kind from PHP to the Rust Gateway wi
 
 # Migrate a Gateway operation
 
-Start from the kind's real chart, its PHP entry and its executor primitive. Critique the common path with [flow-tighten](../flow-tighten/SKILL.md). Count hops, writes, bus messages and round trips; remove or merge only work whose access, durability, idempotency, verification and failure outcomes survive.
-
-Before coding, render the proposed revision of every chart of the kind (`bin/docs-flows`, docs preview) for review; mark what is implemented and what is only proposed; run `bin/check-flows`.
+Start from the kind's real chart, its PHP entry and its executor primitive. Critique the common path with [flow-tighten](../flow-tighten/SKILL.md). Remove or merge only work whose access, durability, idempotency, verification and failure outcomes survive. Before coding, render the proposed chart (`bin/docs-flows`) for review, marking implemented and proposed, and run `bin/check-flows`.
 
 Build:
 
-- One family handler serves every surface and key the kind supports, such as HTTP, MCP and Idempotency-Key; test against values PHP produced.
-- Boundary types come from the crate that owns them (`orbit-executor-core` for executor orders); add no DTOs.
-- Prove the side effect with the real primitive on a target isolated for it: a retry, a repeat as the kind's contract defines it, rejections, a late receipt and a failure.
+- One family handler serves every surface and key the kind supports, tested against values PHP produced.
+- Use the owning crate's boundary types (`orbit-executor-core` for orders); add no DTOs.
 - Compare PHP and Rust on like-for-like counts and timings; name what is unmeasured.
 
-Parallel lanes own separate kinds and fixtures. Change a shared contract once, with one owner.
+Prove natively in Swamp:
 
-After each migration, keep only proven, reusable lessons and replace stale ones.
+- **Where:** run in an already provisioned disposable Swamp, such as a nested Gateway, under its own identity, in a separate repository. Never copy a credential.
+- **Adapter:** a small one only enters isolated namespaces and drives fault processes. Requests (`curl --noproxy`), bounded waits, reads and `assert` steps stay in the workflow.
+- **Fixtures:** each run gets its own fixture: namespaces, broker, database and target. A last job tears it down whatever happened and asserts nothing is left. Gate the act on its precondition.
+- **Lanes:** one author per workflow and scenario map. The parent owns the fixture, the reference case and the `type: workflow` composition that shows the overlap.
+- **Evidence:** a case counts only with its run id, job, assert, observed output and expected expression from native history. Keep failed runs. Record what the original cases file checks and the port does not.
+
+After each migration, keep only proven lessons and replace stale ones.

@@ -22,7 +22,7 @@ cases:
     event and both engines take it; the run succeeds with one order at sends 1 and the rule in ufw. Then one normal
     engine again.
   native: {workflow: fw-proof-recovery, job: D1, steps: [D1a, D1b, D1c, D1d, D1e, D1f, D1g]}
-  status: pending
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
 - id: D2
   baseline:
   - {section: "-- D2 ambiguous acknowledgment", check: "202 although the acknowledgment was lost", expectation: "202 (first field of the post line)", step: D2a}
@@ -34,7 +34,7 @@ cases:
     order. start-<id> replayed is deduplicated; start-<id>-after-window is stored; after 1.5 s: 2 stored starts, still
     one order, step done:1:0 and sequence 4.
   native: {workflow: fw-proof-recovery, job: D2, steps: [D2a, D2b, D2c, D2d]}
-  status: pending
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
 - id: D3
   baseline:
   - {section: "-- D3 crash after the admission commit", check: "the caller got no answer and the Gateway died; the run is committed", expectation: "000:dead:queued:engine-<id>:pending:0:0", step: D3a}
@@ -45,7 +45,7 @@ cases:
     are committed. After a normal serve, the engine's reconciler recovers it: succeeded, one order, the rule in ufw, and
     the same-key retry answers 202 with the same id.
   native: {workflow: fw-proof-recovery, job: D3, steps: [D3a, D3b, D3c]}
-  status: pending
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
 - id: D4
   baseline:
   - {section: "-- D4 crash after the start event, before the 202", check: "the caller got no answer and the Gateway died", expectation: "000:dead", step: D4a}
@@ -55,7 +55,7 @@ cases:
     Serve on crash-after-start-publish: k-d4 (9204) gets no answer and serve is dead. After a normal serve the run goes
     on: succeeded, one stored start, one order, and the same-key retry answers 202 with the same id.
   native: {workflow: fw-proof-recovery, job: D4, steps: [D4a, D4b, D4c]}
-  status: pending
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
 - id: D5
   baseline:
   - {section: "-- D5 engine crash after the step was marked sent", check: "the engine died with the step sent and nothing published", expectation: "dead:sent:1:0:0", step: D5a}
@@ -65,7 +65,7 @@ cases:
     Engine on crash-after-send-commit: k-d5 (9205) is admitted; within 5 s the engine is dead with the step sent:1:0 and
     no order. After a normal engine, the reconciler's nudge resends: succeeded, one order, step done:2:0, the rule in ufw.
   native: {workflow: fw-proof-recovery, job: D5, steps: [D5a, D5b, D5c]}
-  status: pending
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
 - id: D6
   baseline:
   - {section: "-- D6 engine crash after recording the receipt", check: "the engine died with the step done and the run open", expectation: "dead:done:1:0:running", step: D6a}
@@ -78,7 +78,7 @@ cases:
     unacknowledged receipt is redelivered after ack_wait (about 30 s) and counted late only: step done:1:1, Operation
     succeeded at sequence 4.
   native: {workflow: fw-proof-recovery, job: D6, steps: [D6a, D6b, D6c, D6d]}
-  status: pending
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
 - id: D7
   baseline:
   - {section: "-- D7 a duplicate receipt, replayed with a new message id", check: "counted late; the Operation and rule unchanged", expectation: "done:1:<late before + 1>:<[status, sequence, result] of D1 before>:<rule status before>", step: D7a}
@@ -87,7 +87,7 @@ cases:
     D1's applied receipt from the tap, republished on orbit.receipts.2 as dup-<D1 id>: within 5 s D1's late count rises
     by one; D1's [status, sequence, result] and the 9201 rule status are unchanged; D1 still has one order.
   native: {workflow: fw-proof-recovery, job: D7, steps: [D7a, D7b]}
-  status: pending
+  status: passed  # native batch b1, fw-proof-recovery run 84e60391-76fc-4905-8cf8-b0f4302bb8ba
 # Differences from the baseline that a reviewer should know. None changes an expected value.
 notes:
 - >-
