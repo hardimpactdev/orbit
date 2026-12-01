@@ -250,13 +250,17 @@ def switch(owner, firewall=False):
     master = int((D / "fpm.pid").read_text())
     old = subprocess.check_output(["pgrep", "-P", str(master)], text=True).split()
     os.kill(master, signal.SIGUSR2)
+    require(len(old) == 2, "expected two original FPM workers")
     for _ in range(150):
-        if all(not Path("/proc", pid).exists() for pid in old) and (D / "fpm.sock").exists():
+        result = subprocess.run(["pgrep", "-P", str(master)], text=True, capture_output=True)
+        require(result.returncode in (0, 1), "could not read FPM children")
+        new = result.stdout.split()
+        if (len(new) == 2 and all(not Path("/proc", pid).exists() for pid in old)
+                and (D / "fpm.sock").is_socket()):
             break
         time.sleep(.05)
-    require(all(not Path("/proc", pid).exists() for pid in old), "old FPM workers still running")
-    new = subprocess.check_output(["pgrep", "-P", str(master)], text=True).split()
-    require(len(new) == len(old) == 2, "FPM worker count")
+    else:
+        raise AssertionError(f"FPM reload did not finish: old={old}, current={new}")
     reloads.append(dict(owner=owner, master=master, old_workers=old, replacement_workers=new,
                         inflight_operations=DB.execute("select count(*) from operations where status!='succeeded'").fetchone()[0]))
     phase = owner
