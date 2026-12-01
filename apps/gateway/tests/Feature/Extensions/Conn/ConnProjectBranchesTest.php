@@ -291,7 +291,7 @@ it('returns 422 for leading and trailing spaces instead of trimming the substrin
 
 it('returns 409 instance.default_missing when the Project default is not ready', function (): void {
     [$caller, $project, $node] = branchProject();
-    InstanceRuntime::query()->where('node_id', $node->id)->update(['seed_commit' => null]);
+    InstanceRuntime::query()->where('node_id', $node->id)->get()->each->update(['seed_commit' => null]);
 
     branchRequest($caller, "/api/v1/conn/projects/{$project->id}/branches")
         ->assertStatus(409)->assertJsonPath('error.code', 'instance.default_missing');

@@ -41,13 +41,21 @@ export const behavior = {
             // Swamp validates `arguments` before it calls the method.
             execute: async (args: z.input<typeof CreateArgs>, ctx: Context) => {
                 const container = args.intent.container as {clone?: unknown; club_key?: unknown} | null | undefined;
-                // A nested-fleet default's container phases leave in the result file what its start did with the Club key.
-                const file = container?.club_key != null && container.clone == null ? await resultFile(args.folder) : null;
+                // A default's container phases leave in the result file what its start did with the Club key and its promoted seed's agent digest.
+                const file = container != null && container.clone == null ? await resultFile(args.folder) : null;
                 // A failed clone T3 step leaves the part it was running in t3.json, which clone-session-copy brings to `t3_file`.
                 const t3_part = args.container?.t3 === "failed" ? await t3Part(args.t3_file ?? args.folder + "/t3.json") : null;
                 const route_deferred = await routeDeferred(args.intent, args.route, args.folder);
                 const value = createResult(args.intent, {...args, club_key_file: file, t3_part, route_deferred});
                 const result = JSON.parse(value.stdout);
+                if (value.ready && file !== null && typeof file === "object" && (file as Record<string, unknown>).seed_promoted === true) {
+                    const seedFile = file as Record<string, unknown>;
+                    value.stdout = JSON.stringify({
+                        ...result,
+                        seed_promoted: true,
+                        seed_agent_digest: typeof seedFile.seed_agent_digest === "string" ? seedFile.seed_agent_digest : null,
+                    });
+                }
                 if (!value.ready && ["container", "clone"].includes(result.failed_step)) {
                     // The phase owns redaction; preserve its public evidence in the Operation.
                     const written = file ?? await resultFile(args.folder);

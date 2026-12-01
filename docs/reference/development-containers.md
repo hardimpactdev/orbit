@@ -161,7 +161,27 @@ Clone preparation installs the Orbit root CA from `/etc/orbit/agent/ca.pem` into
 
 ### Agent instructions
 
-`InstanceAgentInstructions` renders up to 32 files (32 KiB total) into the container's instruction folder owned by root, alongside an empty `.skills` directory.
+`InstanceAgentInstructions` renders up to 32 files (32 KiB total) into the agent folder `/home/agent/.config/orbit/agent`, owned by root, with the Project's skills under `.skills` (an empty folder when it has none) ([ADR 0259](/decisions/0259-deliver-per-project-agent-instructions-from-documents)).
+
+The container default holds the folder and the four links of Claude Code and Codex (`~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` to its `AGENTS.md`, `~/.claude/skills` and `~/.agents/skills` to its `.skills`). Its seed phase places them before the snapshot, and the [seed manifest](#the-seed-manifest) records them. A clone inherits them from the seed: its create carries no folder content and no instruction link, and its prepare writes, rewrites or links no instruction file.
+
+A default's first create and its first migrate place the folder, its skills and the four links before its first seed, as every later seed run does. A seed run leaves an unchanged folder as it is.
+
+A clone is admitted only from a seed that holds the instructions as they render now. The create reads them before its transaction, and admission compares their digest with `seed_agent_digest`. When they differ, the create waits with `instance.default_seed_in_flight` (409) and the refresh is queued at once. Instructions that break a limit admit the last good seed.
+
+`seed_agent_digest` is the digest that the promoted seed's own manifest holds: the seed placement reads the folder and the links into it from disk (`agent_digest` in the [seed manifest](#the-seed-manifest)). The play reads it right before the snapshot and reports it only when that snapshot becomes the seed. A run that promotes no seed records nothing, and a run that started before the current seed was taken never overwrites it.
+
+`RefreshDefaultAgentInstructions` keeps the seed on the current Documents. A Document change or removal, an extension switch, a default's first seed and a sweep every 30 minutes queue it. It compares the digest of the folder and links that the Documents render now with `seed_agent_digest`.
+
+When they differ, it starts the seed refresh: `instance.php_index` with `seed_refresh` (`triggered_by` `agent-instructions`), at the seed's commit. That run never builds the PHP index. It places the clone files, stops the Processes, [retakes the seed](#a-retake-keeps-the-seed) and starts them again; it runs no fetch, checkout, clean or deploy step.
+
+The job checks again a minute later and stops only when the digests are equal. A busy default, a failed refresh and a store that does not answer wait and try again, for up to six hours per pass.
+
+A sleeping default is woken through the wake path (`instance.wake`), and the refresh follows once it runs. A nested-fleet or proof default takes the refresh too: the run asks for the [seed hold](#the-seed-hold) as its deployment does, and seeds the fleet as it is. Instructions that break a limit keep the last good seed. A create admitted before this rule still names the four links; both clone paths skip any link into the agent folder.
+
+The cutover rule: the Gateway release that carries this rule starts only when no `instance.create` or `tasks.start` create work is in flight, with no queued Swamp create and no issued `instance.prepare` order. Such work was packaged with the agent folder and its links. The executor refuses an older order that still names the folder (`instance.prepare_input_invalid`), but a queued Swamp guest would still write it. The release owner's drain gate checks this before each release.
+
+Every link writer keeps a correct link: the seed placement on the default, the Swamp clone and the executor's `instance.prepare` compare the resolved target, so a relative and an absolute form of the same file are equal. They write only a missing or different link, and a failed inspection fails the run instead of counting as a missing link. The manifest records resolved targets.
 
 ### The machine name
 
@@ -402,6 +422,10 @@ Before deploy steps and the seed snapshot, a default deployment removes untracke
 #### The seed manifest
 
 Right before snapshotting `seed-<commit>`, the default writes shared clone files (`seed_files`) and records `/etc/orbit/seed-manifest.json` (`files`, `links`, `folders`, `bundles`, `nss`, `units`, `workspace_clean`, `services_digest`). Clone preparation reads the manifest and writes only what differs; task copies skip workspace cleaning when `workspace_clean` is true and the commit matches the seed.
+
+`links` holds the agent instruction links, the two trust links in `/etc/ssl/certs`, and the `sockets.target.wants` links of the mail sockets that mail setup left in the default, read from disk; the seed placement enables no socket.
+
+Clone preparation still renders the trust and mail-socket links, because the copy's trust and mail depend on them. A copy of a seed that holds them as rendered finds them in the manifest and writes nothing. A copy gets them placed only when its seed lacks them or differs, such as a seed taken before them or after the Node's Orbit root or mail changed. The agent folder and its links are only inherited.
 
 The default's runtime records whether its seed is composable, `seed_composable`, when a seed take sets `seed_commit` and `seed_taken_at`. It is true when the run's result reports the manifest (`seed_manifest`) and a converted app account (`app_account_converted`). A result that reports neither leaves it null. Only a composable seed lets a clone run [the composed `instance.create` plan](/reference/gateway-engine#a-plan-inside-a-kind-chosen-per-project).
 

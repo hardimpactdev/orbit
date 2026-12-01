@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Domain\Instances\Deployment\InstanceDeploymentIntent;
 use App\Domain\Instances\DevelopmentMail;
 use App\Domain\Instances\InstanceContainer;
 use App\Domain\Nodes\RoleName;
@@ -60,6 +61,15 @@ it('admits exactly the public SMTP target in the own ACL and bridge for defaults
         }
     }
     expect($policy->nodeEndpoints($instance->node))->toBe([$endpoint]);
+});
+
+it('places no mail socket wants link with the seed files: the manifest records only those mail setup left on disk', function (): void {
+    [$instance] = forwarderFixture();
+    $container = InstanceDeploymentIntent::container($instance, $instance->runtime()->sole());
+
+    // Mail decides which socket is enabled (instance_mail.py); the seed placement never enables one (instance_seed_files.py `mail_links`).
+    expect(collect($container['seed_files'])->filter(static fn (array $item): bool => str_contains($item['link']['path'] ?? '', 'sockets.target.wants'))->all())->toBe([])
+        ->and(InstanceContainer::mailWantsLinks($container['mail_units']))->toHaveCount(2);
 });
 
 it('requires the configured active desired-running Docker Node Process and reachable TCP publication', function (array $change): void {

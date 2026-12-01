@@ -476,23 +476,20 @@ final readonly class InstanceCreateEngineFlow implements EngineDefinition, Engin
                     'content' => $blob(ValidatedData::string($file['content'] ?? '')), 'parents' => true]];
             $file['path'] === $condition ? $last[] = $item : $items[] = $item;
         }
-        $agent = $clone['agent_instructions'] ?? null;
-        if (is_array($agent)) {
-            $items[] = ['folder' => ['path' => $agent['folder'], 'files' => array_map(static fn (mixed $file): array => ['path' => ValidatedData::object($file)['path'],
-                'content' => $blob(ValidatedData::string(ValidatedData::object($file)['content']))], self::rows($agent['files'] ?? []))]];
-        }
         foreach (self::rows($clone['links'] ?? []) as $raw) {
             $link = ValidatedData::object($raw);
+            // A clone inherits the agent folder and its links from the seed: a create admitted before that rule names them, and none
+            // is placed (docs/reference/development-containers.md#agent-instructions).
+            if (InstanceAgentInstructions::inherited(ValidatedData::string($link['target']))) {
+                continue;
+            }
             $items[] = ['link' => ['path' => $link['path'], 'target' => $link['target'], 'owner' => ['uid' => 2750, 'gid' => 2750]]];
         }
         foreach (self::rows($container['mail_units'] ?? []) as $raw) {
             $unit = ValidatedData::object($raw);
             $name = ValidatedData::string($unit['name']);
             $items[] = ['file' => ['path' => '/etc/systemd/system/'.$name, 'uid' => 0, 'gid' => 0, 'mode' => '0644', 'content' => $blob(ValidatedData::string($unit['content']))]];
-            if (str_ends_with($name, '.socket')) {
-                $items[] = ['link' => ['path' => '/etc/systemd/system/sockets.target.wants/'.$name, 'target' => '/etc/systemd/system/'.$name,
-                    'owner' => ['uid' => 0, 'gid' => 0]]];
-            }
+            $items = [...$items, ...InstanceContainer::mailWantsLinks([$raw])];
         }
 
         // The proxy bypass for units and login shells, after T3's files, which may share T3's unit folder (instance_node_services.py).

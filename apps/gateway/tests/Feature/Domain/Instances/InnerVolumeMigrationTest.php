@@ -28,7 +28,7 @@ it('gives a runtime row made before the migration no inner volume, so its clone 
     // The row as the release before the migration wrote it, without the column.
     DB::table('instance_runtimes')->insert(['instance_id' => $default->id, 'node_id' => $node->id, 'incus_project' => 'orbit-instances-nested',
         'container_name' => 'instance-'.$default->id, 'bridge_address' => '10.253.0.2', 'runtime_version' => 'r1', 'agent_version' => 'a1',
-        'power_state' => 'running', 'seed_commit' => str_repeat('c', 40), 'created_at' => now(), 'updated_at' => now()]);
+        'power_state' => 'running', 'seed_commit' => str_repeat('c', 40), 'seed_agent_digest' => 'verified', 'created_at' => now(), 'updated_at' => now()]);
 
     $migration->up();
 
