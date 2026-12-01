@@ -998,7 +998,9 @@ The read and the parity mode meet the [five conditions](#what-a-primitive-may-be
 | `dnsmasq` (`conf_file`, `conf_dir`, `skip_suffixes`) | `dnsmasq --test --conf-file=<conf_file> --conf-dir=<conf_dir>,<suffixes>`, the configuration the service loads |
 | `sudoers` (`file`) | `visudo -c -f <staged>`, on a private staged copy of `file` before any live write |
 
-`sudoers` (feature `config.apply_sudoers`) stages the candidate bytes for `file` in a private temporary file under `recovery_dir` and checks it with `/usr/sbin/visudo -c -f <staged>` within 60 seconds, before any live file is written. The order names an absolute `file` from `files` and no command: a `command`, an `argv`, any other field, a relative `file`, or a `file` outside `files` fails `host.input_invalid` before a write. An older executor refuses `kind: sudoers` the same way, so the Gateway sends it only to a Node that reports the feature. A check that fails removes the staged copy and fails `config.validate_failed` without touching any live file. The log keeps at most 512 bytes of visudo's message, and a longer one ends with the marker `[truncated]`. A repeat of settings the file already holds answers 0.
+`sudoers` (feature `config.apply_sudoers`) stages the candidate bytes for `file` in a private temporary file under `recovery_dir` and checks it with `/usr/sbin/visudo -c -f <staged>` within 60 seconds, before any live file is written. The order names an absolute `file` from `files` and no command: a `command`, an `argv`, any other field, a relative `file`, or a `file` outside `files` fails `host.input_invalid` before a write. An older executor refuses `kind: sudoers` the same way, so the Gateway sends it only to a Node that reports the feature.
+
+A check that fails removes the staged copy and fails `config.validate_failed` without touching any live file. The log keeps at most 512 bytes of visudo's message, and a longer one ends with the marker `[truncated]`. A repeat of settings the file already holds answers 0.
 
 Paths have one spelling: no `.`, `..` or empty part. A file named twice, also through a linked folder, or as the lock refuses.
 
