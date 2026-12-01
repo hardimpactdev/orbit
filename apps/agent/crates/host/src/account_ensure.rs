@@ -31,12 +31,12 @@ enum Input {
 #[serde(deny_unknown_fields)]
 struct Present {
     user: String,
-    /// Omitted only with `assign`: the system chooses the uid.
-    #[serde(default)]
+    /// Omitted only with `assign`: the system chooses the uid. A present `null` or other non-number refuses.
+    #[serde(default, deserialize_with = "given")]
     uid: Option<u32>,
     group: String,
-    /// Omitted only with `assign`: the system chooses the gid.
-    #[serde(default)]
+    /// Omitted only with `assign`: the system chooses the gid. A present `null` or other non-number refuses.
+    #[serde(default, deserialize_with = "given")]
     gid: Option<u32>,
     home: String,
     shell: String,
@@ -55,8 +55,8 @@ struct Group {
     #[serde(rename = "group")]
     name: String,
     presence: Presence,
-    /// Omitted on `present`: `groupadd --system` assigns the gid. Refused on `absent`.
-    #[serde(default)]
+    /// Omitted on `present`: `groupadd --system` assigns the gid. Refused on `absent`. A present `null` or other non-number refuses.
+    #[serde(default, deserialize_with = "given")]
     gid: Option<u32>,
     /// Whether an existing group's gid may change.
     #[serde(default)]
@@ -268,7 +268,9 @@ fn present_assigned(system: &impl System, input: &Present) -> Result<u32, Failur
             resolved_group(system, &input.group).map_err(|failure| named(&failure, &input.user))?.ok_or_else(|| failed("read-back".to_owned()))?
         }
     };
-    changes += apply_assigned_account(system, input, had.as_ref(), gid)?;
+    // A fresh passwd entry: `groupmod` moves the primary gid, and `usermod` must not repeat it.
+    let current = resolved_user(system, &input.user).map_err(|failure| named(&failure, &input.user))?;
+    changes += apply_assigned_account(system, input, current.as_ref(), gid)?;
     let unresolved = |what: &str| Failure::new("account.unresolved", format!("{}: the read-back does not resolve the {what}", input.user));
     let entry = resolved_user(system, &input.user).map_err(|failure| named(&failure, &input.user))?.ok_or_else(|| unresolved("account"))?;
     let primary = gid_holder(system, entry.gid).map_err(|failure| named(&failure, &input.user))?.ok_or_else(|| unresolved("primary group"))?;
@@ -540,6 +542,15 @@ fn uid_holder(system: &impl System, uid: u32) -> Result<Option<String>, Failure>
 /// A failure with the account's name in its detail.
 fn named(failure: &Failure, name: &str) -> Failure {
     Failure::new(failure.code, format!("{name}: {}", failure.detail))
+}
+
+/// A field that may be left out but, when given, holds a value. An explicit `null` or other non-number refuses, so it is not an omitted id.
+fn given<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// A home or shell: an absolute path that a passwd field can hold, so no `:`, line break or NUL.
