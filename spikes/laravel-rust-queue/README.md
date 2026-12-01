@@ -286,6 +286,36 @@ So a delivery failure is **not retried**, and the existing PHP test asserts the 
 
 **Legitimate differences kept visible:** none between the two workers here. The native job mirrors PHP's no-retry contract. A framework-level retry (laravel-rust `tries > 1` with backoff) would be a behaviour change from the Gateway, not parity.
 
+### The unmodified PHP entry point into the native worker (`bin/raise.sh`)
+
+The earlier handoff harness rebuilt the alert payload itself (`spikePayload()`). This slice drives the real `OperationOverdueAlerts::raise()` on a **persisted** Operation (fixture Operation 10), unchanged. It builds the payload and calls `SendOperationOverdueAlert::dispatch(...)->afterCommit()`. No Gateway file is edited.
+
+**The integration seam** (`../gateway-rust-queue/php/SpikeRustAlertQueue.php`, opt-in via `SPIKE_RUST_ALERTS_SOCKET`, installed only in the harness process):
+- **Connector swap:** `QueueManager::addConnector()` swaps the `gateway` connection's driver for `spike-rust-alerts`. That connector builds the **real** connection under `spike-gateway-inner` (Horizon's Redis queue) and wraps it.
+- **Interception:** only `SendOperationOverdueAlert` is intercepted. It goes through `Illuminate\Queue\Queue::enqueueUsing()`, so Laravel decides after-commit: the job's own `afterCommit` first, which `raise()` sets, then the connection's `after_commit`, which the adapter carries over from the `gateway` config.
+- **Handoff:** after commit, the job's own `payload` array goes as one JSON line to the persistent `alert:serve` socket, which dispatches the native job.
+- **Everything else** is delegated unchanged.
+- **Socket hardening:** writes are continued until complete, the reply is read with a 5 s timeout and a 1 KiB bound, and any failure closes and resets the connection. A missing or non-`ok` reply after a complete write is raised as **ambiguous** and never resent.
+
+**Checked** (one fresh private setup; native path through the adapter, control through the ordinary `gateway` connection and `horizon:work`; 0 failed checks):
+- **Delegation:** an unrelated harmless job (`RunScheduledCommand('list')`) through the opted-in connection resolves to `SpikeRustAlertQueue`. It is queued by the real connection as `spike-gateway-inner` and runs to DONE on `horizon:work`. The producer never sees it. After its unique lock is released, the same job through the ordinary connection is queued as `gateway` and also runs to DONE.
+- **Rollback, per path:** no commit mark, producer send, delivery, Activity row or queued job. The adapter saw the push **before** the rollback (its origin is a UUID), and neither runtime's MCP list discovers it.
+- **Held commit:** a `raise()` held 1 s inside its transaction is delivered only after the commit, and the adapter's send also follows the commit.
+- **Each committed `raise()`** (20 per path): exactly one signed delivery. Its Activity, found by origin through MCP `activity-list` on PHP and Rust, names `operation_id` 10 with `raise()`'s own payload. `operation-show 10` returns the same Operation on both runtimes.
+- **Reconciliation after the workers drained** (6 s past the blocking pop): all 42 committed origins have exactly one signed delivery each, and there are none for uncommitted origins.
+
+| commit → signed delivery, 20 per path, 2 runs | median | p95 / max |
+| --- | --- | --- |
+| native: `raise()` → adapter → `alert:serve` → laravel-rust worker | 1.4–1.5 ms | 15–18 ms |
+| control: `raise()` → `gateway` connection → `horizon:work` | 8.5–9.2 ms | 19–22 ms |
+
+**Residual gaps** in this seam:
+- The adapter replaces the connection **in the process that installs it**. A real rollout would install it in every process that dispatches (PHP-FPM/Octane workers, the scheduler, `horizon:work`), through a service provider, which this spike does not add.
+- The intercepted job leaves no Horizon metadata.
+- The Rust job's `tries` and `timeout` duplicate the PHP class's, by hand.
+- The Activity row is written by Rust, without the Eloquent observers.
+- A send that fails after commit surfaces as an exception in the committing process, as Laravel's own after-commit dispatch does when Redis is down. Nothing retries it. The failure slice below measures this.
+
 ## HTTP: `GET /api/v1/activities` (`bin/list-probe.sh`)
 
 Next capability: a list, so a client can discover a worker-created Activity before calling `activity-show` (`src/activity_list.rs`).
@@ -461,5 +491,6 @@ bin/mcp-list-probe.sh 100                           # MCP activity-list and the 
 bin/retry.sh                                        # rejected delivery per worker, followed through MCP (~1 min)
 bin/operation-probe.sh 200                          # operation:show parity, audit and timings
 bin/mcp-operation-probe.sh 100                      # MCP operation-show and the alert → Operation chain
+bin/raise.sh 20                                     # unmodified raise() → adapter → native worker, vs control
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

@@ -11,6 +11,13 @@ declare(strict_types=1);
  *   php harness.php rollback                   raise one alert in a transaction that rolls back (must enqueue nothing)
  *   php harness.php peek [queue]               print the first waiting raw payload
  *   php harness.php stats                      Activity outcome counts and failed_jobs rows for the spike
+ *   php harness.php raise <operation> [hold_ms] the unmodified OperationOverdueAlerts::raise() on a persisted Operation,
+ *                                              committed after an optional hold; logs commit time and origin id
+ *   php harness.php raise-rollback <operation> the same, rolled back
+ *
+ * With SPIKE_RUST_ALERTS_SOCKET set, SpikeRustAlertQueue (php/SpikeRustAlertQueue.php) is installed first: the `gateway`
+ * connection then hands SendOperationOverdueAlert to the native laravel-rust producer after commit, and delegates
+ * every other job to the real connection.
  */
 
 use App\Domain\DatabaseConnections\DatabaseDriver;
@@ -34,6 +41,39 @@ set_exception_handler(static function (Throwable $e): void {
     fwrite(STDERR, $e::class.': '.$e->getMessage()."\n");
     exit(1);
 });
+
+if ((string) getenv('SPIKE_RUST_ALERTS_SOCKET') !== '') {
+    require __DIR__.'/SpikeRustAlertQueue.php';
+    SpikeRustAlertQueue::install(app('queue'), (string) getenv('SPIKE_RUST_ALERTS_SOCKET'), (string) getenv('SPIKE_PRODUCER_LOG'));
+}
+
+/**
+ * The unmodified entry point: OperationOverdueAlerts::raise() on a persisted Operation inside a transaction. A marker
+ * after-commit callback registered before raise() stamps the commit (callbacks run in registration order); the origin
+ * request id comes from Laravel's own JobQueueing event for the alert, which both connections raise after commit.
+ */
+function spikeRaisePersisted(int $operationId, int $holdMs, bool $commit): array
+{
+    $operation = Operation::query()->findOrFail($operationId);
+    $seen = ['committed_at' => null, 'request_id' => null];
+    Illuminate\Support\Facades\Event::listen(Illuminate\Queue\Events\JobQueueing::class, static function ($event) use (&$seen): void {
+        if ($event->job instanceof SendOperationOverdueAlert) {
+            $seen['request_id'] = $event->job->payload['request_id'] ?? null;
+        }
+    });
+    DB::beginTransaction();
+    DB::afterCommit(static function () use (&$seen): void {
+        $seen['committed_at'] = microtime(true);
+    });
+    app(OperationOverdueAlerts::class)->raise($operation, 900, now()->subMinute()->toISOString());
+    if ($holdMs > 0) {
+        usleep($holdMs * 1000);
+    }
+    $seen['hold_ended_at'] = microtime(true);
+    $commit ? DB::commit() : DB::rollBack();
+
+    return $seen;
+}
 
 /** An unsaved Operation shaped like the one ExpireOperationAction passes; raise() only reads it. */
 function spikeOperation(int $id): Operation
@@ -88,6 +128,12 @@ function spikePayload(int $id): array
 }
 
 /** The request id of the last payload built, so a rollback can name the alert it discarded. */
+/** The origin id the adapter saw pushed before a rollback, or "-" (the ordinary connection pushes only after commit). */
+function spikeAdapterPushedRequestId(): string
+{
+    return class_exists(SpikeRustAlertQueue::class, false) ? (SpikeRustAlertQueue::$lastPushedRequestId ?? '-') : '-';
+}
+
 function spikeLastRequestId(?string $set = null): string
 {
     static $last = '';
@@ -184,6 +230,34 @@ switch ($command) {
         spikeNativeRaise(999_999);
         DB::rollBack();
         echo 'rolled back ', spikeLastRequestId(), "\n";
+        break;
+
+    case 'raise':
+        $seen = spikeRaisePersisted((int) ($argv[2] ?? 0), (int) ($argv[3] ?? 0), true);
+        $path = (string) getenv('SPIKE_RUST_ALERTS_SOCKET') !== '' ? 'raise:native-adapter' : 'raise:laravel';
+        if (! is_string($seen['request_id']) || ! is_float($seen['committed_at'])) {
+            throw new RuntimeException('raise() did not queue an alert after commit');
+        }
+        file_put_contents((string) getenv('SPIKE_COMMIT_LOG'), json_encode(['request_id' => $seen['request_id'], 'path' => $path,
+            'committed_at' => $seen['committed_at'], 'hold_ended_at' => $seen['hold_ended_at']])."\n", FILE_APPEND);
+        echo $seen['request_id'], "\n";
+        break;
+
+    case 'raise-rollback':
+        $seen = spikeRaisePersisted((int) ($argv[2] ?? 0), 0, false);
+        echo 'rolled back ', spikeAdapterPushedRequestId(), ' queued ', $seen['request_id'] ?? '-', "\n";
+        break;
+
+    case 'delegate-probe':
+        // A harmless unrelated job (RunScheduledCommand of `list`) through the `gateway` connection: with the adapter
+        // installed it must be delegated to the real connection, which reports itself in Laravel's JobQueued event.
+        $queued = [];
+        Illuminate\Support\Facades\Event::listen(Illuminate\Queue\Events\JobQueued::class, static function ($event) use (&$queued): void {
+            $queued[] = ['connection' => $event->connectionName, 'job' => $event->job::class, 'id' => $event->id];
+        });
+        App\Jobs\RunScheduledCommand::dispatch('list', 60);
+        echo json_encode(['adapter' => class_exists(SpikeRustAlertQueue::class, false), 'resolved' => app('queue')->connection('gateway')::class,
+            'queued' => $queued]), "\n";
         break;
 
     case 'peek':
