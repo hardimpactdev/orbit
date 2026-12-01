@@ -190,9 +190,10 @@ fn env_values(text: &str) -> Vec<(String, String)> {
         let name = name.replace("export", "").trim().to_owned();
         let value = if matches!(value.chars().next(), Some('"' | '\'')) {
             let quote = value.chars().next().unwrap_or('"');
-            match value[1..].find(quote) {
-                Some(end) => value[1..1 + end].to_owned(),
-                None => value[1..].to_owned(),
+            let inner = &value[1..];
+            match inner.find(quote) {
+                Some(end) => inner[..end].to_owned(),
+                None => inner.to_owned(),
             }
         } else {
             strip_inline_comment(value)
@@ -242,7 +243,7 @@ fn wireguard_values(text: &str) -> Vec<String> {
                 .or_else(|| line.strip_prefix("PresharedKey"))?;
             let rest = rest.trim_start();
             let rest = rest.strip_prefix('=')?;
-            let value = rest.trim_start().split_whitespace().next()?;
+            let value = rest.split_whitespace().next()?;
             Some(value.to_owned())
         })
         .collect()
@@ -382,11 +383,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    const DIGITS: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 0xf) as usize] as char);
+        out.push(DIGITS[usize::from(byte >> 4)]);
+        out.push(DIGITS[usize::from(byte & 0xf)]);
     }
     out
 }
