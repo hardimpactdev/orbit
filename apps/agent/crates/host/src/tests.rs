@@ -645,7 +645,10 @@ fn config_apply_refuses_a_sudoers_include_outside_the_candidate_set() {
 
 #[test]
 fn visudo_reads_the_staged_sibling_and_the_proposed_absolute_include() {
-    if !Path::new("/usr/sbin/visudo").is_file() {
+    // visudo refuses a sudoers file whose directory is not owned by root. The executor runs as root.
+    // A non-root run, including CI, cannot observe that check, so the fake visudo tests cover it there.
+    let root_owned = fs::metadata("/proc/self").map(|meta| meta.uid()).unwrap_or(1) == 0;
+    if !Path::new("/usr/sbin/visudo").is_file() || !root_owned {
         return;
     }
     let root = tempfile::tempdir().expect("root");
