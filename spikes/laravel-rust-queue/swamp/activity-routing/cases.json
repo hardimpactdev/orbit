@@ -1,0 +1,1230 @@
+{
+  "cases": [
+    {
+      "phase": "stock",
+      "case": "http-show",
+      "response_sha256": "2cbe8feaf06be74f71b6065fd44b9815a5af5810ee8305515aa6957e5b73b9e8",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "succeeded",
+          "error_code": null,
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "d772c6c8-a1c0-5910-9fd6-46d7019a73be"
+        }
+      ],
+      "http": 200,
+      "expected_ids": 2,
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "process-subject",
+      "response_sha256": "5c1f37492412f51e0e025478f8a0c04d0c41c1615a4c9f75f3271214fad28b77",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "succeeded",
+          "error_code": null,
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "6a317f6b-5545-58f7-9edc-f1ce8fd17fac"
+        }
+      ],
+      "http": 200,
+      "expected_ids": 3,
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "http-list",
+      "response_sha256": "4064454fc3b39aebe0b4d18c1f69f9187f69c43ee334c336802f7d179213b976",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "succeeded",
+          "error_code": null,
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "2165fdb3-5d6e-5bcf-a0f0-e478f1e7599e"
+        }
+      ],
+      "http": 200,
+      "expected_ids": [
+        2
+      ],
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "direct-activity-list",
+      "response_sha256": "61cc0629de87ea8ac430fafc31ec3a56259ed7292c1a989f91636fb740c4d1fc",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "stock",
+      "case": "direct-activity-show",
+      "response_sha256": "ddedb99f353f39e3231d240571de28617c4850148bd5d8dc310be5c909b58715",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "stock",
+      "case": "search-activity-list",
+      "response_sha256": "61cc0629de87ea8ac430fafc31ec3a56259ed7292c1a989f91636fb740c4d1fc",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "stock",
+      "case": "search-activity-show",
+      "response_sha256": "ddedb99f353f39e3231d240571de28617c4850148bd5d8dc310be5c909b58715",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "stock",
+      "case": "cli-show",
+      "response_sha256": "b17e5546be6cf34b125961acb531c3c21f8cb8eb33427ced82f958de6ea071d7",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "succeeded",
+          "error_code": null,
+          "caller_node_id": 1,
+          "caller_ip": "127.0.0.1",
+          "request_id": "72a4b1fa-11d7-435b-a9e2-ce2c739badee"
+        }
+      ]
+    },
+    {
+      "phase": "stock",
+      "case": "cli-list",
+      "response_sha256": "4157df72891ca952e062427d60bb0c47fddad672b5288437062d42b90c56a1c7",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "succeeded",
+          "error_code": null,
+          "caller_node_id": 1,
+          "caller_ip": "127.0.0.1",
+          "request_id": "0b0caaeb-0448-4e4d-a674-665b0a58158f"
+        }
+      ]
+    },
+    {
+      "phase": "stock",
+      "case": "first-page",
+      "response_sha256": "564b6b078cacd52b5d7b0aec164425d993ff51d61ed39c61d5a81c8b37d7082c",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        140,
+        139,
+        138
+      ],
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "next-page",
+      "response_sha256": "ae945429364e17dd6d481ca7c3db93d0d4b46dc5fd9a3149f23f788d0fa960a4",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        137,
+        136,
+        135
+      ],
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "combined-filters",
+      "response_sha256": "edb669c8f0a21c1bff0b91cd7d117b267109228be041739bd67faae8f93f636b",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        112
+      ],
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "origin-with-two-attempts",
+      "response_sha256": "3c694eee2ea177e12c8913cd1187c67123641a958a0ddb9ecedb7c71542a0b7c",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        111,
+        110
+      ],
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "exclude-own-origin",
+      "response_sha256": "876d5df20b5073ff91f3b0ccb02a5d9ef29e51faea5e782abc571ea22d18eacc",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [],
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "exclude-own-on-page",
+      "response_sha256": "887e43c0058a2b070f10bbe82de1fd80040c8e43c4854830f5b2395b65f1027c",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        121,
+        119,
+        118
+      ],
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "json-body-before-query",
+      "response_sha256": "19ad60f267820e14efb7621a024a7f721a5d5d9ec2f238065a25d95106bb9413",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        140,
+        133
+      ],
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "text-body-ignored",
+      "response_sha256": "b7559d2f01744869f3c574948778bc93d76bc6d698dbe91fb958deb524f73c8e",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        140
+      ],
+      "error": null
+    },
+    {
+      "phase": "stock",
+      "case": "invalid-filters",
+      "response_sha256": "1126dff7b48d3f043408e032e51b6d813773aab11148acc3521f649060096b6c",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "failed",
+          "error_code": "validation.failed",
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "6632e723-d4b4-5fe2-99c9-6e5624cb50a3"
+        }
+      ],
+      "http": 422,
+      "expected_ids": null,
+      "error": "validation.failed"
+    },
+    {
+      "phase": "stock",
+      "case": "unknown-peer-with-forged-headers",
+      "response_sha256": "7d175062d22bfe99e0d6c2c18aabd1a5ac1ff4226bda2c36e56c89a449216e46",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "peer.identity_unknown",
+          "caller_node_id": null,
+          "caller_ip": "127.0.10.9",
+          "request_id": "f525da14-6c0f-5b39-b5ec-ed9f6f5ef265"
+        }
+      ],
+      "http": 403,
+      "expected_ids": null,
+      "error": "peer.identity_unknown"
+    },
+    {
+      "phase": "stock",
+      "case": "inactive-peer",
+      "response_sha256": "7d175062d22bfe99e0d6c2c18aabd1a5ac1ff4226bda2c36e56c89a449216e46",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "failed",
+          "error_code": "peer.identity_unknown",
+          "caller_node_id": null,
+          "caller_ip": "127.0.10.4",
+          "request_id": "d4692927-9baf-5877-8748-8bd1c78205b1"
+        }
+      ],
+      "http": 403,
+      "expected_ids": null,
+      "error": "peer.identity_unknown"
+    },
+    {
+      "phase": "stock",
+      "case": "denied-before-validation",
+      "response_sha256": "01a5e7ece4e4d3ceccbf86f9f0a5a9f7961539dc64d7f92fecd642945a3153f1",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "failed",
+          "error_code": "node_access.required",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "69cbb6af-c4a0-584c-9e65-5aae84f07e66"
+        }
+      ],
+      "http": 403,
+      "expected_ids": null,
+      "error": "node_access.required"
+    },
+    {
+      "phase": "stock",
+      "case": "denied-existing-row",
+      "response_sha256": "01a5e7ece4e4d3ceccbf86f9f0a5a9f7961539dc64d7f92fecd642945a3153f1",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "node_access.required",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "3cc8a135-ac11-5704-a769-00a6352a92d2"
+        }
+      ],
+      "http": 403,
+      "expected_ids": null,
+      "error": "node_access.required"
+    },
+    {
+      "phase": "stock",
+      "case": "binding-before-access",
+      "response_sha256": "5c56b40ef37bb21bdb501c6d90152b6d789401ca13602daa7e4115adfb57d1ac",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "http.404",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "00405f26-5f65-5307-9f82-59d6f57a5003"
+        }
+      ],
+      "http": 404,
+      "expected_ids": null,
+      "error": "http.404"
+    },
+    {
+      "phase": "stock",
+      "case": "missing-row",
+      "response_sha256": "5c56b40ef37bb21bdb501c6d90152b6d789401ca13602daa7e4115adfb57d1ac",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "http.404",
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "9f65b017-1e47-51b7-be84-3477e6f28f93"
+        }
+      ],
+      "http": 404,
+      "expected_ids": null,
+      "error": "http.404"
+    },
+    {
+      "phase": "stock",
+      "case": "direct-denied",
+      "response_sha256": "a9f52bb1fd7352a3ae509102b5e4525578a5a2be94088be5cfbcb6644610dbb5",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "node_access.required",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "06d0d6be-3707-442e-8b5d-c2228263b3ad"
+        }
+      ]
+    },
+    {
+      "phase": "stock",
+      "case": "search-denied",
+      "response_sha256": "a9f52bb1fd7352a3ae509102b5e4525578a5a2be94088be5cfbcb6644610dbb5",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "node_access.required",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "4e0039bf-6469-4d0b-a249-0eb0b4465ee2"
+        }
+      ]
+    },
+    {
+      "phase": "stock",
+      "case": "discovery",
+      "response_sha256": "6e83093dc72ef98ca39cd70bb8098a609c04bff97c254b76a6e27b180aeb0044",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "stock",
+      "case": "mixed-search",
+      "response_sha256": "932e9d2926c3f07f8d42dd70bde98a85b18cdf5de31d1e7b2dea639637e7f22d",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "operation:show",
+          "status": "succeeded",
+          "error_code": null,
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "a55f5e64-f502-4f0f-98d5-f00cc22ba7dc"
+        }
+      ]
+    },
+    {
+      "phase": "stock",
+      "case": "php-operation",
+      "response_sha256": "3893eb1a27fbef2e0016bc404671a83d50c80a618697465ce708be7d4dc8ec9c",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "http-show",
+      "response_sha256": "2cbe8feaf06be74f71b6065fd44b9815a5af5810ee8305515aa6957e5b73b9e8",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities/2",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": 2,
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "process-subject",
+      "response_sha256": "5c1f37492412f51e0e025478f8a0c04d0c41c1615a4c9f75f3271214fad28b77",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities/3",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": 3,
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "http-list",
+      "response_sha256": "4064454fc3b39aebe0b4d18c1f69f9187f69c43ee334c336802f7d179213b976",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        2
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "direct-activity-list",
+      "response_sha256": "61cc0629de87ea8ac430fafc31ec3a56259ed7292c1a989f91636fb740c4d1fc",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "direct-activity-show",
+      "response_sha256": "ddedb99f353f39e3231d240571de28617c4850148bd5d8dc310be5c909b58715",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities/2",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "search-activity-list",
+      "response_sha256": "61cc0629de87ea8ac430fafc31ec3a56259ed7292c1a989f91636fb740c4d1fc",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "search-activity-show",
+      "response_sha256": "ddedb99f353f39e3231d240571de28617c4850148bd5d8dc310be5c909b58715",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities/2",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "cli-show",
+      "response_sha256": "b17e5546be6cf34b125961acb531c3c21f8cb8eb33427ced82f958de6ea071d7",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities/2",
+          "127.0.0.1",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "cli-list",
+      "response_sha256": "4157df72891ca952e062427d60bb0c47fddad672b5288437062d42b90c56a1c7",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.0.1",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "first-page",
+      "response_sha256": "564b6b078cacd52b5d7b0aec164425d993ff51d61ed39c61d5a81c8b37d7082c",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        140,
+        139,
+        138
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "next-page",
+      "response_sha256": "ae945429364e17dd6d481ca7c3db93d0d4b46dc5fd9a3149f23f788d0fa960a4",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        137,
+        136,
+        135
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "combined-filters",
+      "response_sha256": "edb669c8f0a21c1bff0b91cd7d117b267109228be041739bd67faae8f93f636b",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        112
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "origin-with-two-attempts",
+      "response_sha256": "3c694eee2ea177e12c8913cd1187c67123641a958a0ddb9ecedb7c71542a0b7c",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        111,
+        110
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "exclude-own-origin",
+      "response_sha256": "876d5df20b5073ff91f3b0ccb02a5d9ef29e51faea5e782abc571ea22d18eacc",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "exclude-own-on-page",
+      "response_sha256": "887e43c0058a2b070f10bbe82de1fd80040c8e43c4854830f5b2395b65f1027c",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        121,
+        119,
+        118
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "json-body-before-query",
+      "response_sha256": "19ad60f267820e14efb7621a024a7f721a5d5d9ec2f238065a25d95106bb9413",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        140,
+        133
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "text-body-ignored",
+      "response_sha256": "b7559d2f01744869f3c574948778bc93d76bc6d698dbe91fb958deb524f73c8e",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        140
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "invalid-filters",
+      "response_sha256": "1126dff7b48d3f043408e032e51b6d813773aab11148acc3521f649060096b6c",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "failed",
+          "error_code": "validation.failed",
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "6632e723-d4b4-5fe2-99c9-6e5624cb50a3"
+        }
+      ],
+      "http": 422,
+      "expected_ids": null,
+      "error": "validation.failed"
+    },
+    {
+      "phase": "rust",
+      "case": "unknown-peer-with-forged-headers",
+      "response_sha256": "7d175062d22bfe99e0d6c2c18aabd1a5ac1ff4226bda2c36e56c89a449216e46",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "peer.identity_unknown",
+          "caller_node_id": null,
+          "caller_ip": "127.0.10.9",
+          "request_id": "f525da14-6c0f-5b39-b5ec-ed9f6f5ef265"
+        }
+      ],
+      "http": 403,
+      "expected_ids": null,
+      "error": "peer.identity_unknown"
+    },
+    {
+      "phase": "rust",
+      "case": "inactive-peer",
+      "response_sha256": "7d175062d22bfe99e0d6c2c18aabd1a5ac1ff4226bda2c36e56c89a449216e46",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "failed",
+          "error_code": "peer.identity_unknown",
+          "caller_node_id": null,
+          "caller_ip": "127.0.10.4",
+          "request_id": "d4692927-9baf-5877-8748-8bd1c78205b1"
+        }
+      ],
+      "http": 403,
+      "expected_ids": null,
+      "error": "peer.identity_unknown"
+    },
+    {
+      "phase": "rust",
+      "case": "denied-before-validation",
+      "response_sha256": "01a5e7ece4e4d3ceccbf86f9f0a5a9f7961539dc64d7f92fecd642945a3153f1",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "failed",
+          "error_code": "node_access.required",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "69cbb6af-c4a0-584c-9e65-5aae84f07e66"
+        }
+      ],
+      "http": 403,
+      "expected_ids": null,
+      "error": "node_access.required"
+    },
+    {
+      "phase": "rust",
+      "case": "denied-existing-row",
+      "response_sha256": "01a5e7ece4e4d3ceccbf86f9f0a5a9f7961539dc64d7f92fecd642945a3153f1",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "node_access.required",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "3cc8a135-ac11-5704-a769-00a6352a92d2"
+        }
+      ],
+      "http": 403,
+      "expected_ids": null,
+      "error": "node_access.required"
+    },
+    {
+      "phase": "rust",
+      "case": "binding-before-access",
+      "response_sha256": "5c56b40ef37bb21bdb501c6d90152b6d789401ca13602daa7e4115adfb57d1ac",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "http.404",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "00405f26-5f65-5307-9f82-59d6f57a5003"
+        }
+      ],
+      "http": 404,
+      "expected_ids": null,
+      "error": "http.404"
+    },
+    {
+      "phase": "rust",
+      "case": "missing-row",
+      "response_sha256": "5c56b40ef37bb21bdb501c6d90152b6d789401ca13602daa7e4115adfb57d1ac",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "http.404",
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "9f65b017-1e47-51b7-be84-3477e6f28f93"
+        }
+      ],
+      "http": 404,
+      "expected_ids": null,
+      "error": "http.404"
+    },
+    {
+      "phase": "rust",
+      "case": "direct-denied",
+      "response_sha256": "a9f52bb1fd7352a3ae509102b5e4525578a5a2be94088be5cfbcb6644610dbb5",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "node_access.required",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "2f424983-ecfa-4af1-afaa-a481d8cc2e01"
+        }
+      ]
+    },
+    {
+      "phase": "rust",
+      "case": "search-denied",
+      "response_sha256": "a9f52bb1fd7352a3ae509102b5e4525578a5a2be94088be5cfbcb6644610dbb5",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "node_access.required",
+          "caller_node_id": 3,
+          "caller_ip": "127.0.10.3",
+          "request_id": "828f246e-8a60-4743-a02b-7339b1f90e03"
+        }
+      ]
+    },
+    {
+      "phase": "rust",
+      "case": "discovery",
+      "response_sha256": "6e83093dc72ef98ca39cd70bb8098a609c04bff97c254b76a6e27b180aeb0044",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "mixed-search",
+      "response_sha256": "932e9d2926c3f07f8d42dd70bde98a85b18cdf5de31d1e7b2dea639637e7f22d",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities/2",
+          "127.0.10.2",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "php-operation",
+      "response_sha256": "3893eb1a27fbef2e0016bc404671a83d50c80a618697465ce708be7d4dc8ec9c",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rust",
+      "case": "sample-activity:list-1",
+      "response_sha256": "e81e9e93b7869f5c45656064c2e11d8e168801674096dff12e0de7644f0cdcb4",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.5",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "succeeded",
+          "error_code": null,
+          "caller_node_id": 5,
+          "caller_ip": "127.0.10.5",
+          "request_id": "24a88b7c-d572-59e8-8980-93116af3d71e"
+        }
+      ],
+      "http": 200,
+      "expected_ids": [
+        2
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "sample-activity:list-2",
+      "response_sha256": "0d1793c1fdb2ba5900658f683bd4439ea842dcac910a3f88e602fca153c94af8",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities",
+          "127.0.10.5",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        2
+      ],
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "sample-activity:show-1",
+      "response_sha256": "7e0d2150589e04314492ab61f094c719fc6204dc707178e7ffdba26bd2b4a187",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities/2",
+          "127.0.10.5",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "succeeded",
+          "error_code": null,
+          "caller_node_id": 5,
+          "caller_ip": "127.0.10.5",
+          "request_id": "74131b93-8865-52cf-ac42-45d0124debb0"
+        }
+      ],
+      "http": 200,
+      "expected_ids": 2,
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "sample-activity:show-2",
+      "response_sha256": "458ffc0b567b65ee7f3b7412d0cc171b34b86563ba9e18f966f414931a2939ee",
+      "rust_trace": [
+        [
+          "GET",
+          "/api/v1/activities/2",
+          "127.0.10.5",
+          200
+        ]
+      ],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": 2,
+      "error": null
+    },
+    {
+      "phase": "rust",
+      "case": "offline-list",
+      "response_sha256": "991cf987dfe0db6d5ed3939dd7f21b42daca7001b21daadbe069f470795d61f1",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:list",
+          "status": "failed",
+          "error_code": "activity.gateway_unavailable",
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "5f35ca37-9b88-512a-937b-8f8323677414"
+        }
+      ],
+      "http": 503,
+      "expected_ids": null,
+      "error": "activity.gateway_unavailable"
+    },
+    {
+      "phase": "rust",
+      "case": "offline-show",
+      "response_sha256": "991cf987dfe0db6d5ed3939dd7f21b42daca7001b21daadbe069f470795d61f1",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [
+        {
+          "command": "activity:show",
+          "status": "failed",
+          "error_code": "activity.gateway_unavailable",
+          "caller_node_id": 2,
+          "caller_ip": "127.0.10.2",
+          "request_id": "b6f5c989-2a14-5a36-b0bd-6faa604734e4"
+        }
+      ],
+      "http": 503,
+      "expected_ids": null,
+      "error": "activity.gateway_unavailable"
+    },
+    {
+      "phase": "rust",
+      "case": "php-operation",
+      "response_sha256": "3893eb1a27fbef2e0016bc404671a83d50c80a618697465ce708be7d4dc8ec9c",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": []
+    },
+    {
+      "phase": "rollback",
+      "case": "http-show",
+      "response_sha256": "2cbe8feaf06be74f71b6065fd44b9815a5af5810ee8305515aa6957e5b73b9e8",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": 2,
+      "error": null
+    },
+    {
+      "phase": "rollback",
+      "case": "http-list",
+      "response_sha256": "4064454fc3b39aebe0b4d18c1f69f9187f69c43ee334c336802f7d179213b976",
+      "rust_trace": [],
+      "operation_count": 1,
+      "audits": [],
+      "http": 200,
+      "expected_ids": [
+        2
+      ],
+      "error": null
+    }
+  ],
+  "reloads": [
+    {
+      "owner": "rust",
+      "master": 443777,
+      "old_workers": [
+        "443793",
+        "443794"
+      ],
+      "replacement_workers": [
+        "443873",
+        "443874"
+      ],
+      "inflight_operations": 0
+    },
+    {
+      "owner": "rollback",
+      "master": 443777,
+      "old_workers": [
+        "443873",
+        "443874"
+      ],
+      "replacement_workers": [
+        "443891",
+        "443892"
+      ],
+      "inflight_operations": 0
+    }
+  ],
+  "stock_properties": {
+    "api_token": "[REDACTED]",
+    "apiKey": "[REDACTED]",
+    "public_key": "ssh-ed25519 AAAAspike",
+    "token_count": 3,
+    "tokens": 7,
+    "session_enabled": true,
+    "idempotency_key": "idem-1",
+    "Authorization": "[REDACTED]",
+    "nested": {
+      "password": "[REDACTED]",
+      "url": "https://[REDACTED]@example.test/x",
+      "list": [
+        {
+          "secret": "[REDACTED]",
+          "name": "ok"
+        },
+        "Bearer [REDACTED]",
+        "plain"
+      ]
+    },
+    "note": "DB_PASSWORD=[REDACTED] then [REDACTED] then APP_KEY: [REDACTED] and done",
+    "header": "Authorization: [REDACTED] tail",
+    "json_text": "{\"password\": \"[REDACTED]\", \"ok\": 1}",
+    "pem": "[REDACTED]",
+    "block": "[REDACTED]",
+    "environment": {
+      "A": "[REDACTED]",
+      "[INVALID_ENVIRONMENT_NAME]": "[REDACTED]",
+      "B_C": "[REDACTED]"
+    },
+    "child_phases": [
+      {
+        "key": "build.step-1"
+      },
+      {
+        "key": "[REDACTED]"
+      }
+    ],
+    "content_text": "[REDACTED]",
+    "[INVALID_PROPERTY_NAME]": "[REDACTED]",
+    "map": [
+      "a",
+      "b"
+    ],
+    "empty": [],
+    "mixed": {
+      "5": "five",
+      "x": "y"
+    },
+    "ordinary": "https://example.test/path?q=1",
+    "count": 2
+  },
+  "properties_sha256": {
+    "stock": "e31de6485acdf46074aa4271fecbf283a9524a087a608858b93cfca7b4f66944",
+    "rust": "e31de6485acdf46074aa4271fecbf283a9524a087a608858b93cfca7b4f66944"
+  },
+  "front_controllers": [
+    "/home/orbit/activity-proof-4225/candidate/apps/gateway/public/index.php",
+    "/home/orbit/activity-proof-4225/stock/apps/gateway/public/index.php"
+  ],
+  "socket_mode": "0600",
+  "directory_mode": "0700",
+  "web_uid": 1000,
+  "database": "/tmp/activity-route.WWhKx6C3/gateway.sqlite",
+  "socket": "/tmp/activity-route.WWhKx6C3/activity.sock",
+  "cache": "/tmp/activity-route.WWhKx6C3/storage/framework/cache/data",
+  "bus": null,
+  "workers": 2,
+  "php_entry_count": 68
+}
