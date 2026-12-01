@@ -40,7 +40,12 @@ beforeEach(function (): void {
     app(TaskExtensionState::class)->enable();
     // A repository on a host no GitHub App covers is read with no credential.
     $this->project = Project::query()->create(['name' => 'site', 'slug' => 'site', 'repository_url' => 'https://git.example.test/acme/site.git', 'default_branch' => 'main', 'root' => '.']);
-    $this->group = Task::topLevel()->create(['project_id' => $this->project->id, 'title' => 'Group', 'brief' => 'Brief', 'status' => TaskGroupStatus::Running]);
+    $this->group = Task::topLevel()->create([
+        'project_id' => $this->project->id,
+        'title' => 'Group',
+        'brief' => "**Problem:**\n- Validate deliverable paths against origin.\n\n**Expected outcome:**\n- Missing files fail and present files pass.\n\n**Guardrails:**\n- Read only local Git.\n\n**Proof:**\n- Verified by origin file existence check.",
+        'status' => TaskGroupStatus::Running,
+    ]);
     $this->runs = [];
     $runs = &$this->runs;
     $this->mock(ProcessRunner::class)->shouldReceive('run')->andReturnUsing(static function (ProcessInvocation $invocation) use (&$runs): CommandResult {
@@ -81,10 +86,10 @@ it('validates a new subtask\'s deliverable paths against the origin tree, and ru
         deliverableCopy($this->group);
     }
 
-    $missing = $this->postJson('/api/v1/tasks', ['parent_id' => $this->group->id, 'title' => 'Step', 'brief' => 'Brief', 'deliverables' => [fileDeliverable('src/Missing.php')]])
+    $missing = $this->postJson('/api/v1/tasks', ['parent_id' => $this->group->id, 'title' => 'Step', 'brief' => '**Slice:** Check missing path.', 'deliverables' => [fileDeliverable('src/Missing.php')]])
         ->assertUnprocessable();
     expect($missing->json('error.details'))->toBe(['deliverables.0.path' => ["Deliverable spec path src/Missing.php is missing on base {$base} (base_kind={$kind})."]]);
-    $this->postJson('/api/v1/tasks', ['parent_id' => $this->group->id, 'title' => 'Step', 'brief' => 'Brief', 'deliverables' => [fileDeliverable('src/Present.php')]])
+    $this->postJson('/api/v1/tasks', ['parent_id' => $this->group->id, 'title' => 'Step', 'brief' => '**Slice:** Check present path.', 'deliverables' => [fileDeliverable('src/Present.php')]])
         ->assertCreated();
 
     $fetches = array_values(array_filter($this->runs, static fn (array $arguments): bool => in_array('fetch', $arguments, true)));

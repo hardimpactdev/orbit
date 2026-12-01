@@ -248,9 +248,14 @@ final readonly class ProofWarmPool
 
     private function group(): Task
     {
-        return app(CreateTaskGroupAction::class)->execute(new CreateTaskGroupData($this->settings->projectId(), 'Proof warm copy',
-            'A warm proof copy that waits for a proof. The Swamp workflow operation-proof-run-copy proves a command in this copy once a proof takes it.',
-            TaskGroupStatus::Todo, [], self::Deliverables));
+        return app(CreateTaskGroupAction::class)->execute(new CreateTaskGroupData(
+            $this->settings->projectId(),
+            'Proof warm copy',
+            "**Problem:**\n- A proof run needs a ready container copy from the current proof seed without waiting for a cold clone.\n\n**Expected outcome:**\n- A warm proof copy is provisioned and held until a proof run claims it.\n\n**Guardrails:**\n- Keep the copy owned by the warm pool until a proof run takes it or the pool drops it.\n\n**Proof:**\n- The Swamp workflow operation-proof-run-copy proves the selected command in this copy once a proof run claims it.",
+            TaskGroupStatus::Todo,
+            [],
+            self::Deliverables,
+        ));
     }
 
     private static function scope(): SettingScope

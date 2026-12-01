@@ -94,8 +94,29 @@ export function scheduleReceipt(
     const title = mode === "routine"
         ? "Update dependencies within current constraints"
         : "Detect dependency majors and advisories";
-    const brief =
-        `${title}. Use this project's private Swamp extension configuration and shared maintenance extensions. Preserve version constraints and release-age policy.\n\nSwamp schedule: ${key}`;
+    const brief = [
+        "**Problem:**",
+        mode === "routine"
+            ? "- Project dependencies need routine updates within their declared constraints."
+            : "- Project dependencies need a scheduled read-only scan for eligible major updates and security advisories.",
+        "",
+        "**Expected outcome:**",
+        mode === "routine"
+            ? "- Apply eligible within-constraint updates using this project's private Swamp extension configuration and shared maintenance extensions, passing the project check."
+            : "- Record Swamp detection reports and eligible update findings without modifying the repository.",
+        "",
+        "**Guardrails:**",
+        "- Preserve version constraints and release-age policy.",
+        ...(mode === "detect"
+            ? [
+                "",
+                "**Proof:**",
+                "- Read-only detection runs no repository mutation; Swamp detection reports and matching before/after checkout snapshots verify the scan.",
+            ]
+            : []),
+        "",
+        `Swamp schedule: ${key}`,
+    ].join("\n");
     return {
         key,
         projectId: project.projectId,
@@ -175,8 +196,23 @@ export async function batchReceipt(
     )}`;
     const title = "Update all eligible dependency majors and advisory fixes";
     // The complete immutable selections stay in Swamp; keep Orbit's task brief under 8000 bytes.
-    const brief =
-        `${title}. Apply the entire admitted Swamp batch in one task copy and one PR. Preserve unrelated constraints and release-age policy. Gateway owns checks, repair and publication.\n\nBatch: ${findings.key}\nTargets: ${findings.targets.length}\nBlocked findings retained: ${findings.blocked.length}\nCheck: ${project.check}\nSwamp schedule: ${key}`;
+    const brief = [
+        "**Problem:**",
+        `- Update all eligible dependency majors and advisory fixes for batch ${findings.key} (${findings.targets.length} target(s); ${findings.blocked.length} blocked finding(s) retained).`,
+        "",
+        "**Expected outcome:**",
+        `- Apply the entire admitted Swamp batch in one task copy and one PR. Pass ${project.check}.`,
+        "",
+        "**Guardrails:**",
+        "- Preserve unrelated constraints and release-age policy.",
+        "- Gateway owns checks, repair and publication.",
+        "",
+        `Batch: ${findings.key}`,
+        `Targets: ${findings.targets.length}`,
+        `Blocked findings retained: ${findings.blocked.length}`,
+        `Check: ${project.check}`,
+        `Swamp schedule: ${key}`,
+    ].join("\n");
     return {
         key,
         projectId: project.projectId,

@@ -26,7 +26,7 @@ const deliverable = z.discriminatedUnion("type", [
         change: z.enum(["created", "modified", "any"]),
     }),
 ]);
-export const taskDeliverables = z.array(deliverable).max(5).refine((items) =>
+export const taskDeliverables = z.array(deliverable).refine((items) =>
     new Set(items.map((d) => d.id)).size === items.length
 );
 export const taskInputs = z.array(z.object({

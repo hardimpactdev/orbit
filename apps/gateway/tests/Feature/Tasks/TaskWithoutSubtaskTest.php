@@ -114,6 +114,11 @@ function soloDeliverables(): array
     ];
 }
 
+function soloBrief(string $summary = 'Write the note and its test.'): string
+{
+    return "**Problem:**\n- {$summary}\n\n**Expected outcome:**\n- The note and its test pass.\n\n**Guardrails:**\n- Keep changes scoped to the note.";
+}
+
 /** The task's copy as its finished create leaves it: active on its branch, running, the task running. */
 function soloCopyFinished(Operation $create): Instance
 {
@@ -151,14 +156,15 @@ function soloTurnEnded(Operation $turn, string $thread): Operation
 
 it('creates a task with deliverables and no subtask, and takes it by its own id through baseline check, implementer turn and handoff check', function (): void {
     $project = soloProject();
+    $brief = soloBrief();
 
-    $created = $this->postJson('/api/v1/tasks', ['project_id' => $project->id, 'title' => 'Add the note', 'brief' => 'Write the note and its test.',
+    $created = $this->postJson('/api/v1/tasks', ['project_id' => $project->id, 'title' => 'Add the note', 'brief' => $brief,
         'status' => 'todo', 'deliverables' => soloDeliverables()])->assertCreated();
     $id = $created->json('data.id');
     $created->assertJsonPath('data.subtasks', [])->assertJsonPath('data.work.deliverables.1.id', 'tests')->assertJsonPath('data.work.status', 'todo');
     $work = Task::query()->where('parent_id', $id)->sole();
     expect($work->type)->toBe(TaskType::Work)
-        ->and([$work->title, $work->brief])->toBe(['Add the note', 'Write the note and its test.']);
+        ->and([$work->title, $work->brief])->toBe(['Add the note', $brief]);
 
     $start = $this->withHeader('Idempotency-Key', 'solo-start')->postJson("/api/v1/tasks/{$id}/start")->assertStatus(202)->json('data.id');
     soloCopyFinished(Operation::query()->findOrFail($start));
@@ -175,7 +181,7 @@ it('creates a task with deliverables and no subtask, and takes it by its own id 
     $prompt = $turn->input['turn']['prompt'] ?? $turn->input['prompt'];
     expect($turn->input['subtask'])->toBe($work->id)
         ->and($prompt)->toStartWith('You implement an Orbit task in its task copy.')
-        ->toContain("<task_brief title=\"Add the note\">\nWrite the note and its test.\n</task_brief>\n\n<deliverables>\n- note (file: docs/note.md, created)")
+        ->toContain("<task_brief title=\"Add the note\">\n{$brief}\n</task_brief>\n\n<deliverables>\n- note (file: docs/note.md, created)")
         ->not->toContain('subtask');
     expect(soloTurnEnded($turn, 'mcp:1')->status)->toBe(OperationStatus::Succeeded);
 
@@ -205,12 +211,13 @@ it('corrects the deliverables of a task with no subtask in backlog by the task\'
     $id = $this->postJson('/api/v1/tasks', ['project_id' => $project->id, 'title' => 'Add the note', 'brief' => 'Write it.', 'deliverables' => soloDeliverables()])
         ->assertCreated()->json('data.id');
 
-    $this->patchJson("/api/v1/tasks/{$id}", ['deliverables' => [soloDeliverables()[0]]])->assertOk()
-        ->assertJsonPath('data.work.deliverables', [soloDeliverables()[0]])->assertJsonPath('data.subtasks', []);
+    $this->patchJson("/api/v1/tasks/{$id}", ['deliverables' => [soloDeliverables()[1]]])->assertOk()
+        ->assertJsonPath('data.work.deliverables', [soloDeliverables()[1]])->assertJsonPath('data.subtasks', []);
     // A field of the task itself is not a field of its work: the brief changes the task, and its work repeats it.
     $this->patchJson("/api/v1/tasks/{$id}", ['deliverables' => soloDeliverables(), 'brief' => 'Other.'])->assertUnprocessable();
-    $this->patchJson("/api/v1/tasks/{$id}", ['title' => 'Add the notes', 'brief' => 'Write them.', 'status' => 'todo'])->assertOk()
-        ->assertJsonPath('data.status', 'todo')->assertJsonPath('data.work.title', 'Add the notes')->assertJsonPath('data.work.brief', 'Write them.');
+    $updatedBrief = soloBrief('Write them.');
+    $this->patchJson("/api/v1/tasks/{$id}", ['title' => 'Add the notes', 'brief' => $updatedBrief, 'status' => 'todo'])->assertOk()
+        ->assertJsonPath('data.status', 'todo')->assertJsonPath('data.work.title', 'Add the notes')->assertJsonPath('data.work.brief', $updatedBrief);
 });
 
 it('refuses both shapes in one create before it writes anything or reads the repository, and reads the shape from the body alone', function (array $shape): void {
@@ -252,7 +259,7 @@ it('writes the task and its work together or not at all', function (): void {
         }
     });
 
-    $this->postJson('/api/v1/tasks', ['project_id' => $project->id, 'title' => 'Add the note', 'brief' => 'Write it.', 'status' => 'todo', 'deliverables' => soloDeliverables()])
+    $this->postJson('/api/v1/tasks', ['project_id' => $project->id, 'title' => 'Add the note', 'brief' => soloBrief(), 'status' => 'todo', 'deliverables' => soloDeliverables()])
         ->assertServerError();
 
     expect(Task::topLevel()->count())->toBe(0);
@@ -304,7 +311,7 @@ it('lets a backlog task without subtasks take its own deliverables, and an empty
 
 it('refuses a todo task without deliverables, and a subtask added to a started task with no subtask', function (): void {
     $project = soloProject();
-    $base = ['project_id' => $project->id, 'title' => 'Add the note', 'brief' => 'Write it.'];
+    $base = ['project_id' => $project->id, 'title' => 'Add the note', 'brief' => soloBrief()];
 
     $this->postJson('/api/v1/tasks', [...$base, 'status' => 'todo', 'deliverables' => []])
         ->assertUnprocessable()->assertJsonPath('error.code', 'tasks.subtask_deliverables_missing');
@@ -353,6 +360,11 @@ function maintenanceDeliverables(): array
         ['id' => 'maintenance-review', 'type' => 'review', 'description' => 'The update keeps the constraints.']];
 }
 
+function maintenanceBrief(): string
+{
+    return "**Problem:**\n- Dependencies need routine updates within current constraints.\n\n**Expected outcome:**\n- Eligible updates are applied and pass the project check.\n\n**Guardrails:**\n- Preserve version constraints and release-age policy.\n\nSwamp schedule: routine";
+}
+
 /**
  * Projects a routine run of PROJECT whose result asks for the group of INPUT, the shape fields of its create body.
  *
@@ -366,7 +378,7 @@ function maintenanceRoutine(Project $project, array $input): void
     app(ProjectMaintenanceProjection::class)->apply($operation, ['run_id' => 'run-1', 'started_at' => now()->subMinute()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
         'status' => 'succeeded', 'result' => ['maintenance' => ['project_id' => $project->id, 'requests' => [[
             'action' => 'create_group', 'project_id' => $project->id, 'key' => $project->id.'-routine-2026-11-16',
-            'input' => ['project_id' => $project->id, 'title' => 'Update dependencies within current constraints', 'brief' => 'Update dependencies. Swamp schedule: routine',
+            'input' => ['project_id' => $project->id, 'title' => 'Update dependencies within current constraints', 'brief' => maintenanceBrief(),
                 'status' => 'backlog', 'orchestration' => 'external', ...$input],
             'maintenance' => ['mode' => 'routine', 'project' => $admitted, 'targets' => []],
         ]]]]]);
@@ -410,12 +422,12 @@ it('keeps a maintenance task of one subtask or of no work in backlog, created or
 })->with([
     'an in-flight result with one subtask' => [static function (): void {}, ['tasks' => [['title' => 'Update', 'brief' => 'Update.', 'deliverables' => maintenanceDeliverables()]]], 'tasks.one_subtask'],
     'a reused draft with one subtask' => [static function (Project $project): void {
-        $draft = Task::topLevel()->create(['project_id' => $project->id, 'title' => 'Update dependencies within current constraints', 'brief' => 'Update dependencies. Swamp schedule: routine',
+        $draft = Task::topLevel()->create(['project_id' => $project->id, 'title' => 'Update dependencies within current constraints', 'brief' => maintenanceBrief(),
             'status' => 'backlog', 'orchestration' => 'external', 'implementer_model' => 'claude-opus-5-5', 'reviewer_model' => 'claude-opus-5-5']);
         Task::query()->create(['parent_id' => $draft->id, 'position' => 1, 'title' => 'Update', 'brief' => 'Update.', 'deliverables' => maintenanceDeliverables(), 'status' => TaskStatus::Todo]);
     }, ['deliverables' => maintenanceDeliverables()], 'tasks.one_subtask'],
     'a reused empty draft' => [static function (Project $project): void {
-        Task::topLevel()->create(['project_id' => $project->id, 'title' => 'Update dependencies within current constraints', 'brief' => 'Update dependencies. Swamp schedule: routine',
+        Task::topLevel()->create(['project_id' => $project->id, 'title' => 'Update dependencies within current constraints', 'brief' => maintenanceBrief(),
             'status' => 'backlog', 'orchestration' => 'external', 'implementer_model' => 'claude-opus-5-5', 'reviewer_model' => 'claude-opus-5-5']);
     }, ['deliverables' => maintenanceDeliverables()], 'tasks.no_subtasks'],
 ]);

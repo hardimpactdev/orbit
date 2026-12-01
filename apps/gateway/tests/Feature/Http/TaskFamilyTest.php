@@ -28,8 +28,13 @@ beforeEach(function (): void {
     $this->withServerVariables(['REMOTE_ADDR' => '10.44.0.2']);
     app(TaskExtensionState::class)->enable();
     $this->project = Project::query()->create(['name' => 'orbit', 'slug' => 'orbit', 'repository_url' => 'https://github.com/hardimpactdev/orbit.git', 'default_branch' => 'main', 'root' => 'public']);
-    $this->parent = Task::topLevel()->create(['project_id' => $this->project->id, 'title' => 'Parent', 'brief' => 'Brief', 'status' => TaskGroupStatus::Backlog]);
-    $this->child = $this->parent->tasks()->create(['position' => 1, 'title' => 'Child', 'brief' => 'Brief', 'deliverables' => [['id' => 'done', 'type' => 'review', 'description' => 'Done']]]);
+    $this->parent = Task::topLevel()->create([
+        'project_id' => $this->project->id,
+        'title' => 'Parent',
+        'brief' => "**Problem:**\n- Parent task needs two subtasks.\n\n**Expected outcome:**\n- Both subtasks finish.\n\n**Guardrails:**\n- Keep scope focused.\n\n**Proof:**\n- Reviewer confirms both subtasks.",
+        'status' => TaskGroupStatus::Backlog,
+    ]);
+    $this->child = $this->parent->tasks()->create(['position' => 1, 'title' => 'Child', 'brief' => '**Slice:** First part.', 'deliverables' => [['id' => 'done', 'type' => 'review', 'description' => 'Done']]]);
 });
 
 it('reads either level and lists children by parent without renumbering', function (): void {
@@ -63,7 +68,7 @@ it('refuses deeper hierarchy and a contradictory project', function (): void {
 it('updates each level without starting work when the parent moves to todo', function (): void {
     $this->patchJson('/api/v1/tasks/'.$this->child->id, ['title' => 'Edited child'])->assertOk()->assertJsonPath('data.title', 'Edited child');
     // A task leaves backlog with no subtask or at least two.
-    $this->parent->tasks()->create(['position' => 2, 'title' => 'Second', 'brief' => 'Brief', 'deliverables' => [['id' => 'done', 'type' => 'review', 'description' => 'Done']]]);
+    $this->parent->tasks()->create(['position' => 2, 'title' => 'Second', 'brief' => '**Slice:** Second part.', 'deliverables' => [['id' => 'done', 'type' => 'review', 'description' => 'Done']]]);
     $this->patchJson('/api/v1/tasks/'.$this->parent->id, ['status' => 'todo'])->assertOk()->assertJsonPath('data.status', 'todo');
     expect(Operation::query()->count())->toBe(0);
 });
