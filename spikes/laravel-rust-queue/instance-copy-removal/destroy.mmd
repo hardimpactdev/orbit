@@ -1,0 +1,64 @@
+sequenceDiagram
+  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
+  %% status: draft
+  %% command: instance:destroy
+  %% kind: instance.destroy
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  %% lane P icon=server pill=executor tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Instance Node<br/>signed executor
+  participant P as Serving Nodes<br/>signed executors
+  CLI->>GW: Remove a development clone<br/>instance:destroy ID --yes --force
+  %%> DELETE /api/v1/instances/{instance} with force=true. CLI consent and the force flag have separate meanings. MCP instance-destroy uses the same PHP admission. An idempotent retry may read the Operation after the Instance row has gone.
+  GW->>EN: Forward authorized delete<br/>InstanceOwning
+  %%> Check the active peer and the owning Node grant, including the saved identity for a replay after deletion. Use this Instance and its stored placement. Conn Remove binds caller and consent. Conn launch rollback records a keyed destroy child of its launch. Task cancellation stores its destroy ID in the cancel result. Each uses its own admission and work checks.
+  Note over EN: Inspect the removal set<br/>Instance · member · removal UUID
+  %%> Reject an open copy sync or fenced owned Process, conflicting removal/transfer, attachment, or incomplete candidate clone. Read worktree dependents for a new host checkout. Check owned PostgreSQL replication slots before withdrawal or DB effects even with force. Remove Schedule triggers only after preflight. Recheck fences in the recording transaction.
+  Note over EN: Bind the clone identity<br/>Node · Incus project · pool · ID
+  %%> Require --force, non-default development clone, distinct positive source ID, one matching member, no CI hold, deferred create/complete, teardown, DB, Process or Schedule work. Match both saved Instance IDs and Node IDs, name/ACL instance-ID, inner-ID if any, mirror, marker and firewall prefix. Unsupported plans retain the stock owner before writes.
+  Note over EN: Fence Instance and sites<br/>exclusive Route Nodes
+  %%> Persist removal and mark removing. Check version, active app-dev/VPN roles and reported features for the entire bound plan. Capture private Route guards and after-state. Shared withdrawal or promoted stale plan requires stock live merge. Hold Instance through terminal receipt and exclusive publishing Nodes through withdrawal. Rust persists owner and steps before start.
+  EN-->>GW: Return the Operation ID
+  %%> Return the committed admission to its PHP caller. A queued publication waits for its captured Nodes before dispatch.
+  GW-->>CLI: 202 Accepted<br/>data · meta.request_id
+  %%> The HTTP envelope or MCP poll hint identifies this Operation. Execution can start before the response reaches the caller.
+  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
+  Note over EN: Bind each signed order<br/>Node · action · target · step
+  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  EN->>N: Read the expanded clone<br/>incus.instance.read · check
+  %%> Require typed absent/present, actual container type and admitted root pool. Reject inherited custom-volume disks or more than four local custom disks. No write or withdrawal precedes the inventory checks.
+  EN->>N: Plan spares and rules<br/>incus.volume.list · ufw.rule.list
+  %%> If an inner volume is captured, list matching spares and refuse more than four. Then list the exact Instance firewall prefix and refuse an unaddressable rule or more than sixteen. Stock serializes these reads and guards before publication or stop.
+  opt Admitted private Routes still published
+  EN->>P: Withdraw owned DNS answers<br/>read · guard · config.apply
+  %%> Reuse RouteWithdrawalSteps on this destroy ID. Verify any required account; read records and catalog on each changed VPN Node, check digests, remove permitted links, apply and reload DNS. The Instance removal has zero DNS grace.
+  EN->>N: Withdraw the Caddy site<br/>file.read · config.apply
+  %%> After ruleplan and required DNS writes, read live Caddy/pool files, check captured revisions/owned blocks, apply tested Caddy removal and reload. The executor receipt must match this parent step and Node.
+  EN->>N: Read loaded Caddy config<br/>http.probe · local admin
+  %%> Observe withdrawn domains absent, then converge changed pools and remove the two captured leaf copies where present. Pool failure can require the captured Caddy backout. Rust probes a remaining private sibling with TLS when one exists.
+  Note over EN: Record Route withdrawal<br/>release only Route holds
+  %%> Persist route_withdrawn_at and release the removal's publishing Nodes, waking their waiters. Record release result, including a refused release. Instance receipt fence survives. A prior recorded withdrawal skips these steps. A failed withdrawal blocks container stop.
+  end
+  EN->>N: Stop the clone<br/>incus.instance.ensure · stopped
+  %%> Force-stop a present, non-stopped, non-ephemeral container, including frozen. After the stop use captured config to refuse protection.delete before detach/delete. Skip the stop where the stock ephemeral branch requires it.
+  EN->>N: Detach disks and delete<br/>device.ensure · instance.ensure
+  %%> Consume the admitted expanded device read, one detach for each own custom disk. Force delete exactly the bound container and its snapshots if present. Advance only after correlated applied receipts.
+  EN->>N: Delete owned volumes · ACL<br/>inner · builder · spares
+  %%> For an inner volume delete it, its builder and only the matched listed spares with snapshots. Remove the named ACL. Every bounded unused slot is a zero-send skip.
+  EN->>N: Relist the pool<br/>incus.volume.list · verify
+  %%> Read the typed pool inventory again and require absence of the identified container volume. Only then remove each captured UFW tuple with its exact prefix and fence.
+  EN->>N: Discard power state<br/>discard · file.ensure absent
+  %%> Address discard to the Instance, including legacy freeze state. Remove the nine bound Node paths in stock order, one receipt per path. Preserve independently retained Git history. Do not settle an in-flight write on silence or an unrelated receipt.
+  N-->>EN: Deliver final file receipt<br/>Instance fence remains until end
+  %%> Only terminal results for every required step permit success. Redelivery of a journaled mutation uses its step identity. A failed step preserves the removal and its completed withdrawal for retry.
+  Note over EN: Complete the removal<br/>records · Operation · release
+  %%> Check ownership of captured resources, remove only admitted DB attachments/connections, Schedules, Processes, Routes and Instance, mark row_deleted_at and removal completed. Project removed=true, saved retention and hold release evidence, free the Instance fence. Preserve phase-specific failure and any withdrawal code on the retained removal.
+  CLI->>GW: Read the Operation<br/>operation:show ID
+  %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.
