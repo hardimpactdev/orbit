@@ -3,12 +3,17 @@
 //!
 //! The file is read into a tree of its own that keeps every scalar's text, so a number is never rounded and a key never
 //! moves: a rewrite changes only the keys the order names and the layout.
+//!
+//! With `at`, the file is inside one Incus instance, reached through `incus file` alone ([`crate::at`]), with a numeric
+//! owner `{uid, gid, mode}` inside the instance as `file.ensure` takes. The same keys, counts and validation apply, and
+//! the Node path is not written.
 
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::at::{self, Kind};
 use crate::fs;
-use crate::{absolute, invalid, parse, sha256, Failure, Owner, System, DIGEST};
+use crate::{absolute, invalid, parse, sha256, Failure, Ids, Owner, System, DIGEST};
 
 /// The deepest nesting of objects and arrays the reader takes, the top object included. A write that would pass it
 /// refuses, so a file this primitive wrote always reads again.
@@ -16,10 +21,10 @@ const DEPTH: usize = 128;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+struct Input<O = Owner> {
     path: String,
     /// The owner and mode the file must have, also when this order makes it.
-    owner: Owner,
+    owner: O,
     /// Each key's desired state, in order.
     keys: Vec<Key>,
     /// When set, a live file must still hold this digest, or already the result, else nothing changes.
@@ -73,23 +78,24 @@ struct Member {
 /// guarded file that changed or is missing, and `json.ensure_failed` for a link or other
 /// non-file at the path and any failed read, write or read-back. Every refusal comes before the first write.
 pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    let input: Input = parse(input)?;
-    if !absolute(&input.path) || !input.owner.valid() || input.keys.is_empty() || input.from_sha256.as_ref().is_some_and(|digest| !DIGEST.is_match(digest)) {
+    let (body, at) = at::take(input)?;
+    if let Some(at) = at {
+        if !at::objects(input, &[&["owner"]]) {
+            return Err(invalid("owner is an object"));
+        }
+        let input: Input<at::Ids> = parse(&body)?;
+        let Some(mode) = input.owner.bits() else {
+            return Err(invalid("json"));
+        };
+        let pointers = validate(&input.path, &input.keys, input.from_sha256.as_deref())?;
+        let ids = Ids { uid: input.owner.uid, gid: input.owner.gid, mode };
+        return json_at(system, &input, ids, &pointers, &at);
+    }
+    let input: Input = parse(&body)?;
+    if !input.owner.valid() {
         return Err(invalid("json"));
     }
-    if !input.keys.iter().all(|key| match key {
-        Key::Present { value, .. } => exact(value),
-        Key::Absent { .. } => true,
-    }) {
-        return Err(Failure::new("json.number_inexact", format!("{}: a number the order decoder may have rounded", input.path)));
-    }
-    let pointers = input.keys.iter().map(|key| tokens(key.pointer()).ok_or_else(|| invalid("key pointer"))).collect::<Result<Vec<_>, _>>()?;
-    // A key named twice, or inside another named key, has no one desired state.
-    for (index, one) in pointers.iter().enumerate() {
-        if pointers[index + 1..].iter().any(|other| one.starts_with(other) || other.starts_with(one)) {
-            return Err(invalid("a key named twice or inside another"));
-        }
-    }
+    let pointers = validate(&input.path, &input.keys, input.from_sha256.as_deref())?;
     let failed = |detail: String| Failure::new("json.ensure_failed", detail);
     let ids = input.owner.ids(system, "json.ensure_failed")?;
     let dest = system.path(&input.path);
@@ -142,6 +148,100 @@ pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
     fs::replace(&dest, &bytes, ids).map_err(|error| failed(format!("{}: {error}", input.path)))?;
     match fs::read_counted(&dest).map_err(|error| failed(error.to_string()))? {
         Some((current, current_ids, _, 1)) if current == bytes && current_ids == ids => {}
+        _ => return Err(failed(format!("{} read-back", input.path))),
+    }
+    Ok(changes.max(1))
+}
+
+/// Checks the path, keys, guard digest and JSON Pointers before any lookup or write.
+fn validate(path: &str, keys: &[Key], from_sha256: Option<&str>) -> Result<Vec<Vec<String>>, Failure> {
+    if !absolute(path) || keys.is_empty() || from_sha256.is_some_and(|digest| !DIGEST.is_match(digest)) {
+        return Err(invalid("json"));
+    }
+    if !keys.iter().all(|key| match key {
+        Key::Present { value, .. } => exact(value),
+        Key::Absent { .. } => true,
+    }) {
+        return Err(Failure::new("json.number_inexact", format!("{path}: a number the order decoder may have rounded")));
+    }
+    let pointers = keys.iter().map(|key| tokens(key.pointer()).ok_or_else(|| invalid("key pointer"))).collect::<Result<Vec<_>, _>>()?;
+    // A key named twice, or inside another named key, has no one desired state.
+    for (index, one) in pointers.iter().enumerate() {
+        if pointers[index + 1..].iter().any(|other| one.starts_with(other) || other.starts_with(one)) {
+            return Err(invalid("a key named twice or inside another"));
+        }
+    }
+    Ok(pointers)
+}
+
+/// The file inside the instance. A link or anything but a plain file or a missing path fails before a push when a write
+/// would be needed, and the Node path is not used.
+fn json_at(system: &impl System, input: &Input<at::Ids>, ids: Ids, pointers: &[Vec<String>], at: &at::At) -> Result<u32, Failure> {
+    let failed = |detail: String| Failure::new("json.ensure_failed", detail);
+    let held = match at.kind(system, &input.path).map_err(failed)? {
+        Some(Kind::File) => Some(
+            at.archived(system, &input.path, None, |copy| {
+                let (uid, gid, mode) = system.owner_of(copy)?;
+                Ok((std::fs::read(copy).map_err(|error| error.to_string())?, Ids { uid, gid, mode }))
+            })
+            .map_err(failed)?
+            .ok_or_else(|| failed(format!("{} is missing", input.path)))?,
+        ),
+        Some(_) => return Err(failed(format!("{} is not a plain file", input.path))),
+        None => None,
+    };
+    let file_invalid = |detail: &str| Failure::new("json.file_invalid", format!("{}: {detail}", input.path));
+    let mut members = match &held {
+        Some((bytes, _)) => match read(bytes).map_err(|detail| file_invalid(&detail))? {
+            Node::Object(members) => members,
+            _ => return Err(file_invalid("not a JSON object")),
+        },
+        None => Vec::new(),
+    };
+    let mut changes = 0;
+    for (key, path) in input.keys.iter().zip(pointers) {
+        let conflict = || Failure::new("json.path_conflict", format!("{} {} passes a value that is not an object", input.path, key.pointer()));
+        changes += u32::from(converge(&mut members, path, key).map_err(|()| conflict())?);
+    }
+    let document = Node::Object(members);
+    if depth(&document) > DEPTH {
+        return Err(Failure::new("json.too_deep", format!("{} would nest deeper than {DEPTH}", input.path)));
+    }
+    let conflict = || Failure::new("owned_revision_conflict", format!("{} changed outside this render", input.path));
+    if input.from_sha256.is_some() && held.is_none() {
+        return Err(conflict());
+    }
+    let bytes = match (&held, changes) {
+        (None, 0) => return Ok(0),
+        (Some((bytes, _)), 0) => bytes.clone(),
+        _ => {
+            let mut text = String::new();
+            write(&document, 0, &mut text);
+            text.push('\n');
+            text.into_bytes()
+        }
+    };
+    if let Some(from) = &input.from_sha256 {
+        if held.as_ref().is_some_and(|(current, _)| *current != bytes && sha256(current) != *from) {
+            return Err(conflict());
+        }
+    }
+    if held.as_ref().is_some_and(|(current, current_ids)| *current == bytes && *current_ids == ids) {
+        return Ok(0);
+    }
+    if held.is_none() {
+        let parent = input.path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if !parent.is_empty() && at.kind(system, parent).map_err(failed)? != Some(Kind::Folder) {
+            return Err(failed(format!("the parent of {} is not a folder", input.path)));
+        }
+    }
+    at.push(system, &input.path, &bytes, ids.uid, ids.gid, ids.mode).map_err(failed)?;
+    let read = at.archived(system, &input.path, None, |copy| {
+        let (uid, gid, mode) = system.owner_of(copy)?;
+        Ok((std::fs::read(copy).map_err(|error| error.to_string())?, Ids { uid, gid, mode }))
+    });
+    match read.map_err(failed)? {
+        Some((current, current_ids)) if current == bytes && current_ids == ids && at.kind(system, &input.path).map_err(failed)? == Some(Kind::File) => {}
         _ => return Err(failed(format!("{} read-back", input.path))),
     }
     Ok(changes.max(1))

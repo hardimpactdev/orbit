@@ -728,6 +728,8 @@ mod tests {
             "systemd.unit.restart_at",
             "systemd.unit.restart_reset_failed",
             "systemd.unit.signal_at",
+            "file.line.ensure_at",
+            "json.ensure_at",
             "systemd.unit.ensure_at",
             "systemd.unit.ensure_reset_failed",
             "systemd.unit.ensure_try_restart",

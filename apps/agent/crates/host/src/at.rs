@@ -1,4 +1,5 @@
-//! `at`: one Incus instance on the Node that `file.ensure`, `file.read` and `account.read` act inside instead of the Node.
+//! `at`: one Incus instance on the Node that `file.ensure`, `file.read`, `account.read`, `file.line.ensure` and
+//! `json.ensure` act inside instead of the Node.
 //! They reach it through `incus file` alone, never `incus exec`, so nothing in the instance runs: the Incus daemon reads and
 //! writes the path itself, with the numeric owner and mode the order names. `file.read` `filesystem` and `seal_to`, and
 //! `hostname.ensure` act instead through the verified root of a local container ([`crate::guest`]).
