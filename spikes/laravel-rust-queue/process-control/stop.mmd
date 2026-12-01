@@ -1,0 +1,77 @@
+sequenceDiagram
+  %% Proposed Rust handler and worker for the ordinary Node-owned systemd Process.
+  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. Worktree base: 528b2f6274d897b2e0dad98db5cf705a35e89e0c.
+  %% Public (migrated): docs/cli/process/stop.mmd @ b72455865cd453f49b95b5d22f3a7a4c3e4dcb62. Engine (built): docs/cli/process/engine/stop.mmd @ ba801e29d16dae62a7c85b79034174540dd4f640.
+  %% Reviewed-format history: 4bd0a39d127ed486c197020e68ba47bbd4b5895c docs/flows/process.stop.mmd @ 3b0a62810c2458adc8685e7d749cfec6cd1077e0 (file status: draft).
+  %% Nick's pass-3 step decision: d96e075c4e1d92d8e6d1ac06a9deda5a519e1c92 docs/cli/process/stop.mmd @ 0b0ccf17fce9040cb840feb79411b8adfceef896 (migrated).
+  %% Required-only public flow (#2479): b1820d0e5e48fbfe799aedee35c70bec59792673 docs/cli/process/stop.mmd @ 5e16485a277641aa90ba60368a35ae7d447ee093 (migrated).
+  %% PHP sources relative to apps/gateway: routes/api/process.php, app/Http/Controllers/Api/ProcessesController.php, app/Actions/Processes/StopProcessAction.php,
+  %% app/Domain/Processes/{ProcessOperationAdmission.php,direct-operations.php,ProcessControlEngineFlow.php,ProcessControlProjection.php,ProcessOperationCompletion.php}.
+  %% Dispatch: app/Infrastructure/Swamp/StartSwampRun.php, app/Domain/Engine/EngineKinds.php and Engine.php. Swamp: swamp/workflows/workflow-operation-process-stop.yaml.
+  %% Executor: apps/agent/crates/executor-core/src/action.rs and apps/agent/crates/host/src/unit.rs.
+  %% Proposed native Swamp case control-stop-unit: see the first and final rows for fixture, act, independent assertions and cleanup.
+  %% status: draft
+  %% command: process:stop
+  %% kind: process.stop
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: process:stop ID
+  %%> The CLI sends POST /api/v1/processes/{id}/stop. PHP dispatches the same API request for the process-stop MCP tool.
+  %%> Proposed native Swamp case control-stop-unit:
+  %%> - Use a Node-owned, long-running systemd worker named chart-worker on an active Linux app-dev target. It runs directly on the host, with on_demand=false. Use a simple long-lived command with a main PID and a unit with an [Install] target. Keep it off Swamp services and worker Nodes.
+  %%> - In native Swamp, arrange equivalent isolated fixtures with the same executor version. Select the stock PHP handler/worker first, then the candidate Rust handler/worker behind the same public ingress. Use a fresh Process with no endpoint attachments or competing operations. Capture its ID and installed orbit-process-<id>-chart-worker.service. Gate each POST on an independent SSH systemctl show reporting loaded, active and enabled with MainPID>0 and a nonempty InvocationID.
+  Note over GW: Authorize owning Node<br/>active WireGuard peer
+  %%> The process route requires RequireActiveWireGuardPeer and RequireNodeAccess. ProcessesController uses ServingNode::ProcessOwning.
+  %%> The stock stop endpoint always enters StopProcessAction::admit. It takes the Process runtime lease, reloads the record and calls assertEndpointPreserved before recording intent.
+  GW->>EN: Forward the stop<br/>selected private handler
+  %%> Proposed owner: PHP passes the authorized request, caller and request identity to Rust. The stock leg takes ProcessesController::stop and StopProcessAction::admit in PHP.
+  %%> Keep the runtime lease and endpoint check around stop admission on the selected owner.
+  Note over EN: Admit Process control<br/>Process provisioning
+  %%> ProcessOperationAdmission checks for an open upgrade, a held Process fence and a removing container definition. Capture the Process and Node IDs, unit name, runtime, on_demand, prior desired state and caller.
+  %%> Resolve the installation target for stop. StartOperationAction checks request idempotency and records the Operation. Admission marks the Process provisioning and clears its failure fields. Desired state changes on success.
+  Note over EN: Bind steps and owner<br/>hold process:<id>
+  %%> Enable process.stop in ORBIT_ENGINE_KINDS for both proof legs. EngineKinds registers ProcessControlEngineFlow. It requires the Node report to advertise systemd.unit.strict and systemd.unit.strict_parity for systemd.unit.ensure.
+  %%> In stock PHP, StartSwampRun selects the path after admission. Engine::start binds the steps and Process fence together before publishing orbit.engine.start. Check for competing Operations and parent removal. The proposed port also persists the Rust worker owner so starts, receipts and reconciler nudges follow it through completion.
+  %%> When the kind, placement or capabilities exclude the engine, PHP selects the whole operation-process-stop workflow. The public chart labels the run operation-process-control. The registration in direct-operations.php selects operation-process-stop. The host-systemd sequence is Stop the Process (systemd.apply), Stop the unit (SSH plain stop), Check the unit (systemd.check), then Verify the state (native assert).
+  %%> Production, Instance-container, dev-server and Node Horizon units take the Swamp path. Eligible host Docker instead binds docker.container.ensure with parity=true, name, image, state=stopped and timeout_seconds=20.
+  EN-->>GW: Return Operation<br/>ID and request metadata
+  %%> Both owners return the Operation envelope after admission. The proposed private admission request/response adds one Gateway-local round trip per POST.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> HTTP carries data and meta.request_id. MCP wraps the Operation with an operation-show poll hint.
+  GW->>EN: Deliver start event<br/>PHP durable subscriber
+  %%> The durable subscriber dispatches the saved Operation ID to the bound worker. Public response delivery and worker dispatch can overlap once the bind commits.
+  %%> The worker signs NATS ORDERS for the recorded Node and target <node>:process-<id>. The executor verifies each order and sends its result on RECEIPTS. The subscriber hands it to the bound worker before acknowledgement. On a clean run this adds two private worker deliveries for the candidate (one start and one receipt). Count these separately from Node orders and caller polls.
+  EN->>N: Stop the unit<br/>converge · systemd.unit.ensure
+  %%> One signed order: unit=<admitted name>, enabled=false, state=stopped, budget_ms=20000, strict=true, final_stop=true. Each systemctl call has its own 20 s limit. Step budget 120000 ms, resend 15000 ms.
+  %%> Stock PHP and proposed Rust each send one distinct order and require one terminal receipt. The following Node rows unpack that one order.
+  Note over N: Apply the boot policy<br/>loaded unit required
+  %%> Read LoadState, ActiveState and UnitFileState. Require loaded. Disable only when the boot policy differs. The admitted boot rule is enabled only for running intent with on_demand=false.
+  Note over N: Stop and confirm the stop<br/>inactive · disabled
+  %%> Run a blocking stop if the unit is not inactive. Then run the final plain blocking stop even when the first read was already inactive. It catches an activating or reactivated unit.
+  %%> Read back loaded, inactive, disabled exactly. The change and its read-back stay ordered on the host. A separate Gateway verification order would repeat the executor check.
+  %%> From the specified starting state both owners should use five local systemctl calls: show, disable, stop, stop, show.
+  N-->>GW: Return the change count<br/>RECEIPTS · applied
+  %%> The applied receipt follows the successful local read-back. Its change count may be zero on a converged target.
+  GW->>EN: Deliver terminal receipt<br/>correlate Operation and step
+  %%> Accept the terminal receipt for this bound step. The Process stays fenced while a receipt is outstanding. A resend uses the same step ID and a fresh nonce.
+  %%> The executor can answer a completed step from its journal. An unfinished desired-state step can safely converge again.
+  Note over EN: Project Process and finish<br/>Operation succeeded
+  %%> ProcessControlProjection and ProcessOperationCompletion are the PHP contract. Succeed with ready=true and state=inactive, set Process status=active and desired_state=stopped, remember runtime status and broadcast the Process change. Release the Process fence.
+  %%> On a failed step, preserve desired_state, mark the Process failed, map the public error to operation.native_failed and retain the failing phase and primitive code. This uses the same receipt path.
+  loop Poll until terminal
+    CLI->>GW: operation:show ID
+    %%> Read GET /api/v1/operations/{id} through the public Gateway. Polls may overlap host work.
+    GW-->>CLI: status and result<br/>succeeded · ready · state
+    %%> Proposed native Swamp assertions for control-stop-unit:
+    %%> - Send one ordinary authorized POST per owner after its precondition passes. Require HTTP 202 and retain its Operation ID. Poll every 2 s for up to 180 s for succeeded and require ready=true, state=inactive. In process:list --node=ID require this Process to have status=active and desired_state=stopped.
+    %%> - Read systemctl show independently over SSH. Require loaded, inactive, disabled, MainPID=0.
+    %%> - On each owner correlate public responses, actual handler and worker, step IDs and executor receipts. Expect one converge order for systemd.unit.ensure and its applied receipt with changes=2 for this transition. Record all deliveries. Time HTTP 202 to first terminal read with the same poll interval and clock.
+    %%> - Retain native run, job and assert-step IDs, source and binary pins and before/after systemd properties. A final job after success or failure tears down the owned fixture and verifies its unit is gone. This is a proposed case awaiting execution.
+  end
