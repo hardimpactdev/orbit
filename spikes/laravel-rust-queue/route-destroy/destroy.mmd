@@ -1,0 +1,27 @@
+sequenceDiagram
+  %% status: draft
+  %% command: route:destroy
+  %% kind: route.destroy
+  %% source: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+  %% Proposed Rust Gateway path for one existing private secondary site outside the Node TLD.
+  autonumber
+  participant C as Caller<br/>HTTP or MCP
+  participant P as PHP Gateway<br/>public API
+  participant R as Rust Gateway<br/>handler and worker
+  participant V as VPN Node<br/>DNS executor
+  participant N as Route Node<br/>app-dev executor
+  C->>P: Destroy selected Route<br/>numeric Route ID
+  P->>R: Dispatch authorized DELETE
+  Note over R: Guard and admit once<br/>capture plan, holds and step owner
+  R-->>P: Accepted Operation
+  P-->>C: Return Operation ID<br/>HTTP 202 or MCP poll hint
+  R->>N: Read account for cleanup<br/>account.read
+  R->>V: Remove Route DNS answers<br/>read, guard, apply and restart
+  Note over R: Wait the DNS grace<br/>31 s from last DNS apply receipt
+  R->>N: Withdraw owned site blocks<br/>guard, validate and reload Caddy
+  R->>N: Verify live withdrawal<br/>http.probe on Caddy admin API
+  R->>N: Converge pools and leaves<br/>as required by the captured plan
+  R->>N: Verify sibling TLS<br/>Gateway probe over WireGuard
+  Note over R: Retire and delete Route<br/>record success and release holds
+  C->>P: Read Operation by ID
+  P-->>C: Succeeded with Route ID
