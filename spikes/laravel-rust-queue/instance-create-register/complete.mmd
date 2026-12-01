@@ -15,7 +15,7 @@ sequenceDiagram
   participant N as app-dev Node<br/>executor
   participant C as Container<br/>via executor
   CL->>GW: Complete a clone<br/>instance:complete INSTANCE
-  %%> 1. The empty-body public completion or Conn retry uses the owning Node grant. For an ordinary new clone its create projection admits this same kind before the caller needs to retry.
+  %%> 1. The public completion checks the owning Node. Conn retry requires its caller-bound key and declares owning-Node access; confirm effective enforcement before porting it. For an ordinary new clone its create projection admits this same kind before the caller needs to retry.
   GW->>EN: Hand over the completion<br/>create ID · Instance ID
   %%> 2. Inside a create handover, release the create lock and acquire the completion lock in one transaction. A launch admits under its cancel fence; a reservation waits for finalize. A direct retry captures current development definitions first.
   Note over EN: Bind the child intent<br/>Instance lock · Node work
@@ -54,9 +54,10 @@ sequenceDiagram
   N-->>EN: Deliver service receipts<br/>correlated with the child
   %%> 15. The outer executor returns each guest-resource result over NATS. Rust joins the verified services and any publication before success.
   end
+  alt All required effects succeeded
   Note over EN: Activate the clone<br/>one result transaction
   %%> 16. Validate ready and Instance ID. Project a Route published here first, then active, clear first setup/errors, complete captured Process outcomes and record fleet_ready only if this run started it. Release holds once.
-  opt A step fails or is cancelled
+  else A step fails or is cancelled
   Note over EN: Retain the running clone<br/>recovery · removal wins
   %%> 17. Withdraw only publication this run attempted, retire run-owned private material, keep source_resolved and T3 registration for a new-key retry or destroy. A removing target supersedes changes to the clone.
   end
