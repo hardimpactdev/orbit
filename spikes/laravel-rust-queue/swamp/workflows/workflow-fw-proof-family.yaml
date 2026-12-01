@@ -88,7 +88,7 @@ jobs:
           p() { c=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface "$1" "http://10.231.0.2:$2/"); printf '%s:%s' "$c" "$?"; }
           for port in 8101 8102 8103; do printf '%s gw=%s app=%s|' "$port" "$(p 10.231.0.1 $port)" "$(p 10.231.1.1 $port)"; done
         env: *fx
-  - name: before, 8101 and 8102 are closed and 8103 open to both
+  - name: before the family 8101 and 8102 are closed and 8103 is open to both
     dependsOn: [{step: probes-before, condition: {type: succeeded}}]
     task: {type: assert, expr: 'steps["probes-before"].outputs.stdout.trim() == "8101 gw=000:28 app=000:28|8102 gw=000:28 app=000:28|8103 gw=200:0 app=200:0|"', message: traffic before the family is not the setup, severity: high}
   - name: ufw-before
@@ -104,7 +104,7 @@ jobs:
 
   # A: allow 8101/tcp from gw, over HTTP.
   - name: allow-http
-    dependsOn: [{step: ufw-before, condition: {type: succeeded}}, {step: before, 8101 and 8102 are closed and 8103 open to both, condition: {type: succeeded}}]
+    dependsOn: [{step: ufw-before, condition: {type: succeeded}}, {step: before the family 8101 and 8102 are closed and 8103 is open to both, condition: {type: succeeded}}]
     task:
       type: behavior
       behaviorType: command/shell
@@ -174,7 +174,7 @@ jobs:
       behaviorName: '${{ "fwp-fam-probe-" + inputs.fixture }}'
       methodName: execute
       inputs: {run: *probes, env: *fx}
-  - name: A lets only gw in, B shuts app out of 8103, C opens 8102 to both
+  - name: A lets only gw into 8101 and B shuts app out of 8103 and C opens 8102 to both
     dependsOn: [{step: probes-mid, condition: {type: succeeded}}]
     task: {type: assert, expr: 'steps["probes-mid"].outputs.stdout.trim() == "8101 gw=200:0 app=000:28|8102 gw=200:0 app=200:0|8103 gw=200:0 app=000:28|"', message: traffic after the three mutations is not theirs, severity: high}
   - name: ufw-mid
@@ -185,7 +185,7 @@ jobs:
       behaviorName: '${{ "fwp-fam-ufw-" + inputs.fixture }}'
       methodName: execute
       inputs: {run: *ufw, env: *fx}
-  - name: the target holds the three rules, the deny above the broad allow
+  - name: the target holds the three rules with the deny above the broad allow
     dependsOn: [{step: ufw-mid, condition: {type: succeeded}}]
     task:
       type: assert
@@ -193,7 +193,8 @@ jobs:
         steps["ufw-mid"].outputs.stdout.trim().split("|").filter(r, !(r.startsWith("8101/tcp ALLOW IN 10.231.0.1 # orbit fam-a") || r.startsWith("8103/tcp DENY IN 10.231.1.1 # orbit fam-b") || r.startsWith("8102/tcp ALLOW IN Anywhere") )) == steps["ufw-before"].outputs.stdout.trim().split("|")
         && steps["ufw-mid"].outputs.stdout.trim().contains("8103/tcp DENY IN 10.231.1.1 # orbit fam-b|")
         && steps["ufw-mid"].outputs.stdout.trim().split("8103/tcp DENY IN 10.231.1.1")[0].split("|").filter(r, r == "8103/tcp ALLOW IN Anywhere").size() == 0
-      message: the target's ufw rows are not the three mutations on top of the setup, severity: high
+      message: the target's ufw rows are not the three mutations on top of the setup
+      severity: high
 
   # The read, through every entry point: node 2's records as `port/protocol source action status label`, in list order.
   - name: list-mid
@@ -217,7 +218,7 @@ jobs:
             "$(printf '%s' "$mcp" | jq -r .result.isError)" "$(printf '%s' "$mcp" | jq -r '.result.content[0].text | fromjson' | jq -r "$N")" \
             "$cli_exit" "$(printf '%s' "$cli" | jq -r "$N")"
         env: *fx
-  - name: HTTP, MCP and the CLI list the same three records in UFW order
+  - name: HTTP and MCP and the CLI list the same three records in UFW order
     dependsOn: [{step: list-mid, condition: {type: succeeded}}]
     task:
       type: assert
@@ -225,11 +226,12 @@ jobs:
         steps["list-mid"].outputs.stdout.trim() == "http=200 " + "9000/tcp any deny active fixture deny,8101/tcp 10.231.0.1 allow active fam-a,8103/tcp 10.231.1.1 deny active fam-b,8102/tcp any allow active fam-c"
         + "\nmcp=false " + "9000/tcp any deny active fixture deny,8101/tcp 10.231.0.1 allow active fam-a,8103/tcp 10.231.1.1 deny active fam-b,8102/tcp any allow active fam-c"
         + "\ncli=0 " + "9000/tcp any deny active fixture deny,8101/tcp 10.231.0.1 allow active fam-a,8103/tcp 10.231.1.1 deny active fam-b,8102/tcp any allow active fam-c"
-      message: the list does not show the family's records, or the entry points disagree, severity: high
+      message: the list does not show the family's records, or the entry points disagree
+      severity: high
 
   # Removes, one per entry point: C through the CLI, A over HTTP, B over MCP.
   - name: remove-cli
-    dependsOn: [{step: HTTP, MCP and the CLI list the same three records in UFW order, condition: {type: succeeded}}, {step: the target holds the three rules, the deny above the broad allow, condition: {type: succeeded}}, {step: A lets only gw in, B shuts app out of 8103, C opens 8102 to both, condition: {type: succeeded}}]
+    dependsOn: [{step: HTTP and MCP and the CLI list the same three records in UFW order, condition: {type: succeeded}}, {step: the target holds the three rules with the deny above the broad allow, condition: {type: succeeded}}, {step: A lets only gw into 8101 and B shuts app out of 8103 and C opens 8102 to both, condition: {type: succeeded}}]
     task:
       type: behavior
       behaviorType: command/shell
@@ -295,7 +297,7 @@ jobs:
       behaviorName: '${{ "fwp-fam-probe-" + inputs.fixture }}'
       methodName: execute
       inputs: {run: *probes, env: *fx}
-  - name: after the removes, traffic is the setup again
+  - name: after the removes traffic is the setup again
     dependsOn: [{step: probes-after, condition: {type: succeeded}}]
     task: {type: assert, expr: 'steps["probes-after"].outputs.stdout.trim() == steps["probes-before"].outputs.stdout.trim()', message: traffic after the removes is not what it was before the family, severity: high}
   - name: ufw-after
@@ -340,7 +342,7 @@ jobs:
               "orders=\($o | length) \($o[0].body.payload.input.action)/\($o[0].body.payload.input.port) ensure=\($o[0].body.payload.input.ensure) receipts=\($r | length) \($r[0].body.line.status) changes=\($r[0].body.line.changes)"' "$D/tap.jsonl")"
           done | paste -sd'|'
         env: *fx
-  - name: six Operations, one order and one applied receipt each
+  - name: six Operations with one order and one applied receipt each
     dependsOn: [{step: operations and bus, condition: {type: succeeded}}]
     task:
       type: assert
@@ -351,7 +353,8 @@ jobs:
         + "|firewall.remove succeeded orders=1 allow/8102 ensure=absent receipts=1 applied changes=1"
         + "|firewall.remove succeeded orders=1 allow/8101 ensure=absent receipts=1 applied changes=1"
         + "|firewall.remove succeeded orders=1 deny/8103 ensure=absent receipts=1 applied changes=1"
-      message: the Operations, orders or receipts are not the family's six, severity: high
+      message: the Operations, orders or receipts are not the family's six
+      severity: high
 
 - name: fixture-down
   dependsOn:
