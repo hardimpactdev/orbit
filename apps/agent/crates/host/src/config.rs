@@ -3,16 +3,18 @@
 //! Lifted from `route.withdraw_site` (its guard, restore and rollback) and `dns.publish_records` (its lock and restore). The
 //! Gateway renders every whole file and names, for each, the digest of the live file it rendered from; the lock path, the
 //! validators and the units come from the input too. Under the lock each live file must hold that digest or already the
-//! desired bytes; anything else refuses before any write. Any `sudoers` validator checks a private copy staged under the
-//! recovery folder before any live file changes. The changed files are written, every remaining validator runs, and every
+//! desired bytes; anything else refuses before any write. Any `sudoers` validator stages the order's files under the
+//! recovery folder and checks them with `visudo` before any live file changes. The changed files are written, every remaining validator runs, and every
 //! unit reloads or restarts on every run, so a repeat after a crash still loads the files. A failed validation or load
 //! puts every file back to its exact prior bytes, owner and mode, or removes it when it did not exist, and a failed load
 //! loads the old files again. The prior state is recorded in the executor's recovery folder before the first write, so a run
 //! that stopped is undone by the next run under the same lock.
 
+use std::ffi::CString;
 use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -72,7 +74,7 @@ enum Validator {
         #[serde(default)]
         skip_suffixes: Vec<String>,
     },
-    /// `visudo -c -f` of one staged sudoers copy, before any live write. The order names the file. It names no command.
+    /// `visudo -c -f` of one file in the staged candidate set, before any live write. The order names the file. It names no command.
     Sudoers { file: String },
 }
 
@@ -369,67 +371,532 @@ impl Record {
     }
 }
 
-/// Checks every `sudoers` validator against a private staged copy under the order's recovery folder before any live file
-/// changes. `visudo` can echo the file, so a failed check keeps a bounded prefix in the log.
-fn validate_sudoers(
-    system: &impl System,
-    record: &Record,
-    desired: &[(&File, Vec<u8>, Ids)],
-    validators: &[Validator],
-) -> Result<(), Failure> {
-    let mut staged_any = false;
-    for validator in validators {
-        let Validator::Sudoers { file } = validator else {
-            continue;
-        };
-        let Some((_, content, _)) = desired.iter().find(|(managed, _, _)| managed.path == *file)
-        else {
-            return Err(invalid("validators"));
-        };
-        if !staged_any {
-            record.prepare().map_err(|error| {
-                Failure::new("config.write_failed", format!("sudoers staging: {error}"))
-            })?;
-            staged_any = true;
-        }
-        let anchor = record.folder.join("sudoers");
-        let (staged, mut stream) = fs::scratch(&anchor, "candidate", |path| {
-            std::fs::File::options()
-                .write(true)
-                .create_new(true)
-                .custom_flags(fs::NOFOLLOW)
-                .mode(0o600)
-                .open(path)
-        })
-        .map_err(|error| {
+/// Checks every `sudoers` validator against the candidate set staged under the order's recovery folder, before any live
+/// file changes. `visudo` can echo a file, so a failed check keeps a bounded prefix in the log.
+fn validate_sudoers(system: &impl System, record: &Record, desired: &[(&File, Vec<u8>, Ids)], validators: &[Validator]) -> Result<(), Failure> {
+    let checked: Vec<&str> = validators.iter().filter_map(|validator| match validator { Validator::Sudoers { file } => Some(file.as_str()), _ => None }).collect();
+    if checked.is_empty() {
+        return Ok(());
+    }
+    let staging = |error: std::io::Error| Failure::new("config.write_failed", format!("sudoers staging: {error}"));
+    record.prepare().map_err(staging)?;
+    let layout = record.folder.join("sudoers");
+    let staged = |path: &str| layout.join(path.trim_start_matches('/'));
+    for (file, content, _) in desired {
+        if let Err(error) = stage_file(&staged(&file.path), content) {
             record.drop();
-            Failure::new("config.write_failed", format!("sudoers staging: {error}"))
-        })?;
-        let written = stream.write_all(content).and_then(|()| stream.sync_all());
-        drop(stream);
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&staged);
-            record.drop();
-            return Err(Failure::new(
-                "config.write_failed",
-                format!("sudoers staging: {error}"),
-            ));
-        }
-        let argv = strings(&["/usr/sbin/visudo", "-c", "-f", &staged.to_string_lossy()]);
-        let checked = system.run(60, &argv);
-        let _ = std::fs::remove_file(&staged);
-        if let Err(detail) = checked {
-            record.drop();
-            return Err(Failure::new(
-                "config.validate_failed",
-                bound_detail(&detail),
-            ));
+            return Err(staging(error));
         }
     }
-    if staged_any {
-        record.drop();
+    let mut files = std::collections::BTreeMap::new();
+    for (file, content, _) in desired {
+        files.insert(file.path.as_str(), content.as_slice());
+    }
+    let host = match system.hostname() {
+        Ok(name) => HostName::Named(short_host(&name)),
+        Err(_) => HostName::Unknown,
+    };
+    for file in &checked {
+        if let Err(fault) = includes_stay(&files, system, file, &host) {
+            record.drop();
+            return Err(Failure::new("config.validate_failed", bound_detail(&fault)));
+        }
+    }
+    let lives: Vec<PathBuf> = desired.iter().map(|(file, _, _)| system.path(&file.path)).collect();
+    let overlays = match sudoers_overlays(system.root(), &layout, &lives) {
+        Ok(overlays) => overlays,
+        Err(detail) => {
+            record.drop();
+            return Err(Failure::new("config.write_failed", format!("sudoers staging: {detail}")));
+        }
+    };
+    for file in &checked {
+        if let Err(detail) = system.run_visudo(60, &staged(file), &overlays) {
+            record.drop();
+            return Err(Failure::new("config.validate_failed", bound_detail(&detail)));
+        }
+    }
+    record.drop();
+    Ok(())
+}
+
+/// The command `run_visudo` runs. `file` is the staged copy, under the recovery folder, in the candidate layout.
+pub(crate) fn visudo_command(file: &Path) -> Vec<String> {
+    strings(&["/usr/sbin/visudo", "-c", "-f", &file.to_string_lossy()])
+}
+
+/// One private overlay `visudo` applies in its own mount namespace. `target` shows the staged directory over the host's
+/// own directory for that process only.
+#[derive(Debug)]
+pub struct SudoersOverlay {
+    target: CString,
+    data: CString,
+}
+
+/// Writes `content` to a new file at `path`, creating its parents. The file is mode `0600` and is not a link.
+fn stage_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut stream = std::fs::File::options().write(true).create_new(true).custom_flags(fs::NOFOLLOW).mode(0o600).open(path)?;
+    stream.write_all(content)?;
+    stream.sync_all()
+}
+
+/// Overlays that make each managed `live` path show the staged bytes of the same name under `layout`.
+pub(crate) fn sudoers_overlays(root: &Path, layout: &Path, lives: &[PathBuf]) -> Result<Vec<SudoersOverlay>, String> {
+    let mut anchors = Vec::new();
+    for live in lives {
+        let anchor = deepest_directory(live)?;
+        if !anchors.contains(&anchor) {
+            anchors.push(anchor);
+        }
+    }
+    anchors.sort_by_key(|path| path.as_os_str().len());
+    let mut kept = Vec::new();
+    for anchor in anchors {
+        let nested = kept.iter().any(|earlier: &PathBuf| anchor.starts_with(earlier));
+        if !nested {
+            kept.push(anchor);
+        }
+    }
+    let mut overlays = Vec::new();
+    for (index, target) in kept.into_iter().enumerate() {
+        let relative = target.strip_prefix(root).map_err(|_| format!("{} is outside the host root", target.display()))?;
+        let upper = layout.join(relative);
+        // Beside the layout: a work directory inside the upper directory is not a valid overlay.
+        let work = layout.with_file_name(format!("sudoers-work-{index}"));
+        std::fs::create_dir_all(&upper).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&work).map_err(|error| error.to_string())?;
+        let data = overlay_data(&target, &upper, &work)?;
+        let target = cstring(&target)?;
+        overlays.push(SudoersOverlay { target, data });
+    }
+    Ok(overlays)
+}
+
+/// The deepest real directory that is an ancestor of `live`. A link on that walk is refused: a mount must not follow it.
+fn deepest_directory(live: &Path) -> Result<PathBuf, String> {
+    let mut current = live.parent().ok_or_else(|| format!("{} has no parent", live.display()))?.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(format!("{} is a link", current.display())),
+            Ok(meta) if meta.is_dir() => return Ok(current),
+            Ok(_) => return Err(format!("{} is not a directory", current.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                current = current.parent().ok_or_else(|| format!("{} has no directory", live.display()))?.to_path_buf();
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+}
+
+fn overlay_data(target: &Path, upper: &Path, work: &Path) -> Result<CString, String> {
+    for path in [target, upper, work] {
+        let text = path.to_str().ok_or_else(|| format!("{} is not utf-8", path.display()))?;
+        if text.contains([',', '\\']) {
+            return Err(format!("{} cannot be an overlay path", path.display()));
+        }
+    }
+    CString::new(format!("lowerdir={},upperdir={},workdir={}", target.display(), upper.display(), work.display())).map_err(|error| error.to_string())
+}
+
+fn cstring(path: &Path) -> Result<CString, String> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|error| error.to_string())
+}
+
+/// How the `visudo` process enters a private mount namespace.
+enum MountUser {
+    /// The caller is root and can make a mount namespace of its own.
+    AlreadyRoot,
+    /// The caller is not root: a new user namespace, then a mount namespace. The pipes carry the child pid and the
+    /// parent's go-ahead once the id maps are written.
+    Map { ready: std::os::fd::RawFd, go: std::os::fd::RawFd },
+}
+
+/// Runs `visudo -c -f file` in a private mount namespace when `overlays` is not empty. The namespace ends with the
+/// process, so a failed check leaves no mount behind. An empty `overlays` runs `visudo` in the caller's namespace.
+pub(crate) fn run_visudo_mounted(seconds: u32, file: &Path, overlays: &[SudoersOverlay]) -> Result<String, String> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Command;
+
+    let argv = visudo_command(file);
+    if overlays.is_empty() {
+        let output = Command::new("/usr/bin/timeout").arg(seconds.to_string()).args(&argv).output().map_err(|error| error.to_string())?;
+        return finish_output(&output);
+    }
+    let mounts: Vec<(CString, CString)> = overlays.iter().map(|overlay| (overlay.target.clone(), overlay.data.clone())).collect();
+    // These ends stay open until the child exits, so the raw descriptors in `user` are still live at `fork`.
+    let mut ready_write = None;
+    let mut go_read = None;
+    let (user, helper) = if rustix::process::geteuid().is_root() {
+        (MountUser::AlreadyRoot, None)
+    } else {
+        let (ready_read, ready_owned) = std::io::pipe().map_err(|error| error.to_string())?;
+        let (go_owned, go_write) = std::io::pipe().map_err(|error| error.to_string())?;
+        let user = MountUser::Map { ready: ready_owned.as_raw_fd(), go: go_owned.as_raw_fd() };
+        ready_write = Some(ready_owned);
+        go_read = Some(go_owned);
+        (user, Some(std::thread::spawn(move || map_mount_user(ready_read, go_write))))
+    };
+    let mut command = Command::new("/usr/bin/timeout");
+    command.arg(seconds.to_string()).args(&argv);
+    // SAFETY: `pre_exec` runs in the forked child before `exec`. It only unshares, mounts, and reads or writes the
+    // pipes the parent holds open until this wait returns. Those calls do not run on the parent's locks.
+    unsafe {
+        command.pre_exec(move || mount_candidate(&user, &mounts));
+    }
+    let ran = command.output().map_err(|error| error.to_string());
+    drop(ready_write);
+    drop(go_read);
+    if let Some(helper) = helper {
+        let _ = helper.join();
+    }
+    finish_output(&ran?)
+}
+
+fn finish_output(output: &std::process::Output) -> Result<String, String> {
+    if output.status.success() { Ok(String::from_utf8_lossy(&output.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()) }
+}
+
+/// Writes this process's ids as root in `pid`'s new user namespace, then lets that process mount.
+fn map_mount_user(mut ready: std::io::PipeReader, mut go: std::io::PipeWriter) {
+    use std::io::{Read as _, Write as _};
+    let mut bytes = [0u8; 4];
+    if ready.read_exact(&mut bytes).is_err() {
+        return;
+    }
+    let pid = i32::from_ne_bytes(bytes);
+    if pid <= 0 || write_id_maps(pid).is_err() {
+        return;
+    }
+    let _ = go.write_all(&[1]);
+}
+
+fn write_id_maps(pid: i32) -> std::io::Result<()> {
+    let uid = rustix::process::geteuid().as_raw();
+    let gid = rustix::process::getegid().as_raw();
+    std::fs::write(format!("/proc/{pid}/setgroups"), "deny\n")?;
+    std::fs::write(format!("/proc/{pid}/uid_map"), format!("0 {uid} 1\n"))?;
+    std::fs::write(format!("/proc/{pid}/gid_map"), format!("0 {gid} 1\n"))
+}
+
+fn mount_candidate(user: &MountUser, mounts: &[(CString, CString)]) -> std::io::Result<()> {
+    use std::os::fd::BorrowedFd;
+    if let MountUser::Map { ready, go } = *user {
+        // SAFETY: `unshare` of a new user namespace is a syscall. The child has one thread here, the one `fork` kept.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let pid = rustix::process::getpid().as_raw_nonzero().get().to_ne_bytes();
+        // SAFETY: the parent holds these pipes until the child exits, and this child inherited them at fork.
+        let ready_fd = unsafe { BorrowedFd::borrow_raw(ready) };
+        write_all(ready_fd, &pid)?;
+        // SAFETY: the parent holds this pipe until the child exits, and this child inherited it at fork.
+        let go_fd = unsafe { BorrowedFd::borrow_raw(go) };
+        let mut byte = [0u8; 1];
+        read_exact(go_fd, &mut byte)?;
+        // SAFETY: this is the child's copy of the ready pipe, and nothing in this child uses it again.
+        unsafe { libc::close(ready) };
+        // SAFETY: this is the child's copy of the go pipe, and nothing in this child uses it again.
+        unsafe { libc::close(go) };
+    }
+    // SAFETY: a new mount namespace is private to this child. `fork` left it one thread, so the namespace change cannot
+    // surprise another thread of this process.
+    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: make the copied mounts private so the overlays below stay in this namespace.
+    if unsafe { libc::mount(c"".as_ptr(), c"/".as_ptr(), c"".as_ptr(), libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for (target, data) in mounts {
+        // SAFETY: `target` and `data` outlive this call. The overlay is in the private namespace only.
+        if unsafe { libc::mount(c"overlay".as_ptr(), target.as_ptr(), c"overlay".as_ptr(), 0, data.as_ptr().cast()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     Ok(())
+}
+
+fn write_all(fd: std::os::fd::BorrowedFd<'_>, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        match rustix::io::write(fd, bytes) {
+            Ok(0) => return Err(std::io::Error::other("sudoers mount")),
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact(fd: std::os::fd::BorrowedFd<'_>, bytes: &mut [u8]) -> std::io::Result<()> {
+    let mut got = 0;
+    while got < bytes.len() {
+        match rustix::io::read(fd, &mut bytes[got..]) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "sudoers mount")),
+            Ok(count) => got += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+enum HostName {
+    Named(String),
+    Unknown,
+}
+
+/// Refuses an include `visudo` would open that is not one of `files`. The path rules are `visudo`'s: a path that does
+/// not start with `/` is beside the file that names it, `%h` is the short host name, and `@include`, `#include`,
+/// `@includedir` and `#includedir` are the only directives. A directive this cannot resolve is refused too.
+fn includes_stay(files: &std::collections::BTreeMap<&str, &[u8]>, system: &impl System, file: &str, host: &HostName) -> Result<(), String> {
+    let mut stack = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    walk_includes(files, system, file, host, &mut stack, &mut seen)
+}
+
+fn walk_includes(files: &std::collections::BTreeMap<&str, &[u8]>, system: &impl System, file: &str, host: &HostName, stack: &mut Vec<String>, seen: &mut std::collections::BTreeSet<String>) -> Result<(), String> {
+    if seen.contains(file) || stack.iter().any(|open| open == file) {
+        return Ok(());
+    }
+    let Some(content) = files.get(file).copied() else {
+        return Err(format!("sudoers include outside the candidate set: {file}"));
+    };
+    stack.push(file.to_owned());
+    for directive in include_directives(content)? {
+        match directive.kind {
+            IncludeKind::File => {
+                let path = resolve_include(&directive.path, file, host)?;
+                walk_includes(files, system, &path, host, stack, seen)?;
+            }
+            IncludeKind::Directory => {
+                let dir = resolve_include(&directive.path, file, host)?;
+                for path in includedir_files(system, &dir, files)? {
+                    walk_includes(files, system, &path, host, stack, seen)?;
+                }
+            }
+        }
+    }
+    stack.pop();
+    seen.insert(file.to_owned());
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum IncludeKind {
+    File,
+    Directory,
+}
+
+struct IncludeDirective {
+    kind: IncludeKind,
+    path: String,
+}
+
+fn include_directives(content: &[u8]) -> Result<Vec<IncludeDirective>, String> {
+    let mut directives = Vec::new();
+    for line in logical_lines(content) {
+        if let Some(directive) = directive_of(&line)? {
+            directives.push(directive);
+        }
+    }
+    Ok(directives)
+}
+
+fn logical_lines(content: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines = Vec::new();
+    let mut current = Vec::new();
+    for physical in content.split(|byte| *byte == b'\n') {
+        let physical = physical.strip_suffix(b"\r").unwrap_or(physical);
+        if let Some(stem) = continuation_stem(physical) {
+            current.extend_from_slice(stem);
+        } else {
+            current.extend_from_slice(physical);
+            lines.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// The line without a trailing `\` and the blanks after it, when the line is continued.
+fn continuation_stem(line: &[u8]) -> Option<&[u8]> {
+    let mut end = line.len();
+    while end > 0 && matches!(line[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    line[..end].strip_suffix(b"\\")
+}
+
+fn directive_of(line: &[u8]) -> Result<Option<IncludeDirective>, String> {
+    let hash_at_start = line.first() == Some(&b'#');
+    let trimmed = trim_start_blanks(line);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if hash_at_start {
+        if let Some(rest) = directive_rest(line, b"#includedir") {
+            return include_path(IncludeKind::Directory, rest).map(Some);
+        }
+        if let Some(rest) = directive_rest(line, b"#include") {
+            return include_path(IncludeKind::File, rest).map(Some);
+        }
+        return Ok(None);
+    }
+    if let Some(rest) = directive_rest(trimmed, b"@includedir") {
+        return include_path(IncludeKind::Directory, rest).map(Some);
+    }
+    if let Some(rest) = directive_rest(trimmed, b"@include") {
+        return include_path(IncludeKind::File, rest).map(Some);
+    }
+    Ok(None)
+}
+
+fn directive_rest<'a>(line: &'a [u8], keyword: &[u8]) -> Option<&'a [u8]> {
+    let rest = line.strip_prefix(keyword)?;
+    matches!(rest.first(), Some(&b' ' | &b'\t')).then_some(rest)
+}
+
+fn include_path(kind: IncludeKind, rest: &[u8]) -> Result<IncludeDirective, String> {
+    let rest = trim_start_blanks(rest);
+    let (token, after) = path_token(rest)?;
+    let after = trim_start_blanks(after);
+    if !after.is_empty() && after[0] != b'#' {
+        return Err("sudoers include cannot be resolved".to_owned());
+    }
+    if !token.is_ascii() || token.contains('\\') {
+        return Err("sudoers include cannot be resolved".to_owned());
+    }
+    Ok(IncludeDirective { kind, path: token })
+}
+
+fn path_token(rest: &[u8]) -> Result<(String, &[u8]), String> {
+    if rest.is_empty() {
+        return Err("sudoers include cannot be resolved".to_owned());
+    }
+    if rest[0] == b'"' {
+        let Some(end) = rest[1..].iter().position(|byte| *byte == b'"') else {
+            return Err("sudoers include cannot be resolved".to_owned());
+        };
+        let token = String::from_utf8(rest[..=end + 1].to_vec()).map_err(|_| "sudoers include cannot be resolved".to_owned())?;
+        return Ok((token, &rest[end + 2..]));
+    }
+    let end = rest.iter().position(|byte| matches!(byte, b' ' | b'\t')).unwrap_or(rest.len());
+    let token = String::from_utf8(rest[..end].to_vec()).map_err(|_| "sudoers include cannot be resolved".to_owned())?;
+    if token.is_empty() {
+        return Err("sudoers include cannot be resolved".to_owned());
+    }
+    Ok((token, &rest[end..]))
+}
+
+fn trim_start_blanks(line: &[u8]) -> &[u8] {
+    let start = line.iter().position(|byte| !matches!(byte, b' ' | b'\t')).unwrap_or(line.len());
+    &line[start..]
+}
+
+fn resolve_include(token: &str, current: &str, host: &HostName) -> Result<String, String> {
+    let bare = token.strip_prefix('"').and_then(|inner| inner.strip_suffix('"')).unwrap_or(token);
+    if bare.is_empty() {
+        return Err("sudoers include cannot be resolved".to_owned());
+    }
+    let expanded = expand_host(bare, host)?;
+    let absolute = if let Some(path) = expanded.strip_prefix('/') { format!("/{path}") } else {
+        let directory = current.rsplit_once('/').map_or("", |(directory, _)| directory);
+        format!("{directory}/{expanded}")
+    };
+    lexical_path(&absolute).ok_or_else(|| "sudoers include cannot be resolved".to_owned())
+}
+
+fn expand_host(token: &str, host: &HostName) -> Result<String, String> {
+    let mut expanded = String::new();
+    let bytes = token.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && bytes.get(index + 1) == Some(&b'h') {
+            let HostName::Named(name) = host else {
+                return Err("sudoers include cannot be resolved".to_owned());
+            };
+            expanded.push_str(name);
+            index += 2;
+        } else {
+            expanded.push(char::from(bytes[index]));
+            index += 1;
+        }
+    }
+    Ok(expanded)
+}
+
+fn short_host(name: &str) -> String {
+    name.split('.').next().unwrap_or(name).replace('/', "_")
+}
+
+fn lexical_path(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            parts.pop()?;
+            continue;
+        }
+        if part.contains('\0') {
+            return None;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() { None } else { Some(format!("/{}", parts.join("/"))) }
+}
+
+fn includedir_files(system: &impl System, dir: &str, files: &std::collections::BTreeMap<&str, &[u8]>) -> Result<Vec<String>, String> {
+    let mut found = std::collections::BTreeSet::new();
+    match std::fs::read_dir(system.path(dir)) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|_| "sudoers include cannot be resolved".to_owned())?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    return Err("sudoers include cannot be resolved".to_owned());
+                };
+                if !includedir_name(name) {
+                    continue;
+                }
+                let path = lexical_path(&format!("{dir}/{name}")).ok_or_else(|| "sudoers include cannot be resolved".to_owned())?;
+                let live = system.path(&path);
+                if std::fs::metadata(&live).is_ok_and(|meta| meta.is_file()) {
+                    found.insert(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("sudoers include cannot be resolved".to_owned()),
+    }
+    for managed in files.keys() {
+        let managed = *managed;
+        let Some((parent, name)) = managed.rsplit_once('/') else { continue };
+        if parent == dir && includedir_name(name) {
+            found.insert(managed.to_owned());
+        }
+    }
+    for path in &found {
+        if !files.contains_key(path.as_str()) {
+            return Err(format!("sudoers include outside the candidate set: {path}"));
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+fn includedir_name(name: &str) -> bool {
+    !name.is_empty() && !name.ends_with('~') && !name.contains('.')
 }
 
 /// The mode of the executor's own record files.

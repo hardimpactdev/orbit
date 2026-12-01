@@ -158,6 +158,17 @@ pub trait System {
     /// The command's standard error when it fails or cannot start.
     fn run(&self, seconds: u32, argv: &[String]) -> Result<String, String>;
 
+    /// Runs `visudo -c -f file`. Each overlay is applied in that process's mount namespace, so a managed path shows the
+    /// staged bytes there and the host's own files stay as they are. A double records the command and does not mount.
+    ///
+    /// # Errors
+    ///
+    /// The command's standard error when it fails or cannot start, including a mount that the namespace refused.
+    fn run_visudo(&self, seconds: u32, file: &Path, overlays: &[config::SudoersOverlay]) -> Result<String, String> {
+        let _ = overlays;
+        self.run(seconds, &config::visudo_command(file))
+    }
+
     /// Runs a command with a time limit and returns its exit code, `None` when a signal ended it, and its standard output as
     /// the exact bytes, whatever the code.
     ///
@@ -444,6 +455,10 @@ impl System for NodeSystem {
         }
     }
 
+    fn run_visudo(&self, seconds: u32, file: &Path, overlays: &[config::SudoersOverlay]) -> Result<String, String> {
+        config::run_visudo_mounted(seconds, file, overlays)
+    }
+
     fn change(&self, seconds: u32, argv: &[String]) -> Result<String, String> {
         let output = Command::new(TIMEOUT).arg(seconds.to_string()).args(argv).env_clear().env("PATH", CLEAN_PATH).output().map_err(|error| error.to_string())?;
         if output.status.success() {
@@ -628,7 +643,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "posix.acl.ensure", &["posix.acl.tree_options"]),
         // `posix.acl.ensure` takes `hard_links: change`: the tree walk changes a plain file of more than one name, as `setfacl -R`.
         (5, "posix.acl.ensure", &["posix.acl.tree_hard_links"]),
-        // `config.apply` takes a `sudoers` validator: `visudo -c -f` on a staged copy of the file the order names, before any live write, with no command from the order.
+        // `config.apply` takes a `sudoers` validator: `visudo -c -f` on the candidate set, before any live write, with no command from the order.
         (5, "config.apply", &["config.apply_sudoers"]),
         // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
         // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
