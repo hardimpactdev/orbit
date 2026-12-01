@@ -297,6 +297,17 @@ pub trait System {
         Ok((meta.uid(), meta.gid(), meta.mode() & 0o7777))
     }
 
+    /// The uid, gid and permission bits of an open file, in the caller's user namespace. The descriptor names the inode, so
+    /// a replaced directory entry is not consulted.
+    ///
+    /// # Errors
+    ///
+    /// The system error.
+    fn owner_of_fd(&self, file: std::os::fd::BorrowedFd<'_>) -> Result<(u32, u32, u32), String> {
+        let stat = rustix::fs::fstat(file).map_err(|error| error.to_string())?;
+        Ok((stat.st_uid, stat.st_gid, stat.st_mode & 0o7777))
+    }
+
     /// Every group id a user is in: its primary group and each supplementary group.
     ///
     /// # Errors

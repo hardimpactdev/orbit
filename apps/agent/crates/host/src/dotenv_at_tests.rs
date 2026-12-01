@@ -2,7 +2,7 @@
 //! names, so a rename of a staged file is the guest's own file, and a fifo is a fifo to `fstat` even when a pull would call it a file.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
@@ -31,11 +31,22 @@ struct Guest {
     lie: Cell<Option<(u32, u32, u32)>>,
     /// Paths `incus file push` wrote, so a lie applies to the staged copy and not to the verified inode's hard link.
     pushed: RefCell<Vec<String>>,
+    /// Inodes `incus file push` wrote, so a lie applies to the staged copy.
+    pushed_inos: RefCell<BTreeSet<u64>>,
+    /// The last path `incus file push` wrote, so a swap replaces that name and not a later link of it.
+    staged_path: RefCell<Option<PathBuf>>,
     /// The bytes of each push, in order.
     bodies: RefCell<Vec<Vec<u8>>>,
-    /// Replace `/app/.env` at the start of this archive, counted from 0.
+    /// Replace `/app/.env` at this owner read or archive, counted from 0.
     swap: Cell<Option<(usize, Swap)>>,
     archives_seen: Cell<usize>,
+    owner_reads: Cell<usize>,
+    /// Set once the staged copy has received an attribute, so a later `user.kept` read can be counted.
+    copied: Cell<bool>,
+    /// `user.kept` reads after an attribute was copied onto the staged file.
+    kept_after: Cell<usize>,
+    /// On the live-file check's `user.kept` read, replace the staged sibling and leave that inode there.
+    swap_on_xattr: Cell<bool>,
     /// `set_xattr` fails, so an attribute cannot be copied onto the staged file.
     block_attribute: Cell<bool>,
     /// `xattr` answers a value larger than the output bound.
@@ -90,9 +101,15 @@ impl Guest {
             partial: Cell::new(None),
             lie: Cell::new(None),
             pushed: RefCell::default(),
+            pushed_inos: RefCell::default(),
+            staged_path: RefCell::default(),
             bodies: RefCell::default(),
             swap: Cell::new(None),
             archives_seen: Cell::new(0),
+            owner_reads: Cell::new(0),
+            copied: Cell::new(false),
+            kept_after: Cell::new(0),
+            swap_on_xattr: Cell::new(false),
             block_attribute: Cell::new(false),
             inflate: Cell::new(false),
             forge: Cell::new(None),
@@ -107,6 +124,9 @@ impl Guest {
             "/proc/4242/cgroup",
             b"0::/lxc.payload.copies_copy-1/init.scope\n",
         );
+        let identity = b"         0          0 4294967295\n";
+        guest.write_proc("/proc/4242/uid_map", identity);
+        guest.write_proc("/proc/4242/gid_map", identity);
         std::fs::create_dir_all(guest.path("/tmp")).expect("scratch");
         std::fs::create_dir_all(guest.guest("/app")).expect("app");
         std::fs::create_dir_all(guest.guest("/etc")).expect("etc");
@@ -148,13 +168,9 @@ impl Guest {
         }
     }
 
-    /// Replaces the staged sibling of `/app/.env` with a new regular file and leaves that inode at the staged name.
+    /// Replaces the pushed sibling of `/app/.env` with a new regular file and leaves that inode at the staged name.
     fn replace_staged(&self) {
-        let staged = std::fs::read_dir(self.guest("/app"))
-            .expect("app")
-            .map(|entry| entry.expect("entry").path())
-            .find(|path| path.file_name().and_then(|name| name.to_str()) != Some(".env"))
-            .expect("the staged sibling");
+        let staged = self.staged_path.borrow().clone().expect("the staged sibling");
         std::fs::remove_file(&staged).expect("unlink the staged name");
         std::fs::write(&staged, b"SWAPPED=1\n").expect("the swapped inode");
         self.own(&staged, 2000, 2750, 0o640);
@@ -340,6 +356,16 @@ impl System for Guest {
     }
 
     fn xattr(&self, fd: std::os::fd::BorrowedFd<'_>, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        if name == "user.kept" && self.copied.get() {
+            let seen = self.kept_after.get();
+            self.kept_after.set(seen + 1);
+            // The first read-back is still inside the attribute copy. The next one is the live file, after the staged
+            // name was checked.
+            if self.swap_on_xattr.get() && seen == 1 {
+                self.swap_on_xattr.set(false);
+                self.replace_staged();
+            }
+        }
         if self.inflate.get() {
             return Ok(Some(vec![b'x'; orbit_executor_core::relay::MAX_OUTPUT_BYTES + 1]));
         }
@@ -353,7 +379,11 @@ impl System for Guest {
         if self.block_attribute.get() {
             return Err(std::io::Error::from_raw_os_error(1));
         }
-        crate::acl::write_xattr(fd, name, value)
+        let written = crate::acl::write_xattr(fd, name, value);
+        if written.is_ok() {
+            self.copied.set(true);
+        }
+        written
     }
 
     fn owner_of(&self, path: &Path) -> Result<(u32, u32, u32), String> {
@@ -362,6 +392,31 @@ impl System for Guest {
             .get(path)
             .copied()
             .ok_or_else(|| format!("no copy {}", path.display()))
+    }
+
+    /// Host ids for the open inode. The recorded owner is a guest id. It is translated through the fixture's id map, so
+    /// production's reverse map round-trips. A lie on a pushed inode is returned the same way.
+    fn owner_of_fd(&self, file: std::os::fd::BorrowedFd<'_>) -> Result<(u32, u32, u32), String> {
+        let stat = rustix::fs::fstat(file).map_err(|error| error.to_string())?;
+        let recorded = self.owners.borrow().get(&stat.st_ino).copied().ok_or_else(|| format!("no owner {}", stat.st_ino))?;
+        let seen = self.owner_reads.get();
+        self.owner_reads.set(seen + 1);
+        if self.swap.get().is_some_and(|(at, _)| at == seen) {
+            let kind = self.swap.take().expect("the swap is set").1;
+            self.replace_env(kind);
+        }
+        let (uid, gid, mode) = if self.pushed_inos.borrow().contains(&stat.st_ino) {
+            self.lie.take().unwrap_or(recorded)
+        } else {
+            recorded
+        };
+        let uid_map = std::fs::read(self.path("/proc/4242/uid_map")).map_err(|error| error.to_string())?;
+        let gid_map = std::fs::read(self.path("/proc/4242/gid_map")).map_err(|error| error.to_string())?;
+        Ok((
+            crate::guest::map_id(&uid_map, uid, "uid_map")?,
+            crate::guest::map_id(&gid_map, gid, "gid_map")?,
+            mode,
+        ))
     }
 
     fn blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
@@ -453,6 +508,9 @@ impl Guest {
         }
         std::fs::write(&full, bytes).expect("push");
         self.own(&full, uid, gid, mode);
+        let ino = std::fs::symlink_metadata(&full).expect("inode").ino();
+        self.pushed_inos.borrow_mut().insert(ino);
+        *self.staged_path.borrow_mut() = Some(full);
         Exit {
             code: Some(0),
             stdout: Vec::new(),
@@ -614,11 +672,8 @@ fn a_guest_reference_stays_every_duplicate_is_updated_and_other_bytes_stay() {
     assert_eq!((snap.uid, snap.gid, snap.mode), (2000, 2750, 0o640));
     assert_eq!(guest.names("/app"), [".env".to_owned()]);
     assert!(
-        guest
-            .archives()
-            .iter()
-            .all(|(_, bound)| *bound == Some(STAGED)),
-        "every archive pull is bounded"
+        guest.archives().is_empty(),
+        "the open file is not pulled by name"
     );
     assert!(
         guest
@@ -868,7 +923,7 @@ fn a_fifo_swapped_in_at_the_read_is_not_the_verified_inode() {
     let guest = Guest::new();
     guest.accounts("u:x:1000:1000::/home/u:/bin/sh\n", "u:x:1000:\n");
     guest.file("/app/.env", b"KEEP=1\nAPP_URL=old\n", 1000, 1000, 0o640);
-    // The first archive is the owner read. The name becomes a fifo only then, after the inode was opened.
+    // The first owner read is the open file. The name becomes a fifo only then, after the inode was opened.
     guest.swap.set(Some((0, Swap::Fifo)));
     assert_eq!(
         dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
@@ -903,7 +958,7 @@ fn a_fifo_swapped_in_at_the_read_is_not_the_verified_inode() {
 #[test]
 fn an_owner_link_swapped_during_the_pull_leaves_the_file() {
     let guest = Guest::new();
-    // `u` is 2000. The file belongs to 1000. A pull that reports 2000 would make the order edit a file it must not.
+    // `u` is 2000. The file belongs to 1000. A pull of the name reports 2000 and would edit a file it must not.
     guest.file("/app/.env", b"APP_URL=old\n", 1000, 1000, 0o640);
     let before = guest.snap("/app/.env");
     guest.forge.set(Some((0, 2000, 2000, 0o640)));
@@ -968,7 +1023,7 @@ fn a_sibling_swapped_in_before_rename_is_refused() {
     let guest = Guest::new();
     guest.accounts("u:x:1000:1000::/home/u:/bin/sh\n", "u:x:1000:\n");
     guest.file("/app/.env", b"APP_URL=old\n", 1000, 1000, 0o640);
-    // The second archive is the staged copy. The live name is replaced only then, with the same owner and mode.
+    // The second owner read is the staged copy. The live name is replaced only then, with the same owner and mode.
     guest.swap.set(Some((1, Swap::Kept)));
     assert_eq!(
         dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
@@ -985,6 +1040,46 @@ fn a_sibling_swapped_in_before_rename_is_refused() {
         1,
         "the original inode was staged before the name changed"
     );
+    assert_eq!(guest.names("/app"), [".env".to_owned()]);
+}
+
+#[test]
+fn a_staged_name_swapped_after_the_check_publishes_the_opened_copy() {
+    let guest = Guest::new();
+    guest.file("/app/.env", b"APP_URL=old\n", 2000, 2750, 0o640);
+    guest.set_attribute("/app/.env", "user.kept", b"kept");
+    // The live-file attribute read is after the staged name was verified. The sibling changes only then.
+    guest.swap_on_xattr.set(true);
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")])),
+        Ok(1)
+    );
+    assert_eq!(
+        std::fs::read(guest.guest("/app/.env")).expect("env"),
+        b"APP_URL=next\n"
+    );
+    assert_eq!(
+        guest.attribute("/app/.env", "user.kept").as_deref(),
+        Some(b"kept".as_slice())
+    );
+    assert_eq!(guest.names("/app"), [".env".to_owned()]);
+    assert!(!guest.swap_on_xattr.get(), "the staged name changed after the check");
+}
+
+#[test]
+fn the_open_files_host_ids_are_translated_back_to_the_guest() {
+    let guest = Guest::new();
+    guest.accounts("u:x:2000:2750::/home/u:/bin/sh\n", "u:x:2750:\n");
+    guest.write_proc("/proc/4242/uid_map", b"0 100000 65536\n");
+    guest.write_proc("/proc/4242/gid_map", b"0 200000 65536\n");
+    guest.file("/app/.env", b"APP_URL=old\n", 2000, 2750, 0o640);
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")])),
+        Ok(1)
+    );
+    let snap = guest.snap("/app/.env");
+    assert_eq!(snap.bytes, b"APP_URL=next\n");
+    assert_eq!((snap.uid, snap.gid, snap.mode), (2000, 2750, 0o640));
     assert_eq!(guest.names("/app"), [".env".to_owned()]);
 }
 

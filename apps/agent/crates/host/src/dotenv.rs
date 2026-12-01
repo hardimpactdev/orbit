@@ -1,13 +1,14 @@
 //! `dotenv.ensure`: keys of one dotenv file. Lifted from `Site::url_line` of the route family, for any key.
 //!
 //! With `at`, the file is inside one verified local container. Its user is resolved from that instance's account files, the
-//! entry must be a regular file under the read bound, and the bytes are read from that inode. The owner is read from a hard
-//! link of that open file. A changed file is staged beside the path with the same owner, mode, access list and other extended
-//! attributes, and renamed over it only while the staged name is still that copy and the path still names that inode.
+//! entry must be a regular file under the read bound, and the bytes are read from that inode. The owner is the open file's
+//! uid and gid, translated through the init's id map. A changed file is staged beside the path with the same owner, mode,
+//! access list and other extended attributes. Publication renames a new link of that staged copy over the path, and only
+//! while the path still names the original inode. A different inode at the staged name is left unpublished.
 
 use std::collections::BTreeMap;
 use std::fs as stdfs;
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::LazyLock;
 
@@ -136,9 +137,9 @@ fn dotenv_node(system: &impl System, input: &Input) -> Result<u32, Failure> {
 }
 
 /// The file inside the instance. A path that is not that user's regular file, or that is at least the read bound, fails
-/// before a push. The bytes come from the inode the type check opened. The new bytes are written beside the file and
-/// renamed over it only when that copy keeps the owner, mode and attributes, the staged name is still that copy, and the
-/// path still names that inode.
+/// before a push. The bytes come from the inode the type check opened. The new bytes are written beside the file and a
+/// link of that copy is renamed over the path only when the copy keeps the owner, mode and attributes and the path still
+/// names that inode. A different inode at the staged name is not published, and the original file stays.
 fn dotenv_at(system: &impl System, input: &Input, at: &At) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("dotenv.ensure_failed", detail);
     let guest = at.guest(system).map_err(failed)?;
@@ -148,7 +149,7 @@ fn dotenv_at(system: &impl System, input: &Input, at: &At) -> Result<u32, Failur
         .folder(parent)
         .map_err(failed)?
         .ok_or_else(|| failed(not_own(&input.path)))?;
-    let held = hold(system, at, &folder, parent, leaf, &input.path).map_err(failed)?;
+    let held = hold(system, &guest, &folder, leaf, &input.path).map_err(failed)?;
     let owner = crate::account::user_in(system, at, &input.user)
         .map_err(failed)?
         .ok_or_else(|| failed(not_own(&input.path)))?;
@@ -162,6 +163,7 @@ fn dotenv_at(system: &impl System, input: &Input, at: &At) -> Result<u32, Failur
     let staged = stage(
         system,
         at,
+        &guest,
         &folder,
         GuestFile {
             parent,
@@ -175,7 +177,7 @@ fn dotenv_at(system: &impl System, input: &Input, at: &At) -> Result<u32, Failur
     let back = opened(&folder, leaf)
         .map_err(failed)?
         .ok_or_else(|| failed(format!("{} read-back", input.path)))?;
-    let back_owner = inode_owner(system, at, &folder, parent, leaf, &back).map_err(failed)?;
+    let back_owner = guest_owner(system, &guest, back.file.as_fd()).map_err(failed)?;
     let back_attributes = attributes(system, back.file.as_fd()).map_err(failed)?;
     if back.bytes != content
         || back_owner != (held.uid, held.gid, held.mode)
@@ -192,12 +194,11 @@ fn not_own(path: &str) -> String {
     format!("{path} is not the user's own file")
 }
 
-/// The verified inode at `leaf`, with the instance's owner read from a hard link of that inode.
+/// The verified inode at `leaf`, with the instance's owner taken from that open file.
 fn hold(
     system: &impl System,
-    at: &At,
+    guest: &crate::guest::Guest,
     folder: &OwnedFd,
-    parent: &str,
     leaf: &str,
     path: &str,
 ) -> Result<Held, String> {
@@ -205,7 +206,7 @@ fn hold(
         return Err(not_own(path));
     };
     let attributes = attributes(system, opened.file.as_fd())?;
-    let (uid, gid, mode) = inode_owner(system, at, folder, parent, leaf, &opened)?;
+    let (uid, gid, mode) = guest_owner(system, guest, opened.file.as_fd())?;
     if mode != opened.mode {
         return Err(format!("{path}: the mode is not the verified file's"));
     }
@@ -227,29 +228,16 @@ fn opened(folder: &OwnedFd, leaf: &str) -> Result<Option<Inode>, String> {
     crate::guest::open_regular(folder, leaf, crate::read::STAGED)
 }
 
-/// Uid, gid and mode inside the instance, from one bounded archive of a hard link of the verified descriptor. The link is
-/// created only when its name is free, and removed again. The name is watched for the whole pull: a change refuses, because
-/// a check before the pull and a check after it cannot name the inode the pull read.
-fn inode_owner(
+/// Uid, gid and mode inside the instance, from the open file. `fstat` reports host ids. The init's id map translates them.
+/// The mode is the open file's permission bits.
+fn guest_owner(
     system: &impl System,
-    at: &At,
-    folder: &OwnedFd,
-    parent: &str,
-    leaf: &str,
-    inode: &Inode,
+    guest: &crate::guest::Guest,
+    file: std::os::fd::BorrowedFd<'_>,
 ) -> Result<(u32, u32, u32), String> {
-    let linked = link_verified(folder, inode.file.as_fd(), leaf)?;
-    if !same_identity(folder, &linked.name, inode.dev, inode.ino)? {
-        return Err(format!("{leaf} changed before its owner was read"));
-    }
-    let path = join_path(parent, &linked.name);
-    let archived = guarded_archive(system, at, folder, &linked.name, &path)?;
-    if !same_identity(folder, &linked.name, inode.dev, inode.ino)? || archived.bytes != inode.bytes {
-        return Err(format!(
-            "{leaf}: the owner was not read from the verified file"
-        ));
-    }
-    Ok((archived.uid, archived.gid, archived.mode))
+    let (uid, gid, mode) = system.owner_of_fd(file)?;
+    let (uid, gid) = guest.guest_ids(uid, gid)?;
+    Ok((uid, gid, mode))
 }
 
 /// A hard link of `file` under a free name in `folder`. `linkat` runs before the name is armed, so a name that is already
@@ -267,7 +255,7 @@ fn link_verified<'a>(
             Err(error) => return Err(format!("{leaf}: {error}")),
         }
     }
-    Err(format!("{leaf}: no free name for its owner"))
+    Err(format!("{leaf}: no free name"))
 }
 
 /// Links `file` at `name`. The name is removed when the guard drops, and only after `linkat` has succeeded.
@@ -294,47 +282,6 @@ fn same_identity(folder: &OwnedFd, name: &str, dev: u64, ino: u64) -> Result<boo
         Err(rustix::io::Errno::NOENT) => Ok(false),
         Err(error) => Err(format!("{name}: {error}")),
     }
-}
-
-/// The bytes and the instance's uid, gid and mode from one bounded `incus file pull --archive`.
-struct Archived {
-    bytes: Vec<u8>,
-    uid: u32,
-    gid: u32,
-    mode: u32,
-}
-
-/// One bounded archive of `path`, refused when `name` in `folder` is created, removed or renamed during the pull. A check
-/// on either side of the pull cannot tell which inode supplied the metadata if the name changes and is put back.
-fn guarded_archive(
-    system: &impl System,
-    at: &At,
-    folder: &OwnedFd,
-    name: &str,
-    path: &str,
-) -> Result<Archived, String> {
-    let watch = NameWatch::arm(folder)?;
-    let archived = archive_of(system, at, path)?;
-    if watch.changed(name)? {
-        return Err(format!(
-            "{path}: the owner was not read from the verified file"
-        ));
-    }
-    Ok(archived)
-}
-
-fn archive_of(system: &impl System, at: &At, path: &str) -> Result<Archived, String> {
-    at.archived(system, path, Some(crate::read::STAGED), |copy| {
-        let (uid, gid, mode) = system.owner_of(copy)?;
-        let bytes = std::fs::read(copy).map_err(|error| error.to_string())?;
-        Ok(Archived {
-            bytes,
-            uid,
-            gid,
-            mode: mode & 0o7777,
-        })
-    })?
-    .ok_or_else(|| not_own(path))
 }
 
 /// The access list and every other extended attribute of `file`. A set larger than [`ATTRIBUTE_BOUND`] is refused.
@@ -401,65 +348,12 @@ impl Drop for Unlink<'_> {
     }
 }
 
-/// Watches `folder` so a pull can tell that one name changed while it ran.
-struct NameWatch {
-    fd: OwnedFd,
-}
-
-impl NameWatch {
-    fn arm(folder: &OwnedFd) -> Result<Self, String> {
-        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
-        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
-            .map_err(|error| format!("watch: {error}"))?;
-        // The descriptor's own magic link names this folder. Following it watches the folder, not the link.
-        let path = format!("/proc/self/fd/{}", folder.as_raw_fd());
-        inotify::add_watch(
-            &fd,
-            path.as_str(),
-            WatchFlags::CREATE
-                | WatchFlags::DELETE
-                | WatchFlags::MOVED_FROM
-                | WatchFlags::MOVED_TO
-                | WatchFlags::MOVE_SELF
-                | WatchFlags::DELETE_SELF
-                | WatchFlags::ONLYDIR,
-        )
-        .map_err(|error| format!("watch: {error}"))?;
-        Ok(Self { fd })
-    }
-
-    /// Whether `name` was created, removed or renamed, or the watch overflowed, since [`NameWatch::arm`].
-    fn changed(&self, name: &str) -> Result<bool, String> {
-        use rustix::fs::inotify::{self, ReadFlags};
-        let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
-        let mut reader = inotify::Reader::new(&self.fd, &mut buf);
-        let directory = ReadFlags::QUEUE_OVERFLOW
-            | ReadFlags::UNMOUNT
-            | ReadFlags::MOVE_SELF
-            | ReadFlags::DELETE_SELF
-            | ReadFlags::IGNORED;
-        loop {
-            match reader.next() {
-                Err(rustix::io::Errno::AGAIN) => return Ok(false),
-                Err(error) => return Err(format!("watch: {error}")),
-                Ok(event) => {
-                    if event.events().intersects(directory) {
-                        return Ok(true);
-                    }
-                    if event.file_name().is_some_and(|got| got.to_bytes() == name.as_bytes()) {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Writes `content` beside the file and renames it over the file only when the copy matches and the path is still the
+/// Writes `content` beside the file and publishes a link of that copy only when it matches and the path is still the
 /// verified inode. A push that stops is discarded, and the live file is not opened for writing. Answers the new inode.
 fn stage(
     system: &impl System,
     at: &At,
+    guest: &crate::guest::Guest,
     folder: &OwnedFd,
     place: GuestFile<'_>,
     held: &Held,
@@ -468,7 +362,7 @@ fn stage(
     let name = crate::guest::temporary(place.leaf);
     let staged = join_path(place.parent, &name);
     push_aside(system, at, &staged, content, held)?;
-    match placed(system, at, folder, place, &name, held, content) {
+    match placed(system, guest, folder, place, &name, held, content) {
         Ok(identity) => Ok(identity),
         Err(error) => {
             let _ = at.delete(system, &staged);
@@ -492,71 +386,76 @@ fn push_aside(
     Ok(())
 }
 
-/// Checks the staged copy, copies the verified inode's attributes onto it, and renames it over the live name.
+/// Checks the staged copy, copies the verified inode's attributes onto it, and publishes a link of that copy.
 fn placed(
     system: &impl System,
-    at: &At,
+    guest: &crate::guest::Guest,
     folder: &OwnedFd,
     place: GuestFile<'_>,
     name: &str,
     held: &Held,
     content: &[u8],
 ) -> Result<(u64, u64), String> {
-    let staged = join_path(place.parent, name);
     let Some(copy) = opened(folder, name)? else {
         return Err(format!("{}: the staged file does not match", place.path));
     };
-    let owner = staged_owner(system, at, folder, name, &staged, &copy, content)?;
+    if copy.bytes != content {
+        return Err(format!("{}: the staged file does not match", place.path));
+    }
+    let owner = guest_owner(system, guest, copy.file.as_fd())?;
     if owner != (held.uid, held.gid, held.mode) {
         return Err(format!("{}: the staged file does not match", place.path));
     }
     retain(system, copy.file.as_fd(), &held.attributes, held.mode)?;
+    if !same_identity(folder, name, copy.dev, copy.ino)? {
+        return Err(format!("{}: the staged file does not match", place.path));
+    }
+    // The pin is a second name of this inode, taken while `name` still is. Publication renames the pin.
+    let pinned = link_verified(folder, copy.file.as_fd(), place.leaf)?;
+    if !same_identity(folder, &pinned.name, copy.dev, copy.ino)? {
+        return Err(format!("{}: the staged file does not match", place.path));
+    }
     same_file(system, folder, place.leaf, held)?;
-    publish(folder, name, place, &copy)?;
+    publish(folder, place, &copy, held, &pinned)?;
+    let _ = rustix::fs::unlinkat(folder, name, rustix::fs::AtFlags::empty());
     crate::guest::sync(folder)?;
     Ok((copy.dev, copy.ino))
 }
 
-/// Renames `name` over the live file only while `name` is still `copy`. The owner and the attributes were checked on
-/// `copy`'s descriptor, so a different inode at `name` is not published and the live file stays.
+/// Renames a new link of `copy` over the live file. The owner and the attributes were checked on `copy`'s descriptor.
+/// A different inode at the staged name is not the source of the rename. When the path does not name that copy afterwards,
+/// the original inode is put back and the call fails.
 fn publish(
     folder: &OwnedFd,
-    name: &str,
     place: GuestFile<'_>,
     copy: &Inode,
+    held: &Held,
+    pinned: &Unlink<'_>,
 ) -> Result<(), String> {
-    if !same_identity(folder, name, copy.dev, copy.ino)? {
+    if !same_identity(folder, &pinned.name, copy.dev, copy.ino)? {
         return Err(format!("{}: the staged file does not match", place.path));
     }
-    rustix::fs::renameat(folder, name, folder, place.leaf)
+    rustix::fs::renameat(folder, pinned.name.as_str(), folder, place.leaf)
         .map_err(|error| format!("{}: rename: {error}", place.path))?;
-    Ok(())
+    if same_identity(folder, place.leaf, copy.dev, copy.ino)? {
+        return Ok(());
+    }
+    restore(folder, place, held)?;
+    Err(format!("{}: the staged file does not match", place.path))
 }
 
-/// The staged file's owner inside the instance. The archive must read this inode's bytes, the name is watched for the
-/// whole pull, and the name must still be this inode afterwards, so a directory entry swapped in for the pull is refused.
-fn staged_owner(
-    system: &impl System,
-    at: &At,
-    folder: &OwnedFd,
-    name: &str,
-    path: &str,
-    copy: &Inode,
-    content: &[u8],
-) -> Result<(u32, u32, u32), String> {
-    if copy.bytes != content {
-        return Err(format!("{path}: the staged file does not match"));
+/// Puts `held`'s inode back at the live name after a publication that did not leave that name on the verified copy.
+fn restore(folder: &OwnedFd, place: GuestFile<'_>, held: &Held) -> Result<(), String> {
+    let pinned = link_verified(folder, held.file.as_fd(), place.leaf)?;
+    if !same_identity(folder, &pinned.name, held.dev, held.ino)? {
+        return Err(format!("{}: the original file could not be restored", place.path));
     }
-    let archived = guarded_archive(system, at, folder, name, path)?;
-    let Some(again) = opened(folder, name)? else {
-        return Err(format!("{path} changed during the read"));
-    };
-    if (again.dev, again.ino) != (copy.dev, copy.ino) || archived.bytes != content {
-        return Err(format!(
-            "{path}: the owner was not read from the verified file"
-        ));
+    rustix::fs::renameat(folder, pinned.name.as_str(), folder, place.leaf)
+        .map_err(|error| format!("{}: restore: {error}", place.path))?;
+    if same_identity(folder, place.leaf, held.dev, held.ino)? {
+        return Ok(());
     }
-    Ok((archived.uid, archived.gid, archived.mode))
+    Err(format!("{}: the original file could not be restored", place.path))
 }
 
 /// Copies `wanted` onto `file` and reads it back. An inherited attribute the verified inode does not have is removed.

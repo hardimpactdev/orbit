@@ -610,15 +610,17 @@ Apart from the naming rule, a project name with a NUL fails too, because no comm
 
 `dotenv.ensure` with `at` (feature `dotenv.ensure_at`) takes the same `at`, path, user and values as on the Node. The user is resolved from that instance's `/etc/passwd` and `/etc/group`, as `account.read` with `at` does, and the file's uid inside the instance must be that uid. A guest-only account is admitted. A numeric id that names a different account on the Node is not.
 
-The entry is opened in the verified local container before any byte is read. It must be a regular file of at most 1 MiB, the same bound as `file.read` with `at`, and the bytes are read from that inode. A later check, the one before the rename included, continues only while that path still names the same inode. The rename runs only while the staged name is still the copy that was checked.
+The entry is opened in the verified local container before any byte is read. It must be a regular file of at most 1 MiB, the same bound as `file.read` with `at`, and the bytes are read from that inode. A later check, the one before publication included, continues only while that path still names the same inode.
 
-A missing path, a link, a folder, a device, a FIFO, a larger file, another user's file, or an `at` that is not this object fails before a write (`dotenv.ensure_failed`, or `host.input_invalid` for the shape). The owner is read from a hard link of the open file, under the same bound. The link is added only when its name is free, so an existing entry stays. A change to that name during the pull refuses, and the original file stays.
+A missing path, a link, a folder, a device, a FIFO, a larger file, another user's file, or an `at` that is not this object fails before a write (`dotenv.ensure_failed`, or `host.input_invalid` for the shape). The owner is the open file's uid and gid, translated through the init's `uid_map` and `gid_map`. The mode is that file's permission bits. An id the map does not translate fails `dotenv.ensure_failed` before a write.
 
 A value is written as text, so `$VAR` and `${VAR}` stay those characters. An existing assignment whose text holds an unescaped `${` stays, every ordinary duplicate of a named key is updated, and every other byte stays, line endings included. A bare carriage return, or a multiline value of a named key, fails `dotenv.ensure_failed` and the file is unchanged.
 
-The new bytes are written beside the file. That copy must hold the same owner, mode, access list and other extended attributes as the verified inode. The rename runs only while the staged name is still that copy and the path still names the verified inode. An attribute set larger than 61,440 bytes, or one that cannot be copied onto the new file, refuses the replacement and leaves the original file unchanged. A different inode at the staged name leaves the original file unchanged. A transfer that stops is discarded, so the original bytes, owner, mode and attributes survive.
+The new bytes are written beside the file. That copy must hold the same owner, mode, access list and other extended attributes as the verified inode. A different inode at the staged name is not published, and the original file stays. Publication renames a new link of the opened copy over the path. When that path does not name the copy afterwards, the original inode is put back and the call fails.
 
-No `incus exec` runs. The bytes and the owner move through `incus file`, and the type check and the rename use the verified root. A repeat answers 0. An older executor refuses `at`.
+An attribute set larger than 61,440 bytes, or one that cannot be copied onto the new file, refuses the replacement and leaves the original file unchanged. A transfer that stops is discarded, so the original bytes, owner, mode and attributes survive.
+
+No `incus exec` runs. The bytes move through `incus file`. The type check, the owner and the rename use the verified root. A repeat answers 0. An older executor refuses `at`.
 
 Each state first reads what the entry at the path is, itself, without following a final link ([how](#how-the-entry-is-read)).
 
@@ -708,7 +710,7 @@ ADR 0271 row 2 (`instance.create`, `instance.complete`, `instance.finalize`) com
 
 `file.ensure` `state: "link"` with `at` (B7 of the row 2 list) is split out to a follow-up task. `file.ensure` is as on main and refuses `at` with `link` as `host.input_invalid`.
 
-**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the hard link it reads the owner from and its rename. Before any action, the executor establishes the container:
+**Inside a verified local container.** `file.read` `filesystem` and `seal_to`, and `hostname.ensure` with `at` act through one mechanism, and never through `incus file`. `dotenv.ensure` with `at` uses the same verification for its type check, the read of that inode, the owner of that open file and its rename. Before any action, the executor establishes the container:
 
 1. `incus query /1.0/instances/<name>` must read `type: container`; a virtual machine's state names the Node's QEMU process.
 2. `incus query /1.0` reads this server. A clustered server must name the instance's `location` as its own `server_name`. Incus forwards a state request to the member that holds the instance.
@@ -1230,7 +1232,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
-| `dotenv.ensure_at` | `dotenv.ensure` | `at`: one regular file of at most 1 MiB, read from that inode and renamed with its attributes |
+| `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file, then renamed |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 | `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
 

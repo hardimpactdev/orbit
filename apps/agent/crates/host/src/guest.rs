@@ -1,6 +1,6 @@
 //! A verified local container, reached through its init's root on this host: what `file.read` `filesystem` and `seal_to`,
 //! `hostname.ensure`, `file.line.ensure` and `json.ensure` with `at` act inside. `dotenv.ensure` with `at` uses the same root
-//! for its type check, the read of that inode, the hard link it reads the owner from and its rename. No `incus file` call reads
+//! for its type check, the read of that inode, the owner of that open file and its rename. No `incus file` call reads
 //! or writes through these walks, so no
 //! probe is ever separate from the act: every path walks from one descriptor of the container's root with `openat2`, and the
 //! entry itself is opened, read or renamed through the descriptor of its verified parent.
@@ -261,6 +261,14 @@ impl Guest {
         Ok(crate::Ids { uid, gid, mode: ids.mode })
     }
 
+    /// Translates host ids from an open file back to ids inside the instance, through the init's `/proc/<pid>/uid_map` and
+    /// `gid_map`.
+    pub(crate) fn guest_ids(&self, uid: u32, gid: u32) -> Result<(u32, u32), String> {
+        let uid_map = bounded_read(&self.process, "uid_map", ID_MAP_BOUND)?;
+        let gid_map = bounded_read(&self.process, "gid_map", ID_MAP_BOUND)?;
+        Ok((unmap_id(&uid_map, uid, "uid_map")?, unmap_id(&gid_map, gid, "gid_map")?))
+    }
+
     /// The folder at `path`, opened for reading from the root with [`WALK`]: no link anywhere on the way, the folder itself
     /// included, and no mount crossed. `None` when a component is missing.
     pub(crate) fn folder(&self, path: &str) -> Result<Option<OwnedFd>, String> {
@@ -326,6 +334,36 @@ pub(crate) fn map_id(text: &[u8], id: u32, name: &str) -> Result<u32, String> {
         }
     }
     mapped.ok_or_else(|| format!("{name}: guest id {id} is not mapped"))
+}
+
+/// Maps one host id back to its guest id through a `/proc/<pid>/{uid,gid}_map` table. Each non-empty line holds
+/// `inside outside length`. The first range that contains the host id wins, and a later malformed line still fails.
+/// [`map_id`] never produces `u32::MAX`, so that host id is not mapped.
+pub(crate) fn unmap_id(text: &[u8], id: u32, name: &str) -> Result<u32, String> {
+    if id == u32::MAX {
+        return Err(format!("{name}: host id {id} is not mapped"));
+    }
+    let text = std::str::from_utf8(text).map_err(|_| format!("{name}: not UTF-8"))?;
+    let mut mapped = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let (Some(second), Some(third), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("{name}: malformed map line"));
+        };
+        let inside: u32 = first.parse().map_err(|_| format!("{name}: malformed map line"))?;
+        let outside: u32 = second.parse().map_err(|_| format!("{name}: malformed map line"))?;
+        let length: u32 = third.parse().map_err(|_| format!("{name}: malformed map line"))?;
+        if mapped.is_none() {
+            if let Some(offset) = id.checked_sub(outside).filter(|offset| *offset < length) {
+                let guest = inside.checked_add(offset).filter(|guest| *guest != u32::MAX).ok_or_else(|| format!("{name}: mapped id overflows"))?;
+                mapped = Some(guest);
+            }
+        }
+    }
+    mapped.ok_or_else(|| format!("{name}: host id {id} is not mapped"))
 }
 
 fn is_unsupported(error: &std::io::Error) -> bool {
