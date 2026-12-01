@@ -64,7 +64,7 @@ reach directly.
 | `fx path NAME` | Prints the fixture folder: `gateway.sqlite`, `tap.jsonl`, `serve.log`, `engine.log`, `engine2.log`, `target/executor.log`, `reconcile-N.log`. |
 | `fx in NAME -- ARGV` | Runs ARGV as the calling user inside the harness network, where the Gateway is `http://127.0.0.1:18431` and the target is `10.231.0.2`. A request from a Node without access uses `curl --interface 127.0.0.2`. The harness side has two sources for the target: `10.231.0.1` (the cases' `gateway`) and `10.231.1.1` (their `app-prod`). |
 | `fx target NAME -- ARGV` | Runs ARGV as root inside the target's own namespaces and root, for example `ufw status numbered`. |
-| `fx proc NAME ACTION [ARG...]` | Process and target mechanics for the fault cases. Prints `ok ACTION` or the observed state. Actions: `restart-serve [FAULT]`, `restart-engine [FAULT] [STALL_MS]`, `start-engine2 [FAULT] [STALL_MS]`, `stop-engine`, `stop-engine2`, `alive serve\|engine\|engine2\|executor`, `stop-executor`, `start-executor`, `ufw-disable`, `ufw-enable`. |
+| `fx proc NAME ACTION [ARG...]` | Process and target mechanics for the fault cases. Prints `ok ACTION` or the observed state. Actions: `restart-serve [FAULT]`, `restart-engine [FAULT] [STALL_MS]`, `start-engine2 [FAULT] [STALL_MS]`, `stop-engine`, `stop-engine2`, `alive serve\|engine\|engine2\|executor`, `stop-executor`, `start-executor`, `ufw-disable`, `ufw-enable`, `ufw-sticky-delete` (the target's ufw reports a delete and changes nothing), `ufw-sticky-delete-off`. |
 | `fx barrier NAME launch N` | Starts N one-shot `engine:reconcile` passes that read the runs and wait. Prints `ready <count>`. |
 | `fx barrier NAME release` | Lets them publish and prints `done <exit codes>`. |
 | `fx publish NAME SUBJECT MSG_ID BODY` | Stores one message on JetStream and prints `ok`. |
@@ -72,8 +72,8 @@ reach directly.
 `jq` comes from the fixture's artifacts, `$(dirname fx)/../artifacts/bin`. Steps put that folder on `PATH` through
 `env`.
 
-Nodes: 1 is the caller (127.0.0.1), 2 the target, 3 a darwin Node, 4 a Node without access (127.0.0.2), and 5 holds a busy
-firewall lock.
+Nodes: 1 is the caller (127.0.0.1), 2 the target, 3 a darwin Node, 4 a Node without access (127.0.0.2), 5 holds a busy
+firewall lock, and 6 is a darwin Node with one recorded rule.
 
 FAULT is one of the Gateway's `SPIKE_FAULT` points. These faults exist only in the spike binary and act only in that
 fixture: `start-publish-lost`, `start-ack-lost`, `crash-after-admission-commit`, `crash-after-start-publish`,

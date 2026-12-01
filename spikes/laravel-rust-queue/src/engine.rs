@@ -250,8 +250,8 @@ pub fn crash(point: &str) {
 }
 
 /// EngineKinds::routes: the kind is on the engine and the Node's executor reported the primitive.
-pub async fn routed(node: i64) -> laravel::Result<bool> {
-    let listed = std::env::var("ORBIT_ENGINE_KINDS").unwrap_or_default().split(',').any(|k| k.trim() == crate::firewall::KIND);
+pub async fn routed(node: i64, kind: &str) -> laravel::Result<bool> {
+    let listed = std::env::var("ORBIT_ENGINE_KINDS").unwrap_or_default().split(',').any(|k| k.trim() == kind);
     Ok(listed && node_actions(node).await?.iter().any(|a| a == ACTION))
 }
 
@@ -570,10 +570,12 @@ async fn finish(id: i64) -> laravel::Result<()> {
         let code = failed.error_code.clone().unwrap_or_default();
         terminal(&mut tx, &row, "failed", Some(&code), Some(&failed.name), &json!({"error_code": code}), Some(times)).await?;
     } else {
+        // FirewallEngineFlow::finish: an absent intent (remove) ends `absent`, any other `active`; zero changes is a skip.
+        let absent = serde_json::from_str::<Value>(&row.input).ok().is_some_and(|input| input["firewall"]["ensure"] == "absent");
         let changes: i64 = all.iter().filter_map(|s| s.output.as_deref().and_then(|o| o.parse::<i64>().ok())).sum();
-        let mut result = json!({"backend": "active"});
+        let mut result = json!({"backend": if absent { "absent" } else { "active" }});
         if changes == 0 {
-            result["skipped"] = json!("firewall.rule_exists");
+            result["skipped"] = json!(if absent { "firewall.rule_absent" } else { "firewall.rule_exists" });
         }
         terminal(&mut tx, &row, "succeeded", None, None, &result, Some(times)).await?;
     }
@@ -590,7 +592,10 @@ async fn terminal(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpRow, status:
     change(tx, row.id, "status = ?, finished_at = ?, lock_key = null, current_step = null, failed_step = ?, error_code = ?, result = ?, state = ?",
         vec![json!(status), json!(finished_at), json!(failed_step), json!(code), result.clone(), state]).await?;
     let input: Value = serde_json::from_str(&row.input).unwrap_or(Value::Null);
-    if let Some(rule) = input["rule_id"].as_i64() {
+    // FirewallIntentProjection::apply: a removal that succeeded deletes its record; any other end updates it.
+    if let Some(rule) = input["rule_id"].as_i64().filter(|_| row.kind == crate::firewall::Kind::Remove.name() && status == "succeeded") {
+        tx.query("delete from firewall_rules where id = ?").bind(rule).statement().await?;
+    } else if let Some(rule) = input["rule_id"].as_i64() {
         tx.query("update firewall_rules set status = ?, failed_step = ?, error_code = ?, updated_at = ? where id = ?")
             .bind(if status == "succeeded" { "active" } else { "failed" })
             .bind(failed_step.map(str::to_owned))
@@ -671,9 +676,11 @@ pub async fn reconcile_runs() -> laravel::Result<()> {
     let open = gateway_db()?
         .query("select o.id, o.status, o.state, s.status as step_status, s.sends, s.resend_at_ms from operations o
                 left join operation_engine_steps s on s.operation_id = o.id and s.name = ?
-                where o.kind = ? and o.status in ('queued', 'running') and json_extract(o.state, '$.swamp_run_id') = 'engine-' || o.id")
+                where o.kind in (?, ?, ?) and o.status in ('queued', 'running') and json_extract(o.state, '$.swamp_run_id') = 'engine-' || o.id")
         .bind(STEP)
-        .bind(crate::firewall::KIND)
+        .bind(crate::firewall::Kind::Allow.name())
+        .bind(crate::firewall::Kind::Deny.name())
+        .bind(crate::firewall::Kind::Remove.name())
         .select_as::<Open>()
         .await?;
     let now = now_ms();

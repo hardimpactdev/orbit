@@ -18,6 +18,10 @@ mod activity_http;
 mod activity_list;
 mod engine;
 mod firewall;
+mod firewall_deny;
+mod firewall_desired;
+mod firewall_list;
+mod firewall_remove;
 mod mcp;
 mod operation_show;
 mod php_json;
@@ -442,6 +446,9 @@ fn main() -> ExitCode {
                 route.get("/v1/activities/{activity}", activity_http::show);
                 route.get("/v1/operations/{operation}", operation_show::show);
                 route.post("/v1/nodes/{node}/firewall-rules/allow", firewall::allow);
+                route.post("/v1/nodes/{node}/firewall-rules/deny", firewall_deny::deny);
+                route.post("/v1/nodes/{node}/firewall-rules/remove", firewall_remove::remove);
+                route.get("/v1/firewall-rules", firewall_list::list);
             });
             // No route group: the MCP endpoint has its own peer check, as routes/ai.php gives it.
             routing.routes(|route| {

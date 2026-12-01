@@ -32,12 +32,54 @@ use crate::engine::{self, WRITER};
 
 pub const KIND: &str = "firewall.allow";
 
-#[derive(laravel::db::FromRow)]
-struct TargetNode {
-    id: i64,
-    name: String,
-    platform: String,
-    public_ssh_port: i64,
+/// The firewall mutations, each an Operation kind of its own (shared by the allow, deny and remove handlers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Allow,
+    Deny,
+    Remove,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Allow => "firewall.allow",
+            Self::Deny => "firewall.deny",
+            Self::Remove => "firewall.remove",
+        }
+    }
+
+    /// The route default `firewall_action` that `$route->parameters()` adds after `node` (allow and deny only).
+    fn route_action(self) -> Option<&'static str> {
+        match self {
+            Self::Allow => Some("allow"),
+            Self::Deny => Some("deny"),
+            Self::Remove => None,
+        }
+    }
+
+    /// The rule action of a store (allow or deny).
+    pub fn action(self) -> &'static str {
+        self.route_action().unwrap_or("remove")
+    }
+}
+
+/// The `{node}` binding of a firewall route.
+#[derive(laravel::db::FromRow, Debug, Clone)]
+pub struct TargetNode {
+    pub id: i64,
+    pub name: String,
+    pub platform: String,
+    pub public_ssh_port: i64,
+}
+
+/// What every firewall mutation has once access and the Idempotency-Key passed: the caller, the bound Node, the key with its
+/// fingerprint, and the request body (an object, `{}` otherwise).
+pub struct Prelude {
+    pub consumer: i64,
+    pub target: TargetNode,
+    pub keyed: Option<(String, String)>,
+    pub input: Value,
 }
 
 #[derive(laravel::db::FromRow)]
@@ -70,7 +112,13 @@ pub async fn allow(ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(node): Path<
 
 /// The route as HTTP and MCP run it, from the request's raw body; on a 202 for a new run, the engine's start follows the commit.
 pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_id: &str) -> (StatusCode, Value) {
-    match admit(peer, node, content, key, request_id).await {
+    started(admit(peer, node, content, key, request_id).await, KIND).await
+}
+
+/// The end of every firewall mutation: for a newly admitted run, its start event before the 202 (the durable start); an
+/// unhandled error is the API's 500.
+pub async fn started(admission: laravel::Result<(Answer, Option<i64>)>, kind: &str) -> (StatusCode, Value) {
+    match admission {
         Ok(((status, body, _), started)) => {
             if let Some(operation) = started {
                 // The run and its step committed with the Operation; the start event goes out before the 202. A lost or
@@ -85,7 +133,7 @@ pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Key, re
             (status, body)
         }
         Err(e) => {
-            tracing::error!(error = %e, "firewall:allow failed");
+            tracing::error!(error = %e, kind, "firewall mutation failed");
             let (status, body, _) = error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({}));
             (status, body)
         }
@@ -93,9 +141,25 @@ pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Key, re
 }
 
 async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
+    let prelude = match prelude(peer, node, content, key, Kind::Allow, request_id).await? {
+        Ok(prelude) => prelude,
+        Err(answer) => return Ok((answer, None)),
+    };
+    let data = match validated(&prelude.input) {
+        Ok(data) => data,
+        Err(details) => return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", details), None)),
+    };
+    store_rule(&prelude.target, &data, Kind::Allow, prelude.consumer, prelude.keyed.as_ref(), request_id, None).await
+}
+
+/// The shared front of every firewall mutation, in PHP's order: RequireActiveWireGuardPeer (403 `peer.identity_unknown`), the
+/// `{node}` binding (404 `http.404`), RequireNodeAccess with ServingNode::Target (403 `node_access.required`), then
+/// HandleOperationIdempotency for `kind`: a malformed key is a 422, a key the kind already has replays its Operation (202) or
+/// conflicts (409). The Form Request comes after, in the kind's own handler.
+pub async fn prelude(peer: SocketAddr, node: &str, content: &[u8], key: Key, kind: Kind, request_id: &str) -> laravel::Result<Result<Prelude, Answer>> {
     let consumer = match active_peer(peer).await? {
         Ok(consumer) => consumer,
-        Err(denied) => return Ok((denied, None)),
+        Err(denied) => return Ok(Err(denied)),
     };
     // Route model binding: a missing or non-numeric Node is a 404 before node access.
     let target = if node.bytes().all(|b| b.is_ascii_digit()) && !node.is_empty() {
@@ -108,11 +172,11 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
         None
     };
     let Some(target) = target else {
-        return Ok((error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({})), None));
+        return Ok(Err(error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({}))));
     };
     if !allows_serving(consumer.id, target.id).await? {
-        return Ok((error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
-            json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": {"id": target.id, "name": target.name}})), None));
+        return Ok(Err(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
+            json!({"consumer_node": {"id": consumer.id, "name": consumer.name}, "serving_node": {"id": target.id, "name": target.name}}))));
     }
     // HandleOperationIdempotency: after access, before the Form Request.
     let keyed = match key {
@@ -121,27 +185,30 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
             let valid = values.len() == 1 && (1..=128).contains(&values[0].len())
                 && values[0].bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
             if !valid {
-                return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.",
-                    json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]})), None));
+                return Ok(Err(error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.",
+                    json!({"Idempotency-Key": ["The Idempotency-Key header must have 1 to 128 characters from A-Z a-z 0-9 . _ : -."]}))));
             }
-            let fingerprint = fingerprint(target.id, content);
-            if let Some(replayed) = replay(&values[0], &fingerprint, request_id).await? {
-                return Ok((replayed, None));
+            let fingerprint = fingerprint_for(kind, target.id, content);
+            if let Some(replayed) = replay(kind, &values[0], &fingerprint, request_id).await? {
+                return Ok(Err(replayed));
             }
             Some((values[0].clone(), fingerprint))
         }
     };
     let input = serde_json::from_slice::<Value>(content).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
-    let data = match validated(&input) {
-        Ok(data) => data,
-        Err(details) => return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", details), None)),
-    };
-    store(&target, &data, consumer.id, keyed.as_ref(), request_id).await
+    Ok(Ok(Prelude { consumer: consumer.id, target, keyed, input }))
 }
 
-/// OperationRequestFingerprint::make for this route: the route's parameters (the bound Node's key, then the route default
-/// `firewall_action`) and the body as canonical JSON (keys sorted at every depth), or `invalid-json:<sha256>`.
+/// OperationRequestFingerprint::make for firewall:allow (kept for its PHP-value test).
+#[cfg(test)]
 pub fn fingerprint(node: i64, content: &[u8]) -> String {
+    fingerprint_for(Kind::Allow, node, content)
+}
+
+/// OperationRequestFingerprint::make for a firewall route: the route's parameters (the bound Node's key, then the route default
+/// `firewall_action` of allow and deny; remove has none) and the body as canonical JSON (keys sorted at every depth), or
+/// `invalid-json:<sha256>`.
+pub fn fingerprint_for(kind: Kind, node: i64, content: &[u8]) -> String {
     use sha2::Digest as _;
     fn canonical(value: &Value) -> Value {
         match value {
@@ -159,12 +226,16 @@ pub fn fingerprint(node: i64, content: &[u8]) -> String {
         Err(_) => format!("invalid-json:{}", hex::encode(sha2::Sha256::digest(content))),
     };
     // The outer array as json_encode writes it, keys in PHP's order.
-    let outer = format!("{{\"target\":{{\"node\":{node},\"firewall_action\":\"allow\"}},\"input\":{}}}", crate::php_json::encode(&json!(input)));
+    let target = match kind.route_action() {
+        Some(action) => format!("{{\"node\":{node},\"firewall_action\":\"{action}\"}}"),
+        None => format!("{{\"node\":{node}}}"),
+    };
+    let outer = format!("{{\"target\":{target},\"input\":{}}}", crate::php_json::encode(&json!(input)));
     hex::encode(sha2::Sha256::digest(outer.as_bytes()))
 }
 
 /// OperationIdempotency::replay for this kind: the Operation this key admitted, as a 202, or the conflict.
-async fn replay(key: &str, fingerprint: &str, request_id: &str) -> laravel::Result<Option<Answer>> {
+async fn replay(kind: Kind, key: &str, fingerprint: &str, request_id: &str) -> laravel::Result<Option<Answer>> {
     #[derive(laravel::db::FromRow)]
     struct Keyed {
         id: i64,
@@ -173,7 +244,7 @@ async fn replay(key: &str, fingerprint: &str, request_id: &str) -> laravel::Resu
     let db = gateway_db()?;
     let Some(found) = db
         .query("select id, idempotency_fingerprint from operations where kind = ? and idempotency_key = ? limit 1")
-        .bind(KIND)
+        .bind(kind.name())
         .bind(key.to_owned())
         .select_one_as::<Keyed>()
         .await?
@@ -329,7 +400,7 @@ pub fn source_contains(outer: &str, inner: &str) -> bool {
 }
 
 /// FirewallProtectedPorts::within.
-fn within(inner: &str, outer: &str) -> bool {
+pub fn within(inner: &str, outer: &str) -> bool {
     let range = |p: &str| -> (u32, u32) {
         let mut parts = p.split(':').map(|x| x.parse::<u32>().unwrap_or(0));
         let a = parts.next().unwrap_or(0);
@@ -349,20 +420,28 @@ pub fn comment(label: Option<&str>) -> String {
     if label.is_empty() { "orbit".to_owned() } else { format!("orbit {label}") }
 }
 
-fn now() -> String {
+pub fn now() -> String {
     laravel::time::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// StoreFirewallRuleAction::execute in one transaction, under the process's writer.
-async fn store(node: &TargetNode, data: &Allow, caller: i64, keyed: Option<&(String, String)>, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
+/// StoreFirewallRuleAction::execute for allow and deny, in one transaction under the process's writer: the Linux check, then
+/// `guard` (deny's protected-port refusal, computed by its handler beforehand, as PHP refuses it right after the Linux check),
+/// allow's protected-access skip, the rule identity, the rule saved as `provisioning`, the Operation with its bound run and step.
+pub async fn store_rule(node: &TargetNode, data: &Allow, kind: Kind, caller: i64, keyed: Option<&(String, String)>, request_id: &str,
+    guard: Option<Answer>) -> laravel::Result<(Answer, Option<i64>)> {
+    let action = kind.action();
     // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
-    let routed = node.platform != "linux" || engine::routed(node.id).await?;
+    let routed = node.platform != "linux" || engine::routed(node.id, kind.name()).await?;
     let _writer = WRITER.lock().await;
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
     if node.platform != "linux" {
         tx.rollback().await?;
         return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.platform_unsupported", "Firewall rules require a Linux node.", json!({"step": "platform"})), None));
+    }
+    if let Some(refused) = guard {
+        tx.rollback().await?;
+        return Ok((refused, None));
     }
     let lock_key = format!("node_firewall:{}", node.id);
     let busy = || error(StatusCode::CONFLICT, "operation.target_busy", "Another Operation owns this target.", json!({}));
@@ -372,11 +451,11 @@ async fn store(node: &TargetNode, data: &Allow, caller: i64, keyed: Option<&(Str
         .await?
         .unwrap_or_else(|| "51820".to_owned());
     let protected = ["22".to_owned(), node.public_ssh_port.to_string(), vpn_port];
-    if protected.iter().any(|port| source_contains("any", &data.source) && within(&data.port, port)) {
+    if kind == Kind::Allow && protected.iter().any(|port| source_contains("any", &data.source) && within(&data.port, port)) {
         // R1: Orbit's own access already admits it: a succeeded Operation, no rule, no order.
         let input = json!({"action": "allow", "source": data.source, "protocol": data.protocol, "port": data.port, "node_id": node.id,
             "caller_node_id": caller});
-        let id = match create_operation(&mut tx, node.id, &lock_key, &input, keyed, request_id).await? {
+        let id = match create_operation(&mut tx, kind, node.id, &lock_key, &input, keyed, request_id).await? {
             Created::New(id) => id,
             Created::Busy => {
                 tx.rollback().await?;
@@ -412,7 +491,7 @@ async fn store(node: &TargetNode, data: &Allow, caller: i64, keyed: Option<&(Str
     let mut existing = None;
     for rule in &same {
         if rule.protocol == data.protocol {
-            if rule.action != "allow" {
+            if rule.action != action {
                 tx.rollback().await?;
                 return Ok((error(StatusCode::CONFLICT, "firewall.rule_conflict", &format!("Node [{}] already has a {} rule for {}/{} from {}.",
                     node.name, rule.action, data.port, rule.protocol, data.source), json!({})), None));
@@ -430,27 +509,27 @@ async fn store(node: &TargetNode, data: &Allow, caller: i64, keyed: Option<&(Str
     let at = now();
     let rule_id = match existing {
         Some(rule) => {
-            tx.query("update firewall_rules set action = 'allow', source = ?, protocol = ?, port = ?, label = ?, status = 'provisioning',
+            tx.query("update firewall_rules set action = ?, source = ?, protocol = ?, port = ?, label = ?, status = 'provisioning',
                       failed_step = null, error_code = null, updated_at = ? where id = ?")
-                .bind(data.source.clone()).bind(data.protocol.clone()).bind(data.port.clone()).bind(label.clone()).bind(at).bind(rule.id)
+                .bind(action).bind(data.source.clone()).bind(data.protocol.clone()).bind(data.port.clone()).bind(label.clone()).bind(at).bind(rule.id)
                 .statement()
                 .await?;
             rule.id
         }
         None => tx
             .query("insert into firewall_rules (node_id, action, source, protocol, port, status, label, created_at, updated_at)
-                    values (?, 'allow', ?, ?, ?, 'provisioning', ?, ?, ?) returning id")
-            .bind(node.id).bind(data.source.clone()).bind(data.protocol.clone()).bind(data.port.clone()).bind(label.clone())
+                    values (?, ?, ?, ?, ?, 'provisioning', ?, ?, ?) returning id")
+            .bind(node.id).bind(action).bind(data.source.clone()).bind(data.protocol.clone()).bind(data.port.clone()).bind(label.clone())
             .bind(at.clone()).bind(at)
             .insert_returning_id()
             .await?
             .unwrap_or_default(),
     };
-    let input = json!({"rule_id": rule_id, "label": label, "action": "allow", "source": data.source, "protocol": data.protocol,
+    let input = json!({"rule_id": rule_id, "label": label, "action": action, "source": data.source, "protocol": data.protocol,
         "port": data.port, "node_id": node.id, "caller_node_id": caller,
-        "firewall": {"rule": {"node_id": node.id, "action": "allow", "port": data.port, "protocol": data.protocol, "source": data.source,
+        "firewall": {"rule": {"node_id": node.id, "action": action, "port": data.port, "protocol": data.protocol, "source": data.source,
             "comment": comment(label.as_deref()), "retain": false}, "ensure": "present"}});
-    let id = match create_operation(&mut tx, node.id, &lock_key, &input, keyed, request_id).await? {
+    let id = match create_operation(&mut tx, kind, node.id, &lock_key, &input, keyed, request_id).await? {
         Created::New(id) => id,
         Created::Busy => {
             tx.rollback().await?;
@@ -465,7 +544,7 @@ async fn store(node: &TargetNode, data: &Allow, caller: i64, keyed: Option<&(Str
         // The PHP Gateway would run the Swamp workflow; this spike has none, so the request is refused and nothing is kept.
         tx.rollback().await?;
         return Ok((error(StatusCode::SERVICE_UNAVAILABLE, "spike.swamp_fallback_unavailable",
-            "This spike runs firewall.allow only on the engine.", json!({})), None));
+            "This spike runs the firewall mutations only on the engine.", json!({})), None));
     }
     engine::record_start(&mut tx, id, node.id).await?;
     let body = operation_data(&mut tx, id, false).await?;
@@ -473,7 +552,7 @@ async fn store(node: &TargetNode, data: &Allow, caller: i64, keyed: Option<&(Str
     Ok(((StatusCode::ACCEPTED, json!({"data": body, "meta": {"request_id": request_id}}), None), Some(id)))
 }
 
-enum Created {
+pub enum Created {
     New(i64),
     Busy,
     Replayed(Answer),
@@ -481,12 +560,12 @@ enum Created {
 
 /// OperationStore::create: the key's Operation when another request admitted it meanwhile (its replay), else a queued
 /// Operation under the lock key, carrying the key and fingerprint; busy when the lock's unique index refuses it.
-async fn create_operation(tx: &mut laravel::db::AnyTransaction<'_>, node: i64, lock_key: &str, input: &Value,
+pub async fn create_operation(tx: &mut laravel::db::AnyTransaction<'_>, kind: Kind, node: i64, lock_key: &str, input: &Value,
     keyed: Option<&(String, String)>, request_id: &str) -> laravel::Result<Created> {
     if let Some((key, fingerprint)) = keyed {
-        let found = tx.query("select id from operations where kind = ? and idempotency_key = ? limit 1").bind(KIND).bind(key.clone()).scalar::<i64>().await?;
+        let found = tx.query("select id from operations where kind = ? and idempotency_key = ? limit 1").bind(kind.name()).bind(key.clone()).scalar::<i64>().await?;
         if found.is_some() {
-            return Ok(Created::Replayed(replay(key, fingerprint, request_id).await?.unwrap_or_else(|| error(StatusCode::CONFLICT,
+            return Ok(Created::Replayed(replay(kind, key, fingerprint, request_id).await?.unwrap_or_else(|| error(StatusCode::CONFLICT,
                 "operation.idempotency_conflict", "This operation kind already has the Idempotency-Key with another target or input.", json!({})))));
         }
     }
@@ -499,7 +578,7 @@ async fn create_operation(tx: &mut laravel::db::AnyTransaction<'_>, node: i64, l
         .query("insert into operations (operation_version, kind, target_type, target_id, node_id, lock_key, input, state, status, sequence,
                 attempts, triggered_by, request_id, idempotency_key, idempotency_fingerprint, created_at, updated_at)
                 values (1, ?, 'node_firewall', ?, ?, ?, ?, '[]', 'queued', 1, 0, 'operator', ?, ?, ?, ?, ?) returning id")
-        .bind(KIND)
+        .bind(kind.name())
         .bind(node)
         .bind(node)
         .bind(lock_key.to_owned())
@@ -515,7 +594,7 @@ async fn create_operation(tx: &mut laravel::db::AnyTransaction<'_>, node: i64, l
 }
 
 /// OperationData::fromModel()->toArray() for the 202: the full input, no `steps`; a replay names the caller Node.
-async fn operation_data(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, named: bool) -> laravel::Result<Value> {
+pub async fn operation_data(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, named: bool) -> laravel::Result<Value> {
     let row = tx
         .query(
             "select o.id, o.kind, o.target_type, o.target_id, o.node_id, o.input, o.state, o.result, o.status, o.sequence,

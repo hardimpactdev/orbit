@@ -46,7 +46,8 @@ up)
     cat >"$E/env.sh" <<ENV
 export DB_DATABASE=$E/gateway.sqlite SPIKE_NATIVE_DB=$E/native.sqlite B=${FX_GATEWAY_BIN:-$A/orbit-gateway-laravel-rust-queue}
 export SPIKE_PKG_ROOT=$A/pkg-root SPIKE_NATS_BIN=$A/nats-server SPIKE_AGENT_BIN=$A/orbit-agent SPIKE_TARGET_SCRIPT=$HERE/target.sh
-export SPIKE_HTTP_HOST=127.0.0.1 SPIKE_HTTP_PORT=18431 ORBIT_ENGINE_KINDS=firewall.allow
+export SPIKE_HTTP_HOST=127.0.0.1 SPIKE_HTTP_PORT=18431 ORBIT_ENGINE_KINDS=firewall.allow,firewall.deny,firewall.remove
+export ORBIT_HOME=$E
 export ORBIT_EXECUTOR_SIGNING_KEY=$( (echo "$SEED" | base64 -d; echo "$PUBLIC" | base64 -d) | base64 -w0)
 export SPIKE_NATS_URL=nats://10.231.0.1:14222 SPIKE_MCP_MANIFEST=$A/tools.json
 export AGENT_UID=$(id -u) AGENT_GID=$(id -g) PATH=$PATH:/usr/sbin:/sbin LD_LIBRARY_PATH=$LD_LIBRARY_PATH
