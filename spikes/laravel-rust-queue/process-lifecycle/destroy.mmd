@@ -1,0 +1,57 @@
+sequenceDiagram
+  %% status: draft
+  %% command: process:destroy
+  %% kind: process.destroy
+  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=admit tone=blue
+  %% lane S icon=workflow pill=run tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant C as Caller<br/>ordinary PHP API
+  participant G as Gateway<br/>selected handler
+  participant S as Swamp<br/>serve and worker
+  participant N as Node<br/>host systemd
+  C->>G: Destroy the Process<br/>DELETE /api/v1/processes/{id}
+  %%> Authorized peer removes a loaded Node-owned systemd Process with no dependent records. The request names the Process ID.
+  Note over G: Lock and check ownership<br/>removal guards · Route references
+  %%> Lock the Process row. Run each tagged removal guard, check custom-proxy Route dependencies and validate the removal target. Instance-container removal also checks the named Instance and current definition ownership.
+  Note over G: Admit removal<br/>removing · preserve_record=false
+  %%> Respect open upgrade and engine fences. Record one queued Operation with target, unit name and runtime. Mark the Process removing inside the same transaction. The row survives until verified success.
+  G-->>C: Accept the Operation<br/>HTTP 202 · data.id
+  %%> Return OperationData and meta.request_id after commit. The admission enqueues StartAdmittedSwampRun. The reply does not wait for host work.
+  G->>S: Start the removal<br/>operation-process-destroy
+  %%> One native workflow start after commit with process ID, unit name and pinned SSH placement. Bind the run ID. No Process executor flow is registered for destroy.
+  S->>N: Disable and stop the unit<br/>systemd.apply
+  %%> One cfgmgmt invocation sets enabled=false and ensure=stopped. The model captures whether the unit is loaded.
+  S->>N: Stop the unit<br/>one SSH exec
+  %%> The loaded-unit observation enables an explicit systemctl stop, including transient activation. Unit removal waits for that result.
+  S->>N: Remove the unit<br/>file.apply
+  %%> Ensure the admitted /etc/systemd/system/<unit> file is absent.
+  par remove private copies
+  S->>N: Remove the environment<br/>directory.apply
+  %%> Remove /etc/orbit/processes/<id> after the unit file. Dedicated Vite environment cleanup is guarded off on this Process.
+  and refresh manager
+  S->>N: Reload systemd<br/>one SSH exec
+  %%> A separate daemon-reload after unit removal lets the manager discard the old definition.
+  end
+  par inspect runtime
+  S->>N: Read removed unit state<br/>one SSH exec
+  %%> Read LoadState, ActiveState, SubState, UnitFileState, PIDs, cgroup and pending job after reload.
+  and check files
+  S->>N: Check unit removal<br/>file.check
+  %%> After environment cleanup and reload, check the exact unit path is absent.
+  and check boot link
+  S->>N: Check boot removal<br/>file.check
+  %%> Independently verify the multi-user.target.wants link is absent. Both path checks and the runtime read gate any cache reset.
+  end
+  S->>N: Check the unit<br/>one SSH exec
+  %%> Read manager state again after the reset gate. A clean inactive removal skips reset-failed. Only an otherwise fully removed, failed-cache unit qualifies for one extra scoped SSH reset.
+  Note over S: Verify it is gone<br/>one native assert
+  %%> Consume both compliant path checks and the final show. Require not-found, inactive/unknown, dead/unknown, empty boot state, PIDs zero, no cgroup or pending job.
+  S-->>G: Read terminal history<br/>process / Verify it is gone
+  %%> Read the matched native run and assertion. A failure projects its code and retains the removing row for convergence.
+  Note over G: Delete the Process<br/>ready=true
+  %%> On first successful projection where preserve_record=false, delete the Process, emit ProcessDeleted and end the Operation. Its result has ready=true.
+  C->>G: Read the Operation<br/>GET /api/v1/operations/{id}
+  %%> Poll until terminal using the admitted ID. Observational HTTP requests are counted separately from runtime invocations.
