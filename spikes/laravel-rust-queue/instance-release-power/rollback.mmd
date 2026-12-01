@@ -1,0 +1,68 @@
+sequenceDiagram
+  %% Proposed Rust operation. Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4; spike 2a8fecfcc3090e996cd60df88af48b29e6522399.
+  %% Existing (migrated): docs/cli/instance/rollback.mmd @ 3cf0a2785326af57a778effad4007989b533f13d
+  %% Existing (migrated): docs/cli/instance/container/rollback-production.mmd @ f4c7caedc832d168c7f0160ca3de19b58b0ee552
+  %% Review and proposed native case: rollback-review.md
+  %% status: draft
+  %% command: instance:rollback
+  %% kind: instance.rollback
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CL as Caller<br/>CLI · MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CL->>GW: Roll back the Instance
+  %%> 1. POST /api/v1/instances/{id}/rollback with a validated release name. Require active WireGuard peer and Instance-owning Node access. No automatic rollback endpoint.
+  GW->>EN: Forward selected release
+  %%> 2. Lock Instance and re-read placement. AppProd only. Replay identical request. Refuse unconfirmed first production selection. With a recorded container release only the exact old full SHA or its 12-character prefix is accepted.
+  Note over EN: Admit and hold Instance
+  %%> 3. Container variant: require active exclusive AppProd placement, matching repo identity, no conflicting runtime work and active same-Project app Route. Capture env/SQL, units, domains, expected live, retained SHA and material digest. Host variant: resolve RecordedReleases, account, home, PHP service and restart members. Commit Operation and running history together.
+  EN-->>GW: Return rollback ID
+  %%> 4. Hold instance:<id>. The running history pauses automatic deploy immediately. Store its deployment_id with the version and worker before dispatch.
+  GW-->>CL: 202 Accepted
+  %%> 5. Return Operation and request metadata. Public polling can start immediately.
+  GW->>EN: Deliver durable start
+  %%> 6. Container path rechecks exact owner, retained SHA and digest under the hold. Resolve private environment with no fetch credential or build scripts. Host path resolves the admitted link list. Both keep the admitted Node.
+  alt retained container
+  EN->>N: Read selected releases
+  %%> 7. Separately sign reads of physical live selection/upstream, inventory and Incus identity of both containers. Observations of independent resources can overlap. Require target owner, old SHA, artifact metadata and expected live to agree before a mutation.
+  N-->>GW: Return identity receipts
+  %%> 8. Match Node, target, step and Operation. Rust pins these facts, including the previous serving generation, for subsequent guards and recovery.
+  GW->>EN: Release retained candidate
+  %%> 9. Bind steps to orbit-releases/instance-<id>-<old SHA prefix>. If the Node reports an unsupported input, reject this execution plan before changing traffic.
+  EN->>N: Resume retained release
+  %%> 10. Start only the verified old container. Apply current private environment and SQL, regenerate cached Laravel config only when present, install the current Process/Schedule definitions and verify disabled candidate workers. Keep the retained artifact unchanged.
+  EN->>N: Check candidate health
+  %%> 11. After resume and environment receipts, re-read artifact/HEAD, SQL if present, start/prove FrankenPHP active, exclude pcov/php_data_bridge, resolve candidate IPv4. For every admitted domain require three consecutive HTTP 200 rounds with Host and X-Forwarded-Proto. Preparation park/ownership settles separately.
+  N-->>GW: Return readiness facts
+  %%> 12. Correlate individual signed observations; reset the consecutive run on a retry. Current Routes still point to previous live. No new snapshot, build or clone on this path.
+  GW->>EN: Open guarded handover
+  %%> 13. Revalidate expected live and ownership, capture previous upstream and actual active/enabled member states. Serialize with publication on this serving Node. All candidate checks and park bookkeeping precede select.
+  EN->>N: Promote upstream
+  %%> 14. Sign guarded file/config operations. Preserve old bytes/pointer, stage new upstream, validate complete Caddy import, promote selector, reload and verify. On failure before verification, use recorded predecessor to restore selection and worker policy and verify restoration.
+  EN->>N: Transfer worker ownership
+  %%> 15. After Route switch, clear old autostart, stop/disable previous work, enable/start desired candidate services and timers, then web and candidate autostart. Do not have both releases consume work concurrently.
+  EN->>N: Verify serving release
+  %%> 16. Confirm selection, exact 200 on public Routes, FrankenPHP and each desired active unit. Persist selected artifact and live/old inventory on verified switch. A later retire failure may leave the new selection serving.
+  EN->>N: Drain and park prior live
+  %%> 17. Quiesce its web service, observe queued response bytes until drained or stock deadline. Stop prior live, retain it with autostart false. Clean only proven owned unused artifacts; on pre-verification reversal re-park the awakened retained candidate.
+  EN->>N: Read live and old back
+  %%> 18. After handover and cleanup settle, match actual pointer, inventory live/old, live Incus identity/address and artifact, upstream reverse_proxy address:8080. Bind the readback to Operation, Node and Instance.
+  else retained host checkout
+  EN->>N: Select retained directory
+  %%> 19. Before container adoption, use RecordedReleases, frozen production account/home, served .env links, optional PHP service and restart members. Ensure per-app links, create current.next last, then atomically rename over current.
+  EN->>N: Reload and read current
+  %%> 20. Refresh PHP when present, restart only admitted Process members, readlink current and verify exact releases/<name>. No build, worker install or container rollback.
+  end
+  N-->>GW: Return selection evidence
+  %%> 21. Return each step separately. A failure result may still prove which release is selected. Verify from real observations, with the original expected-live guard on container readback.
+  GW->>EN: Settle rollback history
+  %%> 22. Stock binds terminal run_id. Rust binds its step receipts. Require IDs and sha256 artifact, live=requested and old=expected_live. Fail a reported success with invalid receipt as deployment.selection_unconfirmed.
+  Note over EN: Record confirmed selection
+  %%> 23. Transactionally record live/old/artifact and owned env keys when verified, plus deployment history, failed step and selected_release. On checkout, successful links and rename prove selection even if a later restart fails. Block rolled-away commits through AutomaticDeployHistory.
+  CL->>GW: Read rollback and releases
+  %%> 24. Poll the Operation, read its own deployment and release listing. The proof probes the unchanged hostname and checks the Node's two containers and actual work owner.
