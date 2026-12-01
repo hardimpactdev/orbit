@@ -29,9 +29,10 @@ pub(crate) const CONDITIONAL_INCLUDE: &str = "include_if";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigInput {
-    /// The configuration Git writes: only the user's global one, which Git itself locates.
+    /// The configuration Git writes: the user's global one, which Git itself locates, or one file the order names.
     scope: Scope,
-    /// One of `safe.directory`, `user.name` and `user.email`.
+    /// One of `safe.directory`, `user.name` and `user.email`, or, for a file and `absent`, also `core.worktree` or
+    /// `core.bare`.
     key: String,
     /// The values, as literal data: exactly one for an identity key, one or more for `safe.directory`.
     #[serde(default)]
@@ -41,15 +42,29 @@ struct ConfigInput {
     /// written.
     #[serde(default)]
     keep_existing: bool,
-    /// The instance and user Git runs as: required, as the file is a guest's.
-    at: crate::At,
+    /// The instance and user Git runs as. Required for `global`, and absent for `file`.
+    #[serde(default, deserialize_with = "crate::given")]
+    at: Option<crate::At>,
+    /// The configuration file `scope: file` reads and writes. An absolute path of a plain file.
+    #[serde(default, deserialize_with = "crate::given")]
+    file: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Scope {
     Global,
+    File,
 }
+
+/// Keys a file-scoped removal may name. The three global keys, plus the two a recovery config drops.
+const FILE_KEYS: [&str; 5] = [
+    SAFE_DIRECTORY,
+    "user.name",
+    "user.email",
+    "core.worktree",
+    "core.bare",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -91,7 +106,13 @@ pub struct Configured {
 /// `git.input_invalid`, `git.config_link`, `git.config_failed`, or the instance failures.
 pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, Failure> {
     let input: ConfigInput = parse(input)?;
-    let Scope::Global = input.scope;
+    if input.scope == Scope::File {
+        return file_absent(system, &input);
+    }
+    let at = input.at.as_ref().ok_or_else(|| invalid("at is required"))?;
+    if input.file.is_some() {
+        return Err(invalid("file goes only with scope file"));
+    }
     let key = input.key.as_str();
     if !KEYS.contains(&key) {
         return Err(invalid(
@@ -99,7 +120,7 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
         ));
     }
     for value in &input.values {
-        checked(key, value, &input.at)?;
+        checked(key, value, at)?;
     }
     let identity = key != SAFE_DIRECTORY;
     if input.values.is_empty() || identity && input.values.len() != 1 {
@@ -112,7 +133,7 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
             "keep_existing goes only with present and an identity key",
         ));
     }
-    let guest = system.targeted(Some(&input.at), None)?;
+    let guest = system.targeted(Some(at), None)?;
     let home = guest.home()?;
     unlinked(&guest, &home)?;
     if !identity && input.state == State::Present {
@@ -183,6 +204,203 @@ pub fn config_ensure(system: &NodeSystem, input: &Value) -> Result<Configured, F
         changes,
         reason,
     })
+}
+
+/// Removes each exact value of one key from the file the order names. Every other key stays. A value that is already
+/// absent, and a missing file, answer 0. The file is a plain file: a link on its path refuses `git.config_link`.
+fn file_absent(system: &NodeSystem, input: &ConfigInput) -> Result<Configured, Failure> {
+    if input.at.is_some() || input.keep_existing || input.state != State::Absent {
+        return Err(invalid(
+            "scope file removes values and takes no at or keep_existing",
+        ));
+    }
+    let key = input.key.as_str();
+    if !FILE_KEYS.contains(&key) {
+        return Err(invalid(
+            "key is not safe.directory, user.name, user.email, core.worktree or core.bare",
+        ));
+    }
+    if input.values.is_empty() {
+        return Err(invalid("absent names the value to remove"));
+    }
+    for value in &input.values {
+        if value.is_empty()
+            || value.len() > 4096
+            || value
+                .bytes()
+                .any(|byte| byte == 0 || byte == b'\n' || byte == b'\r')
+        {
+            return Err(invalid(
+                "a value holds no NUL or line break and at most 4096 bytes",
+            ));
+        }
+    }
+    let file = path(
+        input
+            .file
+            .as_deref()
+            .ok_or_else(|| invalid("file is required"))?,
+        "file",
+    )?;
+    if !system.exists(CODE, &file)? {
+        return Ok(Configured {
+            values: Vec::new(),
+            changes: 0,
+            reason: None,
+        });
+    }
+    plain_file(&file)?;
+    let before = file_list(system, &file)?;
+    let mut changes = 0;
+    for value in &input.values {
+        if file_values(system, &file, key)?
+            .iter()
+            .any(|held| held == value)
+        {
+            changes += file_unset(system, &file, key, value)?;
+        }
+    }
+    let after_values = file_values(system, &file, key)?;
+    if input
+        .values
+        .iter()
+        .any(|value| after_values.iter().any(|held| held == value))
+    {
+        return Err(Failure::new(CODE, "the key does not read back as asked"));
+    }
+    let after = file_list(system, &file)?;
+    if before
+        .iter()
+        .filter(|(held, _)| held != key)
+        .ne(after.iter().filter(|(held, _)| held != key))
+    {
+        return Err(Failure::new(CODE, "another key changed"));
+    }
+    Ok(Configured {
+        values: after_values,
+        changes,
+        reason: None,
+    })
+}
+
+/// Refuses `git.config_link` when the file, or any component above it, is a link. The file itself is a plain file.
+fn plain_file(file: &Path) -> Result<(), Failure> {
+    let mut at = PathBuf::from("/");
+    let mut parts = file.components().skip(1).peekable();
+    while let Some(component) = parts.next() {
+        at.push(component);
+        let meta = std::fs::symlink_metadata(&at)
+            .map_err(|error| Failure::new(CODE, error.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(Failure::new(
+                "git.config_link",
+                format!("{} is a link", at.display()),
+            ));
+        }
+        let last = parts.peek().is_none();
+        if last && !meta.is_file() {
+            return Err(invalid("file is not a plain file"));
+        }
+        if !last && !meta.is_dir() {
+            return Err(invalid("file is not a plain file"));
+        }
+    }
+    Ok(())
+}
+
+/// Every `key=value` of the file, in Git's order.
+fn file_list(system: &NodeSystem, file: &Path) -> Result<Vec<(String, String)>, Failure> {
+    let path = file.display().to_string();
+    let ran = system.git(
+        LOCAL_SECONDS,
+        Path::new("/"),
+        &["config", "--file", &path, "--list", "--null"],
+    )?;
+    let fields = nul_fields(ran, "git config")?;
+    fields
+        .iter()
+        .map(|field| {
+            let text = String::from_utf8(field.clone())
+                .map_err(|_| Failure::new(CODE, "a value is not UTF-8"))?;
+            let (key, value) = text
+                .split_once('\n')
+                .ok_or_else(|| Failure::new(CODE, "git config answered no value"))?;
+            Ok((key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// Every value of one key in the file, in order.
+fn file_values(system: &NodeSystem, file: &Path, key: &str) -> Result<Vec<String>, Failure> {
+    let path = file.display().to_string();
+    let ran = system.git(
+        LOCAL_SECONDS,
+        Path::new("/"),
+        &["config", "--file", &path, "--null", "--get-all", "--", key],
+    )?;
+    match ran.code {
+        Some(0) | Some(1) => {}
+        _ => {
+            return Err(Failure::new(
+                CODE,
+                format!("git config: {}", ran.stderr.trim()),
+            ))
+        }
+    }
+    nul_fields(ran, "git config")?
+        .into_iter()
+        .map(|value| {
+            String::from_utf8(value).map_err(|_| Failure::new(CODE, "a value is not UTF-8"))
+        })
+        .collect()
+}
+
+fn file_unset(system: &NodeSystem, file: &Path, key: &str, value: &str) -> Result<u32, Failure> {
+    let path = file.display().to_string();
+    let ran = system.git(
+        LOCAL_SECONDS,
+        Path::new("/"),
+        &[
+            "config",
+            "--file",
+            &path,
+            "--unset-all",
+            "--fixed-value",
+            "--",
+            key,
+            value,
+        ],
+    )?;
+    match ran.code {
+        Some(0) => Ok(1),
+        Some(NOTHING_TO_UNSET) => Ok(0),
+        _ => Err(Failure::new(
+            CODE,
+            format!("git config: {}", ran.stderr.trim()),
+        )),
+    }
+}
+
+/// The NUL-separated fields of a successful config read, or none when Git found nothing.
+fn nul_fields(ran: crate::Ran, what: &str) -> Result<Vec<Vec<u8>>, Failure> {
+    match ran.code {
+        Some(0) | Some(1) => {
+            let mut fields = Vec::new();
+            let mut rest = ran.stdout.as_slice();
+            while let Some(end) = rest.iter().position(|byte| *byte == 0) {
+                fields.push(rest[..end].to_vec());
+                rest = &rest[end + 1..];
+            }
+            if !rest.is_empty() {
+                return Err(Failure::new(
+                    CODE,
+                    format!("{what} answered an unterminated value"),
+                ));
+            }
+            Ok(fields)
+        }
+        _ => Err(Failure::new(CODE, format!("{what}: {}", ran.stderr.trim()))),
+    }
 }
 
 /// One value for its key, refused (`git.input_invalid`) before anything runs. A `safe.directory` value is an absolute,
