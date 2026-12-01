@@ -190,10 +190,16 @@ final readonly class DevelopmentInstanceCreateProjection implements DirectOperat
                     ...($container === null ? [] : ['development_projection_pending' => false])]);
                 if ($container !== null) {
                     // A container default runs, and clones start at the seed snapshot the run took of its commit.
-                    $instance->runtime()->firstOrFail()->update(['power_state' => InstanceRuntimePowerState::Running, 'seed_commit' => ValidatedData::string($result['commit']), 'seed_taken_at' => now(),
-                        'seed_composable' => InstanceSeedFact::composable($result), 'seed_agent_digest' => null]);
-                    RefreshDefaultAgentInstructions::recordSeed($operation, $result);
-                    // The first seed holds no agent folder: the refresh places it and retakes the seed (development-containers.md#agent-instructions).
+                    // Record the promoted seed's agent digest and timestamp together so it is never discarded by an older-start check.
+                    $promoted = ($result['seed_promoted'] ?? null) === true;
+                    $instance->runtime()->firstOrFail()->update([
+                        'power_state' => InstanceRuntimePowerState::Running,
+                        'seed_commit' => ValidatedData::string($result['commit']),
+                        'seed_taken_at' => now(),
+                        'seed_composable' => InstanceSeedFact::composable($result),
+                        'seed_agent_digest' => $promoted && is_string($result['seed_agent_digest'] ?? null) ? $result['seed_agent_digest'] : null,
+                    ]);
+                    // If the first seed holds no agent folder, the refresh places it and retakes the seed (development-containers.md#agent-instructions).
                     RefreshDefaultAgentInstructions::dispatch($instance->project_id);
                 }
             } elseif (in_array($data['status'], ['failed', 'cancelled'], true)) {

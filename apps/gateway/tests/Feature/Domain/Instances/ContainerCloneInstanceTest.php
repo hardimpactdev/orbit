@@ -2068,6 +2068,8 @@ describe('the agent instructions of a clone', function (): void {
         $node = containerDefaultNode();
         agentSource($files);
         $default = seededDefault($node, ProjectType::NodePackage);
+        // When the current instructions break a limit, the default still holds its verified last-good seed.
+        $default->runtime()->whereNull('seed_agent_digest')->update(['seed_agent_digest' => 'last-good']);
 
         $create = containerCreate($default->project, $node, 'feature');
         $clone = ValidatedData::object(containerIntentOf($create)['clone']);
@@ -2087,6 +2089,8 @@ describe('the agent instructions of a clone', function (): void {
         $node = containerDefaultNode();
         $source = agentSource(['AGENTS.md' => "First.\n"]);
         $default = seededDefault($node, ProjectType::NodePackage);
+        // When the current instructions break a limit, the default still holds its verified last-good seed.
+        $default->runtime()->whereNull('seed_agent_digest')->update(['seed_agent_digest' => 'last-good']);
         Queue::fake();
         $source->files = ['AGENTS.md' => "Second.\n"];
         $before = Instance::query()->count();

@@ -256,9 +256,9 @@ fn remove(
         }
         let target = format!("{}{path}", input.name);
         if folder.ends_with(".wants") {
-            links.push(target)
+            links.push(target);
         } else {
-            rest.push(target)
+            rest.push(target);
         }
     }
     let count = u32::try_from(links.len() + rest.len()).unwrap_or(u32::MAX);
@@ -573,9 +573,9 @@ fn purge(files: &Files<'_, impl System>, input: &PrepareInput) -> Result<u32, Fa
             if goes {
                 let path = format!("{}{folder}/{item}", input.name);
                 if folder.ends_with(".wants") {
-                    links.push(path)
+                    links.push(path);
                 } else {
-                    remove.push(path)
+                    remove.push(path);
                 }
             }
         }
@@ -609,6 +609,7 @@ fn purge(files: &Files<'_, impl System>, input: &PrepareInput) -> Result<u32, Fa
     Ok(count)
 }
 
+#[expect(clippy::too_many_lines, reason = "pre-existing item dispatch match")]
 fn place(
     system: &impl System,
     files: &Files<'_, impl System>,
@@ -951,6 +952,9 @@ pub(crate) struct Files<'a, S: System> {
     pub(crate) name: &'a str,
 }
 
+/// `(kind, mode, uid)` returned by `Files::stat_entry`.
+type EntryStat = (String, Option<u32>, Option<u32>);
+
 impl<S: System> Files<'_, S> {
     fn url(&self, path: &str) -> String {
         format!(
@@ -988,11 +992,7 @@ impl<S: System> Files<'_, S> {
 
     /// What `path` is in the copy, its octal mode, and its uid, or None when it is missing.
     /// Fails closed on missing/invalid type, or on a directory with missing or malformed octal mode.
-    fn stat_entry(
-        &self,
-        path: &str,
-        refused: &'static str,
-    ) -> Result<Option<(String, Option<u32>, Option<u32>)>, Failure> {
+    fn stat_entry(&self, path: &str, refused: &'static str) -> Result<Option<EntryStat>, Failure> {
         let head = self
             .incus
             .curl(&[
@@ -1067,16 +1067,16 @@ impl<S: System> Files<'_, S> {
             .collect();
         while let Some(part) = pending.pop_front() {
             if part == ".." {
-                cur = cur
-                    .rsplit_once('/')
-                    .map(|(p, _)| {
+                cur = cur.rsplit_once('/').map_or_else(
+                    || "/".to_owned(),
+                    |(p, _)| {
                         if p.is_empty() {
                             "/".to_owned()
                         } else {
                             p.to_owned()
                         }
-                    })
-                    .unwrap_or_else(|| "/".to_owned());
+                    },
+                );
                 continue;
             }
             let nxt = if cur == "/" {
@@ -1129,10 +1129,11 @@ impl<S: System> Files<'_, S> {
         refused: &'static str,
     ) -> Result<Option<String>, Failure> {
         let mut hops = initial_hops;
-        let parent = link_path
-            .rsplit_once('/')
-            .map(|(folder, _)| if folder.is_empty() { "/" } else { folder })
-            .unwrap_or("/");
+        let parent =
+            link_path.rsplit_once('/').map_or(
+                "/",
+                |(folder, _)| if folder.is_empty() { "/" } else { folder },
+            );
         let Some(real_link_dir) = self.real_dir(parent, &mut hops, refused)? else {
             return Ok(None);
         };
@@ -1179,10 +1180,10 @@ impl<S: System> Files<'_, S> {
             let next_raw = if sym_target.starts_with('/') {
                 sym_target.to_owned()
             } else {
-                let c_parent = candidate
-                    .rsplit_once('/')
-                    .map(|(f, _)| if f.is_empty() { "/" } else { f })
-                    .unwrap_or("/");
+                let c_parent =
+                    candidate
+                        .rsplit_once('/')
+                        .map_or("/", |(f, _)| if f.is_empty() { "/" } else { f });
                 if c_parent == "/" {
                     format!("/{sym_target}")
                 } else {
@@ -1424,9 +1425,6 @@ fn resolved_from(base: &str, target: &str) -> String {
 
 /// A link target as the absolute path it names from the link's folder, without following any link: `.` and `..` are folded.
 fn resolved(path: &str, target: &str) -> String {
-    let base = path
-        .rsplit_once('/')
-        .map(|(folder, _)| folder)
-        .unwrap_or("");
+    let base = path.rsplit_once('/').map_or("", |(folder, _)| folder);
     resolved_from(base, target)
 }

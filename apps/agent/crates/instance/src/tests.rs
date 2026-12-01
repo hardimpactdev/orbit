@@ -2600,16 +2600,13 @@ fn ensure_link_resolves_parent_symlink_when_comparing_relative_targets() {
         project: "orbit-instances",
         name: "instance-1",
     };
-    assert_eq!(
-        files
-            .ensure_link(
-                "/etc/linkdir/a.0",
-                "/etc/ssl/certs/orbit.pem",
-                "instance.clone_trust_unavailable"
-            )
-            .expect("keep"),
-        false
-    );
+    assert!(!files
+        .ensure_link(
+            "/etc/linkdir/a.0",
+            "/etc/ssl/certs/orbit.pem",
+            "instance.clone_trust_unavailable"
+        )
+        .expect("keep"));
     assert!(!fake.calls().iter().any(|c| c.contains("file create")));
 }
 
@@ -2638,16 +2635,13 @@ fn ensure_link_preserves_relative_link_when_requested_target_uses_symlinked_dir(
         project: "orbit-instances",
         name: "instance-1",
     };
-    assert_eq!(
-        files
-            .ensure_link(
-                "/etc/certs/a.0",
-                "/etc/certs/root.pem",
-                "instance.clone_trust_unavailable"
-            )
-            .expect("keep"),
-        false
-    );
+    assert!(!files
+        .ensure_link(
+            "/etc/certs/a.0",
+            "/etc/certs/root.pem",
+            "instance.clone_trust_unavailable"
+        )
+        .expect("keep"));
     assert!(!fake.calls().iter().any(|c| c.contains("file create")));
 }
 
@@ -2676,16 +2670,13 @@ fn ensure_link_resolves_dotdot_after_target_directory_symlink() {
         project: "orbit-instances",
         name: "instance-1",
     };
-    assert_eq!(
-        files
-            .ensure_link(
-                "/etc/a.0",
-                "/etc/certs/../outside.pem",
-                "instance.clone_trust_unavailable"
-            )
-            .expect("keep"),
-        false
-    );
+    assert!(!files
+        .ensure_link(
+            "/etc/a.0",
+            "/etc/certs/../outside.pem",
+            "instance.clone_trust_unavailable"
+        )
+        .expect("keep"));
     assert!(!fake.calls().iter().any(|c| c.contains("file create")));
 }
 
@@ -2721,16 +2712,13 @@ fn ensure_link_rewrites_untraversable_intermediate_dir_and_trailing_slash_on_fil
             project: "orbit-instances",
             name: "instance-1",
         };
-        assert_eq!(
-            files
-                .ensure_link(
-                    "/etc/a.0",
-                    "/etc/orbit.pem",
-                    "instance.clone_trust_unavailable"
-                )
-                .expect("rewrite"),
-            true
-        );
+        assert!(files
+            .ensure_link(
+                "/etc/a.0",
+                "/etc/orbit.pem",
+                "instance.clone_trust_unavailable"
+            )
+            .expect("rewrite"));
         assert!(fake.calls().iter().any(|c| c.contains("file create")));
     }
 }
@@ -2754,16 +2742,13 @@ fn ensure_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target()
         project: "orbit-instances",
         name: "instance-1",
     };
-    assert_eq!(
-        files
-            .ensure_link(
-                "/etc/a.0",
-                "/etc/orbit.pem",
-                "instance.clone_trust_unavailable"
-            )
-            .expect("rewrite 0700"),
-        true
-    );
+    assert!(files
+        .ensure_link(
+            "/etc/a.0",
+            "/etc/orbit.pem",
+            "instance.clone_trust_unavailable"
+        )
+        .expect("rewrite 0700"));
     assert!(fake.calls().iter().any(|c| c.contains("file create")));
 
     // Symlink loop in held target returns Ok(true) (rewrite) instead of failing prepare.
@@ -2790,16 +2775,13 @@ fn ensure_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target()
         project: "orbit-instances",
         name: "instance-1",
     };
-    assert_eq!(
-        files
-            .ensure_link(
-                "/etc/a.0",
-                "/etc/orbit.pem",
-                "instance.clone_trust_unavailable"
-            )
-            .expect("rewrite loop"),
-        true
-    );
+    assert!(files
+        .ensure_link(
+            "/etc/a.0",
+            "/etc/orbit.pem",
+            "instance.clone_trust_unavailable"
+        )
+        .expect("rewrite loop"));
     assert!(fake.calls().iter().any(|c| c.contains("file create")));
 }
 
@@ -2861,16 +2843,13 @@ fn ensure_link_rejects_root_0700_dir_regardless_of_uid() {
         project: "orbit-instances",
         name: "instance-1",
     };
-    assert_eq!(
-        files
-            .ensure_link(
-                "/etc/a.0",
-                "/etc/orbit.pem",
-                "instance.clone_trust_unavailable"
-            )
-            .expect("rewrite root 0700"),
-        true
-    );
+    assert!(files
+        .ensure_link(
+            "/etc/a.0",
+            "/etc/orbit.pem",
+            "instance.clone_trust_unavailable"
+        )
+        .expect("rewrite root 0700"));
     assert!(fake.calls().iter().any(|c| c.contains("file create")));
 }
 
@@ -2925,15 +2904,12 @@ fn ensure_link_counts_final_target_symlink_in_shared_40_hop_budget() {
         project: "orbit-instances",
         name: "instance-1",
     };
-    assert_eq!(
-        files
-            .ensure_link(
-                "/etc/ssl/certs/a.0",
-                "/etc/ssl/certs/orbit.pem",
-                "instance.clone_trust_unavailable"
-            )
-            .expect("rewrite 41 hops"),
-        true
-    );
+    assert!(files
+        .ensure_link(
+            "/etc/ssl/certs/a.0",
+            "/etc/ssl/certs/orbit.pem",
+            "instance.clone_trust_unavailable"
+        )
+        .expect("rewrite 41 hops"));
     assert!(fake.calls().iter().any(|c| c.contains("file create")));
 }

@@ -8,6 +8,7 @@ use App\Domain\Extensions\ExtensionStore;
 use App\Domain\Instances\Deployment\ContainerDeployOutcome;
 use App\Domain\Instances\Deployment\InstanceDeployProjection;
 use App\Domain\Instances\DevelopmentInstanceCreateAdmission;
+use App\Domain\Instances\DevelopmentInstanceCreateProjection;
 use App\Domain\Instances\InstanceAgentInstructions;
 use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\InstanceRuntimePowerState;
@@ -355,4 +356,40 @@ it('clears seed_agent_digest on a failed container deployment after seed promoti
 
     expect($runtime->refresh()->seed_commit)->toBe($oldCommit)
         ->and($runtime->seed_agent_digest)->toBeNull();
+});
+
+it('records the promoted seed digest on a first container default create', function (): void {
+    SeededAgentDigest::$enabled = false;
+    try {
+        $default = instructedDefault();
+        $runtime = $default->runtime()->firstOrFail();
+        $runtime->forceFill(['seed_commit' => null, 'seed_taken_at' => null, 'seed_agent_digest' => null])->saveQuietly();
+        $default->forceFill(['status' => InstanceState::Reserved, 'first_setup_pending' => true])->saveQuietly();
+        $operation = Operation::query()->create([
+            'kind' => 'instance.create', 'target_type' => 'instance', 'target_id' => $default->id,
+            'node_id' => $default->node_id, 'status' => OperationStatus::Running,
+            'started_at' => now()->subMinute(),
+            'state' => ['swamp_run_id' => 'create-run'],
+            'input' => ['instance_id' => $default->id, 'members' => [], 'direct_provisioning' => ['resolve' => ['branch' => 'main'], 'container' => ['processes' => []]]],
+        ]);
+        Queue::fake();
+
+        app(DevelopmentInstanceCreateProjection::class)->apply($operation, [
+            'run_id' => 'create-run', 'status' => 'succeeded',
+            'started_at' => now()->subMinute()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+            'result' => [
+                'ready' => true,
+                'instance_id' => $default->id,
+                'commit' => str_repeat('e', 40),
+                'seed_promoted' => true,
+                'seed_agent_digest' => 'first-create-digest',
+            ],
+        ]);
+
+        expect($runtime->refresh()->seed_agent_digest)->toBe('first-create-digest')
+            ->and($runtime->seed_commit)->toBe(str_repeat('e', 40))
+            ->and($runtime->seed_taken_at)->not->toBeNull();
+    } finally {
+        SeededAgentDigest::$enabled = true;
+    }
 });
