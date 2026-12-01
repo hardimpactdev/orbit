@@ -1,0 +1,50 @@
+sequenceDiagram
+  %% status: draft
+  %% command: instance:unregister
+  %% kind: instance.unregister
+  %% Proposed Rust path. Existing raw inputs and stock bindings are pinned in unregister-review.md.
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as app-dev Node<br/>executor
+  CLI->>GW: Unregister the checkout<br/>POST · empty request body
+  %%> 1. The CLI confirms the removal. The MCP tool instance-unregister or a direct caller uses the same endpoint. Authenticate the active peer and authorize access to the owning Node.
+  GW->>EN: Forward removal intent<br/>authorized Instance ID
+  %%> 2. Replay the saved key. Refuse a runtime container, unsupported placement, protected release removal or a server database the Instance owns. Keep the host checkout.
+  Note over EN: Capture removal set<br/>Instance · Routes · Processes
+  %%> 3. Prepare the non-force unregister snapshot and dry-run intent, check replication slots as stock does. A retained failed removal must have the same kind and target. Use its saved intent on repair.
+  opt Native Schedule triggers
+  Note over EN: Remove owned triggers<br/>before recording removal
+  %%> 4. For this member list remove each native Schedule's trigger through its owning schedule store. This is pre-admission orchestration, not a workflow submission for unregister.
+  end
+  Note over EN: Record removal and owner<br/>mark removing · fence Processes
+  %%> 5. Under transaction recheck replay, task sync and open Process locks. Store the removal/member, inventory and queued Operation; preserve Node work admission and Route write coordination. Rust owns retries and terminal processing.
+  GW-->>CLI: 202 Accepted<br/>instance.unregister
+  %%> 6. The result references the durable removal. Busy Route Nodes can delay its start. The Instance remains removing until terminal projection.
+  GW->>EN: Deliver durable start<br/>stored removal owner
+  %%> 7. Dispatch only when admitted to run. Rust persists the graph and sends signed NATS ORDERS. Route each RECEIPTS line back to the same Operation, step, Node and order before acknowledging it.
+  opt A Route still needs withdrawal
+  EN->>N: Withdraw published sites<br/>forward Route plan
+  %%> 8. Use the matching reviewed withdrawal under the serving-Node holds. Guard the Caddy change, validate/reload, observe absence and clear the owned private DNS answers where required.
+  Note over EN: Record withdrawal<br/>release held Route Nodes
+  %%> 9. A ready withdrawal permits release and Process work independently. Bound the release to this run. Preserve its outcome and let terminal cleanup settle remaining holds. A failed withdrawal blocks cleanup.
+  end
+  opt Captured Process members
+  EN->>N: Stop and remove each unit<br/>per-member destroy graph
+  %%> 10. Disable/stop the captured systemd unit or remove the container, remove owned unit/environment files, reload then observe exact unit state. Distinct members can progress together. Pin gaps apply to host reload, not-found and scoped reset.
+  end
+  EN->>N: Remove hibernation files<br/>file.ensure · absent × 3
+  %%> 11. For each member converge awake flag, cold flag and access log separately. Inputs are disjoint. They wait for withdrawal and successful Process removal.
+  EN->>N: Verify all paths absent<br/>file.read per path
+  %%> 12. After removals and release have settled, read each captured unit and hibernation path. These final observations are independent. Require absence from every bound target.
+  N-->>EN: Return path observations<br/>correlated terminal receipts
+  %%> 13. Rust admits success only after all required removal and observation receipts. Persist withdrawal and member progress for diagnosis and retry.
+  Note over EN: Forget the Instance<br/>terminal removal transaction
+  %%> 14. Delete its managed records once, leave checkout, Git metadata, .env and local database bytes in place. A failed run keeps the Instance removing and its failed removal step/code. Retry unregister against the same saved intent.
+  CLI->>GW: Read removal result<br/>operation:show
+  %%> 15. Poll the original Operation. Confirm the Instance is gone only after success.
