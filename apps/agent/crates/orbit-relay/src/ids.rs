@@ -101,6 +101,11 @@ id_type!(
     OperationId
 );
 
+id_type!(
+    /// A Conn environment.
+    EnvironmentId
+);
+
 /// 128 random bits that make each signed order unique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -115,7 +120,7 @@ impl FromStr for Nonce {
             return Err(ParseIdError::BadNonce);
         }
         let mut out = [0_u8; 16];
-        for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
             *slot = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
         }
         Ok(Self(out))

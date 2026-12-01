@@ -159,7 +159,7 @@ fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
     let mut raw: libc::c_int = -1;
     let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
         .expect("an int fits socklen_t");
-    let pointer: *mut libc::c_int = &mut raw;
+    let pointer: *mut libc::c_int = &raw mut raw;
     // SAFETY: the socket is a live descriptor borrowed from `stream`; `pointer` and `len` describe one
     // writable `c_int` that outlives the call, which is the buffer SO_PEERPIDFD fills. rustix has no
     // wrapper for this option.
@@ -169,7 +169,7 @@ fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
             libc::SOL_SOCKET,
             libc::SO_PEERPIDFD,
             pointer.cast(),
-            &mut len,
+            &raw mut len,
         )
     };
     if status != 0 {
