@@ -212,7 +212,21 @@ async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, reque
         return Ok(error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", Value::Object(errors)));
     }
 
-    let text = |key: &str| match input(&params, key) {
+    select_activities(&params, request_id).await
+}
+
+/// PHP has already validated and encoded the filters on the private Activity socket.
+pub async fn from_gateway(
+    laravel::axum::extract::Query(params): laravel::axum::extract::Query<Map<String, Value>>,
+    headers: HeaderMap,
+) -> Response {
+    let request_id = request_id(&headers);
+    let result = select_activities(&params, &request_id).await;
+    crate::activity_http::gateway_response("activity:list", &request_id, result)
+}
+
+async fn select_activities(params: &Map<String, Value>, request_id: &str) -> laravel::Result<Answer> {
+    let text = |key: &str| match input(params, key) {
         Some(Input::Text(t)) => Some(t),
         _ => None,
     };

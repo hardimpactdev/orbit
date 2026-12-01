@@ -39,6 +39,14 @@ If PHP cannot reach the configured backend, the request fails with HTTP 503 and 
 
 The switch selects a request handler. The separate `ORBIT_ENGINE_KINDS` setting and Node capabilities determine which Operations can use the [Gateway engine](/reference/gateway-engine). A firewall mutation that needs execution and cannot use the engine runs a Swamp workflow in PHP. In the Rust spike that branch rolls back admission and returns HTTP 503 with `spike.swamp_fallback_unavailable`. Production rollout needs a disposition for those targets and a [worker handover rehearsal](/contributor-guide#port-a-gateway-family-to-rust).
 
+## Activity routing in the development spike
+
+Set `ORBIT_RUST_ACTIVITY_SOCKET` in the disposable PHP Gateway to the private Unix socket that the Rust listener opens with `SPIKE_ACTIVITY_SOCKET`. Rebuild the Laravel configuration cache and reload the web workers. Both `activity:list` and `activity:show` then use Rust over the ordinary Gateway address, including calls from the CLI and both MCP dispatchers.
+
+PHP authenticates the peer, binds the Activity, checks Gateway access and validates the list filters. Rust reads the shared SQLite database and redacts the returned properties. PHP samples successful reads and records each failure. Only the trusted Gateway account may connect to the socket.
+
+An unreachable socket returns HTTP 503 with `activity.gateway_unavailable`. Clear the PHP setting, rebuild the cache and reload the web workers to serve both reads in PHP. Neither read starts an Operation.
+
 ## Required Swamp SSH identity
 
 Every deployment must set `ORBIT_SWAMP_SSH_PUBLIC_KEY` to the OpenSSH public key of the swamp role worker identity (`ssh-keygen -y -f /etc/orbit/node-proxy/id_ed25519` on the swamp Node). Without a valid key, SSH-backed operations refuse with HTTP 503 (`swamp.ssh_identity_unavailable`). Update this key whenever rotating that identity.

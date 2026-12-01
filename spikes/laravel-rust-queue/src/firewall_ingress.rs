@@ -26,7 +26,7 @@ pub fn serve(app: io::Result<Application>, path: &Path) -> ExitCode {
                     .ok_or_else(|| io::Error::other("missing socket directory"))?;
                 if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
                     return Err(io::Error::other(
-                        "firewall socket needs a private directory",
+                        "family socket needs a private directory",
                     ));
                 }
                 app.boot().await.map_err(io::Error::other)?;
@@ -39,7 +39,7 @@ pub fn serve(app: io::Result<Application>, path: &Path) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("firewall ingress: {error}");
+            eprintln!("family ingress: {error}");
             ExitCode::FAILURE
         }
     }

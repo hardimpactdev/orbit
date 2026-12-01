@@ -413,6 +413,8 @@ fn main() -> ExitCode {
     let block_for: Option<i64> = std::env::var("SPIKE_BLOCK_FOR").ok().and_then(|v| v.parse().ok()).filter(|s| *s > 0);
     let http_host = var("SPIKE_HTTP_HOST", "127.0.0.1");
     let http_port: u16 = var("SPIKE_HTTP_PORT", "18400").parse().unwrap_or(18400);
+    let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
+    let private_activity = activity_socket.is_some() && std::env::args().nth(1).as_deref() == Some("serve");
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -441,7 +443,14 @@ fn main() -> ExitCode {
             config.server.host = http_host;
             config.server.port = http_port;
         })
-        .with_routing(|routing, _| {
+        .with_routing(move |routing, _| {
+            if private_activity {
+                routing.api(|route| {
+                    route.get("/v1/activities", activity_list::from_gateway);
+                    route.get("/v1/activities/{activity}", activity_http::from_gateway);
+                });
+                return;
+            }
             routing.api(|route| {
                 route.get("/v1/activities", activity_list::list);
                 route.get("/v1/activities/{activity}", activity_http::show);
@@ -465,7 +474,7 @@ fn main() -> ExitCode {
             commands.add::<EngineReconcile>();
         });
     if std::env::args().nth(1).as_deref() == Some("serve")
-        && let Some(path) = std::env::var_os("SPIKE_FIREWALL_SOCKET")
+        && let Some(path) = activity_socket.or_else(|| std::env::var_os("SPIKE_FIREWALL_SOCKET"))
     {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path));
     }

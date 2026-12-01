@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Middleware;
 
+use App\Http\Requests\Activities\ListActivitiesRequest;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Http\Responses\ApiErrorResponse;
 use App\Infrastructure\Processes\CommandDeadline;
@@ -37,7 +38,17 @@ final readonly class RouteRustFamily
         foreach ($route->parameterNames() as $name) {
             $path = str_replace('{'.$name.'}', rawurlencode((string) $route->originalParameter($name)), $path);
         }
-        $query = $request->server->getString('QUERY_STRING');
+        if ($family === 'activity') {
+            // Validate the same Laravel input as the controller, including a JSON body on GET.
+            $query = $route->named('activity:list')
+                ? http_build_query(app(ListActivitiesRequest::class)->validated(), '', '&', PHP_QUERY_RFC3986)
+                : '';
+            $body = '';
+        } else {
+            $query = $request->server->getString('QUERY_STRING');
+            // Firewall writes consume parsed FormRequest input. Retry identity uses the public request below.
+            $body = $request->isMethodSafe() ? $request->getContent() : json_encode((object) $request->all(), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+        }
         $url = 'http://127.0.0.1/'.$path.($query === '' ? '' : '?'.$query);
         $headers = [
             'X-Orbit-Ingress-Peer' => $request->server->getString('REMOTE_ADDR'),
@@ -52,9 +63,6 @@ final readonly class RouteRustFamily
             }
         }
 
-        // Enrolled firewall writes consume FormRequest input. The original bytes above identify retries.
-        // A family with binary bodies, uploads or an exact JSON contract needs its own transport proof.
-        $body = $request->isMethodSafe() ? $request->getContent() : json_encode((object) $request->all(), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
         try {
             $upstream = Http::withoutRedirecting()->connectTimeout(1)->timeout($this->deadline->cap(15))
                 ->withOptions(['proxy' => '', 'curl' => [CURLOPT_UNIX_SOCKET_PATH => $socket]])
