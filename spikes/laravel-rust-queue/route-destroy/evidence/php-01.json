@@ -146,7 +146,13 @@
           "status": "succeeded",
           "startedAt": "2026-12-01T20:06:49.878Z",
           "completedAt": "2026-12-01T20:06:49.881Z",
-          "artifacts": []
+          "artifacts": [],
+          "assertResult": {
+            "passed": true,
+            "expr": "steps.release.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "fixture-released did not match the reserved withdrawal case.",
+            "severity": "high"
+          }
         }
       ]
     }
