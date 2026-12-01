@@ -1,0 +1,264 @@
+//! `resolved.link.ensure`: the DNS servers, routing domains and default-route flag of one link. The Gateway sends the
+//! link and every value. The commands are fixed: `resolvectl dns`, `resolvectl domain` and `resolvectl default-route`.
+
+use std::net::IpAddr;
+
+use serde::Deserialize;
+
+use crate::{invalid, parse, Failure, System};
+
+/// Each `resolvectl` call's time limit, in seconds.
+const SECONDS: u32 = 10;
+
+/// The most DNS servers one link order names.
+const MAX_SERVERS: usize = 8;
+
+/// The most routing domains one link order names.
+const MAX_DOMAINS: usize = 512;
+
+/// The longest interface name Linux holds (`IFNAMSIZ` without the trailing NUL).
+const MAX_LINK: usize = 15;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    link: String,
+    servers: Vec<String>,
+    domains: Vec<String>,
+    default_route: bool,
+}
+
+struct State {
+    servers: Vec<IpAddr>,
+    domains: Vec<String>,
+    default_route: bool,
+}
+
+/// Converges the DNS servers, routing domains and default-route flag of one link.
+///
+/// The order is `{"link", "servers", "domains", "default_route"}`. It reads the link with `resolvectl dns`,
+/// `resolvectl domain` and `resolvectl default-route`, changes only a setting that differs, reads the three back, and
+/// answers how many changed. A repeat answers `0`. Each command takes the link as its own argument. A failed command
+/// runs no further command. An empty server or domain list is cleared with one empty argument, fixed in this code.
+///
+/// # Errors
+///
+/// `host.input_invalid` for an input outside its shape, before any command. `resolved.ensure_failed` when a command
+/// fails, the link is absent or named twice, or a value cannot be read. `resolved.not_converged` when the read-back
+/// differs.
+pub fn link_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    if !input.is_object() {
+        return Err(invalid("input"));
+    }
+    let input: Input = parse(input)?;
+    if !link_name(&input.link) {
+        return Err(invalid("link"));
+    }
+    let wanted = address_list(&input.servers).map_err(invalid)?;
+    domain_list(&input.domains).map_err(invalid)?;
+    let link = input.link.as_str();
+    let held = read(system, link)?;
+    let mut changes = 0;
+    if held.servers != wanted {
+        apply(system, "dns", link, &input.servers)?;
+        changes += 1;
+    }
+    if held.domains != input.domains {
+        apply(system, "domain", link, &input.domains)?;
+        changes += 1;
+    }
+    let default_route = if changes > 0 {
+        flag(&field(system, "default-route", link)?)?
+    } else {
+        held.default_route
+    };
+    if default_route != input.default_route {
+        let flag = if input.default_route { "yes" } else { "no" };
+        apply(system, "default-route", link, &[flag.to_owned()])?;
+        changes += 1;
+    }
+    let back = read(system, link)?;
+    if back.servers != wanted
+        || back.domains != input.domains
+        || back.default_route != input.default_route
+    {
+        return Err(failure(
+            "resolved.not_converged",
+            link,
+            "the link read back differs",
+        ));
+    }
+    Ok(changes)
+}
+
+fn read(system: &impl System, link: &str) -> Result<State, Failure> {
+    let servers = addresses(&field(system, "dns", link)?)?;
+    let domains = field(system, "domain", link)?;
+    let default_route = flag(&field(system, "default-route", link)?)?;
+    Ok(State {
+        servers,
+        domains,
+        default_route,
+    })
+}
+
+fn field(system: &impl System, verb: &str, link: &str) -> Result<Vec<String>, Failure> {
+    let stdout = system
+        .run(SECONDS, &crate::strings(&["resolvectl", verb, link]))
+        .map_err(|_| command_failed(link, verb))?;
+    values(&stdout, link).map_err(|detail| failure("resolved.ensure_failed", link, detail))
+}
+
+fn apply(system: &impl System, verb: &str, link: &str, values: &[String]) -> Result<(), Failure> {
+    let mut argv = crate::strings(&["resolvectl", verb, link]);
+    if values.is_empty() {
+        argv.push(String::new());
+    } else {
+        argv.extend(values.iter().cloned());
+    }
+    system
+        .change(SECONDS, &argv)
+        .map(|_| ())
+        .map_err(|_| command_failed(link, verb))
+}
+
+/// One `Link <index> (<name>): <values>` entry and any indented continuation lines that follow it.
+/// Every other entry, `Global:` included, is ignored. The named link twice is an error.
+fn values(stdout: &str, link: &str) -> Result<Vec<String>, &'static str> {
+    let mut found: Option<Vec<String>> = None;
+    let mut collecting = false;
+    for line in stdout.lines() {
+        if collecting {
+            if line.starts_with([' ', '\t']) {
+                if let Some(items) = found.as_mut() {
+                    items.extend(line.split_whitespace().map(str::to_owned));
+                }
+                continue;
+            }
+            collecting = false;
+        }
+        let Some((name, items)) = link_line(line) else {
+            continue;
+        };
+        if name != link {
+            continue;
+        }
+        if found.is_some() {
+            return Err("the link is named twice");
+        }
+        found = Some(items);
+        collecting = true;
+    }
+    found.ok_or("the link is absent")
+}
+
+fn link_line(line: &str) -> Option<(&str, Vec<String>)> {
+    let rest = line.strip_prefix("Link ")?;
+    let (index, rest) = rest.split_once(' ')?;
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let rest = rest.strip_prefix('(')?;
+    let (name, rest) = rest.split_once("):")?;
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, rest.split_whitespace().map(str::to_owned).collect()))
+}
+
+fn addresses(values: &[String]) -> Result<Vec<IpAddr>, Failure> {
+    let mut servers = Vec::with_capacity(values.len());
+    for value in values {
+        let server = value
+            .parse::<IpAddr>()
+            .map_err(|_| Failure::new("resolved.ensure_failed", "a server is not an address"))?;
+        servers.push(server);
+    }
+    Ok(servers)
+}
+
+fn flag(values: &[String]) -> Result<bool, Failure> {
+    match values {
+        [value] if value == "yes" => Ok(true),
+        [value] if value == "no" => Ok(false),
+        _ => Err(Failure::new(
+            "resolved.ensure_failed",
+            "the default route is not yes or no",
+        )),
+    }
+}
+
+fn link_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && value.len() <= MAX_LINK
+        && bytes
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+        && value.bytes().any(|byte| !byte.is_ascii_digit())
+}
+
+fn address_list(values: &[String]) -> Result<Vec<IpAddr>, &'static str> {
+    if values.len() > MAX_SERVERS {
+        return Err("too many servers");
+    }
+    let mut servers = Vec::with_capacity(values.len());
+    for value in values {
+        let server = value
+            .parse::<IpAddr>()
+            .map_err(|_| "a server is not an address")?;
+        if servers.contains(&server) {
+            return Err("a server is repeated");
+        }
+        servers.push(server);
+    }
+    Ok(servers)
+}
+
+fn domain_list(values: &[String]) -> Result<(), &'static str> {
+    if values.len() > MAX_DOMAINS {
+        return Err("too many domains");
+    }
+    for (index, value) in values.iter().enumerate() {
+        if !routing_domain(value) {
+            return Err("a domain is not a routing domain");
+        }
+        if values[..index].iter().any(|earlier| earlier == value) {
+            return Err("a domain is repeated");
+        }
+    }
+    Ok(())
+}
+
+/// A routing domain: `~.` or `~` plus one lower-case DNS name.
+fn routing_domain(value: &str) -> bool {
+    let Some(name) = value.strip_prefix('~') else {
+        return false;
+    };
+    if name == "." {
+        return true;
+    }
+    (1..=253).contains(&name.len())
+        && !name.ends_with('.')
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+}
+
+fn command_failed(link: &str, verb: &str) -> Failure {
+    Failure::new(
+        "resolved.ensure_failed",
+        format!("{link}: resolvectl {verb} failed"),
+    )
+}
+
+fn failure(code: &'static str, link: &str, detail: &str) -> Failure {
+    Failure::new(code, format!("{link}: {detail}"))
+}

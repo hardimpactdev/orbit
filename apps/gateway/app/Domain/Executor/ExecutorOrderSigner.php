@@ -70,6 +70,7 @@ final readonly class ExecutorOrderSigner
         'package.ensure',
         'posix.acl.ensure',
         'proof.noop',
+        'resolved.link.ensure',
         'sleep',
         'systemd.unit.ensure',
         'systemd.unit.read',
