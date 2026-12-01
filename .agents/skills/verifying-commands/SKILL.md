@@ -9,6 +9,8 @@ This is the entry point for fleet-proof work. Design and run the proofs before o
 
 Run `orbit proof FAMILY:COMMAND --group=ID --json` for the task group whose copy you are proving. It tests the current checkout, committed or not. Follow [`orbit proof`](../../../docs/cli/proof/proof.mdx) for prerequisites, refusals, resets and evidence: it resets the nested fleet before each batch and leaves the last batch's state for inspection, not a clean fleet. Build no second runner.
 
+For a family served by Rust behind the public Gateway, use the [family routing proof](../route-gateway-family/SKILL.md) to cover the HTTP and MCP entry points on the same address.
+
 ## The nested fleet of a task copy
 
 `nested-gateway` mounts this checkout, `/srv/workspace`, at `/home/orbit/orbit`. Its PHP-FPM, Horizon and scheduler run `/home/orbit/orbit/apps/gateway` as `orbit`. Its `swamp serve` serves `/home/orbit/orbit/swamp` with `--hot-reload`. Run a command there as `sudo incus exec nested-gateway -- runuser -u orbit -- sh -c 'cd /home/orbit/orbit/apps/gateway && …'`.

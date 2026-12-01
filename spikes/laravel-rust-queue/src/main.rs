@@ -21,6 +21,7 @@ mod firewall;
 mod firewall_deny;
 mod firewall_desired;
 mod firewall_list;
+mod firewall_ingress;
 mod firewall_remove;
 mod mcp;
 mod operation_show;
@@ -412,7 +413,7 @@ fn main() -> ExitCode {
     let block_for: Option<i64> = std::env::var("SPIKE_BLOCK_FOR").ok().and_then(|v| v.parse().ok()).filter(|s| *s > 0);
     let http_host = var("SPIKE_HTTP_HOST", "127.0.0.1");
     let http_port: u16 = var("SPIKE_HTTP_PORT", "18400").parse().unwrap_or(18400);
-    Application::configure()
+    let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
         // environment and configure only what this binary names above.
@@ -462,6 +463,11 @@ fn main() -> ExitCode {
             commands.add::<BusTap>();
             commands.add::<BusPublish>();
             commands.add::<EngineReconcile>();
-        })
-        .run()
+        });
+    if std::env::args().nth(1).as_deref() == Some("serve") {
+        if let Some(path) = std::env::var_os("SPIKE_FIREWALL_SOCKET") {
+            return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path));
+        }
+    }
+    app.run()
 }

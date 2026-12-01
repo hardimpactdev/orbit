@@ -1,0 +1,153 @@
+id: 55ea4c3b-0323-4ad9-b675-c84cebcaf11c
+name: fw-family-ingress
+version: 1
+description: Route the firewall family at one TLS Gateway through its existing API and MCP catalogue.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^fw-routing-[a-z0-9-]{1,20}$'}
+  required: [fixture]
+jobs:
+- name: setup
+  steps:
+  - name: up
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "fw-route-up-" + inputs.fixture }}'
+      inputs:
+        env: &env
+          N: '${{ inputs.fixture }}'
+          FX: /home/orbit/fw-proof/bundles/int-78bce7ff1212/fixture/fx
+          A: /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+          B: /home/orbit/fw-proof/routing-test
+        run: |-
+          set -eu
+          "$FX" up "$N"
+          "$FX" proc "$N" stop-serve
+          D=$("$FX" path "$N")
+          "$FX" in "$N" -- "$B/start" "$D" "$B"
+          sha256sum "$B/rust-gateway" "$A/orbit-agent" "$B/php/apps/gateway/resources/mcp/tools.json"
+- name: routing
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: http
+    task:
+      <<: *cmd
+      behaviorName: '${{ "fw-route-http-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$FX" path "$N")
+          "$FX" in "$N" -- python3 "$B/probe.py" "$D" "$A/cli/apps/cli/orbit" http
+  - name: http-verdict
+    dependsOn: [{step: http, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["http"].outputs.stdout.contains('"surface": "http", "passed": 4')
+      message: http routing assertions failed
+      severity: high
+  - name: mcp
+    dependsOn: [{step: http-verdict, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "fw-route-mcp-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$FX" path "$N")
+          "$FX" in "$N" -- python3 "$B/probe.py" "$D" "$A/cli/apps/cli/orbit" mcp
+  - name: mcp-verdict
+    dependsOn: [{step: mcp, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["mcp"].outputs.stdout.contains('"surface": "mcp", "passed": 4')
+      message: mcp routing assertions failed
+      severity: high
+  - name: search
+    dependsOn: [{step: mcp-verdict, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "fw-route-search-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$FX" path "$N")
+          "$FX" in "$N" -- python3 "$B/probe.py" "$D" "$A/cli/apps/cli/orbit" search
+  - name: search-verdict
+    dependsOn: [{step: search, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["search"].outputs.stdout.contains('"surface": "search", "passed": 4')
+      message: search routing assertions failed
+      severity: high
+  - name: cli
+    dependsOn: [{step: search-verdict, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "fw-route-cli-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$FX" path "$N")
+          "$FX" in "$N" -- python3 "$B/probe.py" "$D" "$A/cli/apps/cli/orbit" cli
+  - name: cli-verdict
+    dependsOn: [{step: cli, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["cli"].outputs.stdout.contains('"surface": "cli", "passed": 4')
+      message: cli routing assertions failed
+      severity: high
+  - name: controls
+    dependsOn: [{step: cli-verdict, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "fw-route-controls-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          D=$("$FX" path "$N")
+          "$FX" in "$N" -- python3 "$B/probe.py" "$D" "$A/cli/apps/cli/orbit" controls
+  - name: controls-verdict
+    dependsOn: [{step: controls, condition: *ok}]
+    task:
+      type: assert
+      expr: >-
+        steps["controls"].outputs.stdout.contains('"surface": "controls", "passed": 7')
+      message: controls routing assertions failed
+      severity: high
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: routing, condition: *finished}
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "fw-route-down-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |-
+          set -eu
+          result=$("$FX" down "$N")
+          test "$result" = "down $N left=0"
+          D=$("$FX" path "$N")
+          test "$D" = "/tmp/fw-proof/$N"
+          sudo -n rm -rf --one-file-system -- "$D"
+          test ! -e "$D"
+          echo "$result"
+  - name: cleaned
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"'
+      message: fixture processes or files remain
+      severity: high

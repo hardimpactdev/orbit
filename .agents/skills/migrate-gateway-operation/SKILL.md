@@ -5,6 +5,8 @@ description: Migrates one Gateway operation kind from PHP to the Rust Gateway wi
 
 # Migrate a Gateway operation
 
+For an implemented family, use [route a Gateway family](../route-gateway-family/SKILL.md) to prove the public address selects Rust. Keep operation parity, family routing and executor primitive evidence distinct.
+
 Start from the kind's real chart, its PHP entry and its executor primitive. Critique the common path with [flow-tighten](../flow-tighten/SKILL.md). Remove or merge only work whose access, durability, idempotency, verification and failure outcomes survive. Before coding, render the proposed chart (`bin/docs-flows`) for review, marking implemented and proposed, and run `bin/check-flows`.
 
 Build:
