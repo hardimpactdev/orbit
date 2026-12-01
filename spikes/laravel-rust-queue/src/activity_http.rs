@@ -18,7 +18,7 @@ use laravel::axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 
-fn request_id(headers: &HeaderMap) -> String {
+pub fn request_id(headers: &HeaderMap) -> String {
     let sent = headers.get("x-orbit-request-id").and_then(|v| v.to_str().ok()).unwrap_or_default();
     let valid = uuid::Uuid::parse_str(sent).ok().filter(|u| {
         let b = u.as_bytes();
@@ -27,7 +27,7 @@ fn request_id(headers: &HeaderMap) -> String {
     valid.map_or_else(|| uuid::Uuid::new_v4().to_string(), |_| sent.to_owned())
 }
 
-fn respond(status: StatusCode, request_id: &str, body: Value) -> Response {
+pub fn respond(status: StatusCode, request_id: &str, body: Value) -> Response {
     let mut response = (status, laravel::axum::Json(body)).into_response();
     if let Ok(value) = HeaderValue::from_str(request_id) {
         response.headers_mut().insert("x-orbit-request-id", value);
@@ -35,11 +35,11 @@ fn respond(status: StatusCode, request_id: &str, body: Value) -> Response {
     response
 }
 
-/// A response and the error code PHP's RecordCommandActivity takes from `orbit.error_code` (or `http.<status>`).
-type Answer = (Response, Option<&'static str>);
+/// A status, the API's JSON body, and the error code PHP's RecordCommandActivity takes from `orbit.error_code`.
+pub type Answer = (StatusCode, Value, Option<&'static str>);
 
-fn error(status: StatusCode, request_id: &str, code: &'static str, message: &str, details: Value) -> Answer {
-    (respond(status, request_id, json!({"error": {"code": code, "message": message, "details": details}})), Some(code))
+fn error(status: StatusCode, code: &'static str, message: &str, details: Value) -> Answer {
+    (status, json!({"error": {"code": code, "message": message, "details": details}}), Some(code))
 }
 
 #[derive(laravel::db::FromRow)]
@@ -75,8 +75,7 @@ fn gateway_db() -> laravel::Result<laravel::db::AnyConnection> {
     laravel::db::connection("gateway")
 }
 
-/// The handler, wrapped in the read audit (crate::read_audit) as PHP's RecordCommandActivity wraps the route. Database
-/// errors become a 500 with PHP's envelope and the audit code `gateway.unhandled`.
+/// The HTTP route: the audited operation, answered with its request id header.
 pub async fn show(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(activity): Path<String>,
@@ -84,17 +83,25 @@ pub async fn show(
     headers: HeaderMap,
 ) -> Response {
     let request_id = request_id(&headers);
-    let audit = crate::read_audit::Read::start("activity:show", &request_id, peer, format!("api/v1/activities/{activity}"), query.as_deref());
-    let (response, code) = match show_inner(peer, activity, &request_id).await {
+    let (status, body) = audited(peer, activity, &request_id, query.as_deref()).await;
+    respond(status, &request_id, body)
+}
+
+/// The operation wrapped in the read audit (crate::read_audit), as PHP's RecordCommandActivity wraps the route. Both
+/// the HTTP route and the MCP tool (crate::mcp) run it. Database errors become a 500 with PHP's envelope and the
+/// audit code `gateway.unhandled`.
+pub async fn audited(peer: SocketAddr, activity: String, request_id: &str, query: Option<&str>) -> (StatusCode, Value) {
+    let audit = crate::read_audit::Read::start("activity:show", request_id, peer, format!("api/v1/activities/{activity}"), query);
+    let (status, body, code) = match show_inner(peer, activity, request_id).await {
         Ok(answer) => answer,
         Err(e) => {
             tracing::error!(error = %e, "activity:show failed");
-            let (response, _) = error(StatusCode::INTERNAL_SERVER_ERROR, &request_id, "http.500", "Server error.", json!({}));
-            (response, Some("gateway.unhandled"))
+            let (status, body, _) = error(StatusCode::INTERNAL_SERVER_ERROR, "http.500", "Server error.", json!({}));
+            (status, body, Some("gateway.unhandled"))
         }
     };
-    audit.finish(response.status().as_u16(), code).await;
-    response
+    audit.finish(status.as_u16(), code).await;
+    (status, body)
 }
 
 async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> laravel::Result<Answer> {
@@ -105,7 +112,7 @@ async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> lar
         .select_one_as::<NodeRow>()
         .await?;
     let Some(consumer) = consumer else {
-        return Ok(error(StatusCode::FORBIDDEN, request_id, "peer.identity_unknown", "Active WireGuard peer identity required.", json!({})));
+        return Ok(error(StatusCode::FORBIDDEN, "peer.identity_unknown", "Active WireGuard peer identity required.", json!({})));
     };
 
     // Implicit binding: Activity::where('id', $value)->first(), so a non-numeric value simply finds nothing.
@@ -118,7 +125,7 @@ async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> lar
         .select_one_as::<ActivityRow>()
         .await?;
     let Some(row) = found else {
-        return Ok(error(StatusCode::NOT_FOUND, request_id, "http.404", "Resource not found.", json!({})));
+        return Ok(error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({})));
     };
 
     let gateways = gateway_db()?
@@ -130,16 +137,16 @@ async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> lar
         .await?;
     let consumer_ref = json!({"id": consumer.id, "name": consumer.name});
     if gateways.len() != 1 {
-        return Ok(error(StatusCode::FORBIDDEN, request_id, "node_access.required", "Node access is required.",
+        return Ok(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
             json!({"consumer_node": consumer_ref, "serving_node": null})));
     }
     let gateway = &gateways[0];
     if !allows(consumer.id, gateway.id).await? {
-        return Ok(error(StatusCode::FORBIDDEN, request_id, "node_access.required", "Node access is required.",
+        return Ok(error(StatusCode::FORBIDDEN, "node_access.required", "Node access is required.",
             json!({"consumer_node": consumer_ref, "serving_node": {"id": gateway.id, "name": gateway.name}})));
     }
 
-    Ok((respond(StatusCode::OK, request_id, json!({"data": activity_data(&row), "meta": {"request_id": request_id}})), None))
+    Ok((StatusCode::OK, json!({"data": activity_data(&row), "meta": {"request_id": request_id}}), None))
 }
 
 /// NodeAccessAuthorizer::allows() for the Gateway scope. Ids come typed (i64) from the rows above, so a value of

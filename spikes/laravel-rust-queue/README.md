@@ -162,6 +162,39 @@ Values are median / p95. With the audit on, Rust's failed reads cost about 0.07�
 
 Not reproduced: `ActivityBroadcastObserver`'s record notice for a created row, `ActivityShutdownFinalizer` (moot for reads, which write only at the end), nested `a[b]=` query input (left out of `input`), and other commands' input, target and result rules. The sample key here is a plain string, not PHP's `sha1`.
 
+## MCP coexistence: the `activity-show` tool (`bin/mcp-probe.sh`)
+
+Scope: one tool on `POST /mcp` (`src/mcp.rs`), reusing the audited operation (`activity_http::audited`).
+
+**PHP reference, recorded** (`bin/mcp-reference.sh`, `http/mcp_probe.py`), not read from the library:
+- **Transport:** stateless JSON over HTTP. No `Mcp-Session-Id`, no SSE, and calls work without one. A notification gets HTTP 202 with no body. The outer `X-Orbit-Request-Id` is echoed.
+- **Peer check:** runs before JSON-RPC and answers a bare HTTP 403 envelope with `details: []`. `/mcp` is outside the API group, so `NormalizeErrorDetails` does not run there.
+- **Version negotiation:** `initialize` echoes `2025-11-25`, `2025-06-18` or `2025-03-26`, and answers `2025-11-25` otherwise, including for `2026-07-28`.
+- **`tools/call activity-show`:** runs an **inner** `GET /api/v1/activities/{rawurlencode(activity)}` with the caller's address and a **fresh** request id. It passes the full API stack, including peer, binding, access and the read audit. A status ≥ 400 becomes `isError: true` with text `{"status", ...envelope}`; otherwise the text is the API JSON. Both are compact, with unescaped slashes, and both arrive as HTTP 200.
+- **Errors:** unknown tool `-32602` (HTTP 400), unknown method `-32601` (HTTP 404), malformed JSON `-32700` (HTTP 400).
+- **Correlation:** the tool result's `meta.request_id` is the inner request's id and equals its audit row. The outer `/mcp` request is not audited and its id is not linked to the inner one.
+
+**Compared (3 runs, 0 unexpected differences):**
+- **Match:** every transport step listed above, including the four negotiation cases; the `activity-show` catalogue entry, byte-identical, rendered by Rust from the PHP manifest `resources/mcp/tools.json`; tool calls returning success, missing row, non-numeric id, string id, no access, missing row without access, as the Gateway node, and without a session; the outer 403 for unknown and inactive peers; unknown tool, unknown method and malformed JSON.
+- **Audit:** the 247 `activity:show` audit rows written by the tool calls are the same sequence on both sides. On each side, the first successful call's inner request id equals its audit row. Later same-key successes inside the 60 s window legitimately have no row.
+- **Intentional differences** (Rust serves one tool):
+  - `initialize` advertises only the `tools` capability (PHP adds `resources` and `prompts`);
+  - its instructions describe `activity-show` only;
+  - `tools/list` holds 1 tool against PHP's 254.
+- **Deliberate divergence (a PHP finding):** a missing or non-scalar `activity` argument makes PHP's `ApiDispatcher` empty the path segment, so PHP serves **`activity:list`**: HTTP 200, a list, audited as `activity:list`. Rust refuses before dispatch, with `isError` and `422 validation.failed` naming the field, and writes no `activity:list` row (asserted).
+
+**Timing** (100 verified calls per case on one kept-open connection after 20 warm-ups; each reply is checked after its timer stops, and the run fails on a mismatch):
+
+| `tools/call` median / p95 | PHP (FrankenPHP + Octane) | laravel-rust |
+| --- | --- | --- |
+| 200, the protected row | 18.1–21.1 / 33.7–49.5 ms | 0.38–0.41 / 0.49–1.3 ms |
+| 403, no access | 15.9–20.1 / 29.9–52.5 ms | 0.30–0.33 / 0.41–0.62 ms |
+| 404, missing | 14.4–19.8 / 34.7–40.6 ms | 0.26–0.28 / 0.36–0.47 ms |
+
+PHP's MCP call costs about 6–8× its own direct API read (2.5 ms). Source inspection suggests the per-request server boot is the reason: `OrbitServer::boot()` builds the 254-tool catalogue from the manifest. That cause was not profiled.
+
+**Transport features not exercised** (neither side was tested on them): SSE streaming, `GET /mcp`, session resumption, batching, cancellation, progress notifications, `_meta` protocol headers, `/mcp/search`, resources and prompts. The Rust endpoint implements none of them.
+
 ## Run
 
 ```bash
@@ -172,5 +205,7 @@ bin/bench.sh 500 3                                  # broker 16395
 bin/socket.sh 500 3                                 # persistent producer + edge cases, broker 16396
 bin/http-probe.sh 200 4                             # activity:show parity, PHP vs Rust on 127.0.0.1:18410/18411
 bin/http-audit-probe.sh 200 4                       # the same with the read audit, burst, restart and expiry (~90 s)
+bin/mcp-reference.sh                                # record PHP's /mcp reference for activity-show
+bin/mcp-probe.sh 100                                # MCP activity-show, PHP vs Rust
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

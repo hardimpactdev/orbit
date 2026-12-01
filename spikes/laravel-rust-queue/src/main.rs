@@ -5,12 +5,14 @@
 //!   orbit-alerts queue:work [--concurrency N] ...  the framework's worker
 //!   orbit-alerts queue:failed | queue:retry all    the framework's failed-job commands
 //!   orbit-alerts serve                             HTTP: GET /api/v1/activities/{activity} (src/activity_http.rs)
+//!                                                  and POST /mcp with the one tool activity-show (src/mcp.rs)
 //!
 //! Environment (read explicitly, nothing else): REDIS_URL, REDIS_DB, DB_DATABASE (the Gateway SQLite file, for
 //! Activity rows), SPIKE_NATIVE_DB (this app's SQLite file, for `rust_failed_jobs`), ORBIT_RELEASE_ALERT_WEBHOOK_URL,
 //! ORBIT_RELEASE_ALERT_WEBHOOK_SECRET, SPIKE_HTTP_HOST and SPIKE_HTTP_PORT (default 127.0.0.1:18400).
 
 mod activity_http;
+mod mcp;
 mod php_json;
 mod read_audit;
 mod sanitizer;
@@ -288,6 +290,10 @@ fn main() -> ExitCode {
         .with_routing(|routing, _| {
             routing.api(|route| {
                 route.get("/v1/activities/{activity}", activity_http::show);
+            });
+            // No route group: the MCP endpoint has its own peer check, as routes/ai.php gives it.
+            routing.routes(|route| {
+                route.post("/mcp", mcp::handle);
             });
         })
         .with_commands(|commands, _| {
