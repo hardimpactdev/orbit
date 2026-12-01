@@ -467,7 +467,7 @@ The commands are fixed. Each starts with `/usr/bin/env` and `LC_ALL=C`. A query 
 | --- | --- | --- |
 | `dpkg-query` | `--show`, the format above, `--`, the package | 30 s |
 | `apt-cache` | `madison`, `--`, the package | 30 s |
-| `apt-get` | `-o DPkg::Lock::Timeout=300`, `install`, `--yes`, `--no-install-recommends`, `--no-remove`, `--allow-downgrades`, `--`, `<package>=<version>` | 900 s |
+| `apt-get` | `-o DPkg::Lock::Timeout=300`, `-o Dpkg::Options::=--force-confdef`, `-o Dpkg::Options::=--force-confold`, `install`, `--yes`, `--no-install-recommends`, `--no-remove`, `--allow-downgrades`, `--`, `<package>=<version>` | 900 s |
 | `dpkg` | `--remove`, `--`, the package | 120 s |
 
 `--no-remove` makes `apt-get` refuse an install that would remove another package. The removal names only the one package. The install's 900 s covers the 300 s dpkg lock wait.
