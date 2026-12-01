@@ -55,27 +55,77 @@ GATEWAY_PIN_NAMES = ('GatewayRuntimeFilesTest, NestedFleetHostingTest, ConnThrea
 
 class PestSelectionTest(unittest.TestCase):
     def test_a_selected_job_runs_its_changed_tests_and_pin_tests_and_leaves_its_suite_to_ci(self):
-        plan = pest_plan({'gateway-tests': True}, [GATEWAY_TEST, 'apps/gateway/app/Domain/Tasks/TaskTurn.php'])
+        plan = pest_plan({'gateway-tests': True}, [GATEWAY_TEST, 'apps/gateway/app/Domain/Nodes/NodeConfig.php'])
         self.assertEqual(plan['pest apps/gateway'], (sorted([GATEWAY_TEST, *GATEWAY_PINS]), 'run',
-                                                     f'1 changed or contract-mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
+                                                     f'1 changed or mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
         self.assertEqual(plan['pest apps/gateway suite'], ([], 'skipped', 'CI runs the full suite'))
 
     def test_a_change_to_app_code_alone_runs_the_pin_tests_of_its_selected_job(self):
-        plan = pest_plan({'gateway-tests': True}, ['apps/gateway/app/Domain/Tasks/TaskTurn.php'])
+        plan = pest_plan({'gateway-tests': True}, ['apps/gateway/app/Domain/Nodes/NodeConfig.php'])
         self.assertEqual(plan['pest apps/gateway'], (GATEWAY_PINS, 'run',
-                                                     f'0 changed or contract-mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
+                                                     f'0 changed or mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
         self.assertEqual(plan['pest apps/cli'], ([], 'not selected', 'CI does not select the cli-tests job'))
 
     def test_a_changed_pin_test_runs_once(self):
         plan = pest_plan({'gateway-tests': True}, [GATEWAY_PINS[0]])
         self.assertEqual(plan['pest apps/gateway'], (GATEWAY_PINS, 'run',
-                                                     f'0 changed or contract-mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
+                                                     f'0 changed or mapped, 6 pin test files: {GATEWAY_PIN_NAMES}'))
 
     def test_the_cli_pin_test_comes_with_the_cli_job(self):
         plan = pest_plan({'cli-tests': True}, [])
         self.assertEqual(plan['pest apps/cli'], (['apps/cli/tests/Feature/CommandSurfaceTest.php'], 'run',
-                                                 '0 changed or contract-mapped, 1 pin test files: CommandSurfaceTest'))
+                                                 '0 changed or mapped, 1 pin test files: CommandSurfaceTest'))
         self.assertEqual(plan['pest apps/gateway'], ([], 'not selected', 'CI does not select the gateway-tests job'))
+
+    def test_tasks_production_files_map_to_gateway_and_cli_tasks_suites(self):
+        for path in ('apps/gateway/app/Models/Task.php',
+                     'apps/gateway/app/Domain/Tasks/TaskTurn.php',
+                     'apps/gateway/app/Actions/Tasks/StartTaskCheckAction.php',
+                     'apps/gateway/app/Console/Commands/TaskSettleCommand.php'):
+            with self.subTest(path=path):
+                files, status, detail = pest_plan({'gateway-tests': True}, [path])['pest apps/gateway']
+                self.assertEqual(status, 'run')
+                self.assertIn('apps/gateway/tests/Feature/Tasks/TaskCheckPartsTest.php', files)
+                self.assertIn('apps/gateway/tests/Feature/Domain/Tasks/TaskContainerTest.php', files)
+                self.assertIn('apps/gateway/tests/Unit/Domain/Tasks/PullRequestGateTest.php', files)
+                self.assertIn('apps/gateway/tests/Feature/Http/TaskCompleteTest.php', files)
+                for pin in GATEWAY_PINS:
+                    self.assertIn(pin, files)
+                self.assertIn('changed or mapped, 6 pin test files', detail)
+        cli_files, cli_status, _detail = pest_plan({'cli-tests': True}, ['apps/cli/app/Commands/Tasks/CheckTaskGroupCommand.php'])['pest apps/cli']
+        self.assertEqual(cli_status, 'run')
+        self.assertIn('apps/cli/tests/Feature/Tasks/TaskCommandsTest.php', cli_files)
+        self.assertIn('apps/cli/tests/Feature/CommandSurfaceTest.php', cli_files)
+
+    def test_exact_selected_tests_run_under_one_and_multiple_workers(self):
+        files = [GATEWAY_PINS[0], GATEWAY_PINS[1], GATEWAY_PINS[2]]
+        # 1 worker: single sequential invocation with all exact files and no --parallel.
+        calls = []
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 1,
+                                                    'timed': lambda name, commands, *_args, **_kwargs: calls.extend(commands) or Part(name, 'passed')}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() + 30)
+        self.assertEqual(part.status, 'passed')
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn('--parallel', calls[0])
+        self.assertEqual(calls[0][-3:], [str(Path(file).relative_to('apps/gateway')) for file in files])
+        # >1 workers: partitions exact files across concurrent non-ParaTest invocations (no single-path limit).
+        ran = []
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 2,
+                                                    'run': lambda argv, *_args, **_kwargs: ran.append(argv) or (0, '')}):
+            part = check['pest']('pest apps/gateway', 'apps/gateway', files, 'detail', time.monotonic() + 30)
+        self.assertEqual(part.status, 'passed')
+        self.assertEqual(len(ran), 2)
+        for argv in ran:
+            self.assertNotIn('--parallel', argv)
+        seen = sorted(arg for argv in ran for arg in argv if arg.startswith('tests/'))
+        self.assertEqual(seen, sorted(str(Path(file).relative_to('apps/gateway')) for file in files))
+        # Whole suite with >1 workers uses --parallel --processes=N.
+        whole = []
+        with patch.dict(check['pest'].__globals__, {'pest_workers': lambda: 3,
+                                                    'timed': lambda name, commands, *_args, **_kwargs: whole.extend(commands) or Part(name, 'passed')}):
+            check['pest']('pest packages/php-sdk', 'packages/php-sdk', None, 'the whole suite', time.monotonic() + 30)
+        self.assertIn('--parallel', whole[0])
+        self.assertIn('--processes=3', whole[0])
 
     def test_every_pin_test_file_exists_in_a_project_of_a_pest_job(self):
         for project, files in check['PIN_TESTS'].items():
@@ -107,7 +157,7 @@ class PestSelectionTest(unittest.TestCase):
         self.assertIn('apps/cli/tests/Feature/Nodes/NodeContractTest.php', files)
 
     def test_the_pest_line_names_its_changed_and_pin_test_files(self):
-        detail = '0 changed or contract-mapped, 1 pin test files: CommandSurfaceTest'
+        detail = '0 changed or mapped, 1 pin test files: CommandSurfaceTest'
         with patch.dict(check['pest'].__globals__, {'timed': lambda name, *_args, **_kwargs: Part(name, 'passed', 3.0)}):
             part = check['pest']('pest apps/cli', 'apps/cli', ['apps/cli/tests/Feature/CommandSurfaceTest.php'], detail,
                                  time.monotonic() + 30)
@@ -126,16 +176,29 @@ class PhpstanSelectionTest(unittest.TestCase):
 
 
 class BudgetTest(unittest.TestCase):
-    def test_the_budget_stops_a_fixed_part_and_names_it(self):
+    def test_the_budget_stops_a_fixed_part_and_fails_it(self):
         started = time.monotonic()
         part = check['timed']('docs-lint', [['sleep', '30']], started + 1)
         self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual(part.status, 'skipped')
+        self.assertEqual(part.status, 'FAILED')
         self.assertEqual(part.detail, 'budget: stopped after 1s')
 
-    def test_a_part_without_time_left_does_not_start(self):
+    def test_a_part_without_time_left_does_not_start_and_fails(self):
         part = check['timed']('check-flows', [['false']], time.monotonic() - 1)
-        self.assertEqual((part.status, part.detail), ('skipped', 'budget: not started, no time left'))
+        self.assertEqual((part.status, part.detail), ('FAILED', 'budget: not started, no time left'))
+
+    def test_a_budget_cut_core_part_exits_one_while_fixtures_deferral_exits_zero(self):
+        jobs = {**JOBS, 'docs': False, 'api-reference': False, 'swamp': False, 'cli-tests': True}
+        plan = {'shards': [], 'self_hosted_shards': [], 'unmapped': []}
+        stubs = {'changes': lambda _root, _base: (True, 'a' * 40, 'origin/main', []),
+                 'candidate_head': lambda _committed: 'HEAD', 'policy_paths': lambda _base, _committed, paths: paths,
+                 'ci_plan': lambda _base, _head: (jobs, plan, ''), 'capacity_errors': lambda _plan, _table: []}
+        with patch.object(check['contract'], 'changed_fixtures', return_value=[]), \
+                patch.dict(check['main'].__globals__, stubs), redirect_stdout(io.StringIO()):
+            self.assertEqual(check['main'](['--only', 'pest', '--budget', '0']), 1)
+        with patch.dict(check['main'].__globals__, {**stubs, 'fixtures': lambda *_args: Part('fixtures', 'skipped', 0, 'deferred to CI: 1 units, 60s declared: a.ts')}), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(check['main'](['--only', 'fixtures', '--budget', '0']), 0)
 
     def test_a_failure_within_the_budget_fails(self):
         part = check['timed']('pint apps/cli', [['true'], ['false']], time.monotonic() + 30)
@@ -383,10 +446,22 @@ class CollectionTimeoutTest(unittest.TestCase):
         with patch.object(units, 'configuration', return_value=({}, fixtures, [])), patch.object(units, 'collect', side_effect=error):
             return check['fixture_population'](plan, time.monotonic() + 60)
 
-    def test_a_collection_timeout_is_a_named_budget_skip(self):
+    def test_a_collection_timeout_fails_fixture_population(self):
         part = self.population(subprocess.TimeoutExpired(['deno'], 15))
-        self.assertEqual(part.status, 'skipped')
+        self.assertEqual(part.status, 'FAILED')
         self.assertIn('budget skipped: swamp/tests/maintenance_resources_test.ts (collection over 15s)', part.detail)
+
+    def test_partial_collection_fails_fixture_population(self):
+        fixtures = {'swamp/tests/maintenance_resources_test.ts': {'cases': ['a']},
+                    'swamp/tests/frankenphp_proxy_test.ts': {'cases': ['b']}}
+        plan = {'shards': [{'units': ['swamp/tests/maintenance_resources_test.ts', 'swamp/tests/frankenphp_proxy_test.ts']}],
+                'self_hosted_shards': []}
+        units = check['units']
+        with patch.object(units, 'configuration', return_value=({}, fixtures, [])), \
+                patch.object(units, 'collect', side_effect=[{'cases': ['a']}, subprocess.TimeoutExpired(['deno'], 15)]):
+            part = check['fixture_population'](plan, time.monotonic() + 60)
+        self.assertEqual(part.status, 'FAILED')
+        self.assertIn('1 of 2 planned fixtures collected; budget skipped: swamp/tests/frankenphp_proxy_test.ts (collection over 15s)', part.detail)
 
     def test_a_collection_error_fails(self):
         part = self.population(subprocess.CalledProcessError(1, ['deno']))
@@ -720,17 +795,19 @@ class CiPolicyTest(unittest.TestCase):
         part = self.policy([['true'], ['false']])
         self.assertEqual((part.status, part.detail), ('FAILED', 'exit 1: false'))
 
-    def test_the_budget_stops_it_and_names_it(self):
+    def test_the_budget_stops_it_and_fails_it(self):
         started = time.monotonic()
         part = self.policy([['sleep', '30']], seconds=1)
         self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual((part.status, part.detail), ('skipped', 'budget: stopped after 1s'))
+        self.assertEqual((part.status, part.detail), ('FAILED', 'budget: stopped after 1s'))
 
-    def test_it_runs_before_pest_and_the_fixtures(self):
+    def test_pest_runs_before_swamp_shape_policy_and_fixtures(self):
         order = []
-        jobs = {**JOBS, 'docs': False, 'api-reference': False, 'swamp': False}
+        jobs = {**JOBS, 'docs': False, 'api-reference': False, 'swamp': True}
         stubs = {'changes': lambda _root, _base: (True, 'a' * 40, 'origin/main', ['tools/test_ci_units.py']),
-                 'candidate_head': lambda _committed: 'HEAD', 'policy_paths': lambda _base, _committed, paths: paths, 'ci_plan': lambda _base, _head: (jobs, {'shards': [], 'self_hosted_shards': [], 'unmapped': []}, ''),
+                 'candidate_head': lambda _committed: 'HEAD', 'policy_paths': lambda _base, _committed, paths: paths,
+                 'ci_plan': lambda _base, _head: (jobs, {'shards': [], 'self_hosted_shards': [], 'unmapped': []}, ''),
+                 'timed': lambda name, *_args, **_kwargs: order.append(name) or Part(name, 'passed'),
                  'ci_policy': lambda _deadline, _input: order.append('ci-policy') or Part('ci-policy', 'passed'),
                  'fixture_population': lambda _plan, _deadline, _table: order.append('fixture-population') or Part('fixture-population', 'passed'),
                  'pest_plan': lambda _jobs, _paths, _base: order.append('pest') or [],
@@ -738,8 +815,8 @@ class CiPolicyTest(unittest.TestCase):
                  'capacity_errors': lambda _plan, _table: []}
         output = io.StringIO()
         with patch.dict(check['main'].__globals__, stubs), redirect_stdout(output):
-            check['main'](['--only', 'fixtures,pest,fixture-population,ci-policy'])
-        self.assertEqual(order, ['ci-policy', 'fixture-population', 'pest', 'fixtures'])
+            check['main'](['--only', 'fixtures,pest,fixture-population,ci-policy,swamp-shape'])
+        self.assertEqual(order, ['pest', 'swamp-shape', 'ci-policy', 'fixture-population', 'fixtures'])
         # The run starts by naming CI's per-unit time caps.
         self.assertEqual(output.getvalue().splitlines()[1], check['ci_caps']())
 

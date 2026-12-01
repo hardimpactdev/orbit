@@ -8,8 +8,8 @@ seconds, each with the per-test time limit that CI's job passes to Pest. The res
 is left to CI and named as skipped. Expensive docs checks run when their inputs change, and the policy tests when a change touches a file they read; fixture budget
 and capacity checks remain unconditional. CI's "CI policy" job still runs its full suite on every PR.
 The fixtures part runs the units of CI's plan that the change touches directly first, then the other planned units
-that fit the time left; it names the rest as deferred to CI. Every part gets the time left as its limit; a part the
-budget stops or leaves out is named, and the final result explicitly marks incomplete coverage without failing it.
+that fit the time left; it names the rest as deferred to CI. Every part gets the time left as its limit; a core part
+stopped or skipped by the budget fails the check, while deferred fixture units still exit 0 with incomplete coverage.
 The output starts with CI's per-unit
 time caps and ends with a summary of at most SUMMARY_BYTES: one line per part with its outcome and seconds, then the
 last lines of each failed part, so the stored tail of the output always holds it. Every run also writes the delivery
@@ -23,6 +23,7 @@ tree, uncommitted and untracked files included, is what the handoff check compar
                   holds DIR, a path relative to the checkout, or `ci-time-limit: none`; the task check's command
                   deliverables that run Pest append it, so they run with CI's limit"""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -58,8 +59,8 @@ contract = module('task_check_contract', ROOT / 'bin/cli-contract')
 
 # The executor's Rust, which bin/check-executor-actions reads: the enum of its actions and the literals of its crates.
 EXECUTOR_CRATES = 'apps/agent/crates/'
-PARTS = ('ci-plan', 'docs-impact', 'check-flows', 'docs-lint', 'pint', 'phpstan', 'swamp-shape', 'ci-policy',
-         'fixture-population', 'pest', 'fixtures')
+PARTS = ('ci-plan', 'docs-impact', 'check-flows', 'docs-lint', 'pint', 'phpstan', 'pest', 'swamp-shape', 'ci-policy',
+         'fixture-population', 'fixtures')
 PHP_PROJECTS = review['PHP_PROJECTS']
 # The CI jobs that run a project's Pest suite or its static analysis. CI runs no PHPStan on apps/docs.
 PEST_JOBS = {'gateway-tests': 'apps/gateway', 'cli-tests': 'apps/cli', 'sdk-tests': 'packages/php-sdk', 'docs': 'apps/docs'}
@@ -76,6 +77,27 @@ PIN_TESTS = {
                      'tests/Feature/Extensions/Conn/ConnThreadStartTest.php', 'tests/Feature/Domain/Proof/ProofRunCopiesTest.php',
                      'tests/Feature/InstanceNodeServiceTargetsTest.php', 'tests/Feature/Http/CollectionAccessContractTest.php'),
     'apps/cli': ('tests/Feature/CommandSurfaceTest.php',),
+}
+# Domain-to-test mapping for selected Pest suites: a changed production file matching any source glob runs the
+# matching test files even when no test file was edited. Start with the Tasks domain so single-worker copies stay fast.
+DOMAIN_TESTS = {
+    'apps/gateway': (
+        (
+            ('app/Actions/Tasks/**', 'app/Data/Tasks/**', 'app/Domain/Tasks/**', 'app/Http/Requests/Tasks/**',
+             'app/Infrastructure/Tasks/**', 'app/Jobs/Tasks/**', 'app/Models/Task*.php',
+             'app/Console/Commands/Task*.php', 'app/Http/Controllers/Api/Task*.php',
+             'app/Http/Middleware/RequireTask*.php', 'app/Providers/TasksServiceProvider.php',
+             'app/Providers/Domains/TasksServiceProvider.php'),
+            ('tests/Feature/Tasks/*Test.php', 'tests/Feature/Domain/Tasks/*Test.php',
+             'tests/Unit/Domain/Tasks/*Test.php', 'tests/Feature/Http/Task*Test.php'),
+        ),
+    ),
+    'apps/cli': (
+        (
+            ('app/Commands/Tasks/**', 'app/Support/CommandVocabulary/task.php'),
+            ('tests/Feature/Tasks/*Test.php',),
+        ),
+    ),
 }
 # CI runs these on every PR; this local check runs them for a change to a file that one of them reads.
 CI_POLICY = [['python3', '-m', 'unittest', 'discover', '-s', 'tools', '-p', 'test_ci_*.py'],
@@ -159,17 +181,18 @@ def size(lines):
 
 
 def timed(name, commands, deadline, cwd=ROOT, env=None):
-    """A part of commands that run in order and stop at the first failure. Each command gets the time left."""
+    """A part of commands that run in order and stop at the first failure. Each command gets the time left.
+    A budget stop or never-started core part fails the check."""
     started, output = time.monotonic(), ''
     for argv in commands:
         left = deadline - time.monotonic()
         if left <= 0:
-            return Part(name, 'skipped', time.monotonic() - started, 'budget: not started, no time left')
+            return Part(name, 'FAILED', time.monotonic() - started, 'budget: not started, no time left', output)
         code, text = run(argv, cwd, env, timeout=left)
         output += text
         if code is None:
             seconds = time.monotonic() - started
-            return Part(name, 'skipped', seconds, f'budget: stopped after {seconds:.0f}s')
+            return Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s', output)
         if code:
             return Part(name, 'FAILED', time.monotonic() - started, f'exit {code}: {" ".join(argv)}', output)
     return Part(name, 'passed', time.monotonic() - started)
@@ -246,6 +269,27 @@ def test_files(paths, project):
     return [path for path in paths if path.startswith(project + '/tests/') and path.endswith('Test.php') and (ROOT / path).is_file()]
 
 
+def domain_test_files(paths, project):
+    """Test files mapped from changed production files in PROJECT."""
+    rules = DOMAIN_TESTS.get(project, ())
+    if not rules:
+        return []
+    prefix = project + '/'
+    rel_paths = [path[len(prefix):] for path in paths if path.startswith(prefix)]
+    if not rel_paths:
+        return []
+    mapped = set()
+    project_root = ROOT / project
+    for source_globs, test_globs in rules:
+        source_rules = units.selection.input_rules(source_globs)
+        if any(units.selection.matches(rel, source_rules) for rel in rel_paths):
+            for pattern in test_globs:
+                for match in project_root.glob(pattern):
+                    if match.is_file() and match.name.endswith('Test.php'):
+                        mapped.add(str(match.relative_to(ROOT)))
+    return sorted(mapped)
+
+
 def pest_plan(jobs, paths, base):
     """One entry per Pest part: (name, project, files, status, detail). files None runs the whole suite."""
     entries = []
@@ -257,7 +301,7 @@ def pest_plan(jobs, paths, base):
         if project in FULL_SUITES:
             entries.append((name, project, None, 'run', 'the whole suite'))
             continue
-        changed = set(test_files(paths, project))
+        changed = set(test_files(paths, project)) | set(domain_test_files(paths, project))
         if project == 'apps/cli':
             changed |= {str(path.relative_to(ROOT)) for fixture in contract.changed_fixtures(base)
                         for path in contract.replay_tests(fixture)}
@@ -265,7 +309,7 @@ def pest_plan(jobs, paths, base):
         changed -= {f'{project}/{pin}' for pin in pins}
         files = changed | {f'{project}/{pin}' for pin in pins}
         if files:
-            detail = f'{len(changed)} changed or contract-mapped, {len(pins)} pin test files'
+            detail = f'{len(changed)} changed or mapped, {len(pins)} pin test files'
             entries.append((name, project, sorted(files), 'run',
                             detail + (': ' + ', '.join(Path(pin).stem for pin in pins) if pins else '')))
         entries.append((f'{name} suite', project, [], 'skipped', 'CI runs the full suite'))
@@ -313,16 +357,47 @@ def ci_caps():
             + (' (' + ', '.join(pest_limits) + ' in CI)' if pest_limits else '') + '. Keep each new or changed test unit within it.')
 
 
+def pest_workers():
+    """The Pest worker count: follows the check's process budget (ORBIT_CHECK_PROCESSES)."""
+    return review['check_processes'](ROOT)
+
+
+def pest_argv(project, files, limit, workers=1):
+    """Build one Pest invocation. ParaTest accepts at most one path, so --parallel is used only for whole-suite runs."""
+    parallel = ['--parallel', f'--processes={workers}'] if files is None and workers > 1 else []
+    return [str(ROOT / 'bin/pest-plain'), 'vendor/bin/pest', *parallel, '--compact', '--colors=never',
+            *([f'--default-time-limit={limit}'] if limit is not None else []),
+            *[str(Path(file).relative_to(project)) for file in files or ()]]
+
+
 def pest(name, project, files, detail, deadline):
     job = next(job for job, owner in PEST_JOBS.items() if owner == project)
     limit = ci_time_limit(job)
-    argv = [str(ROOT / 'bin/pest-plain'), 'vendor/bin/pest', '--compact', '--colors=never',
-            *([f'--default-time-limit={limit}'] if limit is not None else []),
-            *[str(Path(file).relative_to(project)) for file in files or ()]]
-    part = timed(name, [argv], deadline, cwd=ROOT / project)
-    if part.status != 'skipped':
-        part.detail = (part.detail + '; ' if part.detail else '') + detail
-    return part
+    workers = max(1, pest_workers())
+    if files is None or workers <= 1 or len(files) <= 1:
+        part = timed(name, [pest_argv(project, files, limit, workers)], deadline, cwd=ROOT / project)
+        if detail:
+            part.detail = (part.detail + '; ' if part.detail else '') + detail
+        return part
+    started = time.monotonic()
+    left = deadline - started
+    if left <= 0:
+        return Part(name, 'FAILED', 0, 'budget: not started, no time left' + (f'; {detail}' if detail else ''))
+    bucket_count = min(workers, len(files))
+    buckets = [files[index::bucket_count] for index in range(bucket_count)]
+    commands = [pest_argv(project, bucket, limit, workers=1) for bucket in buckets]
+    with ThreadPoolExecutor(max_workers=bucket_count) as pool:
+        futures = [(argv, pool.submit(run, argv, ROOT / project, None, max(deadline - time.monotonic(), 0.1)))
+                   for argv in commands]
+        results = [(argv, *future.result()) for argv, future in futures]
+    seconds = time.monotonic() - started
+    output = '\n'.join(text for _argv, _code, text in results if text.strip())
+    if any(code is None for _argv, code, _text in results):
+        return Part(name, 'FAILED', seconds, f'budget: stopped after {seconds:.0f}s' + (f'; {detail}' if detail else ''), output)
+    for argv, code, _text in results:
+        if code:
+            return Part(name, 'FAILED', seconds, f'exit {code}: {" ".join(argv)}' + (f'; {detail}' if detail else ''), output)
+    return Part(name, 'passed', seconds, detail)
 
 
 def fixture_population(plan, deadline, fixtures=None):
@@ -371,7 +446,9 @@ def fixture_population(plan, deadline, fixtures=None):
         detail += '; budget skipped: ' + ', '.join(skipped)
     if stale:
         return Part('fixture-population', 'FAILED', seconds, f'{len(stale)} stale; ' + detail, '\n'.join(stale))
-    return Part('fixture-population', 'skipped' if len(skipped) == len(files) else 'passed', seconds, detail)
+    if skipped:
+        return Part('fixture-population', 'FAILED', seconds, detail)
+    return Part('fixture-population', 'passed', seconds, detail)
 
 
 def fixture_workers():
@@ -647,6 +724,9 @@ def main(argv=None):
                    else Part(f'phpstan {project}', 'skipped', 0, 'no changed PHP file in its analysed paths; CI runs the full analysis'))
         if not projects:
             record(Part('phpstan', 'not selected', 0, 'no static analysis job is selected'))
+    if want('pest'):
+        for name, project, files, status, detail in pest_plan(jobs, paths, base):
+            record(pest(name, project, files, detail, deadline) if status == 'run' else Part(name, status, 0, detail))
     if want('swamp-shape'):
         if jobs['swamp']:
             with candidate_checkout(head, committed) as checkout:
@@ -659,9 +739,6 @@ def main(argv=None):
                else Part('ci-policy', 'not selected', 0, 'no changed path is read by a policy test; CI runs the full policy suite'))
     if want('fixture-population'):
         record(fixture_population(plan, deadline, table))
-    if want('pest'):
-        for name, project, files, status, detail in pest_plan(jobs, paths, base):
-            record(pest(name, project, files, detail, deadline) if status == 'run' else Part(name, status, 0, detail))
     if want('fixtures'):
         record(fixtures(plan, deadline, table, paths))
 
