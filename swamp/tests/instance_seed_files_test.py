@@ -210,6 +210,37 @@ class SeedFilesTest(unittest.TestCase):
             seed.link(link_path, target)
             self.assertEqual(os.readlink(link_path), target)
 
+    def test_folder_held_rejects_posix_acl_xattr(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root) / 'agent'
+            (base / '.skills').mkdir(parents=True)
+            agents = base / 'AGENTS.md'
+            agents.write_text('hello\n')
+            os.chmod(base, 0o755)
+            os.chmod(base / '.skills', 0o755)
+            os.chmod(agents, 0o644)
+            item = {'path': str(base), 'files': [{'path': 'AGENTS.md', 'content': 'hello\n'}]}
+
+            with mock.patch.object(seed.os, 'listxattr', return_value=[]):
+                self.assertTrue(seed.folder_held(item))
+            with mock.patch.object(seed.os, 'listxattr', side_effect=lambda p, **_: ['system.posix_acl_access'] if p == str(agents) else []):
+                self.assertFalse(seed.folder_held(item))
+
+    def test_link_comparison_preserves_relative_link_matching_symlinked_absolute_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Path(root) / 'cert-store'
+            store.mkdir()
+            (store / 'root.pem').write_text('pem\n')
+            certs = Path(root) / 'certs'
+            os.symlink(str(store), str(certs))
+            link_path = str(certs / 'a.0')
+            os.symlink('root.pem', link_path)
+
+            before = os.lstat(link_path).st_ino
+            seed.link(link_path, str(certs / 'root.pem'))
+            self.assertEqual(os.lstat(link_path).st_ino, before)
+            self.assertEqual(os.readlink(link_path), 'root.pem')
+
 
 if __name__ == '__main__':
     unittest.main()

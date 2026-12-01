@@ -13,9 +13,11 @@ cases = [
   "test_a_correct_link_is_left_alone_in_either_form_and_a_wrong_one_is_replaced",
   "test_folder_held_rejects_unreadable_file_and_untraversable_skill_directory",
   "test_link_comparison_uses_real_parent_directory_when_parent_is_a_symlink",
+  "test_folder_held_rejects_posix_acl_xattr",
+  "test_link_comparison_preserves_relative_link_matching_symlinked_absolute_target",
 ]
 file = "swamp/tests/instance_seed_files_test.py"
-cost = 13
+cost = 15
 # The default's clone files and its seed's manifest.
 inputs = [
   "swamp/ansible/instance_seed_files.py",
@@ -34,3 +36,5 @@ inputs = [
 "test_an_unchanged_agent_folder_is_left_alone_and_a_changed_one_is_made_again" = 1
 "test_folder_held_rejects_unreadable_file_and_untraversable_skill_directory" = 1
 "test_link_comparison_uses_real_parent_directory_when_parent_is_a_symlink" = 1
+"test_folder_held_rejects_posix_acl_xattr" = 1
+"test_link_comparison_preserves_relative_link_matching_symlinked_absolute_target" = 1

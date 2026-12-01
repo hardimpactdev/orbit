@@ -1022,13 +1022,10 @@ def main():
                             held_target = held.stdout.rstrip("\n")
                             if held_target == item["target"]:
                                 continue
-                            if held_target.startswith("/") and item["target"].startswith("/"):
-                                if os.path.normpath(held_target) == os.path.normpath(item["target"]):
-                                    continue
-                            else:
-                                # Resolve parent symlinks so relative targets are compared from the directory that actually contains the link.
+
+                            def resolve_dir(folder):
                                 cur = "/"
-                                pending = [p for p in os.path.dirname(item["link"]).split("/") if p and p != "."]
+                                pending = [p for p in folder.split("/") if p and p != "."]
                                 hops = 0
                                 while pending:
                                     part = pending.pop(0)
@@ -1050,8 +1047,17 @@ def main():
                                         pending = [p for p in sym_target.split("/") if p and p != "."] + pending
                                     else:
                                         cur = nxt
-                                if os.path.normpath(os.path.join(cur, held_target)) == os.path.normpath(os.path.join(cur, item["target"])):
-                                    continue
+                                return cur
+
+                            def resolve_target(link_path, target):
+                                base = "/" if target.startswith("/") else resolve_dir(os.path.dirname(link_path))
+                                joined = os.path.normpath(os.path.join(base, target))
+                                if joined == "/":
+                                    return "/"
+                                return os.path.join(resolve_dir(os.path.dirname(joined)), os.path.basename(joined))
+
+                            if resolve_target(item["link"], held_target) == resolve_target(item["link"], item["target"]):
+                                continue
                         change(project + ["file", "create", "--type=symlink", "--force", name + item["link"], item["target"]])
                         continue
                     if "entry" in item:

@@ -64,9 +64,13 @@ def write(path, data, uid, gid, mode):
 
 
 def resolved(path, target):
-    """A link target as the absolute path it names from the directory that actually contains the link, without following the
-    target itself: a relative and an absolute form of the same file are equal."""
-    return os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(path)), target))
+    """A link target as the absolute path it names from the directory that actually contains the link, resolving parent
+    directory symlinks on the target too without following the final component itself: a relative and an absolute form of the
+    same file are equal."""
+    joined = os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(path)), target))
+    if joined == "/":
+        return "/"
+    return os.path.join(os.path.realpath(os.path.dirname(joined)), os.path.basename(joined))
 
 
 def held_target(path):
@@ -110,15 +114,24 @@ def installed(package):
     return None
 
 
+def has_posix_acl(path):
+    """Whether `path` carries a POSIX ACL xattr that could deny `agent` despite 0644/0755 mode bits."""
+    try:
+        attrs = os.listxattr(path, follow_symlinks=False)
+    except (AttributeError, OSError):
+        return False
+    return "system.posix_acl_access" in attrs or "system.posix_acl_default" in attrs
+
+
 def folder_held(value):
     """Whether the folder holds exactly these files with this content, its `.skills` folder, readable files, traversable
-    directories and no link: a seed run then leaves it as it is."""
+    directories, no POSIX ACLs and no link: a seed run then leaves it as it is."""
     base = value["path"]
     if os.path.islink(base) or not os.path.isdir(base) or not os.path.isdir(base + "/.skills"):
         return False
     held = {}
     for top, dirs, names in os.walk(base):
-        if (stat.S_IMODE(os.lstat(top).st_mode) & 0o555) != 0o555:
+        if (stat.S_IMODE(os.lstat(top).st_mode) & 0o555) != 0o555 or has_posix_acl(top):
             return False
         for name in dirs + names:
             if os.path.islink(os.path.join(top, name)):
@@ -126,7 +139,7 @@ def folder_held(value):
         for name in names:
             full = os.path.join(top, name)
             st = os.lstat(full)
-            if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o444) != 0o444:
+            if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o444) != 0o444 or has_posix_acl(full):
                 return False
             held[os.path.relpath(full, base)] = open(full, "rb").read()
     return held == {entry["path"]: entry["content"].encode() for entry in value["files"]}

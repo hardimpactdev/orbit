@@ -324,3 +324,35 @@ it('records a promoted seed digest even when a refresh or deployment fails after
     expect($failedDeployPayload['seed_promoted'])->toBeTrue()
         ->and($failedDeployPayload['seed_agent_digest'])->toBe('digest-c');
 });
+
+it('clears seed_agent_digest on a failed container deployment after seed promotion so old seed_commit is not paired with new digest', function (): void {
+    $default = instructedDefault();
+    $runtime = $default->runtime()->firstOrFail();
+    $oldCommit = $runtime->seed_commit;
+    $runtime->forceFill(['seed_taken_at' => now()->subMinutes(10), 'seed_agent_digest' => 'digest-a'])->saveQuietly();
+    $history = InstanceDeployment::query()->create([
+        'instance_id' => $default->id, 'project_id' => $default->project_id, 'node_id' => $default->node_id,
+        'branch' => 'main', 'status' => 'running', 'started_at' => now()->subMinute(),
+    ]);
+    $operation = Operation::query()->create([
+        'kind' => 'instance.deploy', 'target_type' => 'instance', 'target_id' => $default->id,
+        'node_id' => $default->node_id, 'status' => OperationStatus::Running,
+        'started_at' => now()->subMinute(),
+        'state' => ['swamp_run_id' => 'fail-deploy-run'],
+        'input' => ['deployment' => ['variant' => 'container', 'home' => '/srv/workspace', 'container' => ['processes' => []], 'history_id' => $history->id]],
+    ]);
+
+    app(InstanceDeployProjection::class)->apply($operation, [
+        'run_id' => 'fail-deploy-run', 'status' => 'failed',
+        'started_at' => now()->subMinute()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        'result' => [
+            'summary' => ['failed_steps' => ['Seed the container']],
+            'steps' => [ContainerDeployOutcome::ResultStep => ['stdout' => json_encode([
+                'seed_promoted' => true, 'seed_agent_digest' => 'digest-b',
+            ], JSON_THROW_ON_ERROR)]],
+        ],
+    ]);
+
+    expect($runtime->refresh()->seed_commit)->toBe($oldCommit)
+        ->and($runtime->seed_agent_digest)->toBeNull();
+});

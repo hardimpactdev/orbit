@@ -1042,6 +1042,36 @@ impl<S: System> Files<'_, S> {
         Ok(cur)
     }
 
+    /// Resolves a link target to its canonical path by resolving parent directory symlinks on both the link's directory and
+    /// the target's parent directory, without following the final component itself.
+    fn resolve_target(
+        &self,
+        link_path: &str,
+        target: &str,
+        refused: &'static str,
+    ) -> Result<String, Failure> {
+        let joined = if target.starts_with('/') {
+            resolved("/", target)
+        } else {
+            let parent = link_path
+                .rsplit_once('/')
+                .map(|(folder, _)| if folder.is_empty() { "/" } else { folder })
+                .unwrap_or("/");
+            let real = self.real_dir(parent, refused)?;
+            resolved_from(&real, target)
+        };
+        if joined == "/" {
+            return Ok(joined);
+        }
+        let (dir, base) = joined.rsplit_once('/').unwrap_or(("", &joined));
+        let real_dir = self.real_dir(if dir.is_empty() { "/" } else { dir }, refused)?;
+        Ok(if real_dir == "/" {
+            format!("/{base}")
+        } else {
+            format!("{real_dir}/{base}")
+        })
+    }
+
     /// Writes the link at `path` only when nothing is there or it names another file than `target`, compared by the resolved path so a
     /// relative and an absolute form of the same file are equal. A failed inspection refuses with `refused`; it is never taken for a
     /// missing link. Answers whether it wrote.
@@ -1060,17 +1090,9 @@ impl<S: System> Files<'_, S> {
             if held == target {
                 return Ok(false);
             }
-            let same = if held.starts_with('/') && target.starts_with('/') {
-                resolved("/", held) == resolved("/", target)
-            } else {
-                let parent = path
-                    .rsplit_once('/')
-                    .map(|(folder, _)| if folder.is_empty() { "/" } else { folder })
-                    .unwrap_or("/");
-                let real = self.real_dir(parent, refused)?;
-                resolved_from(&real, held) == resolved_from(&real, target)
-            };
-            if same {
+            if self.resolve_target(path, held, refused)?
+                == self.resolve_target(path, target, refused)?
+            {
                 return Ok(false);
             }
         }
