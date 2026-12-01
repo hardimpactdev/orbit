@@ -11,6 +11,7 @@
 # Needs: passwordless sudo, the unpacked ufw/iptables packages (SPIKE_PKG_ROOT), the Gateway-pinned nats-server
 # (SPIKE_NATS_BIN), release builds of orbit-agent (apps/agent) and of this app.
 #   bin/firewall-e2e.sh
+#   SPIKE_MODE=timing SPIKE_TIMING_RUNS=30 [SPIKE_NATIVE_BIN=<another build>] bin/firewall-e2e.sh   like-for-like timing only
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -44,6 +45,7 @@ export SPIKE_PKG_ROOT=$SPIKE_PKG_ROOT SPIKE_NATS_BIN=$SPIKE_NATS_BIN SPIKE_AGENT
 export SPIKE_HTTP_HOST=127.0.0.1 SPIKE_HTTP_PORT=18431 ORBIT_ENGINE_KINDS=firewall.allow ORBIT_EXECUTOR_SIGNING_KEY=$SIGNING
 export AGENT_UID=$(id -u) AGENT_GID=$(id -g) HOST_NETNS=$(readlink /proc/self/ns/net)
 export SPIKE_MCP_MANIFEST=$REPO/apps/gateway/resources/mcp/tools.json PATH=$PATH:/usr/sbin:/sbin
+export SPIKE_MODE=${SPIKE_MODE:-} SPIKE_TIMING_RUNS=${SPIKE_TIMING_RUNS:-20}
 ENV
 chmod 0600 "$E/env.sh"
 chown -R "$(id -u):$(id -g)" "$E"

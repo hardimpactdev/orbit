@@ -596,9 +596,25 @@ A read that complements alert investigation: the overdue alert's payload carries
 ## firewall.allow end to end: Rust Gateway → JetStream → the real executor → ufw (`bin/firewall-e2e.sh`)
 
 `POST /api/v1/nodes/{node}/firewall-rules/allow` and the MCP tool `firewall-allow` are ported into this app
-(`src/firewall.rs`). They share one handler, `firewall::admitted`. The engine is `src/engine.rs`: `serve` starts the run
-after the commit, and `engine:consume` handles the `ENGINE` events and the `RECEIPTS`. PHP stays the reference and is not
-changed.
+(`src/firewall.rs`). They share one handler, `firewall::admitted`. The engine is `src/engine.rs`; `engine:consume` handles
+the `ENGINE` events and the `RECEIPTS`, and runs the reconciler. PHP stays the reference and is not changed.
+
+**Durable start (approved chart revision 2, `docs/cli/firewall/allow.mmd`, branch "proposed: durable start").**
+- **One transaction:** admission commits the Operation, its bound run (`swamp_run_id = engine-<id>`, `state.engine`) and the
+  step `ensure-0` together (`engine::record_start`).
+- **Start event before the 202:** after the commit, the `orbit.engine.start` event (`Nats-Msg-Id: start-<id>`) is published
+  and acknowledged before the 202. A lost or unacknowledged publish still answers 202, because the committed run is the
+  intent. The run's first transition sets it `running`.
+- **Recovery:** every `SPIKE_RECONCILE_MS` (2 s), `engine:consume` reads the open engine runs. Any that has stalled for more
+  than `SPIKE_STALL_MS` (3 s) gets the event that moves it on (`engine::reconcile_runs`):
+  - a queued run gets `start-<id>` again;
+  - a sent step past its resend time gets `nudge-<id>-sent-<sends>`;
+  - a pending step, a recorded result or an ended run gets a deadline nudge.
+- **Replays and concurrency:** message ids make concurrent reconcilers store one event within JetStream's 120 s duplicate
+  window. Every transaction first writes the Operation's row (`claim`, SQLite's single writer), and a step moves to `sent`
+  only by compare-and-set on the status and send count it read. So a later replay or a second consumer changes nothing.
+- **Fault points:** `SPIKE_FAULT` aborts the process at `crash-after-admission-commit`, `crash-after-start-publish`,
+  `crash-after-send-commit` or `crash-after-receipt-commit`, or simulates `start-publish-lost` or `start-ack-lost`.
 
 **Shared types.** `orbit-executor-core` is the one crate for the boundary types, and both sides import it:
 - `order::Payload<I>` plus `Payload::sign` make the existing `base64.base64` Ed25519 wire, under the 4 KB bound.
@@ -620,7 +636,7 @@ fields: sleep's `done` with its `receipt`, `first` absent or `null` or a stored 
 - **Host:** the run proves the host's `/etc/ufw`, `/usr/sbin/ufw` and `/usr/sbin/iptables` are unchanged and that no
   process is left over.
 
-**Last run: 70 checks, 0 failed.** Evidence is in `/tmp/spike/firewall.qKWZx0`.
+**Last run: 91 checks, 0 failed.** Evidence is in `/tmp/spike/firewall.EUFstw`.
 
 | Case | Observed |
 | --- | --- |
@@ -632,6 +648,28 @@ fields: sleep's `done` with its `receipt`, `first` absent or `null` or a stored 
 | executor offline, then restored | order 1 is not taken; the JetStream-scheduled deadline (seen by a read-only ordered consumer, which a Core NATS tap does not see) resends at about 10 s with a new nonce; once restored, order 1 is refused `expired`, the deadline's order is `applied`, the Operation succeeds, and ufw holds the rule |
 | failure receipt (ufw inactive) | receipt `failed firewall.backend_inactive` → Operation `failed`, `failed_step: ensure-0`, rule `failed` with the same code; firewall unchanged |
 
+| D1 lost start event | 202 `queued` with run and step committed; nothing stored. Two one-shot reconcilers read it at a rendezvous and both republish `start-<id>`; JetStream stores 1; both engines take it; one compare-and-set wins: one order at sends 1, succeeded, rule in ufw |
+| D2 lost acknowledgment | 202; the stored event runs it (1 stored start, 1 order); a replay with the same id is not stored; one with a new id is stored and changes nothing (sequence stays 4) |
+| D3 crash after the admission commit | no answer, Gateway dead, run committed `queued`; after a restart the reconciler starts it: succeeded, 1 order; the caller's same-key retry replays the same Operation |
+| D4 crash after the start event, before the 202 | no answer; the run goes on (1 stored start, 1 order); the retry replays it |
+| D5 engine crash after the step was marked sent | step `sent`, nothing published; after a restart the reconciler's nudge resends after the resend time: succeeded, 1 order at sends 2 |
+| D6 engine crash after recording the receipt, before its ack | step done, run open; after a restart the reconciler ends it; the unacknowledged receipt returns after `ack_wait` (30 s) and counts as `late` only |
+| D7 duplicate receipt with a new message id | `late` + 1; Operation, sequence, result and rule unchanged |
+
+**Common path, like for like** (`SPIKE_MODE=timing`, 30 fresh-key repeats with zero changes, one Node, the same harness).
+"Before" is `ed8721b537`, which started the run in a task after the commit; "after" is this durable start. The figures
+are client wall time; terminal time is polled every 10 ms plus curl and jq.
+
+| | before | after |
+| --- | --- | --- |
+| Operation sequence changes (measured) | 7 | 4 |
+| Gateway write transactions per run (from the code) | 7 (admission, running, bind+step, send, receipt, end, projection) | 5 (admission with run and step, send with running, receipt, end, projection) |
+| bus messages per run (measured on the tap) | start, schedule, order, receipt, plus the deadline appended by JetStream | the same |
+| 202 latency, median / p95 | 0.97 / 3.86 ms | 1.05 / 1.64 ms |
+| request to terminal, median / p95 | 85 / 110 ms | 52 / 80 ms |
+
+No like-for-like PHP run exists. The PHP engine needs its nkey and auth-callout bus, which this harness does not run.
+
 **Timings.** From order to first receipt, measured on the tap:
 - 62 ms (repeat) and 39 ms (failure).
 - 3.0 s for the run's first order, while the executor waits for its consumer: `CONSUMER_WAIT` is 5 s and the Gateway
@@ -640,13 +678,18 @@ fields: sleep's `done` with its `receipt`, `first` absent or `null` or a stored 
 
 **Limits.**
 - **Bus security:** no nkey user or auth callout; there is a plain `SPIKE_NATS_URL`.
-- **Writes:** one writer mutex instead of row locks.
-- **The run's start:** it is a task after the commit, not a queued job.
+- **Writes:** each transaction claims the Operation's row first. That holds across processes on SQLite only; Postgres would
+  need `SELECT … FOR UPDATE`.
+- **No idempotency on start:** a start event is never deduplicated past 120 s. The compare-and-set makes the late copy
+  harmless.
 - **No Swamp fallback:** an unrouted kind fails `spike.swamp_fallback_unavailable`.
 - **Protected entries:** only 22, the public SSH port and the VPN port; managed and role rules are not included.
 - **Idempotency gaps:** no key aliases, and no top-level JSON inspector.
-- **Engine scope:** only this kind's single step. There are no failure, optional, wait, receipt-bound or cancel paths, and
-  no reconciler nudge.
+- **Engine scope:** only this kind's single step. There are no failure, optional, wait, receipt-bound or cancel paths.
+- **Reconciler:** it runs in every `engine:consume` and has no leader election. Concurrent passes rely on message ids and
+  the compare-and-set.
+- **Receipt fan-out:** two `engine:consume` processes on one push consumer each get every message. The step then records a
+  second `late`; PHP runs one consumer.
 - **Fingerprint keys:** they are sorted bytewise, whereas PHP's `ksort` compares numeric keys as numbers.
 - **IPv6:** the target uses only the IPv4 veth.
 
@@ -674,5 +717,6 @@ bin/outbox.sh                                       # opt-in transactional outbo
 bin/idempotency.sh                                  # opt-in origin guard: duplicates, in-flight, crash windows (~2 min)
 bin/recovery.sh                                     # explicit replay of unresolved claims to a cooperating receiver (~2 min)
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
-bin/firewall-e2e.sh                                 # firewall.allow: HTTP/MCP → JetStream → real executor → ufw, namespaced (~45 s, sudo)
+bin/firewall-e2e.sh                                 # firewall.allow: HTTP/MCP → JetStream → real executor → ufw, crash and recovery cases (~2.5 min, sudo)
+SPIKE_MODE=timing SPIKE_TIMING_RUNS=30 bin/firewall-e2e.sh   # like-for-like timing only; SPIKE_NATIVE_BIN=<other build> to compare
 ```

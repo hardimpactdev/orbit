@@ -41,6 +41,8 @@ for f in before.rules after.rules before6.rules after6.rules user.rules user6.ru
     cp "$M/usr/share/ufw/$f" "$M/etc/ufw/$f"
 done
 chmod 0640 "$M"/etc/ufw/*.rules
+# The packages' files belong to root, as dpkg installs them (ufw warns about any other owner).
+chown -R root:root "$M/etc/ufw" "$M/etc/default/ufw" "$M/usr/sbin/ufw" "$M/usr/lib/ufw" "$M/usr/share/ufw" "$M/usr/lib/python3/dist-packages/ufw"
 
 # The executor: its binary, the test key it pins, the firewall family only, Node 2, and the private bus.
 install -m 0755 "$AGENT" "$M/usr/local/bin/orbit-agent"

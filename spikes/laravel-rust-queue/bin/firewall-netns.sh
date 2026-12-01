@@ -42,13 +42,48 @@ check "the target root is an overlay on a private tmpfs" "$(in_target findmnt -n
 as_agent "$SPIKE_NATS_BIN" -a 10.231.0.1 -p 14222 -js -sd "$E/nats" >"$E/nats.log" 2>&1 &
 for _ in $(seq 1 100); do (exec 3<>/dev/tcp/10.231.0.1/14222) 2>/dev/null && break; sleep 0.1; done
 export SPIKE_NATS_URL=nats://10.231.0.1:14222
-as_agent env RUST_LOG=info "$B" engine:consume >"$E/engine.log" 2>&1 &
+# The Gateway's two processes, restartable for the crash cases: `start_engine LOG [FAULT]`, `start_serve [FAULT]`, `stop PID`.
+start_engine() {
+    local log=$1 before; before=$(grep -c "engine:consume ready" "$log" 2>/dev/null); before=${before:-0}
+    # setpriv directly, not the as_agent function: `$!` must be the Gateway process itself, not a subshell.
+    setpriv --reuid="$AGENT_UID" --regid="$AGENT_GID" --init-groups env RUST_LOG=info SPIKE_FAULT="${2:-}" SPIKE_STALL_MS="${3:-3000}" \
+        "$B" engine:consume >>"$log" 2>&1 &
+    STARTED=$!
+    for _ in $(seq 1 100); do [[ $(grep -c "engine:consume ready" "$log" 2>/dev/null) -gt $before ]] && break; sleep 0.1; done
+}
+start_serve() {
+    setpriv --reuid="$AGENT_UID" --regid="$AGENT_GID" --init-groups env RUST_LOG=info SPIKE_FAULT="${1:-}" "$B" serve >>"$E/serve.log" 2>&1 &
+    SERVE=$!
+    for _ in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/18431) 2>/dev/null && break; sleep 0.1; done
+}
+stop() { # only a process of this run's Gateway binary
+    [[ $(tr '\0' ' ' </proc/"$1"/cmdline 2>/dev/null) == "$B "* ]] || { echo "ABORT: $1 is not this run's Gateway"; exit 2; }
+    kill -TERM "$1"; for _ in $(seq 1 50); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; kill -KILL "$1"
+}
+alive() { kill -0 "$1" 2>/dev/null && echo running || echo dead; }
 as_agent "$B" bus:tap >"$E/tap.jsonl" 2>"$E/tap.err" &
-for _ in $(seq 1 100); do grep -q "engine:consume ready" "$E/engine.log" 2>/dev/null && break; sleep 0.1; done
-as_agent env RUST_LOG=info "$B" serve >"$E/serve.log" 2>&1 &
-for _ in $(seq 1 100); do (exec 3<>/dev/tcp/127.0.0.1/18431) 2>/dev/null && break; sleep 0.1; done
+start_engine "$E/engine.log"; ENGINE=$STARTED
+start_serve
 for _ in $(seq 1 150); do grep -q "nats bus waits for consumer node-2" "$E/target/executor.log" 2>/dev/null && break; sleep 0.1; done
 check "the executor joined the private bus and reported" "$(grep -c 'nats bus waits for consumer node-2' "$E/target/executor.log")" 1
+
+if [[ ${SPIKE_MODE:-} == timing ]]; then
+    # Like-for-like timing of one Gateway binary: a warm-up allow, then N repeats with fresh keys (zero changes on the Node).
+    N=${SPIKE_TIMING_RUNS:-20}
+    ms_now() { local t=${EPOCHREALTIME/./}; echo $((t / 1000)); }  # bash's own clock, in ms
+    curl -s -o /dev/null -H 'Content-Type: application/json' -H 'Idempotency-Key: t-warm' -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d '{"port":"8443","protocol":"tcp","source":"10.231.0.1"}'
+    sleep 6
+    for i in $(seq 1 "$N"); do
+        t0=$(ms_now)
+        out=$(curl -s -w '\n%{time_total}' -H 'Content-Type: application/json' -H "Idempotency-Key: t-$i" -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow -d '{"port":"8443","protocol":"tcp","source":"10.231.0.1"}')
+        id=$(head -n1 <<<"$out" | jq -r .data.id); t202=$(tail -n1 <<<"$out")
+        until [[ $(curl -s http://127.0.0.1:18431/api/v1/operations/$id | jq -r .data.status) =~ ^(succeeded|failed)$ ]]; do sleep 0.01; done
+        t1=$(ms_now)
+        jq -cn --argjson id "$id" --argjson a "$t202" --argjson t "$((t1 - t0))" --arg seq "$(as_agent sqlite3 "$DB_DATABASE" "select sequence || ':' || status from operations where id = $id")" \
+            '{id: $id, admit_ms: ($a * 1000), terminal_ms: $t, sequence_status: $seq}'
+    done | tee "$E/timing.jsonl"
+    exit 0
+fi
 
 API=http://127.0.0.1:18431/api/v1
 post() { # key-or-empty body [source-address] → "status body"
@@ -218,8 +253,122 @@ for op in "$OP" "$OP2" "$OP4" "$OP3"; do
 done | tee "$E/correlation.jsonl" | sed 's/^/  /'
 for f in before after-success after-failure; do echo "  ufw ($f):"; grep -E '^\[|Status' "$E/ufw-$f.txt" | sed 's/^/    /'; done
 
-check "every receipt decoded as the shared Receipt: none terminated as malformed" "$(grep -c 'message terminated' "$E/engine.log")" 0
+check "every receipt decoded as the shared Receipt: none terminated as malformed" "$(cat "$E"/engine*.log | grep -c 'message terminated')" 0
 check "receipts on the bus = receipts the engine consumed" "$(jq -s '[.[] | select(.subject == "orbit.receipts.2")] | length' "$E/tap.jsonl")" "$(grep -c 'receipt subject="orbit.receipts.2"' "$E/engine.log")"
+
+echo "== durable start and recovery"
+in_target chroot "$M" ufw --force enable >>"$E/ufw-disable.log" 2>&1
+stored_starts() { jq -s --argjson op "$1" '[.[] | select(.via == "jetstream" and .subject == "orbit.engine.start" and .body.operation == $op)] | length' "$E/tap.jsonl"; }
+step_of() { q "select status || ':' || sends || ':' || late from operation_engine_steps where operation_id = $1"; }
+run_of() { q "select status || ':' || ifnull(json_extract(state, '\$.swamp_run_id'), '-') from operations where id = $1"; }
+id_for_key() { q "select id from operations where idempotency_key = '$1'"; }
+ufw_has() { ufw_state | grep -c "^\[.*$1/tcp *ALLOW IN *10.231.0.1"; }
+done_case() { # key port → Operation id, after its run ended
+    local id; id=$(id_for_key "$1"); wait_terminal "$id"; sleep 0.3; echo "$id"
+}
+
+echo "-- D1 lost start event; two reconcilers at once republish it, two engines at once take it"
+stop "$ENGINE"
+stop "$SERVE"; start_serve start-publish-lost
+R=$(post k-d1 '{"port":"9201","protocol":"tcp","source":"10.231.0.1"}')
+D1=$(body_of "$R" | jq -r .data.id)
+check "202 queued with the run and step committed" "$(status_of "$R"):$(body_of "$R" | jq -r .data.status):$(run_of "$D1"):$(step_of "$D1")" "202:queued:queued:engine-$D1:pending:0:0"
+sleep 3.5
+check "no start event was stored" "$(stored_starts "$D1")" 0
+# Two one-shot reconcilers read the stalled run, then wait at a rendezvous; two engines (their own reconcilers held off) start
+# and subscribe; then both reconcilers publish at once, and the one stored event reaches both engines at once.
+BAR=$E/barrier; mkdir -p "$BAR"; chmod 0777 "$BAR"
+RECONCILERS=()
+for i in 1 2; do
+    setpriv --reuid="$AGENT_UID" --regid="$AGENT_GID" --init-groups env RUST_LOG=info SPIKE_RECONCILE_BARRIER="$BAR" \
+        "$B" engine:reconcile >"$E/reconcile-$i.log" 2>&1 &
+    RECONCILERS+=($!)
+done
+for _ in $(seq 1 100); do [[ $(ls "$BAR" | grep -c '^ready-') -ge 2 ]] && break; sleep 0.1; done
+check "both reconcilers read the run as stalled before either published" "$(ls "$BAR" | grep -c '^ready-')" 2
+start_engine "$E/engine.log" "" 600000; ENGINE=$STARTED
+start_engine "$E/engine2.log" "" 600000; ENGINE2=$STARTED
+touch "$BAR/go"
+for pid in "${RECONCILERS[@]}"; do
+    for _ in $(seq 1 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && { echo "ABORT: reconciler $pid did not end"; exit 2; }
+    wait "$pid"
+done
+D1=$(done_case k-d1)
+check "both reconcilers republished start-$D1" "$(grep -l "reconcile: stalled run operation=$D1 " "$E"/reconcile-[12].log | wc -l)" 2
+check "JetStream stored it once; both engines took it" "$(stored_starts "$D1"):$(grep -l "engine event subject=orbit.engine.start operation=$D1\$" "$E/engine.log" "$E/engine2.log" | wc -l)" 1:2
+check "one transition won: succeeded, one order at sends 1, the rule in ufw" "$(show "$D1" | jq -r .data.status):$(orders_for "$D1"):$(q "select sends from operation_engine_steps where operation_id = $D1"):$(ufw_has 9201)" "succeeded:1:1:1"
+stop "$ENGINE2"; stop "$ENGINE"; start_engine "$E/engine.log"; ENGINE=$STARTED
+
+echo "-- D2 ambiguous acknowledgment: stored once, replays deduplicated or harmless"
+stop "$SERVE"; start_serve start-ack-lost
+R=$(post k-d2 '{"port":"9202","protocol":"tcp","source":"10.231.0.1"}')
+D2=$(body_of "$R" | jq -r .data.id)
+check "202 although the acknowledgment was lost" "$(status_of "$R")" 202
+D2=$(done_case k-d2)
+check "succeeded on the stored event: one stored start, one order" "$(show "$D2" | jq -r .data.status):$(stored_starts "$D2"):$(orders_for "$D2")" "succeeded:1:1"
+printf '{"operation":%s}' "$D2" | as_agent "$B" bus:publish orbit.engine.start "start-$D2" >>"$E/publish.log" 2>&1
+printf '{"operation":%s}' "$D2" | as_agent "$B" bus:publish orbit.engine.start "start-$D2-after-window" >>"$E/publish.log" 2>&1
+sleep 1.5
+check "a replay with the same id is not stored again; one with a new id is, and changes nothing" "$(stored_starts "$D2"):$(orders_for "$D2"):$(step_of "$D2"):$(show "$D2" | jq -r .data.sequence)" "2:1:done:1:0:4"
+
+echo "-- D3 crash after the admission commit, before the start event"
+stop "$SERVE"; start_serve crash-after-admission-commit
+R=$(post k-d3 '{"port":"9203","protocol":"tcp","source":"10.231.0.1"}')
+sleep 0.3
+D3=$(id_for_key k-d3)
+check "the caller got no answer and the Gateway died; the run is committed" "$(status_of "$R"):$(alive "$SERVE"):$(run_of "$D3"):$(step_of "$D3")" "000:dead:queued:engine-$D3:pending:0:0"
+start_serve
+D3=$(done_case k-d3)
+R=$(post k-d3 '{"port":"9203","protocol":"tcp","source":"10.231.0.1"}')
+check "recovered: succeeded, one order; the caller's retry replays the same Operation" "$(show "$D3" | jq -r .data.status):$(orders_for "$D3"):$(ufw_has 9203):$(status_of "$R"):$(body_of "$R" | jq -r .data.id)" "succeeded:1:1:202:$D3"
+
+echo "-- D4 crash after the start event, before the 202"
+stop "$SERVE"; start_serve crash-after-start-publish
+R=$(post k-d4 '{"port":"9204","protocol":"tcp","source":"10.231.0.1"}')
+D4=$(id_for_key k-d4)
+check "the caller got no answer and the Gateway died" "$(status_of "$R"):$(alive "$SERVE")" "000:dead"
+start_serve
+D4=$(done_case k-d4)
+R=$(post k-d4 '{"port":"9204","protocol":"tcp","source":"10.231.0.1"}')
+check "the run went on: succeeded, one stored start, one order; the retry replays it" "$(show "$D4" | jq -r .data.status):$(stored_starts "$D4"):$(orders_for "$D4"):$(status_of "$R"):$(body_of "$R" | jq -r .data.id)" "succeeded:1:1:202:$D4"
+
+echo "-- D5 engine crash after the step was marked sent, before its deadline and order"
+stop "$ENGINE"
+start_engine "$E/engine.log" crash-after-send-commit; ENGINE=$STARTED
+R=$(post k-d5 '{"port":"9205","protocol":"tcp","source":"10.231.0.1"}')
+D5=$(body_of "$R" | jq -r .data.id)
+for _ in $(seq 1 50); do [[ $(alive "$ENGINE") == dead ]] && break; sleep 0.1; done
+check "the engine died with the step sent and nothing published" "$(alive "$ENGINE"):$(step_of "$D5"):$(orders_for "$D5")" "dead:sent:1:0:0"
+start_engine "$E/engine.log"; ENGINE=$STARTED
+D5=$(done_case k-d5)
+check "the reconciler's nudge resent it after its resend time: succeeded with one order at sends 2" "$(show "$D5" | jq -r .data.status):$(orders_for "$D5"):$(step_of "$D5"):$(ufw_has 9205)" "succeeded:1:done:2:0:1"
+
+echo "-- D6 engine crash after recording the receipt, before acknowledging it"
+stop "$ENGINE"
+start_engine "$E/engine.log" crash-after-receipt-commit; ENGINE=$STARTED
+R=$(post k-d6 '{"port":"9206","protocol":"tcp","source":"10.231.0.1"}')
+D6=$(body_of "$R" | jq -r .data.id)
+for _ in $(seq 1 100); do [[ $(alive "$ENGINE") == dead ]] && break; sleep 0.1; done
+check "the engine died with the step done and the run open" "$(alive "$ENGINE"):$(step_of "$D6"):$(show "$D6" | jq -r .data.status)" "dead:done:1:0:running"
+start_engine "$E/engine.log"; ENGINE=$STARTED
+D6=$(done_case k-d6)
+check "the reconciler ended it: succeeded, the rule active" "$(show "$D6" | jq -r .data.status):$(q "select status from firewall_rules where port = '9206'"):$(ufw_has 9206)" "succeeded:active:1"
+for _ in $(seq 1 450); do [[ $(step_of "$D6") == done:1:1 ]] && break; sleep 0.1; done
+check "the unacknowledged receipt came back after ack_wait and counted as late only" "$(step_of "$D6"):$(show "$D6" | jq -r '"\(.data.status):\(.data.sequence)"')" "done:1:1:succeeded:4"
+
+echo "-- D7 a duplicate receipt, replayed with a new message id"
+BEFORE_D1="$(show "$D1" | jq -c '[.data.status, .data.sequence, .data.result]'):$(q "select status from firewall_rules where port = '9201'")"
+LATE=$(q "select late from operation_engine_steps where operation_id = $D1")
+jq -s -c --arg op "$D1:ensure-0" '[.[] | select(.subject == "orbit.receipts.2" and .body.line.operation == $op and .body.line.status == "applied")][0].body' "$E/tap.jsonl" \
+    | as_agent "$B" bus:publish orbit.receipts.2 "dup-$D1" >>"$E/publish.log" 2>&1
+for _ in $(seq 1 50); do [[ $(step_of "$D1") == "done:1:$((LATE + 1))" ]] && break; sleep 0.1; done
+check "counted late; the Operation and rule unchanged" "$(step_of "$D1"):$(show "$D1" | jq -c '[.data.status, .data.sequence, .data.result]'):$(q "select status from firewall_rules where port = '9201'")" "done:1:$((LATE + 1)):$BEFORE_D1"
+
+echo "-- every recovered run: one order each, despite two engines and the restarts"
+for id in "$D1" "$D2" "$D3" "$D4" "$D5" "$D6"; do echo -n "$(orders_for "$id")"; done > "$E/d-orders.txt"
+check "orders per run D1..D6" "$(cat "$E/d-orders.txt")" 111111
+check "no receipt terminated as malformed in any engine" "$(cat "$E"/engine*.log | grep -c 'message terminated')" 0
 
 echo "== the executor's view"
 grep -E "ufw.ensure_rule|refused" "$E/target/executor.log" | sed 's/^/  executor: /' | head -5

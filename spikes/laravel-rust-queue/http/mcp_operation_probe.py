@@ -91,7 +91,8 @@ for side in ports:
     _, _, body = rpc(side, "127.0.10.2", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     entries[side] = {t["name"]: t for t in body["result"]["tools"]}
 check("operation-show entry identical", entries["php"].get("operation-show") == entries["rust"].get("operation-show") is not None)
-check("rust catalogue is exactly the three ported tools", sorted(entries["rust"]) == ["activity-list", "activity-show", "operation-show"],
+check("firewall-allow entry identical", entries["php"].get("firewall-allow") == entries["rust"].get("firewall-allow") is not None)
+check("rust catalogue is exactly the four ported tools", sorted(entries["rust"]) == ["activity-list", "activity-show", "firewall-allow", "operation-show"],
       json.dumps(sorted(entries["rust"])))
 
 print("== the alert Activity names its Operation")

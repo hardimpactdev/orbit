@@ -367,6 +367,35 @@ impl BusTap {
     }
 }
 
+/// One reconciler pass (src/engine.rs), as engine:consume runs every SPIKE_RECONCILE_MS.
+#[derive(clap::Parser)]
+#[command(name = "engine:reconcile")]
+struct EngineReconcile;
+
+#[laravel::console::command]
+impl EngineReconcile {
+    async fn handle(self, _console: &mut Console) -> laravel::Result<()> {
+        engine::reconcile_runs().await
+    }
+}
+
+/// A probe: publishes stdin to a JetStream subject with a message id, as a duplicate receipt (src/engine.rs).
+#[derive(clap::Parser)]
+#[command(name = "bus:publish")]
+struct BusPublish {
+    subject: String,
+    msg_id: String,
+}
+
+#[laravel::console::command]
+impl BusPublish {
+    async fn handle(self, _console: &mut Console) -> laravel::Result<()> {
+        let mut body = Vec::new();
+        std::io::stdin().read_to_end(&mut body).map_err(|e| laravel::abort_with(400, e.to_string()))?;
+        engine::publish_raw(self.subject, self.msg_id, body).await
+    }
+}
+
 fn var(name: &str, default: &str) -> String {
     std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_owned())
 }
@@ -424,6 +453,8 @@ fn main() -> ExitCode {
             commands.add::<ServeAlerts>();
             commands.add::<EngineConsume>();
             commands.add::<BusTap>();
+            commands.add::<BusPublish>();
+            commands.add::<EngineReconcile>();
         })
         .run()
 }

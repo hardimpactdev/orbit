@@ -9,14 +9,15 @@
 //!    protected-access skip (a succeeded Operation with `skipped: firewall.rule_exists`, no rule and no order), the rule
 //!    identity (409 `firewall.rule_conflict`, 409 `firewall.rule_overlap`, a repeat reuses the row), the rule saved as
 //!    `provisioning`, and the queued Operation under the Node's firewall lock (409 `operation.target_busy`).
-//! 5. The 202 with `OperationData::fromModel()->toArray()`; after the commit the engine starts the run (crate::engine).
+//! 5. In the same transaction the bound run and its step `ensure-0` (Engine::start); after the commit the start event, then
+//!    the 202 with `OperationData::fromModel()->toArray()` (chart: proposed durable start, now built).
 //!
 //! Idempotency-Key (HandleOperationIdempotency, OperationIdempotency, OperationRequestFingerprint) runs after node access and
 //! before the Form Request: a malformed key is a 422; a key this kind already has replays that Operation with a 202 when the
 //! fingerprint matches, else 409 `operation.idempotency_conflict`; a new key is stored on the Operation it admits.
 //!
 //! Not reproduced (see README): key aliases (no firewall path makes one), the top-level JSON inspector, the role and managed rules among the protected entries (only 22, the
-//! public SSH port and the VPN port), the Swamp SSH intent (`input.firewall.ssh`), and the queued start job.
+//! public SSH port and the VPN port), and the Swamp SSH intent (`input.firewall.ssh`).
 
 use std::net::SocketAddr;
 
@@ -72,12 +73,14 @@ pub async fn admitted(peer: SocketAddr, node: &str, content: &[u8], key: Key, re
     match admit(peer, node, content, key, request_id).await {
         Ok(((status, body, _), started)) => {
             if let Some(operation) = started {
-                // StartAdmittedSwampRun: after the commit, outside the request.
-                laravel::task::spawn(async move {
-                    if let Err(e) = engine::start(operation).await {
-                        tracing::error!(operation, error = %e, "engine start failed");
-                    }
-                });
+                // The run and its step committed with the Operation; the start event goes out before the 202. A lost or
+                // unacknowledged publish still answers 202: the persisted run is the intent, and the reconciler republishes
+                // its start event under the same message id.
+                engine::crash("crash-after-admission-commit");
+                if let Err(e) = engine::publish_start(operation).await {
+                    tracing::error!(operation, error = %e, "start event not confirmed; the reconciler restarts the run");
+                }
+                engine::crash("crash-after-start-publish");
             }
             (status, body)
         }
@@ -352,6 +355,8 @@ fn now() -> String {
 
 /// StoreFirewallRuleAction::execute in one transaction, under the process's writer.
 async fn store(node: &TargetNode, data: &Allow, caller: i64, keyed: Option<&(String, String)>, request_id: &str) -> laravel::Result<(Answer, Option<i64>)> {
+    // The route is a Node read outside the transaction (EngineKinds::routes); the run is recorded only on the engine path.
+    let routed = node.platform != "linux" || engine::routed(node.id).await?;
     let _writer = WRITER.lock().await;
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
@@ -456,11 +461,13 @@ async fn store(node: &TargetNode, data: &Allow, caller: i64, keyed: Option<&(Str
             return Ok((answer, None));
         }
     };
-    tx.query("update operations set state = ? where id = ?")
-        .bind(json!({"swamp_start": {"key": format!("operation:{id}"), "workflow": "operation-firewall-direct"}}).to_string())
-        .bind(id)
-        .statement()
-        .await?;
+    if !routed {
+        // The PHP Gateway would run the Swamp workflow; this spike has none, so the request is refused and nothing is kept.
+        tx.rollback().await?;
+        return Ok((error(StatusCode::SERVICE_UNAVAILABLE, "spike.swamp_fallback_unavailable",
+            "This spike runs firewall.allow only on the engine.", json!({})), None));
+    }
+    engine::record_start(&mut tx, id, node.id).await?;
     let body = operation_data(&mut tx, id, false).await?;
     tx.commit().await?;
     Ok(((StatusCode::ACCEPTED, json!({"data": body, "meta": {"request_id": request_id}}), None), Some(id)))

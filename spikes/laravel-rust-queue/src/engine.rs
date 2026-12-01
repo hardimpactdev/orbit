@@ -1,21 +1,20 @@
 //! The Gateway engine for `firewall.allow` (PHP: Engine, EngineBus, FirewallEngineFlow, FirewallIntentProjection), on the
 //! machine bus: NATS JetStream with the PHP Gateway's streams and consumers.
 //!
-//! - `start`: what StartAdmittedSwampRun does after the admission commits: `running`, the route check (ORBIT_ENGINE_KINDS
-//!   lists the kind and the Node's `NODES` report lists `ufw.ensure_rule`), the bind (`swamp_run_id = engine-<id>`), the
-//!   step `ensure-0` and `state.engine`, then the start event on `ENGINE`.
+//! - Admission (crate::firewall) records the bound run and its step with the Operation (`record_start`) and publishes the
+//!   start event before the 202 (`publish_start`): the approved chart's durable start. The first transition sets it running.
 //! - `engine:consume` (EngineConsumeCommand): the streams, then the `gateway-engine` and `gateway-receipts` push consumers.
 //!   A start or deadline event advances the run: a ready step is signed and published to `ORDERS` with its deadline on
 //!   `ENGINE` (a JetStream message schedule), and a step past its resend time is sent again with a new nonce. A receipt is
 //!   recorded on its step as Engine::record does, then the run advances; at its end FirewallEngineFlow::finish projects the
-//!   terminal Operation and rule.
+//!   terminal Operation and rule. Its reconciler (`reconcile_runs`) restarts a stalled run from the persisted intent.
 //!
 //! The order, its rule input and the receipt are the executor's own types from `orbit-executor-core`:
 //! [`orbit_executor_core::order::Payload`], [`orbit_executor_core::ufw::RuleInput`] and
 //! [`orbit_executor_core::receipt::Receipt`].
 //!
-//! Spike limits (see README): one writer per process instead of row locks, no nkey or auth callout (SPIKE_NATS_URL), the
-//! kind's one step only (no failure, optional, wait, receipt-bound or cancel paths), and no reconciler nudge.
+//! Spike limits (see README): SQLite's single writer claimed per transaction instead of row locks, no nkey or auth callout
+//! (SPIKE_NATS_URL), and the kind's one step only (no failure, optional, wait, receipt-bound or cancel paths).
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -55,6 +54,10 @@ pub fn now_ms() -> i64 {
 
 fn now() -> String {
     laravel::time::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn now_text() -> String {
+    now()
 }
 
 fn zulu(ms: i64) -> String {
@@ -170,7 +173,6 @@ fn signing_key() -> laravel::Result<ed25519_dalek::SigningKey> {
 struct OpRow {
     id: i64,
     kind: String,
-    node_id: Option<i64>,
     input: String,
     state: Option<String>,
     status: String,
@@ -198,7 +200,7 @@ struct StepRow {
 const TERMINAL: &[&str] = &["succeeded", "failed", "cancelled", "interrupted"];
 
 async fn operation(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Option<OpRow>> {
-    tx.query("select id, kind, node_id, input, state, status, current_step from operations where id = ?").bind(id).select_one_as::<OpRow>().await
+    tx.query("select id, kind, input, state, status, current_step from operations where id = ?").bind(id).select_one_as::<OpRow>().await
 }
 
 async fn steps(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Vec<StepRow>> {
@@ -234,49 +236,58 @@ async fn change(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, sets: &str, b
     Ok(())
 }
 
-/// StartAdmittedSwampRun → StartSwampRun::start → Engine::start, for the engine path.
-pub async fn start(id: i64) -> laravel::Result<()> {
-    let node = {
-        let _writer = WRITER.lock().await;
-        let db = gateway_db()?;
-        let mut tx = db.begin().await?;
-        let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
-        if row.status != "queued" {
-            return Ok(());
-        }
-        change(&mut tx, id, "status = ?, started_at = ?", vec![json!("running"), json!(now())]).await?;
-        tx.commit().await?;
-        row.node_id.unwrap_or_default()
-    };
-    // EngineKinds::routes: the kind is on the engine and the Node's executor reported the primitive.
-    let listed = std::env::var("ORBIT_ENGINE_KINDS").unwrap_or_default().split(',').any(|k| k.trim() == crate::firewall::KIND);
-    let routed = listed && node_actions(node).await?.iter().any(|a| a == ACTION);
-    let _writer = WRITER.lock().await;
-    let db = gateway_db()?;
-    let mut tx = db.begin().await?;
-    let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
-    if !routed {
-        // The PHP Gateway runs the Swamp workflow here; this spike has none, so the Operation fails visibly.
-        terminal(&mut tx, &row, "failed", Some("spike.swamp_fallback_unavailable"), Some("engine-route"),
-            &json!({"error_code": "spike.swamp_fallback_unavailable"}), None).await?;
-        tx.commit().await?;
-        return Ok(());
+/// A probe's fault point: SPIKE_FAULT lists the points this process fails at (crash tests only).
+pub fn fault(point: &str) -> bool {
+    std::env::var("SPIKE_FAULT").is_ok_and(|v| v.split(',').any(|p| p == point))
+}
+
+/// Aborts the process, with no unwinding and no cleanup, at a listed fault point.
+pub fn crash(point: &str) {
+    if fault(point) {
+        eprintln!("fault: abort at {point}");
+        std::process::abort();
     }
-    let mut state = state_of(&row);
-    state["swamp_run_id"] = json!(format!("engine-{id}"));
-    change(&mut tx, id, "dispatched_at = ?, state = ?", vec![json!(now()), state.clone()]).await?;
+}
+
+/// EngineKinds::routes: the kind is on the engine and the Node's executor reported the primitive.
+pub async fn routed(node: i64) -> laravel::Result<bool> {
+    let listed = std::env::var("ORBIT_ENGINE_KINDS").unwrap_or_default().split(',').any(|k| k.trim() == crate::firewall::KIND);
+    Ok(listed && node_actions(node).await?.iter().any(|a| a == ACTION))
+}
+
+/// Engine::start inside the admission transaction (chart step "Record step, start event"): the bound run and its one step
+/// commit with the Operation, so the persisted intent alone can start the run again.
+pub async fn record_start(tx: &mut laravel::db::AnyTransaction<'_>, id: i64, node: i64) -> laravel::Result<()> {
     let at = now();
     tx.query("insert into operation_engine_steps (operation_id, name, node_id, action, target, after, status, sends, budget_ms, resend_ms,
-              on_failure, optional, created_at, updated_at) values (?, ?, ?, ?, ?, '[]', 'pending', 0, ?, ?, 0, 0, ?, ?)
-              on conflict (operation_id, name) do nothing")
-        .bind(id).bind(STEP).bind(node).bind(ACTION).bind(node.to_string()).bind(BUDGET_MS).bind(RESEND_MS).bind(at.clone()).bind(at)
+              on_failure, optional, created_at, updated_at) values (?, ?, ?, ?, ?, '[]', 'pending', 0, ?, ?, 0, 0, ?, ?)")
+        .bind(id).bind(STEP).bind(node).bind(ACTION).bind(node.to_string()).bind(BUDGET_MS).bind(RESEND_MS).bind(at.clone()).bind(at.clone())
         .statement()
         .await?;
-    state["engine"] = json!({"started_ms": now_ms(), "finished_ms": null});
-    change(&mut tx, id, "state = ?", vec![state]).await?;
-    tx.commit().await?;
-    drop(_writer);
-    publish("orbit.engine.start".into(), headers(&[("Nats-Msg-Id", format!("start-{id}"))]), json!({"operation": id}).to_string().into_bytes()).await
+    let state = json!({"swamp_run_id": format!("engine-{id}"), "engine": {"started_ms": now_ms(), "finished_ms": null}});
+    tx.query("update operations set state = ?, dispatched_at = ? where id = ?").bind(state.to_string()).bind(at).bind(id).statement().await?;
+    Ok(())
+}
+
+/// EngineBus::publishStart: the start event, `Nats-Msg-Id: start-<id>`, so a republish within the stream's 120 s duplicate
+/// window is stored once; after it, a second event finds the run started and changes nothing.
+pub async fn publish_start(id: i64) -> laravel::Result<()> {
+    if fault("start-publish-lost") {
+        return Err(fail("fault: start event not published"));
+    }
+    publish("orbit.engine.start".into(), headers(&[("Nats-Msg-Id", format!("start-{id}"))]), json!({"operation": id}).to_string().into_bytes()).await?;
+    if fault("start-ack-lost") {
+        // Published and stored, but the caller cannot know it.
+        return Err(fail("fault: start event acknowledgment lost"));
+    }
+    Ok(())
+}
+
+/// The first write of a transaction: the Operation's row, as PHP's `lockForUpdate`. SQLite has one writer, so taking it before
+/// any read serializes this transaction against every other process's writes and gives its reads a current snapshot.
+async fn claim(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<()> {
+    tx.query("update operations set id = id where id = ?").bind(id).statement().await?;
+    Ok(())
 }
 
 /// Engine::progress: the steps in a Swamp run's progress shape, keyed by name.
@@ -322,6 +333,7 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         let _writer = WRITER.lock().await;
         let db = gateway_db()?;
         let mut tx = db.begin().await?;
+        claim(&mut tx, id).await?;
         let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
         if !owns(&row) || TERMINAL.contains(&row.status.as_str()) {
             return Ok(());
@@ -347,8 +359,17 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
                     continue;
                 }
                 let first = step.first_sent_ms.unwrap_or(now);
-                step_update(&mut tx, step.id, "status = 'sent', sends = sends + 1, first_sent_ms = ?, resend_at_ms = ?",
-                    vec![json!(first), json!(now + step.resend_ms)]).await?;
+                // Compare and set on the state this transaction read: a concurrent advance that moved the step first wins.
+                let moved = tx
+                    .query("update operation_engine_steps set status = 'sent', sends = sends + 1, first_sent_ms = ?, resend_at_ms = ?, updated_at = ?
+                            where id = ? and status = ? and sends = ?")
+                    .bind(first).bind(now + step.resend_ms).bind(now_text()).bind(step.id).bind(step.status.clone()).bind(step.sends)
+                    .statement()
+                    .await?
+                    .rows_affected();
+                if moved != 1 {
+                    continue;
+                }
                 let sent = step.sends + 1;
                 sends.push((StepRow { status: "sent".into(), sends: sent, first_sent_ms: Some(first), resend_at_ms: Some(now + step.resend_ms), ..step }, sent));
             }
@@ -367,8 +388,16 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
         }
         state["native_progress"] = progress(id, &all);
         let current = if end.is_some() { Value::Null } else { sends.last().map_or_else(|| json!(row.current_step), |(s, _)| json!(s.name)) };
-        change(&mut tx, id, "state = ?, current_step = ?", vec![state, current]).await?;
+        if row.status == "queued" {
+            // StartSwampRun::begin, folded into the run's first transition.
+            change(&mut tx, id, "state = ?, current_step = ?, status = 'running', started_at = ?", vec![state, current, json!(now_text())]).await?;
+        } else {
+            change(&mut tx, id, "state = ?, current_step = ?", vec![state, current]).await?;
+        }
         tx.commit().await?;
+    }
+    if !sends.is_empty() {
+        crash("crash-after-send-commit");
     }
     if !sends.is_empty() && send(id, &sends).await? {
         return Box::pin(advance(id, false)).await;
@@ -468,6 +497,7 @@ pub async fn on_receipt(node: i64, receipt: Receipt) -> laravel::Result<()> {
         let _writer = WRITER.lock().await;
         let db = gateway_db()?;
         let mut tx = db.begin().await?;
+        claim(&mut tx, id).await?;
         let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
         if !owns(&row) {
             return Ok(());
@@ -479,6 +509,7 @@ pub async fn on_receipt(node: i64, receipt: Receipt) -> laravel::Result<()> {
         record(&mut tx, &step, &line).await?;
         tx.commit().await?;
     }
+    crash("crash-after-receipt-commit");
     advance(id, false).await
 }
 
@@ -525,6 +556,7 @@ async fn finish(id: i64) -> laravel::Result<()> {
     let _writer = WRITER.lock().await;
     let db = gateway_db()?;
     let mut tx = db.begin().await?;
+    claim(&mut tx, id).await?;
     let Some(row) = operation(&mut tx, id).await? else { return Ok(()) };
     if TERMINAL.contains(&row.status.as_str()) {
         return Ok(());
@@ -595,9 +627,16 @@ pub async fn consume() -> laravel::Result<()> {
         .map_err(fail)?;
     let mut receipts = receipts.messages().await.map_err(fail)?;
     let mut events = events.messages().await.map_err(fail)?;
+    let every = std::env::var("SPIKE_RECONCILE_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000);
+    let mut reconcile = tokio::time::interval(Duration::from_millis(every));
     tracing::info!("engine:consume ready");
     loop {
         tokio::select! {
+            _ = reconcile.tick() => {
+                if let Err(e) = reconcile_runs().await {
+                    tracing::error!(error = %e, "reconcile failed");
+                }
+            }
             Some(message) = receipts.next() => {
                 let message = message.map_err(fail)?;
                 let handled = handle_receipt(&message).await;
@@ -611,6 +650,96 @@ pub async fn consume() -> laravel::Result<()> {
             _ = tokio::signal::ctrl_c() => return Ok(()),
         }
     }
+}
+
+/// The reconciler (PHP: Engine::nudgeIfStalled), from the persisted intent alone. A run that is stalled longer than
+/// SPIKE_STALL_MS (default 3 s) gets the event that moves it on: a queued run whose start event was lost or never sent gets
+/// its start event again (`start-<id>`); a running run gets a deadline (`nudge-<id>-<step state>-<sends>`), which resends an
+/// overdue or pending step, or projects an ended run. Message ids make concurrent reconcilers publish each event once within
+/// the duplicate window; past it, the transition's compare-and-set makes a second event change nothing.
+pub async fn reconcile_runs() -> laravel::Result<()> {
+    #[derive(laravel::db::FromRow)]
+    struct Open {
+        id: i64,
+        status: String,
+        state: Option<String>,
+        step_status: Option<String>,
+        sends: Option<i64>,
+        resend_at_ms: Option<i64>,
+    }
+    let stall: i64 = std::env::var("SPIKE_STALL_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(3_000);
+    let open = gateway_db()?
+        .query("select o.id, o.status, o.state, s.status as step_status, s.sends, s.resend_at_ms from operations o
+                left join operation_engine_steps s on s.operation_id = o.id and s.name = ?
+                where o.kind = ? and o.status in ('queued', 'running') and json_extract(o.state, '$.swamp_run_id') = 'engine-' || o.id")
+        .bind(STEP)
+        .bind(crate::firewall::KIND)
+        .select_as::<Open>()
+        .await?;
+    let now = now_ms();
+    let mut events = Vec::new();
+    for run in open {
+        let state: Value = run.state.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+        let started = state["engine"]["started_ms"].as_i64().unwrap_or(now);
+        let stalled = Stalled { id: run.id, status: &run.status, step: run.step_status.as_deref(), sends: run.sends.unwrap_or_default(),
+            resend_at_ms: run.resend_at_ms, started_ms: started, ended: !state["engine"]["finished_ms"].is_null() };
+        if let Some((subject, msg_id)) = stalled.event(now, stall) {
+            events.push((run.id, subject, msg_id));
+        }
+    }
+    barrier();
+    for (id, subject, msg_id) in events {
+        tracing::warn!(operation = id, subject, msg_id, "reconcile: stalled run");
+        publish(subject.into(), headers(&[("Nats-Msg-Id", msg_id)]), json!({"operation": id}).to_string().into_bytes()).await?;
+    }
+    Ok(())
+}
+
+/// A probe's rendezvous (SPIKE_RECONCILE_BARRIER=<dir>): after reading the runs, mark this pass ready and wait, at most 20 s,
+/// for the harness's `go`, so concurrent passes all read before any publishes.
+fn barrier() {
+    let Ok(dir) = std::env::var("SPIKE_RECONCILE_BARRIER") else { return };
+    let dir = std::path::Path::new(&dir);
+    let _ = std::fs::write(dir.join(format!("ready-{}", std::process::id())), b"");
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !dir.join("go").exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// One open run as the reconciler reads it.
+struct Stalled<'a> {
+    id: i64,
+    status: &'a str,
+    step: Option<&'a str>,
+    sends: i64,
+    resend_at_ms: Option<i64>,
+    started_ms: i64,
+    ended: bool,
+}
+
+impl Stalled<'_> {
+    /// The event that moves a run stalled past `stall` ms on, with the message id that makes concurrent reconcilers publish it
+    /// once, or none while it is moving.
+    fn event(&self, now: i64, stall: i64) -> Option<(&'static str, String)> {
+        let (id, sends) = (self.id, self.sends);
+        let late = now - self.started_ms > stall;
+        match (self.status, self.step) {
+            _ if self.ended => Some(("orbit.engine.deadline", format!("nudge-{id}-end"))),
+            ("queued", Some("pending")) if late => Some(("orbit.engine.start", format!("start-{id}"))),
+            ("running", Some("pending")) if late => Some(("orbit.engine.deadline", format!("nudge-{id}-pending-{sends}"))),
+            ("running", Some("sent")) if now > self.resend_at_ms.unwrap_or(i64::MAX).saturating_add(stall) => {
+                Some(("orbit.engine.deadline", format!("nudge-{id}-sent-{sends}")))
+            }
+            ("running", Some("done" | "failed")) if late => Some(("orbit.engine.deadline", format!("nudge-{id}-ended-{sends}"))),
+            _ => None,
+        }
+    }
+}
+
+/// `bus:publish`: a probe that publishes stdin to a subject on JetStream with a message id, as a duplicate receipt or event.
+pub async fn publish_raw(subject: String, msg_id: String, body: Vec<u8>) -> laravel::Result<()> {
+    publish(subject, headers(&[("Nats-Msg-Id", msg_id)]), body).await
 }
 
 enum Handled {
@@ -675,8 +804,8 @@ pub async fn tap() -> laravel::Result<()> {
         client.subscribe("orbit.receipts.*").await.map_err(fail)?,
         client.subscribe("orbit.engine.>").await.map_err(fail)?,
     ]);
-    // A message schedule's deadline is appended by the server, not published: a read-only ordered consumer on the ENGINE
-    // stream sees it where a plain subscriber may not.
+    // What the ENGINE stream stored: a message schedule's deadline is appended by the server, which a plain subscriber does not
+    // see, and a deduplicated republish is not stored twice. A read-only ordered consumer reads the stored messages.
     let deadlines = loop {
         match js.get_stream("ENGINE").await {
             Ok(stream) => break stream,
@@ -686,7 +815,7 @@ pub async fn tap() -> laravel::Result<()> {
     let mut deadlines = deadlines
         .create_consumer(consumer::push::OrderedConfig {
             deliver_subject: client.new_inbox(),
-            filter_subject: "orbit.engine.deadline".into(),
+            filter_subjects: vec!["orbit.engine.start".into(), "orbit.engine.deadline".into()],
             deliver_policy: consumer::DeliverPolicy::All,
             ..Default::default()
         })
@@ -716,5 +845,28 @@ pub async fn tap() -> laravel::Result<()> {
             }
             else => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Stalled;
+
+    fn run(status: &'static str, step: &'static str, sends: i64, resend_at_ms: Option<i64>, ended: bool) -> Stalled<'static> {
+        Stalled { id: 9, status, step: Some(step), sends, resend_at_ms, started_ms: 1_000, ended }
+    }
+
+    #[test]
+    fn a_stalled_run_gets_the_event_that_moves_it_and_a_moving_run_none() {
+        // A queued run whose start event was lost: its start event again, under the admission's own message id.
+        assert_eq!(run("queued", "pending", 0, None, false).event(5_000, 3_000), Some(("orbit.engine.start", "start-9".into())));
+        assert_eq!(run("queued", "pending", 0, None, false).event(3_000, 3_000), None, "not stalled yet");
+        // A sent step past its resend time and the grace: a deadline, once per send.
+        assert_eq!(run("running", "sent", 1, Some(11_000), false).event(14_001, 3_000), Some(("orbit.engine.deadline", "nudge-9-sent-1".into())));
+        assert_eq!(run("running", "sent", 1, Some(11_000), false).event(13_000, 3_000), None, "its own deadline may still come");
+        // A recorded result whose run did not end, and an ended run whose projection did not land.
+        assert_eq!(run("running", "done", 1, Some(11_000), false).event(5_000, 3_000), Some(("orbit.engine.deadline", "nudge-9-ended-1".into())));
+        assert_eq!(run("running", "done", 1, Some(11_000), true).event(5_000, 3_000), Some(("orbit.engine.deadline", "nudge-9-end".into())));
+        assert_eq!(run("running", "pending", 2, None, false).event(5_000, 3_000), Some(("orbit.engine.deadline", "nudge-9-pending-2".into())));
     }
 }
