@@ -28,7 +28,7 @@ use laravel::config::database::ConnectionConfig as DatabaseConnection;
 use laravel::config::queue::{DatabaseFailedJobs, RedisQueue};
 use laravel::config::redis::ConnectionConfig;
 use laravel::console::{Console, clap};
-use laravel::queue::{Attempt, Queueable, job};
+use laravel::queue::{Attempt, Next, Queueable, job, middleware};
 use laravel::time::ToSpan;
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
@@ -42,8 +42,78 @@ pub struct SendOperationOverdueAlert {
     pub payload: Map<String, Value>,
 }
 
+/// Opt-in durable origin guard (SPIKE_ALERT_IDEMPOTENCY=1 in the worker's environment), around `handle`: the first
+/// attempt to claim an origin request id in `spike_alert_claims` (an atomic insert, ON CONFLICT(request_id) DO NOTHING)
+/// runs the job, then marks the claim `completed`, which means only that `handle` returned: the webhook's outcome,
+/// delivered or rejected, stays in the Activity row's receipt; any later dispatch of that origin is skipped and counted on the claim row, as
+/// `skipped_after_completed` or, when the claim was never confirmed, `skipped_unresolved`. An unresolved claim alone
+/// cannot tell a worker that died before the send from one that died after it.
+///
+/// SPIKE_GUARD_CRASH=after-claim:<origin> or after-send:<origin> aborts the worker process at that point, for probes.
+#[middleware]
+pub async fn once_per_origin(next: Next, request_id: String) -> laravel::Result<()> {
+    let guarded = std::env::var("SPIKE_ALERT_IDEMPOTENCY").as_deref() == Ok("1") && !request_id.is_empty();
+    tracing::info!(request_id, guarded, "overdue alert attempt");
+    // Probe instrumentation: a durable record of every attempt, written first, so a worker that dies still leaves one
+    // (log lines can be lost with the process). Only when the probe created the table.
+    if std::env::var("SPIKE_ALERT_ATTEMPTS").as_deref() == Ok("1") {
+        laravel::db::connection("gateway")?
+            .query("insert into spike_alert_attempts (request_id, at) values (?, ?)")
+            .bind(request_id.clone())
+            .bind(laravel::time::Timestamp::now().as_millisecond())
+            .statement()
+            .await?;
+    }
+    if !guarded {
+        return next.run().await;
+    }
+    let now = || laravel::time::Timestamp::now().as_millisecond();
+    let claimed = laravel::db::connection("gateway")?
+        // Only a conflict on the origin key means "already claimed"; any other constraint failure is an error.
+        .query("insert into spike_alert_claims (request_id, state, claimed_at, skipped_after_completed, skipped_unresolved)
+                values (?, 'claimed', ?, 0, 0) on conflict(request_id) do nothing")
+        .bind(request_id.clone())
+        .bind(now())
+        .statement()
+        .await?
+        .rows_affected()
+        == 1;
+    if !claimed {
+        laravel::db::connection("gateway")?
+            .query("update spike_alert_claims set skipped_after_completed = skipped_after_completed + (state = 'completed'),
+                    skipped_unresolved = skipped_unresolved + (state = 'claimed'), last_skip_at = ? where request_id = ?")
+            .bind(now())
+            .bind(request_id.clone())
+            .statement()
+            .await?;
+        tracing::warn!(request_id, "overdue alert already claimed: this dispatch is skipped");
+        return Ok(());
+    }
+    crash_point("after-claim", &request_id);
+    next.run().await?;
+    crash_point("after-send", &request_id);
+    laravel::db::connection("gateway")?
+        .query("update spike_alert_claims set state = 'completed', completed_at = ? where request_id = ?")
+        .bind(now())
+        .bind(request_id)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Aborts the process (no unwinding, no cleanup) when SPIKE_GUARD_CRASH names this point and origin.
+fn crash_point(point: &str, request_id: &str) {
+    if std::env::var("SPIKE_GUARD_CRASH").is_ok_and(|v| v == format!("{point}:{request_id}")) {
+        std::process::abort();
+    }
+}
+
 #[job(name = "orbit.operation_overdue_alert", queue = "orbit-alerts", tries = 1, timeout = 30.seconds())]
 impl SendOperationOverdueAlert {
+    fn middleware(&self) -> once_per_origin {
+        once_per_origin(self.payload.get("request_id").and_then(Value::as_str).unwrap_or_default().to_owned())
+    }
+
     /// OperationOverdueAlerts::send(): a running Activity row, the webhook, then the outcome on the row. As in PHP, a
     /// failed Activity write is reported and the webhook still goes out; the job itself never fails.
     async fn handle(self, attempt: &Attempt) -> laravel::Result<()> {
@@ -159,7 +229,7 @@ struct ServeAlerts {
 const MAX_LINE: u64 = 64 * 1024;
 const LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-enum Next {
+enum NextLine {
     Line(Vec<u8>),
     Closed,
     Refused(&'static str),
@@ -171,24 +241,24 @@ enum Next {
 async fn next_line(
     reader: &mut tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>,
     term: &mut tokio::signal::unix::Signal,
-) -> Next {
+) -> NextLine {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
     let started = tokio::select! {
         filled = reader.fill_buf() => matches!(filled, Ok(buf) if !buf.is_empty()),
-        _ = term.recv() => return Next::Stop,
-        _ = tokio::signal::ctrl_c() => return Next::Stop,
+        _ = term.recv() => return NextLine::Stop,
+        _ = tokio::signal::ctrl_c() => return NextLine::Stop,
     };
     if !started {
-        return Next::Closed;
+        return NextLine::Closed;
     }
     let mut line = Vec::new();
     match tokio::time::timeout(LINE_TIMEOUT, reader.take(MAX_LINE + 1).read_until(b'\n', &mut line)).await {
-        Err(_) => Next::Refused("err request line not complete within 5 s\n"),
-        Ok(Err(_)) => Next::Closed,
+        Err(_) => NextLine::Refused("err request line not complete within 5 s\n"),
+        Ok(Err(_)) => NextLine::Closed,
         Ok(Ok(_)) if line.last() != Some(&b'\n') => {
-            if line.len() as u64 > MAX_LINE { Next::Refused("err request line longer than 64 KiB\n") } else { Next::Closed }
+            if line.len() as u64 > MAX_LINE { NextLine::Refused("err request line longer than 64 KiB\n") } else { NextLine::Closed }
         }
-        Ok(Ok(_)) => Next::Line(line),
+        Ok(Ok(_)) => NextLine::Line(line),
     }
 }
 
@@ -234,13 +304,13 @@ impl ServeAlerts {
             let mut reader = tokio::io::BufReader::new(read);
             loop {
                 let reply = match next_line(&mut reader, &mut term).await {
-                    Next::Stop => return Ok(()),
-                    Next::Closed => break,
-                    Next::Refused(reason) => {
+                    NextLine::Stop => return Ok(()),
+                    NextLine::Closed => break,
+                    NextLine::Refused(reason) => {
                         let _ = write.write_all(reason.as_bytes()).await;
                         break;
                     }
-                    Next::Line(line) => match serde_json::from_slice::<Value>(&line) {
+                    NextLine::Line(line) => match serde_json::from_slice::<Value>(&line) {
                         Ok(Value::Object(payload)) => match laravel::queue::dispatch(SendOperationOverdueAlert { payload }).await {
                             Ok(_) => "ok\n".to_owned(),
                             Err(e) => format!("err {}\n", e.to_string().replace('\n', " ")),

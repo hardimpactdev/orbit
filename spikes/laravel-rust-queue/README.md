@@ -371,6 +371,41 @@ The harness command `raise-observed` writes an **independent marker** row (a spi
 
 **Timing, with its cadence** (separate from the direct-adapter and PHP references in `bin/raise.sh`): a relay loop of one PHP drain process, then 0.2 s sleep, repeated, gives commit → signed delivery **median 193.8 ms, p95 282.5 ms, max 321.3 ms** over 20 alerts. The median is the mean of the two middle samples; p95 is nearest-rank, the 19th of 20. The cadence, a PHP process boot plus the sleep per drain, dominates this figure.
 
+### An opt-in origin guard on the native job (`bin/idempotency.sh`)
+
+**What laravel-rust 0.1.1 offers** (from its source):
+- `PendingDispatch::deduplication_id()` works only on SQS FIFO queues; its doc says other queues ignore it.
+- `debounce` is "latest dispatch wins" within a delay, so it delays every alert and doesn't stop a duplicate that arrives after the first has run.
+- There is no unique-job or without-overlapping job middleware.
+- There **is** per-job middleware around `handle`, which is the boundary used here.
+
+**The guard** (`once_per_origin` in `src/main.rs`, opt-in `SPIKE_ALERT_IDEMPOTENCY=1` in the worker's environment): before `handle`, it claims the alert's **origin request id** in a durable, spike-only `spike_alert_claims` table, with `INSERT … ON CONFLICT(request_id) DO NOTHING`.
+- **Winning claim:** the job runs, and then the claim is marked `completed`. That means only that `handle` returned; the delivery evidence stays in the Activity receipt and at the receiver.
+- **Any later dispatch:** skipped as a successful attempt, and counted on the claim row as `skipped_after_completed`, or `skipped_unresolved` when the claim was never confirmed.
+- **Fault points:** `SPIKE_GUARD_CRASH=after-claim:<origin>` and `after-send:<origin>` abort the worker process, for the probe.
+
+Attempts are recorded durably, as a row written first, because log lines die with an aborted process.
+
+**Per origin, counted separately: dispatches → worker attempts → webhook requests → Activity rows → claim.** 0 failed checks:
+
+| Case | Dispatches | Attempts | Webhooks | Rows | Claim (state:after-completed:unresolved) |
+| --- | --- | --- | --- | --- | --- |
+| Guard **off**: relay dies after the ack (control) | 2 | 2 | **2** | **2** | — |
+| Guard on: the same crash-after-ack window | 2 | 2 | 1 | 1 | completed:1:0 |
+| Guard on: two more dispatches of one origin at once | 3 | 3 | 1 | 1 | completed:2:0 |
+| Guard on: the 503 contract (receiver rejects; then a resend) | 2 | 2 | 1 (served 503) | 1 (`failed`, receipt 503) | completed:1:0 |
+| Guard on: **in-flight**, a second worker sees the origin while the first is mid-send (held at the receiver) | 2 | 2 | 1 | 1 | completed:0:1 |
+| Guard on: worker dies **after the claim**, before any effect; resend | 2 | 2 | **0** | **0** | **claimed**:0:1 |
+| Guard on: worker dies **after the signed send**, before confirming; resend | 2 | 2 | 1 | 1 (`succeeded`) | **claimed**:0:1 |
+| Guard on: an unrelated fresh origin | 1 | 1 | 1 | 1 | completed:0:0 |
+
+**Reading it:**
+- The guard suppresses duplicate dispatches, from the relay's crash window, a manual resend or simultaneous dispatches, including one that arrives **while the first is still in flight**.
+- An in-flight skip and a dead worker's skip are both `skipped_unresolved` when they happen. Only the claim's final state tells them apart: the in-flight claim becomes `completed`, a dead worker's stays `claimed`.
+- An unresolved claim **cannot tell** "died before sending" (a **missed delivery**: no webhook, no row) from "died after sending" (delivered; the guard prevented the duplicate). The receiver and the Activity row can.
+- So the guard trades the duplicate window for a missed-delivery window. That is consistent with the job's existing `tries = 1` (both killed jobs end as failed jobs after the 60 s lease), but it is not exactly-once.
+- **Receiver requests:** all 8 counted, all signed, seven served 200 and one 503.
+
 ## HTTP: `GET /api/v1/activities` (`bin/list-probe.sh`)
 
 Next capability: a list, so a client can discover a worker-created Activity before calling `activity-show` (`src/activity_list.rs`).
@@ -549,5 +584,6 @@ bin/mcp-operation-probe.sh 100                      # MCP operation-show and the
 bin/raise.sh 20                                     # unmodified raise() → adapter → native worker, vs control
 bin/failure.sh                                      # producer / broker down at the after-commit handoff (both)
 bin/outbox.sh                                       # opt-in transactional outbox: capture, relay, ack loss, duplicate window
+bin/idempotency.sh                                  # opt-in origin guard: duplicates, in-flight, crash windows (~2 min)
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

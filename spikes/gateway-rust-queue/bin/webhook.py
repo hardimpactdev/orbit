@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Spike webhook receiver: verifies the Orbit HMAC signature and logs one JSON line per delivery.
 
-    webhook.py <port> <secret> <log> [--delay SECONDS] [--status CODE] [--fail-operation ID]
+    webhook.py <port> <secret> <log> [--delay SECONDS] [--status CODE] [--fail-operation ID] [--hold-operation ID --hold-file PATH]
 
 --fail-operation answers 503 to the first delivery of each request id whose payload has that operation_id, and 200
 (or --status) to any later delivery of it, so a retry would be visible. Each log line records the status served.
+--hold-operation logs the request on arrival, then holds its response until --hold-file exists (at most 30 s).
 """
 import hashlib
 import hmac
@@ -18,6 +19,8 @@ delay = float(sys.argv[sys.argv.index("--delay") + 1]) if "--delay" in sys.argv 
 status = int(sys.argv[sys.argv.index("--status") + 1]) if "--status" in sys.argv else 200
 fail_operation = int(sys.argv[sys.argv.index("--fail-operation") + 1]) if "--fail-operation" in sys.argv else None
 failed_once = set()
+hold_operation = int(sys.argv[sys.argv.index("--hold-operation") + 1]) if "--hold-operation" in sys.argv else None
+hold_file = sys.argv[sys.argv.index("--hold-file") + 1] if "--hold-file" in sys.argv else None
 log = open(log_path, "a", buffering=1)
 
 
@@ -41,6 +44,11 @@ class Hook(BaseHTTPRequestHandler):
                               "served": served, "ua": self.headers.get("User-Agent"), "body_sha": hashlib.sha256(body).hexdigest()}) + "\n")
         if delay:
             time.sleep(delay)
+        if ok and hold_operation is not None and payload.get("operation_id") == hold_operation and hold_file:
+            import os
+            end = time.time() + 30
+            while time.time() < end and not os.path.exists(hold_file):
+                time.sleep(0.01)
         self.send_response(served)
         self.send_header("Content-Length", "0")
         self.end_headers()
