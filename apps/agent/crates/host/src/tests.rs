@@ -1148,6 +1148,54 @@ fn file_read_entries_answers_a_stored_target_and_bounded_directory_names_without
 }
 
 #[test]
+fn file_read_entries_continues_after_a_name_and_keeps_the_directory_access_time() {
+    let fake = Fake::new();
+    let (uid, gid) = me();
+    fs::create_dir_all(fake.path("/srv/site")).expect("folder");
+    fs::set_permissions(fake.path("/srv/site"), fs::Permissions::from_mode(0o755)).expect("mode");
+    for name in ["c", "a", "b"] {
+        fake.write(&format!("/srv/site/{name}"), b"x");
+    }
+    // An access time older than the change time, so relatime would update it on a plain listing.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800);
+    fs::File::options().read(true).open(fake.path("/srv/site")).expect("open").set_times(fs::FileTimes::new().set_accessed(old)).expect("old atime");
+    let before = fs::metadata(fake.path("/srv/site")).expect("meta");
+    assert_eq!(before.atime(), 946_684_800);
+    let page = file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 2}})).expect("page");
+    assert_eq!(page, Read::Present { kind: "directory", sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["a".into(), "b".into()], truncated: true }) });
+    assert_eq!(fs::metadata(fake.path("/srv/site")).expect("meta").atime(), before.atime(), "listing does not touch the access time");
+    let next = file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 2, "after": "b"}})).expect("next");
+    assert_eq!(next, Read::Present { kind: "directory", sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["c".into()], truncated: false }) });
+    fake.write("/etc/app.conf", b"listen = 9000\n");
+    std::os::unix::fs::symlink("app.conf", fake.path("/etc/link.conf")).expect("link");
+    assert_eq!(file_read(&fake, &json!({"path": "/etc/link.conf", "entries": {"limit": 1, "after": "b"}})).expect_err("after on a link").code, "host.input_invalid");
+    for after in ["", ".", "..", "a/b"] {
+        assert_eq!(file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 1, "after": after}})).expect_err(after).code, "host.input_invalid", "{after}");
+    }
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 1, "after": null}})).expect_err("null").code, "host.input_invalid");
+}
+
+#[test]
+fn file_read_entries_stops_before_the_relay_bound_when_a_name_needs_escaping() {
+    let fake = Fake::new();
+    fs::create_dir_all(fake.path("/srv/wide")).expect("folder");
+    for index in 0..64 {
+        let name = format!("{index:02}{}", "\"".repeat(250));
+        fs::write(fake.path(&format!("/srv/wide/{name}")), b"x").expect("name");
+    }
+    let read = file_read(&fake, &json!({"path": "/srv/wide", "entries": {"limit": 64}})).expect("wide");
+    let Read::Present { listing: Some(super::read::Listing::Names { names, truncated: true }), .. } = &read else { panic!("cut listing: {read:?}") };
+    assert!(!names.is_empty() && names.len() < 64, "{names:?}");
+    let line = serde_json::json!(&read).to_string();
+    assert!(orbit_executor_core::relay::output_fits(&line), "{} bytes", line.len());
+    let last = names.last().expect("one name").clone();
+    let rest = file_read(&fake, &json!({"path": "/srv/wide", "entries": {"limit": 8, "after": last}})).expect("rest");
+    let Read::Present { listing: Some(super::read::Listing::Names { names: more, .. }), .. } = &rest else { panic!("rest: {rest:?}") };
+    assert!(!more.is_empty() && more[0].as_str() > last.as_str());
+    assert!(orbit_executor_core::relay::output_fits(&serde_json::json!(&rest).to_string()));
+}
+
+#[test]
 fn file_read_fails_a_read_error_and_never_answers_absent() {
     let fake = Fake::new();
     fake.write("/etc/app.conf", b"listen = 9000\n");

@@ -49,11 +49,15 @@ struct Range {
     length: u32,
 }
 
-/// How many directory names to answer. A symlink answers its stored target instead, and never the path it names.
+/// How many directory names to answer. `after` is the last name a previous answer returned. A symlink answers its stored
+/// target instead, and never the path it names.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entries {
     limit: u32,
+    /// The last directory name already returned. Absent on the first read.
+    #[serde(default)]
+    after: Option<String>,
 }
 
 /// What `entries` adds. A symlink's `target` is the stored text. A directory's `names` are its own names, at most `limit`,
@@ -200,11 +204,19 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     let entries = match entries {
         None => None,
         Some(_) if at.is_some() || range.is_some() || seal_to.is_some() => return Err(invalid("entries: alone, on the Node")),
-        Some(value @ serde_json::Value::Object(_)) => Some(parse::<Entries>(&value)?),
+        Some(value @ serde_json::Value::Object(_)) => {
+            if value.get("after").is_some_and(serde_json::Value::is_null) {
+                return Err(invalid("entries after: one directory name"));
+            }
+            Some(parse::<Entries>(&value)?)
+        }
         Some(_) => return Err(invalid("entries: an object")),
     };
     if entries.as_ref().is_some_and(|entries| entries.limit == 0 || entries.limit > LIST_LIMIT) {
         return Err(invalid("entries limit: 1 to 64"));
+    }
+    if entries.as_ref().is_some_and(|entries| entries.after.as_ref().is_some_and(|after| !one_name(after))) {
+        return Err(invalid("entries after: one directory name"));
     }
     // Present at all, `null` included, it is an object of `offset` and a `length` of 1 to 32 KiB.
     let range = match range {
@@ -218,7 +230,7 @@ pub fn file_read(system: &impl System, input: &serde_json::Value) -> Result<Read
     let Some(key) = seal_to else {
         return match (at, entries) {
             (Some(at), None) => read_in(system, &at, &input.path, range.as_ref()),
-            (None, Some(entries)) => read_listed(system, &input.path, entries.limit),
+            (None, Some(entries)) => read_listed(system, &input.path, &entries),
             (None, None) => read_node(system, &input.path, range.as_ref()),
             (Some(_), Some(_)) => Err(invalid("entries: alone, on the Node")),
         };
@@ -310,7 +322,7 @@ fn read_node(system: &impl System, shown: &str, range: Option<&Range>) -> Result
 
 /// The Node path with `entries`: a symlink answers its stored target, a directory its own names up to `limit`, and any
 /// other type answers the listing absent. The open does not follow a final link, and a name is never joined onto the path.
-fn read_listed(system: &impl System, shown: &str, limit: u32) -> Result<Read, Failure> {
+fn read_listed(system: &impl System, shown: &str, entries: &Entries) -> Result<Read, Failure> {
     let failed = |error: std::io::Error| Failure::new("file.read_failed", format!("{shown}: {error}"));
     let path = system.path(shown);
     let held = match stdfs::File::options().read(true).custom_flags(PATH | NOFOLLOW).open(&path) {
@@ -321,25 +333,25 @@ fn read_listed(system: &impl System, shown: &str, limit: u32) -> Result<Read, Fa
     let meta = held.metadata().map_err(failed)?;
     let kind = meta.file_type();
     let (kind, listing) = if kind.is_symlink() {
-        let target = stdfs::read_link(&path).map_err(failed)?;
-        let again = stdfs::symlink_metadata(&path).map_err(failed)?;
-        if (again.dev(), again.ino()) != (meta.dev(), meta.ino()) || !again.file_type().is_symlink() {
-            return Err(failed(std::io::Error::other("the path changed during the read")));
+        if entries.after.is_some() {
+            return Err(invalid("entries after: a directory"));
         }
+        // The empty path reads this descriptor, so a name replaced underneath cannot supply a different target.
+        let target = rustix::fs::readlinkat(&held, "", Vec::new()).map_err(|error| failed(error.into()))?;
         let listing = match target.to_str() {
-            Some(text) if text.len() <= TARGET_BOUND && !text.contains('\0') => Listing::Target { target: text.to_owned() },
-            Some(_) => Listing::Truncated,
-            None => return Err(failed(std::io::Error::other("a target that is not UTF-8"))),
+            Ok(text) if text.len() <= TARGET_BOUND => Listing::Target { target: text.to_owned() },
+            Ok(_) => Listing::Truncated,
+            Err(_) => return Err(failed(std::io::Error::other("a target that is not UTF-8"))),
         };
         ("symlink", listing)
     } else if kind.is_dir() {
-        let dir = stdfs::File::options().read(true).custom_flags(NOFOLLOW | DIRECTORY).open(&path).map_err(failed)?;
+        let dir = stdfs::File::options().read(true).custom_flags(NOFOLLOW | DIRECTORY | NOATIME).open(&path).map_err(failed)?;
         let again = dir.metadata().map_err(failed)?;
         if (again.dev(), again.ino()) != (meta.dev(), meta.ino()) {
             return Err(failed(std::io::Error::other("the path changed during the read")));
         }
         let mut names = Vec::new();
-        let mut truncated = false;
+        let mut scanned_out = false;
         let errno = |error| failed(std::io::Error::from(error));
         for entry in rustix::fs::Dir::read_from(&dir).map_err(errno)? {
             let name = entry.map_err(errno)?.file_name().to_owned();
@@ -353,24 +365,57 @@ fn read_listed(system: &impl System, shown: &str, limit: u32) -> Result<Read, Fa
                 return Err(failed(std::io::Error::other("a name that leaves the directory")));
             }
             if names.len() == SCAN {
-                truncated = true;
+                scanned_out = true;
                 break;
             }
             names.push(text.to_owned());
         }
         names.sort();
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        if names.len() > limit {
-            names.truncate(limit);
+        let after = entries.after.as_deref();
+        let mut rest = names.into_iter().filter(|name| after.is_none_or(|after| name.as_str() > after)).peekable();
+        let limit = usize::try_from(entries.limit).unwrap_or(usize::MAX);
+        let mut chosen = Vec::new();
+        while chosen.len() < limit {
+            let Some(name) = rest.next() else { break };
+            chosen.push(name);
+        }
+        let mut truncated = rest.peek().is_some() || scanned_out;
+        let present = |names: Vec<String>, truncated: bool| Read::Present {
+            kind: "directory",
+            sha256: None,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: format!("{:04o}", meta.mode() & 0o7777),
+            content: None,
+            size: None,
+            listing: Some(Listing::Names { names, truncated }),
+        };
+        while !listing_fits(&present(chosen.clone(), truncated)) {
+            if chosen.pop().is_none() {
+                return Err(failed(std::io::Error::other("the listing does not fit one reply")));
+            }
             truncated = true;
         }
-        ("directory", Listing::Names { names, truncated })
+        return Ok(present(chosen, truncated));
     } else if kind.is_file() {
+        if entries.after.is_some() {
+            return Err(invalid("entries after: a directory"));
+        }
         ("file", Listing::Absent)
     } else {
         return Err(failed(std::io::Error::other("entries of a path that is not a file, directory or symlink")));
     };
     Ok(Read::Present { kind, sha256: None, uid: meta.uid(), gid: meta.gid(), mode: format!("{:04o}", meta.mode() & 0o7777), content: None, size: None, listing: Some(listing) })
+}
+
+/// One directory name: no slash, no NUL, and neither `.` nor `..`.
+fn one_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && !name.contains(['/', '\0']) && name != "." && name != ".."
+}
+
+/// The answer's JSON string, escapes included, fits the relay's output bound.
+fn listing_fits(read: &Read) -> bool {
+    orbit_executor_core::relay::output_fits(&serde_json::json!(read).to_string())
 }
 
 /// Reads what the entry at `path` inside the instance is, itself, with [`At::kind`], and changes nothing there: `absent`, or
