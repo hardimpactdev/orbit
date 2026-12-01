@@ -14,6 +14,8 @@ declare(strict_types=1);
  *   php harness.php raise <operation> [hold_ms] the unmodified OperationOverdueAlerts::raise() on a persisted Operation,
  *                                              committed after an optional hold; logs commit time and origin id
  *   php harness.php raise-rollback <operation> the same, rolled back
+ *   php harness.php raise-observed <operation> raise() with a committed marker row; reports the outcome as JSON
+ *   php harness.php outbox-relay <rows> <secs> one bounded drain of the opt-in alert outbox (SPIKE_ALERT_OUTBOX=1)
  *
  * With SPIKE_RUST_ALERTS_SOCKET set, SpikeRustAlertQueue (php/SpikeRustAlertQueue.php) is installed first: the `gateway`
  * connection then hands SendOperationOverdueAlert to the native laravel-rust producer after commit, and delegates
@@ -269,6 +271,19 @@ switch ($command) {
         echo json_encode(['marker' => $marker, 'request_id' => $seen['request_id'] ?? spikeAdapterPushedRequestId(),
             'committed_at' => $seen['committed_at'], 'transaction_level' => DB::transactionLevel(), 'error' => $error]), "\n";
         exit($error === null ? 0 : 1);
+
+    case 'outbox-relay':
+        // One bounded drain of spike_alert_outbox (SpikeRustAlertQueue::relay): <max_rows> <deadline_seconds>.
+        require_once __DIR__.'/SpikeRustAlertQueue.php';
+        $rows = filter_var($argv[2] ?? '10', FILTER_VALIDATE_INT);
+        $seconds = filter_var($argv[3] ?? '5', FILTER_VALIDATE_FLOAT);
+        if ($rows === false || $seconds === false) {
+            throw new InvalidArgumentException('usage: outbox-relay <rows: integer> <seconds: number>');
+        }
+        $counts = SpikeRustAlertQueue::relay((string) getenv('SPIKE_PRODUCER_SOCKET'), (string) getenv('SPIKE_PRODUCER_LOG'),
+            (string) getenv('SPIKE_OUTBOX_LOCK'), $rows, $seconds, getenv('SPIKE_OUTBOX_CRASH_AFTER_ACK') === '1');
+        echo json_encode($counts), "\n";
+        break;
 
     case 'raise-rollback':
         $seen = spikeRaisePersisted((int) ($argv[2] ?? 0), 0, false);

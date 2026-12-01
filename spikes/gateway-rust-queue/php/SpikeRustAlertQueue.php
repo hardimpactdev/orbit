@@ -15,8 +15,12 @@ declare(strict_types=1);
  * line to the persistent `alert:serve` producer socket.
  *
  * The socket: every byte is written (partial writes are continued), the one-line reply is read with a timeout and a
- * length bound, and any failure closes and resets the connection. A reply that is missing or not `ok` after the line
- * was fully written is ambiguous (the alert may have been dispatched); it is raised as such and never resent.
+ * length bound, and any failure closes and resets the connection. Only `ok` counts as dispatched; see transmit() for
+ * the other outcomes. The direct path raises them and never resends.
+ *
+ * Opt-in outbox (SPIKE_ALERT_OUTBOX=1, only with the adapter): push() inserts the alert's payload and origin id into
+ * the spike-only table spike_alert_outbox, through the same connection and inside the open transaction, instead of
+ * sending after commit; relay() delivers pending rows later.
  */
 
 use App\Jobs\Operations\SendOperationOverdueAlert;
@@ -65,6 +69,15 @@ final class SpikeRustAlertQueue extends Queue implements QueueContract
             return $this->inner->push($job, $data, $queue);
         }
         self::$lastPushedRequestId = is_string($job->payload['request_id'] ?? null) ? $job->payload['request_id'] : null;
+        if ((string) getenv('SPIKE_ALERT_OUTBOX') === '1') {
+            // Outbox mode (opt-in on top of the opt-in adapter): capture the original payload and origin id through
+            // the same connection, inside whatever transaction is open (raise() runs inside the caller's), so a
+            // rollback removes it. Nothing is sent here; relay() delivers it later.
+            Illuminate\Support\Facades\DB::table('spike_alert_outbox')->insert(['request_id' => self::$lastPushedRequestId,
+                'payload' => json_encode($job->payload, JSON_THROW_ON_ERROR), 'status' => 'pending', 'attempts' => 0, 'created_at' => microtime(true)]);
+
+            return null;
+        }
 
         return $this->enqueueUsing($job, $this->createPayload($job, $queue ?? $job->queue ?? 'tasks', $data), $queue, null,
             fn (): ?string => $this->send($job->payload));
@@ -74,38 +87,124 @@ final class SpikeRustAlertQueue extends Queue implements QueueContract
     private function send(array $payload): ?string
     {
         $started = hrtime(true);
-        $line = json_encode($payload, JSON_THROW_ON_ERROR)."\n";
-        $written = false;
-        try {
-            $connection = self::$connection ??= self::open($this->socket);
-            for ($offset = 0, $length = strlen($line); $offset < $length; $offset += $sent) {
-                $sent = fwrite($connection, substr($line, $offset));
-                if ($sent === false || $sent === 0) {
-                    throw new RuntimeException('alert:serve write failed after '.$offset.' of '.$length.' bytes; nothing was acknowledged');
-                }
-            }
-            $written = true;
-            $reply = fgets($connection, self::REPLY_MAX_BYTES);
-            $meta = stream_get_meta_data($connection);
-            if ($reply === false || ! str_ends_with($reply, "\n")) {
-                throw new RuntimeException('ambiguous acknowledgement from alert:serve ('.($meta['timed_out'] ? 'timed out' : 'no complete reply')
-                    .'): the alert may have been dispatched; it is not resent');
-            }
-            $reply = rtrim($reply);
-            if ($reply !== 'ok') {
-                throw new RuntimeException('alert:serve answered '.json_encode($reply).': the alert may not have been dispatched; it is not resent');
-            }
-        } catch (Throwable $e) {
+        $result = self::transmit($this->socket, json_encode($payload, JSON_THROW_ON_ERROR)."\n");
+        self::record($this->log, $payload['request_id'] ?? null, $result['outcome'], $started, 'adapter');
+        if ($result['outcome'] !== 'ok') {
+            throw new RuntimeException('alert:serve '.$result['outcome'].' ('.$result['error'].'): '.match ($result['outcome']) {
+                'unsent' => 'not dispatched',
+                'rejected' => 'refused before dispatch',
+                default => 'it may have been dispatched',
+            }.'; it is not resent');
+        }
+
+        return null;
+    }
+
+    /** alert:serve's own refusals before it calls dispatch (src/main.rs ServeAlerts): framing and parsing only. */
+    private const array PRE_DISPATCH_REPLIES = ['err not a JSON object', 'err request line not complete within 5 s', 'err request line longer than 64 KiB'];
+
+    /**
+     * One line to the producer and its one-line reply. Outcomes:
+     * - `ok`: dispatched;
+     * - `unsent`: no connection, or the line was not completely written, so the producer cannot have dispatched it
+     *   (the only outcome safe to resend);
+     * - `rejected`: one of the producer's own framing/parsing refusals, which come before dispatch (resending the same
+     *   bytes cannot help, so it is terminal);
+     * - `ambiguous`: the line was completely written and the reply is missing, incomplete, or anything else, including
+     *   a dispatch error, which can follow a write Redis accepted. It may have been dispatched.
+     * Any outcome but `ok` closes and resets the connection.
+     *
+     * @return array{outcome: 'ok'|'unsent'|'rejected'|'ambiguous', error: ?string}
+     */
+    private static function transmit(string $socket, string $line): array
+    {
+        $fail = static function (string $outcome, string $error): array {
             if (is_resource(self::$connection)) {
                 fclose(self::$connection);
             }
             self::$connection = null;
-            $this->record($payload, 1, $started, $written ? 'ambiguous' : 'unsent');
-            throw $e;
-        }
-        $this->record($payload, 0, $started, 'ok');
 
-        return null;
+            return ['outcome' => $outcome, 'error' => $error];
+        };
+        try {
+            $connection = self::$connection ??= self::open($socket);
+        } catch (Throwable $e) {
+            return $fail('unsent', $e->getMessage());
+        }
+        for ($offset = 0, $length = strlen($line); $offset < $length; $offset += $sent) {
+            $sent = @fwrite($connection, substr($line, $offset));
+            if ($sent === false || $sent === 0) {
+                return $fail('unsent', "write stopped after {$offset} of {$length} bytes");
+            }
+        }
+        $reply = fgets($connection, self::REPLY_MAX_BYTES);
+        if ($reply === false || ! str_ends_with($reply, "\n")) {
+            return $fail('ambiguous', stream_get_meta_data($connection)['timed_out'] ? 'reply timed out' : 'no complete reply');
+        }
+        $reply = rtrim($reply);
+        if ($reply === 'ok') {
+            return ['outcome' => 'ok', 'error' => null];
+        }
+
+        return $fail(in_array($reply, self::PRE_DISPATCH_REPLIES, true) ? 'rejected' : 'ambiguous', $reply);
+    }
+
+    /**
+     * Drains pending outbox rows, oldest first, within $maxRows (an integer ≥ 1) and $deadlineSeconds (finite, > 0),
+     * both checked at entry. The deadline governs waiting for the lock and starting another row only; it does not
+     * interrupt a row in flight. Within a row, only the connect (5 s) and the reply read (5 s) are bounded; the socket
+     * write and the row update have no timeout of their own, so no total bound on a drain is claimed. It holds an
+     * exclusive lock on
+     * $lockPath (one per outbox) so overlapping drains never select the same rows. `ok` marks a row sent; `unsent` leaves
+     * it pending for a later drain; `rejected` and `ambiguous` park it under that status, never resent automatically.
+     * With $crashAfterAck the relay exits after an `ok` and before marking the row: the window in which a later drain
+     * sends the same alert again (at-least-once, not exactly-once).
+     *
+     * @return array<string, int|bool>
+     */
+    public static function relay(string $socket, string $log, string $lockPath, int $maxRows, float $deadlineSeconds, bool $crashAfterAck): array
+    {
+        if ($maxRows < 1 || ! is_finite($deadlineSeconds) || $deadlineSeconds <= 0) {
+            throw new InvalidArgumentException('outbox relay limits must be a positive row count and a positive finite number of seconds');
+        }
+        $deadline = microtime(true) + $deadlineSeconds;
+        $counts = ['locked' => false, 'ok' => 0, 'unsent' => 0, 'rejected' => 0, 'ambiguous' => 0];
+        $lock = fopen($lockPath, 'c');
+        if ($lock === false) {
+            throw new RuntimeException("cannot open the outbox lock {$lockPath}");
+        }
+        while (! flock($lock, LOCK_EX | LOCK_NB)) {
+            if (microtime(true) >= $deadline) {
+                return $counts;   // another drain holds the outbox: nothing selected, nothing sent
+            }
+            usleep(10_000);
+        }
+        $counts['locked'] = true;
+        try {
+            $rows = Illuminate\Support\Facades\DB::table('spike_alert_outbox')->where('status', 'pending')->orderBy('created_at')->limit($maxRows)->get();
+            foreach ($rows as $row) {
+                if (microtime(true) >= $deadline) {
+                    break;
+                }
+                $started = hrtime(true);
+                $result = self::transmit($socket, $row->payload."\n");
+                self::record($log, $row->request_id, $result['outcome'], $started, 'outbox-relay');
+                $counts[$result['outcome']]++;
+                if ($result['outcome'] === 'ok' && $crashAfterAck) {
+                    exit(3);
+                }
+                Illuminate\Support\Facades\DB::table('spike_alert_outbox')->where('request_id', $row->request_id)->update(match ($result['outcome']) {
+                    'ok' => ['status' => 'sent', 'sent_at' => microtime(true), 'attempts' => $row->attempts + 1, 'last_error' => null],
+                    'unsent' => ['attempts' => $row->attempts + 1, 'last_error' => 'unsent: '.$result['error']],
+                    default => ['status' => $result['outcome'], 'attempts' => $row->attempts + 1, 'last_error' => $result['error']],
+                });
+            }
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
+        }
+
+        return $counts;
     }
 
     /** @return resource */
@@ -120,11 +219,10 @@ final class SpikeRustAlertQueue extends Queue implements QueueContract
         return $connection;
     }
 
-    /** @param array<string, mixed> $payload */
-    private function record(array $payload, int $exit, int $started, string $outcome): void
+    private static function record(string $log, ?string $requestId, string $outcome, int $started, string $mode): void
     {
-        file_put_contents($this->log, json_encode(['request_id' => $payload['request_id'] ?? null, 'exit' => $exit, 'outcome' => $outcome,
-            'ms' => round((hrtime(true) - $started) / 1e6, 3), 'mode' => 'adapter', 'at' => microtime(true)])."\n", FILE_APPEND);
+        file_put_contents($log, json_encode(['request_id' => $requestId, 'exit' => $outcome === 'ok' ? 0 : 1, 'outcome' => $outcome,
+            'ms' => round((hrtime(true) - $started) / 1e6, 3), 'mode' => $mode, 'at' => microtime(true)])."\n", FILE_APPEND);
     }
 
     public function size($queue = null)

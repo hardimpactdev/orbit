@@ -339,6 +339,38 @@ The harness command `raise-observed` writes an **independent marker** row (a spi
 
 **Decision this supports:** the loss is a property of Laravel's after-commit dispatch itself. It exists on today's PHP path as much as on the native one. A dependency outage at commit time loses the alert with no durable trace beyond the caller's exception. If such loss matters for this alert, a recovery mechanism (a transactional outbox written in the same transaction, relayed afterwards) would be warranted for **both** paths. It is not a cost Rust adoption adds.
 
+### An opt-in transactional outbox for the alert (`bin/outbox.sh`)
+
+`SPIKE_ALERT_OUTBOX=1`, on top of the opt-in adapter and for this alert only:
+- **Capture:** the adapter's `push()` inserts the alert's original payload and origin id into the spike-only table `spike_alert_outbox`, **through the same connection, inside the open transaction** that holds the business marker. Nothing is sent at commit.
+- **Relay:** a bounded drain (harness `outbox-relay <rows> <seconds>`, `SpikeRustAlertQueue::relay()`) sends pending rows to the producer over the hardened socket. It holds an exclusive `flock` on a fixture-scoped lock file before selecting rows.
+- **Limits:** validated at entry, as an integer row count ≥ 1 and finite seconds > 0. The deadline governs the lock wait and starting another row only. Within a row, only the connect (5 s) and the reply read (5 s) are bounded; the write and the row update are not, so no total bound is claimed.
+- **Classification:**
+  - `ok` → sent;
+  - `unsent` (no connection, or an incomplete write) → stays pending; the only retryable outcome;
+  - `rejected` (the producer's own framing/parsing refusals, before dispatch) → parked;
+  - `ambiguous` (the line was fully written and the reply is missing, incomplete or anything else, including a dispatch error that can follow a write Redis accepted) → parked, never resent automatically.
+
+**Checked on a fresh private setup (0 failed checks):**
+- **Controls in the same setup:** the direct adapter send and the ordinary PHP connection each deliver once, signed, with no outbox row.
+- **Producer down:**
+  - a rollback leaves no outbox row, although the adapter saw the push inside the transaction;
+  - a commit **succeeds for the caller**, with the marker and a `pending` row holding `raise()`'s own payload committed together;
+  - the row survives a restart of both queue workers;
+  - a bounded drain classifies the send `unsent`, and the row stays pending.
+- **Recovery:** with the producer back, a drain sends it. The native job delivers **one signed delivery for that same origin**, both runtimes' MCP `activity-list` find one attempt, and it names Operation 10. A **second drain** finds nothing pending and sends nothing.
+- **Overlapping drains:** two run concurrently and send the row once in total.
+- **Lost acknowledgement:** a stand-in producer that reads the complete line and closes without replying gets the row parked `ambiguous`. The next drain against the real producer does not resend it, so it awaits an operator.
+- **Duplicate window:** a relay forced to exit after an `ok` and before marking the row leaves it `pending`. The next drain sends it **again**: two signed deliveries and two MCP-visible attempts for one origin. The outbox gives **at-least-once** delivery, not exactly-once.
+- **Entry validation:** `outbox-relay` refuses `0 5`, `10 0`, `10 -1`, `10 nan`, `10 inf` and `abc 5`.
+- **Reconciliation:**
+  - all 26 receiver requests are counted: 2 controls, 22 outbox origins once, the duplicate-window origin twice;
+  - each is checked separately for a valid signature and a 200;
+  - none is for an origin outside the controls and the outbox;
+  - every row ends `sent` or parked `ambiguous`.
+
+**Timing, with its cadence** (separate from the direct-adapter and PHP references in `bin/raise.sh`): a relay loop of one PHP drain process, then 0.2 s sleep, repeated, gives commit → signed delivery **median 193.8 ms, p95 282.5 ms, max 321.3 ms** over 20 alerts. The median is the mean of the two middle samples; p95 is nearest-rank, the 19th of 20. The cadence, a PHP process boot plus the sleep per drain, dominates this figure.
+
 ## HTTP: `GET /api/v1/activities` (`bin/list-probe.sh`)
 
 Next capability: a list, so a client can discover a worker-created Activity before calling `activity-show` (`src/activity_list.rs`).
@@ -516,5 +548,6 @@ bin/operation-probe.sh 200                          # operation:show parity, aud
 bin/mcp-operation-probe.sh 100                      # MCP operation-show and the alert → Operation chain
 bin/raise.sh 20                                     # unmodified raise() → adapter → native worker, vs control
 bin/failure.sh                                      # producer / broker down at the after-commit handoff (both)
+bin/outbox.sh                                       # opt-in transactional outbox: capture, relay, ack loss, duplicate window
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```
