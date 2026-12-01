@@ -9,10 +9,10 @@
 //!    the remembered serving host, or holds an access edge to it; else 403 `node_access.required`.
 //! 5. ActivitiesController::show / ActivityData::toArray, with `meta.request_id`.
 //!
-//! `properties` go through crate::sanitizer (CommandActivityInputSanitizer). Not reproduced (see README):
-//! RecordCommandActivity's sampled read log, GuardBrowserOrigins, AnnounceDesiredCliVersion, encrypted settings, and PHP's JSON escaping flags.
+//! `properties` go through crate::sanitizer (CommandActivityInputSanitizer), and the route is wrapped in
+//! crate::read_audit (RecordCommandActivity for reads). Not reproduced (see README): GuardBrowserOrigins, AnnounceDesiredCliVersion, encrypted settings, and PHP's JSON escaping flags.
 
-use laravel::axum::extract::{ConnectInfo, Path};
+use laravel::axum::extract::{ConnectInfo, Path, RawQuery};
 use laravel::axum::http::{HeaderMap, HeaderValue, StatusCode};
 use laravel::axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
@@ -35,8 +35,11 @@ fn respond(status: StatusCode, request_id: &str, body: Value) -> Response {
     response
 }
 
-fn error(status: StatusCode, request_id: &str, code: &str, message: &str, details: Value) -> Response {
-    respond(status, request_id, json!({"error": {"code": code, "message": message, "details": details}}))
+/// A response and the error code PHP's RecordCommandActivity takes from `orbit.error_code` (or `http.<status>`).
+type Answer = (Response, Option<&'static str>);
+
+fn error(status: StatusCode, request_id: &str, code: &'static str, message: &str, details: Value) -> Answer {
+    (respond(status, request_id, json!({"error": {"code": code, "message": message, "details": details}})), Some(code))
 }
 
 #[derive(laravel::db::FromRow)]
@@ -72,19 +75,29 @@ fn gateway_db() -> laravel::Result<laravel::db::AnyConnection> {
     laravel::db::connection("gateway")
 }
 
-/// The handler. Database errors become a 500 with the same envelope PHP's catch-all uses.
-pub async fn show(ConnectInfo(peer): ConnectInfo<SocketAddr>, Path(activity): Path<String>, headers: HeaderMap) -> Response {
+/// The handler, wrapped in the read audit (crate::read_audit) as PHP's RecordCommandActivity wraps the route. Database
+/// errors become a 500 with PHP's envelope and the audit code `gateway.unhandled`.
+pub async fn show(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(activity): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
     let request_id = request_id(&headers);
-    match show_inner(peer, activity, &request_id).await {
-        Ok(response) => response,
+    let audit = crate::read_audit::Read::start("activity:show", &request_id, peer, format!("api/v1/activities/{activity}"), query.as_deref());
+    let (response, code) = match show_inner(peer, activity, &request_id).await {
+        Ok(answer) => answer,
         Err(e) => {
             tracing::error!(error = %e, "activity:show failed");
-            error(StatusCode::INTERNAL_SERVER_ERROR, &request_id, "http.500", "Server error.", json!({}))
+            let (response, _) = error(StatusCode::INTERNAL_SERVER_ERROR, &request_id, "http.500", "Server error.", json!({}));
+            (response, Some("gateway.unhandled"))
         }
-    }
+    };
+    audit.finish(response.status().as_u16(), code).await;
+    response
 }
 
-async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> laravel::Result<Response> {
+async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> laravel::Result<Answer> {
     let ip = peer.ip().to_canonical().to_string();
     let consumer = gateway_db()?
         .query("select id, name from nodes where wireguard_ip = ? and status = 'active' limit 1")
@@ -126,7 +139,7 @@ async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> lar
             json!({"consumer_node": consumer_ref, "serving_node": {"id": gateway.id, "name": gateway.name}})));
     }
 
-    Ok(respond(StatusCode::OK, request_id, json!({"data": activity_data(&row), "meta": {"request_id": request_id}})))
+    Ok((respond(StatusCode::OK, request_id, json!({"data": activity_data(&row), "meta": {"request_id": request_id}})), None))
 }
 
 /// NodeAccessAuthorizer::allows() for the Gateway scope. Ids come typed (i64) from the rows above, so a value of

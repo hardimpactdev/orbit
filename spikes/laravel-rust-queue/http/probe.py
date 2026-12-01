@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """activity:show parity probe: the same requests to the PHP (FrankenPHP + Octane) and laravel-rust servers.
 
-    probe.py <php-port> <rust-port> <out-dir> [timed-requests]
+    probe.py <php-port> <rust-port> <out-dir> [timed-requests] [all|parity|timing]
 
 Each case connects from a loopback alias (127.0.10.x), which the fixtures register as a Node's wireguard_ip, so both
 servers see the same peer address. Prints one line per check and exits 1 on a difference. Then times warm keep-alive
@@ -16,6 +16,7 @@ import time
 
 php_port, rust_port, out = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 timed = int(sys.argv[4]) if len(sys.argv) > 4 else 200
+mode = sys.argv[5] if len(sys.argv) > 5 else "all"
 UUID = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z", re.I)
 SENT_ID = "0d3c2b1a-9f8e-4d7c-8b6a-5f4e3d2c1b0a"
 
@@ -35,6 +36,8 @@ CASES = [
     ("permission: unknown peer, missing row (identity before binding)", "127.0.10.9", "999", SENT_ID, 403),
     ("request id: invalid header replaced", "127.0.10.2", "1", "not-a-uuid", 200),
     ("request id: none sent", "127.0.10.2", "1", None, 200),
+    ("permission: no access, with query input (always audited)", "127.0.10.3",
+     "1?note=Bearer+abcdefgh12345&x.y=%201%20&api_token=t&blank=", SENT_ID, 403),
 ]
 
 
@@ -59,11 +62,13 @@ def normalize(body, rid_header, sent):
 
 fails = 0
 report = []
-for name, peer, activity, rid, want in CASES:
+seen_ids = {"php": [], "rust": []}
+for name, peer, activity, rid, want in (CASES if mode in ("all", "parity") else []):
     results = {}
     for side, port in (("php", php_port), ("rust", rust_port)):
         _, status, header, body = get(port, peer, activity, rid)
         results[side] = (status, header, body)
+        seen_ids[side].append(header)
     (ps, ph, pb), (rs, rh, rb) = results["php"], results["rust"]
     problems = []
     if ps != want:
@@ -88,7 +93,12 @@ for name, peer, activity, rid, want in CASES:
     fails += 0 if ok else 1
     print(f"  {'ok  ' if ok else 'FAIL'} {name}: {ps}" + ("" if ok else " — " + "; ".join(problems)))
     report.append({"case": name, "php": {"status": ps, "body": pn}, "rust": {"status": rs, "body": rn}, "ok": ok})
-json.dump(report, open(f"{out}/parity.json", "w"), indent=1)
+if mode in ("all", "parity"):
+    json.dump(report, open(f"{out}/parity.json", "w"), indent=1)
+    json.dump(seen_ids, open(f"{out}/response-ids.json", "w"))
+if mode == "parity":
+    print(f"== parity: {fails} differing case(s)")
+    sys.exit(1 if fails else 0)
 
 print("== warm latency, keep-alive, sequential (ms per request)")
 timings = {}
@@ -109,6 +119,8 @@ for name, peer, activity, want in (("200 protected row", "127.0.10.2", "2", 200)
         timings[f"{side} {name}"] = {"median": round(statistics.median(samples), 3), "p95": round(samples[int(len(samples) * 0.95)], 3), "n": timed}
         print(f"  {side:4} {name:18} median {timings[f'{side} {name}']['median']:7.3f}  p95 {timings[f'{side} {name}']['p95']:7.3f}")
 json.dump(timings, open(f"{out}/timings.json", "w"), indent=1)
+if mode == "timing":
+    sys.exit(0)
 
 print("== MCP (PHP only): tools/call activity-show over /mcp, compared with the HTTP body")
 try:

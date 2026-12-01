@@ -23,6 +23,7 @@ http://127.0.0.1:{$SPIKE_PHP_PORT} {
 			num {$SPIKE_PHP_WORKERS}
 			match *
 			env APP_BASE_PATH {$GATEWAY}
+			env LARAVEL_STORAGE_PATH {$LARAVEL_STORAGE_PATH:/srv/workspace/apps/gateway/storage}
 			env MAX_REQUESTS 500
 			env REQUEST_MAX_EXECUTION_TIME 600
 		}

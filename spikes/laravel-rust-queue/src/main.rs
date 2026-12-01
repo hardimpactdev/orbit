@@ -12,6 +12,7 @@
 
 mod activity_http;
 mod php_json;
+mod read_audit;
 mod sanitizer;
 
 use std::io::Read as _;
@@ -275,6 +276,9 @@ fn main() -> ExitCode {
             config.queue.default = "redis".into();
             config.queue.add_connection("redis", RedisQueue::new().queue(QUEUE));
             config.queue.failed = DatabaseFailedJobs::new().connection("native").table("rust_failed_jobs").into();
+            // The read-audit sample window (src/read_audit.rs): the framework's database cache store, on the Gateway file.
+            config.cache.add_store("database", laravel::config::cache::DatabaseStore::new().connection("gateway").table("cache"));
+            config.cache.default = "database".into();
             // laravel-rust's TrustHosts answers 400 to any Host other than APP_URL's outside local/testing; trust
             // exactly the loopback address this server binds.
             config.app.url = format!("http://{http_host}:{http_port}");

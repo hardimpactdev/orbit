@@ -127,6 +127,41 @@ Other differences recorded:
 - `pcre.backtrack_limit`: PHP raises it to 10 × input length; PCRE2 in Rust uses its default, so a pathological input could answer the failure text in Rust where PHP still redacts.
 - Byte-level JSON escaping differs (PHP escapes `/` and non-ASCII); the comparison is on parsed JSON.
 
+## HTTP coexistence with the read audit (`bin/http-audit-probe.sh`)
+
+Next slice: PHP's `RecordCommandActivity` for this read, ported as `src/read_audit.rs` around the Rust route.
+
+**Contract** (PHP source):
+- The middleware wraps the whole request, peer and access rejections included.
+- The row is built at start (`created_at`) and written only at the end, before the response: `log_name commands`, `event command`, `properties {method, path, input}` (sanitized and PHP-JSON-encoded), request id, caller IP, caller node id (if active), status and `duration_ms`.
+- A failure is always written, with the middleware's `orbit.error_code` or `http.<status>`.
+- A successful read is written once per command, caller IP and path in each 60 s window (`Cache::add`). A cache error writes the row.
+
+**Sampling store.** The Gateway refuses a `database` cache store (`GatewayCacheStore`: locks must hold across processes) and runs on `file`. So PHP keeps `CACHE_STORE=file`, moved to a private per-run storage path (`LARAVEL_STORAGE_PATH`, passed to the worker by `http/Caddyfile`). laravel-rust uses its own `database` cache store (`cache::add` is delete-expired then `INSERT OR IGNORE`) on its private fixture copy. Both stores are durable, shared by all workers, and survive restarts. After a run both held the same 6 sample keys.
+
+**Tested (1 run, 0 failed checks):**
+- **Responses:** 15/15 identical, the 14 earlier cases plus a failing read with query input.
+- **Audit rows for those requests:** 13 per side, 8 failures and 5 sampled successes. Same content and order in every column except id, `duration_ms` and timestamps: error codes `peer.identity_unknown`, `node_access.required` and `http.404`, caller node ids, and query `input` sanitized identically (`note: "Bearer [REDACTED]"`, `x.y` → `x_y` trimmed, `api_token` redacted, empty → `null`). Every row's request id is one that side answered with, and `created_at <= updated_at`.
+- **20 concurrent successful reads of one key:** exactly one sample per side.
+- **Both servers restarted inside the window:** the same key is not sampled again on either side.
+- **5 concurrent 403s:** 5 failed rows per side.
+- **After 60 s:** the same key is sampled once more on each side.
+- **Timing phase:** both sides wrote the same total, 464 rows.
+
+**Measurements with the read audit on** (200 warm keep-alive requests per case, 1 run; the response-only figures above came before this):
+
+| | PHP (FrankenPHP + Octane, 4 workers) | laravel-rust |
+| --- | --- | --- |
+| 200 (sampled: one write per window) | 2.55 / 5.44 ms | 0.34 / 0.45 ms |
+| 403 (one audit write each) | 2.60 / 3.27 ms | 0.29 / 0.77 ms |
+| 404 (one audit write each) | 1.64 / 2.38 ms | 0.22 / 0.27 ms |
+| Start to accepting connections | 285–290 ms | 9–28 ms |
+| PSS after the probe | 172 MB | 30.8 MB |
+
+Values are median / p95. With the audit on, Rust's failed reads cost about 0.07–0.09 ms more at the median than response-only (one SQLite insert); PHP's were already paying it.
+
+Not reproduced: `ActivityBroadcastObserver`'s record notice for a created row, `ActivityShutdownFinalizer` (moot for reads, which write only at the end), nested `a[b]=` query input (left out of `input`), and other commands' input, target and result rules. The sample key here is a plain string, not PHP's `sha1`.
+
 ## Run
 
 ```bash
@@ -136,5 +171,6 @@ bin/durability.sh                                   # broker 16394, about 2 minu
 bin/bench.sh 500 3                                  # broker 16395
 bin/socket.sh 500 3                                 # persistent producer + edge cases, broker 16396
 bin/http-probe.sh 200 4                             # activity:show parity, PHP vs Rust on 127.0.0.1:18410/18411
+bin/http-audit-probe.sh 200 4                       # the same with the read audit, burst, restart and expiry (~90 s)
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

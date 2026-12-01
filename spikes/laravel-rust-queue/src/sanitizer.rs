@@ -269,6 +269,11 @@ fn properties_at(items: Vec<(Key, Value)>, path: &str) -> Value {
     php_array(out)
 }
 
+/// CommandActivityInputSanitizer::sanitizeProperties() for a JSON object (string keys only).
+pub fn sanitize_properties(map: Map<String, Value>) -> Value {
+    properties_at(map.into_iter().map(|(k, v)| (php_key(&k), v)).collect(), "")
+}
+
 /// ActivityData::properties(): top-level integer keys dropped, then sanitize() with no key.
 pub fn activity_properties(stored: &str) -> Value {
     let Ok(decoded) = serde_json::from_str::<Value>(stored) else { return Value::Array(vec![]) };
