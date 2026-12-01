@@ -1,10 +1,10 @@
 //! A fake Incus for this crate's tests: one unix socket, one JSON document per request target.
 //!
-//! `GET` answers the document. `POST` to a collection stores the body at `<collection>/<name><query>`. `PUT` and `PATCH`
-//! replace the keys they carry, under the `ETag` of the last read, and `PATCH` merges a `config` object (an empty value
-//! removes that key). A network `PATCH` that omits `description` clears it, as Incus does when `networkPatch` delegates
-//! to `networkPut`. `DELETE` removes the document. A write whose `If-Match` is not the current `ETag` answers 412 and
-//! changes nothing.
+//! `GET` answers the document. `POST` to a collection stores the body at `<collection>/<name><query>`, and a profile
+//! create records `project` from the query, as Incus does. `PUT` and `PATCH` replace the keys they carry, under the
+//! `ETag` of the last read, and `PATCH` merges a `config` object (an empty value removes that key). A network `PATCH`
+//! that omits `description` clears it, as Incus does when `networkPatch` delegates to `networkPut`. `DELETE` removes
+//! the document. A write whose `If-Match` is not the current `ETag` answers 412 and changes nothing.
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -189,13 +189,13 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     let Some(name) = body["name"].as_str() else {
         return (400, json!({"error": "no name"}), None);
     };
-    let (collection, query) = target
+    let (collection, raw_query) = target
         .split_once('?')
         .map_or((target, ""), |(path, query)| (path, query));
-    let query = if query.is_empty() {
+    let query = if raw_query.is_empty() {
         String::new()
     } else {
-        format!("?{query}")
+        format!("?{raw_query}")
     };
     let key = format!("{collection}/{}{query}", encode(name));
     if state.docs.contains_key(&key) {
@@ -209,6 +209,14 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     // A network created through the API is managed. Incus sets that; the request does not carry it.
     if collection == "/1.0/networks" {
         object.entry("managed").or_insert(json!(true));
+    }
+    if collection.ends_with("/profiles") {
+        if let Some(project) = raw_query
+            .split('&')
+            .find_map(|part| part.strip_prefix("project="))
+        {
+            object.entry("project").or_insert_with(|| json!(project));
+        }
     }
     state.docs.insert(
         key,
