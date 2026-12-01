@@ -16,6 +16,7 @@ workspace is clean, right before the snapshot with the Processes stopped, and pr
 import hashlib
 import json
 import os
+import pwd
 import shutil
 import stat
 import subprocess
@@ -63,12 +64,51 @@ def write(path, data, uid, gid, mode):
     os.chmod(path, int(mode, 8))
 
 
-def resolve_dir_strict(folder):
+def can_access_as(path, mode, uid=None, gid=None):
+    """Checks effective kernel access (owner, group, supplementary groups, and POSIX ACLs) for `uid`/`gid`."""
+    if uid is None or uid == os.geteuid():
+        return os.access(path, mode)
+    if os.geteuid() != 0:
+        return os.access(path, mode)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            try:
+                pw = pwd.getpwuid(uid)
+                target_gid = pw.pw_gid if gid is None else gid
+                os.initgroups(pw.pw_name, target_gid)
+                os.setgid(target_gid)
+            except KeyError:
+                os.setgid(uid if gid is None else gid)
+            os.setuid(uid)
+            ok = os.access(path, mode)
+        except OSError:
+            ok = False
+        os._exit(0 if ok else 1)
+    _, status = os.waitpid(pid, 0)
+    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
+def consumer_identity(path, owner=None):
+    """The (uid, gid) of the consumer for `path` (explicit owner, else `agent` under /home/agent, else None)."""
+    if owner:
+        return owner["uid"], owner["gid"]
+    if path.startswith("/home/agent/"):
+        try:
+            pw = pwd.getpwnam("agent")
+            return pw.pw_uid, pw.pw_gid
+        except KeyError:
+            pass
+    return None, None
+
+
+def resolve_dir_strict(folder, uid=None, gid=None, initial_hops=0):
     """Resolves `folder` component by component in filesystem order, verifying every traversed component exists and is a
-    directory (following symlinks up to 40 hops). Returns None if any component is missing or not a directory."""
+    traversable directory for `uid`/`gid` (following symlinks up to 40 total hops including `initial_hops`). Returns None
+    if any component is missing, not a directory, untraversable, or exceeds 40 symlink hops."""
     cur = "/"
     pending = [p for p in folder.split("/") if p and p != "."]
-    hops = 0
+    hops = initial_hops
     while pending:
         part = pending.pop(0)
         if part == "..":
@@ -84,24 +124,22 @@ def resolve_dir_strict(folder):
                 cur = "/"
             pending = [p for p in sym_target.split("/") if p and p != "."] + pending
         elif os.path.isdir(nxt):
-            st = os.lstat(nxt)
-            mode = stat.S_IMODE(st.st_mode)
-            if (mode & 0o100) == 0 or (st.st_uid == 0 and (mode & 0o111) != 0o111) or has_posix_acl(nxt):
+            if not can_access_as(nxt, os.X_OK, uid, gid):
                 return None
             cur = nxt
         else:
             return None
-    return cur if os.path.isdir(cur) else None
+    return cur if os.path.isdir(cur) and can_access_as(cur, os.X_OK, uid, gid) else None
 
 
-def resolved(path, target):
+def resolved(path, target, uid=None, gid=None, initial_hops=0):
     """A link target as the absolute path it names from the directory that actually contains the link, resolving parent
     directory symlinks in filesystem order without following the final component itself. Returns None if any traversed
-    directory component (or the final component when `target` ends with `/`) is missing or not a directory."""
+    directory component (or the final component when `target` ends with `/`) is missing, untraversable, or exceeds 40 hops."""
     if os.path.isabs(target):
         raw = target
     else:
-        base_dir = resolve_dir_strict(os.path.dirname(path))
+        base_dir = resolve_dir_strict(os.path.dirname(path), uid, gid, initial_hops=initial_hops)
         if base_dir is None:
             return None
         raw = os.path.join(base_dir, target)
@@ -110,29 +148,31 @@ def resolved(path, target):
     if not trimmed:
         return "/"
     if trailing_slash:
-        return resolve_dir_strict(trimmed)
+        return resolve_dir_strict(trimmed, uid, gid, initial_hops=initial_hops)
     parent, base = os.path.split(trimmed)
     if base in (".", ".."):
-        return resolve_dir_strict(trimmed)
-    real_parent = resolve_dir_strict(parent or "/")
+        return resolve_dir_strict(trimmed, uid, gid, initial_hops=initial_hops)
+    real_parent = resolve_dir_strict(parent or "/", uid, gid, initial_hops=initial_hops)
     if real_parent is None:
         return None
     return os.path.join(real_parent, base)
 
 
-def held_target(path):
+def held_target(path, owner=None):
     """The resolved target of the link at `path`, or None when nothing is there or the target is untraversable. Anything else
     there, or a failed read, raises: a failed inspection is never taken for a missing link."""
+    uid, gid = consumer_identity(path, owner)
     try:
-        return resolved(path, os.readlink(path))
+        return resolved(path, os.readlink(path), uid, gid, initial_hops=1)
     except FileNotFoundError:
         return None
 
 
-def link(path, target):
+def link(path, target, owner=None):
     """Writes the link only when it is missing or names another file: a correct link is never unlinked and made again."""
-    held = held_target(path)
-    wanted = resolved(path, target)
+    uid, gid = consumer_identity(path, owner)
+    held = held_target(path, owner)
+    wanted = resolved(path, target, uid, gid, initial_hops=0)
     if held is not None and wanted is not None and held == wanted:
         return
     if os.path.lexists(path):
@@ -213,7 +253,7 @@ def place(item, ca):
         owner = value.get("owner")
         if owner:
             parents(value["path"], owner["uid"], owner["gid"])
-        link(value["path"], value["target"])
+        link(value["path"], value["target"], owner)
     elif kind == "folder":
         if folder_held(value):
             return
@@ -316,7 +356,7 @@ def agent_digest(items):
     for item in items:
         for kind, value in item.items():
             if kind == "link" and os.path.islink(value["path"]):
-                target = held_target(value["path"])
+                target = held_target(value["path"], value.get("owner"))
                 if target is None:
                     continue
                 if target.startswith(real_folder + "/"):

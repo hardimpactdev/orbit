@@ -733,7 +733,7 @@ fn a_link_naming_the_same_file_stays_a_different_one_is_written_and_a_failed_ins
             ("query /1.0/instances/instance-12/files", MISSING),
             ("--fail", Ok(json!(held))),
             ("orbit-mail-1025.socket", Ok(json!("200 symlink"))),
-            ("%{http_code}", Ok(json!("200 directory"))),
+            ("%{http_code}", Ok(json!("200 directory 0755"))),
         ]);
         prepare(&fake, &prepare_input(&link)).expect("prepare");
         assert_eq!(written(&fake), write, "{held}");
@@ -2582,7 +2582,7 @@ fn ensure_link_resolves_parent_symlink_when_comparing_relative_targets() {
         ("--fail http://incus/1.0/instances/instance-1/files?project=orbit-instances&path=/etc/linkdir", Ok(json!("/etc/ssl/certs\n"))),
         ("a.0", Ok(json!("200 symlink"))),
         ("linkdir", Ok(json!("200 symlink"))),
-        ("%{http_code}", Ok(json!("200 directory"))),
+        ("%{http_code}", Ok(json!("200 directory 0755"))),
     ]);
     let incus = Incus {
         system: &fake,
@@ -2620,7 +2620,7 @@ fn ensure_link_preserves_relative_link_when_requested_target_uses_symlinked_dir(
         ),
         ("a.0", Ok(json!("200 symlink"))),
         ("path=/etc/certs", Ok(json!("200 symlink"))),
-        ("%{http_code}", Ok(json!("200 directory"))),
+        ("%{http_code}", Ok(json!("200 directory 0755"))),
     ]);
     let incus = Incus {
         system: &fake,
@@ -2658,7 +2658,7 @@ fn ensure_link_resolves_dotdot_after_target_directory_symlink() {
         ),
         ("a.0", Ok(json!("200 symlink"))),
         ("path=/etc/certs", Ok(json!("200 symlink"))),
-        ("%{http_code}", Ok(json!("200 directory"))),
+        ("%{http_code}", Ok(json!("200 directory 0755"))),
     ]);
     let incus = Incus {
         system: &fake,
@@ -2702,7 +2702,7 @@ fn ensure_link_rewrites_untraversable_intermediate_dir_and_trailing_slash_on_fil
             ("--fail", Ok(json!(held))),
             ("path=/etc/a.0", Ok(json!("200 symlink"))),
             extra,
-            ("%{http_code}", Ok(json!("200 directory"))),
+            ("%{http_code}", Ok(json!("200 directory 0755"))),
             ("file create", Ok(json!(""))),
         ]);
         let incus = Incus {
@@ -2791,6 +2791,105 @@ fn ensure_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target()
                 "instance.clone_trust_unavailable"
             )
             .expect("rewrite loop"),
+        true
+    );
+    assert!(fake.calls().iter().any(|c| c.contains("file create")));
+}
+
+#[test]
+fn ensure_link_fails_closed_on_missing_type_or_bad_directory_mode() {
+    for (resp, is_dir_check) in [
+        ("200||0755|0", false),
+        ("200|directory||0", true),
+        ("200|directory|notoctal|0", true),
+    ] {
+        let fake = if is_dir_check {
+            Fake::new(&[
+                ("--fail", Ok(json!("orbit.pem\n"))),
+                ("path=/etc/a.0", Ok(json!("200|symlink||0"))),
+                ("%{http_code}", Ok(json!(resp))),
+            ])
+        } else {
+            Fake::new(&[("%{http_code}", Ok(json!(resp)))])
+        };
+        let incus = Incus {
+            system: &fake,
+            code: "instance.prepare_failed",
+        };
+        let files = prepare::Files {
+            incus: &incus,
+            project: "orbit-instances",
+            name: "instance-1",
+        };
+        assert_eq!(
+            files
+                .ensure_link(
+                    "/etc/a.0",
+                    "/etc/orbit.pem",
+                    "instance.clone_trust_unavailable"
+                )
+                .map_err(|f| f.code),
+            Err("instance.clone_trust_unavailable")
+        );
+        assert!(!fake.calls().iter().any(|c| c.contains("file create")));
+    }
+}
+
+#[test]
+fn ensure_link_allows_consumer_owned_0700_dir_and_rejects_other_user_0700() {
+    // Consumer uid 2750 owns /etc/priv (0700) -> preserved.
+    let fake = Fake::new(&[
+        ("--fail", Ok(json!("priv/../orbit.pem\n"))),
+        ("path=/etc/a.0", Ok(json!("200|symlink||2750"))),
+        ("path=/etc/priv", Ok(json!("200|directory|0700|2750"))),
+        ("%{http_code}", Ok(json!("200|directory|0755|0"))),
+    ]);
+    let incus = Incus {
+        system: &fake,
+        code: "instance.prepare_failed",
+    };
+    let files = prepare::Files {
+        incus: &incus,
+        project: "orbit-instances",
+        name: "instance-1",
+    };
+    assert_eq!(
+        files
+            .ensure_link(
+                "/etc/a.0",
+                "/etc/orbit.pem",
+                "instance.clone_trust_unavailable"
+            )
+            .expect("keep"),
+        false
+    );
+    assert!(!fake.calls().iter().any(|c| c.contains("file create")));
+
+    // Other user uid 33 (www-data) owns /etc/priv (0700) -> rewritten.
+    let fake = Fake::new(&[
+        ("--fail", Ok(json!("priv/../orbit.pem\n"))),
+        ("path=/etc/a.0", Ok(json!("200|symlink||2750"))),
+        ("path=/etc/priv", Ok(json!("200|directory|0700|33"))),
+        ("%{http_code}", Ok(json!("200|directory|0755|0"))),
+        ("file create", Ok(json!(""))),
+    ]);
+    let incus = Incus {
+        system: &fake,
+        code: "instance.prepare_failed",
+    };
+    let files = prepare::Files {
+        incus: &incus,
+        project: "orbit-instances",
+        name: "instance-1",
+    };
+    assert_eq!(
+        files
+            .ensure_link(
+                "/etc/a.0",
+                "/etc/orbit.pem",
+                "instance.clone_trust_unavailable"
+            )
+            .expect("rewrite"),
         true
     );
     assert!(fake.calls().iter().any(|c| c.contains("file create")));

@@ -986,44 +986,86 @@ impl<S: System> Files<'_, S> {
         }
     }
 
-    /// What `path` is in the copy and its optional octal mode, or None when it is missing.
-    fn kind_and_mode(
+    /// What `path` is in the copy, its octal mode, and its uid, or None when it is missing.
+    /// Fails closed on missing/invalid type, or on a directory with missing or malformed octal mode.
+    fn stat_entry(
         &self,
         path: &str,
         refused: &'static str,
-    ) -> Result<Option<(String, Option<u32>)>, Failure> {
+    ) -> Result<Option<(String, Option<u32>, Option<u32>)>, Failure> {
         let head = self
             .incus
             .curl(&[
                 "--output",
                 "/dev/null",
                 "--write-out",
-                "%{http_code} %header{x-incus-type} %header{x-incus-mode}",
+                "%{http_code}|%header{x-incus-type}|%header{x-incus-mode}|%header{x-incus-uid}",
                 &self.url(path),
             ])
             .map_err(|detail| Failure::new(refused, detail))?;
-        let mut parts = head.split_whitespace();
-        let code = parts.next().unwrap_or("");
-        let kind = parts.next().unwrap_or("");
-        let mode = parts.next().and_then(|m| u32::from_str_radix(m, 8).ok());
+        let trimmed = head.trim();
+        let (code, kind, mode_str, uid_str) = if trimmed.contains('|') {
+            let mut parts = trimmed.split('|');
+            (
+                parts.next().unwrap_or("").trim(),
+                parts.next().unwrap_or("").trim(),
+                parts.next().map(str::trim).filter(|s| !s.is_empty()),
+                parts.next().map(str::trim).filter(|s| !s.is_empty()),
+            )
+        } else {
+            let mut parts = trimmed.split_whitespace();
+            (
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or(""),
+                parts.next(),
+                parts.next(),
+            )
+        };
         match code {
-            "404" => Ok(None),
-            "200" if !kind.is_empty() => Ok(Some((kind.to_owned(), mode))),
-            "200" => Err(Failure::new(refused, format!("{path}: missing type"))),
-            _ => Err(Failure::new(refused, format!("{path}: {code}"))),
+            "404" => return Ok(None),
+            "200" => {}
+            _ => return Err(Failure::new(refused, format!("{path}: {code}"))),
         }
+        if !matches!(kind, "file" | "directory" | "symlink") {
+            return Err(Failure::new(
+                refused,
+                format!("{path}: invalid type {kind}"),
+            ));
+        }
+        let mode = match mode_str {
+            Some(m)
+                if (3..=4).contains(&m.len()) && m.bytes().all(|b| (b'0'..=b'7').contains(&b)) =>
+            {
+                u32::from_str_radix(m, 8).ok()
+            }
+            Some(m) if kind == "directory" => {
+                return Err(Failure::new(refused, format!("{path}: malformed mode {m}")));
+            }
+            None if kind == "directory" => {
+                return Err(Failure::new(refused, format!("{path}: missing mode")));
+            }
+            _ => None,
+        };
+        let uid = uid_str.and_then(|u| u.parse::<u32>().ok());
+        Ok(Some((kind.to_owned(), mode, uid)))
     }
 
     /// Resolves parent symlinks of `folder` inside the copy in filesystem order, verifying every traversed component exists
-    /// and is a traversable directory. Returns `Ok(None)` if any component is missing, not a directory, untraversable, or loops.
-    fn real_dir(&self, folder: &str, refused: &'static str) -> Result<Option<String>, Failure> {
+    /// and is a traversable directory. Returns `Ok(None)` if any component is missing, not a directory, untraversable, or exceeds 40 hops.
+    fn real_dir(
+        &self,
+        folder: &str,
+        consumer_uid: Option<u32>,
+        initial_hops: u8,
+        refused: &'static str,
+    ) -> Result<Option<String>, Failure> {
         let mut cur = String::from("/");
         let mut pending: std::collections::VecDeque<String> = folder
             .split('/')
             .filter(|p| !p.is_empty() && *p != ".")
             .map(str::to_owned)
             .collect();
-        let mut hops = 0u8;
+        let mut hops = initial_hops;
         while let Some(part) = pending.pop_front() {
             if part == ".." {
                 cur = cur
@@ -1043,8 +1085,8 @@ impl<S: System> Files<'_, S> {
             } else {
                 format!("{cur}/{part}")
             };
-            match self.kind_and_mode(&nxt, refused)? {
-                Some((ref k, _)) if k == "symlink" => {
+            match self.stat_entry(&nxt, refused)? {
+                Some((ref k, _, _)) if k == "symlink" => {
                     hops += 1;
                     if hops > 40 {
                         return Ok(None);
@@ -1065,8 +1107,10 @@ impl<S: System> Files<'_, S> {
                     rest.append(&mut pending);
                     pending = rest;
                 }
-                Some((ref k, mode)) if k == "directory" => {
-                    if mode.is_some_and(|m| (m & 0o111) != 0o111) {
+                Some((ref k, Some(mode), dir_uid)) if k == "directory" => {
+                    let traversable = (mode & 0o111) == 0o111
+                        || (dir_uid.is_some() && dir_uid == consumer_uid && (mode & 0o100) != 0);
+                    if !traversable {
                         return Ok(None);
                     }
                     cur = nxt;
@@ -1079,11 +1123,13 @@ impl<S: System> Files<'_, S> {
 
     /// Resolves a link target to its canonical path by resolving parent directory symlinks on both the link's directory and
     /// the target's parent directory in filesystem order, without following the final component itself. Returns `Ok(None)` if
-    /// any traversed directory component (or the final component when `target` ends with `/`) is missing or not a directory.
+    /// any traversed directory component (or the final component when `target` ends with `/`) is missing, untraversable, or loops.
     fn resolve_target(
         &self,
         link_path: &str,
         target: &str,
+        consumer_uid: Option<u32>,
+        initial_hops: u8,
         refused: &'static str,
     ) -> Result<Option<String>, Failure> {
         let raw = if target.starts_with('/') {
@@ -1093,7 +1139,7 @@ impl<S: System> Files<'_, S> {
                 .rsplit_once('/')
                 .map(|(folder, _)| if folder.is_empty() { "/" } else { folder })
                 .unwrap_or("/");
-            let Some(real) = self.real_dir(parent, refused)? else {
+            let Some(real) = self.real_dir(parent, consumer_uid, initial_hops, refused)? else {
                 return Ok(None);
             };
             if real == "/" {
@@ -1108,13 +1154,19 @@ impl<S: System> Files<'_, S> {
             return Ok(Some("/".to_owned()));
         }
         if trailing_slash {
-            return self.real_dir(trimmed, refused);
+            return self.real_dir(trimmed, consumer_uid, initial_hops, refused);
         }
         let (dir, base) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
         if base == "." || base == ".." {
-            return self.real_dir(trimmed, refused);
+            return self.real_dir(trimmed, consumer_uid, initial_hops, refused);
         }
-        let Some(real_dir) = self.real_dir(if dir.is_empty() { "/" } else { dir }, refused)? else {
+        let Some(real_dir) = self.real_dir(
+            if dir.is_empty() { "/" } else { dir },
+            consumer_uid,
+            initial_hops,
+            refused,
+        )?
+        else {
             return Ok(None);
         };
         Ok(Some(if real_dir == "/" {
@@ -1133,21 +1185,23 @@ impl<S: System> Files<'_, S> {
         target: &str,
         refused: &'static str,
     ) -> Result<bool, Failure> {
-        if self.kind(path, refused)?.as_deref() == Some("symlink") {
-            let held = self
-                .incus
-                .curl(&["--fail", &self.url(path)])
-                .map_err(|detail| Failure::new(refused, detail))?;
-            let held = held.trim_end_matches('\n');
-            if held == target {
-                return Ok(false);
-            }
-            if let (Some(h), Some(w)) = (
-                self.resolve_target(path, held, refused)?,
-                self.resolve_target(path, target, refused)?,
-            ) {
-                if h == w {
+        if let Some((ref kind, _, consumer_uid)) = self.stat_entry(path, refused)? {
+            if kind == "symlink" {
+                let held = self
+                    .incus
+                    .curl(&["--fail", &self.url(path)])
+                    .map_err(|detail| Failure::new(refused, detail))?;
+                let held = held.trim_end_matches('\n');
+                if held == target {
                     return Ok(false);
+                }
+                if let (Some(h), Some(w)) = (
+                    self.resolve_target(path, held, consumer_uid, 1, refused)?,
+                    self.resolve_target(path, target, consumer_uid, 0, refused)?,
+                ) {
+                    if h == w {
+                        return Ok(false);
+                    }
                 }
             }
         }

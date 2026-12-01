@@ -346,6 +346,55 @@ class SeedFilesTest(unittest.TestCase):
             seed.link(link_path, str(target_file))
             self.assertEqual(os.readlink(link_path), str(target_file))
 
+    def test_link_hop_limit_counts_held_link_itself(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            os.chmod(root_path, 0o755)
+            real_dir = root_path / 'real'
+            real_dir.mkdir()
+            target_file = real_dir / 'AGENTS.md'
+            target_file.write_text('hello\n')
+            # Chain of 40 symlinks: s40 -> s39 -> ... -> s1 -> real
+            os.symlink(str(real_dir), str(root_path / 's1'))
+            for i in range(2, 41):
+                os.symlink(str(root_path / f's{i - 1}'), str(root_path / f's{i}'))
+
+            link_path = str(root_path / 'CLAUDE.md')
+            # 39 intermediate symlinks + held link = 40 total hops -> preserved.
+            os.symlink('s39/AGENTS.md', link_path)
+            before = os.lstat(link_path).st_ino
+            seed.link(link_path, str(target_file))
+            self.assertEqual(os.lstat(link_path).st_ino, before)
+
+            # 40 intermediate symlinks + held link = 41 total hops (ELOOP) -> rewritten.
+            os.unlink(link_path)
+            os.symlink('s40/AGENTS.md', link_path)
+            seed.link(link_path, str(target_file))
+            self.assertEqual(os.readlink(link_path), str(target_file))
+
+    def test_link_uses_effective_consumer_access(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            target_file = root_path / 'AGENTS.md'
+            target_file.write_text('hello\n')
+            sub = root_path / 'sub'
+            sub.mkdir()
+            link_path = str(root_path / 'CLAUDE.md')
+
+            # When consumer cannot traverse `sub` (e.g. www-data 0700), held link is rewritten.
+            os.symlink('sub/../AGENTS.md', link_path)
+            with mock.patch.object(seed, 'can_access_as', side_effect=lambda p, *_: p != str(sub)):
+                seed.link(link_path, str(target_file))
+            self.assertEqual(os.readlink(link_path), str(target_file))
+
+            # When consumer CAN traverse `sub` (e.g. granting ACL or 0750 group dir), held link is preserved.
+            os.unlink(link_path)
+            os.symlink('sub/../AGENTS.md', link_path)
+            before = os.lstat(link_path).st_ino
+            with mock.patch.object(seed, 'can_access_as', return_value=True):
+                seed.link(link_path, str(target_file))
+            self.assertEqual(os.lstat(link_path).st_ino, before)
+
 
 if __name__ == '__main__':
     unittest.main()

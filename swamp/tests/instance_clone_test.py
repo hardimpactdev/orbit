@@ -457,7 +457,10 @@ class CloneTest(unittest.TestCase):
                     local = root / urllib.parse.unquote(argv[-1].split("&path=", 1)[1]).lstrip("/")
                     kind = None if rootfs is None or not os.path.lexists(local) else "symlink" if local.is_symlink() \
                         else "directory" if local.is_dir() else "file"
-                    return subprocess.CompletedProcess(argv, 0, f"200 {kind}" if kind else "404 ", "")
+                    if kind:
+                        st = os.lstat(local)
+                        return subprocess.CompletedProcess(argv, 0, f"200|{kind}|{format(st.st_mode & 0o7777, '04o')}|{st.st_uid}", "")
+                    return subprocess.CompletedProcess(argv, 0, "404|||", "")
                 if argv[3:5] == ["file", "pull"] and "fixture_pull" in container:
                     # What the copy holds at a path, as the seed left it; any other path is missing.
                     held = container["fixture_pull"].get("/" + argv[5].split("/", 1)[1])

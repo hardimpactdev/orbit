@@ -481,18 +481,33 @@ def main():
                 f"&path={urllib.parse.quote(path)}")
 
     def file_stat(path, refused="instance.clone_browser_trust_refused"):
-        """What a path is in the copy and its mode (or None), from the files API, or (None, None) when missing."""
-        result = run(["curl", "--silent", "--output", "/dev/null", "--write-out", "%{http_code} %header{x-incus-type} %header{x-incus-mode}",
+        """What a path is in the copy, its mode, and its uid, from the files API, or (None, None, None) when missing.
+        Fails closed on missing type, or on a directory with missing or malformed octal mode."""
+        result = run(["curl", "--silent", "--output", "/dev/null", "--write-out",
+                      "%{http_code}|%header{x-incus-type}|%header{x-incus-mode}|%header{x-incus-uid}",
                       "--unix-socket", INCUS_SOCKET, files_url(path)], check=False)
-        parts = result.stdout.strip().split()
-        code = parts[0] if parts else ""
-        kind = parts[1] if len(parts) > 1 else ""
-        mode = parts[2] if len(parts) > 2 else None
+        out = result.stdout.strip()
+        if "|" in out:
+            parts = out.split("|")
+            code = parts[0].strip() if len(parts) > 0 else ""
+            kind = parts[1].strip() if len(parts) > 1 else ""
+            mode = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
+            uid_s = parts[3].strip() if len(parts) > 3 and parts[3].strip() else None
+        else:
+            parts = out.split()
+            code = parts[0] if parts else ""
+            kind = parts[1] if len(parts) > 1 else ""
+            mode = parts[2] if len(parts) > 2 else None
+            uid_s = parts[3] if len(parts) > 3 else None
         if code == "404":
-            return None, None
-        if result.returncode or code != "200" or not kind:
+            return None, None, None
+        if result.returncode or code != "200" or kind not in ("file", "directory", "symlink"):
             raise RuntimeError(refused)
-        return kind, mode
+        if kind == "directory":
+            if mode is None or not re.fullmatch(r"[0-7]{3,4}", mode):
+                raise RuntimeError(refused)
+        uid = int(uid_s) if uid_s is not None and uid_s.isdigit() else None
+        return kind, mode, uid
 
     def file_type(path, refused="instance.clone_browser_trust_refused"):
         """What a path is in the copy, from the files API's `X-Incus-Type` header, or None when it is missing."""
@@ -1021,7 +1036,8 @@ def main():
                     if "link" in item:
                         # A link the seed holds naming this file stays as it is, in a relative or an absolute form: only a missing or
                         # different one is written. A failed inspection fails the copy; it is never taken for a missing link.
-                        if file_type(item["link"], "instance.clone_trust_unavailable") == "symlink":
+                        link_kind, _, consumer_uid = file_stat(item["link"], "instance.clone_trust_unavailable")
+                        if link_kind == "symlink":
                             held = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
                                         + "&path=" + urllib.parse.quote(item["link"])], check=False)
                             if held.returncode:
@@ -1030,17 +1046,17 @@ def main():
                             if held_target == item["target"]:
                                 continue
 
-                            def resolve_dir(folder):
+                            def resolve_dir(folder, initial_hops=0):
                                 cur = "/"
                                 pending = [p for p in folder.split("/") if p and p != "."]
-                                hops = 0
+                                hops = initial_hops
                                 while pending:
                                     part = pending.pop(0)
                                     if part == "..":
                                         cur = os.path.dirname(cur)
                                         continue
                                     nxt = os.path.join(cur, part)
-                                    kind, mode = file_stat(nxt, "instance.clone_trust_unavailable")
+                                    kind, mode, dir_uid = file_stat(nxt, "instance.clone_trust_unavailable")
                                     if kind == "symlink":
                                         hops += 1
                                         if hops > 40:
@@ -1054,19 +1070,19 @@ def main():
                                             cur = "/"
                                         pending = [p for p in sym_target.split("/") if p and p != "."] + pending
                                     elif kind == "directory":
-                                        if mode is not None:
-                                            try:
-                                                if (int(mode, 8) & 0o111) != 0o111:
-                                                    return None
-                                            except ValueError:
-                                                return None
+                                        m = int(mode, 8)
+                                        traversable = (m & 0o111) == 0o111 or (
+                                            dir_uid is not None and consumer_uid is not None and dir_uid == consumer_uid and (m & 0o100) != 0
+                                        )
+                                        if not traversable:
+                                            return None
                                         cur = nxt
                                     else:
                                         return None
                                 return cur
 
-                            def resolve_target(link_path, target):
-                                base = "/" if target.startswith("/") else resolve_dir(os.path.dirname(link_path))
+                            def resolve_target(link_path, target, initial_hops=0):
+                                base = "/" if target.startswith("/") else resolve_dir(os.path.dirname(link_path), initial_hops=initial_hops)
                                 if base is None:
                                     return None
                                 raw = target if target.startswith("/") else os.path.join(base, target)
@@ -1075,17 +1091,17 @@ def main():
                                 if not trimmed:
                                     return "/"
                                 if trailing_slash:
-                                    return resolve_dir(trimmed)
+                                    return resolve_dir(trimmed, initial_hops=initial_hops)
                                 parent, base_name = os.path.split(trimmed)
                                 if base_name in (".", ".."):
-                                    return resolve_dir(trimmed)
-                                real_parent = resolve_dir(parent or "/")
+                                    return resolve_dir(trimmed, initial_hops=initial_hops)
+                                real_parent = resolve_dir(parent or "/", initial_hops=initial_hops)
                                 if real_parent is None:
                                     return None
                                 return os.path.join(real_parent, base_name)
 
-                            held_resolved = resolve_target(item["link"], held_target)
-                            wanted_resolved = resolve_target(item["link"], item["target"])
+                            held_resolved = resolve_target(item["link"], held_target, initial_hops=1)
+                            wanted_resolved = resolve_target(item["link"], item["target"], initial_hops=0)
                             if held_resolved is not None and wanted_resolved is not None and held_resolved == wanted_resolved:
                                 continue
                         change(project + ["file", "create", "--type=symlink", "--force", name + item["link"], item["target"]])
