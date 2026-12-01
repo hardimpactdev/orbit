@@ -268,7 +268,8 @@ final readonly class TaskTurn
                 $opTurn = is_array($prevOp->input['turn'] ?? null) ? $prevOp->input['turn'] : [];
                 $opExpectedProvider = is_string($opTurn['expected_provider'] ?? null) ? $opTurn['expected_provider'] : null;
                 $opExpectedBaseModel = is_string($opTurn['base_model'] ?? null) ? $opTurn['base_model'] : null;
-                $opRequested = TaskAgent::observedSettings($opExpectedProvider, is_string($opTurn['expected_model'] ?? null) ? $opTurn['expected_model'] : $opExpectedBaseModel);
+                $opExpectedOptions = $opTurn['expected_options'] ?? $opTurn['options'] ?? null;
+                $opRequested = TaskAgent::observedSettings($opExpectedProvider, is_string($opTurn['expected_model'] ?? null) ? $opTurn['expected_model'] : $opExpectedBaseModel, $opExpectedOptions);
                 $opProvider = $opRequested !== null ? InstanceContainer::instanceProvider($opRequested['provider_instance']) : null;
                 foreach (['provider', 'model', 'effort'] as $f) {
                     if (isset($recordedSources[$f])) {
@@ -542,14 +543,22 @@ final readonly class TaskTurn
             if (($turn->result['replaced_thread'] ?? null) === true && ($turn->result['sent'] ?? null) === false) {
                 continue;
             }
+            $turnInput = is_array($turn->input['turn'] ?? null) ? $turn->input['turn'] : [];
             if (is_string($turn->result['observed_model'] ?? null) && $turn->result['observed_model'] !== '') {
-                $started = $turn->result['observed_model'];
-                $turnInput = is_array($turn->input['turn'] ?? null) ? $turn->input['turn'] : [];
-                $startedOptions = $turnInput['options'] ?? null;
-                break;
+                $observedModel = $turn->result['observed_model'];
+                $observedOptions = $turnInput['options'] ?? null;
+                if (($turn->result['replaced_thread'] ?? null) === true && ($turn->result['launched'] ?? null) === true) {
+                    $observedOptions = $turnInput['expected_options'] ?? $observedOptions;
+                }
+                $isTieredObservation = str_contains($observedModel, '-') && (TaskAgent::observedSettings(InstanceContainer::AntigravityInstance, $observedModel)['effort'] ?? null) !== null;
+                $hasThoughtLevel = is_array($observedOptions) && is_string($observedOptions['thought_level'] ?? null);
+                if ($isTieredObservation || $hasThoughtLevel) {
+                    $started = $observedModel;
+                    $startedOptions = $observedOptions;
+                    break;
+                }
             }
             if (($turn->result['launched'] ?? null) === true) {
-                $turnInput = is_array($turn->input['turn'] ?? null) ? $turn->input['turn'] : [];
                 if (($turn->result['replaced_thread'] ?? null) === true && is_string($turnInput['expected_model'] ?? null)) {
                     $started = $turnInput['expected_model'];
                     $startedOptions = $turnInput['expected_options'] ?? null;

@@ -404,6 +404,10 @@
               {{ ((turn_resumed_entries | first).get('modelSelection', {}).get('options', {}).get('reasoningEffort')
                   or (turn_resumed_entries | first).get('options', {}).get('reasoningEffort'))
                  if turn_resumed_entries | length == 1 else none }}
+            turn_resumed_thought_level: >-
+              {{ ((turn_resumed_entries | first).get('modelSelection', {}).get('options', {}).get('thought_level')
+                  or (turn_resumed_entries | first).get('options', {}).get('thought_level'))
+                 if turn_resumed_entries | length == 1 else none }}
           no_log: true
         - name: Detect an in-place Conn switch that requires a new thread or effort reconfiguration
           ansible.builtin.set_fact:
@@ -427,7 +431,13 @@
                  else (intent.turn.expected_model | default('', true)) }}
             turn_expected_reasoning_efforts: >-
               {{ (intent.turn.expected_options | default([]))
-                 | selectattr('id', 'equalto', 'reasoningEffort') | map(attribute='value') | list }}
+                 | selectattr('id', 'equalto', 'reasoningEffort') | map(attribute='value') | list
+                 if (intent.turn.expected_options is defined and intent.turn.expected_options is sequence and intent.turn.expected_options is not mapping)
+                 else [] }}
+            turn_expected_thought_level: >-
+              {{ intent.turn.expected_options.get('thought_level')
+                 if (intent.turn.expected_options is defined and intent.turn.expected_options is mapping)
+                 else none }}
           no_log: true
         - name: Decide whether the live Conn thread is replaced, reconfigured, or continued as-is
           ansible.builtin.set_fact:
@@ -445,7 +455,10 @@
                  and (turn_resumed_model == intent.turn.expected_model)
                  and ((turn_expected_reasoning_efforts | length == 0)
                       or ((turn_resumed_reasoning_effort | default(none, true) is not none)
-                          and (turn_resumed_reasoning_effort == (turn_expected_reasoning_efforts | first)))) }}
+                          and (turn_resumed_reasoning_effort == (turn_expected_reasoning_efforts | first))))
+                 and ((turn_expected_thought_level | default(none, true) is none)
+                      or ((turn_resumed_thought_level | default(none, true) is not none)
+                          and (turn_resumed_thought_level == turn_expected_thought_level))) }}
             turn_force_configure: >-
               {{ (intent.turn.expected_provider | default(none, true) is not none)
                  and (turn_resumed_provider | default(none, true) is not none)
@@ -455,7 +468,9 @@
                  and ((turn_resumed_provider != intent.turn.expected_provider)
                       or (turn_resumed_model != intent.turn.expected_model)
                       or ((turn_expected_reasoning_efforts | length > 0)
-                          and (turn_resumed_reasoning_effort | default(none, true) != (turn_expected_reasoning_efforts | first)))) }}
+                          and (turn_resumed_reasoning_effort | default(none, true) != (turn_expected_reasoning_efforts | first)))
+                      or ((turn_expected_thought_level | default(none, true) is not none)
+                          and (turn_resumed_thought_level | default(none, true) != turn_expected_thought_level))) }}
           no_log: true
       rescue:
         - name: Name no thread

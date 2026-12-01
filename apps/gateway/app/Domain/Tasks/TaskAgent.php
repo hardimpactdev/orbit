@@ -314,7 +314,7 @@ final readonly class TaskAgent
      *
      * @return array{provider_instance: string, model: string, effort: string|null}|null
      */
-    public static function observedSettings(?string $providerInstance, ?string $model): ?array
+    public static function observedSettings(?string $providerInstance, ?string $model, mixed $options = null): ?array
     {
         if (! is_string($providerInstance) || $providerInstance === '' || ! is_string($model) || $model === '') {
             return null;
@@ -331,8 +331,11 @@ final readonly class TaskAgent
                     }
                 }
             }
+            $thoughtLevel = is_array($options) && is_string($options['thought_level'] ?? null) && $options['thought_level'] !== ''
+                ? $options['thought_level']
+                : null;
 
-            return ['provider_instance' => $providerInstance, 'model' => $model, 'effort' => null];
+            return ['provider_instance' => $providerInstance, 'model' => $model, 'effort' => $thoughtLevel];
         }
         $effort = strtolower(substr($providerInstance, strlen($provider)));
 
@@ -372,8 +375,7 @@ final readonly class TaskAgent
         }
         $manifestModels = InstanceContainer::offeredModels($runtime);
         if ($provider === 'claude' && $manifestModels !== null && array_key_exists('claude', $manifestModels)
-            && ! in_array($model, $manifestModels['claude'], true)
-            && ! self::routerOffersModel('claude', $model, $manifestModels['claude'])) {
+            && ! in_array($model, $manifestModels['claude'], true)) {
             throw new ResourceOperationException('tasks.copy_turn_model_unoffered', "The task copy's model catalog does not offer {$model} on {$provider} for the {$role->value}.", 422,
                 details: ['role' => $role->value, 'provider' => $resolved['provider'], 'model' => $resolved['model'], 'offered' => $manifestModels['claude']]);
         }
