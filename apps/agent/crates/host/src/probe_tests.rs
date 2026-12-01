@@ -686,6 +686,7 @@ fn a_request_refuses_inputs_outside_their_one_shape() {
         json!({"url": URL, "budget_ms": 600, "headers": null}),
         json!({"url": URL, "budget_ms": 600, "insecure": null}),
         json!({"url": URL, "budget_ms": 600, "insecure": "yes"}),
+        json!({"url": URL, "budget_ms": 600, "ca": "/etc/ssl/certs/ca.pem", "insecure": true}),
         json!({"url": URL, "budget_ms": 600, "method": "PUT"}),
         json!({"url": URL, "budget_ms": 600, "method": "get"}),
         json!({"url": URL, "budget_ms": 600, "answer": "json"}),
@@ -827,11 +828,12 @@ fn a_request_accepts_a_head_and_an_expected_status_with_a_trusted_ca_and_a_resol
         .code,
         "http.probe_unmet"
     );
-    // A bad address, a relative CA and an explicit null refuse before curl runs.
+    // A bad address, a relative CA, `ca` with `insecure`, and an explicit null refuse before curl runs.
     for input in [
         json!({"url": URL, "budget_ms": 600, "resolve": "10.0.0.2:443:not-an-address"}),
         json!({"url": URL, "budget_ms": 600, "resolve": "10.0.0.2:443:[2001:db8::1::2]"}),
         json!({"url": URL, "budget_ms": 600, "ca": "ca.pem"}),
+        json!({"url": URL, "budget_ms": 600, "ca": "/etc/ssl/certs/ca.pem", "insecure": true}),
         json!({"url": URL, "budget_ms": 600, "status": null}),
         json!({"url": URL, "budget_ms": 600, "method": "HEAD", "body": "x"}),
     ] {
@@ -853,6 +855,52 @@ fn a_request_accepts_a_head_and_an_expected_status_with_a_trusted_ca_and_a_resol
         Ok(Probed { output: None })
     );
     assert!(!script.curls()[0].iter().any(|part| part == "--insecure"));
+}
+
+#[test]
+fn a_head_drops_response_headers_before_the_body_checks() {
+    let headers = b"HTTP/1.1 403 Forbidden\r\nX-Marker: needle\r\n\r\n";
+    let head = json!({
+        "url": URL,
+        "budget_ms": 600,
+        "method": "HEAD",
+        "status": 403,
+        "contains": ["needle"]
+    });
+    let script = Script::new(vec![answered(headers, "403")]);
+    assert_eq!(
+        probe(&script, &head).expect_err("header").code,
+        "http.probe_unmet"
+    );
+    assert_ne!(script.curls(), Vec::<Vec<String>>::new());
+    let script = Script::new(vec![answered(headers, "403")]);
+    let probed = probe(
+        &script,
+        &json!({"url": URL, "budget_ms": 600, "method": "HEAD", "status": 403, "answer": "body"}),
+    )
+    .expect("empty body");
+    let output: Value = serde_json::from_str(&probed.output.expect("output")).expect("JSON");
+    assert_eq!(output, json!({"body": ""}));
+    // The same bytes on a GET are the body: `contains` can match them, and `answer: "body"` returns them.
+    let script = Script::new(vec![answered(headers, "200")]);
+    assert_eq!(
+        probe(
+            &script,
+            &json!({"url": URL, "budget_ms": 600, "contains": ["needle"]})
+        ),
+        Ok(Probed { output: None })
+    );
+    let script = Script::new(vec![answered(headers, "200")]);
+    let probed = probe(
+        &script,
+        &json!({"url": URL, "budget_ms": 600, "answer": "body", "contains": ["needle"]}),
+    )
+    .expect("body");
+    let output: Value = serde_json::from_str(&probed.output.expect("output")).expect("JSON");
+    assert_eq!(
+        output["body"].as_str().expect("text"),
+        std::str::from_utf8(headers).expect("utf-8")
+    );
 }
 
 #[test]

@@ -251,10 +251,10 @@ impl Request {
             && self
                 .status
                 .is_none_or(|status| (100..=599).contains(&status))
-            && self
-                .ca
-                .as_ref()
-                .is_none_or(|path| crate::absolute(path) && crate::bounded(path))
+            && self.ca.as_ref().is_none_or(|path| {
+                // `--cacert` with `--insecure` does not trust that CA: curl skips certificate and hostname checks.
+                !self.insecure && crate::absolute(path) && crate::bounded(path)
+            })
             && self
                 .resolve
                 .as_ref()
@@ -505,6 +505,10 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         return Err(unmet("no successful answer"));
     }
     let status = out.split_off(out.len() - STATUS_DIGITS);
+    // `--head` writes the response headers to stdout. They are not the body: drop them and keep the status.
+    if request.method == Some(Method::Head) {
+        out.clear();
+    }
     if !final_status(request, &status) {
         let detail = match request.status {
             Some(expected) => format!("the final status is not {expected}"),
