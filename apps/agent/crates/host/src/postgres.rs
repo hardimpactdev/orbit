@@ -12,9 +12,9 @@ use crate::mysql::{
     absent_privileges, checked_session, identifier, present_privileges, read_password, run_sql,
 };
 use crate::snapshot::{
-    encode_snapshot, hex_encode, load_snapshot, parse_flagged_row, postgres_type, publish_snapshot,
-    too_many_rows, too_many_tables, unreadable, Client, Dumped, Shot, ShotColumn, ShotTable,
-    SnapshotCodes, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, SCHEMA_UNSUPPORTED,
+    checked_slug, encode_snapshot, hex_encode, load_snapshot, parse_flagged_row, postgres_type,
+    publish_snapshot, too_many_rows, too_many_tables, unreadable, Client, Dumped, Origin, Shot,
+    ShotColumn, ShotTable, SnapshotCodes, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, SCHEMA_UNSUPPORTED,
 };
 use crate::{parse, Failure, System};
 
@@ -549,6 +549,8 @@ struct DumpInput {
     user: String,
     password_file: String,
     catalog: String,
+    server: String,
+    connection: String,
     database: String,
     path: String,
 }
@@ -561,6 +563,8 @@ struct RestoreInput {
     user: String,
     password_file: String,
     catalog: String,
+    server: String,
+    connection: String,
     database: String,
     source: String,
     path: String,
@@ -580,6 +584,8 @@ struct Live {
 /// `host.input_invalid`, `postgres.password_unreadable`, `postgres.schema_unsupported`, `postgres.dump_failed`.
 pub fn postgres_dump(_system: &impl System, input: &serde_json::Value) -> Result<Dumped, Failure> {
     let parsed: DumpInput = parse(input)?;
+    let server = checked_slug(&parsed.server, "server")?;
+    let connection = checked_slug(&parsed.connection, "connection")?;
     let (args, password, database) = connect(
         &parsed.host,
         parsed.port,
@@ -594,14 +600,24 @@ pub fn postgres_dump(_system: &impl System, input: &serde_json::Value) -> Result
     let Some(shot) = live.shot else {
         return Err(Failure::new(SCHEMA, SCHEMA_UNSUPPORTED));
     };
-    let bytes = encode_snapshot("postgres", &database, &shot, MAX_NAME, postgres_type)
-        .map_err(|()| Failure::new(DUMP_FAILED, "the snapshot cannot be written"))?;
+    let bytes = encode_snapshot(
+        &Origin {
+            engine: "postgres",
+            server: &server,
+            connection: &connection,
+            database: &database,
+        },
+        &shot,
+        MAX_NAME,
+        postgres_type,
+    )
+    .map_err(|()| Failure::new(DUMP_FAILED, "the snapshot cannot be written"))?;
     publish_snapshot(&parsed.path, &bytes, DUMP_FAILED)
 }
 
-/// Replaces the named database's base tables in schema `public` with the snapshot. The digest, the engine and the source
-/// are checked before a client runs. The load, the check and the swap are one transaction. A database that already holds
-/// the snapshot answers 0.
+/// Replaces the named database's base tables in schema `public` with the snapshot. The digest, the engine, the server, the
+/// connection and the source are checked before a client runs. The load, the check and the swap are one transaction. A
+/// database that already holds the snapshot answers 0.
 ///
 /// # Errors
 ///
@@ -609,12 +625,18 @@ pub fn postgres_dump(_system: &impl System, input: &serde_json::Value) -> Result
 /// `postgres.engine_mismatch`, `postgres.source_mismatch`, `postgres.restore_failed` or `postgres.not_converged`.
 pub fn postgres_restore(_system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let parsed: RestoreInput = parse(input)?;
+    let server = checked_slug(&parsed.server, "server")?;
+    let connection = checked_slug(&parsed.connection, "connection")?;
     let source = name(&parsed.source, "source")?;
     let shot = load_snapshot(
         &parsed.path,
         &parsed.sha256,
-        "postgres",
-        &source,
+        &Origin {
+            engine: "postgres",
+            server: &server,
+            connection: &connection,
+            database: &source,
+        },
         MAX_NAME,
         postgres_type,
         SnapshotCodes {
@@ -680,7 +702,7 @@ fn connect(
 fn snapshot_args(host: &str, port: u16, user: &str, database: &str) -> Vec<String> {
     let mut args = psql_args(host, port, user, database);
     args.push("--field-separator=\t".to_owned());
-    args.push("--pset=verbosity=verbose".to_owned());
+    args.push("--set=VERBOSITY=verbose".to_owned());
     args
 }
 
@@ -742,7 +764,7 @@ fn read_table(
     )? {
         return Ok(None);
     }
-    let described = client.exec(&format!("SELECT column_name, data_type, is_nullable, CASE WHEN column_default IS NULL THEN 'NULL' ELSE column_default END, is_identity, COALESCE(character_maximum_length::text, ''), COALESCE(numeric_precision::text, ''), COALESCE(numeric_scale::text, ''), COALESCE(datetime_precision::text, ''), COALESCE(is_generated, 'NEVER') FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '{table}' ORDER BY ordinal_position"))?;
+    let described = client.exec(&format!("SELECT column_name, data_type, is_nullable, CASE WHEN column_default IS NULL THEN 'NULL' ELSE column_default END, is_identity, COALESCE(character_maximum_length::text, ''), COALESCE(numeric_precision::text, ''), COALESCE(numeric_scale::text, ''), COALESCE(datetime_precision::text, ''), COALESCE(is_generated, 'NEVER'), COALESCE(domain_name, '') FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '{table}' ORDER BY ordinal_position"))?;
     if described.is_empty() || described.len() > MAX_COLUMNS {
         return Err(unreadable(code));
     }
@@ -766,7 +788,7 @@ fn admit_column(
     columns: &[ShotColumn],
     code: &'static str,
 ) -> Result<Option<ShotColumn>, Failure> {
-    if row.len() != 10 {
+    if row.len() != 11 {
         return Err(unreadable(code));
     }
     let name = &row[0];
@@ -778,6 +800,7 @@ fn admit_column(
         || row[3] != "NULL"
         || row[4] != "NO"
         || row[9] != "NEVER"
+        || !row[10].is_empty()
         || !postgres_type(kind)
         || !modifiers_fit(kind, &row[5..9])
         || columns.iter().any(|column| &column.name == name)

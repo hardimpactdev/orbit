@@ -328,7 +328,8 @@ fn postgres_dumps_a_stable_digest_and_restores_the_named_database() {
     let path = world.dir.join("app.snap");
     let order = json!({
         "host": "127.0.0.1", "port": 5432, "user": "postgres", "password_file": password(&world),
-        "catalog": "postgres", "database": "app", "path": path.display().to_string()
+        "catalog": "postgres", "server": "db", "connection": "db-app", "database": "app",
+        "path": path.display().to_string()
     });
     let dumped = postgres_dump(&system, &order).expect("dump");
     let bytes = std::fs::read(&path).expect("snapshot");
@@ -386,7 +387,8 @@ fn postgres_dumps_a_stable_digest_and_restores_the_named_database() {
 fn dump_order(world: &World, database: &str) -> Value {
     json!({
         "host": "127.0.0.1", "port": 5432, "user": "postgres", "password_file": password(world),
-        "catalog": "postgres", "database": database, "path": world.dir.join("app.snap").display().to_string()
+        "catalog": "postgres", "server": "db", "connection": "db-app", "database": database,
+        "path": world.dir.join("app.snap").display().to_string()
     })
 }
 
@@ -562,6 +564,13 @@ fn postgres_round_trips_integer_boolean_timestamp_text_and_null() {
         .any(|call| call.stdin.contains("AS integer")
             && call.stdin.contains("AS boolean")
             && call.stdin.contains("AS timestamp without time zone")));
+    assert!(world.calls().iter().all(|call| {
+        call.argv.iter().any(|arg| arg == "--set=VERBOSITY=verbose")
+            && call
+                .argv
+                .iter()
+                .all(|arg| !arg.starts_with("--pset=verbosity"))
+    }));
 }
 
 #[test]
@@ -600,6 +609,7 @@ fn postgres_refuses_a_schema_a_snapshot_cannot_restore() {
         json!({"columns": [["id", "integer", {"identity": true}]], "rows": []}),
         json!({"columns": [["id", "integer", {"generated": "ALWAYS"}]], "rows": []}),
         json!({"columns": [["when", "timestamp without time zone", {"datetime_precision": "3"}]], "rows": []}),
+        json!({"columns": [["n", "integer", {"domain": "posint"}]], "rows": []}),
     ];
     for table in cases {
         let world = world(&json!({"pg_tables": {"app": {"widgets": table}}}));
@@ -608,4 +618,50 @@ fn postgres_refuses_a_schema_a_snapshot_cannot_restore() {
         assert_eq!(error.code, "postgres.schema_unsupported", "{table}");
         assert!(!world.dir.join("app.snap").exists(), "{table}");
     }
+}
+
+#[test]
+fn postgres_refuses_an_integer_domain_reported_as_integer() {
+    let world = world(&json!({
+        "pg_tables": {"app": {"widgets": {"columns": [["n", "integer", {"domain": "posint"}]], "rows": []}}}
+    }));
+    let system = system();
+    let error = postgres_dump(&system, &dump_order(&world, "app")).expect_err("domain");
+    assert_eq!(error.code, "postgres.schema_unsupported");
+    assert!(!world.dir.join("app.snap").exists());
+    assert!(world
+        .calls()
+        .iter()
+        .any(|call| call.stdin.contains("domain_name")));
+}
+
+#[test]
+fn postgres_restore_refuses_the_same_database_on_another_server() {
+    let world = world(&json!({
+        "pg_tables": {"app": {"widgets": {"columns": [["id", "integer"]], "rows": [["1"]]}}}
+    }));
+    let system = system();
+    let mut alpha = dump_order(&world, "app");
+    alpha["server"] = json!("alpha");
+    alpha["connection"] = json!("alpha-app");
+    let mut beta = dump_order(&world, "app");
+    beta["server"] = json!("beta");
+    beta["connection"] = json!("beta-app");
+    beta["path"] = json!(world.dir.join("beta.snap").display().to_string());
+    let dumped_beta = postgres_dump(&system, &beta).expect("beta");
+    assert_ne!(
+        postgres_dump(&system, &alpha).expect("alpha").sha256,
+        dumped_beta.sha256
+    );
+    let calls = world.calls().len();
+    let mut crossed = restore_order(&world, "copy", "app", &dumped_beta.sha256);
+    crossed["server"] = json!("alpha");
+    crossed["connection"] = json!("alpha-app");
+    crossed["path"] = beta["path"].clone();
+    let error = postgres_restore(&system, &crossed).expect_err("server");
+    assert_eq!(error.code, "postgres.source_mismatch");
+    assert_eq!(world.calls().len(), calls);
+    crossed["connection"] = json!("beta-app");
+    crossed["server"] = json!("beta");
+    assert_eq!(postgres_restore(&system, &crossed).expect("beta"), 1);
 }
