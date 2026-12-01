@@ -2148,9 +2148,9 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_export_uses_the_task_copy_root_the_order_admits() {
-        // No nested fleet runs in this environment. The order names the task copy root, and `bind_export` opens
-        // that handle. That is the admission the signed read uses.
+    fn a_signed_export_keeps_the_opened_directory_after_its_ancestor_moves() {
+        // The directory is a scratch directory owned by the test process. `bind_export` opens the path the
+        // order names, and the scan keeps that handle after the ancestor is renamed.
         let base = tempfile::tempdir().expect("base");
         let blobs = base.path().join("blobs");
         std::fs::create_dir(&blobs).expect("blobs");
@@ -2229,5 +2229,347 @@ mod tests {
         let again = answered(&system, &refused);
         assert_eq!(again.verdict, "refused");
         assert!(again.count >= 1);
+    }
+
+    /// `nobody` from the password database owns the workspace. The scan starts as root through `sudo -n`.
+    /// Git and the proposed body then run as `nobody` through the handle `bind_export` opened.
+    /// The mode 0600 body is read by that scan. The same file stays closed when opened as the test uid.
+    #[test]
+    fn a_signed_export_reads_a_private_body_as_the_copy_user() {
+        let caller = Account::process();
+        let status = Command::new("sudo")
+            .args(["-n", "true"])
+            .status()
+            .unwrap_or_else(|error| panic!("sudo -n true failed: {error}"));
+        assert!(status.success(), "sudo -n true failed: {status}");
+        let output = Command::new("sudo")
+            .args(["-n", "--preserve-env=COPY_TEST_UID,COPY_TEST_GID"])
+            .arg(std::env::current_exe().expect("test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "export::tests::signed_export_as_the_copy_user",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("COPY_TEST_UID", caller.user.to_string())
+            .env("COPY_TEST_GID", caller.group.to_string())
+            .output()
+            .unwrap_or_else(|error| panic!("sudo -n test binary failed: {error}"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "sudo -n signed_export_as_the_copy_user failed: {stdout}{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "sudo -n signed_export_as_the_copy_user ran no proof: {stdout}{stderr}"
+        );
+        let copy = Account::from_marker(&stdout, &stderr);
+        assert_ne!(copy.user, 0, "the copy user is root");
+        assert_ne!(copy.group, 0, "the copy group is root");
+        assert_ne!(copy.user, caller.user, "the copy user is the test process");
+        assert_ne!(
+            copy.group, caller.group,
+            "the copy group is the test process"
+        );
+    }
+
+    /// Runs as root from [`a_signed_export_reads_a_private_body_as_the_copy_user`].
+    #[test]
+    #[ignore = "runs as root from a_signed_export_reads_a_private_body_as_the_copy_user"]
+    fn signed_export_as_the_copy_user() {
+        let caller = Account::from_env();
+        // SAFETY: `geteuid` returns this process's effective user id.
+        let euid = unsafe { libc::geteuid() };
+        assert_eq!(
+            euid, 0,
+            "sudo -n must run this proof as root, euid is {euid}"
+        );
+        let copy = account("nobody");
+        copy.distinct_from(caller);
+        let held = owned_export(copy);
+        private_file(&held, copy, caller);
+        let order = held.order(copy);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut system = bind_export(
+            &held.blobs,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            &order,
+        )
+        .unwrap_or_else(|failure| {
+            panic!("bind_export failed: {} {}", failure.code, failure.detail)
+        });
+        system.read_identities = Some(std::sync::Arc::clone(&log));
+        let done = export_scan(&system, &order).unwrap_or_else(|failure| {
+            panic!(
+                "export_scan as uid {} failed: {} {}",
+                copy.user, failure.code, failure.detail
+            )
+        });
+        assert_eq!(done.verdict, "refused");
+        assert!(done.count >= 1, "the body was not scanned");
+        assert!(!serde_json::to_string(&done)
+            .expect("json")
+            .contains(held.value));
+        let reads = log.lock().expect("read log").clone();
+        assert!(
+            reads.iter().any(|record| {
+                record.relative == Path::new("secret.txt") && record.identity.is_none()
+            }),
+            "the source read left the executor: {reads:?}"
+        );
+        assert!(
+            reads.iter().any(|record| {
+                record.relative.ends_with("notes/body.txt") && record.identity == Some(copy.pair())
+            }),
+            "the body was not read as the copy user: {reads:?}"
+        );
+        let mut other = order;
+        other["user"] = json!({"uid": caller.user, "gid": caller.group});
+        let failure = export_scan(&system, &other).expect_err("the test uid reads the body");
+        assert_eq!(failure.code, UNAVAILABLE);
+        assert_eq!(failure.detail, "the export cannot be scanned");
+        assert!(!failure.detail.contains(held.value));
+        println!("copy-user uid={} gid={}", copy.user, copy.group);
+    }
+
+    #[derive(Clone, Copy)]
+    struct Account {
+        user: u32,
+        group: u32,
+    }
+
+    impl Account {
+        fn process() -> Self {
+            let (user, group) = ids();
+            Self { user, group }
+        }
+
+        fn from_env() -> Self {
+            Self {
+                user: env_id("COPY_TEST_UID"),
+                group: env_id("COPY_TEST_GID"),
+            }
+        }
+
+        fn pair(self) -> (u32, u32) {
+            (self.user, self.group)
+        }
+
+        fn distinct_from(self, caller: Self) {
+            assert_ne!(self.user, 0, "nobody is root");
+            assert_ne!(self.group, 0, "nobody's group is root");
+            assert_ne!(self.user, caller.user, "nobody is the test process");
+            assert_ne!(
+                self.group, caller.group,
+                "nobody's group is the test process"
+            );
+        }
+
+        fn from_marker(stdout: &str, stderr: &str) -> Self {
+            let marker = stdout
+                .lines()
+                .find_map(|line| line.split("copy-user ").nth(1))
+                .unwrap_or_else(|| panic!("the copy-user line is missing: {stdout}{stderr}"));
+            let mut words = marker.split_whitespace();
+            Self {
+                user: marker_id(words.next(), "uid", marker),
+                group: marker_id(words.next(), "gid", marker),
+            }
+        }
+    }
+
+    fn env_id(name: &str) -> u32 {
+        std::env::var(name)
+            .unwrap_or_else(|error| panic!("{name} failed: {error}"))
+            .parse()
+            .unwrap_or_else(|error| panic!("{name} failed: {error}"))
+    }
+
+    fn marker_id(word: Option<&str>, key: &str, marker: &str) -> u32 {
+        word.and_then(|word| word.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("copy-user {key} is missing: {marker}"))
+            .parse()
+            .unwrap_or_else(|error| panic!("copy-user {key} failed: {error}"))
+    }
+
+    struct OwnedExport {
+        _base: tempfile::TempDir,
+        blobs: PathBuf,
+        root: PathBuf,
+        tree: PathBuf,
+        body: PathBuf,
+        source: PathBuf,
+        first: String,
+        second: String,
+        digest: String,
+        value: &'static str,
+    }
+
+    impl OwnedExport {
+        fn order(&self, copy: Account) -> Value {
+            json!({
+                "root": &self.root,
+                "repository": &self.tree,
+                "head": &self.second,
+                "start": &self.first,
+                "user": {"uid": copy.user, "gid": copy.group},
+                "objects_sha256": &self.digest,
+                "sources": [{"path": &self.source, "kind": "file"}],
+                "body": "notes/body.txt",
+            })
+        }
+    }
+
+    /// `root` is the directory the order names. `bind_export` opens it. The workspace belongs to `copy`.
+    fn owned_export(copy: Account) -> OwnedExport {
+        let base = tempfile::tempdir().expect("base");
+        let blobs = base.path().join("blobs");
+        std::fs::create_dir(&blobs).expect("blobs");
+        let root = base.path().join("admitted");
+        let tree = root.join("srv/workspace");
+        std::fs::create_dir_all(&tree).expect("workspace");
+        mode(base.path(), 0o755);
+        mode(&root, 0o755);
+        mode(&root.join("srv"), 0o755);
+        git(&tree, &["init", "--quiet"]);
+        std::fs::write(tree.join("a.txt"), "one\n").expect("file");
+        git(&tree, &["add", "a.txt"]);
+        git(&tree, &["commit", "--quiet", "-m", "one"]);
+        let first = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(tree.join("a.txt"), "two\n").expect("file");
+        git(&tree, &["commit", "--quiet", "-am", "two"]);
+        let second = git(&tree, &["rev-parse", "HEAD"]);
+        let value = secret();
+        std::fs::create_dir(tree.join("notes")).expect("notes");
+        let body = tree.join("notes/body.txt");
+        std::fs::write(&body, format!("see {value}\n")).expect("body");
+        mode(&body, 0o600);
+        let source = root.join("secret.txt");
+        std::fs::write(&source, format!("{value}\n")).expect("source");
+        mode(&source, 0o644);
+        let digest = digest_of(&tree, &second, &first);
+        give(&tree, copy.user, copy.group);
+        let owned = std::fs::metadata(&tree).expect("workspace owner");
+        assert_eq!(
+            owned.uid(),
+            copy.user,
+            "the workspace is owned by the copy user"
+        );
+        assert_eq!(
+            owned.gid(),
+            copy.group,
+            "the workspace group is the copy user"
+        );
+        OwnedExport {
+            _base: base,
+            blobs,
+            root,
+            tree,
+            body,
+            source,
+            first,
+            second,
+            digest,
+            value,
+        }
+    }
+
+    fn private_file(held: &OwnedExport, copy: Account, caller: Account) {
+        let private = std::fs::metadata(&held.body).expect("body owner");
+        assert_eq!(
+            private.uid(),
+            copy.user,
+            "the body is owned by the copy user"
+        );
+        assert_eq!(private.gid(), copy.group, "the body group is the copy user");
+        assert_eq!(private.mode() & 0o777, 0o600, "the body is mode 0600");
+        let seen = run_as(copy, "/bin/cat", &held.body);
+        assert!(
+            seen.status.success(),
+            "setuid {} cat failed: {}",
+            copy.user,
+            String::from_utf8_lossy(&seen.stderr)
+        );
+        assert!(String::from_utf8_lossy(&seen.stdout).contains(held.value));
+        let stated = run_as(caller, "/usr/bin/stat", &held.body);
+        assert!(
+            stated.status.success(),
+            "setuid {} stat failed: {}",
+            caller.user,
+            String::from_utf8_lossy(&stated.stderr)
+        );
+        let denied = run_as(caller, "/bin/cat", &held.body);
+        assert!(
+            !denied.status.success(),
+            "setuid {} read the mode 0600 body",
+            caller.user
+        );
+        assert!(!String::from_utf8_lossy(&denied.stdout).contains(held.value));
+        assert!(
+            String::from_utf8_lossy(&denied.stderr).contains("Permission denied"),
+            "{}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+    }
+
+    fn account(name: &str) -> Account {
+        let output = Command::new("getent")
+            .args(["passwd", name])
+            .output()
+            .unwrap_or_else(|error| panic!("getent passwd {name} failed: {error}"));
+        assert!(
+            output.status.success(),
+            "getent passwd {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = String::from_utf8(output.stdout).expect("passwd is utf-8");
+        let mut fields = line.trim().split(':');
+        assert_eq!(
+            fields.next(),
+            Some(name),
+            "getent passwd {name} returned {line}"
+        );
+        let user = fields
+            .nth(1)
+            .unwrap_or("")
+            .parse::<u32>()
+            .unwrap_or_else(|error| panic!("getent passwd {name} uid failed: {error}"));
+        let group = fields
+            .next()
+            .unwrap_or("")
+            .parse::<u32>()
+            .unwrap_or_else(|error| panic!("getent passwd {name} gid failed: {error}"));
+        Account { user, group }
+    }
+
+    fn give(path: &Path, uid: u32, gid: u32) {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries {
+                let entry = entry
+                    .unwrap_or_else(|error| panic!("read_dir {} failed: {error}", path.display()));
+                give(&entry.path(), uid, gid);
+            }
+        }
+        std::os::unix::fs::chown(path, Some(uid), Some(gid))
+            .unwrap_or_else(|error| panic!("chown {} failed: {error}", path.display()));
+    }
+
+    fn run_as(account: Account, program: &str, path: &Path) -> std::process::Output {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = Command::new(program);
+        command.arg(path);
+        // SAFETY: `pre_exec` runs in the child after `fork` and before `exec`, and drops to the account.
+        unsafe {
+            command.pre_exec(move || crate::drop_to(account.user, account.group));
+        }
+        command.output().unwrap_or_else(|error| {
+            panic!(
+                "setuid {}:{} for {program} failed: {error}",
+                account.user, account.group
+            )
+        })
     }
 }
