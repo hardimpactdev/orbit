@@ -73,6 +73,7 @@ impl Run for Families {
             Action::AccountEnsure => host(order, orbit_executor_host::account_ensure, applied),
             Action::AccountRead => host(order, orbit_executor_host::account_read, json),
             Action::CaTrustEnsure => host(order, orbit_executor_host::trust_ensure, applied),
+            Action::CgroupBusyRead => host(order, orbit_executor_host::cgroup_busy_read, json),
             Action::ConfigApply => host(order, orbit_executor_host::config_apply, applied),
             Action::ConnPairingIssue => host(order, orbit_executor_host::pairing_issue, json),
             Action::ConnProjectEnsure => host(order, orbit_executor_host::project_ensure, applied),
@@ -126,9 +127,11 @@ impl Run for Families {
             Action::SystemdUnitRead => host(order, orbit_executor_host::unit_read, output),
             Action::SystemdUnitRestart => unit_restart(order, &|_| Err("no journal".to_owned())),
             Action::SystemdUnitSignal => host(order, orbit_executor_host::unit_signal, output),
+            Action::TcpListenRead => host(order, orbit_executor_host::tcp_listen_read, json),
             Action::TlsEnsureCsr => route(order, orbit_executor_route::ensure_csr, output),
             Action::UfwEnsureRule => ufw(order),
             Action::UfwRuleList => ufw_list(order),
+            Action::UserTtyRead => host(order, orbit_executor_host::user_tty_read, json),
             Action::Wake => self.wake(order),
         }
     }

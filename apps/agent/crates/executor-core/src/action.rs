@@ -169,6 +169,8 @@ actions! {
     AccountRead = "account.read", Host, Node, read_only;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.
     CaTrustEnsure = "ca.trust.ensure", Host, Node, fenced;
+    /// Read whether one cgroup has a live member process (ADR 0271 N3). Read-only. Its target is the Node.
+    CgroupBusyRead = "cgroup.busy.read", Host, Node, read_only;
     /// Apply one set of configuration files that share a lock: guard, write, validate, load, and roll back on failure
     /// (ADR 0271 N3). Its target is the Node, so the Node's sets apply one at a time.
     ConfigApply = "config.apply", Host, Node, fenced;
@@ -300,6 +302,8 @@ actions! {
     /// Send one signal from a fixed set to one systemd unit's main process at most once per order (ADR 0271 N3). Its target
     /// is the Node.
     SystemdUnitSignal = "systemd.unit.signal", Host, Node, fenced, at_most_once;
+    /// Read the listeners on one address or one port (ADR 0271 N3). Read-only. Its target is the Node.
+    TcpListenRead = "tcp.listen.read", Host, Node, read_only;
     /// Make a Route leaf's key once and answer a certificate request for it (ADR 0271). Its target is the Node.
     TlsEnsureCsr = "tls.ensure_csr", Route, Node, fenced;
     /// Converge one ufw rule to its desired state (ADR 0271). Its target is the Node itself, so the Node's firewall
@@ -308,6 +312,8 @@ actions! {
     /// Read the added ufw rules whose comment starts with one prefix, as typed rules (ADR 0271 N3). Read-only. Its target is
     /// the Node.
     UfwRuleList = "ufw.rule.list", Firewall, Node, read_only;
+    /// Read whether one session or one tty is active (ADR 0271 N3). Read-only. Its target is the Node.
+    UserTtyRead = "user.tty.read", Host, Node, read_only;
     /// Restore and resume a sleeping Instance container.
     Wake = "wake", Power, Instance;
 }
