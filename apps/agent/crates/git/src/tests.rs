@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use super::*;
 
+mod ext9;
 mod reachable;
 mod row2;
 
@@ -272,7 +273,10 @@ fn checkout_renames_switches_creates_resets_and_cleans_then_repeats_with_no_chan
 
     let renamed = order(json!({"worktree": tree, "branch": "task-1", "rename_from": "main"}))
         .expect("renamed");
-    assert_eq!((renamed.branch.as_str(), renamed.changes), ("task-1", 1));
+    assert_eq!(
+        (renamed.branch.as_deref(), renamed.changes),
+        (Some("task-1"), 1)
+    );
     assert_eq!(git(&tree, &["branch", "--show-current"]), "task-1");
     assert_eq!(
         order(json!({"worktree": tree, "branch": "task-1", "rename_from": "main"}))
@@ -282,12 +286,16 @@ fn checkout_renames_switches_creates_resets_and_cleans_then_repeats_with_no_chan
     );
 
     let made = order(json!({"worktree": tree, "branch": "old", "start": first})).expect("made");
-    assert_eq!((made.head.as_str(), made.changes), (first.as_str(), 1));
+    assert_eq!(
+        (made.head.as_deref(), made.changes),
+        (Some(first.as_str()), 1)
+    );
     assert_eq!(
         order(json!({"worktree": tree, "branch": "task-1"}))
             .expect("switched")
-            .head,
-        second
+            .head
+            .as_deref(),
+        Some(second.as_str())
     );
 
     std::fs::write(tree.join("a.txt"), "local\n").expect("dirty");
@@ -306,8 +314,8 @@ fn checkout_renames_switches_creates_resets_and_cleans_then_repeats_with_no_chan
     assert_eq!(order(reset.clone()).expect("reset").changes, 1);
     let cleaned = order(clean.clone()).expect("clean");
     assert_eq!(
-        (cleaned.head.as_str(), cleaned.changes),
-        (first.as_str(), 1)
+        (cleaned.head.as_deref(), cleaned.changes),
+        (Some(first.as_str()), 1)
     );
     assert_eq!(
         std::fs::read_to_string(tree.join("a.txt")).expect("a"),
@@ -831,7 +839,7 @@ fn every_git_call_of_every_action_on_every_placement_carries_the_four_overriding
         let system = real_system(placement, &[]);
         let branch = if guest { "main" } else { "other" };
         let switched = checkout(&system, &with_at(json!({"worktree": path, "branch": branch}))).expect("checkout");
-        assert_eq!((switched.branch.as_str(), switched.changes), (branch, 1), "{place}");
+        assert_eq!((switched.branch.as_deref(), switched.changes), (Some(branch), 1), "{place}");
         assert_overriding_on_every_call(&format!("checkout {place}"), &system, &["switch"]);
 
         let system = real_system(placement, &[]);
@@ -942,7 +950,7 @@ fn a_repository_that_sets_an_overridden_key_reads_and_checks_out_and_nothing_it_
         };
         let switched = checkout(&writer, &json!({"worktree": path, "branch": "other"}))
             .expect("node checkout");
-        assert_eq!((switched.head.as_str(), switched.changes), (first.as_str(), 1), "{key}");
+        assert_eq!((switched.head.as_deref(), switched.changes), (Some(first.as_str()), 1), "{key}");
         ref_ensure(&writer, &json!({"repository": path, "ref": "refs/node", "state": "present", "commit": first, "expect": null}))
             .expect("node ref");
         assert_fixed_settings(&writer, &[]);
@@ -968,7 +976,7 @@ fn a_repository_that_sets_an_overridden_key_reads_and_checks_out_and_nothing_it_
         let guest = foreign_guest();
         let back = checkout(&guest, &json!({"worktree": path, "branch": "main", "at": at()}))
             .expect("guest checkout");
-        assert_eq!((back.head.as_str(), back.changes), (second.as_str(), 1), "{key}");
+        assert_eq!((back.head.as_deref(), back.changes), (Some(second.as_str()), 1), "{key}");
         ref_ensure(&guest, &json!({"repository": path, "ref": "refs/guest", "state": "present", "commit": first, "expect": null, "at": at()}))
             .expect("guest ref");
         assert_fixed_settings(&guest, &[&format!("safe.directory={path}")]);

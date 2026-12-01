@@ -1,12 +1,12 @@
 //! The git family (ADR 0271 N3): primitives on one Git repository or work tree on this host.
 //!
 //! - [`fetch`] (`git.fetch`): one ref fetched into one repository, from an https URL or from a bundle file.
-//! - [`checkout`] (`git.checkout`): the branch of one work tree, checked out, renamed, reset or cleaned.
+//! - [`checkout`] (`git.checkout`): the branch of one work tree, checked out, renamed, reset or cleaned, or one detached revision or linked work tree.
 //! - [`ref_ensure`] (`git.ref.ensure`): one ref, set only from an expected old value, or absent.
 //! - [`worktree_read`] (`git.worktree.read`): the state of one work tree, read only.
 //! - [`bundle_ensure`] (`git.bundle.ensure`): one bundle file of one ref, written from a repository on the Node.
 //! - [`history_read`] (`git.history.read`): answers about one repository's commit graph, read only.
-//! - [`config_ensure`] (`git.config.ensure`): one key of the `at` user's global Git configuration inside an instance, present or absent.
+//! - [`config_ensure`] (`git.config.ensure`): one key of the `at` user's global Git configuration inside an instance, present or absent, or one key's values removed from a file.
 //! - [`export_scan`] (`git.export.scan`): whether one repository's outgoing objects hold a named source value or a private key, read only.
 //!
 //! An order may name `at`: one Incus instance on this host and a non-root user in it. Git then runs inside that instance,
@@ -55,6 +55,7 @@ const ENV: &str = "/usr/bin/env";
 const FIND: &str = "/usr/bin/find";
 const GETENT: &str = "/usr/bin/getent";
 const REALPATH: &str = "/usr/bin/realpath";
+const CAT: &str = "/usr/bin/cat";
 /// `timeout`'s signal under a budget, so a Git that ignores TERM still ends at the deadline.
 const KILL: &str = "--signal=KILL";
 /// A local call's bound; a remote call has its own.
@@ -321,6 +322,13 @@ pub(crate) enum Entry {
     File,
     /// A link, FIFO, socket or device.
     Other,
+}
+
+/// Bytes of one plain file, or the fact that the path is missing, a link, or not a file.
+#[derive(Debug)]
+pub(crate) enum PlainRead {
+    Bytes(Vec<u8>),
+    Unreadable,
 }
 
 impl Entry {
@@ -832,6 +840,41 @@ impl NodeSystem {
         }
     }
 
+    /// The bytes of one plain file, never following a final link. A missing path, a link or anything but a plain file is
+    /// [`PlainRead::Unreadable`]. Any other failure fails with `code`.
+    pub(crate) fn read_file(&self, code: &'static str, path: &Path) -> Result<PlainRead, Failure> {
+        if self.probe(code, path)?.0 != Entry::File {
+            return Ok(PlainRead::Unreadable);
+        }
+        let Some(guest) = &self.guest else {
+            return std::fs::read(path)
+                .map(PlainRead::Bytes)
+                .map_err(|error| Failure::new(code, error.to_string()));
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let ran = self.in_instance(
+            guest,
+            Path::new("/"),
+            [
+                "LC_ALL=C",
+                TIMEOUT,
+                KILL,
+                &bound,
+                CAT,
+                "--",
+                &path.display().to_string(),
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        let ran = self.expired(ran)?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(code, format!("cat: {}", ran.stderr.trim())));
+        }
+        Ok(PlainRead::Bytes(ran.stdout))
+    }
+
     /// Whether a path resolves, following links, to anything, as `Path::exists` answers it on the Node: a path below a regular
     /// file, a dangling link or a link loop does not.
     pub(crate) fn exists(&self, code: &'static str, path: &Path) -> Result<bool, Failure> {
@@ -1000,6 +1043,59 @@ impl NodeSystem {
             }
         }
         Ok(Some(held))
+    }
+
+    /// Names of the entries in `folder`, in directory order, without `.` or `..`. A missing path is empty. Anything that is
+    /// not a folder fails with `code`. Inside an instance the guest's `find` answers, so the names are the guest's.
+    pub(crate) fn names(&self, code: &'static str, folder: &Path) -> Result<Vec<Vec<u8>>, Failure> {
+        match self.probe(code, folder)? {
+            (Entry::Missing, _) => return Ok(Vec::new()),
+            (Entry::Folder, _) => {}
+            _ => {
+                return Err(Failure::new(
+                    code,
+                    format!("{} is not a folder", folder.display()),
+                ));
+            }
+        }
+        let Some(guest) = &self.guest else {
+            let mut names = Vec::new();
+            for entry in
+                std::fs::read_dir(folder).map_err(|error| Failure::new(code, error.to_string()))?
+            {
+                let entry = entry.map_err(|error| Failure::new(code, error.to_string()))?;
+                names.push(entry.file_name().as_encoded_bytes().to_vec());
+            }
+            return Ok(names);
+        };
+        let bound = self.bound(LOCAL_SECONDS)?;
+        let top = folder.display().to_string();
+        let ran = self.in_instance(
+            guest,
+            Path::new("/"),
+            [
+                "LC_ALL=C",
+                TIMEOUT,
+                KILL,
+                &bound,
+                FIND,
+                &top,
+                "-mindepth",
+                "1",
+                "-maxdepth",
+                "1",
+                "-printf",
+                "%f\\0",
+            ]
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect(),
+        )?;
+        let ran = self.expired(ran)?;
+        if ran.code != Some(0) {
+            return Err(Failure::new(code, format!("find: {}", ran.stderr.trim())));
+        }
+        Ok(entries(&ran.stdout).map(<[u8]>::to_vec).collect())
     }
 
     /// Runs one fixed argument list with a cleared environment plus `env` (an `incus` call keeps the executor's own), in a
@@ -1796,6 +1892,12 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `git.checkout` takes `recreate` and `excludes_file` on a clean; `git.worktree.read` takes `excludes_file`.
         (8, "git.checkout", &["git.checkout.recreate", "git.checkout.clean_excludes"]),
         (8, "git.worktree.read", &["git.worktree.excludes_file"]),
+        // `git.checkout` takes `detach`, and `add` or `remove` for one linked work tree.
+        (8, "git.checkout", &["git.checkout.detach", "git.checkout.worktree"]),
+        // `git.fetch` with `create` takes `layout: worktree` and makes a non-bare repository.
+        (8, "git.fetch", &["git.fetch.init"]),
+        // `git.config.ensure` takes `scope: file` and removes one key's values from that file.
+        (8, "git.config.ensure", &["git.config.file"]),
         // Every Git call of the family reads a repository whose configuration sets a key that a fixed setting overrides on
         // every call (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, `core.askPass`) instead of refusing it.
         (8, "git.worktree.read", &["git.at_overridden_keys"]),

@@ -47,8 +47,8 @@ fn recreate_makes_an_existing_branch_again_at_start_carrying_local_changes_and_r
     let order = json!({"worktree": tree, "branch": "other", "start": second, "recreate": true});
     let done = checkout(&s.system, &order).expect("recreated");
     assert_eq!(
-        (done.branch.as_str(), done.head.as_str(), done.changes),
-        ("other", second.as_str(), 1)
+        (done.branch.as_deref(), done.head.as_deref(), done.changes),
+        (Some("other"), Some(second.as_str()), 1)
     );
     assert_eq!(git(&tree, &["rev-parse", "refs/heads/other"]), second);
     assert_eq!(
@@ -75,7 +75,10 @@ fn recreate_makes_an_existing_branch_again_at_start_carrying_local_changes_and_r
     assert_eq!(head_of(&tree), first);
     // A missing branch is made at start.
     let fresh = json!({"worktree": tree, "branch": "fresh", "start": second, "recreate": true});
-    assert_eq!(checkout(&s.system, &fresh).expect("made").head, second);
+    assert_eq!(
+        checkout(&s.system, &fresh).expect("made").head.as_deref(),
+        Some(second.as_str())
+    );
 }
 
 #[test]
@@ -303,7 +306,10 @@ fn recreate_compares_with_the_peeled_commit_so_an_annotated_tag_repeats_with_no_
     let order =
         json!({"worktree": tree, "branch": "main", "start": "refs/tags/v1", "recreate": true});
     let done = checkout(&s.system, &order).expect("recreated");
-    assert_eq!((done.head.as_str(), done.changes), (first.as_str(), 1));
+    assert_eq!(
+        (done.head.as_deref(), done.changes),
+        (Some(first.as_str()), 1)
+    );
     assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
     // A start that names no ref, or no commit, refuses before anything moves.
     for start in [
@@ -330,7 +336,10 @@ fn recreate_at_a_remote_tracking_start_sets_its_upstream_as_git_does() {
         &["update-ref", "refs/remotes/origin/feature", &second],
     );
     let order = json!({"worktree": tree, "branch": "feature", "start": "refs/remotes/origin/feature", "recreate": true});
-    assert_eq!(checkout(&s.system, &order).expect("made").head, second);
+    assert_eq!(
+        checkout(&s.system, &order).expect("made").head.as_deref(),
+        Some(second.as_str())
+    );
     assert_eq!(
         git(&tree, &["config", "branch.feature.merge"]),
         "refs/heads/feature"
@@ -369,12 +378,21 @@ fn recreate_with_a_reset_to_another_commit_refuses_before_any_change() {
     let order = json!({"worktree": tree, "branch": "other", "start": tag_object, "recreate": true,
         "reset": first, "destructive": true});
     let done = checkout(&s.system, &order).expect("a tag object id with its own commit");
-    assert_eq!((done.head.as_str(), done.changes), (first.as_str(), 1));
+    assert_eq!(
+        (done.head.as_deref(), done.changes),
+        (Some(first.as_str()), 1)
+    );
     assert_eq!(checkout(&s.system, &order).expect("repeat").changes, 0);
     // A reset to start's own commit goes with it.
     let order = json!({"worktree": tree, "branch": "other", "start": "refs/tags/v1", "recreate": true,
         "reset": first, "destructive": true});
-    assert_eq!(checkout(&s.system, &order).expect("recreated").head, first);
+    assert_eq!(
+        checkout(&s.system, &order)
+            .expect("recreated")
+            .head
+            .as_deref(),
+        Some(first.as_str())
+    );
 }
 
 // B20: git.config.ensure, inside an instance only.

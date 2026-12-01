@@ -767,6 +767,10 @@ mod tests {
             "git.checkout.recreate",
             "git.checkout.clean_excludes",
             "git.worktree.excludes_file",
+            "git.checkout.detach",
+            "git.checkout.worktree",
+            "git.fetch.init",
+            "git.config.file",
             "git.at_overridden_keys",
         ]),
         ("incus", &[
