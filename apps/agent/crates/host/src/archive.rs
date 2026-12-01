@@ -605,9 +605,7 @@ fn open_checked(source: &Path, archive: &Path) -> Result<Checked, Failure> {
     require_dir(parent, "the parent of the archive")?;
     let source_at = anchor(source)?;
     let archive_at = anchor(archive)?;
-    if overlaps(&archive_at, &source_at)? {
-        return Err(invalid("the archive sits inside the source"));
-    }
+    refuse_overlap(&archive_at, &source_at)?;
     let source_dir = open_directory(&source_at)?;
     let archive_parent = archive_at
         .parent()
@@ -622,6 +620,17 @@ fn open_checked(source: &Path, archive: &Path) -> Result<Checked, Failure> {
         archive: open_directory(archive_parent)?,
         archive_name: name,
     })
+}
+
+/// The pack refuses a source and an archive that share a tree. A hidden mount stays the unpack
+/// error, because that path cannot be proved disjoint either.
+fn refuse_overlap(archive: &Path, source: &Path) -> Result<(), Failure> {
+    match prove_disjoint(archive, source, &load_mounts()?) {
+        Err(failure) if failure.detail.contains("overlap") => {
+            Err(invalid("the archive sits inside the source"))
+        }
+        other => other,
+    }
 }
 
 fn open_directory(path: &Path) -> Result<OwnedFd, Failure> {
@@ -1899,6 +1908,11 @@ fn file_digest(path: &Path, size: u64) -> Result<Option<String>, Failure> {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
         Err(error) => Err(failed(format!("{}: {error}", path.display()))),
     }
+}
+
+fn hash_file(file: &mut File) -> io::Result<String> {
+    let size = file.metadata()?.len();
+    hash_bounded(file, size)
 }
 
 fn hash_bounded(file: &mut File, size: u64) -> io::Result<String> {
