@@ -557,7 +557,7 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 
 #### Inside an instance
 
-`file.ensure`, `file.read`, `account.read` and `dotenv.ensure` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
+`file.ensure`, `file.read` and `account.read` take an optional `at`: `{"instance": {"project", "name"}}`, one Incus instance on the Node. The resource is the path inside that instance. They reach it through the fixed `incus --project <project> file` subcommands alone, never `incus exec`, so nothing runs inside the instance: the Incus daemon reads and writes the path itself, and no user inside it is named.
 
 Only an omitted `at` selects the Node. An `at` of `null`, and a positional array for `at`, `instance`, `owner`, `content` or `blob`, fails `host.input_invalid` before any lookup or write. The names must be ones Incus admits.
 
@@ -567,7 +567,9 @@ A project name, as Incus 7.0.2 admits it, holds 1 to 64 bytes. Its first and las
 
 Apart from the naming rule, a project name with a NUL fails too, because no command argument can carry one. The executor passes each name as one argument of `incus`.
 
-`dotenv.ensure` with `at` (feature `dotenv.ensure_at`) takes the same `at` and the same path, user and values as on the Node. It reads the entry itself, without following a final link, and pushes only a plain file whose uid is that user's. A missing path, a link, a folder, a file of another user, or an `at` that is not this object fails before a push (`dotenv.ensure_failed`, or `host.input_invalid` for the shape). A value is written as text: `$VAR` and `${VAR}` stay those characters, and every key the order does not name stays. A repeat of the same keys answers 0. An older executor refuses `at`.
+`dotenv.ensure` with `at` (feature `dotenv.ensure_at`) takes the same `at`, path, user and values as on the Node. It resolves `user` from the instance's `/etc/passwd` (as `account.read` with `at` does), reads the entry itself without following a link, and updates only a plain file owned by that uid. A missing path, link, folder, unknown user, or file of another user fails before any write (`dotenv.ensure_failed`, or `host.input_invalid` for the shape).
+
+Once `incus query` reads the instance as running, a changed file is staged beside the target through `incus file push` and verified for bytes, owner and mode. `/usr/bin/mv -T -f --` through `incus exec` then moves it into place atomically. Any failure deletes the staged copy and leaves the live file intact. A value is written as text: `$VAR` and `${VAR}` stay those characters, and every key the order does not name stays. A repeat answers 0. An older executor refuses `at`.
 
 Each state first reads what the entry at the path is, itself, without following a final link ([how](#how-the-entry-is-read)).
 
@@ -1073,7 +1075,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
-| `dotenv.ensure_at` | `dotenv.ensure` | `at`: one dotenv file inside one Incus instance, through `incus file` alone |
+| `dotenv.ensure_at` | `dotenv.ensure` | `at`: one dotenv file inside one Incus instance, staged and renamed atomically |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 
 ### The git family

@@ -1,6 +1,6 @@
 //! `dotenv.ensure`: keys of one dotenv file. Lifted from `Site::url_line` of the route family, for any key.
 //!
-//! With `at`, the file is inside one Incus instance on the Node, reached through `incus file` alone ([`crate::at`]).
+//! With `at`, the file is inside one Incus instance on the Node ([`crate::at`]).
 
 use std::fs as stdfs;
 use std::os::unix::fs::MetadataExt as _;
@@ -81,7 +81,9 @@ fn dotenv_node(system: &impl System, input: &Input) -> Result<u32, Failure> {
     Ok(1)
 }
 
-/// The file inside the instance. A path that is not that user's plain file fails before a push.
+/// The file inside the instance. A path that is not that user's plain file fails before any write. The user is resolved
+/// from the instance's `/etc/passwd`, and a changed file is staged beside the target, verified, and atomically renamed into
+/// place so a failed transfer never truncates the live file.
 fn dotenv_at(system: &impl System, input: &Input, at: &at::At) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("dotenv.ensure_failed", detail);
     if at.kind(system, &input.path).map_err(failed)? != Some(Kind::File) {
@@ -96,19 +98,28 @@ fn dotenv_at(system: &impl System, input: &Input, at: &at::At) -> Result<u32, Fa
     else {
         return Err(failed(format!("{} is not the user's own file", input.path)));
     };
-    if uid != system.user(&input.user).map_err(failed)? {
+    let expected_uid = crate::account::passwd_in(system, at, &input.user)
+        .map_err(failed)?
+        .ok_or_else(|| failed(format!("no user {}", input.user)))?
+        .uid;
+    if uid != expected_uid {
         return Err(failed(format!("{} is not the user's own file", input.path)));
     }
     let text = String::from_utf8(bytes).map_err(|_| failed(format!("{} is not UTF-8", input.path)))?;
     let Some(content) = revised(&text, &input.values) else {
         return Ok(0);
     };
-    at.push(system, &input.path, content.as_bytes(), uid, gid, mode).map_err(failed)?;
+    at.replace(system, &input.path, content.as_bytes(), uid, gid, mode).map_err(failed)?;
     if at.kind(system, &input.path).map_err(failed)? != Some(Kind::File) {
         return Err(failed(format!("{} read-back", input.path)));
     }
-    let read = at.archived(system, &input.path, None, |copy| std::fs::read(copy).map_err(|error| error.to_string())).map_err(failed)?;
-    if read.as_deref() != Some(content.as_bytes()) {
+    let read = at
+        .archived(system, &input.path, None, |copy| {
+            let owner = system.owner_of(copy)?;
+            Ok((std::fs::read(copy).map_err(|error| error.to_string())?, owner))
+        })
+        .map_err(failed)?;
+    if read != Some((content.into_bytes(), (uid, gid, mode))) {
         return Err(failed(format!("{} read-back", input.path)));
     }
     Ok(1)
