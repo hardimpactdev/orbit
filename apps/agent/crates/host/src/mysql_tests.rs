@@ -47,6 +47,25 @@ def fail(message):
 def ident(value):
     return re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value) is not None
 
+def unquote(text):
+    if not text.startswith("'"):
+        return None
+    chars = []
+    index = 1
+    while index < len(text):
+        if text.startswith("\\\\", index):
+            chars.append("\\")
+            index += 2
+        elif text.startswith("''", index):
+            chars.append("'")
+            index += 2
+        elif text[index] == "'":
+            return "".join(chars), text[index + 1:]
+        else:
+            chars.append(text[index])
+            index += 1
+    return None
+
 if program == "mysql":
     databases = state.setdefault("mysql_databases", [])
     roles = state.setdefault("mysql_roles", {})
@@ -73,25 +92,53 @@ if program == "mysql":
         databases.remove(name)
         save()
         sys.exit(0)
-    found = re.fullmatch(r"SELECT account_locked FROM mysql\.user WHERE User = '([^']*)' AND Host = '%'", sql)
-    if found:
-        locked = roles.get(found.group(1))
+    credentials = state.setdefault("mysql_credentials", {})
+    account_query = "SELECT account_locked, IF(authentication_string = '', 'N', 'Y') FROM mysql.user WHERE User = '"
+    if sql.startswith(account_query) and sql.endswith("' AND Host = '%'"):
+        name = sql[len(account_query):-len("' AND Host = '%'")]
+        locked = roles.get(name)
         if locked is not None:
-            sys.stdout.write(locked + "\n")
+            marker = "Y" if credentials.get(name) else "N"
+            sys.stdout.write(locked + "\t" + marker + "\n")
         sys.exit(0)
-    found = re.fullmatch(r"CREATE USER '([^']*)'@'%' ACCOUNT UNLOCK", sql)
-    if found:
-        name = found.group(1)
+    if sql.startswith("CREATE USER '") and sql.endswith("'@'%' ACCOUNT LOCK"):
+        name = sql[len("CREATE USER '"):-len("'@'%' ACCOUNT LOCK")]
+        if not ident(name):
+            fail("role")
         if name in roles:
             fail("role exists")
-        roles[name] = "N"
+        credentials.pop(name, None)
+        roles[name] = "Y"
         save()
         sys.exit(0)
-    found = re.fullmatch(r"ALTER USER '([^']*)'@'%' ACCOUNT UNLOCK", sql)
-    if found:
-        name = found.group(1)
+    identified = "'@'%' IDENTIFIED BY "
+    if sql.startswith("ALTER USER '") and identified in sql and sql.endswith(" ACCOUNT LOCK"):
+        name = sql[len("ALTER USER '"):sql.index(identified)]
+        quoted = sql[sql.index(identified) + len(identified):-len(" ACCOUNT LOCK")]
+        parsed = unquote(quoted)
+        if not ident(name) or parsed is None or parsed[1] != "":
+            fail("credential")
+        secret = parsed[0]
+        if name not in roles or secret == "":
+            fail("credential")
+        if state.get("mysql_credential_failures", 0):
+            state["mysql_credential_failures"] -= 1
+            save()
+            fail(sql)
+        credentials[name] = secret
+        roles[name] = "Y"
+        save()
+        sys.exit(0)
+    if sql.startswith("ALTER USER '") and sql.endswith("'@'%' ACCOUNT UNLOCK"):
+        name = sql[len("ALTER USER '"):-len("'@'%' ACCOUNT UNLOCK")]
         if name not in roles:
             fail("role missing")
+        if not credentials.get(name):
+            fail("account has no credential")
+        if state.get("mysql_unlock_failures", 0):
+            state["mysql_unlock_failures"] -= 1
+            save()
+            fail("unlock refused")
         roles[name] = "N"
         save()
         sys.exit(0)
@@ -101,6 +148,7 @@ if program == "mysql":
         if name not in roles:
             fail("role missing")
         del roles[name]
+        credentials.pop(name, None)
         save()
         sys.exit(0)
     if sql == "SHOW GLOBAL VARIABLES WHERE Variable_name = 'partial_revokes'":
@@ -330,6 +378,53 @@ pub(crate) fn password(world: &World) -> String {
     world.dir.join("password").display().to_string()
 }
 
+pub(crate) fn write_secret(world: &World, name: &str, text: &str) -> String {
+    let path = world.dir.join(name);
+    fs::write(&path, text).expect("secret");
+    path.display().to_string()
+}
+
+fn role_order(world: &World, role: &str, state: &str, secret: &str) -> Value {
+    let mut order = json!({
+        "host": "127.0.0.1", "port": 3306, "user": "root", "password_file": password(world),
+        "catalog": "mysql", "role": role, "state": state
+    });
+    if state == "present" {
+        order["credential_file"] = json!(write_secret(world, "credential", secret));
+    }
+    order
+}
+
+pub(crate) fn fifo(world: &World) -> String {
+    let path = world.dir.join("fifo");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .expect("fifo");
+    path.display().to_string()
+}
+
+pub(crate) fn assert_refused_before_client(
+    world: &World,
+    code: &str,
+    run: impl FnOnce() -> Result<u32, crate::Failure> + Send + 'static,
+) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(run());
+    });
+    let error = receiver
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the password file is refused before a client starts")
+        .expect_err("a fifo password file is refused");
+    assert_eq!(error.code, code);
+    assert!(world.calls().is_empty(), "no client runs");
+}
+
 fn mysql(world: &World, database: &str, state: &str) -> Value {
     json!({
         "host": "127.0.0.1",
@@ -438,10 +533,7 @@ fn mysql_corrects_a_locked_role_and_a_wider_grant() {
         &json!({"mysql_roles": {"app": "Y", "other": "N"}, "mysql_grants": {"app|app": ["DELETE", "SELECT"], "other|otherdb": ["SELECT"]}}),
     );
     let system = system();
-    let role = json!({
-        "host": "127.0.0.1", "port": 3306, "user": "root", "password_file": password(&world),
-        "catalog": "mysql", "role": "app", "state": "present"
-    });
+    let role = role_order(&world, "app", "present", "role-secret");
     assert_eq!(mysql_role_ensure(&system, &role).expect("unlock"), 1);
     assert_eq!(mysql_role_ensure(&system, &role).expect("replay"), 0);
     let mut grant = mysql(&world, "app", "present");
@@ -450,15 +542,21 @@ fn mysql_corrects_a_locked_role_and_a_wider_grant() {
     assert_eq!(mysql_grant_ensure(&system, &grant).expect("narrow"), 1);
     assert_eq!(mysql_grant_ensure(&system, &grant).expect("replay"), 0);
     let calls = world.calls();
+    assert!(calls.iter().any(|call| {
+        call.stdin
+            .starts_with("ALTER USER 'app'@'%' IDENTIFIED BY ")
+            && call.stdin.ends_with("ACCOUNT LOCK")
+    }));
     assert!(calls
         .iter()
-        .any(|call| call.stdin.starts_with("ALTER USER 'app'")));
+        .any(|call| call.stdin == "ALTER USER 'app'@'%' ACCOUNT UNLOCK"));
     assert!(calls
         .iter()
         .any(|call| call.stdin == "REVOKE DELETE ON `app`.* FROM 'app'@'%'"));
     assert!(calls.iter().all(|call| !call.stdin.contains("other")));
     let state = world.state();
     assert_eq!(state["mysql_roles"]["app"], "N");
+    assert_eq!(state["mysql_credentials"]["app"], "role-secret");
     assert_eq!(
         state["mysql_grants"]["app|app"]
             .as_array()
@@ -543,6 +641,80 @@ fn mysql_refuses_a_password_file_that_is_a_link_before_the_client_starts() {
     let error = mysql_database_ensure(&system, &order).expect_err("link");
     assert_eq!(error.code, "mysql.password_unreadable");
     assert!(world.calls().is_empty());
+}
+
+#[test]
+fn mysql_refuses_a_fifo_password_file_before_the_client_starts() {
+    let world = world(&json!({}));
+    let system = system();
+    let mut order = mysql(&world, "app", "present");
+    order["password_file"] = json!(fifo(&world));
+    assert_refused_before_client(&world, "mysql.password_unreadable", move || {
+        mysql_database_ensure(&system, &order)
+    });
+}
+
+#[test]
+fn mysql_refuses_a_fifo_credential_file_before_the_client_starts() {
+    let world = world(&json!({}));
+    let system = system();
+    let mut order = role_order(&world, "app", "present", "role-secret");
+    order["credential_file"] = json!(fifo(&world));
+    assert_refused_before_client(&world, "mysql.password_unreadable", move || {
+        mysql_role_ensure(&system, &order)
+    });
+}
+
+#[test]
+fn mysql_keeps_a_new_account_locked_when_credential_provisioning_fails_and_a_retry_unlocks_it() {
+    let world = world(&json!({
+        "mysql_credential_failures": 1,
+        "mysql_unlock_failures": 1,
+        "mysql_roles": {"other": "N"},
+        "mysql_credentials": {"other": "kept"}
+    }));
+    let system = system();
+    let secret = "p'a\\b";
+    let role = role_order(&world, "app", "present", secret);
+    let error = mysql_role_ensure(&system, &role).expect_err("credential");
+    assert_eq!(error.code, "mysql.ensure_failed");
+    assert!(error.detail.contains("[redacted]"));
+    assert!(!error.detail.contains(secret));
+    assert!(!error.detail.contains("p''a\\\\b"));
+    let state = world.state();
+    assert_eq!(state["mysql_roles"]["app"], "Y");
+    assert!(state["mysql_credentials"].get("app").is_none());
+    assert_eq!(state["mysql_roles"]["other"], "N");
+    let failed: Vec<_> = world.calls();
+    assert!(failed
+        .iter()
+        .any(|call| call.stdin == "CREATE USER 'app'@'%' ACCOUNT LOCK"));
+    assert!(failed
+        .iter()
+        .all(|call| !call.stdin.contains("ACCOUNT UNLOCK")));
+    assert!(failed.iter().all(|call| !call.password_in_argv));
+
+    let error = mysql_role_ensure(&system, &role).expect_err("unlock");
+    assert_eq!(error.code, "mysql.ensure_failed");
+    let state = world.state();
+    assert_eq!(state["mysql_roles"]["app"], "Y");
+    assert_eq!(state["mysql_credentials"]["app"], secret);
+    assert!(world
+        .calls()
+        .iter()
+        .any(|call| call.stdin == "ALTER USER 'app'@'%' ACCOUNT UNLOCK"));
+
+    assert_eq!(mysql_role_ensure(&system, &role).expect("retry"), 1);
+    let state = world.state();
+    assert_eq!(state["mysql_roles"]["app"], "N");
+    assert_eq!(state["mysql_credentials"]["app"], secret);
+    assert_eq!(state["mysql_roles"]["other"], "N");
+    assert_eq!(state["mysql_credentials"]["other"], "kept");
+    assert_eq!(mysql_role_ensure(&system, &role).expect("replay"), 0);
+    assert!(world
+        .calls()
+        .iter()
+        .all(|call| !call.password_in_argv && !call.argv.iter().any(|arg| arg.contains(secret))));
 }
 
 /// Matches a `mysql.db.Db` pattern against a schema name under `partial_revokes=OFF` wildcard semantics.
