@@ -527,12 +527,14 @@ An executor reports `account.read` in its actions from agent 0.37.0, so the Gate
 
 It runs only these fixed commands, built in Rust:
 
-- `groupadd --gid <gid> -- <group>` for a missing group, also when the account already holds that gid. With a system-assigned gid the command is `groupadd --system -- <group>` and the tool chooses the gid.
-- `groupmod --gid <gid> -- <group>` to renumber it.
-- `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home --key SUB_UID_COUNT=0 --key SUB_GID_COUNT=0 -- <user>`. It grants no subordinate ids, and both files are compared before and after. With a system-assigned uid the command is `useradd --system` and carries no `--uid`.
-- `usermod` with the fields that differ, `--uid`, `--gid`, `--home` and `--shell`, never `--move-home`.
-- `userdel -- <user>`, never `--remove`.
-- `groupdel -- <group>` when the group is still there, because `userdel` removes it only by its `USERGROUPS_ENAB` setting.
+- `groupadd --gid <gid> -- <group>` creates a missing group, including one the account already holds.
+- `groupadd --system -- <group>` assigns the gid the order leaves out.
+- `groupmod --gid <gid> -- <group>` renumbers a group.
+- `useradd --uid --gid --no-user-group --home-dir --shell --no-create-home --key SUB_UID_COUNT=0 --key SUB_GID_COUNT=0 -- <user>` grants no subordinate ids. Both files are compared before and after.
+- `useradd --system` assigns a uid the order leaves out. That command carries no `--uid`.
+- `usermod` changes the fields that differ: `--uid`, `--gid`, `--home` and `--shell`. It never passes `--move-home`.
+- `userdel -- <user>` never passes `--remove`.
+- `groupdel -- <group>` removes a group that remains. `userdel` removes that group only through its `USERGROUPS_ENAB` setting.
 
 Only an account or group that neither NSS nor its local file holds is absent and may be created. It manages the home field only. It never makes, fills, re-owns or removes a home folder. Each command is under `/usr/sbin`, runs within 30 s, and gets `--` before the name. It runs in a clean environment that holds only `PATH=/usr/sbin:/usr/bin:/sbin:/bin`. Every refusal comes before the first change. The read-back reads the account and the group again through `getent`, so a repeat answers `0`.
 
