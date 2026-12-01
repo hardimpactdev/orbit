@@ -11,9 +11,10 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 use crate::snapshot::{
-    checked_slug, encode_snapshot, hex_encode, load_snapshot, mysql_type, parse_flagged_row,
-    publish_snapshot, too_many_rows, too_many_tables, unreadable, Client, Origin, Shot, ShotColumn,
-    ShotTable, SnapshotCodes, MAX_COLUMNS, MAX_ROWS, MAX_TABLES, SCHEMA_UNSUPPORTED,
+    checked_slug, collation_name, encode_snapshot, hex_encode, load_snapshot, mysql_type,
+    parse_flagged_row, publish_snapshot, too_many_rows, too_many_tables, unreadable, Client,
+    Origin, Shot, ShotColumn, ShotTable, SnapshotCodes, MAX_COLUMNS, MAX_ROWS, MAX_TABLES,
+    SCHEMA_UNSUPPORTED,
 };
 use crate::{parse, Failure, System};
 
@@ -824,7 +825,6 @@ struct RestoreInput {
 struct Live {
     names: Vec<String>,
     shot: Option<Shot>,
-    collation: String,
 }
 
 /// Writes one snapshot of one database. One client reads every table inside one consistent snapshot. A file that already
@@ -864,8 +864,8 @@ pub fn mysql_dump(_system: &impl System, input: &serde_json::Value) -> Result<Du
 }
 
 /// Replaces the named database's base tables with the snapshot. The digest, the engine, the server, the connection and the
-/// source are checked before a client runs. Each stage is created as `InnoDB` and its admitted schema is read back before one
-/// rename puts the tables in place. A database that already holds the snapshot answers 0.
+/// source are checked before a client runs. Each stage is created as `InnoDB` with the source collation, and its admitted
+/// schema is read back before one rename puts the tables in place. A database that already holds the snapshot answers 0.
 ///
 /// # Errors
 ///
@@ -908,7 +908,6 @@ pub fn mysql_restore(_system: &impl System, input: &serde_json::Value) -> Result
     let applied = apply_mysql(
         &mut client,
         &database,
-        &live.collation,
         &live.names,
         &retired,
         &staging,
@@ -982,8 +981,7 @@ fn connect_restore(input: &RestoreInput) -> Result<(Vec<String>, String, String)
 fn read_live(client: &mut Client, database: &str, code: &'static str) -> Result<Live, Failure> {
     client.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
     client.exec("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
-    let collation = database_collation(client, database, code)?;
-    let listed = client.exec(&format!("SELECT table_name, engine FROM information_schema.tables WHERE table_schema = '{database}' AND table_type = 'BASE TABLE' ORDER BY table_name"))?;
+    let listed = client.exec(&format!("SELECT table_name, engine, IFNULL(table_collation, '') FROM information_schema.tables WHERE table_schema = '{database}' AND table_type = 'BASE TABLE' ORDER BY table_name"))?;
     if listed.len() > MAX_TABLES {
         return Err(too_many_tables(code));
     }
@@ -992,7 +990,7 @@ fn read_live(client: &mut Client, database: &str, code: &'static str) -> Result<
     let mut admitted = true;
     let mut previous = String::new();
     for row in listed {
-        let (name, engine) = table_row(&row, code)?;
+        let (name, engine, collation) = table_row(&row, code)?;
         if name.as_str() <= previous.as_str() {
             return Err(unreadable(code));
         }
@@ -1010,43 +1008,17 @@ fn read_live(client: &mut Client, database: &str, code: &'static str) -> Result<
     Ok(Live {
         names,
         shot: admitted.then_some(Shot { tables }),
-        collation,
     })
 }
 
-fn database_collation(
-    client: &mut Client,
-    database: &str,
-    code: &'static str,
-) -> Result<String, Failure> {
-    let rows = client.exec(&format!(
-        "SELECT default_collation_name FROM information_schema.schemata WHERE schema_name = '{database}'"
-    ))?;
-    let [row] = rows.as_slice() else {
-        return Err(unreadable(code));
-    };
-    let [name] = row.as_slice() else {
-        return Err(unreadable(code));
-    };
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
-        return Err(unreadable(code));
-    }
-    Ok(name.clone())
-}
-
-fn table_row(row: &[String], code: &'static str) -> Result<(String, String), Failure> {
-    let [name, engine] = row else {
+fn table_row(row: &[String], code: &'static str) -> Result<(String, String, String), Failure> {
+    let [name, engine, collation] = row else {
         return Err(unreadable(code));
     };
     if !identifier(name, MAX_NAME) {
         return Err(unreadable(code));
     }
-    Ok((name.clone(), engine.clone()))
+    Ok((name.clone(), engine.clone(), collation.clone()))
 }
 
 fn read_table(
@@ -1057,7 +1029,7 @@ fn read_table(
     collation: &str,
     code: &'static str,
 ) -> Result<Option<ShotTable>, Failure> {
-    if engine != "InnoDB" {
+    if engine != "InnoDB" || !collation_name(collation) {
         return Ok(None);
     }
     if !zero(
@@ -1077,7 +1049,7 @@ fn read_table(
     }
     let mut columns = Vec::new();
     for row in &described {
-        match admit_column(row, &columns, collation, code)? {
+        match admit_column(row, &columns, code)? {
             Some(column) => columns.push(column),
             None => return Ok(None),
         }
@@ -1085,6 +1057,7 @@ fn read_table(
     let rows = read_rows(client, database, table, &columns, code)?;
     Ok(Some(ShotTable {
         name: table.to_owned(),
+        collation: collation.to_owned(),
         columns,
         rows,
     }))
@@ -1093,7 +1066,6 @@ fn read_table(
 fn admit_column(
     row: &[String],
     columns: &[ShotColumn],
-    collation: &str,
     code: &'static str,
 ) -> Result<Option<ShotColumn>, Failure> {
     let [name, kind, nullable, default, extra, column_collation] = row else {
@@ -1106,7 +1078,7 @@ fn admit_column(
         || default != "NULL"
         || !extra.is_empty()
         || !mysql_type(kind)
-        || !collation_fits(kind, column_collation, collation)
+        || !column_collation_fits(kind, column_collation)
         || columns.iter().any(|column| column.name == *name)
     {
         return Ok(None);
@@ -1114,16 +1086,16 @@ fn admit_column(
     Ok(Some(ShotColumn {
         name: name.clone(),
         kind: kind.clone(),
+        collation: column_collation.clone(),
     }))
 }
 
-/// A text column keeps only the database default collation. Any other collation, and a collation on another type, is refused.
-fn collation_fits(kind: &str, column: &str, database: &str) -> bool {
-    let textual = matches!(kind, "text" | "tinytext" | "mediumtext" | "longtext");
-    if textual {
-        !database.is_empty() && column == database
+/// A text column keeps the collation the source reported. Any other type keeps none.
+fn column_collation_fits(kind: &str, collation: &str) -> bool {
+    if matches!(kind, "text" | "tinytext" | "mediumtext" | "longtext") {
+        collation_name(collation)
     } else {
-        column.is_empty()
+        collation.is_empty()
     }
 }
 
@@ -1182,7 +1154,6 @@ fn zero(client: &mut Client, sql: &str, code: &'static str) -> Result<bool, Fail
 fn apply_mysql(
     client: &mut Client,
     database: &str,
-    collation: &str,
     current: &[String],
     retired: &[String],
     staging: &[String],
@@ -1192,16 +1163,17 @@ fn apply_mysql(
         let defs = table
             .columns
             .iter()
-            .map(|column| format!("`{}` {}", column.name, column.kind))
+            .map(column_sql)
             .collect::<Vec<_>>()
             .join(", ");
         client.exec(&format!(
-            "CREATE TABLE `{database}`.`{stage}` ({defs}) ENGINE=InnoDB"
+            "CREATE TABLE `{database}`.`{stage}` ({defs}) ENGINE=InnoDB COLLATE={}",
+            table.collation
         ))?;
         if !table.rows.is_empty() {
             client.exec(&insert_sql(database, stage, table))?;
         }
-        if !staged_matches(client, database, stage, collation, table)? {
+        if !staged_matches(client, database, stage, table)? {
             return Err(Failure::new(
                 "mysql.not_converged",
                 "the staged table did not hold the snapshot",
@@ -1232,27 +1204,39 @@ fn apply_mysql(
     Ok(())
 }
 
+fn column_sql(column: &ShotColumn) -> String {
+    if column.collation.is_empty() {
+        format!("`{}` {}", column.name, column.kind)
+    } else {
+        format!(
+            "`{}` {} COLLATE {}",
+            column.name, column.kind, column.collation
+        )
+    }
+}
+
 fn staged_matches(
     client: &mut Client,
     database: &str,
     stage: &str,
-    collation: &str,
     table: &ShotTable,
 ) -> Result<bool, Failure> {
     let rows = client.exec(&format!(
-        "SELECT engine FROM information_schema.tables WHERE table_schema = '{database}' AND table_name = '{stage}'"
+        "SELECT engine, IFNULL(table_collation, '') FROM information_schema.tables WHERE table_schema = '{database}' AND table_name = '{stage}'"
     ))?;
     let [row] = rows.as_slice() else {
         return Err(unreadable(RESTORE_FAILED));
     };
-    let [engine] = row.as_slice() else {
+    let [engine, collation] = row.as_slice() else {
         return Err(unreadable(RESTORE_FAILED));
     };
     let Some(found) = read_table(client, database, stage, engine, collation, RESTORE_FAILED)?
     else {
         return Ok(false);
     };
-    Ok(found.columns == table.columns && found.rows == table.rows)
+    Ok(found.collation == table.collation
+        && found.columns == table.columns
+        && found.rows == table.rows)
 }
 
 fn insert_sql(database: &str, table: &str, shot: &ShotTable) -> String {

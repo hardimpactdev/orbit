@@ -778,6 +778,7 @@ fn read_table(
     let rows = read_rows(client, table, &columns, code)?;
     Ok(Some(ShotTable {
         name: table.to_owned(),
+        collation: String::new(),
         columns,
         rows,
     }))
@@ -810,6 +811,7 @@ fn admit_column(
     Ok(Some(ShotColumn {
         name: name.clone(),
         kind: kind.clone(),
+        collation: String::new(),
     }))
 }
 
