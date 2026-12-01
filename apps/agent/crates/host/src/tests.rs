@@ -1090,7 +1090,7 @@ fn file_read_answers_a_files_digest_owner_and_mode_and_a_repeat_answers_the_same
     fake.write("/etc/app.conf", b"listen = 9000\n");
     fs::set_permissions(fake.path("/etc/app.conf"), fs::Permissions::from_mode(0o4640)).expect("mode");
     let (uid, gid) = me();
-    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), uid, gid, mode: "4640".to_owned(), content: None, size: None };
+    let expected = Read::Present { kind: "file", sha256: Some(sha256(b"listen = 9000\n")), uid, gid, mode: "4640".to_owned(), content: None, size: None, listing: None };
     let first = file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("read");
     assert_eq!(first, expected);
     assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf"})).expect("repeat"), first);
@@ -1112,11 +1112,39 @@ fn file_read_reports_a_link_and_a_folder_as_themselves() {
     let (uid, gid) = me();
     for path in ["/etc/link.conf", "/etc/dangling.conf"] {
         // The link itself, never the file it names: no digest, and the link's own mode.
-        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".to_owned(), content: None, size: None }, "{path}");
+        assert_eq!(file_read(&fake, &json!({"path": path})).expect(path), Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".to_owned(), content: None, size: None, listing: None }, "{path}");
     }
     fs::create_dir_all(fake.path("/srv/site")).expect("folder");
     fs::set_permissions(fake.path("/srv/site"), fs::Permissions::from_mode(0o2750)).expect("mode");
-    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, uid, gid, mode: "2750".to_owned(), content: None, size: None });
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/site"})).expect("folder"), Read::Present { kind: "directory", sha256: None, uid, gid, mode: "2750".to_owned(), content: None, size: None, listing: None });
+}
+
+#[test]
+fn file_read_entries_answers_a_stored_target_and_bounded_directory_names_without_following() {
+    let fake = Fake::new();
+    let (uid, gid) = me();
+    fake.write("/etc/app.conf", b"listen = 9000\n");
+    std::os::unix::fs::symlink("app.conf", fake.path("/etc/link.conf")).expect("link");
+    std::os::unix::fs::symlink("../outside", fake.path("/etc/up.conf")).expect("stored");
+    let link = file_read(&fake, &json!({"path": "/etc/link.conf", "entries": {"limit": 4}})).expect("link");
+    assert_eq!(link, Read::Present { kind: "symlink", sha256: None, uid, gid, mode: "0777".into(), content: None, size: None, listing: Some(super::read::Listing::Target { target: "app.conf".into() }) });
+    assert_eq!(fake.read("/etc/app.conf"), b"listen = 9000\n", "the target is not opened");
+    let up = file_read(&fake, &json!({"path": "/etc/up.conf", "entries": {"limit": 1}})).expect("stored");
+    assert!(matches!(up, Read::Present { kind: "symlink", listing: Some(super::read::Listing::Target { target }), .. } if target == "../outside"));
+    fs::create_dir_all(fake.path("/srv/site")).expect("folder");
+    fs::set_permissions(fake.path("/srv/site"), fs::Permissions::from_mode(0o755)).expect("mode");
+    for name in ["c", "a", "b"] {
+        fake.write(&format!("/srv/site/{name}"), b"x");
+    }
+    let listed = file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 2}})).expect("directory");
+    assert_eq!(listed, Read::Present { kind: "directory", sha256: None, uid, gid, mode: "0755".into(), content: None, size: None, listing: Some(super::read::Listing::Names { names: vec!["a".into(), "b".into()], truncated: true }) });
+    assert_eq!(file_read(&fake, &json!({"path": "/etc/app.conf", "entries": {"limit": 1}})).expect("file"), Read::Present { kind: "file", sha256: None, uid, gid, mode: "0640".into(), content: None, size: None, listing: Some(super::read::Listing::Absent) });
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/gone", "entries": {"limit": 1}})).expect("absent"), Read::Absent);
+    for path in ["/etc/../app.conf", "/etc/./app.conf"] {
+        assert_eq!(file_read(&fake, &json!({"path": path, "entries": {"limit": 1}})).expect_err(path).code, "host.input_invalid", "{path}");
+    }
+    assert_eq!(file_read(&fake, &json!({"path": "/srv/site", "entries": {"limit": 0}})).expect_err("limit").code, "host.input_invalid");
+    assert!(fake.ran.borrow().is_empty(), "it runs no command");
 }
 
 #[test]

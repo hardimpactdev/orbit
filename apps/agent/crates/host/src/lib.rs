@@ -658,6 +658,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "file.read", &["file.read_filesystem"]),
         // `file.read` takes `seal_to` with `content`: the range comes back sealed to that X25519 key, never in clear.
         (5, "file.read", &["file.read_sealed"]),
+        // `file.read` takes `entries`: the stored symlink target or a directory's names, bounded, without following the path.
+        (5, "file.read", &["file.read_entries"]),
         // `hostname.ensure` takes `at`: one running Incus instance's `/etc/hostname` through `incus file`, and its kernel name in
         // its init's UTS namespace.
         (5, "hostname.ensure", &["hostname.ensure_at"]),
