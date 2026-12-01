@@ -18,6 +18,11 @@ use App\Domain\WireGuard\Ipv4Subnet;
 use App\Infrastructure\MachineSoftware\CurrentRecipe;
 use App\Infrastructure\MachineSoftware\InstanceFolders;
 use App\Infrastructure\MachineSoftware\StaticPhpBuild;
+use App\Infrastructure\Ssh\KnownHostsStore;
+use App\Infrastructure\Ssh\RemoteCommand;
+use App\Infrastructure\Ssh\SshConnection;
+use App\Infrastructure\Ssh\SshExecutor;
+use App\Infrastructure\Ssh\SshKeyProvider;
 use App\Models\DatabaseConnection;
 use App\Models\DatabaseConnectionTarget;
 use App\Models\Instance;
@@ -31,6 +36,7 @@ use App\Models\WebSocketAppTarget;
 use App\Support\ValidatedData;
 use Illuminate\Support\Arr;
 use RuntimeException;
+use Throwable;
 
 /**
  * The container of a development Instance (docs/reference/development-containers.md#lifecycle): its name, its address on the Node's
@@ -872,13 +878,33 @@ final readonly class InstanceContainer
         if (is_array($providers)) {
             return $providers;
         }
-        $project = $runtime->incus_project !== '' ? $runtime->incus_project : InstanceHostIntent::Project;
-        $path = '/var/lib/incus/storage-pools/'.InstanceHostIntent::Pool.'/containers/'.$project.'_'.$runtime->container_name.'/rootfs/home/agent/.t3/userdata/model-manifest.json';
-        if (! is_file($path)) {
+        $node = $runtime->node;
+        if (! is_string($node->wireguard_ip) || $node->wireguard_ip === '' || $runtime->container_name === '') {
             return null;
         }
-        $raw = @file_get_contents($path);
-        $decoded = is_string($raw) ? json_decode($raw, true) : null;
+        $project = $runtime->incus_project !== '' ? $runtime->incus_project : InstanceHostIntent::Project;
+        try {
+            $result = app(SshExecutor::class)->execute(new SshConnection(
+                host: $node->wireguard_ip,
+                user: $node->user,
+                port: 22,
+                identityFile: app(SshKeyProvider::class)->privateKeyPath(),
+                knownHostsFile: app(KnownHostsStore::class)->path(),
+                connectTimeout: 2,
+                commandTimeout: 5,
+                shareConnection: false,
+            ), new RemoteCommand(
+                ['timeout', '4', 'sudo', '-n', 'incus', 'exec', '--project', $project, $runtime->container_name, '--', '/usr/bin/cat', '/home/agent/.t3/userdata/model-manifest.json'],
+                maxOutputBytes: 262144,
+                timeout: 5,
+            ));
+        } catch (Throwable) {
+            return null;
+        }
+        if (! $result->succeeded() || $result->truncated) {
+            return null;
+        }
+        $decoded = json_decode($result->stdout, true);
         $live = is_array($decoded) ? Arr::get($decoded, 'manifest.providers') : null;
 
         return is_array($live) ? $live : null;
