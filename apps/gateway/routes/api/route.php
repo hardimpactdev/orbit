@@ -23,6 +23,7 @@ Route::middleware([
         ->name('route:update');
     Route::put('routes/{route}/target', [RoutesController::class, 'setTarget'])
         ->whereNumber('route')
+        ->middleware(RouteRustFamily::class.':route')
         ->name('route:target:set');
     Route::delete('routes/{route}/target', [RoutesController::class, 'clearTarget'])
         ->whereNumber('route')

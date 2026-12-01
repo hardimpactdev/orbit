@@ -30,9 +30,11 @@ mod mcp;
 mod operation_show;
 mod php_json;
 mod read_audit;
+mod route_caddy;
 mod route_create;
 mod route_destroy;
 mod route_ingress;
+mod route_target_set;
 mod route_update;
 mod route_engine;
 mod sanitizer;
@@ -470,10 +472,14 @@ fn main() -> ExitCode {
                 return;
             }
             if private_route {
+                routing.routes(|route| {
+                    route.post("/internal/caddy-build", route_caddy::admit);
+                });
                 routing.api(|route| {
                     route.post("/v1/routes", route_create::admit);
                     route.delete("/v1/routes/{route}", route_ingress::destroy);
                     route.patch("/v1/routes/{route}", route_ingress::update);
+                    route.put("/v1/routes/{route}/target", route_target_set::admit);
                 });
                 return;
             }
