@@ -168,7 +168,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
-| `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts one pinned run and leaves a stopped unit stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
+| `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts a run only when the read just before the command is still that invocation, and leaves a stopped unit stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
@@ -394,7 +394,7 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
-| `systemd.manager.ensure` | `reloaded: true` and `budget_ms` from 1 s to 300 s | Reads `NeedDaemonReload` for the units the manager holds, and one `yes` runs `daemon-reload` once. A repeat answers 0. See [The systemd manager](#the-systemd-manager). |
+| `systemd.manager.ensure` | `reloaded: true` and `budget_ms` from 1 s to 300 s; optionally `files` (feature `systemd.manager.ensure_files`) | Reads `NeedDaemonReload` for units in memory, and one `yes`, or an unrecorded nonce for an omitted unit, runs `daemon-reload` once. A repeat answers 0. See [The systemd manager](#the-systemd-manager). |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state`, and `at` (feature `systemd.unit.ensure_at`, [Row 2 options](#row-2-options)); `reset_failed` (feature `systemd.unit.ensure_reset_failed`); `try_restart` with `from_invocation` (feature `systemd.unit.ensure_try_restart`) | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`, and [The systemd manager](#the-systemd-manager) for `reset_failed` and `try_restart`. |
 | `systemd.unit.read` | Plain `unit`, `budget_ms` from 1 s to 300 s for each call, and optionally `replay: "first"` and `at` (feature `systemd.unit.read_at`) | Reads the unit and changes nothing; answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`output`) |
 | `systemd.unit.restart` | `unit`, optional `template`, and `budget_ms` from 1 s to 300 s; optionally `at` (feature `systemd.unit.restart_at`), a nested `at` (feature `systemd.unit.restart_at_nested`, [Row 2 options](#row-2-options)) and `reset_failed` (feature `systemd.unit.restart_reset_failed`); with `"parity": true` instead `enabled`, `expect_invocation`, `call_ms`, `polls` and `poll_ms` | Restarts the unit once per order and reads back a new active run within the budget; answers it as JSON (`output`). See [parity](#systemdunitread-and-restart-parity) |
@@ -746,18 +746,22 @@ Real check after the round-4 review, 2026-11-30, on the same guest: a regular fi
 
 #### The systemd manager
 
-`systemd.manager.ensure` converges the one systemd manager on the machine. The input is `{"reloaded": true, "budget_ms"}`. `budget_ms` is from 1 s to 300 s, and each `systemctl` call may take that long. `reloaded: false`, `null`, a missing field or any other field fails `host.input_invalid` before a call.
+`systemd.manager.ensure` converges the one systemd manager on the machine. The input is `{"reloaded": true, "budget_ms"}`, and optionally `files` (feature `systemd.manager.ensure_files`). `budget_ms` is from 1 s to 300 s, and each `systemctl` call may take that long. `reloaded: false`, `null`, a missing field, a null `files` or any other shape fails `host.input_invalid` before a call.
 
-The read is `systemctl show --property=NeedDaemonReload -- '*'`. Every non-empty line is `NeedDaemonReload=yes` or `NeedDaemonReload=no`. `yes` means that unit's file changed since the manager loaded it, or that an enable or disable left the manager's unit-file state outdated, which systemd then reports on every unit. Any other line, or a show with no such line, fails `manager.ensure_failed`.
+The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`. It lists units the manager already holds. Every unit's `NeedDaemonReload` is `yes` or `no`. `yes` means that unit's file changed since the manager loaded it, or that an enable or disable left the manager's unit-file state outdated, which systemd then reports on every unit. Any other line, or a show with no such line, fails `manager.ensure_failed`.
 
 | Answer | When |
 | --- | --- |
-| `0` | Every unit answers `no`. `daemon-reload` does not run |
-| `1` | A unit answers `yes`, so `systemctl daemon-reload` runs once, and the read after it is all `no` |
-| `manager.ensure_failed` | A call fails or outlasts `budget_ms`, or the show is not `yes` or `no` for each unit |
+| `0` | Every returned unit answers `no`, and any `files` nonce is absent, already recorded, or names only units the show holds. `daemon-reload` does not run |
+| `1` | A unit answers `yes`, or `files` names a unit the show omits and that nonce is not recorded. `daemon-reload` runs once, the read-back is all `no`, and the nonce is recorded |
+| `manager.ensure_failed` | A call fails or outlasts `budget_ms`, the show is not `yes` or `no` for each unit, or the marker cannot be recorded |
 | `manager.state_mismatch` | A unit still answers `yes` after the reload |
 
-A repeat is the `0` row. `daemon-reload` takes no unit. The commands are that show and, when a unit still needs a reload, `daemon-reload`. A unit file the manager has not attached to a unit yet is absent from the show, so the action waits until the manager reports `yes`.
+A repeat with no `files` request is the `0` row. `daemon-reload` takes no unit and never starts a service. The commands are that show and, when a reload is still required, `daemon-reload`.
+
+`show '*'` expands names already in memory. A unit file written since the last reload can be absent while every returned unit answers `no`. The Gateway sends `files` for that change. `nonce` is 32 lowercase hex digits, one per file change, and the same value on every delivery of that change. `marker` is one absolute path. `units` names those files, from one to eight.
+
+When any named unit is absent and the marker does not hold that nonce, `daemon-reload` runs once. The read-back must be all `no`, or the result is `manager.state_mismatch` and the nonce is not recorded. The handler then writes the nonce to the marker and syncs the file and its folder. A repeat with the same nonce answers 0 and does not reload, including when the show still omits the unit. A different nonce is a new change. Named units already in the show, with every answer `no`, do not cause a reload. The nonce is recorded then too.
 
 ##### Clearing a failed unit
 
@@ -765,15 +769,21 @@ A repeat is the `0` row. `daemon-reload` takes no unit. The commands are that sh
 
 A unit whose `LoadState` is other than `loaded` is left unloaded. The order sends `enabled: false` and `state: stopped`, or in strict form no `state`. The read-back must keep `ActiveState` off `failed`, `active`, `activating` and `reloading`, and on `inactive` when `state` is `stopped`. An inactive loaded unit with `state: stopped` stays inactive. A loaded unit with `state: running` still starts, which is that order's desired activity. A repeat finds no `failed` state, so it resets nothing and starts nothing.
 
-##### A pinned try-restart
+A loaded unit follows the same final rule. Whenever `reset_failed` is `true`, the final read is off `failed`, including a strict order that omits `state` and converges the boot policy only. A reset that exits 0 and leaves `ActiveState=failed` is `unit.state_mismatch`.
+
+##### Try-restart of one run
 
 `try_restart` (feature `systemd.unit.ensure_try_restart`) is `true` together with `from_invocation`, the `InvocationID` of the run to replace. One without the other, `strict`, `at`, `state`, `report` or `final_stop` fails `host.input_invalid`. `enabled` stays on the order and is left as it is: this order does not change the boot policy. The read asks `LoadState`, `ActiveState` and `InvocationID`.
 
-`systemctl try-restart -- <unit>` runs when the unit is loaded, `active` and the invocation is still `from_invocation`. It counts one change. The read-back is loaded and `active` with a different invocation, or the result is `unit.state_mismatch`. An inactive, failed, missing or already replaced unit stays as it was, and the read-back must match that read. A repeat of the same `from_invocation` sees the new run and answers 0. `reset_failed` may be set as well: a failed unit is cleared first, and because it is not active, `try-restart` does not run.
+`systemctl try-restart` takes the unit name only. It cannot be conditional on `InvocationID`, so this order does not claim a pin across that command. When the unit is loaded and `active` with `from_invocation`, the handler reads the run again immediately before the command. A different invocation fails `unit.state_mismatch`, `try-restart` does not run, and the order does not report success.
+
+When that read is still the requested run, `try-restart` runs and counts one change. The read-back must be loaded and `active` with a different invocation, or the result is `unit.state_mismatch`. An inactive, failed, missing or already replaced unit stays as it was, and the read-back must match that read. A repeat of the same `from_invocation` sees the new run and answers 0. `reset_failed` may be set as well: a failed unit is cleared first, and because it is not active, `try-restart` does not run.
 
 `systemctl reload` has no field here. A reload keeps the invocation, so the same `from_invocation` would reload on every delivery. A caller that signals a running main process once uses `systemd.unit.signal`. A caller that restarts a running unit and leaves a stopped unit stopped uses `try_restart`. `systemd.unit.restart` restarts a unit and starts one that is stopped.
 
-These meet the [five conditions](#what-a-primitive-may-be). `systemd.manager.ensure` acts on one systemd manager, and the unit fields act on one unit. The Rust code holds no Orbit name: the Gateway sends the desired reload, the unit, the invocation and every limit. The manager reloads only while a unit answers `yes`, a failed unit is cleared only while it is `failed`, and a try-restart runs only for the pinned run. Each reads the resource back, and a repeat answers 0. `systemctl` and its verbs are fixed in Rust.
+These meet the [five conditions](#what-a-primitive-may-be). `systemd.manager.ensure` acts on one systemd manager, and the unit fields act on one unit. The Rust code holds no Orbit name: the Gateway sends the reload, the `files` nonce and marker, the unit, the invocation and every limit. The manager reloads when a unit answers `yes`, or once for an unrecorded `files` nonce whose units the show omits.
+
+A failed unit is cleared only while it is `failed`, and the final read must be off `failed`. `try-restart` runs only when the read immediately before it is still `from_invocation`. It is not conditional on that invocation. Each reads the resource back, and a repeat answers 0. `systemctl` and its verbs are fixed in Rust.
 
 #### One line of a file
 
@@ -1145,12 +1155,13 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.signal_at` | `systemd.unit.signal` | `at`: the unit inside one running Incus instance, signalled as root through `incus exec` |
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
 | `systemd.unit.ensure_reset_failed` | `systemd.unit.ensure` | `reset_failed: true`: a `failed` unit is cleared, and a missing or inactive unit is not started |
-| `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: one pinned run is restarted, and a stopped unit stays stopped |
+| `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: the read just before `try-restart` must still be that invocation, and a stopped unit stays stopped |
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_entries` | `file.read` | `entries: {limit}`: the stored symlink target or a directory's names, bounded |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
+| `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
 
 ### The git family
 

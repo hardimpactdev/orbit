@@ -4,9 +4,11 @@
 //! running Incus instance on the Node, as root through `incus exec`, and a unit systemd reports with `NeedDaemonReload=yes`
 //! there is loaded again with `systemctl daemon-reload` before its first read counts.
 //!
-//! `reset_failed` clears one unit's failed state and does not start it. `try_restart` restarts one pinned run of a loaded
-//! active unit and leaves every other unit as it is. [`manager_ensure`] (`systemd.manager.ensure`) converges the one
-//! systemd manager on the machine: it reloads the manager once when a unit still needs that, and it never starts a service.
+//! `reset_failed` clears one unit's failed state and does not start it. The final read is off `failed` whenever it was
+//! requested. `try_restart` restarts a loaded active run when the read immediately before the command is still that
+//! invocation, and leaves every other unit as it is. The command cannot be conditional on the invocation.
+//! [`manager_ensure`] (`systemd.manager.ensure`) converges the one systemd manager on the machine: it reloads once when a
+//! unit still needs that, or once for a `files` nonce whose units `show '*'` omits, and it never starts a service.
 
 use std::sync::LazyLock;
 
@@ -16,7 +18,8 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::at::At;
-use crate::{invalid, parse, strings, Failure, System};
+use crate::fs;
+use crate::{bounded, invalid, parse, strings, Failure, Ids, System};
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
@@ -205,7 +208,8 @@ fn plain(system: &impl System, input: &Input, state: State) -> Result<Ensured, F
 /// changes the boot policy, and only an exact differing `ActiveState` (`active` or `inactive`) runs a blocking start or stop,
 /// so an `activating` unit stops at once. `final_stop` runs one more blocking stop. One read-back must answer the same
 /// properties and be `loaded` with the exact `UnitFileState` and, when the order names a state, the exact `ActiveState`.
-/// Without a state only the boot policy converges, and the activity is reported as found.
+/// Without a state only the boot policy converges, and the activity is reported as found. When `reset_failed` is set, the
+/// final read is still off `failed`.
 ///
 /// # Errors
 ///
@@ -288,8 +292,10 @@ fn strict(system: &impl System, input: &Input, at: Option<&At>) -> Result<Ensure
         systemctl(&["stop"], "unit.stop_failed")?;
     }
     let after = shown(&systemctl, input, at, "unit.read_failed")?;
+    // With no `state`, the activity check below does not run. A requested reset must leave the failed state.
+    let still_failed = input.reset_failed == Some(true) && after.active == "failed";
     // With `at`, convergence also needs systemd to have loaded the unit file as it is now.
-    if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) || after.reload {
+    if after.load != "loaded" || after.file != file || active.is_some_and(|active| after.active != active) || after.reload || still_failed {
         return Err(Failure::new(
             "unit.state_mismatch",
             format!("{}: LoadState={} ActiveState={} SubState={} UnitFileState={}", input.unit, after.load, after.active, after.sub, after.file),
@@ -383,13 +389,16 @@ struct Run {
     invocation: String,
 }
 
-/// Restarts the pinned run once, or leaves the unit as it is. A unit that is not loaded and active with `invocation` is
-/// not started and not restarted. A repeat reads the new invocation and does not restart again.
+/// Restarts one loaded active run when the read immediately before `try-restart` is still `invocation`, or leaves the unit
+/// as it is. `try-restart` takes the unit name only and cannot be conditional on the invocation. A unit that is not that
+/// run on that read is not started and not restarted. When the invocation changed before the command, the order fails and
+/// does not report success. A repeat reads the new invocation and does not restart again.
 ///
 /// # Errors
 ///
 /// `unit.apply_failed` for a failed read, reset or try-restart, or one that outlasts `budget_ms`. `unit.state_mismatch`
-/// when a try-restart does not replace the pinned run, or when a unit that was not that run reads back as started.
+/// when the invocation changed before `try-restart`, when a try-restart does not replace the run, or when a unit that was
+/// not that run reads back as started.
 fn try_restart(system: &impl System, input: &Input, invocation: &str) -> Result<Ensured, Failure> {
     let limit = Duration::from_millis(input.budget_ms);
     let run = |argv: Vec<String>, code: &'static str| system.run_for(limit, &argv).map_err(|error| Failure::new(code, error));
@@ -409,9 +418,17 @@ fn try_restart(system: &impl System, input: &Input, invocation: &str) -> Result<
         changes += 1;
         before = read("unit.apply_failed")?;
     }
-    let pinned = before.load == "loaded" && before.active == "active" && before.invocation == invocation;
-    if pinned {
-        // `try-restart` restarts a running unit and does nothing for one that is stopped.
+    let matched = before.load == "loaded" && before.active == "active" && before.invocation == invocation;
+    if matched {
+        // `try-restart` takes the unit name only. It cannot be conditional on the invocation. A run that changed before
+        // the command fails the order, and the command does not run.
+        let held = read("unit.apply_failed")?;
+        if held.load != "loaded" || held.active != "active" || held.invocation != invocation {
+            return Err(Failure::new(
+                "unit.state_mismatch",
+                format!("{}: LoadState={} ActiveState={} InvocationID={}", input.unit, held.load, held.active, held.invocation),
+            ));
+        }
         systemctl(&["try-restart"], "unit.apply_failed")?;
         changes += 1;
     }
@@ -420,7 +437,7 @@ fn try_restart(system: &impl System, input: &Input, invocation: &str) -> Result<
     let unchanged = after.load == before.load && after.active == before.active && after.invocation == before.invocation;
     let was_running = before.load == "loaded" && matches!(before.active.as_str(), "active" | "activating" | "reloading");
     let started = !was_running && after.load == "loaded" && matches!(after.active.as_str(), "active" | "activating" | "reloading");
-    if (pinned && !replaced) || (!pinned && (!unchanged || started)) {
+    if (matched && !replaced) || (!matched && (!unchanged || started)) {
         return Err(Failure::new(
             "unit.state_mismatch",
             format!("{}: LoadState={} ActiveState={} InvocationID={}", input.unit, after.load, after.active, after.invocation),
@@ -439,33 +456,66 @@ fn run_of(systemctl: &impl Fn(&[&str], &'static str) -> Result<String, Failure>,
     }
 }
 
+/// One file change the caller wrote. `show '*'` can omit those units, so `NeedDaemonReload` alone does not ask for a reload.
+/// The Gateway sends this explicitly. `nonce` names the change. `marker` is where that nonce is recorded once the reload has
+/// converged. `units` are the names the files define.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Files {
+    nonce: String,
+    marker: String,
+    units: Vec<String>,
+}
+
 /// The order for [`manager_ensure`]: the manager has reloaded, within `budget_ms`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManagerInput {
     reloaded: bool,
     budget_ms: u64,
+    /// Present when the caller wrote unit files the manager may not hold yet. Feature `systemd.manager.ensure_files`.
+    #[serde(default)]
+    files: Option<Files>,
+}
+
+/// What one `systemctl show '*'` said about a reload.
+struct Reload {
+    /// Some returned unit answered `NeedDaemonReload=yes`.
+    needs: bool,
+    /// `Id` values the show returned. A unit the manager has not loaded is absent.
+    ids: Vec<String>,
 }
 
 /// `systemd.manager.ensure`: the one systemd manager on this machine has loaded its unit files.
 ///
-/// The order `reloaded: true` is the desired state. The read is every unit's `NeedDaemonReload`, which is how the manager
-/// reports that its configuration is stale. One `yes` runs `systemctl daemon-reload` once. The read after it must be all
-/// `no`. A repeat finds `no` and answers 0. The only commands are that show and, when a unit still needs it, `daemon-reload`.
-/// It never starts or restarts a service.
+/// The order `reloaded: true` is the desired state. The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`,
+/// which lists units the manager already holds. One `NeedDaemonReload=yes` runs `systemctl daemon-reload` once. The read after
+/// it must be all `no`. A repeat finds `no` and answers 0.
+///
+/// `files` is the caller's request to reload for unit files that show can omit. When any named unit is absent and `marker`
+/// does not already hold `nonce`, `daemon-reload` runs once. After the read-back is all `no`, the nonce is written to the
+/// marker. A repeat with the same nonce answers 0 and does not reload. A different nonce is a new change. Without `files`,
+/// an all-`no` show does not reload. It never starts or restarts a service.
 ///
 /// # Errors
 ///
-/// `host.input_invalid` when `reloaded` is not `true` or the budget is outside 1 s to 300 s. `manager.ensure_failed` when a
-/// call fails, outlasts the budget, or the show is not `NeedDaemonReload=yes` or `no` for each unit.
-/// `manager.state_mismatch` when a unit still needs a reload after the read-back.
+/// `host.input_invalid` when `reloaded` is not `true`, the budget is outside 1 s to 300 s, or `files` is not a nonce, an
+/// absolute marker and one to eight unit names. `manager.ensure_failed` when a call fails, outlasts the budget, the show is
+/// not `NeedDaemonReload=yes` or `no` for each unit, or the marker cannot be recorded. `manager.state_mismatch` when a unit
+/// still needs a reload after the read-back.
 pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    if input.get("files").is_some_and(serde_json::Value::is_null) {
+        return Err(invalid("files"));
+    }
     if input.get("reloaded").is_some_and(serde_json::Value::is_null) || input.get("budget_ms").is_some_and(serde_json::Value::is_null) {
         return Err(invalid("reloaded"));
     }
     let input: ManagerInput = parse(input)?;
     if !input.reloaded || input.budget_ms < MIN_BUDGET_MS || input.budget_ms > MAX_BUDGET_MS {
         return Err(invalid("reloaded"));
+    }
+    if input.files.as_ref().is_some_and(|files| !files_ok(files)) {
+        return Err(invalid("files"));
     }
     let limit = Duration::from_millis(input.budget_ms);
     let run = |argv: &[&str]| {
@@ -476,31 +526,122 @@ pub fn manager_ensure(system: &impl System, input: &serde_json::Value) -> Result
             _ => Err(Failure::new("manager.ensure_failed", String::from_utf8_lossy(&exit.stderr).trim().to_owned())),
         }
     };
-    let show = || run(&[SYSTEMCTL, "show", "--property=NeedDaemonReload", "--", "*"]);
-    let needs = |shown: String| -> Result<bool, Failure> {
-        let mut seen = false;
-        let mut needs = false;
-        for line in shown.lines() {
-            match line.trim() {
-                "" => {}
-                "NeedDaemonReload=yes" => {
-                    seen = true;
-                    needs = true;
-                }
-                "NeedDaemonReload=no" => seen = true,
-                _ => return Err(Failure::new("manager.ensure_failed", "NeedDaemonReload is missing or not yes or no".to_owned())),
-            }
-        }
-        seen.then_some(needs).ok_or_else(|| Failure::new("manager.ensure_failed", "systemd gave no reload state".to_owned()))
-    };
+    let show = || parse_show(&run(&[SYSTEMCTL, "show", "--property=Id", "--property=NeedDaemonReload", "--", "*"])?);
     let mut changes = 0;
-    if needs(show()?)? {
+    let before = show()?;
+    let recorded = match &input.files {
+        Some(files) => nonce_recorded(system, files)?,
+        None => false,
+    };
+    let missing = input.files.as_ref().is_some_and(|files| files.units.iter().any(|unit| !before.ids.iter().any(|id| id == unit)));
+    // A recorded nonce already reloaded for this file change. Do not reload only because the show still omits a unit.
+    if before.needs || (input.files.is_some() && !recorded && missing) {
         // `daemon-reload` takes no unit. It reloads the manager and does not start a service.
         run(&[SYSTEMCTL, "daemon-reload"])?;
         changes = 1;
     }
-    if needs(show()?)? {
+    let after = show()?;
+    if after.needs {
         return Err(Failure::new("manager.state_mismatch", "a unit still needs a daemon reload".to_owned()));
     }
+    if let Some(files) = &input.files {
+        if !recorded {
+            remember(system, files)?;
+        }
+    }
     Ok(changes)
+}
+
+/// `files` is one nonce, one absolute marker and one to eight distinct unit names.
+fn files_ok(files: &Files) -> bool {
+    nonce_ok(&files.nonce)
+        && bounded(&files.marker)
+        && (1..=8).contains(&files.units.len())
+        && files.units.iter().enumerate().all(|(index, unit)| UNIT.is_match(unit) && !unit.starts_with('-') && !files.units[..index].contains(unit))
+}
+
+/// An order nonce: 32 lowercase hex digits.
+fn nonce_ok(nonce: &str) -> bool {
+    nonce.len() == 32 && nonce.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+/// Whether `marker` already holds this nonce. A missing file does not. Anything that is not that plain file fails.
+fn nonce_recorded(system: &impl System, files: &Files) -> Result<bool, Failure> {
+    match fs::read(&system.path(&files.marker)) {
+        Ok(Some((bytes, _))) => Ok(bytes == nonce_bytes(&files.nonce)),
+        Ok(None) => Ok(false),
+        Err(error) => Err(Failure::new("manager.ensure_failed", format!("marker: {error}"))),
+    }
+}
+
+/// Writes `nonce` to the marker and syncs the file and its folder, so a repeat of this nonce does not reload again.
+fn remember(system: &impl System, files: &Files) -> Result<(), Failure> {
+    let path = system.path(&files.marker);
+    let bytes = nonce_bytes(&files.nonce);
+    let failed = |detail: String| Failure::new("manager.ensure_failed", detail);
+    let (uid, gid) = system.root_ids();
+    fs::replace(&path, &bytes, Ids { uid, gid, mode: 0o600 }).map_err(|error| failed(error.to_string()))?;
+    system.sync_dir(&path).map_err(|error| failed(error.to_string()))?;
+    let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+        return Err(failed("marker has no folder".to_owned()));
+    };
+    system.sync_dir(parent).map_err(|error| failed(format!("marker: {error}")))?;
+    match fs::read(&path) {
+        Ok(Some((held, _))) if held == bytes => Ok(()),
+        Ok(_) => Err(failed("marker read-back differs".to_owned())),
+        Err(error) => Err(failed(error.to_string())),
+    }
+}
+
+/// The marker's one line.
+fn nonce_bytes(nonce: &str) -> Vec<u8> {
+    format!("{nonce}\n").into_bytes()
+}
+
+/// `Id` and `NeedDaemonReload` for every unit the show returned. A blank line separates units.
+fn parse_show(shown: &str) -> Result<Reload, Failure> {
+    let bad = || Failure::new("manager.ensure_failed", "NeedDaemonReload is missing or not yes or no".to_owned());
+    let mut units = Vec::new();
+    let mut id = None;
+    let mut need = None;
+    for line in shown.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if id.is_some() || need.is_some() {
+                units.push((id.take(), need.take()));
+            }
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("Id=") {
+            if id.is_some() {
+                return Err(bad());
+            }
+            id = Some(value.to_owned());
+        } else if let Some(value) = line.strip_prefix("NeedDaemonReload=") {
+            if need.is_some() || (value != "yes" && value != "no") {
+                return Err(bad());
+            }
+            need = Some(value == "yes");
+        } else {
+            return Err(bad());
+        }
+    }
+    if id.is_some() || need.is_some() {
+        units.push((id.take(), need.take()));
+    }
+    if units.is_empty() {
+        return Err(Failure::new("manager.ensure_failed", "systemd gave no reload state".to_owned()));
+    }
+    let mut needs = false;
+    let mut ids = Vec::new();
+    for (id, need) in units {
+        let Some(need) = need else {
+            return Err(bad());
+        };
+        needs |= need;
+        if let Some(id) = id {
+            ids.push(id);
+        }
+    }
+    Ok(Reload { needs, ids })
 }
