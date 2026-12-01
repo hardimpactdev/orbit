@@ -710,6 +710,7 @@ mod tests {
             "ufw.ensure_rule_fenced",
         ]),
         ("host", &[
+            "account.ensure_assigned",
             "posix.acl.tree",
             "posix.acl.tree_options",
             "posix.acl.tree_hard_links",
