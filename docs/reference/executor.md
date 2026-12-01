@@ -1881,20 +1881,24 @@ Any status other than the ordered one runs the change, as before. A `created` co
 
 `create: true` (feature `docker.container.create`) lets `docker.container.ensure` create the named container. An executor reports the feature. An order without the field keeps the behaviour above, including `docker.container_missing` when the container is not there, and still refuses `image` as an unknown field. An order with the field needs `create: true`. It takes `name`, `state` (`running` or `stopped`), `image`, `timeout_seconds` (1 to 600), and optionally `mounts`, `env` and `socket`. It has no `absent`, `stop_seconds` or `force`. An unknown field or an explicit `null` fails `docker.input_invalid` before any request.
 
-`image` is `sha256:` and 64 lower-case hex digits. The primitive sends that digest as the image id. It does not pull; `docker.image.ensure` does. `mounts` is the whole list the container should have. An omitted list means no mounts. Each mount is `type` (`bind` or `volume`), `source`, `target` and optionally `read_only`. A bind `source` is an absolute path that exists. A volume `source` is one volume name. `target` is an absolute path inside the container, not `/`, with no empty, `.` or `..` segment, and no two mounts share a target. A mount that fails these checks fails `docker.mount_invalid` before any request, so a container that is already there is not replaced.
+`image` is `sha256:` and 64 lower-case hex digits, the manifest digest. The primitive resolves that digest to the local image id and sends the id. A config digest that differs from the manifest still creates. It does not pull; `docker.image.ensure` does.
 
-`env` is the absolute path of a regular file in mode `0600`. The primitive reads `KEY=VALUE` lines, skips blank lines and lines that start with `#`, and rejects a bad key, a duplicate key or a NUL. The values go only in the create request's `Env`. A failure names `env` and does not copy the file into the receipt, the result or the log. Extra keys already on the container, such as an image `PATH`, are not drift. An omitted `env` is not compared and is not sent.
+`mounts` is the whole list the container should have. An omitted list means no mounts. Each mount is `type` (`bind` or `volume`), `source`, `target` and optionally `read_only`. A bind `source` is an absolute path that exists. A volume `source` is one volume name. `target` is an absolute path inside the container, not `/`, with no empty, `.` or `..` segment, and no two mounts share a target. A mount that fails these checks fails `docker.mount_invalid` before any request, so a container that is already there is not replaced.
+
+The primitive reads an image's `VOLUME` paths before it changes a container. A path the order does not mount is the anonymous volume Docker adds. That volume is not drift, and a repeat keeps the container and its data. An explicit mount at that path is used instead.
+
+`env` is an absolute path opened once without following a link, and kept only when fstat shows a regular file of mode `0600`. The primitive reads `KEY=VALUE` lines, skips blank lines and lines that start with `#`, and rejects a bad key, a duplicate key or a NUL. The values go only in the create request's `Env`. A failure names `env` and does not copy the file into the receipt, the result or the log. Extra keys already on the container, such as an image `PATH`, are not drift. An omitted `env` is not compared and is not sent.
 
 | Found | Ordered | Change |
 | --- | --- | --- |
 | Missing | `running` or `stopped` | `POST /containers/create?name=<name>`, then `POST /containers/<id>/start` when `running`. One change |
 | Same image, mounts and env, already `running`, or `exited` or `created` when stopped is ordered | the same | Nothing. A repeat creates nothing. The answer is 0 |
 | Same image, mounts and env, and a status this order can start or stop | the other of `running` or `stopped` | The start or the stop only, after the auto-remove check. One change |
-| Image, mounts or env differ, and the status is `running`, `exited` or `created` | either | Refuses `docker.container_auto_remove` when Docker would remove the container on stop. Otherwise stops a running container, `DELETE /containers/<id>?v=false&force=false`, then creates it again. One change |
+| Image, mounts or env differ, and the status is `running`, `exited` or `created` | either | Refuses auto-remove, stages the replacement, and swaps it in only after Docker accepts it. A failure restores the old container. One change |
 | Image, mounts or env differ, and the status is anything else, such as `paused` | either | Refuses `docker.container_state_unsupported` and does not delete |
 | Not the ordered image, mounts, env or status after the change | either | `docker.readback_mismatch`. The detail says `image differs`, `mounts differ` or `env differs`, and does not include an env value |
 
-A container this order left stopped reads `created` or `exited`. The image matches `Image` or `Config.Image`. Mounts match as a set. Every ordered env pair must be present.
+A container this order left stopped reads `created` or `exited`. The image matches the resolved local id on `Image` or `Config.Image`. Mounts match as a set, including a `VOLUME` Docker filled in. Every ordered env pair must be present.
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one container. The order sends the name, the digest, the mounts and the env file path. It reads the container, changes only a difference, reads it back, and answers 0 on a repeat. The input is typed. The requests are fixed in Rust.
 
@@ -1974,13 +1978,13 @@ An executor reports `docker.container.ensure` and `docker.container.restart` in 
 | --- | --- | --- |
 | The digest is the image id, or a `RepoDigests` entry ending in `@` and that digest | `present` | Nothing. A repeat pulls nothing. The answer is 0 |
 | Missing, or another digest | `present` | `POST /images/create?fromImage=<name>&tag=<digest>`. One change |
-| The pull answers HTTP other than 200, an empty stream, or a JSON object with `error` | `present` | `docker.pull_failed`. Nothing is recorded as present |
+| The pull answers HTTP other than 200, an empty stream, or a JSON object with `error` | `present` | `docker.pull_failed` with detail `the pull failed`, and the registry text is omitted |
 | Missing | `absent` | Nothing. A repeat is 0 |
-| The named digest | `absent` | `DELETE /images/<name>@<digest>`, one change on 200 or 204. A 404 means it went meanwhile, and a 409 is `docker.image_in_use` so the image stays |
+| The named digest | `absent` | Refuses `docker.image_in_use` when any container's image id matches, stopped ones included, or Docker answers 409. Otherwise deletes that reference |
 | An inspect that is not that digest | `absent` | `docker.api_failed`. It does not delete |
 | Not the digest after a pull, or still there after a delete | either | `docker.readback_mismatch` |
 
-The pull is one HTTP/1.0 request. Docker's stream of JSON objects is read up to the inspect limit. The primitive does not follow a chunked body.
+The pull is one HTTP/1.0 request. Docker's stream of JSON objects is read up to the inspect limit. The primitive does not follow a chunked body. An `error` object fails `docker.pull_failed` with the detail `the pull failed`. The registry text stays out of the log and the receipt.
 
 It meets the [five conditions](#what-a-primitive-may-be). It acts on one image. It holds no Orbit name or path: the only fixed path is the Docker default socket. The order sends the repository and the digest. It reads the image, pulls or removes only a difference, reads it back, and answers 0 on a repeat. The input is typed and carries no command.
 

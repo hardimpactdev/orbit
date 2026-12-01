@@ -1,7 +1,7 @@
 //! The `create` input of `docker.container.ensure`: one container from a pinned image.
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use crate::api::{encode, Answer, NodeSystem, API_FAILED};
 use crate::container::{
     invalid, name_ok, refuse_auto_remove, system, target, unexpected, WhenStopped,
 };
-use crate::image::digest_ok;
+use crate::image::{digest_ok, resolve};
 use crate::Failure;
 
 #[derive(Debug, Deserialize)]
@@ -20,7 +20,7 @@ struct CreateInput {
     socket: Option<String>,
     name: String,
     state: Converge,
-    /// `sha256:` and 64 hex digits. Docker receives it as the image id.
+    /// `sha256:` and 64 hex digits, the manifest digest. Docker receives the local image id it resolves to.
     image: String,
     #[serde(default)]
     mounts: Vec<MountInput>,
@@ -76,15 +76,26 @@ struct Spec {
 
 struct Want<'a> {
     name: &'a str,
+    /// The local image id, not the manifest digest the order named.
     image: &'a str,
     state: Converge,
     mounts: &'a [Mount],
+    /// Destinations the image declares with `VOLUME` and the order does not mount itself.
+    declared: &'a BTreeSet<String>,
     env: Option<&'a [String]>,
 }
 
+/// `O_NOFOLLOW`: a link in the env file's place is never followed.
+const NOFOLLOW: i32 = 0o400_000;
+/// `O_NONBLOCK`: opening a fifo does not wait for another writer.
+const NONBLOCK: i32 = 0o4_000;
+
 /// Creates or converges one container when the order sets `create`. A repeat that already matches answers 0.
 ///
-/// Mounts and the env file are checked before any request, so a bad mount does not replace a container. Env values are
+/// Mounts and the env file are checked before any request, so a bad mount does not replace a container. The manifest
+/// digest is resolved to the local image id before a create or a comparison. A replacement is created, and started when
+/// the order wants it running, under another name while the current container stays. Only then is the current container
+/// stopped and removed; a failure deletes the replacement and leaves the current container in service. Env values are
 /// read from the named file and sent only as the create body's `Env`. They are not written into an error.
 ///
 /// # Errors
@@ -112,11 +123,13 @@ pub(crate) fn ensure(input: &Value) -> Result<u32, Failure> {
     let mounts = checked_mounts(&input.mounts)?;
     let env = input.env.as_deref().map(read_env).transpose()?;
     let docker = system(input.socket.as_deref(), input.timeout_seconds);
+    let local = resolve(&docker, &input.image)?;
     let want = Want {
         name: &input.name,
-        image: &input.image,
+        image: &local.id,
         state: input.state,
         mounts: &mounts,
+        declared: &local.volumes,
         env: env.as_deref(),
     };
     let found = read_spec(&docker, want.name)?;
@@ -151,7 +164,7 @@ fn drift(found: &Spec, want: &Want<'_>) -> Option<&'static str> {
     if found.image != want.image && found.config_image != want.image {
         return Some("image differs");
     }
-    if !same_mounts(&found.mounts, want.mounts) {
+    if !mounts_match(&found.mounts, want.mounts, want.declared) {
         return Some("mounts differ");
     }
     if !env_matches(&found.env, want.env) {
@@ -167,12 +180,21 @@ fn status_ok(status: &str, state: Converge) -> bool {
     }
 }
 
-fn same_mounts(found: &[Mount], want: &[Mount]) -> bool {
-    let mut found = found.to_vec();
-    let mut want = want.to_vec();
-    found.sort_by(|left, right| left.target.cmp(&right.target));
-    want.sort_by(|left, right| left.target.cmp(&right.target));
-    found == want
+/// Explicit mounts match as a set. A `VOLUME` destination the order does not mount is the anonymous volume Docker
+/// adds, so it is not drift and a repeat keeps that volume's data.
+fn mounts_match(found: &[Mount], want: &[Mount], declared: &BTreeSet<String>) -> bool {
+    if want.iter().any(|mount| !found.contains(mount)) {
+        return false;
+    }
+    let ordered: BTreeSet<&str> = want.iter().map(|mount| mount.target.as_str()).collect();
+    if found.iter().any(|mount| !ordered.contains(mount.target.as_str()) && !implicit_volume(mount, declared)) {
+        return false;
+    }
+    declared.iter().filter(|target| !ordered.contains(target.as_str())).all(|target| found.iter().filter(|mount| mount.target == *target).count() == 1)
+}
+
+fn implicit_volume(mount: &Mount, declared: &BTreeSet<String>) -> bool {
+    mount.kind == MountKind::Volume && !mount.read_only && declared.contains(&mount.target)
 }
 
 fn env_matches(found: &[String], want: Option<&[String]>) -> bool {
@@ -190,17 +212,103 @@ fn replace(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<(), Fai
     if !matches!(found.status.as_str(), "running" | "exited" | "created") {
         return Err(unsupported(want.name, &found.status));
     }
-    if found.status == "running" {
-        post(docker, &format!("/containers/{}/stop", found.id))?;
+    // The current container keeps its name and writable layer until Docker has accepted the replacement.
+    let staged = stand_in(&found.id, StandIn::Next)?;
+    let new_id = create_only(docker, want, &staged)?;
+    if want.state == Converge::Running {
+        if let Err(error) = post(docker, &format!("/containers/{new_id}/start")) {
+            let _ = discard(docker, &new_id);
+            return Err(error);
+        }
     }
-    let url = format!("/containers/{}?v=false&force=false", found.id);
+    move_into_place(docker, want, found, &new_id)
+}
+
+/// Which name a container takes while another still holds the ordered name.
+#[derive(Clone, Copy)]
+enum StandIn {
+    /// The replacement, created and validated before the current container is touched.
+    Next,
+    /// The current container, renamed aside so the replacement can take the ordered name.
+    Previous,
+}
+
+/// A container name derived from `id` that is not the ordered name.
+fn stand_in(id: &str, kind: StandIn) -> Result<String, Failure> {
+    let marker = match kind {
+        StandIn::Next => 's',
+        StandIn::Previous => 'b',
+    };
+    let mut name = String::new();
+    name.push(marker);
+    for character in id.chars() {
+        if name.len() == 64 {
+            break;
+        }
+        if character.is_ascii_alphanumeric() {
+            name.push(character.to_ascii_lowercase());
+        }
+    }
+    if !name_ok(&name) {
+        return Err(Failure::new(API_FAILED, "the container id cannot stage a replacement".to_owned()));
+    }
+    Ok(name)
+}
+
+/// Stops and removes a staged container. The ordered container is not this id.
+fn discard(docker: &NodeSystem, id: &str) -> Result<(), Failure> {
+    let _ = post(docker, &format!("/containers/{id}/stop"));
+    remove(docker, id)
+}
+
+fn remove(docker: &NodeSystem, id: &str) -> Result<(), Failure> {
+    let url = format!("/containers/{id}?v=false&force=false");
     match docker.request("DELETE", &url)? {
-        Answer {
-            status: 204 | 404, ..
-        } => {}
-        other => return Err(unexpected(&url, &other)),
+        Answer { status: 204 | 404, .. } => Ok(()),
+        other => Err(unexpected(&url, &other)),
     }
-    make(docker, want)
+}
+
+fn rename(docker: &NodeSystem, id: &str, name: &str) -> Result<(), Failure> {
+    post(docker, &format!("/containers/{id}/rename?name={}", encode(name)))
+}
+
+/// How the current container was running before a swap. A failure starts it again when it was running.
+#[derive(Clone, Copy)]
+enum PreviousRun {
+    Running,
+    Idle,
+}
+
+fn restore_run(docker: &NodeSystem, id: &str, previous: PreviousRun) {
+    if matches!(previous, PreviousRun::Running) {
+        let _ = post(docker, &format!("/containers/{id}/start"));
+    }
+}
+
+/// Moves the accepted replacement onto the ordered name and removes the previous container. Any failure before that
+/// removal puts the previous container back on the ordered name and, when it was running, starts it again.
+fn move_into_place(docker: &NodeSystem, want: &Want<'_>, old: &Spec, new_id: &str) -> Result<(), Failure> {
+    let backup = stand_in(&old.id, StandIn::Previous)?;
+    let previous = if old.status == "running" { PreviousRun::Running } else { PreviousRun::Idle };
+    if matches!(previous, PreviousRun::Running) {
+        if let Err(error) = post(docker, &format!("/containers/{}/stop", old.id)) {
+            let _ = discard(docker, new_id);
+            return Err(error);
+        }
+    }
+    if let Err(error) = rename(docker, &old.id, &backup) {
+        restore_run(docker, &old.id, previous);
+        let _ = discard(docker, new_id);
+        return Err(error);
+    }
+    if let Err(error) = rename(docker, new_id, want.name) {
+        let _ = rename(docker, &old.id, want.name);
+        restore_run(docker, &old.id, previous);
+        let _ = discard(docker, new_id);
+        return Err(error);
+    }
+    remove(docker, &old.id)
 }
 
 fn move_state(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<(), Failure> {
@@ -219,28 +327,27 @@ fn move_state(docker: &NodeSystem, want: &Want<'_>, found: &Spec) -> Result<(), 
 }
 
 fn make(docker: &NodeSystem, want: &Want<'_>) -> Result<(), Failure> {
-    let url = format!("/containers/create?name={}", encode(want.name));
+    let id = create_only(docker, want, want.name)?;
+    if want.state == Converge::Running {
+        post(docker, &format!("/containers/{id}/start"))?;
+    }
+    Ok(())
+}
+
+fn create_only(docker: &NodeSystem, want: &Want<'_>, name: &str) -> Result<String, Failure> {
+    let url = format!("/containers/create?name={}", encode(name));
     let bytes = serde_json::to_vec(&spec_body(want)).map_err(|_| {
-        Failure::new(
-            API_FAILED,
-            format!("{url}: the request could not be encoded"),
-        )
+        Failure::new(API_FAILED, format!("{url}: the request could not be encoded"))
     })?;
-    let id = match docker.request_json("POST", &url, &bytes)? {
+    match docker.request_json("POST", &url, &bytes)? {
         Answer { status: 201, body } => body
             .get("Id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
-            .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: HTTP 201 with no Id")))?,
-        Answer { status, .. } => {
-            return Err(Failure::new(API_FAILED, format!("{url}: HTTP {status}")))
-        }
-    };
-    if want.state == Converge::Running {
-        post(docker, &format!("/containers/{id}/start"))?;
+            .ok_or_else(|| Failure::new(API_FAILED, format!("{url}: HTTP 201 with no Id"))),
+        Answer { status, .. } => Err(Failure::new(API_FAILED, format!("{url}: HTTP {status}"))),
     }
-    Ok(())
 }
 
 fn spec_body(want: &Want<'_>) -> Value {
@@ -452,11 +559,15 @@ fn read_env(path: &str) -> Result<Vec<String>, Failure> {
     if !path_ok(path) {
         return Err(fail());
     }
-    let meta = std::fs::symlink_metadata(path).map_err(|_| fail())?;
+    // One descriptor: a rotation that replaces the path after this open cannot change the bytes that are sent.
+    let file = std::fs::File::options().read(true).custom_flags(NOFOLLOW | NONBLOCK).open(path).map_err(|_| fail())?;
+    let meta = file.metadata().map_err(|_| fail())?;
     if !meta.file_type().is_file() || meta.permissions().mode() & 0o777 != 0o600 {
         return Err(fail());
     }
-    let text = std::fs::read_to_string(path).map_err(|_| fail())?;
+    #[cfg(test)]
+    after_env_validated(path);
+    let text = std::io::read_to_string(file).map_err(|_| fail())?;
     if text.contains('\0') {
         return Err(fail());
     }
@@ -475,6 +586,34 @@ fn read_env(path: &str) -> Result<Vec<String>, Failure> {
         pairs.push(format!("{key}={value}"));
     }
     Ok(pairs)
+}
+
+#[cfg(test)]
+thread_local! {
+    static ENV_ROTATION: std::cell::RefCell<Option<fn(&str)>> = const { std::cell::RefCell::new(None) };
+    static ENV_ROTATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `rotate` after the env file is open and its type and mode have been checked, before its bytes are read.
+#[cfg(test)]
+pub(crate) fn on_env_validated(rotate: fn(&str)) {
+    ENV_ROTATED.with(|flag| flag.set(false));
+    ENV_ROTATION.with(|slot| *slot.borrow_mut() = Some(rotate));
+}
+
+/// Whether [`on_env_validated`] ran during the last read.
+#[cfg(test)]
+pub(crate) fn env_was_rotated() -> bool {
+    ENV_ROTATED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn after_env_validated(path: &str) {
+    let rotate = ENV_ROTATION.with(|slot| slot.borrow_mut().take());
+    if let Some(rotate) = rotate {
+        ENV_ROTATED.with(|flag| flag.set(true));
+        rotate(path);
+    }
 }
 
 fn key_ok(key: &str) -> bool {

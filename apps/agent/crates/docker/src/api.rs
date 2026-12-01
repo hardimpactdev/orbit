@@ -137,8 +137,8 @@ impl NodeSystem {
         Ok((status, location))
     }
 
-    /// Pulls one image. Docker answers a stream of JSON objects; an object with `error` is a pull failure. The stream is
-    /// not copied into the receipt.
+    /// Pulls one image. Docker answers a stream of JSON objects; an object with `error` is a pull failure. The stream,
+    /// including that error text, is not copied into the detail or the receipt.
     pub(crate) fn pull(&self, path: &str) -> Result<(), Failure> {
         let fail = |detail: String| Failure::new("docker.pull_failed", detail);
         let stream = self.send("POST", path, None, &[])?;
@@ -154,8 +154,8 @@ impl NodeSystem {
             match values.next() {
                 Some(Ok(value)) => {
                     saw = true;
-                    if let Some(message) = value.get("error").and_then(Value::as_str) {
-                        return Err(fail(message.chars().take(200).collect()));
+                    if streamed_pull_error(&value) {
+                        return Err(fail("the pull failed".to_owned()));
                     }
                 }
                 Some(Err(error)) if error.is_eof() && saw => break,
@@ -265,6 +265,13 @@ fn io_failure(method: &str, path: &str, error: &std::io::Error) -> Failure {
         API_FAILED
     };
     Failure::new(code, format!("{method} {path}: {error}"))
+}
+
+/// Whether one object of a pull stream reports a failure. The text itself is never kept: registry and proxy
+/// diagnostics can carry credentials.
+fn streamed_pull_error(value: &Value) -> bool {
+    let reported = |key: &str| matches!(value.get(key), Some(Value::String(_) | Value::Object(_)));
+    reported("error") || reported("errorDetail")
 }
 
 /// The status of an answer's headers, which must not announce a chunked body.
