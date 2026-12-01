@@ -316,7 +316,7 @@ fn file_list(system: &NodeSystem, file: &Path) -> Result<Vec<(String, String)>, 
         Path::new("/"),
         &["config", "--file", &path, "--list", "--null"],
     )?;
-    let fields = nul_fields(ran, "git config")?;
+    let fields = nul_fields(&ran, "git config")?;
     fields
         .iter()
         .map(|field| {
@@ -339,7 +339,7 @@ fn file_values(system: &NodeSystem, file: &Path, key: &str) -> Result<Vec<String
         &["config", "--file", &path, "--null", "--get-all", "--", key],
     )?;
     match ran.code {
-        Some(0) | Some(1) => {}
+        Some(0 | 1) => {}
         _ => {
             return Err(Failure::new(
                 CODE,
@@ -347,7 +347,7 @@ fn file_values(system: &NodeSystem, file: &Path, key: &str) -> Result<Vec<String
             ))
         }
     }
-    nul_fields(ran, "git config")?
+    nul_fields(&ran, "git config")?
         .into_iter()
         .map(|value| {
             String::from_utf8(value).map_err(|_| Failure::new(CODE, "a value is not UTF-8"))
@@ -382,9 +382,9 @@ fn file_unset(system: &NodeSystem, file: &Path, key: &str, value: &str) -> Resul
 }
 
 /// The NUL-separated fields of a successful config read, or none when Git found nothing.
-fn nul_fields(ran: crate::Ran, what: &str) -> Result<Vec<Vec<u8>>, Failure> {
+fn nul_fields(ran: &crate::Ran, what: &str) -> Result<Vec<Vec<u8>>, Failure> {
     match ran.code {
-        Some(0) | Some(1) => {
+        Some(0 | 1) => {
             let mut fields = Vec::new();
             let mut rest = ran.stdout.as_slice();
             while let Some(end) = rest.iter().position(|byte| *byte == 0) {

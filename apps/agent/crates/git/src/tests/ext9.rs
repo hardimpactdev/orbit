@@ -324,7 +324,7 @@ fn config_file_removes_one_value_and_leaves_other_keys() {
     let order = json!({"scope": "file", "file": file, "key": "core.worktree", "state": "absent", "values": ["/tmp/old"]});
     let removed = config_ensure(&s.system, &order).expect("removed");
     assert_eq!(removed.changes, 1);
-    assert!(removed.values.is_empty());
+    assert_eq!(removed.values, Vec::<String>::new());
     let listed = std::fs::read_to_string(&file).expect("file");
     assert!(!listed.contains("worktree"));
     assert!(listed.contains("Kept"));
