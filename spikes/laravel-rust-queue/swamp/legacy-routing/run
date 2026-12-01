@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+B=$(dirname "$0") N=$1
+[[ $N =~ ^wr-legacy-[a-z0-9]{1,6}$ ]]
+cd "$B"; D=$(./fx path "$N")
+test ! -e "$D"; out=$B/results/$N; mkdir -p "$B/results"; mkdir "$out"
+host_firewall() {
+    for command in iptables-save ip6tables-save; do
+        sudo -n "$command" | sed -E '/^#/d; s/\[[0-9]+:[0-9]+\]//g' | sha256sum
+    done
+    sudo -n find /etc/ufw /usr/sbin/ufw -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum
+}
+host_firewall > "$out/host-before"
+cleanup() {
+  result=$(./fx down "$N"); echo "$result"
+  [[ $result == "down $N left=0" ]] || exit 1
+  host_firewall > "$out/host-after"
+  for f in observed.json allow-history.json remove-history.json; do [[ ! -f "$D/$f" ]] || cp "$D/$f" "$out/"; done
+  sudo -n rm -rf --one-file-system -- "$D"; test ! -e "$D" && test ! -d "/sys/fs/cgroup/system.slice/orbit-$N.scope" || exit 1
+  cmp "$out/host-before" "$out/host-after" || exit 1
+}
+trap cleanup EXIT
+./fx up "$N"
+./fx in "$N" -- "$B/control" "$D" "$B" init
+./fx in "$N" -- python3 "$B/probe.py" "$D" "$B"
+after=$(./fx target "$N" -- ufw status numbered)
+[[ $after != *8443* ]]
+sha256sum "$D/serve-repo/extensions/models/ssh/ssh.ts" "$D/serve-repo/workflows/workflow-operation-firewall-direct.yaml" /usr/local/bin/swamp
+sha256sum source php/swamp/{workflows/workflow-operation-firewall-direct.yaml,extensions/behaviors/operations/firewall/plan.ts} php/apps/gateway/public/index.php rust-gateway
+echo native_rules_verified=true

@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+D=$1 dir=$2; shift 2
+source "$D/env.sh"
+source "$D/worker-env"
+R=$D/routing
+export APP_CONFIG_CACHE="$R/cache/config.php" APP_PACKAGES_CACHE="$R/cache/packages.php" APP_SERVICES_CACHE="$R/cache/services.php" APP_ROUTES_CACHE="$R/cache/routes.php" APP_EVENTS_CACHE="$R/cache/events.php" LARAVEL_STORAGE_PATH="$R/storage" HOME="$R"
+cd "$dir/php/apps/gateway"
+exec "$@"

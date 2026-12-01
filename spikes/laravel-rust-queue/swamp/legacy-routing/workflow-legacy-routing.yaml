@@ -1,0 +1,29 @@
+id: ad82ccde-af99-4f82-a6fb-bcc68618e57c
+name: legacy-routing
+version: 1
+description: Route Gateway firewall admissions to the native SSH workflow on a legacy target.
+inputs:
+  type: object
+  properties:
+    release: {type: string, enum: [stock, candidate]}
+    name: {type: string, pattern: '^wr-legacy-[a-z0-9]{1,6}$'}
+  required: [release, name]
+jobs:
+- name: public
+  steps:
+  - name: rehearse
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "legacy-" + inputs.name }}'
+      methodName: execute
+      inputs:
+        env: {R: '${{ inputs.release }}', N: '${{ inputs.name }}'}
+        run: '/home/orbit/legacy-proof/$R/run "$N"'
+  - name: verified
+    dependsOn: [{step: rehearse, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.rehearse.outputs.stdout.contains("native_rules_verified=true") && steps.rehearse.outputs.stdout.contains("left=0")'
+      message: The two public Operations must bind, project the exact native SSH runs, and clean up.
+      severity: high
