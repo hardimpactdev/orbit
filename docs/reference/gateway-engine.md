@@ -15,6 +15,12 @@ The Gateway engine runs an Operation as a state machine inside the Gateway. Each
 
 Operation kinds move off Swamp one at a time, per Operation. Each Operation runs entirely on the engine or entirely on Swamp, never split across both.
 
+## Firewall worker ownership in the development spike
+
+PHP's `orbit:engine-consume` serves the Node authentication callout and subscribes to `gateway-engine` and `gateway-receipts`. When Rust admits a firewall write for execution, it records `state.engine.owner = rust`, the run ID and the executor step in one database transaction. An Operation without the marker stays with PHP, including an older Operation for the same firewall route.
+
+For a marked Operation, PHP sends the start, deadline or receipt to Rust over the private worker socket. PHP takes the Node ID from the authenticated receipt subject. Rust checks the bound Operation and matches a receipt to the step and its Node. PHP acknowledges the message on HTTP 204. A lost connection or unconfirmed reply leaves the message available for redelivery. A receipt the worker explicitly identifies as malformed is terminated. PHP's scheduled reconciliation can nudge a stalled Operation, and its global run budget still applies. [Spike settings](/reference/gateway-environment#firewall-routing-in-the-development-spike)
+
 ## Which kinds run on the engine
 
 For Operations started through `StartSwampRun`, `EngineKinds::routes()` chooses the engine when all of these hold:

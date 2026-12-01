@@ -11,6 +11,7 @@ Start from the kind's accepted chart, its PHP entry, its queued work and each su
 
 Build:
 
+- When the kind has background work, bind its worker owner with the Operation and its steps. Identify which subscriber, reconciler and timeout policy may act on it after the public route switches back.
 - Implement the kind’s admission and result once. Test each supported surface and idempotency key against values PHP produced.
 - Use the owning crate's boundary types (`orbit-executor-core` for orders); add no DTOs.
 - Compare PHP and Rust on like-for-like counts and timings; name what is unmeasured.
