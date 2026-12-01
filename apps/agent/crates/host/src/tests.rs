@@ -649,18 +649,17 @@ fn visudo_reads_the_staged_sibling_and_the_proposed_absolute_include() {
         return;
     }
     // visudo refuses a sudoers directory that is not owned by root. The executor runs as root. A
-    // non-root runner, including CI, re-enters this test in a user namespace where it is root, so
-    // both the relative include and the absolute include still run.
+    // non-root runner, including CI, re-enters this test through sudo, so the staged directory is
+    // root-owned and both the relative include and the absolute include still run.
     let root_owned = fs::metadata("/proc/self").map(|meta| meta.uid()).unwrap_or(1) == 0;
-    if !root_owned && std::env::var_os("ORBIT_VISUDO_AS_ROOT").is_none() {
-        let output = std::process::Command::new("unshare")
-            .args(["--user", "--map-root-user", "--"])
+    if !root_owned {
+        let output = std::process::Command::new("sudo")
+            .args(["-n", "--"])
             .arg(std::env::current_exe().expect("the test executable"))
             .arg("tests::visudo_reads_the_staged_sibling_and_the_proposed_absolute_include")
             .arg("--exact")
-            .env("ORBIT_VISUDO_AS_ROOT", "1")
             .output()
-            .expect("unshare");
+            .expect("sudo");
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && text.contains("1 passed"),
