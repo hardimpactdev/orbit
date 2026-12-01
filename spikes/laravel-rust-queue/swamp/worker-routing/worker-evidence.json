@@ -1,0 +1,579 @@
+{
+  "source_commit": "55730198ad265c6e93b7dd4e23776ef62cef550b",
+  "instance": {
+    "id": 4225,
+    "name": "gateway-rust-spike",
+    "host": "beast",
+    "runner": "nested-gateway",
+    "swamp_repo": "/home/orbit/fw-proof/worker-routing/repo",
+    "swamp_repo_id": "43f8595c-7869-4a68-ad92-c68e7513d380"
+  },
+  "native": {
+    "id": "8563d202-31e7-4178-a134-6ae6a5a0d232",
+    "workflowId": "348960f9-b62d-4c44-8052-64f14623780f",
+    "workflowName": "fw-worker-routing",
+    "inputs": {
+      "fixture": "wr-final-1"
+    },
+    "status": "succeeded",
+    "startedAt": "2026-12-01T17:30:36.994Z",
+    "completedAt": "2026-12-01T17:30:51.938Z"
+  },
+  "counts": {
+    "jobs": 3,
+    "successful_steps": 15,
+    "native_assertions": 7,
+    "public_async_operations": 3,
+    "workflow_validation_checks": 22,
+    "workflow_validation_warnings": 0
+  },
+  "runtime": [
+    "PHP 8.5.13 (cli) (built: Nov 18 2026 12:39:09) (NTS)",
+    "systemd 259 (259.9-0ubuntu0.1)",
+    "v2.11.7",
+    "nats-server: v2.15.2",
+    "swamp 20261114.210101.0-sha.537e03d1"
+  ],
+  "fixture": {
+    "base": "int-78bce7ff1212",
+    "php_archive_base": "78bce7ff12126d5fce1b2d4ff2fdbcbf836558c9",
+    "staged_php_including_vendor_file_list_sha256": "141c5720f008306f35a4588bf9485646e2a0ef9c72c1aff217e8588906f5ea72",
+    "staged_sha256": {
+      "rust-gateway": "555fde934423d0ee8e818b7931eeaacf164f0cd894f77666046bf4f2fa5ca97c",
+      "repo/workflows/workflow-fw-worker-routing.yaml": "b7543e428797e4dcb4d37ed053a49f2082c834266a77e414639ef3bbd0f3940c",
+      "prepare.py": "ff8df1f8633d9dd63b10df342a3f79962cc83f4dd0ad355e4ced837c1a798eb8",
+      "manager": "aa8aee721045eafcd9ff99f3c961745e73a36abb7b4be1fcc12f2fe78de652b3",
+      "control": "4e9e1ebeaeeaf8ad6ef8a5dbe58d01012f7d306f31530cf408badd41694d05ff",
+      "probe.py": "06bcab96eba764a9932e3cae586acfe84280d64c840f09f2a67fcae10f1b3526",
+      "fx": "6e38816c4ee6f3cae8fdfcd496ece32a9ab700461c004d68113ab5c90f4bfadb",
+      "fixture/fx": "5f183ec5721876f12b4b64a3577c348e3b85989c630bece895a53ff330bd9eec",
+      "fixture/holder.sh": "fb56722b40aac57d5789ec67ddf23bc6de77126bcb57262d0b9cf7068a2e13d3",
+      "fixture/target.sh": "6b708968462d68e57884f9af274a05847dfca8aa5b4c175e06a48e37b7a1d990",
+      "routing/start": "936550605eaedbae3ac0a18409febd714c2e023e9b56c7827bf5d0f9aae8237c",
+      "public/index.php": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+      "config/orbit.php": "6f54edf0e77088778f875fc63ff354184d64099d13f069544923665032ecd222",
+      "app/Domain/Engine/Engine.php": "646825a956803b8859e378f2246d815b0a5aba820dfda27f4a608e3f235e5a5a",
+      "app/Infrastructure/Engine/RustEngineWorker.php": "2ff73b811657d22e2c25f6a0cf40d232b3b9608ff4e9c6cb847162a0d2c8f0f0",
+      "app/Jobs/Operations/ReconcileSwampOperations.php": "06b69082688526b5794e116c54c3116e77490dcb9e11ab7080810146dcd5e8a9",
+      "app/Jobs/Operations/StartAdmittedSwampRun.php": "6b04c72cef2c42f2bd91ac7225589caf198da91bc8166720e8a31ef66387e1b8",
+      "orbit-agent": "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca",
+      "nats-server": "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66",
+      "gateway.sqlite": "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d",
+      "composer.lock": "42095b0882766f171beca7d0c5f7eeb30496a5294bb260fbd80a3202aa937b95",
+      "bootstrap/app.php": "ad7c56a7e7367c0bde4158ec01f217c74394a43933b7717aa995e2ca437b3f60",
+      "routes/api/firewall.php": "cb8b37eba75332db8fb6a3db608fd8532f51cb5d8f1602acb465089572f12460",
+      "app/Http/Middleware/RouteRustFamily.php": "67f6d1749e5fb9d31c65226073186a0fd4c38d1b5fa55f4d75268be43a47594c",
+      "app/Http/Middleware/HandleOperationIdempotency.php": "506275bcc04480883a2a5710fe73045d136b0dd7bc6a43dd368c25a12bfb6dee",
+      "app/Infrastructure/Engine/EngineBus.php": "0a53abc27ac91a2dffe615451c95f6fa04fe50effbb83fb738a08a33e5978dd2",
+      "app/Infrastructure/Engine/GatewayBus.php": "8fac6c8804d4a24ff2dee34839aa11d4658047672efafa923c5c2f1312bab07c",
+      "app/Infrastructure/Engine/NatsCredentials.php": "9e9f10971beab70bcceda9c43717427f227e1b4aa22c8ef310f2564ca6e79c9f"
+    },
+    "local_scripts_sha256": {
+      "control": "4e9e1ebeaeeaf8ad6ef8a5dbe58d01012f7d306f31530cf408badd41694d05ff",
+      "fx": "6e38816c4ee6f3cae8fdfcd496ece32a9ab700461c004d68113ab5c90f4bfadb",
+      "manager": "aa8aee721045eafcd9ff99f3c961745e73a36abb7b4be1fcc12f2fe78de652b3",
+      "prepare.py": "ff8df1f8633d9dd63b10df342a3f79962cc83f4dd0ad355e4ced837c1a798eb8",
+      "probe.py": "06bcab96eba764a9932e3cae586acfe84280d64c840f09f2a67fcae10f1b3526",
+      "stage": "29d1b4e47e068583e80fcfe9be971fcc134d726035138f4429e83ec32c878d9f",
+      "swamp": "35c69b25be59b16269dcc15aae3609131d20030cc68e6bc556e29f9eb7e38d7b",
+      "workflow-fw-worker-routing.yaml": "b7543e428797e4dcb4d37ed053a49f2082c834266a77e414639ef3bbd0f3940c"
+    }
+  },
+  "raw_history": {
+    "command": "swamp workflow history get 8563d202-31e7-4178-a134-6ae6a5a0d232 --json",
+    "outer_export": "/tmp/fw-worker-native/history.json",
+    "sha256": "f62c8f66b76317a993f7aabbc0bf9de06234749fe1251b694301d16679842bec"
+  },
+  "expectations": {
+    "authenticate": "One connection owns both durable delivery subjects and the auth callout. An unregistered source is refused, service starts inactive/disabled and HTTP times out.",
+    "stop-and-admit": "A public 202 creates a Rust-owned queued firewall.allow with its worker offline. Its first unacknowledged durable start redelivers.",
+    "rollback-and-run-php": "Reload ordinary PHP with firewall admission switched back. While the Rust Operation stays queued, PHP admits, starts, enables and projects the separate service with a single order/receipt. A public retry preserves the id.",
+    "send-and-interrupt": "The real executor is stopped briefly within its own PID namespace. Rust resumes the queued operation and sends one UFW order. Kill the worker again, resume the executor and observe a single applied receipt awaiting redelivery while the public Operation remains running.",
+    "recover": "Restart the private worker. The existing public Operation succeeds, the port answers HTTP 200, the idempotent retry preserves its id across the handover, and both durable backlogs clear.",
+    "fresh-php-firewall": "With Rust halted after rollback, a new unmarked PHP firewall.remove succeeds using the executor once and deletes both UFW rules, operator record and network reachability. The non-firewall service start count stays one.",
+    "down": "The fixture has no remaining processes, cgroup or files, and the host firewall fingerprint matches its baseline."
+  },
+  "jobs": [
+    {
+      "job": "setup",
+      "steps": [
+        {
+          "step": "launch",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "8ab982cb-e134-4951-85b2-e894d3a61f96",
+            "version": 1
+          },
+          "exit_code": 0,
+          "observed": [
+            "ready wr-final-1php_entry=/home/orbit/fw-proof/worker-routing/php/apps/gateway/public/index.php firewall_owner=rust",
+            "555fde934423d0ee8e818b7931eeaacf164f0cd894f77666046bf4f2fa5ca97c  rust-gateway",
+            "b7543e428797e4dcb4d37ed053a49f2082c834266a77e414639ef3bbd0f3940c  repo/workflows/workflow-fw-worker-routing.yaml",
+            "ff8df1f8633d9dd63b10df342a3f79962cc83f4dd0ad355e4ced837c1a798eb8  prepare.py",
+            "aa8aee721045eafcd9ff99f3c961745e73a36abb7b4be1fcc12f2fe78de652b3  manager",
+            "4e9e1ebeaeeaf8ad6ef8a5dbe58d01012f7d306f31530cf408badd41694d05ff  control",
+            "06bcab96eba764a9932e3cae586acfe84280d64c840f09f2a67fcae10f1b3526  probe.py",
+            "6e38816c4ee6f3cae8fdfcd496ece32a9ab700461c004d68113ab5c90f4bfadb  fx",
+            "5f183ec5721876f12b4b64a3577c348e3b85989c630bece895a53ff330bd9eec  fixture/fx",
+            "fb56722b40aac57d5789ec67ddf23bc6de77126bcb57262d0b9cf7068a2e13d3  fixture/holder.sh",
+            "6b708968462d68e57884f9af274a05847dfca8aa5b4c175e06a48e37b7a1d990  fixture/target.sh",
+            "936550605eaedbae3ac0a18409febd714c2e023e9b56c7827bf5d0f9aae8237c  routing/start",
+            "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d  public/index.php",
+            "6f54edf0e77088778f875fc63ff354184d64099d13f069544923665032ecd222  config/orbit.php",
+            "646825a956803b8859e378f2246d815b0a5aba820dfda27f4a608e3f235e5a5a  app/Domain/Engine/Engine.php",
+            "2ff73b811657d22e2c25f6a0cf40d232b3b9608ff4e9c6cb847162a0d2c8f0f0  app/Infrastructure/Engine/RustEngineWorker.php",
+            "06b69082688526b5794e116c54c3116e77490dcb9e11ab7080810146dcd5e8a9  app/Jobs/Operations/ReconcileSwampOperations.php",
+            "6b04c72cef2c42f2bd91ac7225589caf198da91bc8166720e8a31ef66387e1b8  app/Jobs/Operations/StartAdmittedSwampRun.php",
+            "6f2d7870e20b8d1292c512b3b4ea4bf762ecf50b051c51884f744594027150ca  orbit-agent",
+            "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  nats-server",
+            "d028653c1cc116eba612989f533d9afc2df1aca9b6e085e26101a4ef09bf448d  gateway.sqlite"
+          ]
+        }
+      ]
+    },
+    {
+      "job": "rehearsal",
+      "steps": [
+        {
+          "step": "authenticate",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "447ff1ee-ba81-48d5-aa62-e4e7fea3d2f7",
+            "version": 1
+          },
+          "exit_code": 0,
+          "observed": [
+            "LoadState=loaded",
+            "ActiveState=inactive",
+            "UnitFileState=disabled",
+            {
+              "gateway_subscriptions": [
+                "orbit.gw.receipts",
+                "orbit.gw.engine",
+                "$SYS.REQ.USER.AUTH"
+              ],
+              "one_php_subscriber": true,
+              "unknown_peer": "-ERR 'Authorization Violation'",
+              "before_http": [
+                "000",
+                28
+              ],
+              "durables": {
+                "gateway-receipts": {
+                  "num_redelivered": 0,
+                  "num_ack_pending": 0,
+                  "ack_floor": {
+                    "consumer_seq": 0,
+                    "stream_seq": 0
+                  },
+                  "delivered": {
+                    "consumer_seq": 0,
+                    "stream_seq": 0
+                  }
+                },
+                "gateway-engine": {
+                  "num_redelivered": 0,
+                  "num_ack_pending": 0,
+                  "ack_floor": {
+                    "consumer_seq": 0,
+                    "stream_seq": 0
+                  },
+                  "delivered": {
+                    "consumer_seq": 0,
+                    "stream_seq": 0
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "step": "authenticated",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.authenticate.outputs.stdout.contains('\"one_php_subscriber\": true') && steps.authenticate.outputs.stdout.contains('ActiveState=inactive') && steps.authenticate.outputs.stdout.contains('UnitFileState=disabled') && steps.authenticate.outputs.stdout.contains('\"before_http\": [\"000\", 28]')",
+            "message": "Private auth callout, sole subscriber or initial target state differs.",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "stop-and-admit",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "ee3e23b6-ebb9-4398-a4a4-edea49191f48",
+            "version": 1
+          },
+          "exit_code": 0,
+          "observed": [
+            {
+              "rust": {
+                "http": 202,
+                "id": 2,
+                "kind": "firewall.allow"
+              },
+              "rust_owner": "rust",
+              "redelivery": {
+                "num_redelivered": 1,
+                "num_ack_pending": 1,
+                "ack_floor": {
+                  "consumer_seq": 0,
+                  "stream_seq": 0
+                },
+                "delivered": {
+                  "consumer_seq": 2,
+                  "stream_seq": 1,
+                  "last_active": "2026-12-01T17:30:42.853464568Z"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "step": "start-redelivered",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"stop-and-admit\"].outputs.stdout.contains('\"rust_owner\": \"rust\"') && steps[\"stop-and-admit\"].outputs.stdout.contains('\"num_ack_pending\": 1')",
+            "message": "Rust admission must persist ownership and JetStream must redeliver the unsettled start.",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "rollback-and-run-php",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "769c4df0-5b59-48cb-bf45-102883a7bea9",
+            "version": 1
+          },
+          "exit_code": 0,
+          "observed": [
+            "php_entry=/home/orbit/fw-proof/worker-routing/php/apps/gateway/public/index.php firewall_owner=php",
+            {
+              "admission": {
+                "http": 202,
+                "id": 3,
+                "kind": "process.start"
+              },
+              "process_owner": null,
+              "process": {
+                "id": 3,
+                "kind": "process.start",
+                "status": "succeeded",
+                "error_code": null,
+                "result": {
+                  "ready": true,
+                  "state": "active"
+                }
+              },
+              "firewall": {
+                "id": 2,
+                "kind": "firewall.allow",
+                "status": "queued",
+                "error_code": null,
+                "result": null
+              },
+              "process_order": [
+                {
+                  "operation": "3:converge",
+                  "action": "systemd.unit.ensure",
+                  "target": "2:process-1"
+                }
+              ],
+              "process_receipt": [
+                {
+                  "operation": "3:converge",
+                  "action": "systemd.unit.ensure",
+                  "target": "2:process-1",
+                  "status": "applied",
+                  "changes": 2
+                }
+              ],
+              "php_replay": {
+                "http": 202,
+                "id": 3,
+                "kind": "process.start"
+              }
+            },
+            "ActiveState=active",
+            "UnitFileState=enabled",
+            "service_starts=1"
+          ]
+        },
+        {
+          "step": "php-independent",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"rollback-and-run-php\"].outputs.stdout.contains('firewall_owner=php') && steps[\"rollback-and-run-php\"].outputs.stdout.contains('\"status\": \"queued\"') && steps[\"rollback-and-run-php\"].outputs.stdout.contains('ActiveState=active') && steps[\"rollback-and-run-php\"].outputs.stdout.contains('UnitFileState=enabled') && steps[\"rollback-and-run-php\"].outputs.stdout.contains('service_starts=1')",
+            "message": "PHP must execute its signed systemd order while Rust's queued admission waits.",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "send-and-interrupt",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "edfbe58e-7eb0-4eb9-b679-cb41058e80da",
+            "version": 1
+          },
+          "exit_code": 0,
+          "observed": [
+            {
+              "firewall_orders": [
+                {
+                  "operation": "2:ensure-0",
+                  "action": "ufw.ensure_rule",
+                  "target": "2"
+                }
+              ],
+              "receipts": 0
+            },
+            {
+              "firewall": {
+                "id": 2,
+                "kind": "firewall.allow",
+                "status": "running",
+                "error_code": null,
+                "result": null
+              },
+              "receipts": [
+                {
+                  "operation": "2:ensure-0",
+                  "action": "ufw.ensure_rule",
+                  "target": "2",
+                  "status": "applied",
+                  "changes": 2
+                }
+              ],
+              "redelivery": {
+                "num_redelivered": 1,
+                "num_ack_pending": 1,
+                "ack_floor": {
+                  "consumer_seq": 1,
+                  "stream_seq": 1,
+                  "last_active": "2026-12-01T17:30:45.132505Z"
+                },
+                "delivered": {
+                  "consumer_seq": 3,
+                  "stream_seq": 2,
+                  "last_active": "2026-12-01T17:30:47.325567215Z"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "step": "receipt-redelivered",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"send-and-interrupt\"].outputs.stdout.contains('\"receipts\": 0') && steps[\"send-and-interrupt\"].outputs.stdout.contains('\"status\": \"running\"') && steps[\"send-and-interrupt\"].outputs.stdout.contains('\"num_ack_pending\": 1')",
+            "message": "Executor effect must generate one applied receipt and the unsettled receipt must redeliver.",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "recover",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "eac20d1a-fc3e-4382-b219-6943b188e4e5",
+            "version": 1
+          },
+          "exit_code": 0,
+          "observed": [
+            {
+              "operation": {
+                "id": 2,
+                "kind": "firewall.allow",
+                "status": "succeeded",
+                "error_code": null,
+                "result": {
+                  "backend": "active"
+                }
+              },
+              "replay": {
+                "http": 202,
+                "id": 2,
+                "kind": "firewall.allow"
+              },
+              "firewall_order": [
+                {
+                  "operation": "2:ensure-0",
+                  "action": "ufw.ensure_rule",
+                  "target": "2"
+                }
+              ],
+              "firewall_receipt": [
+                {
+                  "operation": "2:ensure-0",
+                  "action": "ufw.ensure_rule",
+                  "target": "2",
+                  "status": "applied",
+                  "changes": 2
+                }
+              ],
+              "after_http": [
+                "200",
+                0
+              ],
+              "operations": 2,
+              "final_durables": {
+                "gateway-receipts": {
+                  "num_redelivered": 0,
+                  "num_ack_pending": 0,
+                  "ack_floor": {
+                    "consumer_seq": 4,
+                    "stream_seq": 2,
+                    "last_active": "2026-12-01T17:30:48.351620422Z"
+                  },
+                  "delivered": {
+                    "consumer_seq": 4,
+                    "stream_seq": 2,
+                    "last_active": "2026-12-01T17:30:48.326289386Z"
+                  }
+                },
+                "gateway-engine": {
+                  "num_redelivered": 0,
+                  "num_ack_pending": 0,
+                  "ack_floor": {
+                    "consumer_seq": 6,
+                    "stream_seq": 2,
+                    "last_active": "2026-12-01T17:30:45.872387737Z"
+                  },
+                  "delivered": {
+                    "consumer_seq": 6,
+                    "stream_seq": 2,
+                    "last_active": "2026-12-01T17:30:45.858097247Z"
+                  }
+                }
+              }
+            },
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit",
+            "[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             ",
+            "[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit"
+          ]
+        },
+        {
+          "step": "recovered",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.recover.outputs.stdout.contains('\"after_http\": [\"200\", 0]') && steps.recover.outputs.stdout.contains('\"operations\": 2') && steps.recover.outputs.stdout.contains('8443/tcp')",
+            "message": "Recovery must settle the IDs, clear both ACK backlogs, and allow traffic with one executor mutation.",
+            "severity": "high"
+          }
+        },
+        {
+          "step": "fresh-php-firewall",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "6ad451e9-adbf-4a7f-bedb-e6e43f337ab0",
+            "version": 1
+          },
+          "exit_code": 0,
+          "observed": [
+            {
+              "operation": {
+                "id": 4,
+                "kind": "firewall.remove",
+                "status": "succeeded",
+                "error_code": null,
+                "result": {
+                  "backend": "absent"
+                }
+              },
+              "owner": null,
+              "orders": [
+                {
+                  "operation": "4:ensure-0",
+                  "action": "ufw.ensure_rule",
+                  "target": "2"
+                }
+              ],
+              "receipts": [
+                {
+                  "operation": "4:ensure-0",
+                  "action": "ufw.ensure_rule",
+                  "target": "2",
+                  "status": "applied",
+                  "changes": 2
+                }
+              ],
+              "after_remove_http": [
+                "000",
+                28
+              ],
+              "operations": 3,
+              "rust_ingress": [
+                [
+                  "POST",
+                  "/api/v1/nodes/2/firewall-rules/allow",
+                  "10.231.0.1",
+                  202
+                ]
+              ]
+            },
+            "Status: active",
+            "",
+            "     To                         Action      From",
+            "     --                         ------      ----",
+            "[ 1] 22/tcp                     ALLOW IN    Anywhere                  ",
+            "[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             "
+          ]
+        },
+        {
+          "step": "rollback-proved",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps[\"fresh-php-firewall\"].outputs.stdout.contains('\"owner\": null') && steps[\"fresh-php-firewall\"].outputs.stdout.contains('\"after_remove_http\": [\"000\", 28]') && steps[\"fresh-php-firewall\"].outputs.stdout.contains('\"operations\": 3')",
+            "message": "A fresh ordinary firewall request must finish on PHP with the Rust worker offline and remove both rules.",
+            "severity": "high"
+          }
+        }
+      ]
+    },
+    {
+      "job": "cleanup",
+      "steps": [
+        {
+          "step": "down",
+          "status": "succeeded",
+          "artifact": {
+            "dataId": "55f24fb5-bf7a-484d-9aad-c5f2caabb658",
+            "version": 1
+          },
+          "exit_code": 0,
+          "observed": [
+            "down wr-final-1 left=0"
+          ]
+        },
+        {
+          "step": "cleaned",
+          "status": "succeeded",
+          "assertion": {
+            "passed": true,
+            "expr": "steps.down.outputs.stdout.trim() == \"down \" + inputs.fixture + \" left=0\"",
+            "message": "Fixture processes, scope or private files remain.",
+            "severity": "high"
+          }
+        }
+      ]
+    }
+  ],
+  "outside_namespace_firewall_before_and_after": [
+    "iptables=4eb7333cff6ea3095920bc2d188d7a4e14850a5518e20e011641f51bb6b4e7ed",
+    "ip6tables=d9d1791300ba2edf4665f6c7353425c164f7ce456529621f45e86cda66c2fd6d",
+    "bace999b7c519b61513f906ebf50fc037695079ac7fb77ccdc181041ed85e9ff  ufw-files"
+  ],
+  "limits": [
+    "Private TLS, isolated network namespaces, one executor and the SQLite database queue. No production network, installed systemd packaging, multi-node failover, Horizon/Redis capacity or load measurement.",
+    "bus:tap is an authenticated observation client using core subjects and an ephemeral ENGINE reader. It is not subscribed to either PHP durable delivery subject. Receipts are authenticated to the Node by the NATS account / subject; stock executor orders carry the signature."
+  ]
+}

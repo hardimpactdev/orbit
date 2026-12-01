@@ -1,0 +1,20 @@
+#!/bin/bash
+# Stage a new copy. The earlier firewall proof repository and bundles are read-only inputs.
+set -euo pipefail
+B=/home/orbit/fw-proof/worker-routing
+OLD=/home/orbit/fw-proof/bundles/int-78bce7ff1212
+S=spikes/laravel-rust-queue/swamp
+run() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
+run mkdir -p "$B"
+run bash -ec 'export SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1
+cd "$1"
+test -d repo/workflows || swamp repo init "$1/repo" --no-vault --tool none --json
+test -d php || cp -a --reflink=auto ../routing-normal/php .
+test -d fixture || cp -a "$2/fixture" .' _ "$B" "$OLD"
+tar -C "$S/worker-routing" -cf - . | run tar -C "$B" -xf -
+run cp "$B/workflow-fw-worker-routing.yaml" "$B/repo/workflows/workflow-fw-worker-routing.yaml"
+tar -C apps/gateway -cf - bootstrap/app.php config/orbit.php routes/api/firewall.php app/Http/Middleware/{RouteRustFamily,HandleOperationIdempotency}.php app/Domain/Engine/Engine.php app/Jobs/Operations/{ReconcileSwampOperations,StartAdmittedSwampRun}.php app/Infrastructure/Engine/RustEngineWorker.php | run tar -C "$B/php/apps/gateway" -xf -
+tar -C "$S" -cf - routing/start fixture/{fx,holder.sh,target.sh} | run tar -C "$B" -xf -
+run python3 "$B/prepare.py" "$B"
+incus file push "${1:-/tmp/fw-worker-cargo/release/orbit-gateway-laravel-rust-queue}" "nested-gateway$B/rust-gateway.next" --mode 0755
+incus exec nested-gateway -- mv -f "$B/rust-gateway.next" "$B/rust-gateway"
