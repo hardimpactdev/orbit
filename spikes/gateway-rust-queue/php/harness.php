@@ -52,14 +52,39 @@ function spikeRaise(int $id, ?string $queue): void
 
         return;
     }
-    // Same payload as raise() (copied from OperationOverdueAlerts), dispatched to the Rust-owned queue name.
+    SendOperationOverdueAlert::dispatch(spikePayload($id))->onQueue($queue)->afterCommit();
+}
+
+/** The payload raise() builds (copied from OperationOverdueAlerts). */
+function spikePayload(int $id): array
+{
     $operation = spikeOperation($id);
-    $payload = ['event' => 'operation.overdue', 'operation_id' => $operation->id, 'kind' => $operation->kind,
+
+    return ['event' => 'operation.overdue', 'operation_id' => $operation->id, 'kind' => $operation->kind,
         'target_type' => $operation->target_type, 'target_id' => $operation->target_id, 'node_id' => $operation->node_id,
         'overdue_since' => now()->subMinute()->toISOString(), 'run_budget_seconds' => 900,
         'occurred_at' => now()->toISOString(), 'request_id' => (string) Illuminate\Support\Str::uuid(),
         'text' => sprintf('Operation %d (%s) exceeded its run budget.', $operation->id, $operation->kind)];
-    SendOperationOverdueAlert::dispatch($payload)->onQueue($queue)->afterCommit();
+}
+
+/**
+ * The laravel-rust handoff: after commit, run the Rust producer (SPIKE_NATIVE_BIN alert:dispatch) with the alert JSON
+ * on stdin. PHP knows no Redis key or payload format of the framework. Each call is logged to SPIKE_PRODUCER_LOG.
+ */
+function spikeNativeRaise(int $id): void
+{
+    $payload = spikePayload($id);
+    DB::afterCommit(static function () use ($payload): void {
+        $started = hrtime(true);
+        $result = Illuminate\Support\Facades\Process::input(json_encode($payload, JSON_THROW_ON_ERROR))
+            ->timeout(30)->run([getenv('SPIKE_NATIVE_BIN'), 'alert:dispatch']);
+        $ms = (hrtime(true) - $started) / 1e6;
+        file_put_contents((string) getenv('SPIKE_PRODUCER_LOG'), json_encode(['request_id' => $payload['request_id'],
+            'exit' => $result->exitCode(), 'ms' => round($ms, 2)])."\n", FILE_APPEND);
+        if (! $result->successful()) {
+            throw new RuntimeException('alert:dispatch failed: '.trim($result->errorOutput()));
+        }
+    });
 }
 
 switch ($command) {
@@ -89,6 +114,22 @@ switch ($command) {
     case 'rollback':
         DB::beginTransaction();
         spikeRaise(999_999, $argv[2] ?? null);
+        DB::rollBack();
+        echo "rolled back\n";
+        break;
+
+    case 'native-dispatch':
+        $n = (int) ($argv[2] ?? 1);
+        $start = hrtime(true);
+        for ($i = 1; $i <= $n; $i++) {
+            DB::transaction(fn () => spikeNativeRaise($i));
+        }
+        printf("native-dispatched %d in %.1f ms\n", $n, (hrtime(true) - $start) / 1e6);
+        break;
+
+    case 'native-rollback':
+        DB::beginTransaction();
+        spikeNativeRaise(999_999);
         DB::rollBack();
         echo "rolled back\n";
         break;
