@@ -128,6 +128,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | --- | --- | --- | --- |
 | `account.ensure` | One local user account and its primary group, or one standalone group: present with a home and shell, a uid and gid or a system-assigned id, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
+| `archive.pack` | One archive file packed from one directory | Built | The archive a transfer writes on the source Node |
 | `archive.unpack` | One directory unpacked from one local archive whose bytes hash to the order's digest | Built | The unpack of a release archive before its activation link, and of a transferred directory |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
@@ -391,6 +392,7 @@ Each targets the Node; `file.ensure`, `file.read`, `account.read`, `file.line.en
 | Primitive | Input | Work |
 | --- | --- | --- |
 | `file.ensure` | `state` `file`, `directory`, `link` or `absent`, with path, owner and mode; a file takes exactly one of `content` (a blob) and `source_path` (an absolute path on the Node), and may carry `from_sha256`; with `source_path` it may carry `source_sha256` | Writes a changed file beside its final name and moves it in place, repairs owner and mode, and reads it back |
+| `archive.pack` | `source`, `archive`, `format` of `tar` or `tar.gz`, and `mode` | Packs the directory into the archive file and answers its digest, entry count and changes. See [An archive](#an-archive). |
 | `archive.unpack` | `archive`, `sha256`, `destination`, and `format` of `tar` or `tar.gz` | Checks the digest, then unpacks into the destination, or answers 0 when that tree is already there. See [An archive](#an-archive). |
 | `file.line.ensure` | Path, `state` `present` or `absent`, exactly one of `line` (with an optional `key`), `key` alone when absent, and `block`; optional `from_sha256` and `at` (feature `file.line.ensure_at`) | See [One line of a file](#one-line-of-a-file). |
 | `dotenv.ensure` | Path, the user who must own the file, and key/value pairs | Replaces each key's last line or appends it. The file keeps its owner and mode. A missing file, or a link to another user's file, fails. |
@@ -625,6 +627,24 @@ A tree that differs is built in the opened parent from the snapshot. The stage i
 The previous tree is kept until the destination reads back and the parent directory is synced. A failure before that commit restores the previous tree. If the exchange that puts it back fails, that recovery copy stays beside the destination and the result is `archive.restore_failed`. Removing the previous tree after the commit is `archive.cleanup_failed`, and the new tree stays.
 
 So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is one destination directory. The name holds no Orbit path. The order sends the paths, the digest and the format. It reads the tree, changes it only where it differs, and reads it back. The format is a named field, and the primitive runs no command.
+
+`archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must not sit inside the source. This primitive does not copy the file to another machine, and it does not check a remote identity. The directory is the one the order names: a checkout's git exclusions stay in the Operation.
+
+The pack opens the source directory and the archive parent and holds those handles. It proves those opened directories are disjoint before it creates the scratch file. A bind mount of a descendant is followed back to its source, the same proof `archive.unpack` uses. A directory that changes while the handles are acquired is not packed as the opened tree. Listing, the scratch file and publication use the handles. A later change to an ancestor leaves the published file in the directory that was checked.
+
+It walks the directory without following a link. Names at each level are sorted, and a directory is written before its children. A later name of the same file is a hard link to the first. Owners and times are cleared. Permission bits are the file's own, masked to `0777`. A socket, a fifo or a device is refused. The archive is written beside its final name and moved into place only when its bytes differ.
+
+| Answer | When |
+| --- | --- |
+| `{"sha256", "entries", "changes": 0}` | The archive file already holds those bytes. Its mode is set to `mode` |
+| `{"sha256", "entries", "changes": 1}` | The new archive replaced the file |
+| `host.input_invalid` | The input is outside the admitted shape, the archive sits inside the source, or disjointness cannot be established |
+| `archive.entry_refused` | An entry is not a file, directory or link, or the tree is past 1,000,000 entries or 8 GiB of file bytes |
+| `archive.pack_failed` | A read, a write or the read-back fails, or a directory changes while the handles are acquired. A link at the archive path is left as it is |
+
+`entries` counts the files, directories and links in the archive. `sha256` is the digest of the archive file. `archive.unpack` refuses that file when the digest does not match.
+
+So `archive.pack` meets the [five conditions](#what-a-primitive-may-be). It is one archive file. The name holds no Orbit path. The order sends the paths, the mode and the format. It reads the directory, writes the archive only when the bytes differ, and reads it back. The format is a named field, and the primitive runs no command.
 
 #### Inside an instance
 

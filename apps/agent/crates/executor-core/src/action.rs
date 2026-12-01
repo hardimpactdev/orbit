@@ -167,6 +167,8 @@ actions! {
     AccountEnsure = "account.ensure", Host, Node, fenced;
     /// Read the uid, primary group and home of one account through the host's NSS (ADR 0271 N3). Read-only. Its target is the Node.
     AccountRead = "account.read", Host, Node, read_only;
+    /// Pack one directory into one archive file (ADR 0271 N3). Its target is the Node.
+    ArchivePack = "archive.pack", Host, Node, fenced;
     /// Unpack one local archive into one directory after its digest matches (ADR 0271 N3). Its target is the Node.
     ArchiveUnpack = "archive.unpack", Host, Node, fenced;
     /// Converge one certificate in the host's trust store (ADR 0271 N3). Its target is the Node.

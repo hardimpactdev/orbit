@@ -1,6 +1,13 @@
-//! `archive.unpack`: one directory made from one local archive. The archive is copied to a private
-//! snapshot and hashed as it is copied. The manifest and the extraction read only that snapshot.
-//! The previous tree stays until the new tree has been read back and the held parent is synced.
+//! `archive.pack` writes one archive file from one directory. It opens the source directory and the
+//! archive parent, proves those handles are disjoint, and holds them for the listing, the scratch
+//! file and publication. A directory that changes while the handles are acquired is not packed as
+//! the opened tree. `archive.unpack` makes one directory from one local archive. The archive is
+//! copied to a private snapshot and hashed as it is copied. The manifest and the extraction read
+//! only that snapshot. The previous tree stays until the new tree has been read back and the held
+//! parent is synced.
+//!
+//! `file.ensure` places archive bytes and, later, a link. Neither primitive downloads, copies to
+//! another machine, or switches a current link.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -15,9 +22,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, StatxFlags};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, StatxFlags};
 use rustix::io::Errno;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 #[cfg(test)]
@@ -616,6 +623,691 @@ fn bind_source(mount: &Mount, mounts: &[Mount]) -> Result<Option<PathBuf>, Failu
         .strip_prefix(&base.root)
         .map_err(|_| undetermined())?;
     Ok(Some(base.point.join(rest)))
+}
+
+/// True when `dir` is `needle`, or `needle` is an ancestor of `dir`. A bind of a descendant is
+/// followed back to its source, so the opened directory is not hidden by the path that reached it.
+fn holds_opened(dir: &OwnedFd, needle: (u64, u64), mounts: &[Mount]) -> Result<bool, Failure> {
+    let mut pending = vec![dir.try_clone().map_err(|_| undetermined())?];
+    let mut seen = BTreeSet::new();
+    let mut binds = 0usize;
+    while let Some(current) = pending.pop() {
+        let id = proof_inode(&current)?;
+        if !seen.insert(id) {
+            continue;
+        }
+        if id == needle {
+            return Ok(true);
+        }
+        let parent = parent_handle(&current)?;
+        let parent_id = proof_inode(&parent)?;
+        if parent_id == id {
+            continue;
+        }
+        let current_mount = mount_id(&current)?;
+        if mount_id(&parent)? != current_mount {
+            let mount = mount_by_id(current_mount, mounts)?;
+            if let Some(source) = bind_source(mount, mounts)? {
+                binds += 1;
+                if binds > MAX_BIND {
+                    return Err(undetermined());
+                }
+                let source_dir = open_proof(&source)?;
+                if proof_inode(&source_dir)? != id {
+                    return Err(undetermined());
+                }
+                pending.push(parent_handle(&source_dir)?);
+            }
+        }
+        pending.push(parent);
+    }
+    Ok(false)
+}
+
+fn proof_inode(fd: &OwnedFd) -> Result<(u64, u64), Failure> {
+    let stat = rustix::fs::fstat(fd).map_err(|_| undetermined())?;
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+fn parent_handle(dir: &OwnedFd) -> Result<OwnedFd, Failure> {
+    rustix::fs::openat(
+        dir,
+        "..",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| undetermined())
+}
+
+fn open_proof(path: &Path) -> Result<OwnedFd, Failure> {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| undetermined())
+}
+
+
+fn mount_by_id(id: u64, mounts: &[Mount]) -> Result<&Mount, Failure> {
+    mounts
+        .iter()
+        .find(|mount| mount.id == id)
+        .ok_or_else(undetermined)
+}
+
+/// One archive file packed from `source`. `sha256` is the digest of that file, `entries` how many
+/// files, directories and links it carries, and `changes` is 0 when the file already held those bytes.
+///
+/// The source directory and the archive parent are opened and held. Disjointness is proved on
+/// those handles before the scratch file is created. Listing and publication use the handles, so
+/// a changed ancestor does not redirect the pack. A directory that changes while the handles are
+/// acquired is not packed as the opened tree.
+///
+/// # Errors
+///
+/// `host.input_invalid` when the input is outside the admitted shape, the locations overlap, or
+/// disjointness cannot be established. `archive.entry_refused` when an entry is not a file,
+/// directory or link, or the tree is past the size cap. `archive.pack_failed` when a read, a write
+/// or the read-back fails, or a directory changes while the handles are acquired.
+pub fn archive_pack(system: &impl System, input: &serde_json::Value) -> Result<Packed, Failure> {
+    let input: PackInput = parse(input)?;
+    let mode = mode_bits(&input.mode)?;
+    if !absolute(&input.source) || !absolute(&input.archive) {
+        return Err(invalid("archive"));
+    }
+    let checked = open_checked(&system.path(&input.source), &system.path(&input.archive))?;
+    #[cfg(test)]
+    note_checked()?;
+    let listed = list_tree(&checked.source)?;
+    let entries =
+        u32::try_from(listed.len()).map_err(|_| refused("the archive has too many entries"))?;
+    let mut scratch = PackScratch::create(&checked.archive, &checked.archive_name)?;
+    fill(&mut scratch.file, input.format, &checked.source, &listed)?;
+    scratch
+        .file
+        .sync_all()
+        .map_err(|error| pack_failed(error.to_string()))?;
+    let digest = hash_file(&mut scratch.file).map_err(|error| pack_failed(error.to_string()))?;
+    let changes = place_archive(&checked, &scratch, &digest, mode)?;
+    scratch.disarm();
+    rustix::fs::fsync(&checked.archive).map_err(|error| pack_failed(error.to_string()))?;
+    let mut written = open_published(&checked.archive, &checked.archive_name)?;
+    let read_back = hash_file(&mut written).map_err(|error| pack_failed(error.to_string()))?;
+    if read_back != digest {
+        return Err(pack_failed("the archive read-back differs"));
+    }
+    Ok(Packed {
+        sha256: digest,
+        entries,
+        changes,
+    })
+}
+
+/// What `archive.pack` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Packed {
+    /// The SHA-256 of the archive file.
+    pub sha256: String,
+    /// How many files, directories and links the archive carries.
+    pub entries: u32,
+    /// 0 when the file already held these bytes, else 1.
+    pub changes: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackInput {
+    source: String,
+    archive: String,
+    format: Format,
+    mode: String,
+}
+
+/// One path in the source tree, relative to the source directory.
+struct Listed {
+    rel: PathBuf,
+    kind: ListedKind,
+    mode: u32,
+    dev: u64,
+    ino: u64,
+    len: u64,
+}
+
+enum ListedKind {
+    File,
+    Dir,
+    Symlink(PathBuf),
+}
+
+/// The source directory and the archive parent. The overlap proof has accepted these handles.
+struct Checked {
+    source: OwnedFd,
+    archive: OwnedFd,
+    archive_name: OsString,
+}
+
+struct PackScratch {
+    dir: OwnedFd,
+    name: OsString,
+    file: File,
+    armed: bool,
+}
+
+impl PackScratch {
+    fn create(dir: &OwnedFd, archive_name: &OsStr) -> Result<Self, Failure> {
+        let (name, file) = scratch_file(dir, archive_name)?;
+        let dir = dir
+            .try_clone()
+            .map_err(|error| pack_failed(error.to_string()))?;
+        Ok(Self {
+            dir,
+            name,
+            file,
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PackScratch {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = rustix::fs::unlinkat(&self.dir, &self.name, AtFlags::empty());
+        }
+    }
+}
+
+/// The path with its parent resolved. The final component is not followed.
+fn anchor(path: &Path) -> Result<PathBuf, Failure> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| failed("the path has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| failed("the path has no name"))?;
+    let resolved = match fs::canonicalize(parent) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(failed("a parent directory is missing"))
+        }
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    Ok(resolved.join(name))
+}
+
+/// Opens the source directory and the archive parent. The source is opened first. A directory
+/// replaced before the archive parent is opened is refused, and the overlap proof then runs on
+/// the handles listing and publication hold, before the scratch file is created.
+fn open_checked(source: &Path, archive: &Path) -> Result<Checked, Failure> {
+    require_dir(source, "the source")?;
+    let parent = archive
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| pack_failed("the archive has no parent"))?;
+    require_dir(parent, "the parent of the archive")?;
+    let source_at = anchor(source)?;
+    let archive_at = anchor(archive)?;
+    let parent_at = archive_at
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| pack_failed("the archive has no parent"))?;
+    let name = archive_at
+        .file_name()
+        .ok_or_else(|| pack_failed("the archive has no name"))?
+        .to_os_string();
+    let source_id = inode_of(&source_at)?;
+    let parent_id = inode_of(parent_at)?;
+    let source_dir = open_directory(&source_at)?;
+    #[cfg(test)]
+    note_acquiring()?;
+    let archive_dir = open_directory(parent_at)?;
+    if held_inode(&source_dir)? != source_id || held_inode(&archive_dir)? != parent_id {
+        return Err(pack_failed("a directory changed while it was opened"));
+    }
+    refuse_opened(&source_dir, &archive_dir, &name)?;
+    Ok(Checked {
+        source: source_dir,
+        archive: archive_dir,
+        archive_name: name,
+    })
+}
+
+/// The opened source and archive parent share a tree, or the archive name is the source itself.
+/// A hidden mount stays the unpack error, because that path cannot be proved disjoint either.
+fn refuse_opened(source: &OwnedFd, parent: &OwnedFd, name: &OsStr) -> Result<(), Failure> {
+    let mounts = load_mounts()?;
+    let source_id = proof_inode(source)?;
+    if holds_opened(parent, source_id, &mounts)? || names_source(parent, name, source_id)? {
+        return Err(invalid("the archive sits inside the source"));
+    }
+    Ok(())
+}
+
+fn names_source(parent: &OwnedFd, name: &OsStr, source: (u64, u64)) -> Result<bool, Failure> {
+    match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok((stat.st_dev, stat.st_ino) == source),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(pack_failed(error.to_string())),
+    }
+}
+
+fn inode_of(path: &Path) -> Result<(u64, u64), Failure> {
+    let meta = fs::symlink_metadata(path).map_err(|error| pack_failed(error.to_string()))?;
+    if !meta.is_dir() {
+        return Err(pack_failed(format!(
+            "{} is not a directory",
+            path.display()
+        )));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn held_inode(fd: &OwnedFd) -> Result<(u64, u64), Failure> {
+    let stat = rustix::fs::fstat(fd).map_err(|error| pack_failed(error.to_string()))?;
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+fn open_directory(path: &Path) -> Result<OwnedFd, Failure> {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| pack_failed(error.to_string()))
+}
+
+fn scratch_file(dir: &OwnedFd, archive_name: &OsStr) -> Result<(OsString, File), Failure> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let stem = archive_name.to_string_lossy();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    for _ in 0..64 {
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            ".{stem}.archive-{}-{nanos:08x}{count:04x}",
+            std::process::id()
+        );
+        match rustix::fs::openat(
+            dir,
+            name.as_str(),
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => return Ok((OsString::from(name), File::from(fd))),
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(pack_failed(error.to_string())),
+        }
+    }
+    Err(pack_failed("no free scratch name"))
+}
+
+fn mode_bits(value: &str) -> Result<u32, Failure> {
+    if value.len() == 4
+        && value.starts_with('0')
+        && value.bytes().all(|byte| matches!(byte, b'0'..=b'7'))
+    {
+        u32::from_str_radix(value, 8).map_err(|_| invalid("mode"))
+    } else {
+        Err(invalid("mode"))
+    }
+}
+
+fn require_dir(path: &Path, name: &str) -> Result<(), Failure> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(pack_failed(format!("{name} is a link"))),
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(pack_failed(format!("{name} is not a directory"))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(pack_failed(format!("{name} is missing")))
+        }
+        Err(error) => Err(pack_failed(error.to_string())),
+    }
+}
+
+fn list_tree(root: &OwnedFd) -> Result<Vec<Listed>, Failure> {
+    let mut listed = Vec::new();
+    let mut bytes = 0u64;
+    list_dir(root, Path::new(""), &mut listed, &mut bytes)?;
+    Ok(listed)
+}
+
+fn list_dir(
+    dir: &OwnedFd,
+    rel: &Path,
+    listed: &mut Vec<Listed>,
+    bytes: &mut u64,
+) -> Result<(), Failure> {
+    for name in entry_names(dir, rel)? {
+        let child = child_of(rel, &name)?;
+        if listed.len() >= MAX_ENTRIES {
+            return Err(refused("the archive has too many entries"));
+        }
+        let stat = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| pack_failed(format!("{}: {error}", child.display())))?;
+        let kind = classify_listed(dir, &name, &child, &stat)?;
+        if matches!(kind, ListedKind::File) {
+            account(bytes, file_len(stat.st_size)?)?;
+        }
+        let descend = matches!(kind, ListedKind::Dir);
+        listed.push(Listed {
+            rel: child.clone(),
+            kind,
+            mode: stat.st_mode & MODE_BITS,
+            dev: stat.st_dev,
+            ino: stat.st_ino,
+            len: file_len(stat.st_size)?,
+        });
+        if descend {
+            let child_dir = rustix::fs::openat(
+                dir,
+                &name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| pack_failed(format!("{}: {error}", child.display())))?;
+            list_dir(&child_dir, &child, listed, bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn entry_names(dir: &OwnedFd, rel: &Path) -> Result<Vec<OsString>, Failure> {
+    let mut names = Vec::new();
+    let mut entries =
+        Dir::read_from(dir).map_err(|error| pack_failed(format!("{}: {error}", rel.display())))?;
+    while let Some(entry) = entries.read() {
+        let entry = entry.map_err(|error| pack_failed(error.to_string()))?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes != b"." && bytes != b".." {
+            names.push(OsStr::from_bytes(bytes).to_os_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn child_of(rel: &Path, name: &OsStr) -> Result<PathBuf, Failure> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 255 || bytes.contains(&b'\n') || bytes.contains(&0) {
+        return Err(refused("a path component is not a plain name"));
+    }
+    let child = if rel.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        rel.join(name)
+    };
+    if child.as_os_str().len() > 4096 {
+        return Err(refused("an entry path is too long"));
+    }
+    Ok(child)
+}
+
+fn classify_listed(
+    dir: &OwnedFd,
+    name: &OsStr,
+    child: &Path,
+    stat: &rustix::fs::Stat,
+) -> Result<ListedKind, Failure> {
+    let kind = FileType::from_raw_mode(stat.st_mode);
+    if kind.is_symlink() {
+        let target = rustix::fs::readlinkat(dir, name, Vec::new())
+            .map_err(|error| pack_failed(format!("{}: {error}", child.display())))?;
+        return Ok(ListedKind::Symlink(PathBuf::from(OsStr::from_bytes(
+            target.to_bytes(),
+        ))));
+    }
+    if kind.is_dir() {
+        return Ok(ListedKind::Dir);
+    }
+    if kind.is_file() {
+        return Ok(ListedKind::File);
+    }
+    Err(refused(format!(
+        "{} is not a file, directory or link",
+        child.display()
+    )))
+}
+
+fn file_len(size: i64) -> Result<u64, Failure> {
+    u64::try_from(size).map_err(|_| pack_failed("a file length is negative"))
+}
+
+fn fill(file: &mut File, format: Format, root: &OwnedFd, listed: &[Listed]) -> Result<(), Failure> {
+    match format {
+        Format::Tar => {
+            write_tar(file, root, listed)?;
+            Ok(())
+        }
+        Format::TarGz => {
+            let encoder = flate2::GzBuilder::new()
+                .mtime(0)
+                .write(file, flate2::Compression::default());
+            let encoder = write_tar(encoder, root, listed)?;
+            encoder
+                .finish()
+                .map_err(|error| pack_failed(error.to_string()))?;
+            Ok(())
+        }
+    }
+}
+
+fn write_tar<W: Write>(writer: W, root: &OwnedFd, listed: &[Listed]) -> Result<W, Failure> {
+    let mut builder = tar::Builder::new(writer);
+    let mut first: BTreeMap<(u64, u64), PathBuf> = BTreeMap::new();
+    for item in listed {
+        match &item.kind {
+            ListedKind::File => {
+                if let Some(target) = first.get(&(item.dev, item.ino)).cloned() {
+                    append_link(
+                        &mut builder,
+                        &item.rel,
+                        &target,
+                        item.mode,
+                        tar::EntryType::Link,
+                    )?;
+                } else {
+                    first.insert((item.dev, item.ino), item.rel.clone());
+                    append_file(&mut builder, root, item)?;
+                }
+            }
+            ListedKind::Dir => append_empty(
+                &mut builder,
+                &item.rel,
+                item.mode,
+                tar::EntryType::Directory,
+            )?,
+            ListedKind::Symlink(target) => append_link(
+                &mut builder,
+                &item.rel,
+                target,
+                item.mode,
+                tar::EntryType::Symlink,
+            )?,
+        }
+    }
+    builder
+        .into_inner()
+        .map_err(|error| pack_failed(error.to_string()))
+}
+
+fn append_file<W: Write>(
+    builder: &mut tar::Builder<W>,
+    root: &OwnedFd,
+    item: &Listed,
+) -> Result<(), Failure> {
+    let mut header = plain_header(item.mode, item.len, tar::EntryType::Regular);
+    let mut file = open_listed(root, &item.rel)?;
+    let meta = file
+        .metadata()
+        .map_err(|error| pack_failed(error.to_string()))?;
+    if meta.dev() != item.dev || meta.ino() != item.ino || meta.len() != item.len {
+        return Err(pack_failed(format!(
+            "{} changed while it was packed",
+            item.rel.display()
+        )));
+    }
+    let mut limited = (&mut file).take(item.len);
+    builder
+        .append_data(&mut header, &item.rel, &mut limited)
+        .map_err(|error| pack_failed(format!("{}: {error}", item.rel.display())))?;
+    if limited.limit() != 0 {
+        return Err(pack_failed(format!(
+            "{} changed while it was packed",
+            item.rel.display()
+        )));
+    }
+    Ok(())
+}
+
+fn append_empty<W: Write>(
+    builder: &mut tar::Builder<W>,
+    rel: &Path,
+    mode: u32,
+    kind: tar::EntryType,
+) -> Result<(), Failure> {
+    let mut header = plain_header(mode, 0, kind);
+    builder
+        .append_data(&mut header, rel, io::empty())
+        .map_err(|error| pack_failed(format!("{}: {error}", rel.display())))
+}
+
+fn append_link<W: Write>(
+    builder: &mut tar::Builder<W>,
+    rel: &Path,
+    target: &Path,
+    mode: u32,
+    kind: tar::EntryType,
+) -> Result<(), Failure> {
+    let mut header = plain_header(mode, 0, kind);
+    builder
+        .append_link(&mut header, rel, target)
+        .map_err(|error| pack_failed(format!("{}: {error}", rel.display())))
+}
+
+fn plain_header(mode: u32, len: u64, kind: tar::EntryType) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(mode);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_size(len);
+    header.set_entry_type(kind);
+    header
+}
+
+fn place_archive(
+    checked: &Checked,
+    scratch: &PackScratch,
+    digest: &str,
+    mode: u32,
+) -> Result<u32, Failure> {
+    let dir = &checked.archive;
+    if let Some(mut existing) = open_archive_file(dir, &checked.archive_name)? {
+        let held = hash_file(&mut existing).map_err(|error| pack_failed(error.to_string()))?;
+        if held == digest {
+            set_mode_fd(&existing, mode)?;
+            rustix::fs::unlinkat(dir, &scratch.name, AtFlags::empty())
+                .map_err(|error| pack_failed(error.to_string()))?;
+            return Ok(0);
+        }
+    }
+    set_mode_fd(&scratch.file, mode)?;
+    rustix::fs::renameat(dir, &scratch.name, dir, &checked.archive_name)
+        .map_err(|error| pack_failed(format!("rename: {error}")))?;
+    Ok(1)
+}
+
+/// The plain file at `name` in `dir`, or `None` when that name is absent.
+fn open_archive_file(dir: &OwnedFd, name: &OsStr) -> Result<Option<File>, Failure> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(pack_failed(error.to_string())),
+        Ok(stat) => {
+            let kind = FileType::from_raw_mode(stat.st_mode);
+            if kind.is_symlink() {
+                return Err(pack_failed("the archive is a link"));
+            }
+            if !kind.is_file() {
+                return Err(pack_failed("the archive is not a file"));
+            }
+        }
+    }
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        if error == rustix::io::Errno::LOOP {
+            pack_failed("the archive is a link")
+        } else {
+            pack_failed(error.to_string())
+        }
+    })?;
+    Ok(Some(File::from(fd)))
+}
+
+fn open_published(dir: &OwnedFd, name: &OsStr) -> Result<File, Failure> {
+    open_archive_file(dir, name)?.ok_or_else(|| pack_failed("the archive is missing"))
+}
+
+fn open_listed(root: &OwnedFd, rel: &Path) -> Result<File, Failure> {
+    let mut at = root
+        .try_clone()
+        .map_err(|error| pack_failed(error.to_string()))?;
+    let parts: Vec<_> = rel.components().collect();
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Err(pack_failed("an entry has no name"));
+    };
+    for parent in parents {
+        let Component::Normal(parent) = parent else {
+            return Err(pack_failed(format!(
+                "{} is not a plain name",
+                rel.display()
+            )));
+        };
+        at = rustix::fs::openat(
+            &at,
+            *parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| pack_failed(format!("{}: {error}", rel.display())))?;
+    }
+    let Component::Normal(leaf) = leaf else {
+        return Err(pack_failed(format!(
+            "{} is not a plain name",
+            rel.display()
+        )));
+    };
+    let fd = rustix::fs::openat(
+        &at,
+        *leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| pack_failed(format!("{}: {error}", rel.display())))?;
+    Ok(File::from(fd))
+}
+
+fn set_mode_fd(file: &File, mode: u32) -> Result<(), Failure> {
+    let held = rustix::fs::fstat(file).map_err(|error| pack_failed(error.to_string()))?;
+    if held.st_mode & MODE_BITS != mode {
+        rustix::fs::fchmod(file, Mode::from_raw_mode(mode))
+            .map_err(|error| pack_failed(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn pack_failed(detail: impl Into<String>) -> Failure {
+    Failure::new("archive.pack_failed", detail)
 }
 
 /// The archive named in `dir`, opened without following a link. A file bind is opened, and its
@@ -1618,6 +2310,11 @@ fn file_digest(path: &Path, size: u64) -> Result<Option<String>, Failure> {
     }
 }
 
+fn hash_file(file: &mut File) -> io::Result<String> {
+    let size = file.metadata()?.len();
+    hash_bounded(file, size)
+}
+
 fn hash_bounded(file: &mut File, size: u64) -> io::Result<String> {
     file.seek(io::SeekFrom::Start(0))?;
     let digest = drain(file, None, size)?;
@@ -1665,6 +2362,8 @@ thread_local! {
     static EXCHANGES: Cell<usize> = const { Cell::new(0) };
     static HASHED: Cell<u64> = const { Cell::new(0) };
     static SWAP: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
+    static SWAP_ANCESTOR: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
+    static SWAP_ACQUIRE: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
     static MOVE_PARENT: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
 }
 
@@ -1703,6 +2402,28 @@ fn fault_is(fault: Fault) -> bool {
 #[cfg(test)]
 fn tripped(written: usize) -> bool {
     FAULT.with(|cell| matches!(cell.get(), Some(Fault::Stage(after)) if after == written))
+}
+
+/// After the source directory is open and before the archive parent is open, replace `from`.
+#[cfg(test)]
+fn note_acquiring() -> Result<(), Failure> {
+    let Some((from, parked, decoy)) = SWAP_ACQUIRE.with(|slot| slot.borrow_mut().take()) else {
+        return Ok(());
+    };
+    fs::rename(&from, &parked).map_err(|error| pack_failed(error.to_string()))?;
+    fs::rename(&decoy, &from).map_err(|error| pack_failed(error.to_string()))?;
+    Ok(())
+}
+
+/// After the checked directories are open, move an ancestor so a path lookup would leave them.
+#[cfg(test)]
+fn note_checked() -> Result<(), Failure> {
+    let Some((from, parked, decoy)) = SWAP_ANCESTOR.with(|slot| slot.borrow_mut().take()) else {
+        return Ok(());
+    };
+    fs::rename(&from, &parked).map_err(|error| pack_failed(error.to_string()))?;
+    std::os::unix::fs::symlink(&decoy, &from).map_err(|error| pack_failed(error.to_string()))?;
+    Ok(())
 }
 
 /// Replaces the caller's archive after the snapshot is sealed, so a test can show that later reads
@@ -1774,6 +2495,60 @@ impl Drop for Interrupt {
         FAULT.with(|cell| cell.set(None));
         REVERSE.with(|cell| cell.set(false));
         EXCHANGES.with(|cell| cell.set(0));
+    }
+}
+
+/// While the pack handles are being acquired, rename `from` to `parked` and move `decoy` to `from`.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct SwapAcquire;
+
+#[cfg(test)]
+impl SwapAcquire {
+    /// Arm the move. It runs after the source directory is open and before the archive parent is.
+    pub(crate) fn during(from: &Path, parked: &Path, decoy: &Path) -> Self {
+        SWAP_ACQUIRE.with(|slot| {
+            *slot.borrow_mut() = Some((
+                from.to_path_buf(),
+                parked.to_path_buf(),
+                decoy.to_path_buf(),
+            ));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SwapAcquire {
+    fn drop(&mut self) {
+        SWAP_ACQUIRE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// After the checked directories are open, rename `from` to `parked` and point `from` at `decoy`.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct SwapAncestor;
+
+#[cfg(test)]
+impl SwapAncestor {
+    /// Arm the move. It runs once the source directory and the archive parent are open.
+    pub(crate) fn after_open(from: &Path, parked: &Path, decoy: &Path) -> Self {
+        SWAP_ANCESTOR.with(|slot| {
+            *slot.borrow_mut() = Some((
+                from.to_path_buf(),
+                parked.to_path_buf(),
+                decoy.to_path_buf(),
+            ));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SwapAncestor {
+    fn drop(&mut self) {
+        SWAP_ANCESTOR.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
