@@ -160,11 +160,12 @@ fn bind(
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(invalid("root is not a directory"));
     }
-    // Opening it here refuses a symlink on the way before any Git call. The handle is not kept: each call opens again.
-    crate::open_directory(&root)?;
+    // The handle stays open for the scan. Later reads use it, so a renamed ancestor cannot retarget them.
+    let opened = crate::open_directory(&root)?;
     Ok(NodeSystem::new(blobs)
         .until(deadline)
         .beneath(root)
+        .hold(opened)
         .limit_stderr(STDERR_CAP))
 }
 
@@ -195,9 +196,10 @@ fn scan(system: &NodeSystem, input: &Value) -> Result<Export, Failure> {
         .root()
         .ok_or_else(|| Failure::new(FAILED, "the scan is not bound to a directory"))?;
     same_directory(&root, bound)?;
+    let system = system.pin_directory(&root)?;
     let repository = path(&input.repository, "repository")?;
     no_wildcard(&repository)?;
-    under_root(&root, &repository)?;
+    relative_under(&root, &repository)?;
     let head = commit(&input.head)?;
     let start = commit(&input.start)?;
     let user = system.as_user(input.user.uid, input.user.gid);
@@ -209,12 +211,10 @@ fn scan(system: &NodeSystem, input: &Value) -> Result<Export, Failure> {
         ));
     }
     require_repository(&user, FAILED, &repository, crate::Kind::Root)?;
-    let repository = std::fs::canonicalize(&repository)
-        .map_err(|_| Failure::new(UNAVAILABLE, "the repository is not there"))?;
     no_wildcard(&repository)?;
-    under_root(&root, &repository)?;
+    relative_under(&root, &repository)?;
     // Source files are read as the executor; Git and the proposed body run as `user`.
-    let values = sources(system, &root, &input.sources, input.discover.as_ref())?;
+    let values = sources(&system, &root, &input.sources, input.discover.as_ref())?;
     let body = input
         .body
         .as_deref()
@@ -422,8 +422,8 @@ fn inner_sources(
         relative_parts(&source.path)?;
     }
     let directory = path(&spec.path, "discover")?;
-    under_root(root, &directory)?;
-    let children = child_directories(&directory)?;
+    relative_under(root, &directory)?;
+    let children = child_directories(system, root, &directory)?;
     let mut found = 0_u32;
     for name in children {
         if let Some(fragment) = &spec.contains {
@@ -431,9 +431,12 @@ fn inner_sources(
                 continue;
             }
         }
+        // A name match is not a machine. The child counts only when an inner source is a plain file there.
+        system.reading("discover")?;
+        if !child_has_source(system, root, &directory, &name, &inners)? {
+            continue;
+        }
         found = found.saturating_add(1);
-        system.mark("discover");
-        system.within_budget()?;
         for source in &inners {
             let file = directory.join(&name).join(&source.path);
             take(
@@ -454,6 +457,31 @@ fn inner_sources(
         ));
     }
     Ok(())
+}
+
+/// At least one inner source of the order is a plain file in this child. A missing file, a link or a directory is not.
+fn child_has_source(
+    system: &NodeSystem,
+    root: &Path,
+    directory: &Path,
+    name: &std::ffi::OsStr,
+    inners: &[&Source],
+) -> Result<bool, Failure> {
+    for source in inners {
+        let relative = relative_under(root, &directory.join(name).join(&source.path))?;
+        match system.plain_file(&relative) {
+            Ok(Some(true)) => return Ok(true),
+            Ok(Some(false) | None) => {}
+            Err(failure) if failure.code == "git.read_timeout" => return Err(failure),
+            Err(_) => {
+                return Err(Failure::new(
+                    UNAVAILABLE,
+                    "the nested copy shows no inner machine",
+                ))
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn take(
@@ -482,6 +510,8 @@ fn take(
         Err(failure) if failure.code == "git.read_timeout" => return Err(failure),
         Err(_) => return Err(Failure::new(UNAVAILABLE, "a source could not be read")),
     };
+    // The bytes are in hand. A budget spent while they were read is still a timeout, not a clean verdict.
+    system.reading("source")?;
     for value in kind_values(kind, &raw) {
         let bytes = value.into_bytes();
         if bytes.len() < MINIMUM || !seen.insert(bytes.clone()) {
@@ -620,6 +650,10 @@ fn read_body(
 }
 
 fn same_directory(left: &Path, right: &Path) -> Result<(), Failure> {
+    // The opened handle is the directory. A renamed ancestor still names the same path string.
+    if left == right {
+        return Ok(());
+    }
     let left = std::fs::canonicalize(left)
         .map_err(|_| Failure::new(UNAVAILABLE, "the admitted directory is not there"))?;
     let right = std::fs::canonicalize(right)
@@ -631,37 +665,18 @@ fn same_directory(left: &Path, right: &Path) -> Result<(), Failure> {
     }
 }
 
-/// `full` is inside `root`, or its missing tail hangs off a directory that is. A path that resolves outside is refused.
-fn under_root(root: &Path, full: &Path) -> Result<(), Failure> {
-    let root = std::fs::canonicalize(root)
-        .map_err(|_| Failure::new(UNAVAILABLE, "the admitted directory is not there"))?;
-    if let Ok(full) = std::fs::canonicalize(full) {
-        return if full == root || full.starts_with(&root) {
-            Ok(())
-        } else {
-            Err(invalid("the path is outside the admitted directory"))
-        };
-    }
-    let mut cursor = full.to_path_buf();
-    while !cursor.exists() {
-        if !cursor.pop() {
-            return Err(invalid("the path is outside the admitted directory"));
-        }
-    }
-    let cursor = std::fs::canonicalize(&cursor)
-        .map_err(|_| invalid("the path is outside the admitted directory"))?;
-    if cursor == root || cursor.starts_with(&root) {
-        Ok(())
-    } else {
-        Err(invalid("the path is outside the admitted directory"))
-    }
-}
-
+/// `full` as a path beneath `root`, with no `.` or `..` component. The opened handle resolves it; the path is not walked again.
 fn relative_under(root: &Path, full: &Path) -> Result<PathBuf, Failure> {
-    under_root(root, full)?;
-    full.strip_prefix(root)
-        .map(Path::to_path_buf)
-        .map_err(|_| invalid("the path is outside the admitted directory"))
+    let relative = full
+        .strip_prefix(root)
+        .map_err(|_| invalid("the path is outside the admitted directory"))?;
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(invalid("the path is outside the admitted directory"));
+    }
+    Ok(relative.to_path_buf())
 }
 
 fn relative_parts(relative: &str) -> Result<(), Failure> {
@@ -685,12 +700,18 @@ fn errno_location() -> *mut i32 {
     unsafe { libc::__errno_location() }
 }
 
-/// Real child directories of `path`, opened without following a link. Names are the directory's own.
-fn child_directories(path: &Path) -> Result<Vec<std::ffi::OsString>, Failure> {
+/// Real child directories of `path`, opened from the admitted handle without following a link. Names are the directory's own.
+fn child_directories(
+    system: &NodeSystem,
+    root: &Path,
+    path: &Path,
+) -> Result<Vec<std::ffi::OsString>, Failure> {
     use std::os::fd::IntoRawFd;
     use std::os::unix::ffi::OsStrExt;
     let failed = || Failure::new(UNAVAILABLE, "the nested copy shows no inner machine");
-    let directory = crate::open_directory(path).map_err(|_| failed())?;
+    system.reading("discover")?;
+    let relative = relative_under(root, path)?;
+    let directory = system.open_held(&relative).map_err(|_| failed())?;
     // `fdopendir` owns the descriptor from here. `closedir` releases it.
     let raw = directory.into_raw_fd();
     // SAFETY: `fdopendir` takes ownership of a directory descriptor this function opened.
@@ -723,6 +744,11 @@ fn child_directories(path: &Path) -> Result<Vec<std::ffi::OsString>, Failure> {
         let bytes = name.to_bytes();
         if bytes == b"." || bytes == b".." {
             continue;
+        }
+        if let Err(failure) = system.reading("discover") {
+            // SAFETY: `closedir` releases the directory this function owns.
+            unsafe { libc::closedir(dir) };
+            return Err(failure);
         }
         // SAFETY: `dirfd` returns the descriptor of the open directory.
         let dirfd = unsafe { libc::dirfd(dir) };
@@ -1841,5 +1867,147 @@ mod tests {
         let failure =
             read_body(&other_user, &copy, &tree, "notes/body.txt").expect_err("user drop fails");
         assert_eq!(failure.code, UNAVAILABLE);
+    }
+
+    #[test]
+    fn a_renamed_ancestor_does_not_retarget_the_scan() {
+        let base = tempfile::tempdir().expect("base");
+        let blobs = base.path().join("blobs");
+        std::fs::create_dir(&blobs).expect("blobs");
+        let ancestor = base.path().join("ancestor");
+        let copy = ancestor.join("copy");
+        std::fs::create_dir_all(&copy).expect("copy");
+        let (tree, first, second) = work(&copy);
+        let value = secret();
+        std::fs::write(tree.join("a.txt"), format!("{value}\n")).expect("blob");
+        git(&tree, &["commit", "--quiet", "-am", "holds the value"]);
+        let third = git(&tree, &["rev-parse", "HEAD"]);
+        std::fs::write(copy.join("secret.txt"), format!("{value}\n")).expect("source");
+        let machines = copy.join("machines");
+        std::fs::create_dir_all(machines.join("demo-nested-1")).expect("machine");
+        std::fs::write(
+            machines.join("demo-nested-1/app.env"),
+            format!("TOKEN={value}\n"),
+        )
+        .expect("inner");
+        std::fs::create_dir(tree.join("notes")).expect("notes");
+        std::fs::write(tree.join("notes/body.txt"), format!("see {value}\n")).expect("body");
+
+        let source_order = prepared(
+            &tree,
+            &third,
+            &second,
+            json!([{"path": copy.join("secret.txt"), "kind": "file"}]),
+        );
+        let mut discover_order = prepared(
+            &tree,
+            &third,
+            &second,
+            json!([{"path": "app.env", "kind": "env", "scope": "inner"}]),
+        );
+        discover_order["discover"] = json!({"path": &machines, "contains": "nested"});
+        // The value is not in this range. It refuses only when the body is read from the opened directory.
+        let mut body_order = prepared(
+            &tree,
+            &second,
+            &first,
+            json!([{"path": copy.join("secret.txt"), "kind": "file"}]),
+        );
+        body_order["body"] = json!("notes/body.txt");
+
+        let system = bind_export(
+            &blobs,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+            &source_order,
+        )
+        .expect("bound");
+        std::fs::rename(&ancestor, base.path().join("moved")).expect("rename");
+        let decoy = base.path().join("ancestor/copy");
+        std::fs::create_dir_all(decoy.join("work/notes")).expect("decoy");
+        std::fs::create_dir_all(decoy.join("machines/demo-nested-1")).expect("decoy machine");
+        std::fs::write(decoy.join("work/a.txt"), "clean\n").expect("decoy file");
+        git(&decoy.join("work"), &["init", "--quiet"]);
+
+        for (label, order) in [
+            ("source", &source_order),
+            ("discover", &discover_order),
+            ("body", &body_order),
+        ] {
+            let done = export_scan(&system, order)
+                .unwrap_or_else(|failure| panic!("{label}: {} {}", failure.code, failure.detail));
+            assert_eq!(done.verdict, "refused", "{label}");
+            assert!(done.count >= 1, "{label}");
+            assert!(
+                !serde_json::to_string(&done).expect("json").contains(value),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_read_or_a_discover_walk_past_the_deadline_is_not_clean() {
+        let (_base, copy, mut system) = scratch();
+        let (tree, first, second) = work(&copy);
+        let env = copy.join("app.env");
+        std::fs::write(&env, format!("TOKEN={}\n", secret())).expect("env");
+        let quiet = prepared(
+            &tree,
+            &second,
+            &first,
+            json!([{"path": env, "kind": "env"}]),
+        );
+        system.fail_at = Some("source");
+        let failure = export_scan(&system, &quiet).expect_err("source");
+        assert_eq!(failure.code, "git.read_timeout");
+        assert_eq!(failure.detail, "stopped at the order's budget");
+
+        let machines = copy.join("machines");
+        std::fs::create_dir_all(machines.join("demo-nested-1")).expect("machine");
+        std::fs::write(
+            machines.join("demo-nested-1/app.env"),
+            format!("TOKEN={}\n", secret()),
+        )
+        .expect("inner");
+        let mut nested = prepared(
+            &tree,
+            &second,
+            &first,
+            json!([{"path": "app.env", "kind": "env", "scope": "inner"}]),
+        );
+        nested["discover"] = json!({"path": machines, "contains": "nested"});
+        system.fail_at = Some("discover");
+        let failure = export_scan(&system, &nested).expect_err("discover");
+        assert_eq!(failure.code, "git.read_timeout");
+        assert_eq!(failure.detail, "stopped at the order's budget");
+    }
+
+    #[test]
+    fn an_empty_matching_child_is_not_a_nested_source() {
+        let (_base, copy, system) = scratch();
+        let (tree, _first, second) = work(&copy);
+        let value = secret();
+        std::fs::write(tree.join("a.txt"), format!("{value}\n")).expect("blob");
+        git(&tree, &["commit", "--quiet", "-am", "holds the value"]);
+        let third = git(&tree, &["rev-parse", "HEAD"]);
+        let machines = copy.join("machines");
+        std::fs::create_dir_all(machines.join("demo-nested-1")).expect("empty");
+        std::fs::create_dir_all(machines.join("demo-nested-link")).expect("link dir");
+        let real = copy.join("real.env");
+        std::fs::write(&real, format!("TOKEN={value}\n")).expect("real");
+        std::os::unix::fs::symlink(&real, machines.join("demo-nested-link/app.env")).expect("link");
+        std::fs::create_dir_all(machines.join("other")).expect("other");
+        std::fs::write(machines.join("other/app.env"), format!("TOKEN={value}\n"))
+            .expect("other file");
+        let mut nested = prepared(
+            &tree,
+            &third,
+            &second,
+            json!([{"path": "app.env", "kind": "env", "scope": "inner"}]),
+        );
+        nested["discover"] = json!({"path": machines, "contains": "nested"});
+        let failure = export_scan(&system, &nested).expect_err("empty");
+        assert_eq!(failure.code, UNAVAILABLE);
+        assert_eq!(failure.detail, "the export cannot be scanned");
+        assert!(!failure.detail.contains(value));
     }
 }

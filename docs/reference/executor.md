@@ -1599,9 +1599,9 @@ Without `not_remotes`, `skip`, `tips_refs` and blob lists, or with `not_remotes:
 
 `git.export.scan` reads the objects `start..head` would publish and answers only `verdict` and `count`. `verdict` is `clean` when `count` is 0 and `refused` otherwise. A refused verdict succeeds and carries no value. The receipt, the log and the result hold no source value, no matched line and no file bytes.
 
-`root` is the admitted directory. The repository, every source and `discover` are opened beneath it. A path outside it fails `git.input_invalid`. Git runs in a directory handle opened under `root`, and a file is read from that same handle.
+The scan opens `root` once and keeps that directory handle. The repository, each source, discovery and the proposed body are read through it. A later rename of an ancestor does not point those reads at another directory. A path outside the directory fails `git.input_invalid`.
 
-`user` is `{uid, gid}`. Git and the proposed body run as that account. A uid or gid of 0 fails `git.input_invalid`. Source files are read by the executor, apart from Git. The signed read's expiry, less half a second for the reply, bounds Git, the source reads, discovery, the object walk, each match and the verdict. A scan that found nothing still fails `git.read_timeout` once that budget is spent. One Git call keeps at most 64 KiB of standard error, then fails closed.
+`user` is `{uid, gid}`. Git and the proposed body run as that account. A uid or gid of 0 fails `git.input_invalid`. Source files are read by the executor, apart from Git. The signed read's expiry, less half a second for the reply, bounds Git, each source read, discovery, the object walk, each match and the verdict. A scan still reading a source or walking discover after that budget is spent fails `git.read_timeout` and does not answer clean. One Git call keeps at most 64 KiB of standard error, then fails closed.
 
 `objects_sha256` is the SHA-256 of the sorted unique object ids in the range, one id and a newline each. The scan computes that digest from the ids it read and fails `git.export_unavailable` when they differ, before any verdict. A clean result is therefore the range the order named.
 
@@ -1609,13 +1609,13 @@ Without `not_remotes`, `skip`, `tips_refs` and blob lists, or with `not_remotes:
 
 A `file` contributes its text and each line. An `env` file contributes each `KEY=VALUE`, a commented-out line included, with quotes removed and an inline comment removed together with the whole Unicode white-space run before the `#`. A `wireguard` file contributes each `PrivateKey` and `PresharedKey`. A value under 16 bytes is skipped. The first copy of a byte string wins.
 
-`discover`, when set, is `{path, contains?}`. `path` is an absolute directory inside `root`. A source with `scope` `inner` is a relative path read under each real child whose name contains `contains` when that fragment is set. A symlink is not a child that counts. Discover with no inner source, or no matching child, fails `git.export_unavailable`. An inner source without `discover` fails `git.input_invalid`.
+`discover`, when set, is `{path, contains?}`. `path` is an absolute directory inside `root`. A source with `scope` `inner` is a relative path under a child of that directory. The child counts only when that source exists there as a plain file, and its name contains `contains` when that fragment is set. A symlink is not a child. The name filter alone leaves the child uncounted. No counted child fails `git.export_unavailable`. An inner source without `discover` fails `git.input_invalid`.
 
 The scan walks `rev-list --objects <head> --not <start>` and reads each object with `cat-file`, after reading its size, then checks the object's hash without copying the bytes into a second buffer. It keeps a count per value, not a hit list. Each value's match in an object is one count, then each private-key block in a blob or a commit. A private-key block is the fixed `BEGIN`/`END PRIVATE KEY` form with at least two body lines and 100 body bytes once white space is removed. A marker alone is not a key.
 
 More than 100,000 objects, an object over 8 MiB, or a listing over 16 MiB fails `git.export_unavailable` before a verdict.
 
-`body`, a relative path inside the repository, is opened beneath `root` as the order's user and read from that handle, up to 65536 bytes, and its values count the same way. A path that is not there is an absent body: the scan continues with no body bytes. A link, a directory or a failed read fails `git.export_unavailable`. A value that any blob of `start` already holds is then dropped. A private-key hit stays.
+`body`, a relative path inside the repository, is read through the admitted directory's handle as the order's user, up to 65536 bytes, and its values count the same way. A path that is not there is an absent body: the scan continues with no body bytes. A link, a directory or a failed read fails `git.export_unavailable`. A value that any blob of `start` already holds is then dropped. A private-key hit stays.
 
 A head or start that is not a commit fails `git.export_unavailable` before a verdict. A missing repository fails `git.repository_missing`. A refused repository fails `git.repository_refused`. Every failure detail is one fixed sentence: the log does not include Git's own text or a key the repository set. The commands are fixed in the crate. The order names the paths, the account and the digest, not a script and not an argument list.
 
