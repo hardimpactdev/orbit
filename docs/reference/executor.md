@@ -616,7 +616,9 @@ A missing path, a link, a folder, a device, a FIFO, a larger file, another user'
 
 A value is written as text, so `$VAR` and `${VAR}` stay those characters. An existing assignment whose text holds an unescaped `${` stays, every ordinary duplicate of a named key is updated, and every other byte stays, line endings included. A bare carriage return, or a multiline value of a named key, fails `dotenv.ensure_failed` and the file is unchanged.
 
-The new bytes are written beside the file. That copy must hold the same owner, mode, access list and other extended attributes as the verified inode. A different inode at the staged name is not published, and the original file stays. Publication renames a new link of the opened copy over the path. When that path does not name the copy afterwards, the original inode is put back and the call fails.
+The new bytes are written beside the file. That copy must hold the same owner, mode, access list and other extended attributes as the verified inode. A different inode at the staged name is not published, and the original file stays.
+
+Publication holds an extra link to the original inode, then renames a new link of the opened copy over the path. The extra link stays until the path is checked. It is dropped only after that path names the copy, or the original inode is back there. When the path does not name the copy, the original inode is put back, including when the replaced name was that inode's only directory entry, and the call fails.
 
 An attribute set larger than 61,440 bytes, or one that cannot be copied onto the new file, refuses the replacement and leaves the original file unchanged. A transfer that stops is discarded, so the original bytes, owner, mode and attributes survive.
 
@@ -1232,7 +1234,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
 | `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
-| `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file, then renamed |
+| `dotenv.ensure_at` | `dotenv.ensure` | `at`: one file of at most 1 MiB; owner from the open file; the original stays linked until verified |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 | `systemd.manager.ensure_files` | `systemd.manager.ensure` | `files`: one nonce for unit files `show '*'` omits, reloaded once and recorded on the marker the Gateway names |
 

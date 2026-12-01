@@ -7,6 +7,8 @@ use std::fs::OpenOptions;
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use serde_json::{json, Value};
@@ -69,6 +71,15 @@ impl Drop for Forged {
         let _ = std::fs::remove_file(&self.path);
         std::fs::hard_link(&self.saved, &self.path).expect("restore the verified inode");
         std::fs::remove_file(&self.saved).expect("drop the saved link");
+    }
+}
+
+/// Drops a publication hook so a later test on this thread does not run it.
+struct ClearAfterRename;
+
+impl Drop for ClearAfterRename {
+    fn drop(&mut self) {
+        crate::dotenv::clear_after_rename();
     }
 }
 
@@ -1064,6 +1075,45 @@ fn a_staged_name_swapped_after_the_check_publishes_the_opened_copy() {
     );
     assert_eq!(guest.names("/app"), [".env".to_owned()]);
     assert!(!guest.swap_on_xattr.get(), "the staged name changed after the check");
+}
+
+#[test]
+fn a_last_link_is_restored_when_replacement_fails_after_the_name_is_removed() {
+    let guest = Guest::new();
+    guest.file("/app/.env", b"APP_URL=old\n", 2000, 2750, 0o640);
+    guest.set_attribute("/app/.env", "user.kept", b"kept");
+    let before = guest.snap("/app/.env");
+    let live = guest.guest("/app/.env");
+    assert_eq!(
+        std::fs::metadata(&live).expect("meta").nlink(),
+        1,
+        "the original name is the inode's only directory entry"
+    );
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&ran);
+    let replaced = live.clone();
+    // Publication has renamed the new inode over the only name. A different inode there fails the check.
+    // The original bytes can come back only while another link still holds that inode.
+    crate::dotenv::arm_after_rename(move || {
+        flag.store(true, Ordering::SeqCst);
+        std::fs::remove_file(&replaced).expect("the published name");
+        std::fs::write(&replaced, b"LOST=1\n").expect("a different inode");
+    });
+    let _clear = ClearAfterRename;
+    let failure = dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")])).expect_err("replacement");
+    assert_eq!(failure.code, "dotenv.ensure_failed");
+    assert!(
+        failure.detail.contains("does not match"),
+        "the check runs after the original name is removed"
+    );
+    assert!(ran.load(Ordering::SeqCst), "replacement failed after the name was removed");
+    let after = guest.snap("/app/.env");
+    assert_eq!(after.bytes, before.bytes, "the original bytes are still at the path");
+    assert_eq!(after.ino, before.ino, "the original inode is back at the path");
+    assert_eq!((after.uid, after.gid, after.mode), (before.uid, before.gid, before.mode));
+    assert_eq!(guest.attribute("/app/.env", "user.kept").as_deref(), Some(b"kept".as_slice()));
+    assert_eq!(std::fs::metadata(&live).expect("meta").nlink(), 1);
+    assert_eq!(guest.names("/app"), [".env".to_owned()]);
 }
 
 #[test]

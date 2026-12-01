@@ -3,8 +3,9 @@
 //! With `at`, the file is inside one verified local container. Its user is resolved from that instance's account files, the
 //! entry must be a regular file under the read bound, and the bytes are read from that inode. The owner is the open file's
 //! uid and gid, translated through the init's id map. A changed file is staged beside the path with the same owner, mode,
-//! access list and other extended attributes. Publication renames a new link of that staged copy over the path, and only
-//! while the path still names the original inode. A different inode at the staged name is left unpublished.
+//! access list and other extended attributes. Publication holds another link to the original inode, then renames a new link
+//! of the staged copy over the path. That link stays until the path is verified to name the copy. A different inode at the
+//! staged name is left unpublished. When the path does not name the copy, the original inode is put back.
 
 use std::collections::BTreeMap;
 use std::fs as stdfs;
@@ -139,7 +140,8 @@ fn dotenv_node(system: &impl System, input: &Input) -> Result<u32, Failure> {
 /// The file inside the instance. A path that is not that user's regular file, or that is at least the read bound, fails
 /// before a push. The bytes come from the inode the type check opened. The new bytes are written beside the file and a
 /// link of that copy is renamed over the path only when the copy keeps the owner, mode and attributes and the path still
-/// names that inode. A different inode at the staged name is not published, and the original file stays.
+/// names that inode. The original inode keeps a directory entry until the path is verified to name the copy. A different
+/// inode at the staged name is not published, and the original file stays.
 fn dotenv_at(system: &impl System, input: &Input, at: &At) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("dotenv.ensure_failed", detail);
     let guest = at.guest(system).map_err(failed)?;
@@ -241,14 +243,14 @@ fn guest_owner(
 }
 
 /// A hard link of `file` under a free name in `folder`. `linkat` runs before the name is armed, so a name that is already
-/// there is left alone.
+/// there is left alone. Each try takes its own name, so the next link does not reuse this one.
 fn link_verified<'a>(
     folder: &'a OwnedFd,
     file: std::os::fd::BorrowedFd<'_>,
     leaf: &str,
 ) -> Result<Unlink<'a>, String> {
-    for _ in 0..64 {
-        let name = crate::guest::temporary(leaf);
+    for attempt in 0..64 {
+        let name = format!("{}-{attempt}", crate::guest::temporary(leaf));
         match link_exclusive(folder, file, &name) {
             Ok(linked) => return Ok(linked),
             Err(rustix::io::Errno::EXIST) => {}
@@ -269,6 +271,7 @@ fn link_exclusive<'a>(
     Ok(Unlink {
         folder,
         name: name.to_owned(),
+        remove: true,
     })
 }
 
@@ -331,15 +334,26 @@ struct GuestFile<'a> {
     path: &'a str,
 }
 
-/// Removes `name` from `folder` when dropped, so a hard link of the verified inode does not stay behind. Armed only after
-/// that link exists.
+/// Removes `name` from `folder` when dropped, so a hard link does not stay behind. Armed only after that link exists.
+/// [`Unlink::keep`] leaves the name when the original inode could not be put back at its path.
 struct Unlink<'a> {
     folder: &'a OwnedFd,
     name: String,
+    remove: bool,
+}
+
+impl Unlink<'_> {
+    /// Leaves the directory entry in place. The inode stays linked after this guard drops.
+    fn keep(&mut self) {
+        self.remove = false;
+    }
 }
 
 impl Drop for Unlink<'_> {
     fn drop(&mut self) {
+        if !self.remove {
+            return;
+        }
         let _ = rustix::fs::unlinkat(
             self.folder,
             self.name.as_str(),
@@ -423,8 +437,9 @@ fn placed(
 }
 
 /// Renames a new link of `copy` over the live file. The owner and the attributes were checked on `copy`'s descriptor.
-/// A different inode at the staged name is not the source of the rename. When the path does not name that copy afterwards,
-/// the original inode is put back and the call fails.
+/// A different inode at the staged name is not the source of the rename. An extra link keeps the original inode until the
+/// path is verified to name `copy`, including when the replaced name was that inode's only directory entry. When the path
+/// does not name `copy`, that inode is put back and the call fails.
 fn publish(
     folder: &OwnedFd,
     place: GuestFile<'_>,
@@ -435,13 +450,27 @@ fn publish(
     if !same_identity(folder, &pinned.name, copy.dev, copy.ino)? {
         return Err(format!("{}: the staged file does not match", place.path));
     }
+    // Taken while the live name still exists, so a last link survives the rename that removes it.
+    let mut recovery = link_verified(folder, held.file.as_fd(), place.leaf)?;
+    if !same_identity(folder, &recovery.name, held.dev, held.ino)? {
+        return Err(format!("{}: the original file could not be kept", place.path));
+    }
     rustix::fs::renameat(folder, pinned.name.as_str(), folder, place.leaf)
         .map_err(|error| format!("{}: rename: {error}", place.path))?;
-    if same_identity(folder, place.leaf, copy.dev, copy.ino)? {
+    #[cfg(test)]
+    after_rename();
+    let verified = same_identity(folder, place.leaf, copy.dev, copy.ino);
+    if verified == Ok(true) {
         return Ok(());
     }
-    restore(folder, place, held)?;
-    Err(format!("{}: the staged file does not match", place.path))
+    if let Err(error) = restore(folder, place, held) {
+        recovery.keep();
+        return Err(error);
+    }
+    match verified {
+        Err(error) => Err(error),
+        Ok(_) => Err(format!("{}: the staged file does not match", place.path)),
+    }
 }
 
 /// Puts `held`'s inode back at the live name after a publication that did not leave that name on the verified copy.
@@ -712,6 +741,31 @@ fn trim(bytes: &[u8]) -> &[u8] {
     let start = bytes.iter().position(|byte| !is_trim(*byte)).unwrap_or(bytes.len());
     let end = bytes.iter().rposition(|byte| !is_trim(*byte)).map_or(start, |index| index + 1);
     &bytes[start..end]
+}
+
+/// Runs `hook` once, after the copy is renamed over the path and before that path is checked.
+#[cfg(test)]
+pub(crate) fn arm_after_rename(hook: impl FnOnce() + 'static) {
+    AFTER_RENAME.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Clears a hook [`arm_after_rename`] did not run.
+#[cfg(test)]
+pub(crate) fn clear_after_rename() {
+    AFTER_RENAME.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(test)]
+fn after_rename() {
+    let hook = AFTER_RENAME.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
