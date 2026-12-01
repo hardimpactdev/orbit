@@ -626,6 +626,8 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "posix.acl.ensure", &["posix.acl.tree_options"]),
         // `posix.acl.ensure` takes `hard_links: change`: the tree walk changes a plain file of more than one name, as `setfacl -R`.
         (5, "posix.acl.ensure", &["posix.acl.tree_hard_links"]),
+        // `config.apply` takes a `sudoers` validator: `visudo -c -f` on a staged copy of the file the order names, before any live write, with no command from the order.
+        (5, "config.apply", &["config.apply_sudoers"]),
         // `systemd.unit.ensure` takes `strict` and its fields `report` and `final_stop`, and an absent `state` with it. A strict
         // order runs the process family's calls, each with its own limit (`strict_parity`), which an executor without it does not.
         (5, "systemd.unit.ensure", &["systemd.unit.strict", "systemd.unit.strict_parity"]),
