@@ -1701,6 +1701,77 @@ fn read_with_labels_lists_every_network() {
     assert!(!only.to_string().contains(SECRET), "{only}");
 }
 
+/// One signed `replay: "first"` read, run through the executor's journal the way a journaled read is delivered.
+struct MembershipRead;
+
+impl orbit_executor_core::executor::Run for MembershipRead {
+    fn run(
+        &self,
+        order: &orbit_executor_core::order::VerifiedOrder,
+    ) -> orbit_executor_core::journal::Outcome {
+        container_read(order.input()).map_or_else(
+            |failure| orbit_executor_core::journal::Outcome::failed(failure.code),
+            |found| orbit_executor_core::journal::Outcome::Output {
+                stdout: json!(found).to_string(),
+            },
+        )
+    }
+}
+
+/// The clock both deliveries share. The order's expiry is ahead of it, and of the resend.
+const READ_AT: u64 = 1_800_000_000_000;
+
+fn read_clock() -> u64 {
+    READ_AT
+}
+
+fn signed_membership(input: &Value) -> orbit_executor_core::order::VerifiedOrder {
+    use base64::Engine as _;
+    use ed25519_dalek::Signer as _;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let encoded = base64::engine::general_purpose::STANDARD;
+    let payload = serde_json::to_vec(&json!({
+        "action": "docker.container.read",
+        "node": "7",
+        "target": "7",
+        "operation": "42:read",
+        "nonce": "00000000000000000000000000000001",
+        "expires_ms": READ_AT + 5_000,
+        "input": input,
+    }))
+    .expect("payload");
+    let wire = format!(
+        "{}.{}",
+        encoded.encode(&payload),
+        encoded.encode(key.sign(&payload).to_bytes())
+    );
+    let pinned = orbit_executor_core::order::PinnedKeys::parse(
+        &encoded.encode(key.verifying_key().as_bytes()),
+    )
+    .expect("key");
+    let enabled = orbit_executor_core::action::Enabled::parse("docker").expect("family");
+    let node = "7".parse().expect("node");
+    orbit_executor_core::order::check(
+        wire.as_bytes(),
+        &orbit_executor_core::order::Checks {
+            keys: &pinned,
+            enabled: &enabled,
+            node: &node,
+        },
+        READ_AT,
+    )
+    .expect("signed read")
+}
+
+fn membership_of(outcome: &orbit_executor_core::journal::Outcome) -> Value {
+    match outcome {
+        orbit_executor_core::journal::Outcome::Output { stdout } => {
+            serde_json::from_str(stdout).expect("membership JSON")
+        }
+        other => panic!("a membership answer: {other:?}"),
+    }
+}
+
 #[test]
 fn read_with_labels_and_replay_answers_the_membership_the_journal_keeps() {
     let fake = Fake::new();
@@ -1711,24 +1782,127 @@ fn read_with_labels_and_replay_answers_the_membership_the_journal_keeps() {
             .insert("com.example.role".to_owned(), "web".to_owned());
         container.networks = vec!["bridge".to_owned()];
     });
-    // `replay: "first"` is the existing journal feature. The read is the same request and the same answer, which is what
-    // the journal stores. A later delivery of that order returns this answer and does not inspect again.
-    let base = json!({"socket": fake.socket, "name": "web-1", "timeout_seconds": 20, "labels": ["com.example.role"]});
-    let mut replayed = base.clone();
-    replayed["replay"] = json!("first");
-    let first = container_read(&replayed).map(|found| json!(found));
-    assert_eq!(first, container_read(&base).map(|found| json!(found)));
-    assert_eq!(
-        first,
-        Ok(json!({
-            "id": "abc123", "started_at": RUN, "status": "running", "image": "redis:7",
-            "labels": {"com.example.role": "web"}, "networks": ["bridge"],
+    let order = signed_membership(&json!({
+        "socket": fake.socket,
+        "name": "web-1",
+        "timeout_seconds": 20,
+        "labels": ["com.example.role"],
+        "replay": "first",
+    }));
+    let kept = json!({
+        "id": "abc123", "started_at": RUN, "status": "running", "image": "redis:7",
+        "labels": {"com.example.role": "web"}, "networks": ["bridge"],
+    });
+    let dir = tempfile::tempdir().expect("journal directory");
+    let path = dir.path().join("journal");
+    {
+        let (executor, recovered) = orbit_executor_core::executor::Executor::start(
+            &path,
+            MembershipRead,
+            read_clock,
+            |_| {},
+        )
+        .expect("start");
+        assert!(recovered.is_empty(), "the read has not run");
+        let first = executor.handle(&order, READ_AT).expect("reads");
+        assert!(!first.repeat);
+        assert_eq!(membership_of(&first.outcome), kept);
+    }
+    // The container changes after the receipt is lost. Reopening the journal and resending the same order must answer
+    // the membership it recorded, and must not inspect again.
+    fake.change("web-1", |container| {
+        container
+            .labels
+            .insert("com.example.role".to_owned(), "changed".to_owned());
+        container.networks = vec!["app".to_owned(), "db".to_owned()];
+    });
+    let (executor, recovered) =
+        orbit_executor_core::executor::Executor::start(&path, MembershipRead, read_clock, |_| {})
+            .expect("reopen");
+    assert!(recovered.is_empty(), "the first read finished");
+    let resent = executor.handle(&order, READ_AT + 1_000);
+    let stored = match resent {
+        Err(orbit_executor_core::executor::StateRefusal::ReplayedNonce { first: Some(reply) }) => {
+            *reply
+        }
+        other => panic!("a resend is the stored answer: {other:?}"),
+    };
+    assert!(stored.repeat);
+    assert_eq!(membership_of(&stored.outcome), kept);
+    assert_eq!(fake.requests(), ["GET /containers/web-1/json"]);
+}
+
+#[test]
+fn read_with_labels_refuses_an_answer_that_does_not_fit_one_reply() {
+    use orbit_executor_core::relay::{output_fits, MAX_OUTPUT_BYTES};
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    fake.change("web-1", |container| {
+        container.networks = vec!["bridge".to_owned()];
+    });
+    let read = |value: &str| {
+        fake.change("web-1", |container| {
+            container.labels.insert("role".to_owned(), value.to_owned());
+        });
+        container_read(&json!({
+            "socket": fake.socket,
+            "name": "web-1",
+            "timeout_seconds": 20,
+            "labels": ["role"],
         }))
-    );
+    };
+    let encoded = |stdout: &str| serde_json::to_string(stdout).expect("a JSON string").len();
+    // The empty value measures the answer around it, as the executor encodes it. Plain text then fills the cap.
+    let empty = read("").expect("an empty label fits");
+    let empty_stdout = json!(&empty).to_string();
+    let empty_encoded = encoded(&empty_stdout);
+    let room = MAX_OUTPUT_BYTES - empty_encoded;
+    assert!(room > 4, "the fixed answer leaves room in the reply");
+    let fits = "a".repeat(room);
+    let answered = read(&fits).expect("the boundary fits");
+    let stdout = json!(&answered).to_string();
+    assert_eq!(encoded(&stdout), MAX_OUTPUT_BYTES);
+    assert!(output_fits(&stdout));
     assert_eq!(
-        fake.requests(),
-        ["GET /containers/web-1/json", "GET /containers/web-1/json"]
+        answered.labels.expect("labels").get("role").expect("role"),
+        &fits
     );
+    let over = "a".repeat(room + 1);
+    let failed = read(&over).expect_err("one byte over");
+    assert_eq!(failed.code, "docker.output_too_large");
+    assert!(failed.detail.len() < 80, "{}", failed.detail);
+    assert!(
+        !failed.detail.contains(&"a".repeat(32)),
+        "{}",
+        failed.detail
+    );
+
+    // A quote encodes to four bytes in the reply's string, so fewer quotes than the plain text still pass the cap.
+    let fit_quotes = "\"".repeat(room / 4);
+    let quoted = read(&fit_quotes).expect("escaped quotes fit");
+    let quoted_stdout = json!(&quoted).to_string();
+    assert_eq!(
+        encoded(&quoted_stdout),
+        empty_encoded + fit_quotes.len() * 4
+    );
+    assert!(output_fits(&quoted_stdout));
+    let over_quotes = "\"".repeat(room / 4 + 1);
+    let failed = read(&over_quotes).expect_err("one more quote");
+    assert_eq!(failed.code, "docker.output_too_large");
+    assert!(failed.detail.len() < 80, "{}", failed.detail);
+    assert!(
+        !failed.detail.contains(&"\"".repeat(8)),
+        "{}",
+        failed.detail
+    );
+
+    // The same plain text that fit, with one more byte of network name, does not.
+    fake.change("web-1", |container| {
+        container.networks = vec!["bridgeX".to_owned()];
+    });
+    let failed = read(&fits).expect_err("a longer network name");
+    assert_eq!(failed.code, "docker.output_too_large");
+    assert!(!failed.detail.contains("bridgeX"), "{}", failed.detail);
 }
 
 #[test]

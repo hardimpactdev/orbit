@@ -6,7 +6,7 @@
 //!   create a missing container from a pinned image.
 //! - [`container_restart`] (`docker.container.restart`): one restart of one container, at most once per order.
 //! - [`container_read`] (`docker.container.read`): one container's run, status and image. With `labels`, also the named
-//!   labels and the networks it is attached to. It changes nothing.
+//!   labels and the networks it is attached to, when that answer fits one reply. It changes nothing.
 //! - [`image_ensure`] (`docker.image.ensure`): one image at a named digest, present or absent.
 //! - [`volume_ensure`] (`docker.volume.ensure`): one named volume, present or absent. The order decides retention and names its labels.
 //!

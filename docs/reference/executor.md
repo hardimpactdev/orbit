@@ -2333,6 +2333,8 @@ With `labels`, the same inspect also answers `labels` and `networks`. `labels` h
 
 Nothing else from the inspect is copied. Environment, other labels, addresses and the remaining fields stay out of the result. They also stay out of a failure's detail, which is the only line the executor logs. A `Labels` value that is not an object, a named label that is not a string, or a `Networks` value that is not an object fails `docker.container_missing`.
 
+With `labels`, the answer must fit one reply. Its JSON string encoding, escapes included, is at most 60 KiB (`relay::MAX_OUTPUT_BYTES`: the relay's 64 KiB reply bound less 4 KiB for the reply's other fields). A larger answer fails `docker.output_too_large` and returns none of the label values or network names.
+
 `replay: "first"` journals that answer, including `labels` and `networks` when the order names `labels`. A later delivery returns the recorded answer and does not inspect again. The two fields may be set together. Without `labels`, a replay still answers the four fields above.
 
 The read still meets the [five conditions](#what-a-primitive-may-be). It reads one container and changes nothing. The order sends the name and the label names. The request stays the one fixed inspect.

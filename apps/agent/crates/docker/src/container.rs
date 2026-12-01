@@ -781,6 +781,8 @@ fn restart_parity(
 /// `docker.container_missing` for any failure of the read: a missing container, an answer for another name, a refused or
 /// late request, or a run that `docker container inspect` would not give as five fields (see [`run_of`]). With `labels`,
 /// the same code covers a `Labels` or `Networks` value of the wrong shape. The detail names the field, not its value.
+/// `docker.output_too_large` when that membership answer does not fit one reply. Its detail is the encoded size, not a
+/// copied value.
 pub fn container_read(input: &Value) -> Result<Container, Failure> {
     if input
         .as_object()
@@ -850,7 +852,7 @@ fn run_of(
 }
 
 /// The same read as [`run_of`], also keeping the named labels and the network names. A value that is not copied is not
-/// formatted into the failure.
+/// formatted into the failure. An answer that does not fit one reply fails `docker.output_too_large`.
 fn read_membership(
     socket: Option<&str>,
     name: &str,
@@ -891,7 +893,38 @@ fn read_membership(
     )?;
     container.labels = Some(named_labels(labels, wanted, &url)?);
     container.networks = Some(network_names(networks, &url)?);
+    // A label value or a network name has no input limit. The relay copies at most one reply, and a cut reply is not
+    // JSON, so an answer that does not fit fails and nothing of it is returned.
+    within_reply(&container, &url)?;
     Ok(container)
+}
+
+/// Refuses an answer whose JSON, encoded again as the reply's string, does not fit one relay reply
+/// ([`orbit_executor_core::relay::output_fits`]).
+///
+/// # Errors
+///
+/// `docker.output_too_large` when the answer does not fit. The detail is that encoded size, never a label value or a
+/// network name.
+fn within_reply(container: &Container, url: &str) -> Result<(), Failure> {
+    // `json` in the executor sorts the object, which is the stdout the reply carries.
+    let stdout = serde_json::to_value(container)
+        .map_err(|_| {
+            Failure::new(
+                "docker.output_too_large",
+                format!("{url}: the answer is not JSON"),
+            )
+        })?
+        .to_string();
+    if orbit_executor_core::relay::output_fits(&stdout) {
+        Ok(())
+    } else {
+        let bytes = serde_json::to_string(&stdout).map_or(stdout.len(), |encoded| encoded.len());
+        Err(Failure::new(
+            "docker.output_too_large",
+            format!("{url}: {bytes} bytes"),
+        ))
+    }
 }
 
 /// The run [`run_of`] answers. A missing `Config` fails before `Config.Image` is read.
