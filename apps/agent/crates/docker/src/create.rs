@@ -226,7 +226,7 @@ fn make(docker: &NodeSystem, want: &Want<'_>) -> Result<(), Failure> {
             format!("{url}: the request could not be encoded"),
         )
     })?;
-    let id = match docker.request_with("POST", &url, &bytes)? {
+    let id = match docker.request_json("POST", &url, &bytes)? {
         Answer { status: 201, body } => body
             .get("Id")
             .and_then(Value::as_str)
