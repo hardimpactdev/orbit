@@ -1,48 +1,79 @@
 sequenceDiagram
+  %% Proposed signed executor steps for process.install_instance_definitions. Blocked notes identify missing contracts at the pin.
+  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+  %% First author chart: a02ac71dc2291d1bf21ecb64943934d07df9ac63 · blob ec70721229d4d7dd167285af04291f6a3e067d42
   %% status: draft
   %% command: instance:register · internal Process installation
   %% kind: process.install_instance_definitions
-  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
   autonumber
-  %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=admit tone=blue
-  %% lane S icon=workflow pill=run tone=green
-  %% lane N icon=server pill=target tone=amber
-  participant C as Caller<br/>ordinary PHP API
-  participant G as Gateway<br/>selected handler
-  participant S as Swamp<br/>serve and worker
-  participant N as Node<br/>host systemd
-  C->>G: Repair a host checkout<br/>POST /api/v1/instances/register
-  %%> Existing app-dev registration with setup=true and a matching Project and source_path. Choose one ordinary development systemd definition, a private or absent .env, empty setup list and no Route.
-  Note over G: Verify the registration<br/>peer · checkout facts · Project
-  %%> Match the existing registration and app-dev caller, live agent checkout facts, source identity, registration ID, Node, root and checkout. RegisterInstanceAction reserves the existing Instance in the transaction.
-  Note over G: Capture one member<br/>source definition · Node · ID
-  %%> Instantiate the development definition and call ProcessInstanceOperation::capture with includeActive=true. Lock same-Instance, definition-backed, non-removing rows by ID, cap at 4096 and require the parent Node. An active Docker member instead carries start_existing.
-  Note over G: Admit the parent<br/>instance.register · members[]
-  %%> The nonempty member list makes this a queued registration. Freeze the member inputs on one parent Operation. Each member view uses the parent ID and is never saved as another Operation.
-  G-->>C: Accept the Operation<br/>HTTP 202 · data.id
-  %%> Return OperationData and meta.request_id after commit. The admission enqueues StartAdmittedSwampRun. The reply does not wait for host work.
-  G->>S: Start registration<br/>operation-instance-register
-  %%> InstanceRegisterResult renders each member using forInstanceMember, rechecking Instance, Node, owner and hash. Supply member kind and any member-specific environment vault descriptor. Bind one parent run.
-  Note over S: Schedule the member<br/>Create, start Processes-0
-  %%> The foreach waits for .env protection and Project setup. Both skip here. Start one operation-process-create child with the registration Operation ID, Node ID and member intent. The registered standalone installer wrapper is outside this path.
-  S->>N: Resolve the account home<br/>one SSH getent
-  %%> This host app-dev Instance's generic unit has a certificate account token. Resolve the admitted user on the target before substituting the home.
-  Note over S: Prepare the definition<br/>one local behavior
-  %%> Render the unit with the observed account home in its certificate paths. Use the already admitted immutable member data.
-  S->>N: Check required mounts<br/>one SSH stat
-  %%> The fresh definition on a non-cloned host checkout has desired running. Check / in one call when the definition declares no mounts.
-  S->>N: Apply the unit<br/>systemd.apply
-  %%> Publish the new unit, reload changed contents, apply the admitted boot policy and start it. The fresh member has activation_pending=false and apply starts it. Both separate reload and restart skip.
-  S->>N: Check the unit<br/>systemd.check
-  %%> Check the actual loaded active unit and the boot policy for this Instance. A host checkout on an active app-dev Node uses on-demand startup, so the active service must be disabled at boot.
-  Note over S: Verify it runs<br/>one native assert
-  %%> The create child asserts the saved compliant, loaded and active state. A successful child satisfies the indexed parent step.
-  Note over S: Settle parent cleanup<br/>Route steps guarded
-  %%> Route acquisition and publication skip for a null Route. Parent release tests the presence of the hold step in the step map. Count any best-effort release callback separately from member work.
-  S-->>G: Read parent history<br/>Create, start Processes-0
-  %%> Read the registration run, using the indexed member selector when no Route ran. InstanceRegisterResult requires success for every requested effect.
-  Note over G: Complete registration<br/>checkout facts · member state
-  %%> Project recorded checkout facts. Complete the admitted member from its indexed step status, store its activation hash and runtime state, activate the Instance and clear first_setup_pending. A failed member can fail the parent with instance.process_create_failed.
-  C->>G: Read the Operation<br/>GET /api/v1/operations/{id}
-  %%> Poll until terminal using the admitted ID. Observational HTTP requests are counted separately from runtime invocations.
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=intent tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>member hooks
+  participant N as Target Node<br/>executor
+  CLI->>GW: Repair the host checkout<br/>POST /api/v1/instances/register
+  %%> Command:
+  %%> - The app-dev caller repeats an existing registration with setup enabled, one development unit, no Route and no setup commands. PHP verifies the caller, checkout facts, source identity, Project, Node and existing Instance.
+  Note over GW: Keep registration in PHP<br/>instance.register
+  %%> What it does:
+  %%> - PHP owns reservation, the registration transaction, parent workflow, indexed member step, terminal selection and response. The Process boundary is private to this parent.
+  Note over GW: Member blocked at pin<br/>executor capability check
+  %%> Requirements:
+  %%> - The member needs stat on / and manager reload after publishing new unit bytes. Neither is available on this host through the pinned executor.
+  %%> - The frame specifies the proposed member work within registration. Parent ownership and ordinary stock registration are independent of candidate availability.
+  opt Required member plan once all gaps are covered
+  GW->>R: Capture eligible members<br/>parent Instance · includeActive
+  %%> Inputs:
+  %%> - After PHP instantiates development definitions, capture same-Instance, definition-backed, non-removing rows in locked ID order, capped at 4096. Enforce the parent Node and retain start_existing for an active Docker member.
+  R-->>GW: Return the captured list<br/>members[] · immutable intent
+  %%> Result:
+  %%> - PHP freezes the IDs, placement, desired state and admitted hashes in its registration transaction. Each transient member view uses the parent Operation ID.
+  GW-->>CLI: Accept registration<br/>HTTP 202 · instance.register
+  %%> Result:
+  %%> - PHP returns its one durable parent Operation and queues the registration start. The start worker prepares member inputs before submitting the parent workflow.
+  GW->>R: Render the member template<br/>parent ID · member ID
+  %%> Inputs:
+  %%> - Recheck the captured Instance, Node, source definition, Process and hash. Carry any required member-scoped environment descriptor. This fixture has none.
+  R-->>GW: Return the template<br/>account token · desired policy
+  %%> Result:
+  %%> - Supply the parent’s indexed member with a unit template and required account. The parent schedules Create, start Processes-0 after environment protection and setup. Its member orders are signed on ORDERS. PHP correlates each RECEIPTS result to the registration, member step and Node.
+  GW->>N: Read the account home<br/>account.read
+  %%> On the Node:
+  %%> - Send the admitted user. Require present and use the canonical NSS home to resolve the certificate paths. A missing account stops member installation.
+  GW->>R: Finish rendering the unit<br/>member view · account receipt
+  %%> Inputs:
+  %%> - Pass the verified home with the captured template to the same private rendering hook.
+  R-->>GW: Return the unit bytes<br/>rendered content digest
+  %%> Result:
+  %%> - The parent can publish these member-specific bytes by digest. Preserve the captured activation hash separately from the rendered host file digest.
+  Note over GW: Blocked: mount check<br/>stat / before apply
+  %%> Required capability:
+  %%> - The running fixture has no explicit mounts and the installer stats /. file.read accepts only absolute paths below root. Its filesystem option also rejects /. Preserve this precondition before publishing the unit.
+  GW->>N: Publish the unit file<br/>file.ensure
+  %%> On the Node:
+  %%> - Set state=file on /etc/systemd/system/<unit> with content.blob.sha256 and the unit owner and mode (root:root, 0644). The change count records whether publication changed the file.
+  Note over GW: Blocked: reload manager<br/>changed unit file · daemon-reload
+  %%> Required capability:
+  %%> - Changed unit bytes require a host systemd manager reload before converging boot and runtime state. file.ensure only writes the file. systemd.unit.ensure performs NeedDaemonReload handling only with Incus at. config.apply reloads a named service.
+  GW->>N: Converge the loaded unit<br/>systemd.unit.ensure
+  %%> On the Node:
+  %%> - For the loaded unit use strict=true, enabled=false, state=running and budget_ms=20000 on a Node reporting systemd.unit.strict_parity. Converge the boot policy and exact active state.
+  GW->>N: Read back the unit<br/>systemd.unit.read
+  %%> On the Node:
+  %%> - Read the admitted unit with budget_ms=20000 after the applicable activation work. Require loaded, active and disabled from load_state, active_state and unit_file_state.
+  GW->>R: Complete the member<br/>indexed outcome · captured member
+  %%> Inputs:
+  %%> - After PHP reads the registration history and indexed member outcome, pass that outcome to the private completion hook. Preserve the member failure used by the parent for instance.process_create_failed.
+  R-->>GW: Return member completion<br/>Process state · activation hash
+  %%> Result:
+  %%> - On success, record the member active and running with its activation hash. A fresh member starts on apply with activation_pending=false, so its extra reload and restart skip.
+  Note over GW: Complete registration<br/>checkout facts · registered=true
+  %%> Result:
+  %%> - PHP evaluates all requested effects, handles guarded Route cleanup, records checkout facts, activates the Instance, clears first_setup_pending and settles the parent. Only member capture, rendering and completion belong to this Process design.
+  CLI->>GW: Read the Operation<br/>GET /api/v1/operations/{id}
+  %%> Result:
+  %%> - Poll the parent registration Operation ID through ordinary PHP ingress. Terminal success requires every applicable verification above.
+  end
