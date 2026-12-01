@@ -1035,6 +1035,8 @@ The probe reads that state again after each read that would answer. When the ins
 
 `answer: "body"` (feature `http.probe.body`) returns `{"body"}` as `output`: the body of the first successful answer that meets the expectation. The encoded body must fit 61,440 bytes (`MAX_OUTPUT_BYTES`, what dispatch admits): the output `{"body": "…"}`, encoded once more as the JSON string the relay's reply carries.
 
+`method: "HEAD"`, `status`, `ca` and `resolve` (feature `http.probe.expect`) add a HEAD request, an expected final status, a trusted CA file and one address. `HEAD` sends `--head` and no body. `status` is an integer from 100 to 599, including 403. When it is present, curl does not get `--fail` and the final status must equal it. When it is absent, a request still requires a final 2xx through `--fail`. `ca` is an absolute PEM path, sent as `--cacert`. `resolve` is `host:port:address`, an IPv4 address or a bracketed IPv6 address, sent as `--resolve`. Neither field adds `--insecure`: TLS hostname checking stays on. An explicit `null` for `status`, `ca` or `resolve` fails `host.input_invalid` before curl runs. An older executor refuses the new fields.
+
 `http.probe` answers these codes:
 
 | Code | When |
@@ -1062,6 +1064,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `http.probe.request` | `http.probe` | `method`, `body`, `headers` and `insecure` |
 | `http.probe.prefix` | `http.probe` | `prefix` |
 | `http.probe.body` | `http.probe` | `answer: "body"` |
+| `http.probe.expect` | `http.probe` | `method: "HEAD"`, `status`, `ca` and `resolve` |
 | `file.read_at` | `file.read` | `at`: the path inside one Incus instance, read through `incus file` alone |
 | `systemd.unit.read_at` | `systemd.unit.read` | `at`: the unit inside one running Incus instance, read as root through `incus exec` |
 | `systemd.unit.restart_at` | `systemd.unit.restart` | `at`: the unit inside one running Incus instance, restarted as root through `incus exec` |

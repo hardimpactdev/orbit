@@ -3,7 +3,7 @@
 //!
 //! An order in main's shape (a positional array, or an object with only `url`, `budget_ms`, `contains` and `lacks`) runs
 //! main's command line and wait, byte for byte. An object with any other option is a request: curl's final status must be
-//! 2xx, read with a fixed `--write-out`, and the state reads and curl share one deadline.
+//! 2xx, or the status the order names, read with a fixed `--write-out`, and the state reads and curl share one deadline.
 //!
 //! With `at`, the Node's own `curl` reads the answer inside the network namespace of one Incus instance on it, entered with
 //! `nsenter --net=/proc/<pid>/ns/net`: nothing runs inside the instance. The pid is the instance's init, from the Incus API's
@@ -91,6 +91,12 @@ struct Request {
     insecure: bool,
     /// `body`: the answer that meets the expectation returns `{"body"}`.
     answer: Option<Answer>,
+    /// The final status the answer must have. Omitted, curl `--fail` requires a 2xx.
+    status: Option<u16>,
+    /// A PEM file of CAs curl trusts for this read. Hostname checking stays on.
+    ca: Option<String>,
+    /// `host:port:address` for curl `--resolve`. The URL's host name is still checked.
+    resolve: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -99,6 +105,8 @@ enum Method {
     Get,
     #[serde(rename = "POST")]
     Post,
+    #[serde(rename = "HEAD")]
+    Head,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -198,6 +206,12 @@ fn shaped(input: &Value) -> bool {
         && TEXTS
             .iter()
             .all(|key| input.get(key).is_none_or(Value::is_string))
+        && ["ca", "resolve"]
+            .iter()
+            .all(|key| input.get(*key).is_none_or(Value::is_string))
+        && input
+            .get("status")
+            .is_none_or(|status| status.as_u64().is_some())
         && input.get("headers").is_none_or(|headers| {
             headers
                 .as_array()
@@ -232,6 +246,12 @@ impl Request {
                 .is_none_or(|body| self.method == Some(Method::Post) && body.len() <= MAX_BODY)
             && self.headers.len() <= MAX_HEADERS
             && self.headers.iter().all(header)
+            && self.status.is_none_or(|status| (100..=599).contains(&status))
+            && self
+                .ca
+                .as_ref()
+                .is_none_or(|path| crate::absolute(path) && crate::bounded(path))
+            && self.resolve.as_ref().is_none_or(|spec| resolve_spec(spec))
     }
 
     fn met(&self, body: &[u8]) -> bool {
@@ -259,7 +279,11 @@ impl Request {
             "--globoff",
             "--silent",
             "--show-error",
-            "--fail",
+        ]));
+        if self.status.is_none() {
+            argv.push("--fail".to_owned());
+        }
+        argv.extend(strings(&[
             "--max-redirs",
             "0",
             "--max-filesize",
@@ -272,6 +296,15 @@ impl Request {
         }
         if self.insecure {
             argv.push("--insecure".to_owned());
+        }
+        if let Some(ca) = &self.ca {
+            argv.extend(["--cacert".to_owned(), ca.clone()]);
+        }
+        if let Some(resolve) = &self.resolve {
+            argv.extend(["--resolve".to_owned(), resolve.clone()]);
+        }
+        if self.method == Some(Method::Head) {
+            argv.push("--head".to_owned());
         }
         for header in &self.headers {
             argv.extend([
@@ -469,11 +502,12 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         return Err(unmet("no successful answer"));
     }
     let status = out.split_off(out.len() - STATUS_DIGITS);
-    if !(status.as_slice() >= b"200".as_slice()
-        && status.as_slice() <= b"299".as_slice()
-        && status.iter().all(u8::is_ascii_digit))
-    {
-        return Err(unmet("the final status is not 2xx"));
+    if !final_status(request, &status) {
+        let detail = match request.status {
+            Some(expected) => format!("the final status is not {expected}"),
+            None => "the final status is not 2xx".to_owned(),
+        };
+        return Err(unmet(&detail));
     }
     if !request.met(&out) {
         return Err(unmet("the answer does not meet the expectation"));
@@ -488,6 +522,66 @@ fn read(system: &impl System, request: &Request, deadline: Instant) -> Result<Ve
         return Err(unmet("the answer came after the budget"));
     }
     Ok(out)
+}
+
+/// The final status is the expected one, or a 2xx when the order names none.
+fn final_status(request: &Request, status: &[u8]) -> bool {
+    let digits = status.len() == STATUS_DIGITS && status.iter().all(u8::is_ascii_digit);
+    match request.status {
+        Some(expected) => digits && status == expected.to_string().as_bytes(),
+        None => digits && status >= b"200" && status <= b"299",
+    }
+}
+
+/// `host:port:address` for `--resolve`: a host name, a port, and an IPv4 address or a bracketed IPv6 address.
+fn resolve_spec(spec: &str) -> bool {
+    let Some((host, rest)) = spec.split_once(':') else {
+        return false;
+    };
+    let Some((port, address)) = rest.split_once(':') else {
+        return false;
+    };
+    host_name(host)
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
+        && (ipv4(address) || bracketed_ipv6(address))
+}
+
+/// A DNS host name: labels of letters, digits and hyphens.
+fn host_name(name: &str) -> bool {
+    (1..=253).contains(&name.len())
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+/// Four decimal octets, without a leading zero.
+fn ipv4(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            (part.len() == 1 || !part.starts_with('0')) && part.parse::<u8>().is_ok()
+        })
+}
+
+/// `[ipv6]`: hex digits and colons inside one pair of brackets.
+fn bracketed_ipv6(text: &str) -> bool {
+    let Some(inner) = text
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+    else {
+        return false;
+    };
+    (2..=39).contains(&inner.len())
+        && inner.contains(':')
+        && !inner.contains(":::")
+        && inner
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
 }
 
 /// curl's exit code when `--max-filesize` stops a transfer.

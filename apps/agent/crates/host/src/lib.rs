@@ -640,6 +640,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (5, "http.probe", &["http.probe.prefix"]),
         // `http.probe` takes `answer: "body"`: the answer that met the expectation returns `{"body"}`, fitted to one reply.
         (5, "http.probe", &["http.probe.body"]),
+        (5, "http.probe", &["http.probe.expect"]),
         // `file.read` takes `at`: the path inside one Incus instance on the Node, read through `incus file` alone.
         (5, "file.read", &["file.read_at"]),
         // `systemd.unit.read` takes `at`: the unit inside one running Incus instance, read as root through `incus exec`.

@@ -722,6 +722,7 @@ mod tests {
             "http.probe.request",
             "http.probe.prefix",
             "http.probe.body",
+            "http.probe.expect",
             "file.read_at",
             "systemd.unit.read_at",
             "systemd.unit.restart_at",
