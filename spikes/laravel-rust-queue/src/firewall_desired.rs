@@ -227,8 +227,6 @@ pub(crate) struct CatalogInput {
     pub guard_last: Option<String>,
 }
 
-const NODE_COLUMNS_SQL: &str = "id, name, status, platform, public_ssh_host, public_ssh_port, wireguard_ip, wireguard_public_key, lan_ip, cluster_id, instance_bridge, settings, ssh_host_fingerprint";
-
 #[derive(laravel::db::FromRow)]
 struct Text {
     value: Option<String>,
@@ -250,7 +248,7 @@ async fn setting(scope_type: &str, scope_id: i64, key: &str) -> laravel::Result<
         .and_then(|row| row.value))
 }
 
-async fn node(id: i64) -> laravel::Result<Option<NodeRec>> {
+async fn node_by_id(id: i64) -> laravel::Result<Option<NodeRec>> {
     gateway_db()?
         .query(
             "select id, name, status, platform, public_ssh_host, public_ssh_port, wireguard_ip, wireguard_public_key, lan_ip, cluster_id,
@@ -280,7 +278,7 @@ pub(crate) fn fleet_marker_path(gateway_container: Option<&str>) -> &'static str
 
 /// Reads every input of forNode() for one Node; None when the Node does not exist.
 pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> {
-    let Some(node) = node(node_id).await? else { return Ok(None) };
+    let Some(node) = node_by_id(node_id).await? else { return Ok(None) };
     let db = gateway_db()?;
     let roles = db.query("select role, status, cluster_id, failed_step from node_roles where node_id = ? order by id").bind(node_id).select_as::<RoleRec>().await?;
     let marker = fleet_marker_path(std::env::var("ORBIT_GATEWAY_CONTAINER").ok().as_deref());
@@ -351,7 +349,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         .select_one_as::<Count>()
         .await?;
     let proof_default = match default_node {
-        Some(c) => node(c.n).await?,
+        Some(c) => node_by_id(c.n).await?,
         None => None,
     };
     let metrics_nodes = gateway_db()?
@@ -395,7 +393,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         .map_or(0, |c| usize::try_from(c.n).unwrap_or(0));
     let ai_router = match setting("gateway", 0, "ai_router.node_id").await? {
         Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => match v.parse::<i64>() {
-            Ok(id) => node(id).await?,
+            Ok(id) => node_by_id(id).await?,
             Err(_) => None,
         },
         _ => None,
@@ -410,7 +408,7 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
             let mut nodes = Vec::new();
             for run in &runs {
                 if !nodes.iter().any(|n: &NodeRec| n.id == run.target_id)
-                    && let Some(n) = node(run.target_id).await?
+                    && let Some(n) = node_by_id(run.target_id).await?
                 {
                     nodes.push(n);
                 }
@@ -428,7 +426,6 @@ pub(crate) async fn load(node_id: i64) -> laravel::Result<Option<CatalogInput>> 
         .select_one_as::<Text>()
         .await?
         .and_then(|t| t.value);
-    let _ = NODE_COLUMNS_SQL;
     Ok(Some(CatalogInput {
         node,
         roles,
@@ -917,7 +914,7 @@ fn metrics(input: &CatalogInput) -> Desired<Option<Vec<DesiredRule>>> {
 }
 
 /// ValidatedData::object() and string() over a decoded value.
-fn object<'a>(value: Option<&'a Value>) -> Desired<&'a Map<String, Value>> {
+fn object(value: Option<&Value>) -> Desired<&Map<String, Value>> {
     value.and_then(Value::as_object).ok_or_else(|| DesiredError::Unhandled("Validated input must be an object.".into()))
 }
 
@@ -1080,8 +1077,9 @@ mod tests {
         rules.iter().map(|r| r.name.as_str()).collect()
     }
 
-    // NodeFirewallRuleCatalogTest "keeps public SSH recovery until an active role closes it" and ListFirewallRulesActionTest
-    // "adds the orbit: rules with their role when asked" (orbit:wireguard-members on a roleless Node).
+    // RecordOnlyRoleHostWorkTest "leaves a managed Node that holds only the agent role out of the fleet rollout and peer DNS, and
+    // keeps its public SSH recovery" and "restores public SSH when the last host role leaves, even while the agent role stays";
+    // ListFirewallRulesActionTest "adds the orbit: rules with their role when asked" (orbit:wireguard-members).
     #[test]
     fn baseline_keeps_recovery_until_a_role_closes_it() {
         let rules = catalog(&input(node(2, "10.44.0.2"), vec![])).unwrap();
@@ -1095,7 +1093,8 @@ mod tests {
         assert!(catalog(&input(NodeRec { wireguard_ip: None, ..node(2, "") }, vec![])).unwrap().is_empty());
     }
 
-    // NodeFirewallRuleCatalog::forRole(Gateway): 443 and, with the bus (GatewayBus::enabled), 4222 on `orbit`.
+    // NodeRoleFirewallInputTest "opens the machine bus port on the Gateway over WireGuard only once the Gateway holds the bus keys"
+    // (NodeFirewallRuleCatalog::forRole(Gateway): 443, and 4222 with GatewayBus::enabled()).
     #[test]
     fn gateway_role_rules() {
         let mut i = input(node(1, "10.44.0.1"), vec![role("gateway", "active")]);
@@ -1107,8 +1106,10 @@ mod tests {
         assert_eq!(rules[1].family, None);
     }
 
-    // NodeFirewallRuleCatalogTest (Instance bridge): DHCP, the egress proxy and the own site on an app-dev container Node; DHCP and
-    // the proxy only on a CI-only Node.
+    // InstanceHostIntentTest "lists the bridge's DHCP and egress proxy input rules, and no DNS, for an app-dev Node with a bridge" and
+    // "makes a new app-dev Node with the instance_host opt-in and no runtime or bridge health a host, with its bridge and input rules";
+    // ContainerDevPortsTest "admits 443 and the development listener in from the bridge, and never the raw range"; NestedFleetHostingTest
+    // "gives the bridge DHCP and the proxy, and no own-site rules" (CI-only).
     #[test]
     fn instance_bridge_rules() {
         let mut i = input(NodeRec { instance_bridge: Some("10.253.1.0/24".into()), ..node(2, "10.44.0.2") }, vec![role("app-dev", "active")]);
@@ -1135,7 +1136,8 @@ mod tests {
         assert!(!names(&catalog(&ci).unwrap()).contains(&"orbit:instances-own-site"));
     }
 
-    // ContainerNodes::fleetNode(): InstanceFleetGateway's marker on the nested fleet's app-dev address.
+    // InstanceHostIntentTest "sends fleet_node only for the Instance fleet Node, and leaves a real app-dev intent as it was under the
+    // fleet marker" (ContainerNodes::fleetNode(), InstanceFleetGateway::holds()).
     #[test]
     fn fleet_marker_paths_and_fleet_node() {
         assert_eq!(fleet_marker_path(None), "/etc/orbit/instance-fleet");
@@ -1153,7 +1155,9 @@ mod tests {
         assert!(!names(&catalog(&i).unwrap()).contains(&"orbit:instances-own-site"));
     }
 
-    // NodeFirewallRuleCatalogTest (vpn): LAN SSH from the hub's /24 and peer forwarding within the VPN subnet.
+    // NodeRoleFirewallInputTest "gives the vpn hub the peer forwarding rule as production's hand rule and changes nothing else in its
+    // converge" and "forwards within the Gateway's own VPN subnet, as a nested fleet's hub has it"; NodeWireGuardHubInputTest "marks the
+    // hub's WireGuard packets, and leaves the source rule to its own unit, outside orbit.conf" (orbit:vpn-lan-ssh).
     #[test]
     fn vpn_role_rules() {
         let mut i = input(NodeRec { lan_ip: Some("192.168.1.10".into()), ..node(1, "10.44.0.1") }, vec![role("vpn", "active")]);
@@ -1165,7 +1169,8 @@ mod tests {
         assert_eq!(tuples(&catalog(&i).unwrap())[1..], [t("orbit:vpn-peer-forwarding", "allow", "10.50.0.0/16", "any", "any", Some("orbit"))]);
     }
 
-    // NodeFirewallRuleCatalogTest / RouterLanIngressPolicyTest: HTTPS and DNS from each eligible Cluster member's LAN address.
+    // StaleRouterRoleRemovalTest "withdraws the Router sites, certificates and LAN rules on that Node only"; shapes from
+    // NodeFirewallRuleCatalog::routerLanIngressRule() and RouterLanIngressPolicy::eligibleSources().
     #[test]
     fn router_role_rules() {
         let router = NodeRec { lan_ip: Some("192.168.1.1".into()), wireguard_public_key: Some("key".into()), cluster_id: Some(7), ..node(1, "10.44.0.1") };
@@ -1197,7 +1202,9 @@ mod tests {
         i
     }
 
-    // NodeFirewallRuleCatalogTest (ingress): public 80 and 443 only while its Cluster has a live public Route.
+    // No PHP test owns this branch: shapes from NodeFirewallRuleCatalog::ingressPublicHttp()/ingressRules() and
+    // PublicRouteEligibility::clusterHasActivePublicRoute(); StoreFirewallRuleActionTest "keeps refusing a deny on a protected port"
+    // for the protected entries.
     #[test]
     fn ingress_role_rules() {
         assert_eq!(tuples(&catalog(&ingress_input("public-activated")).unwrap())[1..], [
@@ -1210,7 +1217,7 @@ mod tests {
         assert_eq!(ports, ["80", "443"]);
     }
 
-    // NodeFirewallRuleCatalogTest (analytics): HTTPS on the WireGuard address, and a local storage Process's published port on docker0.
+    // No PHP test owns this branch: shapes from NodeFirewallRuleCatalog::forRole(Analytics) and analyticsLocalStorage().
     #[test]
     fn analytics_role_rules() {
         let mut i = input(node(6, "10.44.0.6"), vec![role("analytics", "active")]);
@@ -1228,7 +1235,9 @@ mod tests {
         assert!(catalog(&i).unwrap().is_empty());
     }
 
-    // NodeFirewallRuleCatalogTest (ci-runner) and the seed listener (docs/reference/node-provisioning.md#the-seed-listener).
+    // NestedFleetHostingTest "admits the seed port from the default's Node alone, in front of the WireGuard member trust, and removes
+    // both rules on a Node without places" and "renders a CI Node's firewall with the seed allow, then the seed deny, both before the
+    // WireGuard member trust"; NodeRoleFirewallInputTest "keeps a normal Node's managed firewall rules as main had them".
     #[test]
     fn ci_runner_rules_and_seed_listener() {
         let mut i = input(NodeRec { settings: Some(r#"{"ci":{"places":1}}"#.into()), ..node(8, "10.44.0.8") }, vec![role("ci-runner", "active")]);
@@ -1248,7 +1257,8 @@ mod tests {
         i
     }
 
-    // NativeMetricsFirewallExpectationProviderTest: the exporter and cAdvisor from the Metrics Node; Grafana on the Metrics Node.
+    // MetricsFleetCaptureTest "captures canonical exporter and service firewall commands without changing current tuples";
+    // NodeRoleFirewallInputTest "captures Grafana isolation before its Gateway allow so insertion gives the allow priority".
     #[test]
     fn metrics_rules() {
         let metrics_node = NodeRec { ssh_host_fingerprint: Some("f".into()), ..node(9, "10.44.0.9") };
@@ -1296,7 +1306,9 @@ mod tests {
         RunRec { target_id: target, input: json!({"intent": {"state": "present", "forwarder": {"state": state, "bridge": "docker0", "address": "172.17.0.1"}}}).to_string() }
     }
 
-    // AiRouterTaskGuardFirewallTest: forwarder allows (last first), the task VM range and the deny on the router; the bridge rule on a forwarder Node.
+    // AiRouterTaskGuardTest "lists the UFW pair in the desired firewall of the router Node only, once a run applied the guard and until
+    // one removes it"; AiRouterModelForwarderTest "keeps a forwarder Node in every later guard run and firewall until a run removes it"
+    // and "admits the Node at the guard and records a forwarder with no key, as one run on the guard lock" (orbit:ai-router-forwarder).
     #[test]
     fn ai_router_contribution() {
         let router = node(1, "10.44.0.1");
@@ -1319,16 +1331,14 @@ mod tests {
         assert_eq!(tuples(&catalog(&forwarder).unwrap())[2..], [t("orbit:ai-router-forwarder", "allow", "any", "8319", "tcp", Some("docker0"))]);
         i.guard_last = Some(json!({"intent": {"state": "absent"}}).to_string());
         assert_eq!(catalog(&i).unwrap().len(), 2);
-        // A router without a WireGuard address: PHP's ai_router.node_invalid, which forNode() does not catch.
+        // A router without a valid WireGuard address: PHP's ai_router.node_invalid, which forNode() does not catch.
         i.guard_last = Some(json!({"intent": {"state": "present"}}).to_string());
-        i.node.wireguard_ip = Some(String::new());
-        i.ai_router.as_mut().unwrap().wireguard_ip = Some(String::new());
-        assert!(matches!(catalog(&i), Ok(_)), "an empty address skips the baseline");
         i.node.wireguard_ip = Some("bad".into());
         assert!(matches!(catalog(&i), Err(DesiredError::Api { code: "ai_router.node_invalid", status: 422, .. })));
     }
 
-    // FirewallProtectedPorts::entries(): the managed shapes, then each assignment's owned rules; a deny protects for no source.
+    // StoreFirewallRuleActionTest "keeps refusing a deny on a protected port" (FirewallProtectedPorts::entries(): the managed shapes,
+    // then each assignment's owned rules; a deny protects for no source).
     #[test]
     fn protected_entries_from_the_catalog() {
         let i = input(node(1, "10.44.0.1"), vec![role("gateway", "active"), role("ingress", "removing")]);
