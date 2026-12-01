@@ -15,6 +15,7 @@ use crate::{connect, input, not_converged, plain, Failure, State, NAME};
 #[non_exhaustive]
 pub enum ProfileRead {
     /// Incus holds no such profile. A missing project reads the same.
+    /// A profile another project owns is an error.
     Absent,
     /// The profile as Incus holds it.
     Present {
@@ -56,13 +57,15 @@ struct ReadInput {
     timeout_ms: u64,
 }
 
-/// Replace one profile's description, configuration and devices, or remove the profile when nothing uses it.
+/// Merge one profile's description and admitted keys, or remove the profile when nothing uses it.
 ///
-/// Present writes exactly the maps the Gateway sends. The Gateway reads first when it must keep a key. A repeat answers 0.
+/// Present reads the profile and merges the given description, configuration keys and device properties into that
+/// document, under the `ETag` of that read. A key or device property the order omits stays. A repeat answers 0.
 ///
 /// # Errors
 ///
-/// `incus.input_invalid`, `incus.profile_in_use`, `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
+/// `incus.input_invalid`, `incus.project_missing`, `incus.project_profiles_not_owned`, `incus.profile_in_use`,
+/// `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
 pub fn profile_ensure(raw: &Value) -> Result<u32, Failure> {
     let input: EnsureInput = input(raw)?;
     if !wanted(&input) {
@@ -79,12 +82,14 @@ pub fn profile_ensure(raw: &Value) -> Result<u32, Failure> {
     let path = format!("/1.0/profiles/{}?project={}", input.name, input.project);
     let found = client.get(&path)?;
     match input.state {
-        State::Absent => remove(&client, &path, &input.name, found),
+        State::Absent => remove(&client, &path, &input.project, &input.name, found),
         State::Present => apply(&client, &path, &input, found),
     }
 }
 
 /// Read one profile. It never writes.
+///
+/// The profile's `name` and `project` must be the ones named.
 ///
 /// # Errors
 ///
@@ -100,7 +105,7 @@ pub fn profile_read(raw: &Value) -> Result<ProfileRead, Failure> {
     let Some((profile, _)) = client.get(&path)? else {
         return Ok(ProfileRead::Absent);
     };
-    present(&profile, &input.name, &path)
+    present(&profile, &input.name, &input.project, &path)
 }
 
 fn wanted(input: &EnsureInput) -> bool {
@@ -188,13 +193,15 @@ fn devices_ok(devices: &BTreeMap<String, BTreeMap<String, String>>) -> bool {
 fn remove(
     client: &crate::NodeSystem,
     path: &str,
+    project: &str,
     name: &str,
     found: Option<(Value, Option<String>)>,
 ) -> Result<u32, Failure> {
     let Some((profile, _)) = found else {
         return Ok(0);
     };
-    owned(&profile, name)?;
+    require_profiles(client, project)?;
+    owned(&profile, name, project)?;
     if users(&profile)? {
         return Err(Failure::new(
             "incus.profile_in_use",
@@ -214,52 +221,152 @@ fn apply(
     input: &EnsureInput,
     found: Option<(Value, Option<String>)>,
 ) -> Result<u32, Failure> {
-    let body = json!({ "description": input.description, "config": input.config, "devices": input.devices });
-    let change = match found {
+    let changed = match found {
         None => {
-            let mut create = body;
-            create["name"] = json!(input.name);
+            require_profiles(client, &input.project)?;
+            let body = json!({
+                "name": input.name,
+                "description": input.description,
+                "config": input.config,
+                "devices": input.devices,
+            });
             client.change(
                 "POST",
                 &format!("/1.0/profiles?project={}", input.project),
-                Some(&create),
+                Some(&body),
                 None,
             )
         }
         Some((profile, etag)) => {
-            owned(&profile, &input.name)?;
-            if same(&profile, input) {
+            require_profiles(client, &input.project)?;
+            owned(&profile, &input.name, &input.project)?;
+            if holds(&profile, input) {
                 return Ok(0);
             }
+            let body = merged(&profile, input)?;
             client.change("PUT", path, Some(&body), etag.as_deref())
         }
     };
-    change?;
+    changed?;
     match client.get(path)? {
-        Some((profile, _)) if same(&profile, input) => Ok(1),
+        Some((profile, _))
+            if profile.get("name").and_then(Value::as_str) == Some(input.name.as_str())
+                && holds(&profile, input) =>
+        {
+            Ok(1)
+        }
         _ => Err(not_converged(&input.name)),
     }
 }
 
-fn same(profile: &Value, input: &EnsureInput) -> bool {
+/// Refuses a project whose profiles Incus keeps in `default`.
+fn require_profiles(client: &crate::NodeSystem, project: &str) -> Result<(), Failure> {
+    let (found, _) = client
+        .get(&format!("/1.0/projects/{project}"))?
+        .ok_or_else(|| Failure::new("incus.project_missing", project.to_owned()))?;
+    if found.get("name").and_then(Value::as_str) != Some(project) {
+        return Err(Failure::new(
+            "incus.api_failed",
+            "the project answer names another project",
+        ));
+    }
+    let flag = found
+        .get("config")
+        .and_then(|config| config.get("features.profiles"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let owner = if incus_true(flag) { project } else { "default" };
+    if owner == project {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            "incus.project_profiles_not_owned",
+            format!("{project} uses the default project's profiles"),
+        ))
+    }
+}
+
+/// Whether Incus reads a project-feature value as on.
+fn incus_true(value: &str) -> bool {
+    value.eq_ignore_ascii_case("true")
+        || value == "1"
+        || value.eq_ignore_ascii_case("yes")
+        || value.eq_ignore_ascii_case("on")
+}
+
+/// The profile from this read, with the order's description and admitted keys written over it.
+fn merged(profile: &Value, input: &EnsureInput) -> Result<Value, Failure> {
+    let mut config = string_field(profile.get("config"))?;
+    for (key, value) in &input.config {
+        config.insert(key.clone(), value.clone());
+    }
+    let mut devices = device_field(profile.get("devices"))?;
+    for (name, device) in &input.devices {
+        let slot = devices.entry(name.clone()).or_default();
+        for (key, value) in device {
+            slot.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(json!({
+        "description": input.description,
+        "config": config,
+        "devices": devices,
+    }))
+}
+
+fn holds(profile: &Value, input: &EnsureInput) -> bool {
     profile
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or("")
         == input.description
-        && string_map(profile.get("config").unwrap_or(&json!({}))).as_ref() == Some(&input.config)
-        && device_map(profile.get("devices").unwrap_or(&json!({}))).as_ref() == Some(&input.devices)
+        && keys_hold(profile.get("config"), &input.config)
+        && input.devices.iter().all(|(name, device)| {
+            keys_hold(
+                profile.get("devices").and_then(|devices| devices.get(name)),
+                device,
+            )
+        })
 }
 
-fn owned(profile: &Value, name: &str) -> Result<(), Failure> {
-    if profile.get("name").and_then(Value::as_str) == Some(name) {
-        Ok(())
-    } else {
-        Err(Failure::new(
+fn keys_hold(current: Option<&Value>, wanted: &BTreeMap<String, String>) -> bool {
+    wanted.iter().all(|(key, value)| {
+        current.and_then(|map| map.get(key)).and_then(Value::as_str) == Some(value.as_str())
+    })
+}
+
+fn string_field(value: Option<&Value>) -> Result<BTreeMap<String, String>, Failure> {
+    match value {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(value) => string_map(value)
+            .ok_or_else(|| Failure::new("incus.api_failed", "config is not a map of strings")),
+    }
+}
+
+fn device_field(
+    value: Option<&Value>,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, Failure> {
+    match value {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(value) => device_map(value)
+            .ok_or_else(|| Failure::new("incus.api_failed", "devices is not a map of string maps")),
+    }
+}
+
+fn owned(profile: &Value, name: &str, project: &str) -> Result<(), Failure> {
+    if profile.get("name").and_then(Value::as_str) != Some(name) {
+        return Err(Failure::new(
             "incus.api_failed",
             "the profile answer names another profile",
-        ))
+        ));
     }
+    if profile.get("project").and_then(Value::as_str) != Some(project) {
+        return Err(Failure::new(
+            "incus.api_failed",
+            "the profile belongs to another project",
+        ));
+    }
+    Ok(())
 }
 
 fn users(profile: &Value) -> Result<bool, Failure> {
@@ -270,9 +377,9 @@ fn users(profile: &Value) -> Result<bool, Failure> {
     }
 }
 
-fn present(profile: &Value, name: &str, path: &str) -> Result<ProfileRead, Failure> {
+fn present(profile: &Value, name: &str, project: &str, path: &str) -> Result<ProfileRead, Failure> {
     let malformed = |what: &str| Failure::new("incus.api_failed", format!("{path}: {what}"));
-    owned(profile, name)?;
+    owned(profile, name, project)?;
     let description = profile
         .get("description")
         .and_then(Value::as_str)
@@ -340,6 +447,13 @@ mod tests {
         })
     }
 
+    fn owns(fake: &Fake) {
+        fake.insert(
+            "/1.0/projects/proj",
+            json!({"name": "proj", "config": {"features.profiles": "true"}}),
+        );
+    }
+
     fn ensure(socket: &str, state: &str, extra: &Value) -> Value {
         let mut body = json!({
             "socket": socket, "project": "proj", "name": "default", "state": state, "timeout_ms": 5000
@@ -355,6 +469,7 @@ mod tests {
     #[test]
     fn a_missing_profile_is_created_and_a_repeat_only_reads() {
         let fake = Fake::new();
+        owns(&fake);
         let body = ensure(
             &fake.socket(),
             "present",
@@ -363,7 +478,7 @@ mod tests {
         assert_eq!(profile_ensure(&body).expect("create"), 1);
         assert_eq!(profile_ensure(&body).expect("again"), 0);
         let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
-        assert_eq!(methods, ["GET", "POST", "GET", "GET"]);
+        assert_eq!(methods, ["GET", "GET", "POST", "GET", "GET", "GET"]);
         let doc = fake
             .doc("/1.0/profiles/default?project=proj")
             .expect("stored");
@@ -374,9 +489,10 @@ mod tests {
     #[test]
     fn a_differing_device_is_replaced_and_a_repeat_only_reads() {
         let fake = Fake::new();
+        owns(&fake);
         fake.insert(
             "/1.0/profiles/default?project=proj",
-            json!({ "name": "default", "description": "runtime", "config": config(), "devices": { "root": { "type": "disk", "path": "/", "pool": "old" } }, "used_by": [] }),
+            json!({ "name": "default", "project": "proj", "description": "runtime", "config": config(), "devices": { "root": { "type": "disk", "path": "/", "pool": "old" } }, "used_by": [] }),
         );
         fake.insert(
             "/1.0/profiles/other?project=proj",
@@ -388,8 +504,8 @@ mod tests {
             &json!({ "description": "runtime", "config": config(), "devices": device() }),
         );
         assert_eq!(profile_ensure(&body).expect("put"), 1);
-        assert_eq!(fake.calls()[1].method, "PUT");
-        assert_eq!(fake.calls()[1].if_match.as_deref(), Some("\"t1\""));
+        assert_eq!(fake.calls()[2].method, "PUT");
+        assert_eq!(fake.calls()[2].if_match.as_deref(), Some("\"t1\""));
         assert_eq!(profile_ensure(&body).expect("again"), 0);
         assert_eq!(
             fake.doc("/1.0/profiles/default?project=proj").expect("doc")["devices"]["root"]["pool"],
@@ -417,7 +533,7 @@ mod tests {
         assert_eq!(profile_read(&read).expect("absent"), ProfileRead::Absent);
         fake.insert(
             "/1.0/profiles/default?project=proj",
-            json!({ "name": "default", "description": "runtime", "config": config(), "devices": device(), "used_by": null }),
+            json!({ "name": "default", "project": "proj", "description": "runtime", "config": config(), "devices": device(), "used_by": null }),
         );
         let present = profile_read(&read).expect("present");
         assert!(matches!(present, ProfileRead::Present { used_by, .. } if used_by.is_empty()));
@@ -435,7 +551,11 @@ mod tests {
             json!({ "type": "disk", "path": "/", "pool": "default", "dependent": "true" }),
         ];
         for device in bad {
-            let body = ensure(&socket, "present", &json!({ "devices": { "root": device } }));
+            let body = ensure(
+                &socket,
+                "present",
+                &json!({ "devices": { "root": device } }),
+            );
             assert_eq!(
                 profile_ensure(&body).expect_err("device").code,
                 "incus.input_invalid"
@@ -451,9 +571,10 @@ mod tests {
             "incus.input_invalid"
         );
         assert_eq!(fake.calls(), Vec::new());
+        owns(&fake);
         fake.insert(
             "/1.0/profiles/default?project=proj",
-            json!({ "name": "default", "description": "", "config": {}, "devices": {}, "used_by": ["/1.0/instances/app"] }),
+            json!({ "name": "default", "project": "proj", "description": "", "config": {}, "devices": {}, "used_by": ["/1.0/instances/app"] }),
         );
         assert_eq!(
             profile_ensure(&ensure(&socket, "absent", &json!({})))
@@ -467,9 +588,10 @@ mod tests {
     #[test]
     fn an_answer_for_another_name_writes_nothing() {
         let fake = Fake::new();
+        owns(&fake);
         fake.insert(
             "/1.0/profiles/default?project=proj",
-            json!({ "name": "other", "description": "", "config": {}, "devices": {} }),
+            json!({ "name": "other", "project": "proj", "description": "", "config": {}, "devices": {} }),
         );
         let socket = fake.socket();
         let error = profile_ensure(&ensure(
@@ -486,5 +608,179 @@ mod tests {
             "incus.api_failed"
         );
         assert!(fake.calls().iter().all(|call| call.method == "GET"));
+    }
+
+    #[test]
+    fn an_unrelated_config_key_and_device_property_survive_the_merge() {
+        let fake = Fake::new();
+        owns(&fake);
+        fake.insert(
+            "/1.0/profiles/default?project=proj",
+            json!({
+                "name": "default",
+                "project": "proj",
+                "description": "runtime",
+                "config": { "environment.PATH": "/bin:$PATH", "limits.memory": "2GiB" },
+                "devices": {
+                    "root": { "type": "disk", "path": "/", "pool": "old", "size": "20GiB" },
+                    "eth1": { "type": "nic", "name": "eth1", "network": "other" }
+                },
+                "used_by": []
+            }),
+        );
+        let body = ensure(
+            &fake.socket(),
+            "present",
+            &json!({
+                "description": "runtime",
+                "config": { "environment.PATH": "/usr/bin:$PATH" },
+                "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } }
+            }),
+        );
+        assert_eq!(profile_ensure(&body).expect("merge"), 1);
+        let put = fake
+            .calls()
+            .into_iter()
+            .find(|call| call.method == "PUT")
+            .expect("one put");
+        assert_eq!(put.if_match.as_deref(), Some("\"t1\""));
+        assert_eq!(put.body["config"]["limits.memory"], "2GiB");
+        assert_eq!(put.body["devices"]["root"]["size"], "20GiB");
+        assert_eq!(put.body["devices"]["eth1"]["network"], "other");
+        let doc = fake
+            .doc("/1.0/profiles/default?project=proj")
+            .expect("stored");
+        assert_eq!(doc["config"]["limits.memory"], "2GiB");
+        assert_eq!(doc["config"]["environment.PATH"], "/usr/bin:$PATH");
+        assert_eq!(doc["devices"]["root"]["pool"], "default");
+        assert_eq!(doc["devices"]["root"]["size"], "20GiB");
+        assert_eq!(doc["devices"]["eth1"]["network"], "other");
+        assert_eq!(profile_ensure(&body).expect("again"), 0);
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| call.method == "PUT")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_shared_profile_is_not_taken_for_the_projects_own() {
+        let fake = Fake::new();
+        let socket = fake.socket();
+        fake.insert(
+            "/1.0/projects/proj",
+            json!({"name": "proj", "config": {"features.profiles": "false"}}),
+        );
+        let shared = json!({
+            "name": "default",
+            "project": "default",
+            "description": "host",
+            "config": { "user.host": "keep" },
+            "devices": { "root": { "type": "disk", "path": "/", "pool": "host" } },
+            "used_by": []
+        });
+        fake.insert("/1.0/profiles/default?project=default", shared.clone());
+        fake.insert("/1.0/profiles/default?project=proj", shared);
+        let present = ensure(
+            &socket,
+            "present",
+            &json!({
+                "description": "runtime",
+                "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } }
+            }),
+        );
+        assert_eq!(
+            profile_ensure(&present).expect_err("update").code,
+            "incus.project_profiles_not_owned"
+        );
+        assert_eq!(
+            profile_ensure(&ensure(&socket, "absent", &json!({})))
+                .expect_err("delete")
+                .code,
+            "incus.project_profiles_not_owned"
+        );
+        assert_eq!(
+            profile_ensure(&ensure(
+                &socket,
+                "present",
+                &json!({
+                    "name": "other",
+                    "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } }
+                }),
+            ))
+            .expect_err("create")
+            .code,
+            "incus.project_profiles_not_owned"
+        );
+        assert!(fake.doc("/1.0/profiles/other?project=proj").is_none());
+        assert_eq!(
+            fake.doc("/1.0/profiles/default?project=proj")
+                .expect("view")["config"]["user.host"],
+            "keep"
+        );
+        assert_eq!(
+            fake.doc("/1.0/profiles/default?project=default")
+                .expect("host")["devices"]["root"]["pool"],
+            "host"
+        );
+
+        fake.insert(
+            "/1.0/projects/proj",
+            json!({"name": "proj", "config": {"features.profiles": "true"}}),
+        );
+        assert_eq!(
+            profile_ensure(&present).expect_err("owner").code,
+            "incus.api_failed"
+        );
+        assert_eq!(
+            profile_read(&json!({
+                "socket": socket, "project": "proj", "name": "default", "timeout_ms": 5000
+            }))
+            .expect_err("read")
+            .code,
+            "incus.api_failed"
+        );
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+        assert_eq!(
+            fake.doc("/1.0/profiles/default?project=proj")
+                .expect("view")["config"]["user.host"],
+            "keep"
+        );
+    }
+
+    #[test]
+    fn the_default_project_owns_its_profiles_when_the_flag_is_off() {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0/projects/default",
+            json!({"name": "default", "config": {"features.profiles": "false"}}),
+        );
+        fake.insert(
+            "/1.0/profiles/local?project=default",
+            json!({
+                "name": "local",
+                "project": "default",
+                "description": "",
+                "config": { "limits.cpu": "2" },
+                "devices": {},
+                "used_by": []
+            }),
+        );
+        let body = json!({
+            "socket": fake.socket(),
+            "project": "default",
+            "name": "local",
+            "state": "present",
+            "timeout_ms": 5000,
+            "config": { "environment.PATH": "/usr/bin:$PATH" }
+        });
+        assert_eq!(profile_ensure(&body).expect("owned"), 1);
+        let doc = fake
+            .doc("/1.0/profiles/local?project=default")
+            .expect("stored");
+        assert_eq!(doc["config"]["environment.PATH"], "/usr/bin:$PATH");
+        assert_eq!(doc["config"]["limits.cpu"], "2");
     }
 }
