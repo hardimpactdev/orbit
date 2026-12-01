@@ -57,10 +57,52 @@ struct CheckoutInput {
     add: Option<WorktreeAdd>,
     /// Remove this linked work tree from `repository` (feature `git.checkout.worktree`).
     #[serde(default)]
-    remove: bool,
+    remove: Removal,
     /// The repository that owns the linked work tree `remove` drops.
     #[serde(default, deserialize_with = "crate::given")]
     repository: Option<String>,
+}
+
+/// Whether this order drops the linked work tree. The order still sends `remove` as a boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Removal {
+    #[default]
+    Keep,
+    Drop,
+}
+
+impl<'de> Deserialize<'de> for Removal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
+            Self::Drop
+        } else {
+            Self::Keep
+        })
+    }
+}
+
+/// Whether local changes give way. The order still sends `destructive` as a boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalChanges {
+    Keep,
+    Discard,
+}
+
+impl LocalChanges {
+    fn of(input: &CheckoutInput) -> Self {
+        if input.destructive {
+            Self::Discard
+        } else {
+            Self::Keep
+        }
+    }
+}
+
+/// Whether this order just registered the work tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Registration {
+    Existing,
+    Created,
 }
 
 /// One linked work tree to add, detached at `start`.
@@ -177,16 +219,28 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
         // The reset's target is checked before the switch moves anything.
         guard_tree(system, &tree, reset)?;
     }
-    let mut changes = match recreated {
+    let changes = match recreated {
         Some(plan) => recreate(system, &tree, wanted, &plan)?,
         None => switch(system, &tree, wanted, start, rename_from)?,
     };
+    after_switch(system, &tree, wanted, reset, &input, changes)
+}
+
+/// Resets and cleans after the switch, then reads the branch back.
+fn after_switch(
+    system: &NodeSystem,
+    tree: &Path,
+    wanted: &str,
+    reset: Option<&str>,
+    input: &CheckoutInput,
+    mut changes: u32,
+) -> Result<CheckedOut, Failure> {
     if let Some(reset) = reset {
-        if head(system, &tree)?.as_deref() != Some(reset) || dirty(system, &tree)? {
-            guard_tree(system, &tree, reset)?;
+        if head(system, tree)?.as_deref() != Some(reset) || dirty(system, tree)? {
+            guard_tree(system, tree, reset)?;
             system.text(
                 CODE,
-                &tree,
+                tree,
                 &[
                     "reset",
                     "--quiet",
@@ -198,22 +252,21 @@ pub fn checkout(system: &NodeSystem, input: &Value) -> Result<CheckedOut, Failur
             )?;
             changes += 1;
         }
-        if dirty(system, &tree)? {
+        if dirty(system, tree)? {
             return Err(Failure::new(CODE, "tracked files differ after the reset"));
         }
     }
-    if input.clean && untracked(system, &tree)? > 0 {
-        system.text(CODE, &tree, &["clean", "--quiet", "--force", "-d", "--"])?;
-        if untracked(system, &tree)? > 0 {
+    if input.clean && untracked(system, tree)? > 0 {
+        system.text(CODE, tree, &["clean", "--quiet", "--force", "-d", "--"])?;
+        if untracked(system, tree)? > 0 {
             return Err(Failure::new(CODE, "untracked files remain after clean"));
         }
         changes += 1;
     }
-    let after = head_branch(system, CODE, &tree)?;
-    let head =
-        head(system, &tree)?.ok_or_else(|| Failure::new(CODE, "the branch has no commit"))?;
+    let after = head_branch(system, CODE, tree)?;
+    let head = head(system, tree)?.ok_or_else(|| Failure::new(CODE, "the branch has no commit"))?;
     if after.as_deref() != Some(wanted)
-        || resolve(system, CODE, &tree, &format!("refs/heads/{wanted}"))?.as_deref()
+        || resolve(system, CODE, tree, &format!("refs/heads/{wanted}"))?.as_deref()
             != Some(head.as_str())
         || reset.is_some_and(|reset| reset != head)
     {
@@ -611,8 +664,9 @@ fn special(
     input: &CheckoutInput,
     tree: &Path,
 ) -> Result<Option<CheckedOut>, Failure> {
-    let chosen =
-        u8::from(input.detach.is_some()) + u8::from(input.add.is_some()) + u8::from(input.remove);
+    let chosen = u8::from(input.detach.is_some())
+        + u8::from(input.add.is_some())
+        + u8::from(input.remove == Removal::Drop);
     if chosen == 0 {
         if input.repository.is_some() {
             return Err(invalid("repository goes only with remove"));
@@ -636,13 +690,20 @@ fn special(
     }
     let system = &system.targeted(input.at.as_ref(), None)?;
     if let Some(revision) = input.detach.as_deref() {
-        return detach(system, tree, revision, input.destructive).map(Some);
+        return detach(system, tree, revision, LocalChanges::of(input)).map(Some);
     }
     if let Some(add) = &input.add {
         if input.repository.is_some() {
             return Err(invalid("add takes its repository inside add"));
         }
-        return worktree_add(system, tree, add, input.destructive, input.at.as_ref()).map(Some);
+        return worktree_add(
+            system,
+            tree,
+            add,
+            LocalChanges::of(input),
+            input.at.as_ref(),
+        )
+        .map(Some);
     }
     let repository = input
         .repository
@@ -652,7 +713,7 @@ fn special(
         system,
         tree,
         repository,
-        input.destructive,
+        LocalChanges::of(input),
         input.at.as_ref(),
     )
     .map(Some)
@@ -665,7 +726,7 @@ fn detach(
     system: &NodeSystem,
     tree: &Path,
     revision: &str,
-    destructive: bool,
+    local: LocalChanges,
 ) -> Result<CheckedOut, Failure> {
     require_repository(system, CODE, tree, crate::Kind::WorkTree)?;
     nested_repositories(system, tree)?;
@@ -675,7 +736,7 @@ fn detach(
         && head(system, tree)?.as_deref() == Some(commit.as_str());
     let mut changes = 0;
     if already {
-        if destructive && dirty(system, tree)? {
+        if local == LocalChanges::Discard && dirty(system, tree)? {
             guard_index(system, tree)?;
             guard_tree(system, tree, &commit)?;
             reset_hard(system, tree, &commit)?;
@@ -683,7 +744,7 @@ fn detach(
         }
     } else {
         guard_tree(system, tree, &commit)?;
-        if destructive {
+        if local == LocalChanges::Discard {
             guard_index(system, tree)?;
             system.text(
                 CODE,
@@ -723,7 +784,7 @@ fn detach(
     if ref_tips(system, tree)? != tips {
         return Err(Failure::new(CODE, "a ref moved"));
     }
-    if destructive && dirty(system, tree)? {
+    if local == LocalChanges::Discard && dirty(system, tree)? {
         return Err(Failure::new(CODE, "tracked files differ after the detach"));
     }
     Ok(CheckedOut {
@@ -783,7 +844,7 @@ fn worktree_add(
     system: &NodeSystem,
     tree: &Path,
     add: &WorktreeAdd,
-    destructive: bool,
+    local: LocalChanges,
     at: Option<&crate::At>,
 ) -> Result<CheckedOut, Failure> {
     let repository = path(&add.repository, "repository")?;
@@ -832,49 +893,21 @@ fn worktree_add(
             "the work tree is registered at another commit or on a branch",
         ));
     }
-    if add.checkout {
-        require_repository(system, CODE, tree, crate::Kind::WorkTree)?;
-        nested_repositories(system, tree)?;
-        guard_tree(system, tree, &commit)?;
-        if tracked_differs(system, tree)? {
-            if !created && !destructive {
-                return Err(Failure::new(
-                    REFUSED,
-                    "the work tree has local changes and destructive is not set",
-                ));
-            }
-            let populated = if created {
-                system
-                    .text(
-                        CODE,
-                        tree,
-                        &[
-                            "checkout",
-                            "--quiet",
-                            "--detach",
-                            "--no-recurse-submodules",
-                            "--end-of-options",
-                            "HEAD",
-                        ],
-                    )
-                    .map(|_| ())
+    if add.checkout
+        && populate_tracked(
+            system,
+            &repository,
+            tree,
+            &commit,
+            if created {
+                Registration::Created
             } else {
-                reset_hard(system, tree, &commit)
-            };
-            if let Err(failure) = populated {
-                if created {
-                    let _ = remove_created(system, &repository, tree);
-                }
-                return Err(failure);
-            }
-            changes = 1;
-            if let Err(failure) = nested_repositories(system, tree) {
-                if created {
-                    let _ = remove_created(system, &repository, tree);
-                }
-                return Err(failure);
-            }
-        }
+                Registration::Existing
+            },
+            local,
+        )?
+    {
+        changes = 1;
     }
     let after = worktree_list(system, &repository)?;
     let registered = after
@@ -904,6 +937,61 @@ fn worktree_add(
     })
 }
 
+/// Populates tracked files after a work tree is registered. Answers whether anything changed. A failure after this order
+/// created the registration removes it again.
+fn populate_tracked(
+    system: &NodeSystem,
+    repository: &Path,
+    tree: &Path,
+    commit: &str,
+    registration: Registration,
+    local: LocalChanges,
+) -> Result<bool, Failure> {
+    require_repository(system, CODE, tree, crate::Kind::WorkTree)?;
+    nested_repositories(system, tree)?;
+    guard_tree(system, tree, commit)?;
+    if !tracked_differs(system, tree)? {
+        return Ok(false);
+    }
+    if registration == Registration::Existing && local == LocalChanges::Keep {
+        return Err(Failure::new(
+            REFUSED,
+            "the work tree has local changes and destructive is not set",
+        ));
+    }
+    let populated = if registration == Registration::Created {
+        system
+            .text(
+                CODE,
+                tree,
+                &[
+                    "checkout",
+                    "--quiet",
+                    "--detach",
+                    "--no-recurse-submodules",
+                    "--end-of-options",
+                    "HEAD",
+                ],
+            )
+            .map(|_| ())
+    } else {
+        reset_hard(system, tree, commit)
+    };
+    if let Err(failure) = populated {
+        if registration == Registration::Created {
+            let _ = remove_created(system, repository, tree);
+        }
+        return Err(failure);
+    }
+    if let Err(failure) = nested_repositories(system, tree) {
+        if registration == Registration::Created {
+            let _ = remove_created(system, repository, tree);
+        }
+        return Err(failure);
+    }
+    Ok(true)
+}
+
 /// Drops the linked work tree at `tree` from `repository`. A path that is already unregistered and absent answers 0. The
 /// repository's own work tree, every other registration and every branch tip stay. `destructive` removes a work tree Git
 /// would otherwise keep for local changes.
@@ -911,7 +999,7 @@ fn worktree_remove(
     system: &NodeSystem,
     tree: &Path,
     repository: &str,
-    destructive: bool,
+    local: LocalChanges,
     at: Option<&crate::At>,
 ) -> Result<CheckedOut, Failure> {
     let repository = path(repository, "repository")?;
@@ -952,7 +1040,7 @@ fn worktree_remove(
         ));
     }
     let path = tree.display().to_string();
-    let args: &[&str] = if destructive {
+    let args: &[&str] = if local == LocalChanges::Discard {
         &["worktree", "remove", "--force", "--", &path]
     } else {
         &["worktree", "remove", "--", &path]
