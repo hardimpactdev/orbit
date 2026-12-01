@@ -151,13 +151,24 @@ def column_parts(column):
     opts = column[2] if len(column) > 2 and isinstance(column[2], dict) else {}
     return column[0], column[1], opts
 
-def mysql_column_row(column):
+def mysql_table_collation(table):
+    named = table.get("collation")
+    if named:
+        return named
+    return state.get("mysql_collation", "utf8mb4_0900_ai_ci")
+
+def mysql_server_collation():
+    return state.get("mysql_server_collation", state.get("mysql_collation", "utf8mb4_0900_ai_ci"))
+
+def mysql_column_row(column, table):
     name, kind, opts = column_parts(column)
     default = opts.get("default")
     textual = kind in ("text", "tinytext", "mediumtext", "longtext")
     collation = ""
     if textual:
-        collation = opts.get("collation", state.get("mysql_collation", "utf8mb4_0900_ai_ci"))
+        collation = opts.get("collation", mysql_table_collation(table))
+    elif opts.get("collation"):
+        collation = str(opts["collation"])
     return [name, kind, opts.get("nullable", "YES"), "NULL" if default is None else str(default), opts.get("extra", ""), collation]
 
 def pg_column_row(column):
@@ -235,6 +246,22 @@ def parse_defs(body, quote):
         columns.append([matched.group(1), matched.group(2)])
     return columns
 
+def parse_mysql_defs(body, table_collation):
+    columns = []
+    textual = ("text", "tinytext", "mediumtext", "longtext")
+    for part in body.split(", "):
+        matched = re.fullmatch(r"`([^`]*)` ([A-Za-z]+)(?: COLLATE ([A-Za-z0-9_]+))?", part)
+        if not matched:
+            fail("column")
+        name, kind, collation = matched.group(1), matched.group(2), matched.group(3)
+        column = [name, kind]
+        if kind in textual:
+            column.append({"collation": collation or table_collation})
+        elif collation:
+            fail("collation")
+        columns.append(column)
+    return columns
+
 def parse_mysql_token(token):
     token = token.strip()
     if token == "NULL":
@@ -300,26 +327,22 @@ def handle_snapshot(sql):
     if found:
         txn["next_level"] = found.group(1)
         return True
-    found = re.fullmatch(r"SELECT default_collation_name FROM information_schema\.schemata WHERE schema_name = '([^']*)'", sql)
-    if found:
-        emit([state.get("mysql_collation", "utf8mb4_0900_ai_ci")])
-        return True
-    found = re.fullmatch(r"SELECT engine FROM information_schema\.tables WHERE table_schema = '([^']*)' AND table_name = '([^']*)'", sql)
+    found = re.fullmatch(r"SELECT engine, IFNULL\(table_collation, ''\) FROM information_schema\.tables WHERE table_schema = '([^']*)' AND table_name = '([^']*)'", sql)
     if found:
         table = state.get("mysql_tables", {}).get(found.group(1), {}).get(found.group(2))
         if table is not None:
-            emit([table.get("engine", "InnoDB")])
+            emit([table.get("engine", "InnoDB"), mysql_table_collation(table)])
         return True
     if sql == "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY":
         return True
     if sql == "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ":
         txn["open"] = True
         return True
-    found = re.fullmatch(r"SELECT table_name, engine FROM information_schema\.tables WHERE table_schema = '([^']*)' AND table_type = 'BASE TABLE' ORDER BY table_name", sql)
+    found = re.fullmatch(r"SELECT table_name, engine, IFNULL\(table_collation, ''\) FROM information_schema\.tables WHERE table_schema = '([^']*)' AND table_type = 'BASE TABLE' ORDER BY table_name", sql)
     if found:
         bucket = state.get("mysql_tables", {}).get(found.group(1), {})
         for name in sorted(bucket):
-            emit([name, bucket[name].get("engine", "InnoDB")])
+            emit([name, bucket[name].get("engine", "InnoDB"), mysql_table_collation(bucket[name])])
         return True
     found = re.fullmatch(r"SELECT table_name FROM information_schema\.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name", sql)
     if found and program == "psql":
@@ -349,7 +372,7 @@ def handle_snapshot(sql):
         if table is None:
             fail("table missing")
         for column in table["columns"]:
-            emit(mysql_column_row(column) if program == "mysql" else pg_column_row(column))
+            emit(mysql_column_row(column, table) if program == "mysql" else pg_column_row(column))
         return True
     found = re.fullmatch(r"SELECT .+ FROM `([^`]*)`\.`([^`]*)` ORDER BY .+", sql)
     if found and "HEX(CAST" in sql:
@@ -378,14 +401,15 @@ def handle_snapshot(sql):
             fail("table missing")
         emit_table_rows(table)
         return True
-    found = re.fullmatch(r"CREATE TABLE `([^`]*)`\.`([^`]*)` \((.+)\) ENGINE=InnoDB", sql)
+    found = re.fullmatch(r"CREATE TABLE `([^`]*)`\.`([^`]*)` \((.+)\) ENGINE=InnoDB(?: COLLATE=([A-Za-z0-9_]+))?", sql)
     if found:
-        database, name, body = found.groups()
+        database, name, body, named = found.groups()
         bucket = mysql_tables(database)
         if name in bucket:
             fail("table exists")
         engine = state.get("mysql_stage_engine", "InnoDB")
-        table = {"columns": parse_defs(body, "`"), "rows": []}
+        table_collation = named or mysql_server_collation()
+        table = {"columns": parse_mysql_defs(body, table_collation), "rows": [], "collation": table_collation}
         if engine != "InnoDB":
             table["engine"] = engine
         bucket[name] = table
@@ -1626,10 +1650,16 @@ fn mysql_dumps_a_stable_digest_and_restores_the_named_database() {
     assert_eq!(mysql_restore(&system, &restore).expect("restore"), 1);
     assert_eq!(mysql_restore(&system, &restore).expect("retry"), 0);
     let state = world.state();
+    let restored = &state["mysql_tables"]["copy"]["widgets"];
     assert_eq!(
-        state["mysql_tables"]["copy"]["widgets"],
-        before["mysql_tables"]["app"]["widgets"]
+        restored["rows"],
+        before["mysql_tables"]["app"]["widgets"]["rows"]
     );
+    assert_eq!(restored["columns"][0], json!(["id", "int"]));
+    assert_eq!(restored["columns"][1][0], "name");
+    assert_eq!(restored["columns"][1][1], "text");
+    assert_eq!(restored["columns"][1][2]["collation"], "utf8mb4_0900_ai_ci");
+    assert_eq!(restored["collation"], "utf8mb4_0900_ai_ci");
     assert_eq!(state["mysql_tables"]["app"], before["mysql_tables"]["app"]);
     assert_eq!(
         state["mysql_tables"]["other"],
@@ -1858,7 +1888,7 @@ fn mysql_refuses_a_schema_a_snapshot_cannot_restore() {
         json!({"columns": [["id", "int", {"default": "0"}]], "rows": []}),
         json!({"columns": [["id", "int", {"extra": "auto_increment"}]], "rows": []}),
         json!({"columns": [["id", "int"]], "rows": [], "engine": "MyISAM"}),
-        json!({"columns": [["note", "text", {"collation": "utf8mb4_bin"}]], "rows": [["a"]]}),
+        json!({"columns": [["id", "int", {"collation": "utf8mb4_bin"}]], "rows": []}),
     ];
     for table in cases {
         let world = world(&json!({"mysql_tables": {"app": {"widgets": table}}}));
@@ -1870,23 +1900,57 @@ fn mysql_refuses_a_schema_a_snapshot_cannot_restore() {
 }
 
 #[test]
-fn mysql_refuses_a_text_column_whose_collation_is_not_the_database_default() {
+fn mysql_restore_keeps_a_collation_the_server_default_would_drop() {
     let world = world(&json!({
         "mysql_collation": "utf8mb4_0900_ai_ci",
-        "mysql_tables": {"app": {"widgets": {"columns": [["note", "text", {"collation": "utf8mb4_bin"}]], "rows": [["a"]]}}}
+        "mysql_server_collation": "utf8mb4_general_ci",
+        "mysql_tables": {"app": {"widgets": {
+            "collation": "utf8mb4_unicode_ci",
+            "columns": [
+                ["note", "text", {"collation": "utf8mb4_bin"}],
+                ["id", "int"]
+            ],
+            "rows": [["a", "1"]]
+        }}}
     }));
     let system = system();
-    let error = mysql_dump(&system, &dump_order(&world, "app")).expect_err("collation");
-    assert_eq!(error.code, "mysql.schema_unsupported");
-    assert!(!world.dir.join("app.snap").exists());
-    let calls = world.calls();
-    assert!(calls
+    let dumped = mysql_dump(&system, &dump_order(&world, "app")).expect("dump");
+    let text = fs::read_to_string(world.dir.join("app.snap")).expect("snapshot");
+    assert!(text.contains("utf8mb4_unicode_ci"));
+    assert!(text.contains("utf8mb4_bin"));
+    let order = restore_mysql(&world, "copy", "app", &dumped.sha256);
+    assert_eq!(mysql_restore(&system, &order).expect("restore"), 1);
+    let created: Vec<_> = world
+        .calls()
         .iter()
-        .any(|call| call.stdin.contains("default_collation_name")));
-    assert!(calls
+        .filter(|call| call.stdin.starts_with("CREATE TABLE"))
+        .map(|call| call.stdin.clone())
+        .collect();
+    assert!(created
         .iter()
-        .any(|call| call.stdin.contains("collation_name")));
-    assert!(calls.iter().all(|call| !call.stdin.contains("utf8mb4_bin")));
+        .any(|sql| sql.contains("COLLATE=utf8mb4_unicode_ci")));
+    assert!(created
+        .iter()
+        .any(|sql| sql.contains("COLLATE utf8mb4_bin")));
+    assert!(created
+        .iter()
+        .all(|sql| !sql.contains("utf8mb4_general_ci")));
+    let state = world.state();
+    let table = &state["mysql_tables"]["copy"]["widgets"];
+    assert_eq!(table["collation"], "utf8mb4_unicode_ci");
+    assert_eq!(table["columns"][0][2]["collation"], "utf8mb4_bin");
+    assert_eq!(table["rows"], json!([["a", "1"]]));
+    assert_eq!(mysql_restore(&system, &order).expect("repeat"), 0);
+    let mut state = world.state();
+    state["mysql_tables"]["copy"]["widgets"]["collation"] = json!("utf8mb4_general_ci");
+    state["mysql_tables"]["copy"]["widgets"]["columns"][0][2]["collation"] =
+        json!("utf8mb4_general_ci");
+    put_state(&world, &state);
+    assert_eq!(mysql_restore(&system, &order).expect("repair"), 1);
+    let state = world.state();
+    let table = &state["mysql_tables"]["copy"]["widgets"];
+    assert_eq!(table["collation"], "utf8mb4_unicode_ci");
+    assert_eq!(table["columns"][0][2]["collation"], "utf8mb4_bin");
 }
 
 #[test]
