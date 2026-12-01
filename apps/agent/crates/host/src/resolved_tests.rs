@@ -517,7 +517,7 @@ fn link_ensure_reads_wrapped_multiline_dns_output() {
 
     let unchanged = order("wg0", &servers, &["~a.test"], "no");
     assert_eq!(link_ensure(&fake, &unchanged).expect("unchanged"), 0);
-    assert!(fake.sets().is_empty());
+    assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
 
     let updated_servers = [
         "2001:db8:1::1",
@@ -541,7 +541,7 @@ fn link_ensure_reads_wrapped_multiline_dns_output() {
     assert_eq!(fake.held("zz0").0, strings(&other_servers));
     fake.ran.borrow_mut().clear();
     assert_eq!(link_ensure(&fake, &updated).expect("repeat"), 0);
-    assert!(fake.sets().is_empty());
+    assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
 }
 
 #[test]
@@ -575,7 +575,7 @@ fn link_ensure_reads_wrapped_multiline_domain_output() {
 
     let unchanged = order("wg0", &["10.44.0.1"], &domains, "no");
     assert_eq!(link_ensure(&fake, &unchanged).expect("unchanged"), 0);
-    assert!(fake.sets().is_empty());
+    assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
 
     let updated_domains = [
         "~alpha.internal.example",
@@ -598,7 +598,7 @@ fn link_ensure_reads_wrapped_multiline_domain_output() {
     assert_eq!(fake.held("zz0").1, strings(&other_domains));
     fake.ran.borrow_mut().clear();
     assert_eq!(link_ensure(&fake, &updated).expect("repeat"), 0);
-    assert!(fake.sets().is_empty());
+    assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
 }
 
 #[test]
@@ -628,7 +628,7 @@ fn link_ensure_reconciles_derived_default_route_from_yes_to_no_after_domain_writ
     assert_named(&fake, "wg0", "eth0");
     fake.ran.borrow_mut().clear();
     assert_eq!(link_ensure(&fake, &input).expect("repeat"), 0);
-    assert!(fake.sets().is_empty());
+    assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
 }
 
 #[test]
@@ -654,7 +654,7 @@ fn link_ensure_reconciles_derived_default_route_from_no_to_yes_when_clearing_dom
     assert_named(&fake, "wg0", "eth0");
     fake.ran.borrow_mut().clear();
     assert_eq!(link_ensure(&fake, &input).expect("repeat"), 0);
-    assert!(fake.sets().is_empty());
+    assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
 }
 
 #[test]
@@ -684,5 +684,5 @@ fn link_ensure_reconciles_derived_default_route_from_no_to_yes_when_adding_root_
     assert_named(&fake, "wg0", "eth0");
     fake.ran.borrow_mut().clear();
     assert_eq!(link_ensure(&fake, &input).expect("repeat"), 0);
-    assert!(fake.sets().is_empty());
+    assert_eq!(fake.sets(), Vec::<Vec<String>>::new());
 }
