@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Process and target mechanics of one fixture, run by `fx` as root inside its namespaces. It prints one observation per
+# call and decides no verdicts.
+#   E=<fixture folder> ctl.sh ACTION [ARG...]
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/lib.sh"
+ACTION=$1; shift
+M=$(target_root)
+case $ACTION in
+ufw) in_target chroot "$M" ufw status numbered 2>/dev/null | grep -E '^Status|^\[' ;;
+ufw-disable) in_target chroot "$M" ufw disable >/dev/null 2>&1; echo "ok ufw-disable" ;;
+ufw-enable) in_target chroot "$M" ufw --force enable >/dev/null 2>&1; echo "ok ufw-enable" ;;
+restart-serve) stop_pid serve; start_serve "${1:-}" && echo "ok restart-serve" || echo "serve not listening" ;;
+restart-engine) stop_pid engine; start_engine engine "$E/engine.log" "${1:-}" "${2:-3000}" && echo "ok restart-engine" || echo "engine not ready" ;;
+start-engine2) start_engine engine2 "$E/engine2.log" "${1:-}" "${2:-3000}" && echo "ok start-engine2" || echo "engine2 not ready" ;;
+stop-engine) stop_pid engine; echo "ok stop-engine" ;;
+stop-engine2) stop_pid engine2; echo "ok stop-engine2" ;;
+stop-serve) stop_pid serve; echo "ok stop-serve" ;;
+alive)
+    case $1 in executor) alive_pid "$E/target/executor.pid" ;; *) alive_pid "$E/pid/$1" ;; esac ;;
+stop-executor)
+    pid=$(cat "$E/target/executor.pid")
+    [[ $(tr '\0' ' ' </proc/"$pid"/cmdline 2>/dev/null) == "/usr/local/bin/orbit-agent execute serve " ]] || { echo "not the executor"; exit 0; }
+    kill -TERM "$pid"; for _ in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    echo "ok stop-executor" ;;
+start-executor)
+    setsid nsenter --target "$(cat "$E/target/pid")" --net --mount chroot "$M" /usr/local/bin/orbit-agent execute serve \
+        </dev/null >/dev/null 2>>"$E/target/executor.log" &
+    echo $! >"$E/target/executor.pid"; echo "ok start-executor" ;;
+barrier-launch)
+    BAR=$E/barrier; rm -rf "$BAR"; mkdir -p "$BAR"; chmod 0777 "$BAR"
+    for i in $(seq 1 "$1"); do
+        setsid setpriv --reuid="$AGENT_UID" --regid="$AGENT_GID" --init-groups env RUST_LOG=info SPIKE_RECONCILE_BARRIER="$BAR" \
+            sh -c '"$0" engine:reconcile; echo $? >"$1"' "$B" "$E/reconcile-$i.rc" </dev/null >"$E/reconcile-$i.log" 2>&1 &
+        echo $! >"$E/pid/reconcile-$i"
+    done
+    for _ in $(seq 1 100); do [[ $(ls "$BAR" | grep -c '^ready-') -ge $1 ]] && break; sleep 0.1; done
+    echo "ready $(ls "$BAR" | grep -c '^ready-')" ;;
+barrier-release)
+    touch "$E/barrier/go"; codes=()
+    for f in "$E"/pid/reconcile-*; do
+        i=${f##*-}
+        for _ in $(seq 1 100); do [[ -s $E/reconcile-$i.rc ]] && break; sleep 0.1; done
+        codes+=("$(cat "$E/reconcile-$i.rc" 2>/dev/null || echo timeout)")
+    done
+    echo "done ${codes[*]}" ;;
+publish)
+    printf '%s' "$3" | as_agent env RUST_LOG=warn "$B" bus:publish "$1" "$2" >>"$E/publish.log" 2>&1 && echo ok || echo "publish failed" ;;
+*) echo "unknown action $ACTION" ;;
+esac

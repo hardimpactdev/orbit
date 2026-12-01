@@ -1,0 +1,226 @@
+id: b1f11290-376d-42cd-a6bc-83c9cb46741b
+name: fw-proof-reference
+description: >-
+  allow-http: one real firewall.allow through the Rust Gateway and the real executor, on a disposable fixture, with the cases
+  file's new-restricted-allow expectations (swamp/proof/firewall/allow.cases.yaml): a blocked port with a reachable control
+  port, the allow, the terminal Operation, the target's actual ufw rows and traffic, the record, the bus order and receipt,
+  and the negative (the rule's row removed, the source no longer connects). Swamp runs the steps, asserts and cleans up.
+version: 1
+tags: {proof: firewall.allow, case: allow-http}
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^[a-z0-9][a-z0-9-]{0,40}$'}
+    fx: {type: string, default: /home/orbit/fw-proof/fixture/fx}
+    # The fixture's artifacts, for jq on the Swamp host.
+    artifacts: {type: string, default: /home/orbit/fw-proof/artifacts}
+    # The code the allowed source must get after the allow. Only a run that shows failure visibility sets another value.
+    expect_gateway_code: {type: string, default: '200:0'}
+  required: [fixture]
+  additionalProperties: false
+jobs:
+- name: fixture-up
+  steps:
+  - name: up
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-up-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: timeout 120 "$FX" up "$FIXTURE"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: fixture is ready
+    dependsOn: [{step: up, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.up.outputs.stdout.trim() == "ready " + inputs.fixture', message: the fixture did not come up, severity: high}
+
+- name: allow-http
+  dependsOn: [{job: fixture-up, condition: {type: succeeded}}]
+  steps:
+  # Setup, as the cases' blocked-port fixture: a listener on the port and on a control port, an unrecorded broad deny of the
+  # port above everything, and the control port reachable.
+  - name: blocked-port
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          "$FX" target "$FIXTURE" -- sh -c 'setsid python3 -I -m http.server 8080 --bind 10.231.0.2 --directory /usr/share >/dev/null 2>&1 </dev/null &'
+          "$FX" target "$FIXTURE" -- ufw insert 1 deny 8443/tcp >/dev/null
+          "$FX" target "$FIXTURE" -- ufw allow 8080/tcp >/dev/null
+          timeout 10 sh -c 'until "$0" target "$1" -- ss -Hltn "sport = :8080" | grep -q LISTEN; do sleep 0.2; done' "$FX" "$FIXTURE"
+          printf ok
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: probes-before
+    dependsOn: [{step: blocked-port, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-probe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        # One request per source and port: 10.231.0.1 is the cases' gateway, 10.231.1.1 their app-prod. Each prints HTTP code
+        # and curl's exit: 200:0 connected; 000:28 no answer within 2 s (the firewall drops it); 000:7 refused (no listener).
+        run: |-
+          p() { c=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface "$1" "http://10.231.0.2:$2/"); printf '%s:%s' "$c" "$?"; }
+          printf 'control_gateway=%s control_app_prod=%s port_gateway=%s port_app_prod=%s' "$(p 10.231.0.1 8080)" "$(p 10.231.1.1 8080)" "$(p 10.231.0.1 8443)" "$(p 10.231.1.1 8443)"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: the port is blocked and the control port reachable
+    dependsOn: [{step: probes-before, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["probes-before"].outputs.stdout.trim() == "control_gateway=200:0 control_app_prod=200:0 port_gateway=000:28 port_app_prod=000:28"', message: blocked-port setup did not hold, severity: high}
+  - name: ufw-before
+    dependsOn: [{step: probes-before, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-ufw-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        # The target's own rows, without their shifting numbers, joined by `|`.
+        run: '"$FX" target "$FIXTURE" -- ufw status numbered | grep "^\[" | sed -E "s/^\[ *[0-9]+\] *//; s/ +/ /g; s/ $//" | paste -sd"|"'
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  # Act: the request itself, as any API caller sends it.
+  - name: allow
+    dependsOn:
+    - {step: ufw-before, condition: {type: succeeded}}
+    - {step: the port is blocked and the control port reachable, condition: {type: succeeded}}
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-allow-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          R=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -w '\n%{http_code}' -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              -H "Idempotency-Key: allow-http-$FIXTURE" -X POST http://127.0.0.1:18431/api/v1/nodes/2/firewall-rules/allow \
+              -d '{"port":"8443","protocol":"tcp","source":"10.231.0.1","label":"proof"}')
+          printf '%s %s' "$(printf '%s' "$R" | tail -n1)" "$(printf '%s' "$R" | sed '$d' | jq -r '[.data.id, .data.status, .data.kind] | join(" ")')"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
+  - name: 202 with a queued Operation
+    dependsOn: [{step: allow, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.allow.outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.allow$")', message: the allow was not admitted, severity: high}
+  # A bounded wait for the Operation's terminal state, one GET every 200 ms (the shape guide's wait for a state).
+  - name: terminal
+    dependsOn: [{step: 202 with a queued Operation, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-wait-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          set -e
+          OP=$(printf '%s' "$ALLOW" | cut -d' ' -f2)
+          timeout 60 sh -c 'until "$FX" in "$FIXTURE" -- curl --noproxy '*' -sf "http://127.0.0.1:18431/api/v1/operations/$0" | jq -e ".data.status | IN(\"succeeded\",\"failed\",\"cancelled\",\"interrupted\")" >/dev/null; do sleep 0.2; done' "$OP"
+          "$FX" in "$FIXTURE" -- curl --noproxy '*' -sf "http://127.0.0.1:18431/api/v1/operations/$OP" | jq -r '[.data.status, (.data.result | tojson), .data.error_code, ([.data.steps[] | .name + ":" + .status] | join(","))] | map(tostring) | join(" ")'
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', ALLOW: '${{ steps.allow.outputs.stdout.trim() }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
+  - name: operation:show is succeeded with the engine step
+    dependsOn: [{step: terminal, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.terminal.outputs.stdout.trim() == "succeeded {\"backend\":\"active\"} null ensure-0:succeeded"', message: the Operation did not succeed on ensure-0, severity: high}
+  - name: probes-after
+    dependsOn: [{step: terminal, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-probe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          p() { c=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface "$1" "http://10.231.0.2:$2/"); printf '%s:%s' "$c" "$?"; }
+          printf 'control_gateway=%s control_app_prod=%s port_gateway=%s port_app_prod=%s' "$(p 10.231.0.1 8080)" "$(p 10.231.1.1 8080)" "$(p 10.231.0.1 8443)" "$(p 10.231.1.1 8443)"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  # Expect: gateway-connects, app-prod still blocked, control reachable from both.
+  - name: only the allowed source connects
+    dependsOn: [{step: probes-after, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["probes-after"].outputs.stdout.trim() == "control_gateway=200:0 control_app_prod=200:0 port_gateway=" + inputs.expect_gateway_code + " port_app_prod=000:28"', message: traffic after the allow is not the restricted allow, severity: high}
+  - name: ufw-after
+    dependsOn: [{step: probes-after, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-ufw-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: '"$FX" target "$FIXTURE" -- ufw status numbered | grep "^\[" | sed -E "s/^\[ *[0-9]+\] *//; s/ +/ /g; s/ $//" | paste -sd"|"'
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: the allow row sits above the deny
+    dependsOn: [{step: ufw-after, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["ufw-after"].outputs.stdout.trim().matches("(^|\\|)8443/tcp ALLOW IN 10\\.231\\.0\\.1 # orbit proof\\|(.*\\|)?8443/tcp DENY IN Anywhere(\\||$)")', message: the target's ufw does not hold the allow above the deny, severity: high}
+  - name: nothing but the port changed
+    dependsOn: [{step: ufw-after, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["ufw-after"].outputs.stdout.trim().split("|").filter(r, !r.startsWith("8443/tcp ALLOW")) == steps["ufw-before"].outputs.stdout.trim().split("|")', message: rows other than the allowed port changed, severity: high}
+  - name: record
+    dependsOn: [{step: terminal, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-record-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: sqlite3 "$("$FX" path "$FIXTURE")/gateway.sqlite" "select count(*) from firewall_rules where node_id = 2 and port = '8443' and action = 'allow' and protocol = 'tcp' and source = '10.231.0.1' and status = 'active'"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: one active rule record
+    dependsOn: [{step: record, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.record.outputs.stdout.trim() == "1"', message: the rule is not recorded once as active, severity: high}
+  - name: bus
+    dependsOn: [{step: terminal, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-bus-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        # The signed order on ORDERS and the executor's receipt on RECEIPTS for this Operation's step, as the bus carried them.
+        run: |-
+          OP=$(printf '%s' "$ALLOW" | cut -d' ' -f2)
+          jq -s -r --arg op "$OP:ensure-0" '
+            [.[] | select(.via == "core" and .subject == "orbit.node.2.orders" and .body.payload.operation == $op)] as $o |
+            [.[] | select(.via == "core" and .subject == "orbit.receipts.2" and .body.line.operation == $op)] as $r |
+            "orders=\($o | length) action=\($o[0].body.payload.action) input=\($o[0].body.payload.input | tojson) receipts=\($r | length) status=\($r[0].body.line.status) changes=\($r[0].body.line.changes) receipt_id_is_nonce=\($r[0].msg_id == $o[0].body.payload.nonce)"' \
+            "$("$FX" path "$FIXTURE")/tap.jsonl"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}', ALLOW: '${{ steps.allow.outputs.stdout.trim() }}', PATH: '${{ inputs.artifacts + "/bin:/usr/bin:/bin:/usr/sbin:/sbin" }}', LD_LIBRARY_PATH: '${{ inputs.artifacts + "/lib" }}'}
+  - name: one signed order and one applied receipt
+    dependsOn: [{step: bus, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.bus.outputs.stdout.trim() == "orders=1 action=ufw.ensure_rule input={\"action\":\"allow\",\"port\":\"8443\",\"protocol\":\"tcp\",\"source\":\"10.231.0.1\",\"comment\":\"orbit proof\",\"ensure\":\"present\",\"retain\":false} receipts=1 status=applied changes=1 receipt_id_is_nonce=true"', message: the order and receipt are not the one signed ufw.ensure_rule and its applied receipt, severity: high}
+  # The cases' negative: with the rule's row removed, the allowed source no longer connects, so the connect above was the rule.
+  - name: negative
+    dependsOn:
+    - {step: only the allowed source connects, condition: {type: succeeded}}
+    - {step: the allow row sits above the deny, condition: {type: succeeded}}
+    - {step: nothing but the port changed, condition: {type: succeeded}}
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-negative-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          "$FX" target "$FIXTURE" -- ufw delete allow proto tcp from 10.231.0.1 to any port 8443 >/dev/null
+          c=$("$FX" in "$FIXTURE" -- curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 2 --interface 10.231.0.1 http://10.231.0.2:8443/)
+          printf 'port_gateway=%s:%s' "$c" "$?"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: without the row the source is blocked
+    dependsOn: [{step: negative, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.negative.outputs.stdout.trim() == "port_gateway=000:28"', message: the source still connects without the rule, severity: high}
+
+# Cleanup runs whatever happened before it.
+- name: fixture-down
+  dependsOn:
+  - {job: fixture-up, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: allow-http, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  steps:
+  - name: down
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwp-ref-down-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: timeout 60 "$FX" down "$FIXTURE"
+        env: {FX: '${{ inputs.fx }}', FIXTURE: '${{ inputs.fixture }}'}
+  - name: nothing of the fixture is left
+    dependsOn: [{step: down, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"', message: processes of the fixture are left, severity: high}
