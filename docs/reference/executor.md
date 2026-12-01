@@ -152,6 +152,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
+| `incus.config.ensure` | Selected configuration keys of one existing instance | Built; [its contract](#incusconfigensure) | The `environment.NO_PROXY` and `environment.no_proxy` keys `instance.node_service_detach` sets on a running instance |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
@@ -1768,6 +1769,18 @@ The bridge writer also keeps host files and reads Docker's DNAT table. Those are
 
 It meets the [five conditions](#what-a-primitive-may-be): one network ACL, no Orbit name, the project and name from the Gateway, read only, and one fixed request.
 
+#### incus.config.ensure
+
+`incus.config.ensure` takes `project`, `instance`, `config`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.device.ensure` checks the project, instance, socket and time limit. `config` is a non-empty map. Each key is one of `limits.cpu`, `limits.processes`, `limits.memory`, `limits.memory.swap`, `boot.autostart`, `environment.NO_PROXY` or `environment.no_proxy`, with the value grammar `incus.instance.ensure` already uses for those keys. An empty map, a key outside that list, a padded value, or an unknown field fails `incus.input_invalid` before any request. `security.*`, `raw.*`, `user.*` and `volatile.*` stay refused.
+
+The instance must already exist. This action never creates, starts or stops one, and it takes no source snapshot. A missing instance fails `incus.instance_missing`.
+
+It sends `GET /1.0/instances/<instance>?project=<project>`. An answer for another name fails `incus.api_failed` and writes nothing. When every given key already holds its value, it answers 0 and sends no further request. Otherwise it sends `PATCH` of `{"config": <the given keys>}` under the `ETag` it read, which merges those keys and leaves every other key and field as Incus held them, then reads the instance again. A read-back that does not hold every key fails `incus.not_converged`. A repeat that finds the keys right answers 0.
+
+`incus.instance.ensure` still sets configuration only on a copy that records its source. A running instance whose proxy exclusions change, such as the `environment.NO_PROXY` and `environment.no_proxy` keys of `instance.node_service_detach`, uses this action. The Gateway chooses the values.
+
+It meets the [five conditions](#what-a-primitive-may-be): one instance's configuration, no Orbit name, the project, instance and keys from the Gateway, desired state with a read-back, and two fixed requests.
+
 #### Caller steps
 
 These are the Incus steps of `instance.connection_environment`, `instance.node_service_detach`, `instance.php_index`, the bridge writer and the container-host bootstrap, against the primitives that hold them. A step this table does not name yet has no primitive.
@@ -1775,6 +1788,7 @@ These are the Incus steps of `instance.connection_environment`, `instance.node_s
 | Step | Primitive |
 | --- | --- |
 | Read one network ACL | `incus.acl.read` |
+| Selected configuration keys of an existing instance, such as `environment.NO_PROXY` on a running instance | `incus.config.ensure` |
 | Write one network ACL, including the bridge writer's rules once the Gateway has chosen them | `incus.acl.ensure` |
 | The bridge writer's host files and its read of Docker's DNAT table | Not an Incus resource |
 | Read an instance, including its snapshot names and creation times | `incus.instance.read` |
