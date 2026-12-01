@@ -4,15 +4,19 @@
 //! The password is read from the file the order names and passed as `MYSQL_PWD`. It is never an argument, and it is never
 //! copied into a receipt, a result or a log line.
 
-use std::fmt::Write as _;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
 use std::process::{Command, Stdio};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
+use crate::snapshot::{
+    encode_snapshot, hex_encode, load_snapshot, mysql_type, parse_flagged_row, publish_snapshot,
+    too_many_rows, too_many_tables, unreadable, Client, Shot, ShotColumn, ShotTable, SnapshotCodes,
+    MAX_COLUMNS, MAX_ROWS, MAX_TABLES, SCHEMA_UNSUPPORTED,
+};
 use crate::{parse, Failure, System};
+
+pub(crate) use crate::snapshot::{identifier, Dumped};
 
 const FAILED: &str = "mysql.ensure_failed";
 const DIVERGED: &str = "mysql.not_converged";
@@ -387,16 +391,6 @@ fn apply_grant(
     Ok(())
 }
 
-/// One unquoted identifier: a letter or `_`, then letters, digits or `_`, at most `max` bytes.
-pub(crate) fn identifier(value: &str, max: usize) -> bool {
-    let mut bytes = value.bytes();
-    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
-        && value.len() <= max
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
 fn name(value: &str, label: &str) -> Result<String, Failure> {
     if identifier(value, MAX_NAME) {
         Ok(value.to_owned())
@@ -620,370 +614,13 @@ fn rows(text: &str) -> Result<Vec<&str>, Failure> {
     }
 }
 
-const MAX_SNAPSHOT: usize = 8 * 1024 * 1024;
-const MAX_TABLES: usize = 128;
-const MAX_COLUMNS: usize = 32;
-const MAX_ROWS: usize = 10_000;
-
-/// The bytes `mysql.dump` and `postgres.dump` wrote, and whether the file changed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Dumped {
-    /// The SHA-256 of the snapshot file.
-    pub sha256: String,
-    /// The file's size.
-    pub bytes: u64,
-    /// 0 when the file already held these bytes, else 1.
-    pub changes: u32,
-}
-
-/// One database's tables, in name order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Shot {
-    pub tables: Vec<ShotTable>,
-}
-
-/// One base table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShotTable {
-    pub name: String,
-    pub columns: Vec<ShotColumn>,
-    pub rows: Vec<Vec<Option<String>>>,
-}
-
-/// One column's name and the type text the server reported.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ShotColumn {
-    pub name: String,
-    pub kind: String,
-}
-
-/// A `MySQL` column type this snapshot will write back: a name, or a name and one numeric width.
-pub(crate) fn mysql_type(value: &str) -> bool {
-    let (base, rest) = value.split_once('(').unwrap_or((value, ""));
-    let base_ok = base.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-        && base
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    if !base_ok || base.len() > 64 {
-        return false;
-    }
-    if rest.is_empty() {
-        return true;
-    }
-    let Some(inner) = rest.strip_suffix(')') else {
-        return false;
-    };
-    let mut parts = inner.split(',');
-    let width = parts
-        .next()
-        .is_some_and(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
-    let scale = match parts.next() {
-        None => true,
-        Some(part) => !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()),
-    };
-    width && scale && parts.next().is_none()
-}
-
-/// A `PostgreSQL` `data_type`: words, such as `integer` or `character varying`.
-pub(crate) fn postgres_type(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 64
-        && !value.contains("  ")
-        && !value.ends_with(' ')
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphabetic() || byte == b' ')
-}
-
-pub(crate) fn encode_snapshot(
-    shot: &Shot,
-    max_name: usize,
-    type_ok: fn(&str) -> bool,
-) -> Result<Vec<u8>, ()> {
-    if shot.tables.len() > MAX_TABLES {
-        return Err(());
-    }
-    let mut text = format!("ORBITDB 1\n{}\n", shot.tables.len());
-    let mut previous = String::new();
-    for table in &shot.tables {
-        if table.name.as_str() <= previous.as_str() || !identifier(&table.name, max_name) {
-            return Err(());
-        }
-        previous.clone_from(&table.name);
-        if table.columns.is_empty()
-            || table.columns.len() > MAX_COLUMNS
-            || table.rows.len() > MAX_ROWS
-        {
-            return Err(());
-        }
-        let _ = writeln!(text, "{}", table.name);
-        let _ = writeln!(text, "{}", table.columns.len());
-        for column in &table.columns {
-            if !identifier(&column.name, max_name) || !type_ok(&column.kind) {
-                return Err(());
-            }
-            let _ = writeln!(text, "{}\t{}", column.name, column.kind);
-        }
-        let _ = writeln!(text, "{}", table.rows.len());
-        for row in &table.rows {
-            if row.len() != table.columns.len() {
-                return Err(());
-            }
-            let mut line = String::new();
-            for (index, value) in row.iter().enumerate() {
-                if index > 0 {
-                    line.push('\t');
-                }
-                match value {
-                    None => line.push_str("\\N"),
-                    Some(text) => line.push_str(&hex_encode(text)),
-                }
-            }
-            let _ = writeln!(text, "{line}");
-        }
-    }
-    let bytes = text.into_bytes();
-    if bytes.len() > MAX_SNAPSHOT {
-        return Err(());
-    }
-    Ok(bytes)
-}
-
-pub(crate) fn decode_snapshot(
-    bytes: &[u8],
-    max_name: usize,
-    type_ok: fn(&str) -> bool,
-) -> Result<Shot, ()> {
-    if bytes.len() > MAX_SNAPSHOT {
-        return Err(());
-    }
-    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
-    let mut lines = text.split('\n');
-    if lines.next() != Some("ORBITDB 1") {
-        return Err(());
-    }
-    let count = number(lines.next().ok_or(())?)?;
-    if count > MAX_TABLES {
-        return Err(());
-    }
-    let mut tables = Vec::new();
-    let mut previous = String::new();
-    for _ in 0..count {
-        let table = decode_table(&mut lines, max_name, type_ok, &previous)?;
-        previous.clone_from(&table.name);
-        tables.push(table);
-    }
-    if lines.next() != Some("") || lines.next().is_some() {
-        return Err(());
-    }
-    Ok(Shot { tables })
-}
-
-fn decode_table<'a>(
-    lines: &mut impl Iterator<Item = &'a str>,
-    max_name: usize,
-    type_ok: fn(&str) -> bool,
-    previous: &str,
-) -> Result<ShotTable, ()> {
-    let name = lines.next().ok_or(())?.to_owned();
-    if name.as_str() <= previous || !identifier(&name, max_name) {
-        return Err(());
-    }
-    let columns = number(lines.next().ok_or(())?)?;
-    if columns == 0 || columns > MAX_COLUMNS {
-        return Err(());
-    }
-    let mut defs = Vec::new();
-    for _ in 0..columns {
-        let line = lines.next().ok_or(())?;
-        let Some((column, kind)) = line.split_once('\t') else {
-            return Err(());
-        };
-        if !identifier(column, max_name) || !type_ok(kind) || kind.contains('\t') {
-            return Err(());
-        }
-        defs.push(ShotColumn {
-            name: column.to_owned(),
-            kind: kind.to_owned(),
-        });
-    }
-    let rows = number(lines.next().ok_or(())?)?;
-    if rows > MAX_ROWS {
-        return Err(());
-    }
-    let mut body = Vec::new();
-    for _ in 0..rows {
-        let line = lines.next().ok_or(())?;
-        let mut values = Vec::new();
-        for field in line.split('\t') {
-            values.push(decode_field(field)?);
-        }
-        if values.len() != defs.len() {
-            return Err(());
-        }
-        body.push(values);
-    }
-    Ok(ShotTable {
-        name,
-        columns: defs,
-        rows: body,
-    })
-}
-
-fn decode_field(field: &str) -> Result<Option<String>, ()> {
-    if field == "\\N" {
-        return Ok(None);
-    }
-    if !field.len().is_multiple_of(2)
-        || !field
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
-        return Err(());
-    }
-    let mut bytes = Vec::with_capacity(field.len() / 2);
-    let digits = field.as_bytes();
-    let mut index = 0;
-    while index < digits.len() {
-        let high = hex_value(digits[index])?;
-        let low = hex_value(digits[index + 1])?;
-        bytes.push((high << 4) | low);
-        index += 2;
-    }
-    String::from_utf8(bytes).map(Some).map_err(|_| ())
-}
-
-fn hex_value(byte: u8) -> Result<u8, ()> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(()),
-    }
-}
-
-fn number(text: &str) -> Result<usize, ()> {
-    if text.is_empty()
-        || (text.starts_with('0') && text != "0")
-        || !text.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(());
-    }
-    text.parse().map_err(|_| ())
-}
-
-pub(crate) fn hex_encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() * 2);
-    for byte in text.as_bytes() {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-/// Writes the snapshot beside `path` and renames it over the path when the bytes differ.
-pub(crate) fn publish_snapshot(
-    path: &str,
-    bytes: &[u8],
-    code: &'static str,
-) -> Result<Dumped, Failure> {
-    if !crate::absolute(path) {
-        return Err(crate::invalid("path is not an absolute path"));
-    }
-    let target = Path::new(path);
-    if let Ok(meta) = std::fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(Failure::new(code, "the snapshot path is a link"));
-        }
-        if !meta.is_file() {
-            return Err(Failure::new(code, "the snapshot path is not a file"));
-        }
-        let existing = std::fs::read(target)
-            .map_err(|_| Failure::new(code, "the snapshot path cannot be read"))?;
-        if existing == bytes {
-            return Ok(dumped(bytes, 0));
-        }
-    }
-    let name = target
-        .file_name()
-        .and_then(|item| item.to_str())
-        .ok_or_else(|| Failure::new(code, "the snapshot path cannot be written"))?;
-    let temporary = target.with_file_name(format!(".{name}.snapshot"));
-    let failed = || Failure::new(code, "the snapshot path cannot be written");
-    std::fs::write(&temporary, bytes).map_err(|_| failed())?;
-    let mut mode = std::fs::metadata(&temporary)
-        .map_err(|_| failed())?
-        .permissions();
-    mode.set_mode(0o600);
-    std::fs::set_permissions(&temporary, mode).map_err(|_| failed())?;
-    std::fs::rename(&temporary, target).map_err(|_| failed())?;
-    Ok(dumped(bytes, 1))
-}
-
-fn dumped(bytes: &[u8], changes: u32) -> Dumped {
-    Dumped {
-        sha256: crate::sha256(bytes),
-        bytes: u64::try_from(bytes.len()).expect("a snapshot length fits in u64"),
-        changes,
-    }
-}
-
-/// Reads a snapshot after its digest matches. A link, a mismatch, or a bad file never reaches a client.
-pub(crate) fn load_snapshot(
-    path: &str,
-    digest: &str,
-    max_name: usize,
-    type_ok: fn(&str) -> bool,
-    corrupt: &'static str,
-    mismatch: &'static str,
-) -> Result<Shot, Failure> {
-    if !crate::absolute(path) {
-        return Err(crate::invalid("path is not an absolute path"));
-    }
-    if !crate::DIGEST.is_match(digest) {
-        return Err(crate::invalid("sha256 is not a digest"));
-    }
-    let target = Path::new(path);
-    let meta = std::fs::symlink_metadata(target)
-        .map_err(|_| Failure::new(corrupt, "the snapshot cannot be read"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(Failure::new(corrupt, "the snapshot cannot be read"));
-    }
-    if meta.len() > u64::try_from(MAX_SNAPSHOT).expect("the snapshot limit fits in u64") {
-        return Err(Failure::new(corrupt, "the snapshot cannot be read"));
-    }
-    let bytes =
-        std::fs::read(target).map_err(|_| Failure::new(corrupt, "the snapshot cannot be read"))?;
-    if crate::sha256(&bytes) != digest {
-        return Err(Failure::new(mismatch, "the snapshot digest does not match"));
-    }
-    decode_snapshot(&bytes, max_name, type_ok)
-        .map_err(|()| Failure::new(corrupt, "the snapshot cannot be read"))
-}
-
-pub(crate) fn answer_lines(text: &str, code: &'static str) -> Result<Vec<String>, Failure> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    if text.split('\n').any(str::is_empty) {
-        return Err(Failure::new(code, "the client answer cannot be read"));
-    }
-    Ok(text.split('\n').map(str::to_owned).collect())
-}
-
-pub(crate) fn normalize_field(field: &str) -> Result<Option<String>, ()> {
-    if field == "\\N" {
-        return Ok(None);
-    }
-    decode_field(&field.to_ascii_lowercase())
-}
-
 const DUMP_FAILED: &str = "mysql.dump_failed";
 const RESTORE_FAILED: &str = "mysql.restore_failed";
 const DIGEST_MISMATCH: &str = "mysql.digest_mismatch";
 const ARTIFACT_CORRUPT: &str = "mysql.artifact_corrupt";
+const ENGINE_MISMATCH: &str = "mysql.engine_mismatch";
+const SOURCE_MISMATCH: &str = "mysql.source_mismatch";
+const SCHEMA: &str = "mysql.schema_unsupported";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1006,49 +643,91 @@ struct RestoreInput {
     password_file: String,
     catalog: String,
     database: String,
+    source: String,
     path: String,
     sha256: String,
 }
 
-/// Writes one snapshot of one database. The client runs only the fixed reads below. A file that already holds the same
-/// bytes answers 0.
+struct Live {
+    names: Vec<String>,
+    shot: Option<Shot>,
+}
+
+/// Writes one snapshot of one database. One client reads every table inside one consistent snapshot. A file that already
+/// holds the same bytes at mode `0600` answers 0.
 ///
 /// # Errors
 ///
-/// `host.input_invalid`, `mysql.password_unreadable`, `mysql.dump_failed`.
+/// `host.input_invalid`, `mysql.password_unreadable`, `mysql.schema_unsupported`, `mysql.dump_failed`.
 pub fn mysql_dump(_system: &impl System, input: &serde_json::Value) -> Result<Dumped, Failure> {
     let parsed: DumpInput = parse(input)?;
     let (args, password, database) = connect(&parsed)?;
-    let shot = read_shot(&args, &password, &database, DUMP_FAILED)?;
-    let bytes = encode_snapshot(&shot, MAX_NAME, mysql_type)
+    let mut client = Client::open("mysql", "MYSQL_PWD", &args, &password, DUMP_FAILED)?;
+    let live = read_live(&mut client, &database, DUMP_FAILED)?;
+    client.close()?;
+    let Some(shot) = live.shot else {
+        return Err(Failure::new(SCHEMA, SCHEMA_UNSUPPORTED));
+    };
+    let bytes = encode_snapshot("mysql", &database, &shot, MAX_NAME, mysql_type)
         .map_err(|()| Failure::new(DUMP_FAILED, "the snapshot cannot be written"))?;
     publish_snapshot(&parsed.path, &bytes, DUMP_FAILED)
 }
 
-/// Replaces the named database's base tables with the snapshot. The digest and the file are checked before a client runs.
-/// A database that already holds the snapshot answers 0.
+/// Replaces the named database's base tables with the snapshot. The digest, the engine and the source are checked before
+/// a client runs. Staging tables are loaded and checked, then one rename puts them in place. A database that already holds
+/// the snapshot answers 0.
 ///
 /// # Errors
 ///
 /// `host.input_invalid`, `mysql.password_unreadable`, `mysql.digest_mismatch`, `mysql.artifact_corrupt`,
-/// `mysql.restore_failed` or `mysql.not_converged`.
+/// `mysql.engine_mismatch`, `mysql.source_mismatch`, `mysql.restore_failed` or `mysql.not_converged`.
 pub fn mysql_restore(_system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let parsed: RestoreInput = parse(input)?;
+    let source = name(&parsed.source, "source")?;
     let shot = load_snapshot(
         &parsed.path,
         &parsed.sha256,
+        "mysql",
+        &source,
         MAX_NAME,
         mysql_type,
-        ARTIFACT_CORRUPT,
-        DIGEST_MISMATCH,
+        SnapshotCodes {
+            corrupt: ARTIFACT_CORRUPT,
+            digest: DIGEST_MISMATCH,
+            engine: ENGINE_MISMATCH,
+            source: SOURCE_MISMATCH,
+        },
     )?;
     let (args, password, database) = connect_restore(&parsed)?;
-    let current = read_shot(&args, &password, &database, RESTORE_FAILED)?;
-    if current == shot {
+    let mut client = Client::open("mysql", "MYSQL_PWD", &args, &password, RESTORE_FAILED)?;
+    let live = read_live(&mut client, &database, RESTORE_FAILED)?;
+    client.close()?;
+    if live.shot.as_ref() == Some(&shot) {
         return Ok(0);
     }
-    apply_shot(&args, &password, &current, &shot, RESTORE_FAILED)?;
-    if read_shot(&args, &password, &database, RESTORE_FAILED)? != shot {
+    let staging = fresh_names(&live.names, shot.tables.len(), 's', RESTORE_FAILED)?;
+    let mut blocked = live.names.clone();
+    blocked.extend(staging.iter().cloned());
+    let retired = fresh_names(&blocked, live.names.len(), 'o', RESTORE_FAILED)?;
+    let mut client = Client::open("mysql", "MYSQL_PWD", &args, &password, RESTORE_FAILED)?;
+    let applied = apply_mysql(
+        &mut client,
+        &database,
+        &live.names,
+        &retired,
+        &staging,
+        &shot,
+    );
+    if let Err(failure) = applied {
+        drop(client);
+        let _ = drop_mysql(&args, &password, &database, &staging);
+        return Err(failure);
+    }
+    client.close()?;
+    let mut client = Client::open("mysql", "MYSQL_PWD", &args, &password, RESTORE_FAILED)?;
+    let after = read_live(&mut client, &database, RESTORE_FAILED)?;
+    client.close()?;
+    if after.shot.as_ref() != Some(&shot) {
         return Err(Failure::new(
             "mysql.not_converged",
             "the database did not hold the snapshot",
@@ -1091,60 +770,115 @@ fn connect_restore(input: &RestoreInput) -> Result<(Vec<String>, String, String)
     ))
 }
 
-fn read_shot(
-    args: &[String],
-    password: &str,
-    database: &str,
-    code: &'static str,
-) -> Result<Shot, Failure> {
+fn read_live(client: &mut Client, database: &str, code: &'static str) -> Result<Live, Failure> {
+    client.exec("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
+    let listed = client.exec(&format!("SELECT table_name, engine FROM information_schema.tables WHERE table_schema = '{database}' AND table_type = 'BASE TABLE' ORDER BY table_name"))?;
+    if listed.len() > MAX_TABLES {
+        return Err(too_many_tables(code));
+    }
+    let mut names = Vec::new();
     let mut tables = Vec::new();
-    for table in query(args, password, &format!("SELECT table_name FROM information_schema.tables WHERE table_schema = '{database}' AND table_type = 'BASE TABLE' ORDER BY table_name"), code)? {
-        if !identifier(&table, MAX_NAME) {
-            return Err(Failure::new(code, "the client answer cannot be read"));
+    let mut admitted = true;
+    let mut previous = String::new();
+    for row in listed {
+        let (name, engine) = table_row(&row, code)?;
+        if name.as_str() <= previous.as_str() {
+            return Err(unreadable(code));
         }
-        let columns = read_columns(args, password, database, &table, code)?;
-        let rows = read_rows(args, password, database, &table, &columns, code)?;
-        tables.push(ShotTable { name: table, columns, rows });
+        previous.clone_from(&name);
+        names.push(name.clone());
+        if !admitted {
+            continue;
+        }
+        match read_table(client, database, &name, &engine, code)? {
+            Some(table) => tables.push(table),
+            None => admitted = false,
+        }
     }
-    if tables.len() > MAX_TABLES {
-        return Err(Failure::new(
-            code,
-            "the database has more tables than a snapshot holds",
-        ));
-    }
-    Ok(Shot { tables })
+    client.exec("COMMIT")?;
+    Ok(Live {
+        names,
+        shot: admitted.then_some(Shot { tables }),
+    })
 }
 
-fn read_columns(
-    args: &[String],
-    password: &str,
+fn table_row(row: &[String], code: &'static str) -> Result<(String, String), Failure> {
+    let [name, engine] = row else {
+        return Err(unreadable(code));
+    };
+    if !identifier(name, MAX_NAME) {
+        return Err(unreadable(code));
+    }
+    Ok((name.clone(), engine.clone()))
+}
+
+fn read_table(
+    client: &mut Client,
     database: &str,
     table: &str,
+    engine: &str,
     code: &'static str,
-) -> Result<Vec<ShotColumn>, Failure> {
-    let sql = format!("SELECT CONCAT(column_name, CHAR(9), column_type) FROM information_schema.columns WHERE table_schema = '{database}' AND table_name = '{table}' ORDER BY ordinal_position");
+) -> Result<Option<ShotTable>, Failure> {
+    if engine != "InnoDB" {
+        return Ok(None);
+    }
+    if !zero(
+        client,
+        &format!("SELECT COUNT(*) FROM information_schema.table_constraints WHERE table_schema = '{database}' AND table_name = '{table}'"),
+        code,
+    )? || !zero(
+        client,
+        &format!("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = '{database}' AND table_name = '{table}'"),
+        code,
+    )? {
+        return Ok(None);
+    }
+    let described = client.exec(&format!("SELECT column_name, column_type, is_nullable, CASE WHEN column_default IS NULL THEN 'NULL' ELSE column_default END, IFNULL(extra, '') FROM information_schema.columns WHERE table_schema = '{database}' AND table_name = '{table}' ORDER BY ordinal_position"))?;
+    if described.is_empty() || described.len() > MAX_COLUMNS {
+        return Err(unreadable(code));
+    }
     let mut columns = Vec::new();
-    for line in query(args, password, &sql, code)? {
-        let Some((name, kind)) = line.split_once('\t') else {
-            return Err(Failure::new(code, "the client answer cannot be read"));
-        };
-        if !identifier(name, MAX_NAME) || !mysql_type(kind) {
-            return Err(Failure::new(code, "the client answer cannot be read"));
+    for row in &described {
+        match admit_column(row, &columns, code)? {
+            Some(column) => columns.push(column),
+            None => return Ok(None),
         }
-        columns.push(ShotColumn {
-            name: name.to_owned(),
-            kind: kind.to_owned(),
-        });
     }
-    if columns.is_empty() || columns.len() > MAX_COLUMNS {
-        return Err(Failure::new(code, "the client answer cannot be read"));
+    let rows = read_rows(client, database, table, &columns, code)?;
+    Ok(Some(ShotTable {
+        name: table.to_owned(),
+        columns,
+        rows,
+    }))
+}
+
+fn admit_column(
+    row: &[String],
+    columns: &[ShotColumn],
+    code: &'static str,
+) -> Result<Option<ShotColumn>, Failure> {
+    let [name, kind, nullable, default, extra] = row else {
+        return Err(unreadable(code));
+    };
+    if !identifier(name, MAX_NAME) {
+        return Err(unreadable(code));
     }
-    Ok(columns)
+    if nullable != "YES"
+        || default != "NULL"
+        || !extra.is_empty()
+        || !mysql_type(kind)
+        || columns.iter().any(|column| column.name == *name)
+    {
+        return Ok(None);
+    }
+    Ok(Some(ShotColumn {
+        name: name.clone(),
+        kind: kind.clone(),
+    }))
 }
 
 fn read_rows(
-    args: &[String],
-    password: &str,
+    client: &mut Client,
     database: &str,
     table: &str,
     columns: &[ShotColumn],
@@ -1154,131 +888,173 @@ fn read_rows(
         .iter()
         .map(|column| {
             format!(
-                "IF(`{0}` IS NULL, '\\\\N', LOWER(HEX(CAST(`{0}` AS CHAR))))",
+                "IF(`{0}` IS NULL, 'N', 'V'), IFNULL(LOWER(HEX(CAST(`{0}` AS CHAR))), '')",
                 column.name
             )
         })
         .collect::<Vec<_>>()
-        .join(", CHAR(9), ");
+        .join(", ");
     let order = columns
         .iter()
         .map(|column| format!("`{}`", column.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!("SELECT CONCAT({fields}) FROM `{database}`.`{table}` ORDER BY {order}");
-    let mut rows = Vec::new();
-    for line in query(args, password, &sql, code)? {
-        let mut values = Vec::new();
-        for field in line.split('\t') {
-            values.push(
-                normalize_field(field)
-                    .map_err(|()| Failure::new(code, "the client answer cannot be read"))?,
-            );
-        }
-        if values.len() != columns.len() {
-            return Err(Failure::new(code, "the client answer cannot be read"));
-        }
-        rows.push(values);
+    let listed = client.exec(&format!(
+        "SELECT {fields} FROM `{database}`.`{table}` ORDER BY {order}"
+    ))?;
+    if listed.len() > MAX_ROWS {
+        return Err(too_many_rows(code));
     }
-    if rows.len() > MAX_ROWS {
-        return Err(Failure::new(
-            code,
-            "the table has more rows than a snapshot holds",
-        ));
+    let mut rows = Vec::new();
+    for row in &listed {
+        rows.push(parse_flagged_row(row, columns.len(), code)?);
     }
     Ok(rows)
 }
 
-fn apply_shot(
-    args: &[String],
-    password: &str,
-    current: &Shot,
-    shot: &Shot,
-    code: &'static str,
-) -> Result<(), Failure> {
-    for table in &current.tables {
-        if !shot.tables.iter().any(|kept| kept.name == table.name) {
-            query(
-                args,
-                password,
-                &format!("DROP TABLE `{}`", table.name),
-                code,
-            )?;
-        }
+fn zero(client: &mut Client, sql: &str, code: &'static str) -> Result<bool, Failure> {
+    let rows = client.exec(sql)?;
+    let [row] = rows.as_slice() else {
+        return Err(unreadable(code));
+    };
+    let [value] = row.as_slice() else {
+        return Err(unreadable(code));
+    };
+    if value == "0" {
+        Ok(true)
+    } else if value.bytes().all(|byte| byte.is_ascii_digit()) {
+        Ok(false)
+    } else {
+        Err(unreadable(code))
     }
-    for table in &shot.tables {
+}
+
+fn apply_mysql(
+    client: &mut Client,
+    database: &str,
+    current: &[String],
+    retired: &[String],
+    staging: &[String],
+    shot: &Shot,
+) -> Result<(), Failure> {
+    for (table, stage) in shot.tables.iter().zip(staging) {
         let defs = table
             .columns
             .iter()
             .map(|column| format!("`{}` {}", column.name, column.kind))
             .collect::<Vec<_>>()
             .join(", ");
-        query(
-            args,
-            password,
-            &format!("CREATE TABLE IF NOT EXISTS `{}` ({defs})", table.name),
-            code,
-        )?;
-        query(
-            args,
-            password,
-            &format!("DELETE FROM `{}`", table.name),
-            code,
-        )?;
-        if table.rows.is_empty() {
-            continue;
+        client.exec(&format!("CREATE TABLE `{database}`.`{stage}` ({defs})"))?;
+        if !table.rows.is_empty() {
+            client.exec(&insert_sql(database, stage, table))?;
         }
-        let names = table
-            .columns
+        let got = read_rows(client, database, stage, &table.columns, RESTORE_FAILED)?;
+        if got != table.rows {
+            return Err(Failure::new(
+                "mysql.not_converged",
+                "the staged table did not hold the snapshot",
+            ));
+        }
+    }
+    let mut pairs = Vec::new();
+    for (name, old) in current.iter().zip(retired) {
+        pairs.push(format!("`{database}`.`{name}` TO `{database}`.`{old}`"));
+    }
+    for (table, stage) in shot.tables.iter().zip(staging) {
+        pairs.push(format!(
+            "`{database}`.`{stage}` TO `{database}`.`{}`",
+            table.name
+        ));
+    }
+    if !pairs.is_empty() {
+        client.exec(&format!("RENAME TABLE {}", pairs.join(", ")))?;
+    }
+    if !retired.is_empty() {
+        let list = retired
             .iter()
-            .map(|column| format!("`{}`", column.name))
+            .map(|name| format!("`{database}`.`{name}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        let values = table
-            .rows
-            .iter()
-            .map(|row| {
-                let fields = row
-                    .iter()
-                    .map(|value| mysql_literal(value.as_ref()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("({fields})")
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        query(
-            args,
-            password,
-            &format!("INSERT INTO `{}` ({names}) VALUES {values}", table.name),
-            code,
-        )?;
+        client.exec(&format!("DROP TABLE {list}"))?;
     }
     Ok(())
 }
 
-fn mysql_literal(value: Option<&String>) -> String {
-    match value {
-        None => "NULL".to_owned(),
-        Some(text) => format!("CONVERT(UNHEX('{}') USING utf8mb4)", hex_encode(text)),
+fn insert_sql(database: &str, table: &str, shot: &ShotTable) -> String {
+    let names = shot
+        .columns
+        .iter()
+        .map(|column| format!("`{}`", column.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let values = shot
+        .rows
+        .iter()
+        .map(|row| {
+            let fields = row
+                .iter()
+                .zip(&shot.columns)
+                .map(|(value, column)| mysql_literal(&column.kind, value.as_ref()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("({fields})")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO `{database}`.`{table}` ({names}) VALUES {values}")
+}
+
+fn mysql_literal(kind: &str, value: Option<&String>) -> String {
+    let Some(text) = value else {
+        return "NULL".to_owned();
+    };
+    let converted = format!("CONVERT(UNHEX('{}') USING utf8mb4)", hex_encode(text));
+    match kind {
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => {
+            format!("CAST({converted} AS SIGNED)")
+        }
+        "date" => format!("CAST({converted} AS DATE)"),
+        "datetime" | "timestamp" => format!("CAST({converted} AS DATETIME)"),
+        _ => converted,
     }
 }
 
-fn query(
+fn drop_mysql(
     args: &[String],
     password: &str,
-    sql: &str,
+    database: &str,
+    tables: &[String],
+) -> Result<(), Failure> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let list = tables
+        .iter()
+        .map(|name| format!("`{database}`.`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut client = Client::open("mysql", "MYSQL_PWD", args, password, RESTORE_FAILED)?;
+    client.exec(&format!("DROP TABLE IF EXISTS {list}"))?;
+    client.close()
+}
+
+fn fresh_names(
+    blocked: &[String],
+    count: usize,
+    prefix: char,
     code: &'static str,
 ) -> Result<Vec<String>, Failure> {
-    answer_lines(
-        &run_sql(
-            "mysql",
-            "MYSQL_PWD",
-            args,
-            password,
-            &format!("{sql};\n"),
-            code,
-        )?,
-        code,
-    )
+    let mut names = Vec::new();
+    let mut n = 0_u32;
+    while names.len() < count {
+        let candidate = format!("{prefix}{n:08x}");
+        n = n.checked_add(1).ok_or_else(|| unreadable(code))?;
+        if blocked.iter().any(|name| name == &candidate)
+            || names.iter().any(|name| name == &candidate)
+        {
+            continue;
+        }
+        names.push(candidate);
+    }
+    Ok(names)
 }
