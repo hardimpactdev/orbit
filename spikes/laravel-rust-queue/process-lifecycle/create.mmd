@@ -1,5 +1,5 @@
 sequenceDiagram
-  %% Proposed private Rust admission and stock PHP/Swamp execution for process.create.
+  %% Proposed signed executor steps for process.create. Blocked notes identify missing contracts at the pin.
   %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
   %% First author chart: a8e996b5ac36ef96adf90332cba8ac56c523b2e1 · blob b35367193d174aa678d8ac9c82bb72b56feb781c
   %% status: draft
@@ -8,62 +8,67 @@ sequenceDiagram
   autonumber
   %% lane CLI icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
-  %% lane R icon=gateway pill=intent tone=purple
-  %% lane SW icon=workflow pill=executes tone=green
-  %% lane N icon=server pill=target tone=amber
+  %% lane R icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
   participant CLI as CLI / MCP<br/>orbit · MCP tools
   participant GW as Gateway<br/>Laravel API
-  participant R as Rust Gateway<br/>private handler
-  participant SW as Swamp<br/>workflow execution
-  participant N as Target Node<br/>reached over ssh
-  CLI->>GW: Create a stopped Process<br/>POST /api/v1/processes
+  participant R as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: Request Process create<br/>POST /api/v1/processes
   %%> Command:
-  %%> - An authorized peer submits a free Node-owned name, systemd runtime and command argv. start defaults to false. Project-definition writes use a separate record-only API.
-  GW->>R: Forward the create<br/>authorized Process request
+  %%> - Install a fresh Node-owned systemd definition with command argv and default desired state stopped.
+  GW->>R: Forward the create<br/>private Process handler
   %%> Inputs:
-  %%> - The ordinary PHP endpoint checks peer access and forwards the request and its identity to the selected private handler. Rust owns admission for this request.
-  Note over R: Reserve the Process<br/>owner lock · spec · desired state
+  %%> - The ordinary PHP endpoint checks the calling peer and Node access. The proposed private handler receives the authorized request, caller and request identity.
+  Note over R: Candidate blocked at pin<br/>executor capability check
+  %%> Requirements:
+  %%> - The host manager must reload on changed unit bytes and again for pending activation. Neither operation has a host executor contract.
+  %%> - The following frame is the required design. Candidate selection and dispatch stay blocked before mutation. The stock reference runs separately.
+  opt Required candidate plan once all gaps are covered
+  Note over R: Reserve the named Process<br/>owner lock · spec · desired state
+  %%> Requirements:
+  %%> - Resolve the active Linux target, lock its owner and compare name and definition. An identical record keeps desired state. Refuse a conflicting spec. The fresh ID determines the unit name.
+  Note over R: Bind intent and worker<br/>queued Operation · executor steps
   %%> What it does:
-  %%> - Resolve the active Linux target, lock its owner and compare name/spec. An identical existing Process keeps its desired state. A conflicting definition is refused. Persist the fresh Process ID so the renderer can name its unit.
-  Note over R: Admit installation<br/>hash · fence · Operation
-  %%> What it does:
-  %%> - Check start eligibility and upgrade/engine fences. Record rendered content hash, activation_pending, target, request identity and created flag. Commit the provisioning Process and its queued Operation together.
-  R-->>GW: Return durable admission<br/>Operation ID · Swamp start
+  %%> - Check start, upgrade and engine fences. Hash the rendered definition and record pending activation, target, request identity and created flag with the provisioning Process.
+  %%> - Commit the Operation with its executor plan and Rust worker ownership before publishing its durable start.
+  R-->>GW: Return the admission<br/>committed Operation ID
   %%> Result:
-  %%> - After commit, Rust returns the queued Operation ID and its recorded Swamp dispatch to PHP. PHP uses that admission to enqueue StartAdmittedSwampRun once.
+  %%> - PHP can return this Operation through its ordinary response contract.
   GW-->>CLI: Accept the Operation<br/>HTTP 202 · data.id
   %%> Result:
-  %%> - PHP returns the committed Operation and meta.request_id. The caller can poll this ID while the native run proceeds.
-  GW->>SW: Start the installer<br/>operation-process-create
+  %%> - Return the admitted ID and meta.request_id while the worker performs the bound steps.
+  GW->>R: Deliver the start<br/>PHP durable subscriber
   %%> What it does:
-  %%> - The start worker binds one native run to the Operation. Re-render and verify the admitted definition hash, pass the target and pinned SSH input, and copy any private environment to the Operation-scoped vault key. The plain Node fixture has no environment copy.
-  Note over SW: Prepare the definition<br/>one local behavior
+  %%> - Route the start to the private worker recorded on the Operation. Each Node arrow is a signed order on ORDERS. The Node verifies it and publishes a receipt on RECEIPTS. PHP delivers each receipt to Rust, which matches Operation, step and Node before advancing.
+  Note over R: Render the admitted unit<br/>definition hash · unit blob
   %%> What it does:
-  %%> - process-command-assets.lifecycle prepares the public unit bytes once. A Node-owned unit using the default account needs no certificate-home lookup.
-  SW->>N: Apply the unit<br/>systemd.apply
+  %%> - Render the captured systemd definition and match the admitted template hash before publishing immutable unit content. The Node fixture uses the default account and has no private environment.
+  R->>N: Publish the unit file<br/>file.ensure
   %%> On the Node:
-  %%> - One cfgmgmt invocation publishes the unit, reloads on change and converges requested boot and runtime state. Its internal host operations are grouped inside that call.
-  par activation pending
-  SW->>N: Reload systemd<br/>one SSH exec
+  %%> - Set state=file on /etc/systemd/system/<unit> with content.blob.sha256 and the unit owner and mode (root:root, 0644). The change count records whether publication changed the file.
+  Note over R: Blocked: reload manager<br/>changed unit file · daemon-reload
+  %%> Required capability:
+  %%> - Changed unit bytes require a host systemd manager reload before converging boot and runtime state. file.ensure only writes the file. systemd.unit.ensure performs NeedDaemonReload handling only with Incus at. config.apply reloads a named service.
+  R->>N: Converge the loaded unit<br/>systemd.unit.ensure
   %%> On the Node:
-  %%> - The admitted activation hash differs from the last applied hash. The extra daemon-reload covers pending activation even if an earlier apply already wrote the bytes.
-  and desired stopped
-  SW->>N: Stop the unit<br/>one SSH exec
+  %%> - For the loaded unit use strict=true, enabled=false, state=stopped and budget_ms=20000 on a Node reporting systemd.unit.strict_parity. Converge the boot policy and exact active state.
+  par After apply, activation pending
+  Note over R: Blocked: pending reload<br/>admitted hash still pending
+  %%> Required capability:
+  %%> - The pending flag requires an explicit host daemon-reload even when a previous attempt already installed identical bytes. The executor has no host form for this reload.
+  and After apply, desired stopped
+  R->>N: Stop pending activation<br/>systemd.unit.ensure
   %%> On the Node:
-  %%> - After apply, explicitly stop the unit, including an activating unit. Both stop and pending reload depend directly on apply. The end check waits for stop and the restart gate, which skips for stopped intent after reload.
+  %%> - Use the same strict stopped/disabled input with final_stop=true. The explicit blocking stop also settles a transient activation. Stop and pending reload depend on apply independently.
   end
-  SW->>N: Check the unit<br/>systemd.check
+  R->>N: Read back the unit<br/>systemd.unit.read
   %%> On the Node:
-  %%> - Read back loaded, active and boot state with one cfgmgmt invocation after the applicable stop or restart has settled.
-  Note over SW: Verify it runs<br/>one native assert
+  %%> - Read the admitted unit with budget_ms=20000 after the applicable activation work. Require loaded, inactive and disabled from load_state, active_state and unit_file_state.
+  Note over R: Project the verified unit<br/>ready=true · state=inactive
   %%> Result:
-  %%> - The assert uses the saved check data. It requires compliant policy, a loaded unit and the exact admitted active state. No additional host read.
-  SW-->>GW: Read terminal history<br/>process / Verify it runs
-  %%> Result:
-  %%> - The terminal reader binds the event and end check to this run. ProcessControlProjection derives the public state from the admitted runtime and desired state after a successful check.
-  Note over GW: Project the installation<br/>ready=true · state=inactive
-  %%> What it does:
-  %%> - On first completion, set Process lifecycle active, desired stopped, commit activation hash, clear pending state and broadcast ProcessCreated. A failed run keeps the row with failed status and its error.
+  %%> - After the required receipts, commit the activation hash, clear pending state and record inactive. Broadcast ProcessCreated. An installation failure retains the provisioning edit or new record as failed with its error.
   CLI->>GW: Read the Operation<br/>GET /api/v1/operations/{id}
-  %%> Command:
-  %%> - Poll until terminal using the admitted ID. Observational HTTP requests are counted separately from runtime invocations.
+  %%> Result:
+  %%> - Poll the committed Process Operation ID through ordinary PHP ingress. Terminal success requires every applicable verification above.
+  end
