@@ -1,0 +1,86 @@
+sequenceDiagram
+  %% R2 for the ordinary Node-owned systemd worker only. R1 is 3cbd77d4b902dd2384411aef113e05b298f8099e, blob a6a2909a9c991d63873a562374977bc03a18181b.
+  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. Worktree base: 528b2f6274d897b2e0dad98db5cf705a35e89e0c.
+  %% Public (migrated): docs/cli/process/restart.mmd @ 21d461376c27f127b8783d4c1388b7968c2ddb33. Engine (built): docs/cli/process/engine/restart.mmd @ 33b5cfc783ed60300d4651d4ff816c18ff0b6029.
+  %% Reviewed-format history: 4bd0a39d127ed486c197020e68ba47bbd4b5895c docs/flows/process.restart.mmd @ 2642dc8c8c6d93e6cbf56a7da7e6d2802424c61d (file status: draft).
+  %% Nick's pass-3 step decision: d96e075c4e1d92d8e6d1ac06a9deda5a519e1c92 docs/cli/process/restart.mmd @ 076053723cec3be211700b6eafc6543cc928bcbe (migrated).
+  %% Required-only public flow (#2479): b1820d0e5e48fbfe799aedee35c70bec59792673 docs/cli/process/restart.mmd @ 6eea5440a0a59b6cc46851815b48ffbecb103f48 (migrated).
+  %% PHP sources relative to apps/gateway: routes/api/process.php, app/Http/Controllers/Api/ProcessesController.php, app/Actions/Processes/RestartProcessAction.php,
+  %% app/Domain/Processes/{ProcessOperationAdmission.php,direct-operations.php,ProcessControlEngineFlow.php,ProcessControlProjection.php,ProcessOperationCompletion.php}.
+  %% Dispatch: app/Infrastructure/Swamp/StartSwampRun.php, app/Domain/Engine/EngineKinds.php and Engine.php. Swamp: swamp/workflows/workflow-operation-process-control.yaml.
+  %% Executor: apps/agent/crates/executor-core/src/action.rs and apps/agent/crates/host/src/unit_parity.rs.
+  %% Proposed native Swamp case control-restart-unit: see the first and final rows for fixture, act, independent assertions and cleanup.
+  %% status: draft
+  %% command: process:restart
+  %% kind: process.restart
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: process:restart ID
+  %%> The CLI sends POST /api/v1/processes/{id}/restart. PHP dispatches the same API request for the process-restart MCP tool.
+  %%> Proposed native Swamp case control-restart-unit:
+  %%> - Use a Node-owned, long-running systemd worker named chart-worker on an active Linux app-dev target. It runs directly on the host, with on_demand=false. Use a simple long-lived command with a main PID and a unit with an [Install] target. Keep it off Swamp services and worker Nodes.
+  %%> - In native Swamp, arrange equivalent isolated fixtures with the same executor version. Select the stock PHP handler/worker first, then the candidate Rust handler/worker behind the same public ingress. Use a fresh Process with no endpoint attachments or competing operations. Capture its ID and installed orbit-process-<id>-chart-worker.service. Gate each POST on an independent SSH systemctl show reporting loaded, active and enabled with MainPID>0 and a nonempty InvocationID.
+  Note over GW: Authorize owning Node<br/>active WireGuard peer
+  %%> The process route requires RequireActiveWireGuardPeer and RequireNodeAccess. ProcessesController uses ServingNode::ProcessOwning.
+  %%> ProcessesController::restart checks the inspection target. On a host unit on a configured Swamp worker or services Node it executes synchronously and returns ProcessData (200). The fixture takes the asynchronous branch.
+  Note over GW: Qualify the Rust scope<br/>before admission effects
+  %%> Select only an on-demand=false Node-owned host systemd worker on an active Linux app-dev development Node. Exclude Swamp services and worker Nodes, Horizon or drain units, release layouts, dev-server targets, attached endpoints, guest and Docker plans. Require the opt-in and both signed actions with their replay and parity features.
+  %%> A missing capability or excluded shape stays on the stock PHP path before forwarding or changing the Process. The stock path can run Swamp and is outside this approval. A Rust-owned Operation cannot fall back after binding.
+  GW->>EN: Forward the restart<br/>selected private handler
+  %%> Proposed owner: PHP passes the authorized request, caller and request identity to Rust. The stock leg takes ProcessesController::restart and RestartProcessAction::admit in PHP.
+  %%> Preserve assertCanStart and the recorded release-availability check where applicable. A plain Node worker has no release to look up.
+  Note over EN: Admit Process control<br/>Process provisioning
+  %%> ProcessOperationAdmission checks for an open upgrade, a held Process fence and a removing container definition. Capture the Process and Node IDs, unit name, runtime, on_demand, prior desired state and caller.
+  %%> Resolve the start target. StartOperationAction checks request idempotency and records the Operation. Admission marks the Process provisioning and clears its failure fields. Desired state changes on success.
+  Note over EN: Bind steps and owner<br/>hold process:<id>
+  %%> Enable process.restart in ORBIT_ENGINE_KINDS for both proof legs. EngineKinds registers ProcessControlEngineFlow. It requires the Node report to advertise systemd.unit.read_replay and systemd.unit.restart_parity for systemd.unit.read and systemd.unit.restart respectively.
+  %%> In stock PHP, StartSwampRun selects the path after admission. Engine::start binds the steps and Process fence together before publishing orbit.engine.start. Check for competing Operations and parent removal. The proposed port also persists the Rust worker owner so starts, receipts and reconciler nudges follow it through completion.
+  %%> The stock Swamp workflow's host-systemd sequence is Set boot policy (systemd.apply), Restart the Process (systemd.restart), Check the unit (systemd.check), then Verify the state (native assert). The selected candidate never submits that workflow.
+  %%> Production, Instance-container, dev-server and Node Horizon units take the Swamp path. Eligible host Docker binds docker.container.read with replay=first, then docker.container.restart with the pinned ID and StartedAt, admitted image and 20/60 s request/restart limits.
+  EN-->>GW: Return Operation<br/>ID and request metadata
+  %%> Both owners return the Operation envelope after admission. The proposed private admission request/response adds one Gateway-local round trip per POST.
+  GW-->>CLI: 202 Accepted<br/>Operation data
+  %%> HTTP carries data and meta.request_id. MCP wraps the Operation with an operation-show poll hint.
+  GW->>EN: Deliver start event<br/>PHP durable subscriber
+  %%> The durable subscriber dispatches the saved Operation ID to the bound worker. Public response delivery and worker dispatch can overlap once the bind commits.
+  %%> The worker signs NATS ORDERS for the recorded Node and target <node>:process-<id>. The executor verifies each order and sends its result on RECEIPTS. The subscriber hands it to the bound worker before acknowledgement. Count one start, two receipts and any scheduled deadline deliveries, acknowledgements or duplicates independently of signed Node orders and caller polls.
+  EN->>N: Read the current run<br/>read · systemd.unit.read
+  %%> First signed order: unit=<admitted name>, budget_ms=20000, replay=first. The executor journals the first answer for this step across resends. Step budget 60000 ms, resend 15000 ms.
+  N-->>GW: Return pinned run<br/>RECEIPTS · output
+  %%> Return load_state, active_state, unit_file_state and invocation_id. For the active fixture the last value identifies the run that must be replaced.
+  GW->>EN: Deliver read receipt<br/>record first InvocationID
+  %%> Validate the four string fields and persist the output. The restart step depends on read. Its signed input takes expect_invocation from that receipt. The two orders must run in sequence.
+  EN->>N: Restart the pinned run<br/>restart · systemd.unit.restart
+  %%> Second signed order: unit=<admitted name>, enabled=true, parity=true, expect_invocation=<pinned ID>, budget_ms=20000, call_ms=60000, polls=30, poll_ms=1000. Step budget 120000 ms, resend 15000 ms.
+  %%> Existing PHP and proposed Rust each send two distinct orders and require two terminal receipts on this path. Grouping the host calls leaves both crossings in place.
+  Note over N: Check and replace the run<br/>boot policy · journal · restart
+  %%> Require a loaded unit and apply the boot policy only on drift. Re-read the run after the boot check. If it still matches, journal the attempt before making one blocking restart.
+  %%> If the run has already changed, skip the restart call. Recovering a journaled attempt also goes straight to verification. A resend keeps the same step identity.
+  Note over N: Verify the replacement<br/>loaded · active · enabled
+  %%> Settle up to 30 reads at one-second intervals. Require a nonempty InvocationID different from the pin and the exact load, active and boot states. Recovery without a verified new run fails. With boot policy already correct and the first settle read ready, the two orders issue eight local systemctl calls: two reads to pin the run, one boot-state read, two compare reads, restart, then two verification reads.
+  N-->>GW: Return the new run<br/>RECEIPTS · output
+  %%> Return invocation_id and restarted. The untouched active fixture expects now. Already and recovered are valid on their respective replay paths.
+  GW->>EN: Deliver terminal receipt<br/>correlate Operation and step
+  %%> Accept the terminal receipt for this bound step. The Process stays fenced while a receipt is outstanding. A resend uses the same step ID and a fresh nonce.
+  %%> Validate the restart output and the nonempty replacement run ID. The executor journal prevents a second restart after lost delivery.
+  %%> A loss of the start, receipt or acknowledgement follows the bound worker, JetStream and matching Node journal. Cancellation records its flag and nudges the bound engine. An unresolved published step remains fenced. This lifecycle starts no Swamp run, reads no Swamp history and sends no native cancellation.
+  Note over EN: Project Process and finish<br/>Operation succeeded
+  %%> ProcessControlProjection and ProcessOperationCompletion are the PHP contract. Succeed with ready=true and state=active, set Process status=active and desired_state=running, remember runtime status and broadcast the Process change. Release the Process fence.
+  %%> On a failed step, preserve desired_state, mark the Process failed, map the public error to operation.native_failed and retain the failing phase and primitive code. PHP may run the shared terminal projection using the durable Rust outcome. Runtime status indexing and broadcasting add no execution work on the Node or Swamp.
+  loop Poll until terminal
+    CLI->>GW: operation:show ID
+    %%> Read GET /api/v1/operations/{id} through the public Gateway. Polls may overlap host work.
+    GW-->>CLI: status and result<br/>succeeded · ready · state
+    %%> Proposed native Swamp assertions for control-restart-unit:
+    %%> - Send one ordinary authorized POST per owner after its precondition passes. Require HTTP 202 and retain its Operation ID. Poll every 2 s for up to 180 s for succeeded and require ready=true, state=active. In process:list --node=ID require this Process to have status=active and desired_state=running.
+    %%> - Read systemctl show independently over SSH. Require loaded, active, enabled, MainPID>0 and a nonempty InvocationID. Assert the final InvocationID differs from the pre-request ID and matches the restart receipt. Match that pre-request ID to both the read receipt and expect_invocation.
+    %%> - On each owner correlate public responses, actual handler and worker, step IDs and executor receipts. Expect one read and one restart in order, two output receipts, and restarted=now. Record all deliveries. Time HTTP 202 to first terminal read with the same poll interval and clock.
+    %%> - Retain native run, job and assert-step IDs, source and binary pins and before/after systemd properties. A final job after success or failure tears down the owned fixture and verifies its unit is gone. This is a proposed case awaiting execution.
+  end
