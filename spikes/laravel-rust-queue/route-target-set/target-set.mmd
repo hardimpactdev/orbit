@@ -1,0 +1,56 @@
+sequenceDiagram
+  %% Proposed Rust admission for a published, explicit development Route on one app-dev Node under its private TLD.
+  %% PHP and Existing chart pinned at 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4. See the adjacent review for the publication-hold discrepancy.
+  %% status: draft
+  %% command: route:target:set
+  %% kind: route.target_set
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=handler tone=purple
+  %% lane SW icon=workflow pill=executes tone=green
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>target admission
+  participant SW as Swamp<br/>workflow execution
+  participant N as Route Node<br/>app-dev · Caddy
+  CLI->>GW: route:target:set<br/>ROUTE TARGET
+  %%> - The CLI sends `PUT /api/v1/routes/{route}/target` with `{"instance_id": TARGET}`. MCP's `route-target-set` dispatches that PUT through the same HTTP kernel.
+  GW->>EN: Forward the target choice<br/>authorized public request
+  %%> - PHP checks the active WireGuard peer and directed Route-owner grant. The proposed family handler receives the Route ID, body, caller and request identity. An ordered `targets` array selects the separate pool admission.
+  Note over EN: Bind the new Instance<br/>remember the old target
+  %%> - Lock the environment owners and Route, check the selected Instance is active and belongs to the Project, then replace the association at position zero. The explicit hostname and Route ID stay the same.
+  %%> - Changing the target of an active Route, detaching an active old Instance, or choosing a conflicting primary association is refused. The published fixture has a non-active Route and a detachable old Instance.
+  Note over EN: Capture the publication<br/>old and new sites
+  %%> - Reconstruct the prior site with the saved target IDs. Render the desired catalog with the new checkout. Persist the target plan, admitted leaves, participant IDs, execution-secret references and Operation together.
+  %%> - An unpublished development Route completes at admission. This published Route needs a site write. The containing Node TLD already answers for its hostname.
+  Note over EN: Hold serving Nodes<br/>pin the Swamp start
+  %%> - The reviewed contract holds the serving Nodes through terminal projection. A competing whole-file writer waits its turn. The PHP hold collector misses the ordinary target plan's site list at the reference pin. See the review before treating this row as parity.
+  %%> - Commit one dispatchable Operation when free. Its workflow and run owner survive a public handler switch. This kind has no PHP engine binding.
+  EN-->>GW: Return the Operation<br/>route.target_set · ID
+  %%> - Admission has committed the new target. Reading the association alone cannot establish what Caddy serves.
+  GW-->>CLI: 202 Accepted<br/>Operation and request metadata
+  %%> - HTTP returns data and meta. MCP returns the Operation with an operation-show poll hint. The start worker may already be running.
+  GW->>SW: Start the admitted run<br/>operation-route-target-set
+  %%> - After commit the PHP start worker submits the saved plan once for this Operation. Correlate its Swamp run ID. Site work uses SSH and Ansible on this path.
+  SW->>N: Make CSRs on new Nodes<br/>route-create-csr
+  %%> - One SSH exec per admitted leaf creates its directory, key and CSR, and fixes the key to root:caddy, mode 0640. Only the CSR leaves the Node.
+  SW->>GW: Sign the CSRs<br/>route-create-sign
+  %%> - Each leaf gets its own signing callback. The Gateway checks the caller, Operation, parent run, Node and admitted scope. The CA private key stays in the Gateway.
+  GW-->>SW: Return signed leaf and CA
+  %%> - The signer returns PEM material for the site phase. This reply belongs to the signing request.
+  SW->>N: Install cert, publish site<br/>route-create-site · Ansible
+  %%> - One site child per affected Node reads the account, applies planned pool or URL changes and installs the leaf, local account copies and trust. Instance setup already granted checkout access.
+  %%> - The whole-file publisher validates the candidate as Caddy, renames the validated file into place when changed, and reloads Caddy. The same hostname now addresses the new checkout.
+  SW-->>GW: Report the completed run<br/>Install cert, publish site-0
+  %%> - The subscriber triggers terminal reconciliation. Development uses the successful publish step as its native end check. The content GET in the proposed case is an independent observation.
+  Note over GW: Settle the Operation<br/>ready · route_id
+  %%> - The binding was stored at admission. Success returns the same Route ID and ready=true. A failed publish records route.publish_failed and the failed step, and keeps the new target for retry.
+  %%> - Terminal processing releases any publication hold taken. This development projection does not promote the Route to active.
+  loop Until terminal
+    CLI->>GW: operation:show OPERATION
+    %%> - The caller can poll as soon as it receives the ID. The public read and MCP operation-show use the same Operation throughout.
+    GW-->>CLI: Status and result
+    %%> - On success the caller can read the Route and address its original hostname. The review case checks the served bytes against the new Instance.
+  end
