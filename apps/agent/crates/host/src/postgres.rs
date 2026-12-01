@@ -7,7 +7,9 @@
 use serde::Deserialize;
 
 use crate::mysql::{
-    absent_privileges, checked_session, identifier, present_privileges, read_password, run_sql,
+    absent_privileges, answer_lines, checked_session, encode_snapshot, identifier, load_snapshot,
+    postgres_type, present_privileges, publish_snapshot, read_password, run_sql, Dumped, Shot,
+    ShotColumn, ShotTable,
 };
 use crate::{parse, Failure, System};
 
@@ -394,4 +396,279 @@ fn rows(text: &str) -> Result<Vec<&str>, Failure> {
     } else {
         Ok(rows)
     }
+}
+
+const DUMP_FAILED: &str = "postgres.dump_failed";
+const RESTORE_FAILED: &str = "postgres.restore_failed";
+const DIGEST_MISMATCH: &str = "postgres.digest_mismatch";
+const ARTIFACT_CORRUPT: &str = "postgres.artifact_corrupt";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DumpInput {
+    host: String,
+    port: u16,
+    user: String,
+    password_file: String,
+    catalog: String,
+    database: String,
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreInput {
+    host: String,
+    port: u16,
+    user: String,
+    password_file: String,
+    catalog: String,
+    database: String,
+    path: String,
+    sha256: String,
+}
+
+/// Writes one snapshot of one database. The client runs only the fixed reads below. A file that already holds the same
+/// bytes answers 0.
+///
+/// # Errors
+///
+/// `host.input_invalid`, `postgres.password_unreadable`, `postgres.dump_failed`.
+pub fn postgres_dump(_system: &impl System, input: &serde_json::Value) -> Result<Dumped, Failure> {
+    let parsed: DumpInput = parse(input)?;
+    let (args, password, _database) = connect_database(
+        &parsed.host,
+        parsed.port,
+        &parsed.user,
+        &parsed.password_file,
+        &parsed.catalog,
+        &parsed.database,
+    )?;
+    let shot = read_shot(&args, &password, DUMP_FAILED)?;
+    let bytes = encode_snapshot(&shot, MAX_NAME, postgres_type)
+        .map_err(|()| Failure::new(DUMP_FAILED, "the snapshot cannot be written"))?;
+    publish_snapshot(&parsed.path, &bytes, DUMP_FAILED)
+}
+
+/// Replaces the named database's base tables with the snapshot. The digest and the file are checked before a client runs.
+/// A database that already holds the snapshot answers 0.
+///
+/// # Errors
+///
+/// `host.input_invalid`, `postgres.password_unreadable`, `postgres.digest_mismatch`, `postgres.artifact_corrupt`,
+/// `postgres.restore_failed` or `postgres.not_converged`.
+pub fn postgres_restore(_system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
+    let parsed: RestoreInput = parse(input)?;
+    let shot = load_snapshot(
+        &parsed.path,
+        &parsed.sha256,
+        MAX_NAME,
+        postgres_type,
+        ARTIFACT_CORRUPT,
+        DIGEST_MISMATCH,
+    )?;
+    let (args, password, _database) = connect_database(
+        &parsed.host,
+        parsed.port,
+        &parsed.user,
+        &parsed.password_file,
+        &parsed.catalog,
+        &parsed.database,
+    )?;
+    let current = read_shot(&args, &password, RESTORE_FAILED)?;
+    if current == shot {
+        return Ok(0);
+    }
+    apply_shot(&args, &password, &current, &shot)?;
+    if read_shot(&args, &password, RESTORE_FAILED)? != shot {
+        return Err(Failure::new(
+            "postgres.not_converged",
+            "the database did not hold the snapshot",
+        ));
+    }
+    Ok(1)
+}
+
+fn connect_database(
+    host: &str,
+    port: u16,
+    user: &str,
+    password_file: &str,
+    catalog: &str,
+    database: &str,
+) -> Result<(Vec<String>, String, String), Failure> {
+    checked_session(host, port, user, catalog, MAX_NAME)?;
+    let database = name(database, "database")?;
+    let password = read_password(password_file, PASSWORD)?;
+    Ok((psql_args(host, port, user, &database), password, database))
+}
+
+fn read_shot(args: &[String], password: &str, code: &'static str) -> Result<Shot, Failure> {
+    let sql = "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name";
+    let mut tables = Vec::new();
+    for table in query(args, password, sql, code)? {
+        if !identifier(&table, MAX_NAME) {
+            return Err(Failure::new(code, "the client answer cannot be read"));
+        }
+        let columns = read_columns(args, password, &table, code)?;
+        let rows = read_rows(args, password, &table, &columns, code)?;
+        tables.push(ShotTable {
+            name: table,
+            columns,
+            rows,
+        });
+    }
+    Ok(Shot { tables })
+}
+
+fn read_columns(
+    args: &[String],
+    password: &str,
+    table: &str,
+    code: &'static str,
+) -> Result<Vec<ShotColumn>, Failure> {
+    let sql = format!("SELECT column_name || chr(9) || data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '{table}' ORDER BY ordinal_position");
+    let mut columns = Vec::new();
+    for line in query(args, password, &sql, code)? {
+        let Some((name, kind)) = line.split_once('\t') else {
+            return Err(Failure::new(code, "the client answer cannot be read"));
+        };
+        if !identifier(name, MAX_NAME) || !postgres_type(kind) {
+            return Err(Failure::new(code, "the client answer cannot be read"));
+        }
+        columns.push(ShotColumn {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+        });
+    }
+    if columns.is_empty() {
+        return Err(Failure::new(code, "the client answer cannot be read"));
+    }
+    Ok(columns)
+}
+
+fn read_rows(
+    args: &[String],
+    password: &str,
+    table: &str,
+    columns: &[ShotColumn],
+    code: &'static str,
+) -> Result<Vec<Vec<Option<String>>>, Failure> {
+    let fields = columns
+        .iter()
+        .map(|column| format!("CASE WHEN \"{0}\" IS NULL THEN '\\N' ELSE encode(convert_to(\"{0}\"::text, 'UTF8'), 'hex') END", column.name))
+        .collect::<Vec<_>>()
+        .join(" || chr(9) || ");
+    let order = columns
+        .iter()
+        .map(|column| format!("\"{}\"::text", column.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {fields} FROM \"{table}\" ORDER BY {order}");
+    let mut rows = Vec::new();
+    for line in query(args, password, &sql, code)? {
+        let mut values = Vec::new();
+        for field in line.split('\t') {
+            values.push(
+                crate::mysql::normalize_field(field)
+                    .map_err(|()| Failure::new(code, "the client answer cannot be read"))?,
+            );
+        }
+        if values.len() != columns.len() {
+            return Err(Failure::new(code, "the client answer cannot be read"));
+        }
+        rows.push(values);
+    }
+    Ok(rows)
+}
+
+fn apply_shot(args: &[String], password: &str, current: &Shot, shot: &Shot) -> Result<(), Failure> {
+    for table in &current.tables {
+        if !shot.tables.iter().any(|kept| kept.name == table.name) {
+            query(
+                args,
+                password,
+                &format!("DROP TABLE \"{}\"", table.name),
+                RESTORE_FAILED,
+            )?;
+        }
+    }
+    for table in &shot.tables {
+        let defs = table
+            .columns
+            .iter()
+            .map(|column| format!("\"{}\" {}", column.name, column.kind))
+            .collect::<Vec<_>>()
+            .join(", ");
+        query(
+            args,
+            password,
+            &format!("CREATE TABLE IF NOT EXISTS \"{}\" ({defs})", table.name),
+            RESTORE_FAILED,
+        )?;
+        query(
+            args,
+            password,
+            &format!("DELETE FROM \"{}\"", table.name),
+            RESTORE_FAILED,
+        )?;
+        if table.rows.is_empty() {
+            continue;
+        }
+        let names = table
+            .columns
+            .iter()
+            .map(|column| format!("\"{}\"", column.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let values = table
+            .rows
+            .iter()
+            .map(|row| {
+                let fields = row
+                    .iter()
+                    .map(|value| postgres_literal(value.as_ref()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({fields})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        query(
+            args,
+            password,
+            &format!("INSERT INTO \"{}\" ({names}) VALUES {values}", table.name),
+            RESTORE_FAILED,
+        )?;
+    }
+    Ok(())
+}
+
+fn postgres_literal(value: Option<&String>) -> String {
+    match value {
+        None => "NULL".to_owned(),
+        Some(text) => format!(
+            "convert_from(decode('{}', 'hex'), 'UTF8')",
+            crate::mysql::hex_encode(text)
+        ),
+    }
+}
+
+fn query(
+    args: &[String],
+    password: &str,
+    sql: &str,
+    code: &'static str,
+) -> Result<Vec<String>, Failure> {
+    answer_lines(
+        &run_sql(
+            "psql",
+            "PGPASSWORD",
+            args,
+            password,
+            &format!("{sql};\n"),
+            code,
+        )?,
+        code,
+    )
 }

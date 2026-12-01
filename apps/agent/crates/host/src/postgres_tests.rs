@@ -3,7 +3,10 @@
 use serde_json::{json, Value};
 
 use crate::mysql_tests::{password, system, world, Call};
-use crate::postgres::{postgres_database_ensure, postgres_grant_ensure, postgres_role_ensure};
+use crate::postgres::{
+    postgres_database_ensure, postgres_dump, postgres_grant_ensure, postgres_restore,
+    postgres_role_ensure,
+};
 
 fn order(world: &crate::mysql_tests::World, database: &str, state: &str) -> Value {
     json!({
@@ -224,4 +227,68 @@ fn postgres_creates_a_role_without_a_password_clause() {
         .all(|call| !call.stdin.contains("PASSWORD") && !call.stdin.contains("other")));
     assert_eq!(world.state()["pg_roles"]["app"], "t|f|f|f|f");
     assert_eq!(world.state()["pg_roles"]["other"], "t|f|f|f|f");
+}
+
+#[test]
+fn postgres_dumps_a_stable_digest_and_restores_the_named_database() {
+    let tables = json!({
+        "app": {"widgets": {"columns": [["id", "integer"], ["name", "text"]], "rows": [["1", "a"], ["2", null]]}},
+        "other": {"kept": {"columns": [["id", "integer"]], "rows": [["9"]]}}
+    });
+    let world = world(&json!({"pg_tables": tables}));
+    let system = system();
+    let before = world.state();
+    let path = world.dir.join("app.snap");
+    let order = json!({
+        "host": "127.0.0.1", "port": 5432, "user": "postgres", "password_file": password(&world),
+        "catalog": "postgres", "database": "app", "path": path.display().to_string()
+    });
+    let dumped = postgres_dump(&system, &order).expect("dump");
+    let bytes = std::fs::read(&path).expect("snapshot");
+    assert_eq!(dumped.sha256, crate::sha256(&bytes));
+    assert_eq!(dumped.bytes, u64::try_from(bytes.len()).expect("size"));
+    assert_eq!(dumped.changes, 1);
+    assert_eq!(postgres_dump(&system, &order).expect("repeat").changes, 0);
+    assert!(world.calls().iter().all(|call| {
+        call.program == "psql"
+            && call.password_matches
+            && !call.password_in_argv
+            && !call.stdin.contains("INSERT")
+            && !call.stdin.contains("DELETE")
+            && !call.stdin.contains("DROP")
+            && !call.stdin.contains("other")
+    }));
+    assert_eq!(world.state()["pg_tables"], before["pg_tables"]);
+    let calls = world.calls().len();
+    let mut mismatch = order.clone();
+    mismatch["sha256"] = json!("0".repeat(64));
+    assert_eq!(
+        postgres_restore(&system, &mismatch)
+            .expect_err("digest")
+            .code,
+        "postgres.digest_mismatch"
+    );
+    std::fs::write(world.dir.join("bad.snap"), b"not a snapshot\n").expect("bad");
+    let mut corrupt = order.clone();
+    corrupt["path"] = json!(world.dir.join("bad.snap").display().to_string());
+    corrupt["sha256"] = json!(crate::sha256(b"not a snapshot\n"));
+    assert_eq!(
+        postgres_restore(&system, &corrupt)
+            .expect_err("corrupt")
+            .code,
+        "postgres.artifact_corrupt"
+    );
+    assert_eq!(world.calls().len(), calls);
+    let mut restore = order;
+    restore["database"] = json!("copy");
+    restore["sha256"] = json!(dumped.sha256);
+    assert_eq!(postgres_restore(&system, &restore).expect("restore"), 1);
+    assert_eq!(postgres_restore(&system, &restore).expect("retry"), 0);
+    let state = world.state();
+    assert_eq!(
+        state["pg_tables"]["copy"]["widgets"],
+        before["pg_tables"]["app"]["widgets"]
+    );
+    assert_eq!(state["pg_tables"]["app"], before["pg_tables"]["app"]);
+    assert_eq!(state["pg_tables"]["other"], before["pg_tables"]["other"]);
 }

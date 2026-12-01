@@ -6,12 +6,13 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::mysql::{
-    escape_grant_database, mysql_database_ensure, mysql_grant_ensure, mysql_role_ensure,
-};
 use crate::NodeSystem;
+use crate::mysql::{
+    escape_grant_database, mysql_database_ensure, mysql_dump, mysql_grant_ensure, mysql_restore,
+    mysql_role_ensure,
+};
 
 static PATH_LOCK: Mutex<()> = Mutex::new(());
 
@@ -46,6 +47,52 @@ def fail(message):
 
 def ident(value):
     return re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value) is not None
+
+def flag(name):
+    if name in argv:
+        return argv[argv.index(name) + 1]
+    return ""
+
+def hex_field(value):
+    if value is None:
+        return "\\N"
+    return value.encode().hex()
+
+def split_args(text):
+    parts, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[start:index].strip())
+            start = index + 1
+    parts.append(text[start:].strip())
+    return parts
+
+def unhex_mysql(token):
+    if token == "NULL":
+        return None
+    found = re.fullmatch(r"CONVERT\(UNHEX\('([0-9a-f]*)'\) USING utf8mb4\)", token)
+    if not found:
+        fail("value")
+    return bytes.fromhex(found.group(1)).decode()
+
+def unhex_postgres(token):
+    if token == "NULL":
+        return None
+    found = re.fullmatch(r"convert_from\(decode\('([0-9a-f]*)', 'hex'\), 'UTF8'\)", token)
+    if not found:
+        fail("value")
+    return bytes.fromhex(found.group(1)).decode()
+
+def rows_of(body, decode):
+    body = body.strip()
+    if not (body.startswith("(") and body.endswith(")")):
+        fail("values")
+    tuples = body[1:-1].split("), (")
+    return [list(map(decode, split_args(item))) for item in tuples]
 
 if program == "mysql":
     databases = state.setdefault("mysql_databases", [])
@@ -132,6 +179,64 @@ if program == "mysql":
         grants[key] = sorted(held)
         save()
         sys.exit(0)
+    tables = state.setdefault("mysql_tables", {})
+    found = re.fullmatch(r"SELECT table_name FROM information_schema\.tables WHERE table_schema = '([^']*)' AND table_type = 'BASE TABLE' ORDER BY table_name", sql)
+    if found:
+        for name in sorted(tables.get(found.group(1), {})):
+            sys.stdout.write(name + "\n")
+        sys.exit(0)
+    found = re.fullmatch(r"SELECT CONCAT\(column_name, CHAR\(9\), column_type\) FROM information_schema\.columns WHERE table_schema = '([^']*)' AND table_name = '([^']*)' ORDER BY ordinal_position", sql)
+    if found:
+        table = tables.get(found.group(1), {}).get(found.group(2))
+        if table is None:
+            fail("table missing")
+        for column in table["columns"]:
+            sys.stdout.write(column[0] + "\t" + column[1] + "\n")
+        sys.exit(0)
+    found = re.fullmatch(r"SELECT CONCAT\(.+\) FROM `([^`]*)`\.`([^`]*)` ORDER BY .+", sql)
+    if found:
+        table = tables.get(found.group(1), {}).get(found.group(2))
+        if table is None:
+            fail("table missing")
+        for row in table["rows"]:
+            sys.stdout.write("\t".join(hex_field(value) for value in row) + "\n")
+        sys.exit(0)
+    found = re.fullmatch(r"CREATE TABLE IF NOT EXISTS `([^`]*)` \((.+)\)", sql)
+    if found:
+        name, body = found.group(1), found.group(2)
+        bucket = tables.setdefault(flag("--database"), {})
+        if name not in bucket:
+            columns = []
+            for part in body.split(", "):
+                column, kind = part.split(" ", 1)
+                columns.append([column[1:-1], kind])
+            bucket[name] = {"columns": columns, "rows": []}
+            save()
+        sys.exit(0)
+    found = re.fullmatch(r"DELETE FROM `([^`]*)`", sql)
+    if found:
+        table = tables.get(flag("--database"), {}).get(found.group(1))
+        if table is None:
+            fail("table missing")
+        table["rows"] = []
+        save()
+        sys.exit(0)
+    found = re.fullmatch(r"DROP TABLE `([^`]*)`", sql)
+    if found:
+        bucket = tables.get(flag("--database"), {})
+        if found.group(1) not in bucket:
+            fail("table missing")
+        del bucket[found.group(1)]
+        save()
+        sys.exit(0)
+    found = re.fullmatch(r"INSERT INTO `([^`]*)` \(.+\) VALUES (.+)", sql)
+    if found:
+        table = tables.get(flag("--database"), {}).get(found.group(1))
+        if table is None:
+            fail("table missing")
+        table["rows"].extend(rows_of(found.group(2), unhex_mysql))
+        save()
+        sys.exit(0)
     fail("unrecognized mysql: " + sql)
 
 databases = state.setdefault("pg_databases", {})
@@ -215,6 +320,64 @@ if found:
     grants[key] = sorted(held)
     save()
     sys.exit(0)
+tables = state.setdefault("pg_tables", {})
+found = re.fullmatch(r"SELECT table_name FROM information_schema\.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name", sql)
+if found:
+    for name in sorted(tables.get(flag("--dbname"), {})):
+        sys.stdout.write(name + "\n")
+    sys.exit(0)
+found = re.fullmatch(r"SELECT column_name \|\| chr\(9\) \|\| data_type FROM information_schema\.columns WHERE table_schema = 'public' AND table_name = '([^']*)' ORDER BY ordinal_position", sql)
+if found:
+    table = tables.get(flag("--dbname"), {}).get(found.group(1))
+    if table is None:
+        fail("table missing")
+    for column in table["columns"]:
+        sys.stdout.write(column[0] + "\t" + column[1] + "\n")
+    sys.exit(0)
+found = re.fullmatch(r"SELECT .+ FROM \"([^\"]*)\" ORDER BY .+", sql)
+if found and "encode(convert_to" in sql:
+    table = tables.get(flag("--dbname"), {}).get(found.group(1))
+    if table is None:
+        fail("table missing")
+    for row in table["rows"]:
+        sys.stdout.write("\t".join(hex_field(value) for value in row) + "\n")
+    sys.exit(0)
+found = re.fullmatch(r'CREATE TABLE IF NOT EXISTS "([^"]*)" \((.+)\)', sql)
+if found:
+    name, body = found.group(1), found.group(2)
+    bucket = tables.setdefault(flag("--dbname"), {})
+    if name not in bucket:
+        columns = []
+        for part in body.split(", "):
+            column, kind = part.split(" ", 1)
+            columns.append([column[1:-1], kind])
+        bucket[name] = {"columns": columns, "rows": []}
+        save()
+    sys.exit(0)
+found = re.fullmatch(r'DELETE FROM "([^"]*)"', sql)
+if found:
+    table = tables.get(flag("--dbname"), {}).get(found.group(1))
+    if table is None:
+        fail("table missing")
+    table["rows"] = []
+    save()
+    sys.exit(0)
+found = re.fullmatch(r'DROP TABLE "([^"]*)"', sql)
+if found:
+    bucket = tables.get(flag("--dbname"), {})
+    if found.group(1) not in bucket:
+        fail("table missing")
+    del bucket[found.group(1)]
+    save()
+    sys.exit(0)
+found = re.fullmatch(r'INSERT INTO "([^"]*)" \(.+\) VALUES (.+)', sql)
+if found:
+    table = tables.get(flag("--dbname"), {}).get(found.group(1))
+    if table is None:
+        fail("table missing")
+    table["rows"].extend(rows_of(found.group(2), unhex_postgres))
+    save()
+    sys.exit(0)
 fail("unrecognized psql: " + sql)
 "#;
 
@@ -228,7 +391,7 @@ pub(crate) struct Call {
 
 pub(crate) struct World {
     _lock: MutexGuard<'static, ()>,
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     saved: Option<String>,
 }
 
@@ -355,25 +518,22 @@ fn assert_client(call: &Call, program: &str) {
 
 fn assert_mysql_flags(call: &Call, catalog: &str) {
     assert_client(call, "mysql");
-    assert_eq!(
-        call.argv,
-        vec![
-            "--no-defaults",
-            "--skip-commands",
-            "--skip-system-command",
-            "--protocol=TCP",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "3306",
-            "--user",
-            "root",
-            "--database",
-            catalog,
-            "--batch",
-            "--skip-column-names",
-        ]
-    );
+    assert_eq!(call.argv, vec![
+        "--no-defaults",
+        "--skip-commands",
+        "--skip-system-command",
+        "--protocol=TCP",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "3306",
+        "--user",
+        "root",
+        "--database",
+        catalog,
+        "--batch",
+        "--skip-column-names",
+    ]);
 }
 
 fn neighbor_untouched(state: &Value) {
@@ -410,16 +570,20 @@ fn mysql_creates_a_database_and_a_grant_and_a_repeat_changes_nothing() {
     assert_eq!(mysql_grant_ensure(&system, &grant).expect("grant"), 1);
     assert_eq!(mysql_grant_ensure(&system, &grant).expect("replay"), 0);
     let calls = world.calls();
-    assert!(calls
-        .iter()
-        .all(|call| call.stdin.contains("app") && !call.stdin.contains("other")));
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.stdin.contains("app") && !call.stdin.contains("other"))
+    );
     assert_mysql_flags(&calls[0], "mysql");
     let state = world.state();
-    assert!(state["mysql_databases"]
-        .as_array()
-        .expect("the fake recorded it")
-        .iter()
-        .any(|item| item == "app"));
+    assert!(
+        state["mysql_databases"]
+            .as_array()
+            .expect("the fake recorded it")
+            .iter()
+            .any(|item| item == "app")
+    );
     assert_eq!(
         state["mysql_grants"]["app|app"]
             .as_array()
@@ -450,12 +614,16 @@ fn mysql_corrects_a_locked_role_and_a_wider_grant() {
     assert_eq!(mysql_grant_ensure(&system, &grant).expect("narrow"), 1);
     assert_eq!(mysql_grant_ensure(&system, &grant).expect("replay"), 0);
     let calls = world.calls();
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin.starts_with("ALTER USER 'app'")));
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin == "REVOKE DELETE ON `app`.* FROM 'app'@'%'"));
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin.starts_with("ALTER USER 'app'"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin == "REVOKE DELETE ON `app`.* FROM 'app'@'%'")
+    );
     assert!(calls.iter().all(|call| !call.stdin.contains("other")));
     let state = world.state();
     assert_eq!(state["mysql_roles"]["app"], "N");
@@ -492,18 +660,22 @@ fn mysql_drops_and_revokes_only_the_named_object() {
     assert_eq!(mysql_role_ensure(&system, &role).expect("drop role"), 1);
     assert_eq!(mysql_role_ensure(&system, &role).expect("replay"), 0);
     let calls = world.calls();
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin == "REVOKE SELECT, INSERT ON `app`.* FROM 'app'@'%'"));
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin == "REVOKE SELECT, INSERT ON `app`.* FROM 'app'@'%'")
+    );
     assert!(calls.iter().any(|call| call.stdin == "DROP DATABASE `app`"));
     assert!(calls.iter().any(|call| call.stdin == "DROP USER 'app'@'%'"));
     assert!(calls.iter().all(|call| !call.stdin.contains("other")));
     let state = world.state();
-    assert!(!state["mysql_databases"]
-        .as_array()
-        .expect("the fake recorded it")
-        .iter()
-        .any(|item| item == "app"));
+    assert!(
+        !state["mysql_databases"]
+            .as_array()
+            .expect("the fake recorded it")
+            .iter()
+            .any(|item| item == "app")
+    );
     assert!(state["mysql_roles"].get("app").is_none());
     assert_eq!(
         state["mysql_grants"]["app|app"]
@@ -676,21 +848,32 @@ fn mysql_escapes_grant_wildcards_for_underscore_database_and_leaves_neighbor_unt
     );
 
     let calls = world.calls();
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin == "SHOW GLOBAL VARIABLES WHERE Variable_name = 'partial_revokes'"));
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin == r"GRANT SELECT, INSERT ON `app\_db`.* TO 'app'@'%'"));
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin == r"REVOKE INSERT ON `app\_db`.* FROM 'app'@'%'"));
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin == r"REVOKE SELECT ON `app\_db`.* FROM 'app'@'%'"));
-    assert!(calls
-        .iter()
-        .all(|call| !call.stdin.contains("`app_db`") && !call.stdin.contains("app1db")));
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin
+                == "SHOW GLOBAL VARIABLES WHERE Variable_name = 'partial_revokes'")
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin == r"GRANT SELECT, INSERT ON `app\_db`.* TO 'app'@'%'")
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin == r"REVOKE INSERT ON `app\_db`.* FROM 'app'@'%'")
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin == r"REVOKE SELECT ON `app\_db`.* FROM 'app'@'%'")
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.stdin.contains("`app_db`") && !call.stdin.contains("app1db"))
+    );
 }
 
 #[test]
@@ -737,15 +920,21 @@ fn mysql_uses_literal_grant_target_when_partial_revokes_is_on() {
     );
 
     let calls = world.calls();
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin == "GRANT SELECT, INSERT ON `app_db`.* TO 'app'@'%'"));
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin == "REVOKE SELECT, INSERT ON `app_db`.* FROM 'app'@'%'"));
-    assert!(calls
-        .iter()
-        .all(|call| !call.stdin.contains(r"app\_db") && !call.stdin.contains("app1db")));
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin == "GRANT SELECT, INSERT ON `app_db`.* TO 'app'@'%'")
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin == "REVOKE SELECT, INSERT ON `app_db`.* FROM 'app'@'%'")
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.stdin.contains(r"app\_db") && !call.stdin.contains("app1db"))
+    );
 }
 
 #[test]
@@ -773,7 +962,80 @@ fn mysql_escapes_grant_wildcards_when_partial_revokes_variable_is_absent() {
         vec!["DELETE"]
     );
     let calls = world.calls();
-    assert!(calls
-        .iter()
-        .any(|call| call.stdin == r"GRANT SELECT ON `app\_db`.* TO 'app'@'%'"));
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.stdin == r"GRANT SELECT ON `app\_db`.* TO 'app'@'%'")
+    );
+}
+
+fn tables() -> Value {
+    json!({
+        "app": {"widgets": {"columns": [["id", "int"], ["name", "varchar(20)"]], "rows": [["1", "a"], ["2", null]]}},
+        "other": {"kept": {"columns": [["id", "int"]], "rows": [["9"]]}}
+    })
+}
+
+fn dump_order(world: &World, database: &str) -> Value {
+    json!({
+        "host": "127.0.0.1", "port": 3306, "user": "root", "password_file": password(world),
+        "catalog": "mysql", "database": database, "path": world.dir.join("app.snap").display().to_string()
+    })
+}
+
+#[test]
+fn mysql_dumps_a_stable_digest_and_restores_the_named_database() {
+    let world = world(&json!({"mysql_tables": tables()}));
+    let system = system();
+    let before = world.state();
+    let order = dump_order(&world, "app");
+    let dumped = mysql_dump(&system, &order).expect("dump");
+    let path = world.dir.join("app.snap");
+    let bytes = fs::read(&path).expect("snapshot");
+    assert_eq!(dumped.sha256, crate::sha256(&bytes));
+    assert_eq!(dumped.bytes, u64::try_from(bytes.len()).expect("size"));
+    assert_eq!(dumped.changes, 1);
+    assert_eq!(mysql_dump(&system, &order).expect("repeat").changes, 0);
+    assert!(world.calls().iter().all(|call| {
+        assert_client(call, "mysql");
+        !call.stdin.contains("INSERT")
+            && !call.stdin.contains("DELETE")
+            && !call.stdin.contains("DROP")
+            && !call.stdin.contains("other")
+    }));
+    assert_eq!(world.state()["mysql_tables"], before["mysql_tables"]);
+    let mut mismatch = order.clone();
+    mismatch["sha256"] = json!("0".repeat(64));
+    let calls = world.calls().len();
+    let error = mysql_restore(&system, &mismatch).expect_err("digest");
+    assert_eq!(error.code, "mysql.digest_mismatch");
+    assert_eq!(world.calls().len(), calls);
+    fs::write(world.dir.join("bad.snap"), b"not a snapshot\n").expect("bad");
+    let mut corrupt = order.clone();
+    corrupt["path"] = json!(world.dir.join("bad.snap").display().to_string());
+    corrupt["sha256"] = json!(crate::sha256(b"not a snapshot\n"));
+    let error = mysql_restore(&system, &corrupt).expect_err("corrupt");
+    assert_eq!(error.code, "mysql.artifact_corrupt");
+    assert_eq!(world.calls().len(), calls);
+    let mut restore = order;
+    restore["database"] = json!("copy");
+    restore["sha256"] = json!(dumped.sha256);
+    assert_eq!(mysql_restore(&system, &restore).expect("restore"), 1);
+    assert_eq!(mysql_restore(&system, &restore).expect("retry"), 0);
+    let state = world.state();
+    assert_eq!(
+        state["mysql_tables"]["copy"]["widgets"],
+        before["mysql_tables"]["app"]["widgets"]
+    );
+    assert_eq!(state["mysql_tables"]["app"], before["mysql_tables"]["app"]);
+    assert_eq!(
+        state["mysql_tables"]["other"],
+        before["mysql_tables"]["other"]
+    );
+    assert!(
+        world
+            .calls()
+            .iter()
+            .all(|call| !call.stdin.contains("other") && !call.stdin.contains("`kept`"))
+    );
 }
