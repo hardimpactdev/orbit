@@ -29,7 +29,9 @@ terminal = json.loads((directory / "poll").read_text())["data"]
 assert admitted["id"] == terminal["id"] == operation and admitted["target_id"] == terminal["result"]["route_id"]
 assert state["swamp_run_id"] == f"engine-{operation}" and bound == owner
 assert all(o["signed"] for o in orders+reads)
-assert reads and all(o["action"] == "file.read" for o in reads)
+assert reads and all(o["action"] == "file.read" and o["path"] == "/etc/caddy/Caddyfile" and
+                     o["node"] == "2" and o["range"]["length"] > 0 for o in reads)
+assert reads[0]["range"]["offset"] == 0
 assert gap >= 31000 and engine["finished_ms"] > accepted
 assert all(s["status"] == "done" for s in steps)
 for step in steps:

@@ -14,7 +14,7 @@ foreach (['orders', 'reads'] as $channel) {
         echo json_encode(['channel'=>$channel,'subject'=>$message->subject,
             'signed'=>sodium_crypto_sign_verify_detached($signature,$payload,$public),
             'action'=>$order['action'],'operation'=>$order['operation'],'node'=>$order['node'],
-            'range'=>$order['input']['offset'] ?? null,'at_ms'=>(int) floor(microtime(true)*1000)]).PHP_EOL;
+            'path'=>$order['input']['path'] ?? null,'range'=>$order['input']['content'] ?? null,'at_ms'=>(int) floor(microtime(true)*1000)]).PHP_EOL;
     });
 }
 $client->ping();

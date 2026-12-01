@@ -26,7 +26,7 @@ jobs:
       methodName: execute
       behaviorName: '${{ "rd-provision-" + inputs.fixture }}'
       inputs:
-        env: &env {B: /home/orbit/rd-ef6e, N: '${{ inputs.fixture }}', OWNER: '${{ inputs.owner }}', RID: '${{ string(inputs.route) }}', HOST: '${{ inputs.selected }}', SIB: '${{ inputs.sibling }}', IP: '${{ inputs.address }}', MARKER: '${{ inputs.marker }}'}
+        env: &env {B: /home/orbit/rd-ef6e, N: '${{ "rd-" + run.id }}', OWNER: '${{ inputs.owner }}', RID: '${{ string(inputs.route) }}', HOST: '${{ inputs.selected }}', SIB: '${{ inputs.sibling }}', IP: '${{ inputs.address }}', MARKER: '${{ inputs.marker }}'}
         run: |-
           set -eu
           D=$("$B/fx" path "$N")
@@ -201,7 +201,7 @@ jobs:
     task:
       type: assert
       expr: >-
-        steps.release.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"
+        steps.release.outputs.stdout.trim() == "down rd-" + run.id + " left=0"
       message: fixture-released did not match the reserved withdrawal case.
       severity: high
 
