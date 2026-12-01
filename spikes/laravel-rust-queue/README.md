@@ -259,6 +259,33 @@ These include each observer's own call latency, so they are **first-observed** t
 
 The PHP observer's first-observed times are dominated by its own `tools/call` cost (15–20 ms per call), so the Rust observer gives the finer view of when each pipeline's row becomes visible.
 
+### Retry discovery (`bin/retry.sh`)
+
+**PHP's actual semantics are the reference:**
+- `SendOperationOverdueAlert` has `tries = 1` and no backoff;
+- `OperationOverdueAlerts::send()` never throws;
+- a rejected webhook becomes `ReleaseAlertStep::failed('rejected', status)`, recorded on the Activity row (`failed`, `operation.alert_webhook_failed`), while **the job completes**.
+
+So a delivery failure is **not retried**, and the existing PHP test asserts the alert is not repeated. The probe proves that behaviour on both workers instead of inventing a retry.
+
+**Setup:**
+- **Controls:** the receiver (`webhook.py --fail-operation 7001`) answers 503 to the first delivery of each origin carrying operation 7001, and would accept a second one, so any retry would show. `SPIKE_OPERATION_ID` marks the alert.
+- **Queue keys confirmed first:** before either worker starts, one known job per path is enqueued. Each is seen once, at its exact key and logical DB (native db 2 `queues:{orbit-alerts}`; PHP db 1 `orbit-gateway:queues:tasks`). The workers then start, and a bounded wait requires both known deliveries before the probe. Every `valkey-cli` reply must be an integer, or the run fails.
+
+**Checked per worker (0 failed checks):**
+- **Rejected alert:**
+  - both runtimes' MCP `activity-list` discover one terminal attempt by origin;
+  - after 8 s, past both 5 s blocking pops, the history is still that **one** attempt on both;
+  - `activity-show` gives the same row on both: `failed`, `operation.alert_webhook_failed`, receipt `{"outcome":"failed","reason":"rejected","http_status":503}`;
+  - the receiver saw exactly **one** signed delivery, served 503.
+- **Next alert:** a new origin, not a retry. One `succeeded` attempt with receipt `done`, one signed delivery served 200.
+- **Afterwards:**
+  - no failed job on either worker;
+  - nothing waiting, reserved or delayed on either queue;
+  - the rejected attempt's row has the same shape from both workers.
+
+**Legitimate differences kept visible:** none between the two workers here. The native job mirrors PHP's no-retry contract. A framework-level retry (laravel-rust `tries > 1` with backoff) would be a behaviour change from the Gateway, not parity.
+
 ## HTTP: `GET /api/v1/activities` (`bin/list-probe.sh`)
 
 Next capability: a list, so a client can discover a worker-created Activity before calling `activity-show` (`src/activity_list.rs`).
@@ -361,5 +388,6 @@ bin/mcp-probe.sh 100                                # MCP activity-show, PHP vs 
 bin/e2e.sh 20                                       # end to end: PHP commit → both pipelines → MCP reads (~1 min)
 bin/list-probe.sh 200                               # activity:list parity, divergences, audit and timings
 bin/mcp-list-probe.sh 100                           # MCP activity-list and the discover-then-show chain
+bin/retry.sh                                        # rejected delivery per worker, followed through MCP (~1 min)
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

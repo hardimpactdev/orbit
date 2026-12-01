@@ -75,7 +75,8 @@ function spikeRaise(int $id, ?string $queue): void
 /** The payload raise() builds (copied from OperationOverdueAlerts). Remembers its request id for spikeLastRequestId(). */
 function spikePayload(int $id): array
 {
-    $operation = spikeOperation($id);
+    // SPIKE_OPERATION_ID marks the alert for a probe, e.g. one the webhook receiver is told to reject.
+    $operation = spikeOperation((int) (getenv('SPIKE_OPERATION_ID') ?: $id));
     $requestId = (string) Illuminate\Support\Str::uuid();
     spikeLastRequestId($requestId);
 
