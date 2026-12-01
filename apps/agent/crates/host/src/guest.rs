@@ -16,8 +16,9 @@
 
 use std::os::fd::{AsFd, AsRawFd as _, OwnedFd};
 
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, ResolveFlags};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags, ResolveFlags};
 use rustix::io::Errno;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::at::At;
@@ -46,9 +47,12 @@ pub(crate) struct Guest {
     root: OwnedFd,
     /// The init's UTS namespace, opened through `process` at the verification and never again by its pid.
     uts: OwnedFd,
+    /// `volatile.last_state.idmap` from the instance, empty when Incus records none.
+    map: IdMap,
 }
 
-/// A plain file inside the container, read whole: its bytes, numeric owner and permission bits as this host sees them.
+/// A plain file inside the container, read whole: its bytes, and the owner and permission bits `fstat` reports in the
+/// executor's user namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plain {
     pub(crate) bytes: Vec<u8>,
@@ -57,7 +61,8 @@ pub(crate) struct Plain {
     pub(crate) mode: u32,
 }
 
-/// A regular file in the container, with the inode a later replace must still find.
+/// A regular file in the container, with the inode a later replace must still find. `uid` and `gid` are what `fstat`
+/// reports in the executor's user namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GuestFile {
     pub(crate) bytes: Vec<u8>,
@@ -141,6 +146,7 @@ impl At {
     pub(crate) fn guest(&self, system: &impl System) -> Result<Guest, String> {
         let name = self.name();
         let info: Value = serde_json::from_str(&system.run(QUERY_SECONDS, &self.info())?).map_err(|error| format!("{name}: {error}"))?;
+        let map = IdMap::from_instance(&info).map_err(|error| format!("{name}: {error}"))?;
         match info.get("type").and_then(Value::as_str) {
             Some("container") => {}
             other => return Err(format!("{name} is not a container: {}", other.unwrap_or("no type"))),
@@ -170,7 +176,7 @@ impl At {
         let root = rustix::fs::openat(&process, "root", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("the root: {error}"))?;
         let uts = rustix::fs::openat(&process, "ns/uts", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|error| format!("ns/uts: {error}"))?;
         foreign_uts(&uts, &system.path("/proc/self/ns/uts")).map_err(|error| format!("{name}: {error}"))?;
-        Ok(Guest { pid, process, root, uts })
+        Ok(Guest { pid, process, root, uts, map })
     }
 
     /// That the container's init is still the verified one: its pid reads again unchanged, and through the pinned `/proc`
@@ -240,6 +246,12 @@ impl Guest {
     /// The init's UTS namespace, pinned at the verification ([`At::guest`]).
     pub(crate) fn uts(&self) -> std::os::fd::BorrowedFd<'_> {
         self.uts.as_fd()
+    }
+
+    /// `ids` as the host records them. Namespace ids inside a shifted map become the host ids `fchown` sets; an id outside
+    /// every range, and every id when the instance records no map, stays as given.
+    pub(crate) fn host_owner(&self, ids: crate::Ids) -> crate::Ids {
+        self.map.owner(ids)
     }
 
     /// The folder at `path`, opened for reading from the root with [`WALK`]: no link anywhere on the way, the folder itself
@@ -345,40 +357,144 @@ pub(crate) fn read_entry(folder: &OwnedFd, leaf: &str, bound: usize) -> Result<E
     }))
 }
 
-/// Stages `bytes` beside `leaf` and renames that name over it only when the live entry is still `before` (`None` when the
-/// name was absent). A second hard link of `before` refuses before the stage. A mismatch removes the staged name and
-/// answers [`Swap::Conflict`]. The folder is synced only after the rename.
+/// Stages `bytes` beside `leaf` and publishes that name only when the live entry is still `before` (`None` when the name
+/// was absent). A second hard link of `before` refuses before the stage. A mismatch removes the staged name and answers
+/// [`Swap::Conflict`].
+///
+/// A missing name is published with `renameat2` and `RENAME_NOREPLACE`, so a file that appears after the re-read stays.
+/// An existing name is renamed over with no further lock: the re-read and the rename are separate, as they are for
+/// `file.line.ensure` on the Node. The folder is synced only after the rename.
 pub(crate) fn replace_entry(folder: &OwnedFd, leaf: &str, bytes: &[u8], ids: crate::Ids, before: Option<&GuestFile>, bound: usize) -> Result<Swap, String> {
     if before.is_some_and(|file| file.links > 1) {
         return Err(format!("{leaf} has more than one hard link"));
     }
     let temporary = temporary(leaf);
-    let drop_temp = |folder: &OwnedFd| {
+    let outcome = stage_and_commit(folder, leaf, &temporary, bytes, ids, before, bound);
+    if !matches!(outcome, Ok(Swap::Replaced)) {
         let _ = rustix::fs::unlinkat(folder, temporary.as_str(), AtFlags::empty());
-    };
-    stage(folder, &temporary, bytes, ids.uid, ids.gid, ids.mode)?;
-    let live = match read_entry(folder, leaf, bound) {
-        Ok(live) => live,
-        Err(error) => {
-            drop_temp(folder);
-            return Err(error);
-        }
-    };
+    }
+    outcome
+}
+
+/// Stages the new file, re-reads `leaf`, and publishes it when the live entry is still `before`.
+fn stage_and_commit(folder: &OwnedFd, leaf: &str, temporary: &str, bytes: &[u8], ids: crate::Ids, before: Option<&GuestFile>, bound: usize) -> Result<Swap, String> {
+    stage(folder, temporary, bytes, ids.uid, ids.gid, ids.mode)?;
+    let live = read_entry(folder, leaf, bound)?;
     let same = match (&live, before) {
         (Entry::Absent, None) => true,
         (Entry::File(live), Some(before)) => live == before,
         _ => false,
     };
     if !same {
-        drop_temp(folder);
         return Ok(Swap::Conflict);
     }
-    if let Err(error) = rustix::fs::renameat(folder, temporary.as_str(), folder, leaf) {
-        drop_temp(folder);
-        return Err(format!("rename: {error}"));
+    // A test can put a name here after the comparison and before the rename.
+    #[cfg(test)]
+    run_commit_hook();
+    commit(folder, temporary, leaf, placement(before))
+}
+
+/// Whether `before` names an existing file.
+fn placement(before: Option<&GuestFile>) -> Placement {
+    match before {
+        None => Placement::Create,
+        Some(_) => Placement::Replace,
     }
-    sync(folder)?;
-    Ok(Swap::Replaced)
+}
+
+/// How [`commit`] publishes the staged name.
+#[derive(Clone, Copy)]
+enum Placement {
+    /// The name was absent. `RENAME_NOREPLACE` leaves a file that appears meanwhile.
+    Create,
+    /// The name was the revision just read. The rename replaces it.
+    Replace,
+}
+
+/// Publishes the staged name. A create that finds the name taken answers [`Swap::Conflict`] and leaves that name.
+fn commit(folder: &OwnedFd, temporary: &str, leaf: &str, placement: Placement) -> Result<Swap, String> {
+    let flags = match placement {
+        Placement::Create => RenameFlags::NOREPLACE,
+        Placement::Replace => RenameFlags::empty(),
+    };
+    match rustix::fs::renameat_with(folder, temporary, folder, leaf, flags) {
+        Ok(()) => {
+            sync(folder)?;
+            Ok(Swap::Replaced)
+        }
+        Err(Errno::EXIST) if matches!(placement, Placement::Create) => Ok(Swap::Conflict),
+        Err(error) => Err(format!("rename: {error}")),
+    }
+}
+
+/// One range of `volatile.last_state.idmap`: host ids on disk, namespace ids inside the instance.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct MapRange {
+    isuid: bool,
+    isgid: bool,
+    hostid: u32,
+    nsid: u32,
+    maprange: u32,
+}
+
+/// The instance id map. Empty when Incus records none, which leaves every id unchanged.
+#[derive(Debug, Clone, Default)]
+struct IdMap {
+    ranges: Vec<MapRange>,
+}
+
+/// Whether a range applies to a user id or a group id.
+#[derive(Clone, Copy)]
+enum IdSide {
+    User,
+    Group,
+}
+
+impl IdMap {
+    /// The map on an instance record. A missing key is an empty map. Anything but the text Incus stores fails.
+    fn from_instance(info: &Value) -> Result<Self, String> {
+        match info.pointer("/config/volatile.last_state.idmap") {
+            None => Ok(Self::default()),
+            Some(Value::String(text)) => Self::parse(text),
+            Some(_) => Err("volatile.last_state.idmap is not text".to_owned()),
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let ranges: Vec<MapRange> = serde_json::from_str(text).map_err(|error| format!("volatile.last_state.idmap: {error}"))?;
+        if ranges.iter().any(|range| range.maprange > 0 && range.hostid.checked_add(range.maprange - 1).is_none()) {
+            return Err("volatile.last_state.idmap: a range overflows".to_owned());
+        }
+        Ok(Self { ranges })
+    }
+
+    /// `ids` with each id translated into the host's user namespace.
+    fn owner(&self, ids: crate::Ids) -> crate::Ids {
+        crate::Ids { uid: self.host(ids.uid, IdSide::User), gid: self.host(ids.gid, IdSide::Group), mode: ids.mode }
+    }
+
+    fn host(&self, id: u32, side: IdSide) -> u32 {
+        self.ranges.iter().find_map(|range| range.to_host(id, side)).unwrap_or(id)
+    }
+}
+
+impl MapRange {
+    /// The host id for namespace id `id`, when this range covers it on `side`.
+    fn to_host(&self, id: u32, side: IdSide) -> Option<u32> {
+        let applies = match side {
+            IdSide::User => self.isuid,
+            IdSide::Group => self.isgid,
+        };
+        if !applies || self.maprange == 0 || id < self.nsid {
+            return None;
+        }
+        let offset = id - self.nsid;
+        if offset >= self.maprange {
+            return None;
+        }
+        self.hostid.checked_add(offset)
+    }
 }
 
 /// Writes `bytes` to a new entry `temporary` in `folder` (`O_CREAT | O_EXCL | O_NOFOLLOW`, so a name that is there, a link or
@@ -416,6 +532,8 @@ pub(crate) fn stage(folder: &OwnedFd, temporary: &str, bytes: &[u8], uid: u32, g
 thread_local! {
     /// When set, the next [`stage`] fails with `EIO` after its first successful write and removes the new file.
     static WRITE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Runs after the re-read agrees and before the rename, then clears.
+    static COMMIT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Arms the staged-write fault for this thread.
@@ -434,6 +552,27 @@ pub(crate) fn clear_write_fault() {
 #[cfg(test)]
 pub(crate) fn write_fault_armed() -> bool {
     WRITE_FAULT.with(std::cell::Cell::get)
+}
+
+/// Runs `hook` once, after the next re-read agrees and before the rename.
+#[cfg(test)]
+pub(crate) fn arm_commit_hook(hook: impl FnOnce() + 'static) {
+    COMMIT_HOOK.with(|hook_slot| *hook_slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Clears the commit hook.
+#[cfg(test)]
+pub(crate) fn clear_commit_hook() {
+    COMMIT_HOOK.with(|hook_slot| *hook_slot.borrow_mut() = None);
+}
+
+/// Runs the armed commit hook, if this thread has one.
+#[cfg(test)]
+fn run_commit_hook() {
+    let hook = COMMIT_HOOK.with(|hook_slot| hook_slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 /// Syncs a folder's entries, so a rename in it survives a crash.

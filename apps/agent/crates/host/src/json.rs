@@ -5,8 +5,8 @@
 //! moves: a rewrite changes only the keys the order names and the layout.
 //!
 //! With `at`, the file is inside one verified local container, edited through its init's root ([`crate::guest`]), with a
-//! numeric owner `{uid, gid, mode}` inside the instance as `file.ensure` takes. The same keys, counts and validation apply,
-//! and the Node path is not written.
+//! numeric owner `{uid, gid, mode}` inside the instance as `file.ensure` takes. Those are namespace ids: the instance id
+//! map turns them into the host ids `fchown` sets. The same keys, counts and validation apply, and the Node path is not written.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -175,11 +175,13 @@ fn validate(path: &str, keys: &[Key], from_sha256: Option<&str>) -> Result<Vec<V
     Ok(pointers)
 }
 
-/// The file inside the container. `ids` are the order's numeric guest owner. The entry's type and link count come from the
-/// guest inode before a byte is staged. The Node path is not used, and the Node's name service is not asked.
-fn json_at(system: &impl System, input: &Input<at::Ids>, ids: Ids, pointers: &[Vec<String>], at: &at::At) -> Result<u32, Failure> {
+/// The file inside the container. `guest_ids` are the order's namespace owner. The instance id map turns them into the
+/// host ids `fchown` sets and the read-back compares. The entry's type and link count come from the guest inode before a
+/// byte is staged. The Node path is not used, and the Node's name service is not asked.
+fn json_at(system: &impl System, input: &Input<at::Ids>, guest_ids: Ids, pointers: &[Vec<String>], at: &at::At) -> Result<u32, Failure> {
     let failed = |detail: String| Failure::new("json.ensure_failed", detail);
     let guest = at.guest(system).map_err(failed)?;
+    let ids = guest.host_owner(guest_ids);
     let place = guest.place(&input.path, guest::EDIT_BOUND).map_err(failed)?;
     let located = match place {
         None => None,

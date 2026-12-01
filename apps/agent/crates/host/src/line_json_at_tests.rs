@@ -23,6 +23,8 @@ struct Rig {
     on_state: Cell<Option<fn(&Rig)>>,
     /// Bytes a state-query hook writes over a guest path.
     swap: RefCell<Option<(String, Vec<u8>)>>,
+    /// `volatile.last_state.idmap` text, when the instance records one.
+    idmap: RefCell<Option<String>>,
 }
 
 impl Rig {
@@ -34,6 +36,7 @@ impl Rig {
             hook_at: Cell::new(0),
             on_state: Cell::new(None),
             swap: RefCell::default(),
+            idmap: RefCell::default(),
         };
         for process in ["self", "4242"] {
             for kind in ["mnt", "uts"] {
@@ -89,9 +92,11 @@ impl System for Rig {
                 "/1.0/instances/copy-1?project=copies",
             ])
         {
-            return Ok(
-                json!({"type": "container", "status": "Running", "location": "none"}).to_string(),
-            );
+            let mut info = json!({"type": "container", "status": "Running", "location": "none"});
+            if let Some(map) = self.idmap.borrow().clone() {
+                info["config"] = json!({"volatile.last_state.idmap": map});
+            }
+            return Ok(info.to_string());
         }
         if argv == crate::strings(&["/usr/bin/incus", "query", "/1.0"]) {
             return Ok(
@@ -587,4 +592,103 @@ fn line_at_answers_absent_for_a_missing_file_without_writing() {
     assert!(rig.guest("/etc/hosts").symlink_metadata().is_err());
     let present = line_ensure(&rig, &line_order("/etc/missing", "added")).expect_err("missing");
     assert_eq!(present.code, "file.line_missing");
+}
+
+/// One user range and one group range. Each pair is the id on disk, then the id inside the instance.
+fn idmap(user: (u32, u32), group: (u32, u32)) -> String {
+    format!(
+        r#"[{{"Isuid":true,"Isgid":false,"Hostid":{},"Nsid":{},"Maprange":1}},{{"Isuid":false,"Isgid":true,"Hostid":{},"Nsid":{},"Maprange":1}}]"#,
+        user.0, user.1, group.0, group.1,
+    )
+}
+
+#[test]
+fn json_at_shifts_guest_ids_through_the_instance_map() {
+    let rig = Rig::new();
+    let (uid, gid) = self_ids();
+    let user_inside = uid.wrapping_add(1000);
+    let group_inside = gid.wrapping_add(2000);
+    assert_ne!((user_inside, group_inside), (uid, gid), "the map has to shift");
+    *rig.idmap.borrow_mut() = Some(idmap((uid, user_inside), (gid, group_inside)));
+    let settings = rig.guest("/app/settings.json");
+    let order = json_order("/app/settings.json", user_inside, group_inside, "/added", 1);
+    assert_eq!(json_ensure(&rig, &order), Ok(1));
+    assert_eq!(owned(&settings), (uid, gid, 0o640), "the file is owned by the host ids the map names");
+    assert_eq!(json_ensure(&rig, &order), Ok(0), "a repeat compares the shifted host ids");
+    assert!(rig.lookups.borrow().is_empty(), "no host name lookup: {:?}", rig.lookups.borrow());
+}
+
+#[test]
+fn json_at_leaves_an_id_outside_the_map_unchanged() {
+    let rig = Rig::new();
+    let (uid, gid) = self_ids();
+    *rig.idmap.borrow_mut() = Some(idmap((uid.wrapping_add(9), uid.wrapping_add(7)), (gid.wrapping_add(9), gid.wrapping_add(7))));
+    let settings = rig.guest("/app/settings.json");
+    assert_eq!(json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 1)), Ok(1));
+    assert_eq!(owned(&settings), (uid, gid, 0o640));
+}
+
+#[test]
+fn line_at_keeps_the_host_inode_owner_on_a_shifted_map() {
+    let rig = Rig::new();
+    let (uid, gid) = self_ids();
+    // A translation of the inode's own ids would chown them to uid+50 and gid+50.
+    *rig.idmap.borrow_mut() = Some(idmap((uid.wrapping_add(50), uid), (gid.wrapping_add(50), gid)));
+    let hosts = rig.guest("/etc/hosts");
+    rig.write_guest("/etc/hosts", b"127.0.0.1 localhost\n");
+    std::fs::set_permissions(&hosts, std::fs::Permissions::from_mode(0o640)).expect("mode");
+    assert_eq!(line_ensure(&rig, &line_order("/etc/hosts", "127.0.1.1 guest")), Ok(1));
+    assert_eq!(owned(&hosts), (uid, gid, 0o640));
+}
+
+#[test]
+fn json_at_refuses_an_id_map_that_does_not_parse_before_a_write() {
+    let rig = Rig::new();
+    *rig.idmap.borrow_mut() = Some("not a map".to_owned());
+    let (uid, gid) = self_ids();
+    let failed = json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 1)).expect_err("map");
+    assert_eq!(failed.code, "json.ensure_failed");
+    assert!(failed.detail.contains("volatile.last_state.idmap"), "{}", failed.detail);
+    assert!(rig.guest("/app/settings.json").symlink_metadata().is_err());
+    assert!(dots(&rig, "/app").is_empty(), "{:?}", dots(&rig, "/app"));
+}
+
+#[test]
+fn json_at_refuses_an_id_map_range_that_overflows_before_a_write() {
+    let rig = Rig::new();
+    *rig.idmap.borrow_mut() = Some(r#"[{"Isuid":true,"Isgid":false,"Hostid":4294967295,"Nsid":0,"Maprange":2}]"#.to_owned());
+    let (uid, gid) = self_ids();
+    let failed = json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 1)).expect_err("overflow");
+    assert_eq!(failed.code, "json.ensure_failed");
+    assert!(failed.detail.contains("overflows"), "{}", failed.detail);
+    assert!(rig.guest("/app/settings.json").symlink_metadata().is_err());
+    assert!(dots(&rig, "/app").is_empty(), "{:?}", dots(&rig, "/app"));
+}
+
+struct CommitGuard;
+
+impl Drop for CommitGuard {
+    fn drop(&mut self) {
+        crate::guest::clear_commit_hook();
+    }
+}
+
+#[test]
+fn json_at_keeps_a_file_that_appears_before_the_create_renames() {
+    let rig = Rig::new();
+    let settings = rig.guest("/app/settings.json");
+    let appeared = b"{\"appeared\":1}\n";
+    crate::guest::arm_commit_hook({
+        let settings = settings.clone();
+        let bytes = appeared.to_vec();
+        move || {
+            std::fs::write(&settings, bytes).expect("a file appears");
+        }
+    });
+    let _guard = CommitGuard;
+    let (uid, gid) = self_ids();
+    let failed = json_ensure(&rig, &json_order("/app/settings.json", uid, gid, "/added", 1)).expect_err("conflict");
+    assert_eq!(failed.code, "owned_revision_conflict");
+    assert_eq!(std::fs::read(&settings).expect("kept"), appeared);
+    assert!(dots(&rig, "/app").is_empty(), "{:?}", dots(&rig, "/app"));
 }

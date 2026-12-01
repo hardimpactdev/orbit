@@ -450,9 +450,13 @@ These refuse before the destination is replaced:
 
 `at` (feature `json.ensure_at`) names the same file inside one local container. `owner` is numeric `{uid, gid, mode}` inside the instance, the shape `file.ensure` takes with `at`, and is never resolved through the Node's name service. A name or a list in `owner` fails `host.input_invalid`. The key counts and the validation are the ones above.
 
+`owner`'s `uid` and `gid` are ids inside the instance. `volatile.last_state.idmap` on the instance maps each of them to the host id `fchown` sets, and the read-back compares those host ids. A missing or empty map leaves the ids unchanged, as on an idmapped mount. An id outside every range stays as given. A map that is not that text, or a range that overflows, fails `json.ensure_failed` before a write.
+
 The entry is a regular file of at most 1 MiB, read from the guest inode before any byte is copied. A link, folder, device, FIFO or socket fails `json.ensure_failed`. A file with more than one hard link fails `json.hard_linked`. A larger file fails `json.ensure_failed` before a write.
 
-A change is written to a new file beside the old one, with that owner and mode, and synced. Immediately before the new name replaces the old, the live file must still be the revision that was read, or `owned_revision_conflict` and the new file is removed. The live file is never truncated. A missing file is made in a parent folder when a key must be present. An edit inside the container does not write the Node path. An older executor refuses `at`.
+A change is written to a new file beside the old one, with that host owner and mode, and synced. Immediately before the name is published, the live entry is read again. A mismatch removes the new file and answers `owned_revision_conflict`. The live file is never truncated.
+
+A missing name is published with `renameat2` and `RENAME_NOREPLACE`. A file that appears after that read stays, and the order answers `owned_revision_conflict`. An existing name is renamed over with no further lock. The read and that rename are separate, as they are for `file.line.ensure` on the Node, so a name replaced in between can be overwritten. A missing file is made in a parent folder when a key must be present. An edit inside the container does not write the Node path. An older executor refuses `at`.
 
 A Gateway flow sends the `sha256` it read as the `from_sha256` of the `config.apply` or `file.ensure` that follows, under the lock that guards the file, so a write that replaces a file the Gateway cannot render byte for byte is still guarded.
 
@@ -622,7 +626,7 @@ Known limits of `incus file`, which no subcommand can lift:
 - `incus file push` truncates and writes the file in place. No subcommand renames, so an interrupted push can leave a partial file.
 - After a partial push, the next run reads a digest that differs and writes the file again.
 
-`file.line.ensure` and `json.ensure` with `at` do not use these calls. They stat the guest inode, refuse a device or a second hard link, and replace the name only after the staged bytes are synced.
+`file.line.ensure` and `json.ensure` with `at` do not use these calls. They stat the guest inode, refuse a device or a second hard link, and replace the name only after the staged bytes are synced. `json.ensure` maps the order's guest ids through the instance id map before it sets the owner. `json.ensure` publishes a missing name with `RENAME_NOREPLACE`.
 
 The entry is read in one call and changed in the next, so an entry swapped in between is not seen.
 
@@ -789,11 +793,11 @@ These meet the [five conditions](#what-a-primitive-may-be). `systemd.manager.ens
 
 `file.line.ensure` changes one line, or one block of lines between a begin and an end marker, in one existing plain file. Every other byte stays as it was: the other lines, their order, their whitespace, their line endings and whether the file ends with a newline. The file keeps its owner and mode. It answers `1` when the file changed and `0` when it already held the state, so a repeat answers `0`.
 
-`at` (feature `file.line.ensure_at`) names the same file inside one local container. The render and the change count are the ones above. The file keeps the numeric owner and mode of the guest inode. Those ids are not resolved through the Node's name service.
+`at` (feature `file.line.ensure_at`) names the same file inside one local container. The render and the change count are the ones above. The file keeps the owner and mode `fstat` reports in the executor's user namespace. On a shifted root those are host ids, so the guest still sees the same owner. The instance id map is not applied, and the Node's name service is not asked.
 
 The entry is read from the guest inode, and only a regular file of at most 1 MiB is accepted. A link answers `file.line_link`. Anything else that is not a regular file answers `file.line_not_file`. More than one hard link answers `file.line_shared`. Each of these is decided before a write. A larger file answers `file.line_failed` and is left unchanged. A missing file answers `file.line_missing` when the line must be present.
 
-The new bytes go to a new file beside the old one and are synced. Immediately before that name replaces the old, the live bytes, owner, mode, inode and link count must still match the read, or `owned_revision_conflict` and the new file is removed. An interrupted write leaves the live file as it was. An edit inside the container does not write the Node path. An older executor refuses `at`.
+The new bytes go to a new file beside the old one and are synced. Immediately before that name replaces the old, the live bytes, owner, mode, inode and link count must still match the read, or `owned_revision_conflict` and the new file is removed. The rename of an existing name has the same window as on the Node: a name replaced after that read can be overwritten. An interrupted write leaves the live file as it was. An edit inside the container does not write the Node path. An older executor refuses `at`.
 
 | Input | Present | Absent |
 | --- | --- | --- |

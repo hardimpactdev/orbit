@@ -5,7 +5,8 @@
 //! folder is synced, and the file is read back.
 //!
 //! With `at`, the file is inside one verified local container, edited through its init's root ([`crate::guest`]). The same
-//! render decides the bytes. The file keeps the guest inode's numeric owner and mode. The Node path is not written.
+//! render decides the bytes. The file keeps the owner and mode `fstat` reports in the executor's user namespace, so a
+//! shifted id stays the host id the guest already sees. The Node path is not written.
 
 use std::fs as stdfs;
 use std::io::{Read as _, Write as _};
