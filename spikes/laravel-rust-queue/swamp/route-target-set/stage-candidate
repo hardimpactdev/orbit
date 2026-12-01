@@ -18,7 +18,7 @@ target=$(read_json .commit "$handoff/target-source.json")
 [[ $(read_json .node "$ready") == "$ORBIT_NODE" ]]
 [[ $(read_json .target_source "$ready") == "$target" ]]
 [[ $(read_json .executor_executable.feature "$ready") == config.caddy_staged_publication ]]
-[[ $(git rev-parse "$gateway_commit:$module") == "$(git rev-parse "$target:$module")" ]]
+[[ $(git rev-parse "$gateway_commit:$module") == "$(git hash-object "$module")" ]]
 [[ $(sha256sum "$gateway_bin" | cut -d' ' -f1) == "$gateway_sha" ]]
 [[ $(sha256sum "$executor_bin" | cut -d' ' -f1) == "$executor_sha" ]]
 remote() { incus exec nested-gateway -- runuser -u orbit -- "$@"; }
