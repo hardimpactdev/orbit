@@ -5,7 +5,7 @@
 //! the anonymous counters on that same table. The order carries typed fields. This module builds every
 //! `nft` argument and the script those arguments load.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use serde::Deserialize;
@@ -46,10 +46,11 @@ pub struct Counter {
 
 /// Converges one `inet` table to the order, or deletes it.
 ///
-/// Present reads the table and loads a new one only when the sets, chains or rules differ. The load is
-/// one `nft` transaction that replaces that table and leaves every other table in place. A repeat loads
-/// nothing, so its counters stay, and the answer is `0`. A load answers `1`. Absent deletes the named
-/// table when it is there and answers `1`, or `0` when it is already gone.
+/// Present reads the table and loads a new one only when the sets, chains, rules or flags differ. A
+/// dormant table differs, because its base chains are unregistered. The load is one `nft` transaction
+/// that replaces that table and leaves every other table in place. A repeat loads nothing, so its
+/// counters stay, and the answer is `0`. A load answers `1`. Absent deletes the named table when it is
+/// there and answers `1`, or `0` when it is already gone.
 ///
 /// # Errors
 ///
@@ -64,7 +65,7 @@ pub fn nft_table_ensure(system: &impl System, input: &Value) -> Result<u32, Fail
     }
 }
 
-/// Reads the anonymous counters of one `inet` table. It changes nothing.
+/// Reads the anonymous counters of one `inet` table. A named counter reference is skipped. It changes nothing.
 ///
 /// # Errors
 ///
@@ -142,6 +143,7 @@ fn present(parsed: Input) -> Result<Spec, Failure> {
     Ok(Spec::Present {
         name: parsed.table,
         table: Table {
+            flags: BTreeSet::new(),
             sets: compiled_sets,
             chains: compiled_chains,
         },
@@ -505,6 +507,10 @@ fn counters(json: &Value, name: &str) -> Result<Counters, Failure> {
             let Some(counter) = expr.get("counter") else {
                 continue;
             };
+            // A named counter is a string reference. An anonymous counter is an object with counts.
+            if counter.is_string() {
+                continue;
+            }
             if counters.len() == MAX_COUNTERS {
                 return Err(Failure::new("nft.counter_read_failed", "too many counters"));
             }
@@ -538,6 +544,8 @@ enum Spec {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Table {
+    /// The flags `nft -j` reports. The table this action writes has none. `dormant` leaves its base chains unregistered.
+    flags: BTreeSet<String>,
     sets: Vec<Set>,
     chains: Vec<Chain>,
 }
@@ -891,6 +899,7 @@ fn model(json: &Value, name: &str) -> Model {
     let mut sets = Vec::new();
     let mut chains = Vec::new();
     let mut rules = Vec::new();
+    let mut flags = BTreeSet::new();
     let mut saw_table = false;
     for object in array {
         let Some((key, value)) = sole(object) else {
@@ -904,6 +913,10 @@ fn model(json: &Value, name: &str) -> Model {
                 {
                     return Model::Broken("nft listed another table");
                 }
+                flags = match live_flags(value) {
+                    Some(parsed) => parsed,
+                    None => return Model::Foreign,
+                };
                 saw_table = true;
             }
             "set" => match live_set(value, name) {
@@ -930,7 +943,23 @@ fn model(json: &Value, name: &str) -> Model {
         };
         chain.rules.push(rule);
     }
-    Model::Table(Table { sets, chains })
+    Model::Table(Table {
+        flags,
+        sets,
+        chains,
+    })
+}
+
+/// The flags on a table object. None and an empty list are no flags. Any other shape is not a table this action can compare.
+fn live_flags(value: &Value) -> Option<BTreeSet<String>> {
+    match value.get("flags") {
+        None => Some(BTreeSet::new()),
+        Some(Value::Array(flags)) => flags
+            .iter()
+            .map(|flag| flag.as_str().map(str::to_owned))
+            .collect(),
+        _ => None,
+    }
 }
 
 fn live_set(value: &Value, table: &str) -> Option<Set> {

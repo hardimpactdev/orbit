@@ -602,6 +602,8 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 
 `nft.table.ensure` converges one nftables table in the `inet` family, or deletes it. `nft.counter.read` reads the anonymous counters on the rules of that same table and changes nothing. The order names the table. Neither action reads or writes ufw, and neither changes any other table.
 
+The Gateway signs both actions only for a table the caller owns. The model forwarder owns `orbit_ai_router_forwarder`. The instance egress proxy owns `orbit_instance_egress`. A valid name outside that pair, such as `neighbor` or `filter`, is refused before the order is signed, so removal never deletes it.
+
 `nft.table.ensure` takes `{"family": "inet", "table", "state"}`. `state` is `present` or `absent`. Present also takes `chains`, and may take `sets`. Absent takes neither, not even an empty list. The family is exactly `inet`. A name is 1 to 64 characters: a letter or `_`, then letters, digits or `_`, and not a keyword of the nftables language (`table`, `flush`, `fwd` and the rest the executor refuses). An unknown field, or `null` where a value is required, is `host.input_invalid`.
 
 A set is `{"name", "type": "ipv4_addr", "interval"?, "elements"}`. An element is an IPv4 address or a prefix `a.b.c.d/len`. The prefix must name its network address, so `10.1.2.3/8` is refused. A prefix shorter than 32 requires `"interval": true`.
@@ -628,9 +630,13 @@ A user name is an account name. The executor resolves it with `getent` and write
 
 Present reads the named table. Sets, chains and rules that already match are left in place, so the counters and the table handle stay, and the answer is `0`. Any other present table is replaced by one `nft` transaction that deletes that table and writes it again, then reads it back. The answer is `1`. A replace starts the counters from zero. The read-back must be the table asked for. A table that holds an object this action does not model, such as a map or a verdict outside the statements above, is replaced.
 
-Absent deletes that table and answers `1`, or answers `0` for a table that is already gone. A repeat of absent is `0`. The delete names that table only.
+The comparison includes the table's flags. No flags and an empty list are the same, and that is what this action writes. A flag such as `dormant`, which leaves the base chains unregistered, means the table differs even when its sets, chains and rules match. Install then replaces it and answers `1`.
+
+Absent deletes that table and answers `1`, or answers `0` for a table that is already gone. A repeat of absent is `0`. The delete names that table only. The signer has already admitted that this caller owns the name.
 
 `nft.counter.read` takes exactly `{"family": "inet", "table"}` and answers `{"counters": [{"chain", "rule", "packets", "bytes"}]}`. `rule` is the rule's index in that chain, from 0. A rule with no counter is omitted. Two counters on one rule are two entries with the same index. The read lists only the named table, so a neighboring table's counters are absent from the answer. More than 256 counters is `nft.counter_read_failed`.
+
+A named counter reference is a string and is skipped. An anonymous counter is an object and is returned with that rule's index. A named reference leaves the anonymous counters in place, at the same rule indexes.
 
 Both actions validate the typed input before the first `nft` command. Invalid input leaves the named table and every neighboring table as they were.
 

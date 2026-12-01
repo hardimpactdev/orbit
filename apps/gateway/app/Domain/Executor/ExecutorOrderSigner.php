@@ -259,6 +259,7 @@ final readonly class ExecutorOrderSigner
         if (! in_array($action, self::Actions, strict: true)) {
             throw new InvalidArgumentException("Unknown executor action [{$action}].");
         }
+        NftTableAdmission::admit($action, $input);
         foreach (['node' => $node, 'target' => $target, 'operation' => $operation] as $field => $value) {
             if (preg_match(self::Id, $value) !== 1) {
                 throw new InvalidArgumentException("The executor order's {$field} is not 1 to 128 characters of [A-Za-z0-9._:-].");
