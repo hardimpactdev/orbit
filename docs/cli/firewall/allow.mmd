@@ -1,6 +1,7 @@
 sequenceDiagram
   %% Target design: docs/cli/firewall/index.mdx; ADR 0244 and ADR 0245 (rules, admission); ADR 0271 and docs/reference/gateway-engine.md (execution).
   %% Engine flow: the kind runs on the Gateway state machine when ORBIT_ENGINE_KINDS lists it and the target Node's executor reported `ufw.ensure_rule`; otherwise it still runs the Swamp workflow operation-firewall-direct, which goes once every Node reports.
+  %% Rust spike: spikes/laravel-rust-queue runs this kind over HTTP and MCP against the real executor in an isolated target (bin/firewall-e2e.sh); it is not deployed, and the PHP Gateway stays the deployed one. Its startup is drawn as tested; the durable startup is proposed.
   %% status: draft
   %% command: firewall:allow
   %% kind: firewall.allow
@@ -29,7 +30,7 @@ sequenceDiagram
     %%> - records a succeeded Operation without an operator rule, order or Node contact; this branch uses recorded intent, not a UFW check
     GW-->>CLI: 202 Accepted<br/>succeeded Operation
   else operator rule
-    Note over GW: Record step, start event<br/>ensure-0 · orbit.engine.start
+    Note over GW: Check identity, save rule<br/>provisioning · Operation queued
     %%> Requirements:
     %%> - an opposite action for the same port, protocol and normalized source is refused (`firewall.rule_conflict`)
     %%> - a both-protocol rule beside a single-protocol rule on the same port and source is refused, for either action (`firewall.rule_overlap`)
@@ -37,9 +38,21 @@ sequenceDiagram
     %%> - different source scopes may overlap; narrower sources take precedence regardless of action
     %%> - a repeat reuses the identity record and checks the Node in a new Operation; a label-only repeat updates the recorded label without rewriting correct UFW comments
     %%> Result:
-    %%> - records the new or reused rule as provisioning, the full non-secret intent, and the engine step `ensure-0`
-    %%> - publishes the start event on JetStream; the state machine takes it from there; nothing has happened on the Node yet
-    GW-->>CLI: 202 Accepted<br/>Operation ID
+    %%> - records the new or reused rule as provisioning, the full non-secret intent, and the queued Operation under the Node's lock
+    alt proposed: durable start
+      Note over GW: Record step, start event<br/>ensure-0 · in the admission write
+      %%> Proposed:
+      %%> - not built: the step `ensure-0` and the bound run commit with the Operation, then the start event goes out before the 202
+      %%> Start boundary:
+      %%> - the committed step is the durable intent; the start event on JetStream hands it to the state machine, and a run whose event was lost is nudged by the reconciler
+      GW-->>CLI: 202 Accepted<br/>Operation ID
+    else tested: start after commit
+      GW-->>CLI: 202 Accepted<br/>Operation ID
+      Note over GW: Start the run<br/>after commit · orbit.engine.start
+      %%> Tested:
+      %%> - Spike: a task spawned after the commit marks the run running, checks the route, binds it, records `ensure-0` and publishes the start event; it may run before or after the 202 reaches the caller
+      %%> - PHP does the same in a queued job (StartAdmittedSwampRun), which survives a crash; the spike's task does not, so a crash before the start event leaves the run queued
+    end
     GW->>N: Send the signed order<br/>ufw.ensure_rule · NATS
     %%> What it does:
     %%> - signs one order for the target Node: operation `<id>:ensure-0`, target the Node itself, so its firewall changes run one at a time
@@ -51,9 +64,17 @@ sequenceDiagram
     %%> - an order older than its 8 s expiry is refused as `expired`, and the Gateway sends a new one
     %%> Why the engine:
     %%> - measured on the nested fleet: 0.55–0.67 s per Operation, against 2.8–3.7 s on Swamp; a repeat takes 62 ms on the Node
-    Note over N: Read the rules<br/>ufw status numbered
+    %%> Contract:
+    %%> - the order (`order::Payload`), its input (`ufw::RuleInput`) and the receipt (`receipt::Receipt`) are one set of types in `orbit-executor-core`, used by the executor and the Rust spike Gateway
+    %%> Measured (Rust spike, isolated target):
+    %%> - success, repeat and failure: 1 order and 1 receipt each
+    %%> - order to first receipt: 3014 ms for the cold first success (its Node's consumer did not exist yet), 62 ms for the warm repeat, 39 ms for the warm failure; the repeat's whole engine run took 65 ms
+    %%> - executor offline, then back: 3 orders and 3 receipts (expired, applied, a late repeat); the deadline sent the second order and the run succeeded
+    Note over N: Verify, read the rules<br/>ufw status numbered
+    %%> Verify boundary:
+    %%> - the executor checks size, signature against the pinned Gateway key, action, Node, target and expiry before it reads anything; a refused order changes nothing
     %%> What it does:
-    %%> - the executor checks the order's signature, then reads numbered UFW rows to plan insert positions and detect drift on a repeat
+    %%> - reads numbered UFW rows to plan insert positions and detect drift on a repeat
     %%> - inactive UFW fails with `firewall.backend_inactive` before mutation; never enables the firewall
     Note over N: Plan the changes
     %%> What it does:
@@ -80,12 +101,15 @@ sequenceDiagram
     Note over N: Check the rules
     %%> What it does:
     %%> - compares every expected line and its narrow-first position
+    %%> Why kept:
+    %%> - the end-state check is the only proof of success; the second read happens only when something changed
     %%> Failure:
     %%> - a missing or misplaced line fails with `firewall.verify_failed`
     alt rules present and ordered
       N-->>GW: Receipt: applied<br/>changes N
+      %%> Receipt boundary:
+      %%> - the receipt goes to the RECEIPTS stream; the order is acknowledged only after JetStream stored it, so a lost receipt brings the order back and the journal answers it
       %%> Result:
-      %%> - the receipt goes to the RECEIPTS stream; the order is acknowledged only after JetStream stored it
       %%> - the state machine marks the step done and calls the kind's projection: the rule becomes active and the Operation succeeds
       %%> - `changes: 0` reports `Skipped — already applied (firewall.rule_exists)` in the successful result
     else read, apply or check fails
