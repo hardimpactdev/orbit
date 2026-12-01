@@ -168,7 +168,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `resolved.link.ensure` | The DNS servers, routing domains and default-route flag of one link | Built; [its contract](#one-resolved-link) | The live resolver settings of `fleet.peer_dns` |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `systemd.manager.ensure` | The systemd manager on the machine: its unit files are loaded, so no unit answers `NeedDaemonReload=yes` | Built; [its contract](#the-systemd-manager) | The explicit `daemon-reload` of schedule create, schedule destroy and an instance server switch |
-| `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts a run only when the read just before the command is still that invocation, and leaves a stopped unit stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
+| `systemd.unit.ensure` | One unit: enabled, running or stopped. `reset_failed` clears a failed unit. `try_restart` restarts only the invocation read just before the command, and a stopped unit stays stopped | Built; [its contract](#the-systemd-manager) | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
 | `systemd.unit.read` | The load, active and boot state of one unit and its run's `InvocationID`, read only; with `replay` (feature `systemd.unit.read_replay`) its first answer [journaled](#journaled-reads) | Built; [its contract](#systemdunitread-and-restart-parity) | `process.read_instance` for units |
 | `systemd.unit.restart` | One run of one unit, restarted at most once per order; with `parity` (feature `systemd.unit.restart_parity`) once per order, as `process.restart` restarts a unit | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
 | `systemd.unit.signal` | One run of one unit, signalled at most once per order | Built | `process.read_instance` and `process.restart` for units; the reload of `instance.names` |
@@ -753,7 +753,7 @@ The read is `systemctl show --property=Id --property=NeedDaemonReload -- '*'`. I
 | Answer | When |
 | --- | --- |
 | `0` | Every returned unit answers `no`, and any `files` nonce is absent, already recorded, or names only units the show holds. `daemon-reload` does not run |
-| `1` | A unit answers `yes`, or `files` names a unit the show omits and that nonce is not recorded. `daemon-reload` runs once, the read-back is all `no`, and the nonce is recorded |
+| `1` | A unit answers `yes`, or `files` names an omitted unit whose nonce is new. `daemon-reload` runs once, the read-back is all `no`, and the nonce is recorded |
 | `manager.ensure_failed` | A call fails or outlasts `budget_ms`, the show is not `yes` or `no` for each unit, or the marker cannot be recorded |
 | `manager.state_mismatch` | A unit still answers `yes` after the reload |
 
