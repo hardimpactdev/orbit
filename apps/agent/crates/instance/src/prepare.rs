@@ -1050,13 +1050,13 @@ impl<S: System> Files<'_, S> {
         Ok(Some((kind.to_owned(), mode, uid)))
     }
 
-    /// Resolves parent symlinks of `folder` inside the copy in filesystem order, verifying every traversed component exists
-    /// and is a traversable directory. Returns `Ok(None)` if any component is missing, not a directory, untraversable, or exceeds 40 hops.
+    /// Resolves parent symlinks of `folder` inside the copy in filesystem order with a shared `hops` counter (max 40 total),
+    /// requiring world-traversable directories (`(mode & 0o111) == 0o111`). Returns `Ok(None)` if any component is missing,
+    /// not a directory, untraversable, or exceeds 40 hops.
     fn real_dir(
         &self,
         folder: &str,
-        consumer_uid: Option<u32>,
-        initial_hops: u8,
+        hops: &mut u8,
         refused: &'static str,
     ) -> Result<Option<String>, Failure> {
         let mut cur = String::from("/");
@@ -1065,7 +1065,6 @@ impl<S: System> Files<'_, S> {
             .filter(|p| !p.is_empty() && *p != ".")
             .map(str::to_owned)
             .collect();
-        let mut hops = initial_hops;
         while let Some(part) = pending.pop_front() {
             if part == ".." {
                 cur = cur
@@ -1087,8 +1086,8 @@ impl<S: System> Files<'_, S> {
             };
             match self.stat_entry(&nxt, refused)? {
                 Some((ref k, _, _)) if k == "symlink" => {
-                    hops += 1;
-                    if hops > 40 {
+                    *hops = hops.saturating_add(1);
+                    if *hops > 40 {
                         return Ok(None);
                     }
                     let sym = self
@@ -1107,10 +1106,8 @@ impl<S: System> Files<'_, S> {
                     rest.append(&mut pending);
                     pending = rest;
                 }
-                Some((ref k, Some(mode), dir_uid)) if k == "directory" => {
-                    let traversable = (mode & 0o111) == 0o111
-                        || (dir_uid.is_some() && dir_uid == consumer_uid && (mode & 0o100) != 0);
-                    if !traversable {
+                Some((ref k, Some(mode), _)) if k == "directory" => {
+                    if (mode & 0o111) != 0o111 {
                         return Ok(None);
                     }
                     cur = nxt;
@@ -1122,31 +1119,29 @@ impl<S: System> Files<'_, S> {
     }
 
     /// Resolves a link target to its canonical path by resolving parent directory symlinks on both the link's directory and
-    /// the target's parent directory in filesystem order, without following the final component itself. Returns `Ok(None)` if
-    /// any traversed directory component (or the final component when `target` ends with `/`) is missing, untraversable, or loops.
+    /// the target's parent directory in filesystem order using one shared 40-hop budget. Returns `Ok(None)` if any traversed
+    /// directory component (or the final component when `target` ends with `/`) is missing, untraversable, or exceeds 40 hops.
     fn resolve_target(
         &self,
         link_path: &str,
         target: &str,
-        consumer_uid: Option<u32>,
         initial_hops: u8,
         refused: &'static str,
     ) -> Result<Option<String>, Failure> {
+        let mut hops = initial_hops;
+        let parent = link_path
+            .rsplit_once('/')
+            .map(|(folder, _)| if folder.is_empty() { "/" } else { folder })
+            .unwrap_or("/");
+        let Some(real_link_dir) = self.real_dir(parent, &mut hops, refused)? else {
+            return Ok(None);
+        };
         let raw = if target.starts_with('/') {
             target.to_owned()
+        } else if real_link_dir == "/" {
+            format!("/{target}")
         } else {
-            let parent = link_path
-                .rsplit_once('/')
-                .map(|(folder, _)| if folder.is_empty() { "/" } else { folder })
-                .unwrap_or("/");
-            let Some(real) = self.real_dir(parent, consumer_uid, initial_hops, refused)? else {
-                return Ok(None);
-            };
-            if real == "/" {
-                format!("/{target}")
-            } else {
-                format!("{real}/{target}")
-            }
+            format!("{real_link_dir}/{target}")
         };
         let trailing_slash = target.ends_with('/');
         let trimmed = raw.trim_end_matches('/');
@@ -1154,18 +1149,14 @@ impl<S: System> Files<'_, S> {
             return Ok(Some("/".to_owned()));
         }
         if trailing_slash {
-            return self.real_dir(trimmed, consumer_uid, initial_hops, refused);
+            return self.real_dir(trimmed, &mut hops, refused);
         }
         let (dir, base) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
         if base == "." || base == ".." {
-            return self.real_dir(trimmed, consumer_uid, initial_hops, refused);
+            return self.real_dir(trimmed, &mut hops, refused);
         }
-        let Some(real_dir) = self.real_dir(
-            if dir.is_empty() { "/" } else { dir },
-            consumer_uid,
-            initial_hops,
-            refused,
-        )?
+        let Some(real_dir) =
+            self.real_dir(if dir.is_empty() { "/" } else { dir }, &mut hops, refused)?
         else {
             return Ok(None);
         };
@@ -1185,7 +1176,7 @@ impl<S: System> Files<'_, S> {
         target: &str,
         refused: &'static str,
     ) -> Result<bool, Failure> {
-        if let Some((ref kind, _, consumer_uid)) = self.stat_entry(path, refused)? {
+        if let Some((ref kind, _, _)) = self.stat_entry(path, refused)? {
             if kind == "symlink" {
                 let held = self
                     .incus
@@ -1196,8 +1187,8 @@ impl<S: System> Files<'_, S> {
                     return Ok(false);
                 }
                 if let (Some(h), Some(w)) = (
-                    self.resolve_target(path, held, consumer_uid, 1, refused)?,
-                    self.resolve_target(path, target, consumer_uid, 0, refused)?,
+                    self.resolve_target(path, held, 1, refused)?,
+                    self.resolve_target(path, target, 0, refused)?,
                 ) {
                     if h == w {
                         return Ok(false);

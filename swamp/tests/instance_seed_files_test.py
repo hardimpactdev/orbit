@@ -375,25 +375,69 @@ class SeedFilesTest(unittest.TestCase):
     def test_link_uses_effective_consumer_access(self):
         with tempfile.TemporaryDirectory() as root:
             root_path = Path(root)
-            target_file = root_path / 'AGENTS.md'
+            folder = root_path / 'agent'
+            (folder / '.skills').mkdir(parents=True)
+            target_file = folder / 'AGENTS.md'
             target_file.write_text('hello\n')
             sub = root_path / 'sub'
             sub.mkdir()
             link_path = str(root_path / 'CLAUDE.md')
 
-            # When consumer cannot traverse `sub` (e.g. www-data 0700), held link is rewritten.
-            os.symlink('sub/../AGENTS.md', link_path)
-            with mock.patch.object(seed, 'can_access_as', side_effect=lambda p, *_: p != str(sub)):
+            # When consumer cannot open `link_path` (e.g. ~/.claude owned by www-data 0700), held link is rewritten
+            # and is NOT certified in agent_digest.
+            os.symlink('agent/AGENTS.md', link_path)
+            with mock.patch.object(seed, 'stat_as', return_value=None):
+                items = [
+                    {'folder': {'path': str(folder), 'files': [{'path': 'AGENTS.md', 'content': 'hello\n'}]}},
+                    {'link': {'path': link_path, 'target': str(target_file)}},
+                ]
+                expected_no_link = digest(json.dumps({
+                    'files': {'AGENTS.md': digest('hello\n')},
+                    'folder': str(folder),
+                    'links': {},
+                }, sort_keys=True, separators=(',', ':')))
+                self.assertEqual(seed.agent_digest(items), expected_no_link)
                 seed.link(link_path, str(target_file))
             self.assertEqual(os.readlink(link_path), str(target_file))
 
-            # When consumer CAN traverse `sub` (e.g. granting ACL or 0750 group dir), held link is preserved.
+            # When consumer CAN open `link_path` (matching dev/ino), held link is preserved.
             os.unlink(link_path)
-            os.symlink('sub/../AGENTS.md', link_path)
+            os.symlink('sub/../agent/AGENTS.md', link_path)
             before = os.lstat(link_path).st_ino
-            with mock.patch.object(seed, 'can_access_as', return_value=True):
+            st = os.stat(target_file)
+            with mock.patch.object(seed, 'stat_as', return_value=(st.st_dev, st.st_ino)):
                 seed.link(link_path, str(target_file))
             self.assertEqual(os.lstat(link_path).st_ino, before)
+
+    def test_link_shared_hop_budget_counts_containing_dir_and_relative_target(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            os.chmod(root_path, 0o755)
+            real_dir = root_path / 'real'
+            real_dir.mkdir()
+            target_file = real_dir / 'AGENTS.md'
+            target_file.write_text('hello\n')
+            # 1 symlink in containing dir: alias -> real_parent
+            real_parent = root_path / 'parent'
+            real_parent.mkdir()
+            os.symlink(str(real_parent), str(root_path / 'alias'))
+            # Chain of 39 symlinks inside real_parent: s39 -> ... -> s1 -> real
+            os.symlink(str(real_dir), str(real_parent / 's1'))
+            for i in range(2, 40):
+                os.symlink(str(real_parent / f's{i - 1}'), str(real_parent / f's{i}'))
+
+            link_path = str(root_path / 'alias' / 'CLAUDE.md')
+            # 1 (alias) + 1 (held link) + 38 (s38) = 40 total hops -> preserved.
+            os.symlink('s38/AGENTS.md', link_path)
+            before = os.lstat(link_path).st_ino
+            seed.link(link_path, str(target_file))
+            self.assertEqual(os.lstat(link_path).st_ino, before)
+
+            # 1 (alias) + 1 (held link) + 39 (s39) = 41 total hops (ELOOP) -> rewritten.
+            os.unlink(link_path)
+            os.symlink('s39/AGENTS.md', link_path)
+            seed.link(link_path, str(target_file))
+            self.assertEqual(os.readlink(link_path), str(target_file))
 
 
 if __name__ == '__main__':

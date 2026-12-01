@@ -1036,7 +1036,7 @@ def main():
                     if "link" in item:
                         # A link the seed holds naming this file stays as it is, in a relative or an absolute form: only a missing or
                         # different one is written. A failed inspection fails the copy; it is never taken for a missing link.
-                        link_kind, _, consumer_uid = file_stat(item["link"], "instance.clone_trust_unavailable")
+                        link_kind, _, _ = file_stat(item["link"], "instance.clone_trust_unavailable")
                         if link_kind == "symlink":
                             held = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
                                         + "&path=" + urllib.parse.quote(item["link"])], check=False)
@@ -1046,20 +1046,19 @@ def main():
                             if held_target == item["target"]:
                                 continue
 
-                            def resolve_dir(folder, initial_hops=0):
+                            def resolve_dir(folder, hops):
                                 cur = "/"
                                 pending = [p for p in folder.split("/") if p and p != "."]
-                                hops = initial_hops
                                 while pending:
                                     part = pending.pop(0)
                                     if part == "..":
                                         cur = os.path.dirname(cur)
                                         continue
                                     nxt = os.path.join(cur, part)
-                                    kind, mode, dir_uid = file_stat(nxt, "instance.clone_trust_unavailable")
+                                    kind, mode, _ = file_stat(nxt, "instance.clone_trust_unavailable")
                                     if kind == "symlink":
-                                        hops += 1
-                                        if hops > 40:
+                                        hops[0] += 1
+                                        if hops[0] > 40:
                                             return None
                                         sym = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
                                                    + "&path=" + urllib.parse.quote(nxt)], check=False)
@@ -1070,11 +1069,7 @@ def main():
                                             cur = "/"
                                         pending = [p for p in sym_target.split("/") if p and p != "."] + pending
                                     elif kind == "directory":
-                                        m = int(mode, 8)
-                                        traversable = (m & 0o111) == 0o111 or (
-                                            dir_uid is not None and consumer_uid is not None and dir_uid == consumer_uid and (m & 0o100) != 0
-                                        )
-                                        if not traversable:
+                                        if (int(mode, 8) & 0o111) != 0o111:
                                             return None
                                         cur = nxt
                                     else:
@@ -1082,7 +1077,8 @@ def main():
                                 return cur
 
                             def resolve_target(link_path, target, initial_hops=0):
-                                base = "/" if target.startswith("/") else resolve_dir(os.path.dirname(link_path), initial_hops=initial_hops)
+                                hops = [initial_hops]
+                                base = resolve_dir(os.path.dirname(link_path), hops)
                                 if base is None:
                                     return None
                                 raw = target if target.startswith("/") else os.path.join(base, target)
@@ -1091,11 +1087,11 @@ def main():
                                 if not trimmed:
                                     return "/"
                                 if trailing_slash:
-                                    return resolve_dir(trimmed, initial_hops=initial_hops)
+                                    return resolve_dir(trimmed, hops)
                                 parent, base_name = os.path.split(trimmed)
                                 if base_name in (".", ".."):
-                                    return resolve_dir(trimmed, initial_hops=initial_hops)
-                                real_parent = resolve_dir(parent or "/", initial_hops=initial_hops)
+                                    return resolve_dir(trimmed, hops)
+                                real_parent = resolve_dir(parent or "/", hops)
                                 if real_parent is None:
                                     return None
                                 return os.path.join(real_parent, base_name)

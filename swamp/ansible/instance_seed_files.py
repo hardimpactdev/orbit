@@ -89,6 +89,47 @@ def can_access_as(path, mode, uid=None, gid=None):
     return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
 
 
+def stat_as(path, uid=None, gid=None):
+    """Returns `(st_dev, st_ino)` if `uid`/`gid` can stat and read `path` via the kernel's own lookup (enforcing containing
+    directory permissions, POSIX ACLs, and Linux's single 40-hop MAXSYMLINKS budget), or None otherwise."""
+    if uid is None or uid == os.geteuid() or os.geteuid() != 0:
+        try:
+            st = os.stat(path)
+            return (st.st_dev, st.st_ino) if os.access(path, os.R_OK) else None
+        except OSError:
+            return None
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        try:
+            try:
+                pw = pwd.getpwuid(uid)
+                target_gid = pw.pw_gid if gid is None else gid
+                os.initgroups(pw.pw_name, target_gid)
+                os.setgid(target_gid)
+            except KeyError:
+                os.setgid(uid if gid is None else gid)
+            os.setuid(uid)
+            st = os.stat(path)
+            if os.access(path, os.R_OK):
+                os.write(w_fd, f"{st.st_dev},{st.st_ino}".encode())
+                os.close(w_fd)
+                os._exit(0)
+        except OSError:
+            pass
+        os.close(w_fd)
+        os._exit(1)
+    os.close(w_fd)
+    with os.fdopen(r_fd, "rb") as stream:
+        data = stream.read()
+    _, status = os.waitpid(pid, 0)
+    if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0 and b"," in data:
+        dev, ino = data.decode().split(",", 1)
+        return (int(dev), int(ino))
+    return None
+
+
 def consumer_identity(path, owner=None):
     """The (uid, gid) of the consumer for `path` (explicit owner, else `agent` under /home/agent, else None)."""
     if owner:
@@ -102,13 +143,13 @@ def consumer_identity(path, owner=None):
     return None, None
 
 
-def resolve_dir_strict(folder, uid=None, gid=None, initial_hops=0):
-    """Resolves `folder` component by component in filesystem order, verifying every traversed component exists and is a
-    traversable directory for `uid`/`gid` (following symlinks up to 40 total hops including `initial_hops`). Returns None
-    if any component is missing, not a directory, untraversable, or exceeds 40 symlink hops."""
+def resolve_dir_strict(folder, uid=None, gid=None, hops=None):
+    """Resolves `folder` component by component in filesystem order using a shared `hops` counter (max 40 total hops).
+    Returns None if any component is missing, not a directory, untraversable, or exceeds 40 symlink hops."""
+    if hops is None:
+        hops = [0]
     cur = "/"
     pending = [p for p in folder.split("/") if p and p != "."]
-    hops = initial_hops
     while pending:
         part = pending.pop(0)
         if part == "..":
@@ -116,8 +157,8 @@ def resolve_dir_strict(folder, uid=None, gid=None, initial_hops=0):
             continue
         nxt = os.path.join(cur, part)
         if os.path.islink(nxt):
-            hops += 1
-            if hops > 40:
+            hops[0] += 1
+            if hops[0] > 40:
                 return None
             sym_target = os.readlink(nxt)
             if os.path.isabs(sym_target):
@@ -134,25 +175,23 @@ def resolve_dir_strict(folder, uid=None, gid=None, initial_hops=0):
 
 def resolved(path, target, uid=None, gid=None, initial_hops=0):
     """A link target as the absolute path it names from the directory that actually contains the link, resolving parent
-    directory symlinks in filesystem order without following the final component itself. Returns None if any traversed
-    directory component (or the final component when `target` ends with `/`) is missing, untraversable, or exceeds 40 hops."""
-    if os.path.isabs(target):
-        raw = target
-    else:
-        base_dir = resolve_dir_strict(os.path.dirname(path), uid, gid, initial_hops=initial_hops)
-        if base_dir is None:
-            return None
-        raw = os.path.join(base_dir, target)
+    directory symlinks in filesystem order with one shared 40-hop budget. Returns None if any traversed directory component
+    (or the final component when `target` ends with `/`) is missing, untraversable, or exceeds 40 hops."""
+    hops = [initial_hops]
+    base_dir = resolve_dir_strict(os.path.dirname(path), uid, gid, hops=hops)
+    if base_dir is None:
+        return None
+    raw = target if os.path.isabs(target) else os.path.join(base_dir, target)
     trailing_slash = target.endswith("/")
     trimmed = raw.rstrip("/")
     if not trimmed:
         return "/"
     if trailing_slash:
-        return resolve_dir_strict(trimmed, uid, gid, initial_hops=initial_hops)
+        return resolve_dir_strict(trimmed, uid, gid, hops=hops)
     parent, base = os.path.split(trimmed)
     if base in (".", ".."):
-        return resolve_dir_strict(trimmed, uid, gid, initial_hops=initial_hops)
-    real_parent = resolve_dir_strict(parent or "/", uid, gid, initial_hops=initial_hops)
+        return resolve_dir_strict(trimmed, uid, gid, hops=hops)
+    real_parent = resolve_dir_strict(parent or "/", uid, gid, hops=hops)
     if real_parent is None:
         return None
     return os.path.join(real_parent, base)
@@ -171,10 +210,24 @@ def held_target(path, owner=None):
 def link(path, target, owner=None):
     """Writes the link only when it is missing or names another file: a correct link is never unlinked and made again."""
     uid, gid = consumer_identity(path, owner)
-    held = held_target(path, owner)
-    wanted = resolved(path, target, uid, gid, initial_hops=0)
-    if held is not None and wanted is not None and held == wanted:
-        return
+    if os.path.islink(path):
+        target_abs = target if os.path.isabs(target) else os.path.join(os.path.dirname(path), target)
+        try:
+            req_st = os.stat(target_abs)
+            req_id = (req_st.st_dev, req_st.st_ino)
+        except OSError:
+            req_id = None
+        if req_id is not None:
+            if stat_as(path, uid, gid) == req_id:
+                return
+        else:
+            held = held_target(path, owner)
+            wanted = resolved(path, target, uid, gid, initial_hops=0)
+            if held is not None and wanted is not None and held == wanted:
+                return
+    elif os.path.lexists(path):
+        # Raises on non-symlink (same contract as os.readlink) so a failed inspection is never taken for a missing link.
+        os.readlink(path)
     if os.path.lexists(path):
         os.remove(path)
     os.symlink(target, path)
@@ -356,6 +409,9 @@ def agent_digest(items):
     for item in items:
         for kind, value in item.items():
             if kind == "link" and os.path.islink(value["path"]):
+                uid, gid = consumer_identity(value["path"], value.get("owner"))
+                if stat_as(value["path"], uid, gid) is None:
+                    continue
                 target = held_target(value["path"], value.get("owner"))
                 if target is None:
                     continue

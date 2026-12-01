@@ -22,9 +22,10 @@ cases = [
   "test_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target",
   "test_link_hop_limit_counts_held_link_itself",
   "test_link_uses_effective_consumer_access",
+  "test_link_shared_hop_budget_counts_containing_dir_and_relative_target",
 ]
 file = "swamp/tests/instance_seed_files_test.py"
-cost = 22
+cost = 23
 # The default's clone files and its seed's manifest.
 inputs = [
   "swamp/ansible/instance_seed_files.py",
@@ -52,3 +53,4 @@ inputs = [
 "test_link_rewrites_untraversable_0700_dir_and_symlink_loop_in_held_target" = 1
 "test_link_hop_limit_counts_held_link_itself" = 1
 "test_link_uses_effective_consumer_access" = 1
+"test_link_shared_hop_budget_counts_containing_dir_and_relative_target" = 1

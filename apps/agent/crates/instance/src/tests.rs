@@ -2836,40 +2836,12 @@ fn ensure_link_fails_closed_on_missing_type_or_bad_directory_mode() {
 }
 
 #[test]
-fn ensure_link_allows_consumer_owned_0700_dir_and_rejects_other_user_0700() {
-    // Consumer uid 2750 owns /etc/priv (0700) -> preserved.
+fn ensure_link_rejects_root_0700_dir_regardless_of_uid() {
+    // Root-owned 0700 dir is not world-traversable -> rewritten even when the symlink is also root-owned.
     let fake = Fake::new(&[
         ("--fail", Ok(json!("priv/../orbit.pem\n"))),
-        ("path=/etc/a.0", Ok(json!("200|symlink||2750"))),
-        ("path=/etc/priv", Ok(json!("200|directory|0700|2750"))),
-        ("%{http_code}", Ok(json!("200|directory|0755|0"))),
-    ]);
-    let incus = Incus {
-        system: &fake,
-        code: "instance.prepare_failed",
-    };
-    let files = prepare::Files {
-        incus: &incus,
-        project: "orbit-instances",
-        name: "instance-1",
-    };
-    assert_eq!(
-        files
-            .ensure_link(
-                "/etc/a.0",
-                "/etc/orbit.pem",
-                "instance.clone_trust_unavailable"
-            )
-            .expect("keep"),
-        false
-    );
-    assert!(!fake.calls().iter().any(|c| c.contains("file create")));
-
-    // Other user uid 33 (www-data) owns /etc/priv (0700) -> rewritten.
-    let fake = Fake::new(&[
-        ("--fail", Ok(json!("priv/../orbit.pem\n"))),
-        ("path=/etc/a.0", Ok(json!("200|symlink||2750"))),
-        ("path=/etc/priv", Ok(json!("200|directory|0700|33"))),
+        ("path=/etc/a.0", Ok(json!("200|symlink||0"))),
+        ("path=/etc/priv", Ok(json!("200|directory|0700|0"))),
         ("%{http_code}", Ok(json!("200|directory|0755|0"))),
         ("file create", Ok(json!(""))),
     ]);
@@ -2889,7 +2861,7 @@ fn ensure_link_allows_consumer_owned_0700_dir_and_rejects_other_user_0700() {
                 "/etc/orbit.pem",
                 "instance.clone_trust_unavailable"
             )
-            .expect("rewrite"),
+            .expect("rewrite root 0700"),
         true
     );
     assert!(fake.calls().iter().any(|c| c.contains("file create")));
