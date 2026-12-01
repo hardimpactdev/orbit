@@ -1,0 +1,1381 @@
+{
+  "instance": "Beast gateway-rust-spike 4225",
+  "harness_source": "af5dbc5168a18f879783c81ae9133134fd4b20e7",
+  "harness_sha256": {
+    "fx": "f4125338dd99fe75b2d064653849f78e24a896ea867ce7be8337a1cc5097f1a6",
+    "gateway": "c00646a03c2435a7a9e837f0aedea96c6538e73d3d4142dc0446d98f01dcf330",
+    "observer.php": "97ee34b8972ebfbf4c2d884e79d7814d25e28ee60af3891bc95276eb7365c367",
+    "probe.py": "3652758fe34e2b8e2835755dc06632fab36f4e1854129ff305dc9793a378915d",
+    "run": "294615325c2f06709fa9280d9e301f5137716d941c98606843dcfccb53b0d7dc",
+    "serve": "34ef25553dbb9cf86ee5cc10151becdec24a849a7b2e0eb5ee9826150c5bc87e",
+    "specialize.py": "ab7e4642db4f52303af44563cff579a88c648efa50d3c2f1601f4fb6a97948a1",
+    "stage": "a408d7bc8a2da38efa724fdd82652ccfc326da6341c263d133610e111a5eefbb",
+    "workflow-legacy-routing.yaml": "ae1c032c564ed09355adf1dc59d6236b24b83b6275aafecf4640b4098a79fa66"
+  },
+  "reference": {
+    "release": "stock",
+    "node_actions": [
+      "account.ensure",
+      "account.read",
+      "ca.trust.ensure",
+      "config.apply",
+      "conn.pairing.issue",
+      "conn.project.ensure",
+      "conn.session.issue",
+      "dotenv.ensure",
+      "file.ensure",
+      "file.line.ensure",
+      "file.read",
+      "hostname.ensure",
+      "http.probe",
+      "json.ensure",
+      "posix.acl.ensure",
+      "systemd.unit.ensure",
+      "systemd.unit.read",
+      "systemd.unit.restart",
+      "systemd.unit.signal"
+    ],
+    "before": [
+      "000",
+      28
+    ],
+    "source": "589776b56b5e5853f1667364c08dfb16febde56b",
+    "fixture": "wr-legacy-s6",
+    "workflow_id": "ad82ccde-af99-4f82-a6fb-bcc68618e57c",
+    "native_run": "0fc157a5-4b4b-4935-a6c2-c633a6dada0b",
+    "outer_steps": [
+      {
+        "name": "rehearse",
+        "status": "succeeded",
+        "durationMs": null
+      },
+      {
+        "name": "verified",
+        "status": "succeeded",
+        "durationMs": null
+      }
+    ],
+    "staged_sha256": {
+      "@swamp/ssh/ssh.ts": "9bf602decab11f93d3d8a216b458c2d35cb4375d7c21bc6d2c70d16ba823e2da",
+      "served/workflow-operation-firewall-direct.yaml": "03ca28ad00eb5c8ae3a2712280be87113e1b1a5aee2b8de70efb8d69b1ffd480",
+      "/usr/local/bin/swamp": "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3",
+      "source": "6d4b774b7fe9bc90e49b430d673abca86806658b193896ba96431c33fe28d643",
+      "php/swamp/workflows/workflow-operation-firewall-direct.yaml": "03ca28ad00eb5c8ae3a2712280be87113e1b1a5aee2b8de70efb8d69b1ffd480",
+      "php/swamp/extensions/behaviors/operations/firewall/plan.ts": "ed7108ec5a26b618267efc0855a706f25b3814a8794dddd7936eb5246d00c7f0",
+      "php/apps/gateway/public/index.php": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+      "rust-gateway": "fecd3f713206fe3ad755cbdb825f3ad0113f1841647b6cf2d44eb60b3c9e1265"
+    },
+    "cases": [
+      {
+        "action": "allow",
+        "operation": 2,
+        "run": "286fc908-1561-486e-b61d-8cc6bb0d28e4",
+        "workflow": "4093f46d-9dd2-4e67-a151-dd5bb9addb0c",
+        "steps": [
+          {
+            "name": "Read the rules",
+            "status": "succeeded"
+          },
+          {
+            "name": "Plan the changes",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-0",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-1",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-2",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-3",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-4",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-5",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-6",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-7",
+            "status": "skipped"
+          },
+          {
+            "name": "Read the result",
+            "status": "succeeded"
+          },
+          {
+            "name": "Check the rules",
+            "status": "succeeded"
+          },
+          {
+            "name": "accepted",
+            "status": "succeeded"
+          }
+        ],
+        "accepted_http": 202,
+        "terminal_http": 200,
+        "terminal": "succeeded",
+        "replay_http": 202,
+        "engine_steps": 0,
+        "bus_orders_or_receipts": 0,
+        "rules": [
+          [
+            3,
+            "allow",
+            "active"
+          ]
+        ],
+        "traffic": [
+          "200",
+          0
+        ],
+        "ssh_target": {
+          "name": "target",
+          "node_id": 2,
+          "host": "10.231.0.2",
+          "user": "orbit",
+          "port": 22,
+          "host_keys": [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIENWiIxm1EyaJhdgql/b9qkA5SC9XrKRifjoV/AvGNZT"
+          ]
+        },
+        "change_steps": [
+          "Change the rules-0",
+          "Change the rules-1"
+        ],
+        "commands": [
+          [
+            "timeout",
+            "60",
+            "/usr/sbin/ufw",
+            "allow",
+            "in",
+            "proto",
+            "tcp",
+            "from",
+            "0.0.0.0/0",
+            "to",
+            "any",
+            "port",
+            "8443",
+            "comment",
+            "orbit"
+          ],
+          [
+            "timeout",
+            "60",
+            "/usr/sbin/ufw",
+            "allow",
+            "in",
+            "proto",
+            "tcp",
+            "from",
+            "::/0",
+            "to",
+            "any",
+            "port",
+            "8443",
+            "comment",
+            "orbit"
+          ]
+        ],
+        "ufw_after": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit\n\n",
+        "pausing_consumer": null,
+        "outboxes_after": null,
+        "rust_ingress": [],
+        "native_history": "/home/orbit/legacy-proof/stock/results/wr-legacy-s6/allow-history.json",
+        "native_history_sha256": "e5ea3da05d2ef1f5f7bf30bbdd09daddbcaae289bffe95943fd39826b46464b7",
+        "completed_steps": [
+          {
+            "job": "firewall",
+            "step": "Read the rules",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "30",
+                "/usr/sbin/ufw",
+                "status",
+                "numbered"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Plan the changes",
+            "status": "succeeded",
+            "stdout": "",
+            "ok": true,
+            "commands": [
+              [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "0.0.0.0/0",
+                "to",
+                "any",
+                "port",
+                "8443",
+                "comment",
+                "orbit"
+              ],
+              [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "::/0",
+                "to",
+                "any",
+                "port",
+                "8443",
+                "comment",
+                "orbit"
+              ]
+            ]
+          },
+          {
+            "job": "firewall",
+            "step": "Change the rules-0",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "0.0.0.0/0",
+                "to",
+                "any",
+                "port",
+                "8443",
+                "comment",
+                "orbit"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Rule added\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Change the rules-1",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "::/0",
+                "to",
+                "any",
+                "port",
+                "8443",
+                "comment",
+                "orbit"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Rule added (v6)\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Read the result",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "30",
+                "/usr/sbin/ufw",
+                "status",
+                "numbered"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit\n\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Check the rules",
+            "status": "succeeded",
+            "stdout": "{\"backend\":\"active\"}",
+            "ok": true,
+            "commands": []
+          },
+          {
+            "job": "firewall",
+            "step": "accepted",
+            "status": "succeeded"
+          }
+        ]
+      },
+      {
+        "action": "remove",
+        "operation": 3,
+        "run": "538788d3-6c66-430b-a0ab-d3391e1cba15",
+        "workflow": "4093f46d-9dd2-4e67-a151-dd5bb9addb0c",
+        "steps": [
+          {
+            "name": "Read the rules",
+            "status": "succeeded"
+          },
+          {
+            "name": "Plan the changes",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-0",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-1",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-2",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-3",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-4",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-5",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-6",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-7",
+            "status": "skipped"
+          },
+          {
+            "name": "Read the result",
+            "status": "succeeded"
+          },
+          {
+            "name": "Check the rules",
+            "status": "succeeded"
+          },
+          {
+            "name": "accepted",
+            "status": "succeeded"
+          }
+        ],
+        "accepted_http": 202,
+        "terminal_http": 200,
+        "terminal": "succeeded",
+        "replay_http": 202,
+        "engine_steps": 0,
+        "bus_orders_or_receipts": 0,
+        "rules": [],
+        "traffic": [
+          "000",
+          28
+        ],
+        "ssh_target": {
+          "name": "target",
+          "node_id": 2,
+          "host": "10.231.0.2",
+          "user": "orbit",
+          "port": 22,
+          "host_keys": [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIENWiIxm1EyaJhdgql/b9qkA5SC9XrKRifjoV/AvGNZT"
+          ]
+        },
+        "change_steps": [
+          "Change the rules-0",
+          "Change the rules-1"
+        ],
+        "commands": [
+          [
+            "timeout",
+            "60",
+            "/usr/sbin/ufw",
+            "--force",
+            "delete",
+            "allow",
+            "in",
+            "proto",
+            "tcp",
+            "from",
+            "0.0.0.0/0",
+            "to",
+            "any",
+            "port",
+            "8443"
+          ],
+          [
+            "timeout",
+            "60",
+            "/usr/sbin/ufw",
+            "--force",
+            "delete",
+            "allow",
+            "in",
+            "proto",
+            "tcp",
+            "from",
+            "::/0",
+            "to",
+            "any",
+            "port",
+            "8443"
+          ]
+        ],
+        "ufw_after": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n",
+        "pausing_consumer": null,
+        "outboxes_after": null,
+        "rust_ingress": [],
+        "native_history": "/home/orbit/legacy-proof/stock/results/wr-legacy-s6/remove-history.json",
+        "native_history_sha256": "ef081567f0715b39dcfb3f5b730e3920e8dc2545943b2ab15db56401fb6b459a",
+        "completed_steps": [
+          {
+            "job": "firewall",
+            "step": "Read the rules",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "30",
+                "/usr/sbin/ufw",
+                "status",
+                "numbered"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit\n\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Plan the changes",
+            "status": "succeeded",
+            "stdout": "",
+            "ok": true,
+            "commands": [
+              [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "--force",
+                "delete",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "0.0.0.0/0",
+                "to",
+                "any",
+                "port",
+                "8443"
+              ],
+              [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "--force",
+                "delete",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "::/0",
+                "to",
+                "any",
+                "port",
+                "8443"
+              ]
+            ]
+          },
+          {
+            "job": "firewall",
+            "step": "Change the rules-0",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "--force",
+                "delete",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "0.0.0.0/0",
+                "to",
+                "any",
+                "port",
+                "8443"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Rule deleted\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Change the rules-1",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "--force",
+                "delete",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "::/0",
+                "to",
+                "any",
+                "port",
+                "8443"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Rule deleted (v6)\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Read the result",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "30",
+                "/usr/sbin/ufw",
+                "status",
+                "numbered"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Check the rules",
+            "status": "succeeded",
+            "stdout": "{\"backend\":\"absent\"}",
+            "ok": true,
+            "commands": []
+          },
+          {
+            "job": "firewall",
+            "step": "accepted",
+            "status": "succeeded"
+          }
+        ]
+      }
+    ],
+    "fixture_deleted": true,
+    "observed_file_sha256": "9718e9cb438c432d7ddca6c71af611e0d10eed8938192bd6592139480b5c7fc3",
+    "host_iptables_ip6tables_ufw_before_and_after": [
+      "4eb7333cff6ea3095920bc2d188d7a4e14850a5518e20e011641f51bb6b4e7ed  -",
+      "d9d1791300ba2edf4665f6c7353425c164f7ce456529621f45e86cda66c2fd6d  -",
+      "bace999b7c519b61513f906ebf50fc037695079ac7fb77ccdc181041ed85e9ff  -"
+    ]
+  },
+  "candidate": {
+    "release": "candidate",
+    "node_actions": [
+      "account.ensure",
+      "account.read",
+      "ca.trust.ensure",
+      "config.apply",
+      "conn.pairing.issue",
+      "conn.project.ensure",
+      "conn.session.issue",
+      "dotenv.ensure",
+      "file.ensure",
+      "file.line.ensure",
+      "file.read",
+      "hostname.ensure",
+      "http.probe",
+      "json.ensure",
+      "posix.acl.ensure",
+      "systemd.unit.ensure",
+      "systemd.unit.read",
+      "systemd.unit.restart",
+      "systemd.unit.signal"
+    ],
+    "before": [
+      "000",
+      28
+    ],
+    "source": "be997979c9c6b164b1b9840517463c44d27993cb",
+    "fixture": "wr-legacy-r1",
+    "workflow_id": "ad82ccde-af99-4f82-a6fb-bcc68618e57c",
+    "native_run": "3e8ab6c9-55b5-4746-b830-3eb31584305f",
+    "outer_steps": [
+      {
+        "name": "rehearse",
+        "status": "succeeded",
+        "durationMs": null
+      },
+      {
+        "name": "verified",
+        "status": "succeeded",
+        "durationMs": null
+      }
+    ],
+    "staged_sha256": {
+      "@swamp/ssh/ssh.ts": "9bf602decab11f93d3d8a216b458c2d35cb4375d7c21bc6d2c70d16ba823e2da",
+      "served/workflow-operation-firewall-direct.yaml": "03ca28ad00eb5c8ae3a2712280be87113e1b1a5aee2b8de70efb8d69b1ffd480",
+      "/usr/local/bin/swamp": "0171346a3588019a73a0e9d28e64447688ad87261e6eceb49b3febf6bd603da3",
+      "source": "08c5468f53eb63fe45fa89cefe6044c2765f2ef56b6eee5af6f90ef60bb0b6ea",
+      "php/swamp/workflows/workflow-operation-firewall-direct.yaml": "03ca28ad00eb5c8ae3a2712280be87113e1b1a5aee2b8de70efb8d69b1ffd480",
+      "php/swamp/extensions/behaviors/operations/firewall/plan.ts": "ed7108ec5a26b618267efc0855a706f25b3814a8794dddd7936eb5246d00c7f0",
+      "php/apps/gateway/public/index.php": "bcda9ec38b78c7f23eed674f019467e330193cafa9b7c64d48036a8b8b04496d",
+      "rust-gateway": "01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda"
+    },
+    "cases": [
+      {
+        "action": "allow",
+        "operation": 2,
+        "run": "4796d147-488a-4bca-a1d2-99bd3039bfba",
+        "workflow": "4093f46d-9dd2-4e67-a151-dd5bb9addb0c",
+        "steps": [
+          {
+            "name": "Read the rules",
+            "status": "succeeded"
+          },
+          {
+            "name": "Plan the changes",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-0",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-1",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-2",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-3",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-4",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-5",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-6",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-7",
+            "status": "skipped"
+          },
+          {
+            "name": "Read the result",
+            "status": "succeeded"
+          },
+          {
+            "name": "Check the rules",
+            "status": "succeeded"
+          },
+          {
+            "name": "accepted",
+            "status": "succeeded"
+          }
+        ],
+        "accepted_http": 202,
+        "terminal_http": 200,
+        "terminal": "succeeded",
+        "replay_http": 202,
+        "engine_steps": 0,
+        "bus_orders_or_receipts": 0,
+        "rules": [
+          [
+            3,
+            "allow",
+            "active"
+          ]
+        ],
+        "traffic": [
+          "200",
+          0
+        ],
+        "ssh_target": {
+          "name": "target",
+          "node_id": 2,
+          "host": "10.231.0.2",
+          "user": "orbit",
+          "port": 22,
+          "host_keys": [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICtRW4Tc0iErxLgsE8yjVMzFmYGpZtx1mspQQjTnKChN"
+          ]
+        },
+        "change_steps": [
+          "Change the rules-0",
+          "Change the rules-1"
+        ],
+        "commands": [
+          [
+            "timeout",
+            "60",
+            "/usr/sbin/ufw",
+            "allow",
+            "in",
+            "proto",
+            "tcp",
+            "from",
+            "0.0.0.0/0",
+            "to",
+            "any",
+            "port",
+            "8443",
+            "comment",
+            "orbit"
+          ],
+          [
+            "timeout",
+            "60",
+            "/usr/sbin/ufw",
+            "allow",
+            "in",
+            "proto",
+            "tcp",
+            "from",
+            "::/0",
+            "to",
+            "any",
+            "port",
+            "8443",
+            "comment",
+            "orbit"
+          ]
+        ],
+        "ufw_after": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit\n\n",
+        "pausing_consumer": {
+          "status": "queued",
+          "durable_starts": 1,
+          "start_jobs": 0,
+          "replay": 2,
+          "swamp_start": {
+            "workflow": "operation-firewall-direct",
+            "key": "operation:2",
+            "owner": "swamp"
+          }
+        },
+        "outboxes_after": [
+          0,
+          0
+        ],
+        "rust_ingress": [
+          [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/allow",
+            "10.231.0.1",
+            202
+          ],
+          [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/allow",
+            "10.231.0.1",
+            202
+          ],
+          [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/allow",
+            "10.231.0.1",
+            202
+          ]
+        ],
+        "native_history": "/home/orbit/legacy-proof/candidate/results/wr-legacy-r1/allow-history.json",
+        "native_history_sha256": "6effed2670442a5c9b40dcb6e084e95cddd36d48b1a2cfb327be3523445c1cc8",
+        "completed_steps": [
+          {
+            "job": "firewall",
+            "step": "Read the rules",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "30",
+                "/usr/sbin/ufw",
+                "status",
+                "numbered"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Plan the changes",
+            "status": "succeeded",
+            "stdout": "",
+            "ok": true,
+            "commands": [
+              [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "0.0.0.0/0",
+                "to",
+                "any",
+                "port",
+                "8443",
+                "comment",
+                "orbit"
+              ],
+              [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "::/0",
+                "to",
+                "any",
+                "port",
+                "8443",
+                "comment",
+                "orbit"
+              ]
+            ]
+          },
+          {
+            "job": "firewall",
+            "step": "Change the rules-0",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "0.0.0.0/0",
+                "to",
+                "any",
+                "port",
+                "8443",
+                "comment",
+                "orbit"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Rule added\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Change the rules-1",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "::/0",
+                "to",
+                "any",
+                "port",
+                "8443",
+                "comment",
+                "orbit"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Rule added (v6)\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Read the result",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "30",
+                "/usr/sbin/ufw",
+                "status",
+                "numbered"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit\n\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Check the rules",
+            "status": "succeeded",
+            "stdout": "{\"backend\":\"active\"}",
+            "ok": true,
+            "commands": []
+          },
+          {
+            "job": "firewall",
+            "step": "accepted",
+            "status": "succeeded"
+          }
+        ]
+      },
+      {
+        "action": "remove",
+        "operation": 3,
+        "run": "c67953a1-854a-461b-98cb-9376ce6700cd",
+        "workflow": "4093f46d-9dd2-4e67-a151-dd5bb9addb0c",
+        "steps": [
+          {
+            "name": "Read the rules",
+            "status": "succeeded"
+          },
+          {
+            "name": "Plan the changes",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-0",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-1",
+            "status": "succeeded"
+          },
+          {
+            "name": "Change the rules-2",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-3",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-4",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-5",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-6",
+            "status": "skipped"
+          },
+          {
+            "name": "Change the rules-7",
+            "status": "skipped"
+          },
+          {
+            "name": "Read the result",
+            "status": "succeeded"
+          },
+          {
+            "name": "Check the rules",
+            "status": "succeeded"
+          },
+          {
+            "name": "accepted",
+            "status": "succeeded"
+          }
+        ],
+        "accepted_http": 202,
+        "terminal_http": 200,
+        "terminal": "succeeded",
+        "replay_http": 202,
+        "engine_steps": 0,
+        "bus_orders_or_receipts": 0,
+        "rules": [],
+        "traffic": [
+          "000",
+          28
+        ],
+        "ssh_target": {
+          "name": "target",
+          "node_id": 2,
+          "host": "10.231.0.2",
+          "user": "orbit",
+          "port": 22,
+          "host_keys": [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICtRW4Tc0iErxLgsE8yjVMzFmYGpZtx1mspQQjTnKChN"
+          ]
+        },
+        "change_steps": [
+          "Change the rules-0",
+          "Change the rules-1"
+        ],
+        "commands": [
+          [
+            "timeout",
+            "60",
+            "/usr/sbin/ufw",
+            "--force",
+            "delete",
+            "allow",
+            "in",
+            "proto",
+            "tcp",
+            "from",
+            "0.0.0.0/0",
+            "to",
+            "any",
+            "port",
+            "8443"
+          ],
+          [
+            "timeout",
+            "60",
+            "/usr/sbin/ufw",
+            "--force",
+            "delete",
+            "allow",
+            "in",
+            "proto",
+            "tcp",
+            "from",
+            "::/0",
+            "to",
+            "any",
+            "port",
+            "8443"
+          ]
+        ],
+        "ufw_after": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n",
+        "pausing_consumer": {
+          "status": "queued",
+          "durable_starts": 1,
+          "start_jobs": 0,
+          "replay": 3,
+          "swamp_start": {
+            "workflow": "operation-firewall-direct",
+            "key": "operation:3",
+            "owner": "swamp"
+          }
+        },
+        "outboxes_after": [
+          0,
+          0
+        ],
+        "rust_ingress": [
+          [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/allow",
+            "10.231.0.1",
+            202
+          ],
+          [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/allow",
+            "10.231.0.1",
+            202
+          ],
+          [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/allow",
+            "10.231.0.1",
+            202
+          ],
+          [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/remove",
+            "10.231.0.1",
+            202
+          ],
+          [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/remove",
+            "10.231.0.1",
+            202
+          ],
+          [
+            "POST",
+            "/api/v1/nodes/2/firewall-rules/remove",
+            "10.231.0.1",
+            202
+          ]
+        ],
+        "native_history": "/home/orbit/legacy-proof/candidate/results/wr-legacy-r1/remove-history.json",
+        "native_history_sha256": "9370e836b19d9ecb4a1d5a2029ad77652fa4b24e5a02805c0c27163ac113eb5b",
+        "completed_steps": [
+          {
+            "job": "firewall",
+            "step": "Read the rules",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "30",
+                "/usr/sbin/ufw",
+                "status",
+                "numbered"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 8443/tcp                   ALLOW IN    Anywhere                   # orbit\n[ 3] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n[ 4] 8443/tcp (v6)              ALLOW IN    Anywhere (v6)              # orbit\n\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Plan the changes",
+            "status": "succeeded",
+            "stdout": "",
+            "ok": true,
+            "commands": [
+              [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "--force",
+                "delete",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "0.0.0.0/0",
+                "to",
+                "any",
+                "port",
+                "8443"
+              ],
+              [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "--force",
+                "delete",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "::/0",
+                "to",
+                "any",
+                "port",
+                "8443"
+              ]
+            ]
+          },
+          {
+            "job": "firewall",
+            "step": "Change the rules-0",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "--force",
+                "delete",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "0.0.0.0/0",
+                "to",
+                "any",
+                "port",
+                "8443"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Rule deleted\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Change the rules-1",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "60",
+                "/usr/sbin/ufw",
+                "--force",
+                "delete",
+                "allow",
+                "in",
+                "proto",
+                "tcp",
+                "from",
+                "::/0",
+                "to",
+                "any",
+                "port",
+                "8443"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Rule deleted (v6)\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Read the result",
+            "status": "succeeded",
+            "host": "target",
+            "transport": "ssh",
+            "args": {
+              "argv": [
+                "timeout",
+                "30",
+                "/usr/sbin/ufw",
+                "status",
+                "numbered"
+              ],
+              "sudo": true,
+              "hasStdin": false
+            },
+            "exitCode": 0,
+            "stdout": "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 22/tcp                     ALLOW IN    Anywhere                  \n[ 2] 22/tcp (v6)                ALLOW IN    Anywhere (v6)             \n\n"
+          },
+          {
+            "job": "firewall",
+            "step": "Check the rules",
+            "status": "succeeded",
+            "stdout": "{\"backend\":\"absent\"}",
+            "ok": true,
+            "commands": []
+          },
+          {
+            "job": "firewall",
+            "step": "accepted",
+            "status": "succeeded"
+          }
+        ]
+      }
+    ],
+    "fixture_deleted": true,
+    "observed_file_sha256": "b2c95c51a617168e8f7903b9c2e242c09fa8e3ae6eeb2021e9fe18d6c9ced6bc",
+    "host_iptables_ip6tables_ufw_before_and_after": [
+      "4eb7333cff6ea3095920bc2d188d7a4e14850a5518e20e011641f51bb6b4e7ed  -",
+      "d9d1791300ba2edf4665f6c7353425c164f7ce456529621f45e86cda66c2fd6d  -",
+      "bace999b7c519b61513f906ebf50fc037695079ac7fb77ccdc181041ed85e9ff  -"
+    ]
+  },
+  "failed_trials": {
+    "97c1f106-bfbf-4144-93e9-a67bf7bf9582": "Standalone stock native SSH read failed strict authorized_keys mode in the fixture.",
+    "f57de5b4-596c-48ba-b301-959a9d4890ab": "Outer workflow used a relative bundle path for the first setup.",
+    "e209f133-9a89-49d2-828f-4e8cf5275da0": "An unavailable staging binary left the stock routing fixture unprepared.",
+    "0ffa01d3-706b-45a8-b56d-74e031154aa5": "Stock received operation.native_failed. The SSH daemon could not read the public authorized_keys file under the native workflow umask."
+  }
+}
