@@ -1,0 +1,114 @@
+{
+  "initial_umask_0007": {
+    "log": "/tmp/4403-tests.log",
+    "sha256": "20ef02a69d8c799426717111ddfafa649ec75f1923456c422f686e72a2c8f229",
+    "suite_totals": [
+      "test result: FAILED. 709 passed; 24 failed; 22 ignored; 0 measured; 0 filtered out; finished in 6.00s"
+    ],
+    "failed_tests": [
+      "commands::caddy_certificate::tests::failed_first_publication_recovery_reports_the_live_pair_and_absent_removal_needs_no_parent",
+      "commands::caddy_certificate::tests::input_and_key_validation_refuse_before_live_mutation",
+      "commands::caddy_certificate::tests::publishes_complete_pairs_repeats_and_keeps_inactive_caddy_stopped",
+      "commands::caddy_certificate::tests::refuses_foreign_parents_symlinks_permissions_and_unexpected_files",
+      "commands::caddy_certificate::tests::reports_failed_recovery_and_preserves_the_prior_pair",
+      "commands::caddy_certificate::tests::unreadable_service_state_and_failed_reload_preserve_the_previous_pair",
+      "commands::php_build::tests::downloads::real_apt_archive_is_checked_against_installed_dpkg_checksums_before_rollback",
+      "commands::recipe::javascript::tests::inventory_never_runs_a_moving_node_shim_or_uninitialized_vite_cli",
+      "commands::recipe::store::tests::migrates_only_exact_historical_recipe_links_and_preserves_their_targets",
+      "commands::storage_root::tests::creates_missing_directories_and_refuses_them_when_inspecting",
+      "commands::wireguard_peer::tests::accepts_the_full_namespace_and_keeps_operator_dns_separate",
+      "commands::wireguard_peer::tests::dns_repair_refuses_a_retained_peer_publication_without_touching_its_snapshot",
+      "commands::wireguard_peer::tests::failed_config_publication_restores_the_original_state",
+      "commands::wireguard_peer::tests::global_dns_and_delayed_provider_dns_allow_publication",
+      "commands::wireguard_peer::tests::keys_are_created_once_and_recoverable_reads_never_rewrite_either_key",
+      "commands::wireguard_peer::tests::late_failures_restore_state_and_failed_recovery_keeps_a_reusable_snapshot",
+      "commands::wireguard_peer::tests::migrates_underlay_dns_and_can_restore_every_previous_setting",
+      "commands::wireguard_peer::tests::orphaned_recovery_artifacts_refuse_publication_without_overwriting_evidence",
+      "commands::wireguard_peer::tests::publication_keeps_private_keys_off_arguments_preserves_protocols_and_repeats",
+      "commands::wireguard_peer::tests::restores_absent_files_and_dns_symlinks_without_widening_or_dereferencing_them",
+      "commands::wireguard_peer::tests::retained_publication_commits_only_the_expected_live_key_and_commit_repeats",
+      "commands::wireguard_peer::tests::rollback_restores_exact_files_modes_resolver_flags_and_persistent_or_runtime_states",
+      "commands::wireguard_peer::tests::rollback_restores_live_dns_selection_without_a_saved_dns_link_file",
+      "commands::wireguard_peer::tests::routing_domains_that_match_accounts_never_expand_to_home_directories"
+    ]
+  },
+  "pre_attestation_umask_0022": {
+    "log": "/tmp/4403-tests2.log",
+    "sha256": "736b5d311089ce01983b12beeb09a44b0ee132cbddf67c98bb886f3d552adf31",
+    "suite_totals": [
+      "test result: ok. 733 passed; 0 failed; 22 ignored; 0 measured; 0 filtered out; finished in 6.75s",
+      "test result: ok. 12 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.84s",
+      "test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+      "test result: ok. 85 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s",
+      "test result: ok. 297 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.53s"
+    ],
+    "failed_tests": []
+  },
+  "signed_feature_umask_0022": {
+    "log": "/tmp/package-4403/tests-final.log",
+    "sha256": "ec53cd80c58b77e1a786d8b159d5010969f61c5b4aea0695da0935b672067e07",
+    "suite_totals": [
+      "test result: ok. 733 passed; 0 failed; 22 ignored; 0 measured; 0 filtered out; finished in 13.38s",
+      "test result: ok. 13 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.07s",
+      "test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+      "test result: ok. 85 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s",
+      "test result: ok. 297 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.73s"
+    ],
+    "failed_tests": []
+  },
+  "clean_main_umask_0007": {
+    "log": "/tmp/package-4403/base-broad-0007.log",
+    "sha256": "adc28f7107089f0b937d1400d29d4d1ffa74c3c456ba2389d04db97069376e3c",
+    "suite_totals": [
+      "test result: FAILED. 709 passed; 24 failed; 22 ignored; 0 measured; 0 filtered out; finished in 9.89s"
+    ],
+    "failed_tests": [
+      "commands::caddy_certificate::tests::failed_first_publication_recovery_reports_the_live_pair_and_absent_removal_needs_no_parent",
+      "commands::caddy_certificate::tests::input_and_key_validation_refuse_before_live_mutation",
+      "commands::caddy_certificate::tests::publishes_complete_pairs_repeats_and_keeps_inactive_caddy_stopped",
+      "commands::caddy_certificate::tests::refuses_foreign_parents_symlinks_permissions_and_unexpected_files",
+      "commands::caddy_certificate::tests::reports_failed_recovery_and_preserves_the_prior_pair",
+      "commands::caddy_certificate::tests::unreadable_service_state_and_failed_reload_preserve_the_previous_pair",
+      "commands::php_build::tests::downloads::real_apt_archive_is_checked_against_installed_dpkg_checksums_before_rollback",
+      "commands::recipe::javascript::tests::inventory_never_runs_a_moving_node_shim_or_uninitialized_vite_cli",
+      "commands::recipe::store::tests::migrates_only_exact_historical_recipe_links_and_preserves_their_targets",
+      "commands::storage_root::tests::creates_missing_directories_and_refuses_them_when_inspecting",
+      "commands::wireguard_peer::tests::accepts_the_full_namespace_and_keeps_operator_dns_separate",
+      "commands::wireguard_peer::tests::dns_repair_refuses_a_retained_peer_publication_without_touching_its_snapshot",
+      "commands::wireguard_peer::tests::failed_config_publication_restores_the_original_state",
+      "commands::wireguard_peer::tests::global_dns_and_delayed_provider_dns_allow_publication",
+      "commands::wireguard_peer::tests::keys_are_created_once_and_recoverable_reads_never_rewrite_either_key",
+      "commands::wireguard_peer::tests::late_failures_restore_state_and_failed_recovery_keeps_a_reusable_snapshot",
+      "commands::wireguard_peer::tests::migrates_underlay_dns_and_can_restore_every_previous_setting",
+      "commands::wireguard_peer::tests::orphaned_recovery_artifacts_refuse_publication_without_overwriting_evidence",
+      "commands::wireguard_peer::tests::publication_keeps_private_keys_off_arguments_preserves_protocols_and_repeats",
+      "commands::wireguard_peer::tests::restores_absent_files_and_dns_symlinks_without_widening_or_dereferencing_them",
+      "commands::wireguard_peer::tests::retained_publication_commits_only_the_expected_live_key_and_commit_repeats",
+      "commands::wireguard_peer::tests::rollback_restores_exact_files_modes_resolver_flags_and_persistent_or_runtime_states",
+      "commands::wireguard_peer::tests::rollback_restores_live_dns_selection_without_a_saved_dns_link_file",
+      "commands::wireguard_peer::tests::routing_domains_that_match_accounts_never_expand_to_home_directories"
+    ]
+  },
+  "clean_main_umask_0022": {
+    "log": "/tmp/package-4403/base-broad-0022.log",
+    "sha256": "9f340ef2260e0073179eb444f4f73643132574041613ce552024e24a9bac048e",
+    "suite_totals": [
+      "test result: ok. 733 passed; 0 failed; 22 ignored; 0 measured; 0 filtered out; finished in 13.54s"
+    ],
+    "failed_tests": []
+  },
+  "scoped": {
+    "gateway_signer": {
+      "tool": "pest",
+      "result": "passed",
+      "tests": 18,
+      "passed": 18,
+      "assertions": 92,
+      "duration_ms": 353
+    },
+    "clippy": "release, all targets, four affected contract and executor crates, feature enabled, -D warnings passed",
+    "action_registry": "46 built, 13 pre-existing exemptions, 30 pre-existing literals",
+    "default_build_sha256": "5e7a02caee6343fa8ad2e7e550365408597d9045038f0e7122cd347d936aae87",
+    "archive_fixture_failure": "commands::php_build::tests::downloads::real_apt_archive_is_checked_against_installed_dpkg_checksums_before_rollback failed in dpkg-deb fixture creation under 0007 on the package branch and clean main. Both passed under 0022."
+  }
+}

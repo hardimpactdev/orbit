@@ -1,0 +1,2330 @@
+{
+  "base": "2fdece380f431f9a2018857dd5a3c6695593e2d8",
+  "tested_source": "a5dbda97eb0e2c3b606c238f2264e4b694de6aad",
+  "binary_sha256": "7dbf5ddbce23906517018e0fff51a8c30b092553772e42cc9b665f1618e27a93",
+  "feature": "package-receipt-attestation",
+  "instance": 4225,
+  "node": "2",
+  "target": "Ubuntu 26.04.1 LTS x86_64, private dpkg root",
+  "native": {
+    "id": "32881a78-524f-4403-9973-bb8a355a25ea",
+    "workflowId": "89cdb9e1-56e3-48b4-9aa4-68ceac01effa",
+    "workflowName": "pkg4403-proof",
+    "inputs": {
+      "fixture": "pkg4403-signed-final",
+      "bundle": "/home/orbit/package-proof-4403/bundle"
+    },
+    "status": "succeeded",
+    "startedAt": "2026-12-01T15:26:53.025Z",
+    "completedAt": "2026-12-01T15:27:20.143Z",
+    "duration": 27118
+  },
+  "workflow_sha256": "f3eb6e564d328efc05a25b4e0f5e9106d4bece361147d241fca79fec2170faca",
+  "native_history_sha256": "84c8210c4d70d2c0ca32d434770b2be33e959a64e2b58718c894b23347131851",
+  "workflow_validation": {
+    "passed": 58,
+    "warnings": 0
+  },
+  "staged_sha256": {
+    "admission.php": "99f98ed0cc2942ee9cfceec890ae2392f06eb7462128acdab64710e50a6db085",
+    "apps/gateway/app/Domain/Executor/ExecutorOrderSigner.php": "11998de929c7b3a20eb62e24b7558eccceffebca6c2eb7d05ffab9a6eea5d182",
+    "apps/gateway/app/Infrastructure/Engine/EngineBus.php": "0a53abc27ac91a2dffe615451c95f6fa04fe50effbb83fb738a08a33e5978dd2",
+    "apps/gateway/app/Infrastructure/Tools/AptToolManager.php": "bbcba5a23b994e7b9b2111bb8d1a8d5d8594e755fa888670dd65826930ab5529",
+    "capture": "e4d15d69db0be02f44ee7da2361bb0c152ea50ded1129e879ae53b1772cb050a",
+    "client.php": "3ccef8bfa41c7341a3ba0bd41fd3e573e9778b5b4a580bf32f01631338c30148",
+    "describe.py": "b650ae639243283026861a493fe88802119addbf7281a273789e0c46b55d2e91",
+    "fx": "11ca0121178e062fe0765779c4ad08accf0976b05d7c8692e7e5a180cfa5dc69",
+    "holder": "29394da6f01f986196529b535edf2016b52fa3adee4b3d759faea08a4edffd97",
+    "make-repo.py": "7ea4b496b82c2e7148941516aa798f70b7a234075ae45930adcf08be06403fe5",
+    "reference.py": "b9ac75d85da41186336ae4ca4054a16053c16d85e9c776ef702e1ad2cfea45ba"
+  },
+  "reference_plan": {
+    "install": [
+      "/usr/bin/env",
+      "LC_ALL=C",
+      "DEBIAN_FRONTEND=noninteractive",
+      "/usr/bin/apt-get",
+      "-o",
+      "DPkg::Lock::Timeout=300",
+      "install",
+      "--yes",
+      "--no-install-recommends",
+      "--no-remove",
+      "--allow-downgrades",
+      "--",
+      "proof-coordinate=1.0-1"
+    ],
+    "inventory": [
+      "/usr/bin/env",
+      "LC_ALL=C",
+      "/usr/bin/dpkg-query",
+      "--show",
+      "--showformat=${Package}\t${Status}\t${Version}\n",
+      "--",
+      "proof-coordinate"
+    ],
+    "candidate": [
+      "/usr/bin/env",
+      "LC_ALL=C",
+      "/usr/bin/apt-cache",
+      "madison",
+      "--",
+      "proof-coordinate"
+    ],
+    "plan": [
+      "/usr/bin/env",
+      "LC_ALL=C",
+      "/usr/bin/apt-get",
+      "--simulate",
+      "remove",
+      "--",
+      "proof-coordinate"
+    ],
+    "remove": [
+      "timeout",
+      "120",
+      "/usr/bin/env",
+      "LC_ALL=C",
+      "DEBIAN_FRONTEND=noninteractive",
+      "/usr/bin/dpkg",
+      "--remove",
+      "--",
+      "proof-coordinate"
+    ]
+  },
+  "reference_plan_sha256": "2d29999d5962a68d867558918ed6a82805b2001792a94f740c72e68cd89609bf",
+  "fixture_tree": "ea346710e86c07a96efe583a98e5af81b8670b24",
+  "executor_public_key_base64": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+  "gateway_public_key_base64": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+  "counts": {
+    "core-read output": 5,
+    "stored-receipt applied": 10,
+    "stored-receipt failed": 15
+  },
+  "cases": [
+    {
+      "job": "setup",
+      "command_step": "up",
+      "assert_step": "ready",
+      "passed": true,
+      "command": "\"$B/fx\" \"$N\" up",
+      "exit": 0,
+      "expected": "steps.up.outputs.stdout.trim() == '[\"package.ensure\",\"package.read\"]'",
+      "observed": [
+        "[\"package.ensure\",\"package.read\"]"
+      ],
+      "result": {
+        "id": "50f61702-154a-4193-8390-5c05c5ed0e9b",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "identity",
+      "assert_step": "identity-verdict",
+      "passed": true,
+      "command": "set -eu\n\"$B/fx\" \"$N\" identity",
+      "exit": 0,
+      "expected": "steps[\"identity\"].outputs.stdout.trim().contains(\"proof-coordinate_1.0-1_all.deb\") && steps[\"identity\"].outputs.stdout.trim().contains(\"proof-coordinate_2.0-1_all.deb\") && steps[\"identity\"].outputs.stdout.trim().contains(\"receipt seed uid=0 gid=0 mode=600 bytes=32\") && steps[\"identity\"].outputs.stdout.trim().contains(\"dpkg\") && steps[\"identity\"].outputs.stdout.trim().contains(\"apt \")",
+      "observed": [
+        "receipt seed uid=0 gid=0 mode=600 bytes=32",
+        "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+        "c9f6616ae8da3b71fd216209214d8b09b19b813d58e3339063c1a782e9f82a89  /tmp/pkg4403-signed-final/repository/proof-conflict_1.0-1_all.deb",
+        "58696ee6b459567b4a00e3262159366d1f8f3970d50c6b888e3b49f99433dafc  /tmp/pkg4403-signed-final/repository/proof-consumer_1.0-1_all.deb",
+        "e2068ba4ae0f5d4b7cbadacf6b24be426ff4ce88cee215d71b3a19bdc1eceacd  /tmp/pkg4403-signed-final/repository/proof-coordinate_1.0-1_all.deb",
+        "236d44a27ae819984850ecfafb8e9f4c10cc4aeb47059721c7b66a02f994af13  /tmp/pkg4403-signed-final/repository/proof-coordinate_2.0-1_all.deb",
+        "d29bc04d502d9bdc734e51778bbb836459011e41b4790a1aad97ad2c34a29a74  /tmp/pkg4403-signed-final/repository/proof-needs-side_1.0-1_all.deb",
+        "8860b429d571545bfd77fbe142e211ed3ad81a54103c4a5f05a5c9ca8f819284  /tmp/pkg4403-signed-final/repository/proof-neighbor_1.0-1_all.deb",
+        "4b6ed4ecc351fe020c2ec042b3361a9bcd813aa8600e277ed08e4c5485be76bd  /tmp/pkg4403-signed-final/repository/proof-neighbor_2.0-1_all.deb",
+        "9cb74a61a464b44ef54d00cf2c810c1483d102c0cc048d371efa51acbecdb91c  /tmp/pkg4403-signed-final/repository/proof-replacer_1.0-1_all.deb",
+        "e475b056fc6ca31920af6c3a9ed0c9969ddb56fe17e4d7f05a157fe6741f9cf2  /tmp/pkg4403-signed-final/repository/proof-side_1.0-1_all.deb",
+        "3039285927204538d71dd1e86c5d00b4fff2af2f5b2ad6a157f1fb86820fc3f8  /tmp/pkg4403-signed-final/repository/proof-upgrader_1.0-1_all.deb",
+        "7a5896e1cf710f34b7103af5e337a574eb475f5c59aa25a7f9099e177e53baa7  /tmp/pkg4403-signed-final/repository/Packages",
+        "7dbf5ddbce23906517018e0fff51a8c30b092553772e42cc9b665f1618e27a93  /tmp/pkg4403-signed-final/dut/agent",
+        "33f3fe3fed80b2b229bd9fe4b735257ad8583cd2349452a0c74f3d768b593e66  /home/orbit/package-proof-4403/bundle/nats-server",
+        "Debian 'dpkg' package management program version 1.23.7 (amd64).",
+        "apt 3.2.1 (amd64)"
+      ],
+      "result": {
+        "id": "531fad85-1ea8-41d2-a27b-8d6978e6dc63",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "clean-roots",
+      "assert_step": "clean-roots-verdict",
+      "passed": true,
+      "command": "set -eu\n\"$B/fx\" \"$N\" state dut; \"$B/fx\" \"$N\" state ref",
+      "exit": 0,
+      "expected": "steps[\"clean-roots\"].outputs.stdout.trim() == \"proof-neighbor hold ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\"",
+      "observed": [
+        "proof-neighbor hold ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1"
+      ],
+      "result": {
+        "id": "531019ff-9477-48e8-89e9-a5cc615f2b0b",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "php-admission",
+      "assert_step": "php-admission-verdict",
+      "passed": true,
+      "command": "set -eu\nphp \"$B/admission.php\" proof-coordinate a 00 -option 'a b' a:amd64 '*.deb' ../sample UPPER a+b a. pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "exit": 0,
+      "expected": "steps[\"php-admission\"].outputs.stdout.trim() == \"[\\\"proof-coordinate\\\",true]\\n[\\\"a\\\",false]\\n[\\\"00\\\",false]\\n[\\\"-option\\\",false]\\n[\\\"a b\\\",false]\\n[\\\"a:amd64\\\",false]\\n[\\\"*.deb\\\",false]\\n[\\\"..\\\\/sample\\\",false]\\n[\\\"UPPER\\\",false]\\n[\\\"a+b\\\",true]\\n[\\\"a.\\\",true]\\n[\\\"pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\\\",true]\\n[\\\"ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\\\",false]\"",
+      "observed": [
+        "[\"proof-coordinate\",true]",
+        "[\"a\",false]",
+        "[\"00\",false]",
+        "[\"-option\",false]",
+        "[\"a b\",false]",
+        "[\"a:amd64\",false]",
+        "[\"*.deb\",false]",
+        "[\"..\\/sample\",false]",
+        "[\"UPPER\",false]",
+        "[\"a+b\",true]",
+        "[\"a.\",true]",
+        "[\"pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\",true]",
+        "[\"ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp\",false]"
+      ],
+      "result": {
+        "id": "017cf386-5258-4e90-b379-50462767f17a",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "reference-install",
+      "assert_step": "reference-install-verdict",
+      "passed": true,
+      "command": "set -eu\npython3 \"$B/reference.py\" \"$N\" candidate\npython3 \"$B/reference.py\" \"$N\" install\npython3 \"$B/reference.py\" \"$N\" inventory\n\"$B/fx\" \"$N\" state ref",
+      "exit": 0,
+      "expected": "steps[\"reference-install\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\")",
+      "observed": [
+        "{\"argv\": [\"/usr/bin/env\", \"LC_ALL=C\", \"/usr/bin/apt-cache\", \"madison\", \"--\", \"proof-coordinate\"], \"code\": 0, \"stdout\": \"proof-coordinate |      2.0-1 | file:/repository ./ Packages\\nproof-coordinate |      1.0-1 | file:/repository ./ Packages\\n\", \"stderr\": \"\"}",
+        "{\"argv\": [\"/usr/bin/env\", \"LC_ALL=C\", \"DEBIAN_FRONTEND=noninteractive\", \"/usr/bin/apt-get\", \"-o\", \"DPkg::Lock::Timeout=300\", \"install\", \"--yes\", \"--no-install-recommends\", \"--no-remove\", \"--allow-downgrades\", \"--\", \"proof-coordinate=1.0-1\"], \"code\": 0, \"stdout\": \"Reading package lists...\\nBuilding dependency tree...\\nReading state information...\\nSolving dependencies...\\nThe following NEW packages will be installed:\\n  proof-coordinate\\n0 upgraded, 1 newly installed, 0 to remove and 1 not upgraded.\\nNeed to get 0 B/612 B of archives.\\nAfter this operation, 0 B of additional disk space will be used.\\nGet:1 file:/repository ./ proof-coordinate 1.0-1 [612 B]\\nSelecting previously unselected package proof-coordinate.\\n(Reading database ... 4 files and directories currently installed.)\\nPreparing to unpack .../proof-coordinate_1.0-1_all.deb ...\\nUnpacking proof-coordinate (1.0-1) ...\\nSetting up proof-coordinate (1.0-1) ...\\n\", \"stderr\": \"E: Can not write log (Is /dev/pts mounted?) - posix_openpt (2: No such file or directory)\\nW: Unable to read /etc/apt/apt.conf.d/ - DirectoryExists (2: No such file or directory)\\nW: Unable to read /etc/apt/preferences.d/ - DirectoryExists (2: No such file or directory)\\nW: Download is performed unsandboxed as root as file '/var/cache/apt/archives/partial/proof-coordinate_1.0-1_all.deb' couldn't be accessed by user '_apt'. - pkgAcquire::Run (13: Permission denied)\\n\"}",
+        "{\"argv\": [\"/usr/bin/env\", \"LC_ALL=C\", \"/usr/bin/dpkg-query\", \"--show\", \"--showformat=${Package}\\t${Status}\\t${Version}\\n\", \"--\", \"proof-coordinate\"], \"code\": 0, \"stdout\": \"proof-coordinate\\tinstall ok installed\\t1.0-1\\n\", \"stderr\": \"\"}",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1"
+      ],
+      "result": {
+        "id": "51a786bb-5053-4538-9973-2e71b4415761",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "reference-repeat",
+      "assert_step": "reference-repeat-verdict",
+      "passed": true,
+      "command": "set -eu\npython3 \"$B/reference.py\" \"$N\" install\npython3 \"$B/reference.py\" \"$N\" inventory\n\"$B/fx\" \"$N\" state ref",
+      "exit": 0,
+      "expected": "steps[\"reference-repeat\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\")",
+      "observed": [
+        "{\"argv\": [\"/usr/bin/env\", \"LC_ALL=C\", \"DEBIAN_FRONTEND=noninteractive\", \"/usr/bin/apt-get\", \"-o\", \"DPkg::Lock::Timeout=300\", \"install\", \"--yes\", \"--no-install-recommends\", \"--no-remove\", \"--allow-downgrades\", \"--\", \"proof-coordinate=1.0-1\"], \"code\": 0, \"stdout\": \"Reading package lists...\\nBuilding dependency tree...\\nReading state information...\\nproof-coordinate is already the newest version (1.0-1).\\nSolving dependencies...\\n0 upgraded, 0 newly installed, 0 to remove and 1 not upgraded.\\n\", \"stderr\": \"W: Unable to read /etc/apt/apt.conf.d/ - DirectoryExists (2: No such file or directory)\\nW: Unable to read /etc/apt/preferences.d/ - DirectoryExists (2: No such file or directory)\\n\"}",
+        "{\"argv\": [\"/usr/bin/env\", \"LC_ALL=C\", \"/usr/bin/dpkg-query\", \"--show\", \"--showformat=${Package}\\t${Status}\\t${Version}\\n\", \"--\", \"proof-coordinate\"], \"code\": 0, \"stdout\": \"proof-coordinate\\tinstall ok installed\\t1.0-1\\n\", \"stderr\": \"\"}",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1"
+      ],
+      "result": {
+        "id": "03141be8-ef3e-49ee-a75e-6287b6e5e4ea",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "reference-remove",
+      "assert_step": "reference-remove-verdict",
+      "passed": true,
+      "command": "set -eu\npython3 \"$B/reference.py\" \"$N\" plan\npython3 \"$B/reference.py\" \"$N\" remove\n\"$B/fx\" \"$N\" state ref",
+      "exit": 0,
+      "expected": "steps[\"reference-remove\"].outputs.stdout.trim().endsWith(\"\\nproof-neighbor hold ok installed 1.0-1\")",
+      "observed": [
+        "{\"argv\": [\"/usr/bin/env\", \"LC_ALL=C\", \"/usr/bin/apt-get\", \"--simulate\", \"remove\", \"--\", \"proof-coordinate\"], \"code\": 0, \"stdout\": \"Reading package lists...\\nBuilding dependency tree...\\nReading state information...\\nSolving dependencies...\\nThe following packages will be REMOVED:\\n  proof-coordinate\\n0 upgraded, 0 newly installed, 1 to remove and 1 not upgraded.\\nRemv proof-coordinate [1.0-1]\\n\", \"stderr\": \"W: Unable to read /etc/apt/apt.conf.d/ - DirectoryExists (2: No such file or directory)\\nW: Unable to read /etc/apt/preferences.d/ - DirectoryExists (2: No such file or directory)\\n\"}",
+        "{\"argv\": [\"timeout\", \"120\", \"/usr/bin/env\", \"LC_ALL=C\", \"DEBIAN_FRONTEND=noninteractive\", \"/usr/bin/dpkg\", \"--remove\", \"--\", \"proof-coordinate\"], \"code\": 0, \"stdout\": \"(Reading database ... 5 files and directories currently installed.)\\nRemoving proof-coordinate (1.0-1) ...\\n\", \"stderr\": \"\"}",
+        "proof-neighbor hold ok installed 1.0-1"
+      ],
+      "result": {
+        "id": "130e0d1e-5b1c-42d8-b306-315d37228294",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "absent-read",
+      "assert_step": "absent-read-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" read 0 '{\"name\":\"proof-coordinate\"}'",
+      "exit": 0,
+      "expected": "steps[\"absent-read\"].outputs.stdout.trim().startsWith(\"core-read output proof-coordinate None held=False repeat=False\\n\") && steps[\"absent-read\"].outputs.stdout.trim().endsWith(\"\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "core-read output proof-coordinate None held=False repeat=False",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "efeca005-a401-4797-9d40-37a098ea8f7e",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.read",
+          "node": "2",
+          "target": "2",
+          "operation": "read:2",
+          "nonce": "c0b76179b70bbfe4e595ce53b9bf2b21",
+          "expires_ms": 1796138820122,
+          "input": {
+            "name": "proof-coordinate"
+          }
+        },
+        "wire_sha256": "c8d82ba07de04caa22f99bcdb61699a45902bc41fee90208bf94591b91b646e5",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLnJlYWQiLCJub2RlIjoiMiIsInRhcmdldCI6IjIiLCJvcGVyYXRpb24iOiJyZWFkOjIiLCJub25jZSI6ImMwYjc2MTc5YjcwYmJmZTRlNTk1Y2U1M2I5YmYyYjIxIiwiZXhwaXJlc19tcyI6MTc5NjEzODgyMDEyMiwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUifX0=.L49ZE/14wmIKJRdnCmyOJzNFNRkcq9RujH9SgwhCvm+5M1OuamFz0BW4RG2G7pFCdu97VcnWFqX7jNv0cr9+Dg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": null,
+        "order_signature_verified": true,
+        "transport": "core-read",
+        "receipt": {
+          "operation": "read:2",
+          "action": "package.read",
+          "target": "2",
+          "status": "output",
+          "stdout": "{\"name\":\"proof-coordinate\",\"version\":null,\"held\":false}",
+          "repeat": false,
+          "node_clock_ms": 1796138816123
+        },
+        "result": {
+          "name": "proof-coordinate",
+          "version": null,
+          "held": false
+        }
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "install",
+      "assert_step": "install-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 1 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"install\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 1 repeat=False\\n\") && steps[\"install\"].outputs.stdout.contains('\"verified\":true,\"tamper_rejected\":{\"body\":true,\"order\":true,\"subject\":true,\"message_id\":true,\"signature\":true,\"gateway_key\":true}') && steps[\"install\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 1 repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "1c19c211-02fc-4f8a-ad1d-d964c5d068cb",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "1:package",
+          "nonce": "fe71ba62aae5f35150e803c8e72273d8",
+          "expires_ms": 1796138824425,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "37d68904d100fcb9eadd3aeb3d800553d620c838e74ea3a838a3ec3f06ab7589",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjE6cGFja2FnZSIsIm5vbmNlIjoiZmU3MWJhNjJhYWU1ZjM1MTUwZTgwM2M4ZTcyMjczZDgiLCJleHBpcmVzX21zIjoxNzk2MTM4ODI0NDI1LCJpbnB1dCI6eyJuYW1lIjoicHJvb2YtY29vcmRpbmF0ZSIsInN0YXRlIjoicHJlc2VudCIsInZlcnNpb24iOiIxLjAtMSJ9fQ==.qzCqRM4krZVcXeq7BOc/bUutSNOlqY8ObZ9amVAWUXO5K3oKf0a7VzkII7WP2+T+ul9H2UKuHv7keEAb3u0GBQ==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 1,
+          "subject": "orbit.receipts.2",
+          "msg_id": "fe71ba62aae5f35150e803c8e72273d8",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTpwYWNrYWdlIiwiYWN0aW9uIjoicGFja2FnZS5lbnN1cmUiLCJ0YXJnZXQiOiIyIiwic3RhdHVzIjoiYXBwbGllZCIsImNoYW5nZXMiOjEsInJlcGVhdCI6ZmFsc2UsIm5vZGVfY2xvY2tfbXMiOjE3OTYxMzg4MTY0Mjl9fQ==",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiBLUDNUTFY3YlhLN1RDNVFwSFNhTW0xWWhoOWFHNTl3NXc1ekFja1NOaCs3QVRQaEZPMENiemU4N2ovTC9HcitqL0J0dUFvRmU1VEZVbGhmNmhDcjZEUT09DQpOYXRzLU1zZy1JZDogZmU3MWJhNjJhYWU1ZjM1MTUwZTgwM2M4ZTcyMjczZDgNCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "KP3TLV7bXK7TC5QpHSaMm1Yhh9aG59w5w5zAckSNh+7ATPhFO0Cbze87j/L/Gr+j/BtuAoFe5TFUlhf6hCr6DQ==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "1:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 1,
+          "repeat": false,
+          "node_clock_ms": 1796138816429
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "journal-replay",
+      "assert_step": "journal-replay-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 1 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"journal-replay\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 1 repeat=True\\n\") && steps[\"journal-replay\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 1 repeat=True",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "b3f2dfe9-9d98-47bf-9566-2ca575d74c04",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "1:package",
+          "nonce": "7b5168d876312acf84f1c964109ad5fe",
+          "expires_ms": 1796138824996,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "eb99ba9096161ca4f6c720053c81ee74ce08630cac0329967971f0a7cbb653d2",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjE6cGFja2FnZSIsIm5vbmNlIjoiN2I1MTY4ZDg3NjMxMmFjZjg0ZjFjOTY0MTA5YWQ1ZmUiLCJleHBpcmVzX21zIjoxNzk2MTM4ODI0OTk2LCJpbnB1dCI6eyJuYW1lIjoicHJvb2YtY29vcmRpbmF0ZSIsInN0YXRlIjoicHJlc2VudCIsInZlcnNpb24iOiIxLjAtMSJ9fQ==.LFD1S1cjMHM1ItrfsDRPk/sivwoCW/lP4cipgbM36PwgySL/hVi2yTT0BWeQyV6oEGshEw0oCE1Gws0JfPP2BA==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 2,
+          "subject": "orbit.receipts.2",
+          "msg_id": "7b5168d876312acf84f1c964109ad5fe",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTpwYWNrYWdlIiwiYWN0aW9uIjoicGFja2FnZS5lbnN1cmUiLCJ0YXJnZXQiOiIyIiwic3RhdHVzIjoiYXBwbGllZCIsImNoYW5nZXMiOjEsInJlcGVhdCI6dHJ1ZSwibm9kZV9jbG9ja19tcyI6MTc5NjEzODgxNzAwMH19",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiA3YjUxNjhkODc2MzEyYWNmODRmMWM5NjQxMDlhZDVmZQ0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IFhkUlp3dEFEZTNQTmFpV3NVeUJuOTR0VnNIS1dsSzR6YUdiZUpiTmhxNFh5YzBabFc5WlhUbThRdmR0N1VOZStsMWVISlNkQ1BxeVJWV0c0VGk2akJ3PT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "XdRZwtADe3PNaiWsUyBn94tVsHKWlK4zaGbeJbNhq4Xyc0ZlW9ZXTm8Qvdt7UNe+l1eHJSdCPqyRVWG4Ti6jBw==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "1:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 1,
+          "repeat": true,
+          "node_clock_ms": 1796138817000
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "fresh-noop",
+      "assert_step": "fresh-noop-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 2 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"fresh-noop\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 0 repeat=False\\n\") && steps[\"fresh-noop\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 0 repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "f1ddbe06-eaf9-4f11-b678-78a6239205dc",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "2:package",
+          "nonce": "6feded2edc185a886e6fbf804f2bd206",
+          "expires_ms": 1796138825366,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "af8566e1159df20ea7f2737389fa318e9e860d5c03f4d59fa6fe6870b30f57d2",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjI6cGFja2FnZSIsIm5vbmNlIjoiNmZlZGVkMmVkYzE4NWE4ODZlNmZiZjgwNGYyYmQyMDYiLCJleHBpcmVzX21zIjoxNzk2MTM4ODI1MzY2LCJpbnB1dCI6eyJuYW1lIjoicHJvb2YtY29vcmRpbmF0ZSIsInN0YXRlIjoicHJlc2VudCIsInZlcnNpb24iOiIxLjAtMSJ9fQ==.k8Cmx1Ifcr+eM2MbQhYQ/+mK7f92PuVB7v7ohn/CwGXCepN3HOKtwjtB7+IT8Sga0lL+8bSJPFyPKEGnj4VkCA==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 3,
+          "subject": "orbit.receipts.2",
+          "msg_id": "6feded2edc185a886e6fbf804f2bd206",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMjpwYWNrYWdlIiwiYWN0aW9uIjoicGFja2FnZS5lbnN1cmUiLCJ0YXJnZXQiOiIyIiwic3RhdHVzIjoiYXBwbGllZCIsImNoYW5nZXMiOjAsInJlcGVhdCI6ZmFsc2UsIm5vZGVfY2xvY2tfbXMiOjE3OTYxMzg4MTczNjl9fQ==",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiAwaE1HOVZnQk41TEdWczRxL2FzbHVPelBsazFOb3BDZ25iZjdPRFRyZFJjUnRLRVk1NnJRWmtpeGlDclFOWExzYzJUN1BYV1dQcWZ3TDZZUEJaTGFBZz09DQpOYXRzLU1zZy1JZDogNmZlZGVkMmVkYzE4NWE4ODZlNmZiZjgwNGYyYmQyMDYNCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "0hMG9VgBN5LGVs4q/asluOzPlk1NopCgnbf7ODTrdRcRtKEY56rQZkixiCrQNXLsc2T7PXWWPqfwL6YPBZLaAg==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "2:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 0,
+          "repeat": false,
+          "node_clock_ms": 1796138817369
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "version",
+      "assert_step": "version-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" read 0 '{\"name\":\"proof-coordinate\"}'",
+      "exit": 0,
+      "expected": "steps[\"version\"].outputs.stdout.trim().startsWith(\"core-read output proof-coordinate 1.0-1 held=False repeat=False\\n\") && steps[\"version\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "core-read output proof-coordinate 1.0-1 held=False repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "4738cf65-23c9-4010-90ca-beaf5e629d18",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.read",
+          "node": "2",
+          "target": "2",
+          "operation": "read:2",
+          "nonce": "d22aa94a83953b490cc3e59477774a54",
+          "expires_ms": 1796138822022,
+          "input": {
+            "name": "proof-coordinate"
+          }
+        },
+        "wire_sha256": "ca29ccfd08f5e21d57d2af1d9087d62f3b143ec2a06aee5ff083c0096822fc2c",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLnJlYWQiLCJub2RlIjoiMiIsInRhcmdldCI6IjIiLCJvcGVyYXRpb24iOiJyZWFkOjIiLCJub25jZSI6ImQyMmFhOTRhODM5NTNiNDkwY2MzZTU5NDc3Nzc0YTU0IiwiZXhwaXJlc19tcyI6MTc5NjEzODgyMjAyMiwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUifX0=.pPFo7PnlNceO9t5JXSuN6zenI60wqPbopRPpIuHOoUFBbHoumBu9b2SdgUHlLjA3gUKP77ZmQTsPB1kG33pSDQ==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": null,
+        "order_signature_verified": true,
+        "transport": "core-read",
+        "receipt": {
+          "operation": "read:2",
+          "action": "package.read",
+          "target": "2",
+          "status": "output",
+          "stdout": "{\"name\":\"proof-coordinate\",\"version\":\"1.0-1\",\"held\":false}",
+          "repeat": false,
+          "node_clock_ms": 1796138818024
+        },
+        "result": {
+          "name": "proof-coordinate",
+          "version": "1.0-1",
+          "held": false
+        }
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "missing-pin",
+      "assert_step": "missing-pin-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 3 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\"72.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"missing-pin\"].outputs.stdout.trim().startsWith(\"stored-receipt failed package.version_unavailable repeat=False\\n\") && steps[\"missing-pin\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed package.version_unavailable repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "562d905c-38bb-4e30-9238-2a9ba962b034",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "3:package",
+          "nonce": "19d0197fd5496caa7ba8b4807dcb880c",
+          "expires_ms": 1796138826541,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": "72.0-1"
+          }
+        },
+        "wire_sha256": "9df28c6c8c1a298ebb6ca15ebadce1bdabef0632d38ab23f8d65504289ee4ed2",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjM6cGFja2FnZSIsIm5vbmNlIjoiMTlkMDE5N2ZkNTQ5NmNhYTdiYThiNDgwN2RjYjg4MGMiLCJleHBpcmVzX21zIjoxNzk2MTM4ODI2NTQxLCJpbnB1dCI6eyJuYW1lIjoicHJvb2YtY29vcmRpbmF0ZSIsInN0YXRlIjoicHJlc2VudCIsInZlcnNpb24iOiI3Mi4wLTEifX0=.WvCa2hW3zRtZd4m+twoxb41728Nc5wDlpPgSRq1SHk9MWU8aE86mlUI951sB/XDw8vwiSfO5AWtVoAM5rHHOCQ==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 4,
+          "subject": "orbit.receipts.2",
+          "msg_id": "19d0197fd5496caa7ba8b4807dcb880c",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMzpwYWNrYWdlIiwiYWN0aW9uIjoicGFja2FnZS5lbnN1cmUiLCJ0YXJnZXQiOiIyIiwic3RhdHVzIjoiZmFpbGVkIiwiY29kZSI6InBhY2thZ2UudmVyc2lvbl91bmF2YWlsYWJsZSIsInJlcGVhdCI6ZmFsc2UsIm5vZGVfY2xvY2tfbXMiOjE3OTYxMzg4MTg1NDV9fQ==",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiAxOWQwMTk3ZmQ1NDk2Y2FhN2JhOGI0ODA3ZGNiODgwYw0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IDE4a2dqQk12WTBuTks0bStwT0Y1VnFnT1pqRzJwWGcwOWRDb1lsRllLZEx1UzIyd1czMnlvQW8vc3krRWJIRkVpdzFJRVMyaWZKNFM4YzcvUVZxakFnPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "18kgjBMvY0nNK4m+pOF5VqgOZjG2pXg09dCoYlFYKdLuS22wW32yoAo/sy+EbHFEiw1IES2ifJ4S8c7/QVqjAg==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "3:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "package.version_unavailable",
+          "repeat": false,
+          "node_clock_ms": 1796138818545
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "hold-target",
+      "assert_step": "hold-target-verdict",
+      "passed": true,
+      "command": "set -eu\n\"$B/fx\" \"$N\" target dut apt-mark hold proof-coordinate >/dev/null; \"$B/fx\" \"$N\" state dut",
+      "exit": 0,
+      "expected": "steps[\"hold-target\"].outputs.stdout.trim() == \"proof-coordinate hold ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\"",
+      "observed": [
+        "proof-coordinate hold ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1"
+      ],
+      "result": {
+        "id": "fdbc07fc-a2a3-48d3-8bf0-5de7d270c1ea",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "read-hold",
+      "assert_step": "read-hold-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" read 0 '{\"name\":\"proof-coordinate\"}'",
+      "exit": 0,
+      "expected": "steps[\"read-hold\"].outputs.stdout.trim().startsWith(\"core-read output proof-coordinate 1.0-1 held=True repeat=False\\n\") && steps[\"read-hold\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate hold ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "core-read output proof-coordinate 1.0-1 held=True repeat=False",
+        "proof-coordinate hold ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "bcdbe6b9-f14a-4007-b487-814b4c641c44",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.read",
+          "node": "2",
+          "target": "2",
+          "operation": "read:2",
+          "nonce": "e0479c28ace873d82c01de0d11a7a69c",
+          "expires_ms": 1796138823544,
+          "input": {
+            "name": "proof-coordinate"
+          }
+        },
+        "wire_sha256": "3f58d44bde629db83f8453db256b745811b612a9ba07770357bec424c31515c3",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLnJlYWQiLCJub2RlIjoiMiIsInRhcmdldCI6IjIiLCJvcGVyYXRpb24iOiJyZWFkOjIiLCJub25jZSI6ImUwNDc5YzI4YWNlODczZDgyYzAxZGUwZDExYTdhNjljIiwiZXhwaXJlc19tcyI6MTc5NjEzODgyMzU0NCwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUifX0=.zIkry0aZ7Kecegun1bcCErhEHM1zw1xqMBkLraEi1MKru8z2R6UZtTYgJ6e21EcOEoHYJH3jbuSwCmJZzkEICQ==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": null,
+        "order_signature_verified": true,
+        "transport": "core-read",
+        "receipt": {
+          "operation": "read:2",
+          "action": "package.read",
+          "target": "2",
+          "status": "output",
+          "stdout": "{\"name\":\"proof-coordinate\",\"version\":\"1.0-1\",\"held\":true}",
+          "repeat": false,
+          "node_clock_ms": 1796138819546
+        },
+        "result": {
+          "name": "proof-coordinate",
+          "version": "1.0-1",
+          "held": true
+        }
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "held-match",
+      "assert_step": "held-match-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 4 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"held-match\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 0 repeat=False\\n\") && steps[\"held-match\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate hold ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 0 repeat=False",
+        "proof-coordinate hold ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "423d807e-fb9e-4f1b-8fe9-90b4df3254ec",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "4:package",
+          "nonce": "c6f2d6fbf9b6dbc16dd5bbf011c50df0",
+          "expires_ms": 1796138827982,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "9eb18910170b57ed3a954733ba5ba47bba3ad2eb7382f3febf59bdab417545cf",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjQ6cGFja2FnZSIsIm5vbmNlIjoiYzZmMmQ2ZmJmOWI2ZGJjMTZkZDViYmYwMTFjNTBkZjAiLCJleHBpcmVzX21zIjoxNzk2MTM4ODI3OTgyLCJpbnB1dCI6eyJuYW1lIjoicHJvb2YtY29vcmRpbmF0ZSIsInN0YXRlIjoicHJlc2VudCIsInZlcnNpb24iOiIxLjAtMSJ9fQ==.YbXfkfeSqPxja4EwQ7pslzYRwlRCsCF/4l8renku/7PmX9pBiOcWokBBUC4vB8H2zD1ScSY4k2HB02I2aZWTBg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 5,
+          "subject": "orbit.receipts.2",
+          "msg_id": "c6f2d6fbf9b6dbc16dd5bbf011c50df0",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiNDpwYWNrYWdlIiwiYWN0aW9uIjoicGFja2FnZS5lbnN1cmUiLCJ0YXJnZXQiOiIyIiwic3RhdHVzIjoiYXBwbGllZCIsImNoYW5nZXMiOjAsInJlcGVhdCI6ZmFsc2UsIm5vZGVfY2xvY2tfbXMiOjE3OTYxMzg4MTk5ODd9fQ==",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiBjNmYyZDZmYmY5YjZkYmMxNmRkNWJiZjAxMWM1MGRmMA0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IGw4eW5FNFlzaDFzU3k0QUI4bjlzTnA0TERiRVkzcktYWUM4SDdTRFVtU2FOblBrbE5hN3ZFclVrUWZ4bFltaFcrSzdEMVl1VnFJTENaSzJ3Z21VR0NBPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "l8ynE4Ysh1sSy4AB8n9sNp4LDbEY3rKXYC8H7SDUmSaNnPklNa7vErUkQfxlYmhW+K7D1YuVqILCZK2wgmUGCA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "4:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 0,
+          "repeat": false,
+          "node_clock_ms": 1796138819987
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "held-change",
+      "assert_step": "held-change-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 5 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\"2.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"held-change\"].outputs.stdout.trim().startsWith(\"stored-receipt failed package.held repeat=False\\n\") && steps[\"held-change\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate hold ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed package.held repeat=False",
+        "proof-coordinate hold ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "22cf9890-1a7d-45cf-85f3-b89ff5301070",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "5:package",
+          "nonce": "dd81201e287e7fa3bba892c7d870a32d",
+          "expires_ms": 1796138829858,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": "2.0-1"
+          }
+        },
+        "wire_sha256": "e2727c230da2c28485fb2fce2a6c4e2d5e2eab5e9f61760e1d0cc167845cead1",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjU6cGFja2FnZSIsIm5vbmNlIjoiZGQ4MTIwMWUyODdlN2ZhM2JiYTg5MmM3ZDg3MGEzMmQiLCJleHBpcmVzX21zIjoxNzk2MTM4ODI5ODU4LCJpbnB1dCI6eyJuYW1lIjoicHJvb2YtY29vcmRpbmF0ZSIsInN0YXRlIjoicHJlc2VudCIsInZlcnNpb24iOiIyLjAtMSJ9fQ==.amUWot9H0kO99tgsWkEiKQjzcHCzdELhwUKyYErGRnWtuIw1jApCFF9bGsFKKZeEFknH9pVKYJsBr1Whw+x/Dg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 6,
+          "subject": "orbit.receipts.2",
+          "msg_id": "dd81201e287e7fa3bba892c7d870a32d",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiNTpwYWNrYWdlIiwiYWN0aW9uIjoicGFja2FnZS5lbnN1cmUiLCJ0YXJnZXQiOiIyIiwic3RhdHVzIjoiZmFpbGVkIiwiY29kZSI6InBhY2thZ2UuaGVsZCIsInJlcGVhdCI6ZmFsc2UsIm5vZGVfY2xvY2tfbXMiOjE3OTYxMzg4MjE4NjN9fQ==",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiBkZDgxMjAxZTI4N2U3ZmEzYmJhODkyYzdkODcwYTMyZA0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IE5BRjJ5Yk45bm5HVU9SOHVIY2lJUGtQVEc2UGtNOWtxdVp2VDk1Ym1iT1haMklGY0tXZTU1dXpaRTRLd25RWUxSR2VuTjR2eUQ4eVl6T3lNcHhyWEJRPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "NAF2ybN9nnGUOR8uHciIPkPTG6PkM9kquZvT95bmbOXZ2IFcKWe55uzZE4KwnQYLRGenN4vyD8yYzOyMpxrXBQ==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "5:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "package.held",
+          "repeat": false,
+          "node_clock_ms": 1796138821863
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "held-remove",
+      "assert_step": "held-remove-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 6 '{\"name\":\"proof-coordinate\",\"state\":\"absent\"}'",
+      "exit": 0,
+      "expected": "steps[\"held-remove\"].outputs.stdout.trim().startsWith(\"stored-receipt failed package.held repeat=False\\n\") && steps[\"held-remove\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate hold ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed package.held repeat=False",
+        "proof-coordinate hold ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "e4ad89dd-e4e6-4700-8673-8c54070cc086",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "6:package",
+          "nonce": "666fa3d4f983fd51d793b3ecfebd350c",
+          "expires_ms": 1796138830792,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "absent"
+          }
+        },
+        "wire_sha256": "aa56f79af57f0ee86e8ae10e0398719caf614c4babda73031cacf5445dbf1691",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjY6cGFja2FnZSIsIm5vbmNlIjoiNjY2ZmEzZDRmOTgzZmQ1MWQ3OTNiM2VjZmViZDM1MGMiLCJleHBpcmVzX21zIjoxNzk2MTM4ODMwNzkyLCJpbnB1dCI6eyJuYW1lIjoicHJvb2YtY29vcmRpbmF0ZSIsInN0YXRlIjoiYWJzZW50In19.jT2h1cgPGNCDq5XQeti+j6jU434C8YmlrXkfyu3z8cHrujUNZ5Fq6C5jThbKZHEhjDZjUp85vusSs4+lhun5BA==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 7,
+          "subject": "orbit.receipts.2",
+          "msg_id": "666fa3d4f983fd51d793b3ecfebd350c",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiNjpwYWNrYWdlIiwiYWN0aW9uIjoicGFja2FnZS5lbnN1cmUiLCJ0YXJnZXQiOiIyIiwic3RhdHVzIjoiZmFpbGVkIiwiY29kZSI6InBhY2thZ2UuaGVsZCIsInJlcGVhdCI6ZmFsc2UsIm5vZGVfY2xvY2tfbXMiOjE3OTYxMzg4MjI3OTh9fQ==",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiBIaHhtRUhkcFJxOS8yeVEvWEYrWFNKVXVaSUUyYjE2ci9ubnFCU2NKWXc0dXN6Sjd1cnMrRVU1T3Q5cUtCbUoxemU3WDlXZXhHU0s4TUJXSlRONGNEQT09DQpOYXRzLU1zZy1JZDogNjY2ZmEzZDRmOTgzZmQ1MWQ3OTNiM2VjZmViZDM1MGMNCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "HhxmEHdpRq9/2yQ/XF+XSJUuZIE2b16r/nnqBScJYw4uszJ7urs+EU5Ot9qKBmJ1ze7X9WexGSK8MBWJTN4cDA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "6:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "package.held",
+          "repeat": false,
+          "node_clock_ms": 1796138822798
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "unhold-target",
+      "assert_step": "unhold-target-verdict",
+      "passed": true,
+      "command": "set -eu\n\"$B/fx\" \"$N\" target dut apt-mark unhold proof-coordinate >/dev/null; \"$B/fx\" \"$N\" state dut",
+      "exit": 0,
+      "expected": "steps[\"unhold-target\"].outputs.stdout.trim() == \"proof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\"",
+      "observed": [
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1"
+      ],
+      "result": {
+        "id": "a8664c7a-ed4a-48dc-8f95-08778e1e9450",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "proof-upgrader",
+      "assert_step": "proof-upgrader-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 10 '{\"name\":\"proof-upgrader\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"proof-upgrader\"].outputs.stdout.trim().startsWith(\"stored-receipt failed package.unsafe_plan repeat=False\\n\") && steps[\"proof-upgrader\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed package.unsafe_plan repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "c2df368a-9803-474a-830b-0714e06b6b56",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "10:package",
+          "nonce": "112d5da70f86aef8cb01fabb32bc567a",
+          "expires_ms": 1796138831996,
+          "input": {
+            "name": "proof-upgrader",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "cc65d6f6d2eca521390a68451922dad465d34f397a3e59a80064bd3c0967744f",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjEwOnBhY2thZ2UiLCJub25jZSI6IjExMmQ1ZGE3MGY4NmFlZjhjYjAxZmFiYjMyYmM1NjdhIiwiZXhwaXJlc19tcyI6MTc5NjEzODgzMTk5NiwiaW5wdXQiOnsibmFtZSI6InByb29mLXVwZ3JhZGVyIiwic3RhdGUiOiJwcmVzZW50IiwidmVyc2lvbiI6IjEuMC0xIn19.HWwryV1/NXKWUQ9RjgmoN4oXJPrWM8NcoFQwR4T1MrFuDt4Vqycqht1m/WYE2lIbHYtKXJNYv4mOi9MqOZOMAg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 8,
+          "subject": "orbit.receipts.2",
+          "msg_id": "112d5da70f86aef8cb01fabb32bc567a",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTA6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJwYWNrYWdlLnVuc2FmZV9wbGFuIiwicmVwZWF0IjpmYWxzZSwibm9kZV9jbG9ja19tcyI6MTc5NjEzODgyMzk5OH19",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiAxMTJkNWRhNzBmODZhZWY4Y2IwMWZhYmIzMmJjNTY3YQ0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IEtJdC9KNlB6Z2VQRG5ZZ3ppMVJkcDI4MS9zbWViU2Q0RHFpMTJyU1d1MnR5LzNsc0p1Q0ZOUHFyd2t2dkI2bDZ2dTFOUnByL2ZzWTRFb2tyVldMZERBPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "KIt/J6PzgePDnYgzi1Rdp281/smebSd4Dqi12rSWu2ty/3lsJuCFNPqrwkvvB6l6vu1NRpr/fsY4EokrVWLdDA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "10:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "package.unsafe_plan",
+          "repeat": false,
+          "node_clock_ms": 1796138823998
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "proof-conflict",
+      "assert_step": "proof-conflict-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 11 '{\"name\":\"proof-conflict\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"proof-conflict\"].outputs.stdout.trim().startsWith(\"stored-receipt failed package.unsafe_plan repeat=False\\n\") && steps[\"proof-conflict\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed package.unsafe_plan repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "c5df2e1d-0446-4d0a-800f-888d914876c0",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "11:package",
+          "nonce": "cbcd4750b30d1f0e6f6febdfaa2c2735",
+          "expires_ms": 1796138832592,
+          "input": {
+            "name": "proof-conflict",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "99f35a6063b6c7a80d32b4616b65474a9d35882e19bff06823090f034c5ee08d",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjExOnBhY2thZ2UiLCJub25jZSI6ImNiY2Q0NzUwYjMwZDFmMGU2ZjZmZWJkZmFhMmMyNzM1IiwiZXhwaXJlc19tcyI6MTc5NjEzODgzMjU5MiwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvbmZsaWN0Iiwic3RhdGUiOiJwcmVzZW50IiwidmVyc2lvbiI6IjEuMC0xIn19.yeaZnN/R2pE9jTzFt9rxDoyCbiJNPxUXMCFevOdxBDS+jHGXExiJNjsqn4sP4cvbrxswDeWgxo6SWpClO2bhDg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 9,
+          "subject": "orbit.receipts.2",
+          "msg_id": "cbcd4750b30d1f0e6f6febdfaa2c2735",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTE6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJwYWNrYWdlLnVuc2FmZV9wbGFuIiwicmVwZWF0IjpmYWxzZSwibm9kZV9jbG9ja19tcyI6MTc5NjEzODgyNDU5NH19",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiBxR0xMQzBxMDh6MXh3Z1B3UnEreUJyZTZvZDRHY1cxMHVGd3NrcDZ5SjVaT3hnb25rZDdweWtLaUF6UW1BNW1YTHQ3aGd6MzhzVGtKZXdib1BUZWFCQT09DQpOYXRzLU1zZy1JZDogY2JjZDQ3NTBiMzBkMWYwZTZmNmZlYmRmYWEyYzI3MzUNCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "qGLLC0q08z1xwgPwRq+yBre6od4GcW10uFwskp6yJ5ZOxgonkd7pykKiAzQmA5mXLt7hgz38sTkJewboPTeaBA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "11:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "package.unsafe_plan",
+          "repeat": false,
+          "node_clock_ms": 1796138824594
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "proof-replacer",
+      "assert_step": "proof-replacer-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 12 '{\"name\":\"proof-replacer\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"proof-replacer\"].outputs.stdout.trim().startsWith(\"stored-receipt failed package.unsafe_plan repeat=False\\n\") && steps[\"proof-replacer\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed package.unsafe_plan repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "eb02774b-d535-4e4b-ae8f-5556153b6d26",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "12:package",
+          "nonce": "d6292549dc0228d6c7f26d24d4e82339",
+          "expires_ms": 1796138833366,
+          "input": {
+            "name": "proof-replacer",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "577ee350fded991df4f43a8839b7245d1efff8664253abd7c2db265ee5d2246d",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjEyOnBhY2thZ2UiLCJub25jZSI6ImQ2MjkyNTQ5ZGMwMjI4ZDZjN2YyNmQyNGQ0ZTgyMzM5IiwiZXhwaXJlc19tcyI6MTc5NjEzODgzMzM2NiwiaW5wdXQiOnsibmFtZSI6InByb29mLXJlcGxhY2VyIiwic3RhdGUiOiJwcmVzZW50IiwidmVyc2lvbiI6IjEuMC0xIn19.ACXDzmCdUF7+ltAp4Y96nt26v/JMfQk13ezOhAuTD8vBgKJjJGWOu/dt1QHPBcn6CwIEaEPJ90K1AVFu7G2RAA==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 10,
+          "subject": "orbit.receipts.2",
+          "msg_id": "d6292549dc0228d6c7f26d24d4e82339",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTI6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJwYWNrYWdlLnVuc2FmZV9wbGFuIiwicmVwZWF0IjpmYWxzZSwibm9kZV9jbG9ja19tcyI6MTc5NjEzODgyNTM3Mn19",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiBkNjI5MjU0OWRjMDIyOGQ2YzdmMjZkMjRkNGU4MjMzOQ0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IGtmUFkvRkhSZ2IxQzVOTnRvbU4zbkhzZlp5R0xKMUVYTktSeWRCVDlXNUJNUk9Ja21hcUpGWFJ6RTVLbVBCOHNkVksxM2FyY1p1THVKUnRyUGM1OUJBPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "kfPY/FHRgb1C5NNtomN3nHsfZyGLJ1EXNKRydBT9W5BMROIkmaqJFXRzE5KmPB8sdVK13arcZuLuJRtrPc59BA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "12:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "package.unsafe_plan",
+          "repeat": false,
+          "node_clock_ms": 1796138825372
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "no-implicit-install",
+      "assert_step": "no-implicit-install-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 13 '{\"name\":\"proof-needs-side\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"no-implicit-install\"].outputs.stdout.trim().startsWith(\"stored-receipt failed package.unsafe_plan repeat=False\\n\") && steps[\"no-implicit-install\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed package.unsafe_plan repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "df886876-6664-4aee-9937-82452aa14e8e",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "13:package",
+          "nonce": "20d48515e40789bbb4d5847583f114eb",
+          "expires_ms": 1796138834034,
+          "input": {
+            "name": "proof-needs-side",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "850aa59d4c4126d6b48493f9efe8204ff7b98e1db58188ddec578a7c6cdf2b21",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjEzOnBhY2thZ2UiLCJub25jZSI6IjIwZDQ4NTE1ZTQwNzg5YmJiNGQ1ODQ3NTgzZjExNGViIiwiZXhwaXJlc19tcyI6MTc5NjEzODgzNDAzNCwiaW5wdXQiOnsibmFtZSI6InByb29mLW5lZWRzLXNpZGUiLCJzdGF0ZSI6InByZXNlbnQiLCJ2ZXJzaW9uIjoiMS4wLTEifX0=.+T6omua8SEySgixRtoTFfuZHkDUuiW0xYkWWEVcEu1lOamXkN6qaN5uGm+1M9X65zNNshbdAJMt5JpTaHhe8Cg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 11,
+          "subject": "orbit.receipts.2",
+          "msg_id": "20d48515e40789bbb4d5847583f114eb",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTM6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJwYWNrYWdlLnVuc2FmZV9wbGFuIiwicmVwZWF0IjpmYWxzZSwibm9kZV9jbG9ja19tcyI6MTc5NjEzODgyNjA0NH19",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiAyMGQ0ODUxNWU0MDc4OWJiYjRkNTg0NzU4M2YxMTRlYg0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IEhMdFJJRnZobFdmdElnZ2F2aXdlVWZXR2VQdHRSYVl0Y21kZUJRRW1lWS80b0loaEVkT0NraGd6SlZUcVZVcW8yRlhxd2hzaGh2RTZFZGVqeWdCS0NBPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "HLtRIFvhlWftIggaviweUfWGePttRaYtcmdeBQEmeY/4oIhhEdOCkhgzJVTqVUqo2FXqwhshhvE6EdejygBKCA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "13:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "package.unsafe_plan",
+          "repeat": false,
+          "node_clock_ms": 1796138826044
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "withhold-archive",
+      "assert_step": "withhold-archive-verdict",
+      "passed": true,
+      "command": "set -eu\n\"$B/fx\" \"$N\" target dut mv /repository/proof-coordinate_2.0-1_all.deb /repository/withheld; \"$B/fx\" \"$N\" state dut",
+      "exit": 0,
+      "expected": "steps[\"withhold-archive\"].outputs.stdout.trim() == \"proof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\"",
+      "observed": [
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1"
+      ],
+      "result": {
+        "id": "9ad996bc-76be-47af-a71c-0e503be3d2d2",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "failed-fetch",
+      "assert_step": "failed-fetch-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 14 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\"2.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"failed-fetch\"].outputs.stdout.trim().startsWith(\"stored-receipt failed package.transaction_failed repeat=False\\n\") && steps[\"failed-fetch\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed package.transaction_failed repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "49627c2b-bbf6-45b3-b45a-11fcc2b5c3ca",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "14:package",
+          "nonce": "be13be14591842a2d9c230fe126a288d",
+          "expires_ms": 1796138834942,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": "2.0-1"
+          }
+        },
+        "wire_sha256": "366eca8b22513c5dcdbbbe62179782bf29728fd5d0857c38c4345cb93f7b17ec",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjE0OnBhY2thZ2UiLCJub25jZSI6ImJlMTNiZTE0NTkxODQyYTJkOWMyMzBmZTEyNmEyODhkIiwiZXhwaXJlc19tcyI6MTc5NjEzODgzNDk0MiwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUiLCJzdGF0ZSI6InByZXNlbnQiLCJ2ZXJzaW9uIjoiMi4wLTEifX0=.jO9e/iySekXByXnt601uiBUTidBjqJ2zR5rA2S+BsutFNcLsh8nl8OjQPIIDTL2gcqWUz5PPvJziBFQXCzZrBg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 12,
+          "subject": "orbit.receipts.2",
+          "msg_id": "be13be14591842a2d9c230fe126a288d",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTQ6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJwYWNrYWdlLnRyYW5zYWN0aW9uX2ZhaWxlZCIsInJlcGVhdCI6ZmFsc2UsIm5vZGVfY2xvY2tfbXMiOjE3OTYxMzg4MjY5NDV9fQ==",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiBwOUtTTkdTYXNISys5bkVlcXc0M2RidndXMnhTNklUTStTdTJtK2tGK1lHMEt3U0dKb0tsM2NEeXIyU2FDTVhjSTB4TkRTeWt1Wmh3YklFN0VUZTFEdz09DQpOYXRzLU1zZy1JZDogYmUxM2JlMTQ1OTE4NDJhMmQ5YzIzMGZlMTI2YTI4OGQNCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "p9KSNGSasHK+9nEeqw43dbvwW2xS6ITM+Su2m+kF+YG0KwSGJoKl3cDyr2SaCMXcI0xNDSykuZhwbIE7ETe1Dw==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "14:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "package.transaction_failed",
+          "repeat": false,
+          "node_clock_ms": 1796138826945
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "restore-archive",
+      "assert_step": "restore-archive-verdict",
+      "passed": true,
+      "command": "set -eu\n\"$B/fx\" \"$N\" target dut mv /repository/withheld /repository/proof-coordinate_2.0-1_all.deb; \"$B/fx\" \"$N\" state dut",
+      "exit": 0,
+      "expected": "steps[\"restore-archive\"].outputs.stdout.trim() == \"proof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\"",
+      "observed": [
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1"
+      ],
+      "result": {
+        "id": "264e06aa-aee1-451a-99a5-a15a2cda0036",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "retry-new-step",
+      "assert_step": "retry-new-step-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 15 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\"2.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"retry-new-step\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 1 repeat=False\\n\") && steps[\"retry-new-step\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 2.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 1 repeat=False",
+        "proof-coordinate install ok installed 2.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "ea1a0f23-20f3-4a24-8a27-350d81be24ec",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "15:package",
+          "nonce": "37bab7d06b9ec34c445fe5107b6138f3",
+          "expires_ms": 1796138835824,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": "2.0-1"
+          }
+        },
+        "wire_sha256": "8e5d2de88d951c04303e2ee0e5944a1afe4245d69a020c0c7984011bc722c0ce",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjE1OnBhY2thZ2UiLCJub25jZSI6IjM3YmFiN2QwNmI5ZWMzNGM0NDVmZTUxMDdiNjEzOGYzIiwiZXhwaXJlc19tcyI6MTc5NjEzODgzNTgyNCwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUiLCJzdGF0ZSI6InByZXNlbnQiLCJ2ZXJzaW9uIjoiMi4wLTEifX0=.CrqOTSCGDKZ4gZB/XMP10wj/ssgzhkgZZnrmoyyKYZsJLjdzwy0SCxQVhCgBEO7gEKQ2jkZbGJcnxLxN17akCA==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 13,
+          "subject": "orbit.receipts.2",
+          "msg_id": "37bab7d06b9ec34c445fe5107b6138f3",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTU6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImFwcGxpZWQiLCJjaGFuZ2VzIjoxLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODI3ODM0fX0=",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiB4M3lYYm9RS1hPdkpYaWpDUkY1M1hMTG0veEdicmljNS85VFVRU2dJZVZiK09Qd3dxOHR6K29MWnQzNkp5UllpYXFVbHlEdjBhTENhdHR6UDFHTGVCdz09DQpOYXRzLU1zZy1JZDogMzdiYWI3ZDA2YjllYzM0YzQ0NWZlNTEwN2I2MTM4ZjMNCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "x3yXboQKXOvJXijCRF53XLLm/xGbric5/9TUQSgIeVb+OPwwq8tz+oLZt36JyRYiaqUlyDv0aLCattzP1GLeBw==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "15:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 1,
+          "repeat": false,
+          "node_clock_ms": 1796138827834
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "updated-version",
+      "assert_step": "updated-version-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" read 0 '{\"name\":\"proof-coordinate\"}'",
+      "exit": 0,
+      "expected": "steps[\"updated-version\"].outputs.stdout.trim().startsWith(\"core-read output proof-coordinate 2.0-1 held=False repeat=False\\n\") && steps[\"updated-version\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 2.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "core-read output proof-coordinate 2.0-1 held=False repeat=False",
+        "proof-coordinate install ok installed 2.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "0768540b-f59d-4be0-a586-c2ec7c482f81",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.read",
+          "node": "2",
+          "target": "2",
+          "operation": "read:2",
+          "nonce": "726c05cdf6b795e101278c5db7b35137",
+          "expires_ms": 1796138832649,
+          "input": {
+            "name": "proof-coordinate"
+          }
+        },
+        "wire_sha256": "08f70705c3cc39900305b23c399b4e1d59c5e0711f49988c02dc763f25d9e99c",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLnJlYWQiLCJub2RlIjoiMiIsInRhcmdldCI6IjIiLCJvcGVyYXRpb24iOiJyZWFkOjIiLCJub25jZSI6IjcyNmMwNWNkZjZiNzk1ZTEwMTI3OGM1ZGI3YjM1MTM3IiwiZXhwaXJlc19tcyI6MTc5NjEzODgzMjY0OSwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUifX0=.pKkSWnvgJwj2buVZOoOOaKqMkhuRXHqdg/mmiJkk2GW00Rlz35QhyviaiO3X96neMDv6yZZjQWH12eSfmQg5Bg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": null,
+        "order_signature_verified": true,
+        "transport": "core-read",
+        "receipt": {
+          "operation": "read:2",
+          "action": "package.read",
+          "target": "2",
+          "status": "output",
+          "stdout": "{\"name\":\"proof-coordinate\",\"version\":\"2.0-1\",\"held\":false}",
+          "repeat": false,
+          "node_clock_ms": 1796138828652
+        },
+        "result": {
+          "name": "proof-coordinate",
+          "version": "2.0-1",
+          "held": false
+        }
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "exact-downgrade",
+      "assert_step": "exact-downgrade-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 16 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"exact-downgrade\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 1 repeat=False\\n\") && steps[\"exact-downgrade\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 1 repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "beedf8c8-1072-4c52-be70-eb403ba10af7",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "16:package",
+          "nonce": "79ae28bec9f469fe36ee87972c0309da",
+          "expires_ms": 1796138837157,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "36603d38e6140638459c6cfee37428c3ea263ff422199a871549e06d02ce2696",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjE2OnBhY2thZ2UiLCJub25jZSI6Ijc5YWUyOGJlYzlmNDY5ZmUzNmVlODc5NzJjMDMwOWRhIiwiZXhwaXJlc19tcyI6MTc5NjEzODgzNzE1NywiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUiLCJzdGF0ZSI6InByZXNlbnQiLCJ2ZXJzaW9uIjoiMS4wLTEifX0=.ahkli4szQ78SrCt0q2iEZW/nAc08it8aDvFGqVdxycVg4W73pOMTAQNVaFlje8AnXUJE0vmskaRwoCg6nWbRDg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 14,
+          "subject": "orbit.receipts.2",
+          "msg_id": "79ae28bec9f469fe36ee87972c0309da",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTY6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImFwcGxpZWQiLCJjaGFuZ2VzIjoxLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODI5MTcwfX0=",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiA3OWFlMjhiZWM5ZjQ2OWZlMzZlZTg3OTcyYzAzMDlkYQ0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IG9rOVVCRlVPb2lTZnk5eGxyeFFhU20wWVpKdkFGZTUrOHAvRXRvc2Uxb0ZIZElOcFhqNlVMMlpKZzFEc0V2YmFFWHZiMWlObm9PZDE1aUNkU1RyNENRPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "ok9UBFUOoiSfy9xlrxQaSm0YZJvAFe5+8p/Etose1oFHdINpXj6UL2ZJg1DsEvbaEXvb1iNnoOd15iCdSTr4CQ==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "16:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 1,
+          "repeat": false,
+          "node_clock_ms": 1796138829170
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "add-dependent",
+      "assert_step": "add-dependent-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 17 '{\"name\":\"proof-consumer\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"add-dependent\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 1 repeat=False\\n\") && steps[\"add-dependent\"].outputs.stdout.trim().endsWith(\"\\nproof-consumer install ok installed 1.0-1\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 1 repeat=False",
+        "proof-consumer install ok installed 1.0-1",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "5911fed7-cfa3-4742-83e7-115845f3fbfe",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "17:package",
+          "nonce": "1c277cf31834b7be8e17c759b987da96",
+          "expires_ms": 1796138838302,
+          "input": {
+            "name": "proof-consumer",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "b59003b3315fdaeba6bff5c00c68d86a78e58b6ed61bd2c6f0ccd34276d5fad2",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjE3OnBhY2thZ2UiLCJub25jZSI6IjFjMjc3Y2YzMTgzNGI3YmU4ZTE3Yzc1OWI5ODdkYTk2IiwiZXhwaXJlc19tcyI6MTc5NjEzODgzODMwMiwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvbnN1bWVyIiwic3RhdGUiOiJwcmVzZW50IiwidmVyc2lvbiI6IjEuMC0xIn19.CXbT6XL4hSy/dd5d2nLL7JYo/JRFQzl9WiUFNgXC+jtx4jecglSMiMtGb0A2SR9OL8Fd2CCpG7nMcp+GlPQ0AQ==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 15,
+          "subject": "orbit.receipts.2",
+          "msg_id": "1c277cf31834b7be8e17c759b987da96",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTc6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImFwcGxpZWQiLCJjaGFuZ2VzIjoxLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODMwMzExfX0=",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiAxYzI3N2NmMzE4MzRiN2JlOGUxN2M3NTliOTg3ZGE5Ng0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IHNMS1Z1blFxWDBGRWdYdkNwbnVhWVl3RGlQSnlUczFqb014SmdnZU1jamJJOTRXZlg3dVI5ajk2YkJlQ2YrYzN6aGVxaDBGQkpsamg1elY0eUpKYkNBPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "sLKVunQqX0FEgXvCpnuaYYwDiPJyTs1joMxJggeMcjbI94WfX7uR9j96bBeCf+c3zheqh0FBJljh5zV4yJJbCA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "17:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 1,
+          "repeat": false,
+          "node_clock_ms": 1796138830311
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "protect-dependent",
+      "assert_step": "protect-dependent-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 18 '{\"name\":\"proof-coordinate\",\"state\":\"absent\"}'",
+      "exit": 0,
+      "expected": "steps[\"protect-dependent\"].outputs.stdout.trim().startsWith(\"stored-receipt failed package.unsafe_plan repeat=False\\n\") && steps[\"protect-dependent\"].outputs.stdout.trim().endsWith(\"\\nproof-consumer install ok installed 1.0-1\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed package.unsafe_plan repeat=False",
+        "proof-consumer install ok installed 1.0-1",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "0b300fc1-21e6-4fc7-a69c-c84d0c2991e2",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "18:package",
+          "nonce": "5b827ea176dc7624e212bfc9eb9b8850",
+          "expires_ms": 1796138839255,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "absent"
+          }
+        },
+        "wire_sha256": "48d12aa052fc1c470a54fb4c8bad9bc40e9e0451bd03dc6ffc55d9ce9f9784bd",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjE4OnBhY2thZ2UiLCJub25jZSI6IjViODI3ZWExNzZkYzc2MjRlMjEyYmZjOWViOWI4ODUwIiwiZXhwaXJlc19tcyI6MTc5NjEzODgzOTI1NSwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUiLCJzdGF0ZSI6ImFic2VudCJ9fQ==.CR2GZHgwQUKvr4cuF4X1PNVSbo5IJnH4KYCClV7AumlaZhlZ3buE3natH5GFB1Fz6durFTgrZmXuUFfgityZDQ==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 16,
+          "subject": "orbit.receipts.2",
+          "msg_id": "5b827ea176dc7624e212bfc9eb9b8850",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTg6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJwYWNrYWdlLnVuc2FmZV9wbGFuIiwicmVwZWF0IjpmYWxzZSwibm9kZV9jbG9ja19tcyI6MTc5NjEzODgzMTI2MX19",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiBIekdTZzhtZ2dmQ05WZjliUmdCRVhYdW1SV2VNeVozZWQzS3NDNE80dUNtazMzbkUwUW5sZmxRMnJya1lwcGhjOHVISWU4YnovNisvSjduYUhaaTJBQT09DQpOYXRzLU1zZy1JZDogNWI4MjdlYTE3NmRjNzYyNGUyMTJiZmM5ZWI5Yjg4NTANCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "HzGSg8mggfCNVf9bRgBEXXumRWeMyZ3ed3KsC4O4uCmk33nE0QnlflQ2rrkYpphc8uHIe8bz/6+/J7naHZi2AA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "18:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "package.unsafe_plan",
+          "repeat": false,
+          "node_clock_ms": 1796138831261
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "remove-dependent",
+      "assert_step": "remove-dependent-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 19 '{\"name\":\"proof-consumer\",\"state\":\"absent\"}'",
+      "exit": 0,
+      "expected": "steps[\"remove-dependent\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 1 repeat=False\\n\") && steps[\"remove-dependent\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 1 repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "fb287d56-d77f-48b5-aea4-ce2ec35b618d",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "19:package",
+          "nonce": "74795da175e266b24afffc7134d83f9c",
+          "expires_ms": 1796138839820,
+          "input": {
+            "name": "proof-consumer",
+            "state": "absent"
+          }
+        },
+        "wire_sha256": "103a335816993bd85288c3b0251abadc042476e28def31f5e17d52b6bbd195bc",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjE5OnBhY2thZ2UiLCJub25jZSI6Ijc0Nzk1ZGExNzVlMjY2YjI0YWZmZmM3MTM0ZDgzZjljIiwiZXhwaXJlc19tcyI6MTc5NjEzODgzOTgyMCwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvbnN1bWVyIiwic3RhdGUiOiJhYnNlbnQifX0=.xB/AiyssE1mjZWHvLhhKAJm4u9lkmR8Lj3z14LcBOOkLApXU+Qu+83x+6TCNQiVU5zXIHWgArTzRWMzXLk7MCw==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 17,
+          "subject": "orbit.receipts.2",
+          "msg_id": "74795da175e266b24afffc7134d83f9c",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMTk6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImFwcGxpZWQiLCJjaGFuZ2VzIjoxLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODMxODI3fX0=",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiA3NDc5NWRhMTc1ZTI2NmIyNGFmZmZjNzEzNGQ4M2Y5Yw0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IHJqRXltV3A2Vzltb1hWNE9QWk4zOU1BVHdIelY1U25LaC82L25ZUU5XbnlJbUt0dzZ3dmRqRUJBMFRhWmc0bFFBU2t4S2Y2dzZIbVZsUzNnTmxMbER3PT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "rjEymWp6W9moXV4OPZN39MATwHzV5SnKh/6/nYQNWnyImKtw6wvdjEBA0TaZg4lQASkxKf6w6HmVlS3gNlLlDw==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "19:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 1,
+          "repeat": false,
+          "node_clock_ms": 1796138831827
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "reject-pattern",
+      "assert_step": "reject-pattern-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 20 '{\"name\":\"proof-*\",\"state\":\"absent\"}'",
+      "exit": 0,
+      "expected": "steps[\"reject-pattern\"].outputs.stdout.trim().startsWith(\"stored-receipt failed host.input_invalid repeat=False\\n\") && steps[\"reject-pattern\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed host.input_invalid repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "70ff94b7-c1a7-44c1-812c-dc092a829078",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "20:package",
+          "nonce": "54a02bbb1f127a5c06e04302f3b086ca",
+          "expires_ms": 1796138840580,
+          "input": {
+            "name": "proof-*",
+            "state": "absent"
+          }
+        },
+        "wire_sha256": "56c395213b3831808ab0e1d35a35b7909929fea437ac5df9d6f8d786f14df193",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjIwOnBhY2thZ2UiLCJub25jZSI6IjU0YTAyYmJiMWYxMjdhNWMwNmUwNDMwMmYzYjA4NmNhIiwiZXhwaXJlc19tcyI6MTc5NjEzODg0MDU4MCwiaW5wdXQiOnsibmFtZSI6InByb29mLSoiLCJzdGF0ZSI6ImFic2VudCJ9fQ==.yKrZX5yXt0NR4rymVlqHQkSoUS9dULIgtxsUkIqJFC1jlmFF361gR5q8vxWxjp7TcAv2yqARFhJTM4YkjjuABg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 18,
+          "subject": "orbit.receipts.2",
+          "msg_id": "54a02bbb1f127a5c06e04302f3b086ca",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMjA6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJob3N0LmlucHV0X2ludmFsaWQiLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODMyNTg0fX0=",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiA1NGEwMmJiYjFmMTI3YTVjMDZlMDQzMDJmM2IwODZjYQ0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IDdQdXFvUDJhQ3phd1pDT1ovK2RoMHc3L1F2c09tN1ZkRTBZTDZ1U21HMVljMkNuN1pldkNPNTVsaWk1MUhsTVl6MTVYOTUxV05JZ1FFSWZiODBRWkF3PT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "7PuqoP2aCzawZCOZ/+dh0w7/QvsOm7VdE0YL6uSmG1Yc2Cn7ZevCO55lii51HlMYz15X951WNIgQEIfb80QZAw==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "20:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "host.input_invalid",
+          "repeat": false,
+          "node_clock_ms": 1796138832584
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "reject-option",
+      "assert_step": "reject-option-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 21 '{\"name\":\"--help\",\"state\":\"present\",\"version\":\"1.0-1\"}'",
+      "exit": 0,
+      "expected": "steps[\"reject-option\"].outputs.stdout.trim().startsWith(\"stored-receipt failed host.input_invalid repeat=False\\n\") && steps[\"reject-option\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed host.input_invalid repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "80407284-67b4-45fb-8b78-6a97c0f516f4",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "21:package",
+          "nonce": "67b17c24e69ed8f12ec21a684c1df421",
+          "expires_ms": 1796138840991,
+          "input": {
+            "name": "--help",
+            "state": "present",
+            "version": "1.0-1"
+          }
+        },
+        "wire_sha256": "d18e7ce88317f9b9dd7d74c1c4aa8fe01ed347304bc5b8ba03a51a11cdfc917b",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjIxOnBhY2thZ2UiLCJub25jZSI6IjY3YjE3YzI0ZTY5ZWQ4ZjEyZWMyMWE2ODRjMWRmNDIxIiwiZXhwaXJlc19tcyI6MTc5NjEzODg0MDk5MSwiaW5wdXQiOnsibmFtZSI6Ii0taGVscCIsInN0YXRlIjoicHJlc2VudCIsInZlcnNpb24iOiIxLjAtMSJ9fQ==.6zvicH+ByVg3LfjMuEyyXKt+MdVbsYQY3YCW4/Ysc992Q/nqRKA3bvqoADo1BXEWFoXITYr/fnXARwK//f01Dg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 19,
+          "subject": "orbit.receipts.2",
+          "msg_id": "67b17c24e69ed8f12ec21a684c1df421",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMjE6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJob3N0LmlucHV0X2ludmFsaWQiLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODMyOTk0fX0=",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiBoMHRpU0J3U01EQkswSGZ3Zk9aNlBzSXVoTFc5RjdkK3FwdUZxaUVuaUU0THdVVkxjNTNjdzhmQnd4S2FWMVhEWWVwYmJWTFNaUExqZFEyUWdTUmNCUT09DQpOYXRzLU1zZy1JZDogNjdiMTdjMjRlNjllZDhmMTJlYzIxYTY4NGMxZGY0MjENCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "h0tiSBwSMDBK0HfwfOZ6PsIuhLW9F7d+qpuFqiEniE4LwUVLc53cw8fBwxKaV1XDYepbbVLSZPLjdQ2QgSRcBQ==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "21:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "host.input_invalid",
+          "repeat": false,
+          "node_clock_ms": 1796138832994
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "reject-arch",
+      "assert_step": "reject-arch-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 22 '{\"name\":\"proof-coordinate:amd64\",\"state\":\"absent\"}'",
+      "exit": 0,
+      "expected": "steps[\"reject-arch\"].outputs.stdout.trim().startsWith(\"stored-receipt failed host.input_invalid repeat=False\\n\") && steps[\"reject-arch\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed host.input_invalid repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "df4bf407-8bb9-4fd0-8736-9bebfd6f5ab8",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "22:package",
+          "nonce": "e47ea1a2a915b2b71ac64004a54578bc",
+          "expires_ms": 1796138841683,
+          "input": {
+            "name": "proof-coordinate:amd64",
+            "state": "absent"
+          }
+        },
+        "wire_sha256": "1a3e1fcd963ce36a52f4f6a41bf618d8b8e4f6f79dab83820ad9789e6ecd2bdc",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjIyOnBhY2thZ2UiLCJub25jZSI6ImU0N2VhMWEyYTkxNWIyYjcxYWM2NDAwNGE1NDU3OGJjIiwiZXhwaXJlc19tcyI6MTc5NjEzODg0MTY4MywiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGU6YW1kNjQiLCJzdGF0ZSI6ImFic2VudCJ9fQ==.4hITOLLTMhyP+HNKejkU3MLCjVUEO/lXqXowTbWyVFN89oNegtHjfKPUziiKO549++3+70dwsIFnMOimDApgCw==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 20,
+          "subject": "orbit.receipts.2",
+          "msg_id": "e47ea1a2a915b2b71ac64004a54578bc",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMjI6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJob3N0LmlucHV0X2ludmFsaWQiLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODMzNjg5fX0=",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiBlNDdlYTFhMmE5MTViMmI3MWFjNjQwMDRhNTQ1NzhiYw0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IDZlcjVNVGdIdWhvaWNQSlF0N1V6TXNrMlU3TFRiSmVXcHEvK1pkRW9BWklPS21TbXhrNFdtYkxJZEdpMVZkRGZYRzUzZUZNdkFkNEF3WU5JZm9WWkJBPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "6er5MTgHuhoicPJQt7UzMsk2U7LTbJeWpq/+ZdEoAZIOKmSmxk4WmbLIdGi1VdDfXG53eFMvAd4AwYNIfoVZBA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "22:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "host.input_invalid",
+          "repeat": false,
+          "node_clock_ms": 1796138833689
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "reject-no-version",
+      "assert_step": "reject-no-version-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 23 '{\"name\":\"proof-coordinate\",\"state\":\"present\"}'",
+      "exit": 0,
+      "expected": "steps[\"reject-no-version\"].outputs.stdout.trim().startsWith(\"stored-receipt failed host.input_invalid repeat=False\\n\") && steps[\"reject-no-version\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed host.input_invalid repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "323a1093-87ad-4fa6-b5bd-1b2e76d64f8d",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "23:package",
+          "nonce": "ccd77de4ed7f0f228aa9ccfa1368af0f",
+          "expires_ms": 1796138842380,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present"
+          }
+        },
+        "wire_sha256": "63ed42f3bee32535463da93119a8da1b6f56f41207934675fc6946d79aac5b69",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjIzOnBhY2thZ2UiLCJub25jZSI6ImNjZDc3ZGU0ZWQ3ZjBmMjI4YWE5Y2NmYTEzNjhhZjBmIiwiZXhwaXJlc19tcyI6MTc5NjEzODg0MjM4MCwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUiLCJzdGF0ZSI6InByZXNlbnQifX0=.TCNtRffx02yM6rk+5FH23C7lDFbNe0K5UoM/0wVmSC4bJ3sregERmD6Q1FELjZkIug5tIWypWx3gca0mCt9GDw==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 21,
+          "subject": "orbit.receipts.2",
+          "msg_id": "ccd77de4ed7f0f228aa9ccfa1368af0f",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMjM6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJob3N0LmlucHV0X2ludmFsaWQiLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODM0Mzg1fX0=",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiBjY2Q3N2RlNGVkN2YwZjIyOGFhOWNjZmExMzY4YWYwZg0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IGVNZVJCclNmVTRhNjNmMVgrQUFvNVVhKzkxOExDVEpxZW1hZm1PMXU3b1c0UnVmME1uVXoyOVN1bWtWanB3VlR6a0FNZlkvRzNkVEFWZGJrWVBNbkRRPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "eMeRBrSfU4a63f1X+AAo5Ua+918LCTJqemafmO1u7oW4Ruf0MnUz29SumkVjpwVTzkAMfY/G3dTAVdbkYPMnDQ==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "23:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "host.input_invalid",
+          "repeat": false,
+          "node_clock_ms": 1796138834385
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "reject-extra",
+      "assert_step": "reject-extra-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 24 '{\"name\":\"proof-coordinate\",\"state\":\"absent\",\"purge\":true}'",
+      "exit": 0,
+      "expected": "steps[\"reject-extra\"].outputs.stdout.trim().startsWith(\"stored-receipt failed host.input_invalid repeat=False\\n\") && steps[\"reject-extra\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed host.input_invalid repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "c2497f75-f4d1-4ff6-a961-cba9368d7573",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "24:package",
+          "nonce": "8345c263b21df03e6185f613abdd3cc5",
+          "expires_ms": 1796138842964,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "absent",
+            "purge": true
+          }
+        },
+        "wire_sha256": "6c77a8baec6d3237baacd39f98281cee75c310410fef1cd4a450e4621bebdd8e",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjI0OnBhY2thZ2UiLCJub25jZSI6IjgzNDVjMjYzYjIxZGYwM2U2MTg1ZjYxM2FiZGQzY2M1IiwiZXhwaXJlc19tcyI6MTc5NjEzODg0Mjk2NCwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUiLCJzdGF0ZSI6ImFic2VudCIsInB1cmdlIjp0cnVlfX0=.6dlvOeK8oIydJRZeuA38jXUN4bIIvlsiOQ152WZGbgIP9EvqTktsr/P98BvXDljSvQN74YunVpTJaiGyEEcIAw==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 22,
+          "subject": "orbit.receipts.2",
+          "msg_id": "8345c263b21df03e6185f613abdd3cc5",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMjQ6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJob3N0LmlucHV0X2ludmFsaWQiLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODM0OTcyfX0=",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiA4MzQ1YzI2M2IyMWRmMDNlNjE4NWY2MTNhYmRkM2NjNQ0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IHQyVTJPYWlDeEpqbXVyUGFSTDk2T0drLzB3WGZwOUdMM1BMSTh3UEs3UUVBdGhLMFhrOEwrOFJHMFdPVmNPdnBkWlRXZHVQa01VMWhWcE5MWTVteUFnPT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "t2U2OaiCxJjmurPaRL96OGk/0wXfp9GL3PLI8wPK7QEAthK0Xk8L+8RG0WOVcOvpdZTWduPkMU1hVpNLY5myAg==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "24:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "host.input_invalid",
+          "repeat": false,
+          "node_clock_ms": 1796138834972
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "reject-range",
+      "assert_step": "reject-range-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 25 '{\"name\":\"proof-coordinate\",\"state\":\"present\",\"version\":\">=1\"}'",
+      "exit": 0,
+      "expected": "steps[\"reject-range\"].outputs.stdout.trim().startsWith(\"stored-receipt failed host.input_invalid repeat=False\\n\") && steps[\"reject-range\"].outputs.stdout.trim().endsWith(\"\\nproof-coordinate install ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt failed host.input_invalid repeat=False",
+        "proof-coordinate install ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "db872f66-5011-499a-93bd-67e075f77965",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "25:package",
+          "nonce": "6533376c4bf99dc8734e86a86b1c36ab",
+          "expires_ms": 1796138843714,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "present",
+            "version": ">=1"
+          }
+        },
+        "wire_sha256": "0f89d6161c9a735c79e1d3a27663a335a484e12516f49984859b76c84450bb7b",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjI1OnBhY2thZ2UiLCJub25jZSI6IjY1MzMzNzZjNGJmOTlkYzg3MzRlODZhODZiMWMzNmFiIiwiZXhwaXJlc19tcyI6MTc5NjEzODg0MzcxNCwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUiLCJzdGF0ZSI6InByZXNlbnQiLCJ2ZXJzaW9uIjoiPj0xIn19.14Aa1Wws8cnm4iSZUijodtpwXl5qpK13hjyn7zfqEfkxGc/rcpRLdLpTD8j4ZsvwhKzlxS2TWC8M464ZCT8KDQ==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 23,
+          "subject": "orbit.receipts.2",
+          "msg_id": "6533376c4bf99dc8734e86a86b1c36ab",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMjU6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImZhaWxlZCIsImNvZGUiOiJob3N0LmlucHV0X2ludmFsaWQiLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODM1NzIwfX0=",
+          "headers_base64": "TkFUUy8xLjANCk5hdHMtTXNnLUlkOiA2NTMzMzc2YzRiZjk5ZGM4NzM0ZTg2YTg2YjFjMzZhYg0KUGFja2FnZS1SZWNlaXB0LUVkMjU1MTktVjE6IERhSEEwRWp1ZngxVkFyaVl6VDg4UHNOMmNKbmZuZmVZZVlwV1ZGN0c1YVp0dU4rNWRWTjU0THNkNG9JSDR3cGpTOTZCWHNKZVgvOHdTSUtlS3d4RUN3PT0NCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "DaHA0Ejufx1VAriYzT88PsN2cJnfnfeYeYpWVF7G5aZtuN+5dVN54Lsd4oIH4wpjS96BXsJeX/8wSIKeKwxECw==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "25:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "failed",
+          "code": "host.input_invalid",
+          "repeat": false,
+          "node_clock_ms": 1796138835720
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "remove",
+      "assert_step": "remove-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 30 '{\"name\":\"proof-coordinate\",\"state\":\"absent\"}'",
+      "exit": 0,
+      "expected": "steps[\"remove\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 1 repeat=False\\n\") && steps[\"remove\"].outputs.stdout.trim().endsWith(\"\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 1 repeat=False",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "5991c550-4227-43a0-aa28-f9bd8c9da102",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "30:package",
+          "nonce": "987a47b8fcb129089900ed672b85e025",
+          "expires_ms": 1796138844287,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "absent"
+          }
+        },
+        "wire_sha256": "3bf38b94aad372478b25693f45d7c442784e709f4d3acb658ec6d91219ebb175",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjMwOnBhY2thZ2UiLCJub25jZSI6Ijk4N2E0N2I4ZmNiMTI5MDg5OTAwZWQ2NzJiODVlMDI1IiwiZXhwaXJlc19tcyI6MTc5NjEzODg0NDI4NywiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUiLCJzdGF0ZSI6ImFic2VudCJ9fQ==.evM616eAdhwrPgUIv/0/RtTrhD31yCTgcAxCGCJHghZc34aa1oT5DLM1xENwYr0svdGgGv21hAWr/4PJwyBsBg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 24,
+          "subject": "orbit.receipts.2",
+          "msg_id": "987a47b8fcb129089900ed672b85e025",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMzA6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImFwcGxpZWQiLCJjaGFuZ2VzIjoxLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODM2MjkzfX0=",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiBhd2F2VDBWVXdBYlIyVmVYazUvOGhpbitmMXlKczZnMktSOEpGOWF3eEcrMWZTSTZhRUdCakQ1UCtWVmVvbUhpc2FVV0prV2xoSjVrMTdvQkpyWEpEZz09DQpOYXRzLU1zZy1JZDogOTg3YTQ3YjhmY2IxMjkwODk5MDBlZDY3MmI4NWUwMjUNCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "awavT0VUwAbR2VeXk5/8hin+f1yJs6g2KR8JF9awxG+1fSI6aEGBjD5P+VVeomHisaUWJkWlhJ5k17oBJrXJDg==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "30:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 1,
+          "repeat": false,
+          "node_clock_ms": 1796138836293
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "repeat-remove",
+      "assert_step": "repeat-remove-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" order 31 '{\"name\":\"proof-coordinate\",\"state\":\"absent\"}'",
+      "exit": 0,
+      "expected": "steps[\"repeat-remove\"].outputs.stdout.trim().startsWith(\"stored-receipt applied 0 repeat=False\\n\") && steps[\"repeat-remove\"].outputs.stdout.trim().endsWith(\"\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "stored-receipt applied 0 repeat=False",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "adf458a4-f6df-45f1-9c77-8a6ebe23cafa",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.ensure",
+          "node": "2",
+          "target": "2",
+          "operation": "31:package",
+          "nonce": "7c8e6c2258a41d3103c5459c420c1c7f",
+          "expires_ms": 1796138845054,
+          "input": {
+            "name": "proof-coordinate",
+            "state": "absent"
+          }
+        },
+        "wire_sha256": "7eee04b9f7ac1c38c6acc2728e158e6f0d8ac1eff2cabce325b97424348c0691",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLmVuc3VyZSIsIm5vZGUiOiIyIiwidGFyZ2V0IjoiMiIsIm9wZXJhdGlvbiI6IjMxOnBhY2thZ2UiLCJub25jZSI6IjdjOGU2YzIyNThhNDFkMzEwM2M1NDU5YzQyMGMxYzdmIiwiZXhwaXJlc19tcyI6MTc5NjEzODg0NTA1NCwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUiLCJzdGF0ZSI6ImFic2VudCJ9fQ==.aXx9okw7d3syIUDCUGsWIXP7zG0BjBjkCbeO69GoqaX5KDCtR4lqdCj/3/DuCR9J/ggtuOWwgrmuB4bBsXgSDg==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": {
+          "stream": "RECEIPTS",
+          "seq": 25,
+          "subject": "orbit.receipts.2",
+          "msg_id": "7c8e6c2258a41d3103c5459c420c1c7f",
+          "body_base64": "eyJub2RlIjoiMiIsImxpbmUiOnsib3BlcmF0aW9uIjoiMzE6cGFja2FnZSIsImFjdGlvbiI6InBhY2thZ2UuZW5zdXJlIiwidGFyZ2V0IjoiMiIsInN0YXR1cyI6ImFwcGxpZWQiLCJjaGFuZ2VzIjowLCJyZXBlYXQiOmZhbHNlLCJub2RlX2Nsb2NrX21zIjoxNzk2MTM4ODM3MDYxfX0=",
+          "headers_base64": "TkFUUy8xLjANClBhY2thZ2UtUmVjZWlwdC1FZDI1NTE5LVYxOiBBQWJBK0VxbDcvTUEzaEpEbFZ0SjJYLy9NMk0wOVRmcFhHME1CRGpnTEJzVmZVbE9xNzdxVnowVWlqb0I3QnlNbDRiUVMvazBoSmVBTEZmaG5rYllEQT09DQpOYXRzLU1zZy1JZDogN2M4ZTZjMjI1OGE0MWQzMTAzYzU0NTljNDIwYzFjN2YNCg0K",
+          "executor_public_key": "+MzWuho3/7AuhNzzENMiKh/IQFYG+GarOWc1TpErVZk=",
+          "signature": "AAbA+Eql7/MA3hJDlVtJ2X//M2M09TfpXG0MBDjgLBsVfUlOq77qVz0UijoB7ByMl4bQS/k0hJeALFfhnkbYDA==",
+          "verified": true,
+          "tamper_rejected": {
+            "body": true,
+            "order": true,
+            "subject": true,
+            "message_id": true,
+            "signature": true,
+            "gateway_key": true
+          }
+        },
+        "order_signature_verified": true,
+        "transport": "stored-receipt",
+        "receipt": {
+          "operation": "31:package",
+          "action": "package.ensure",
+          "target": "2",
+          "status": "applied",
+          "changes": 0,
+          "repeat": false,
+          "node_clock_ms": 1796138837061
+        },
+        "result": null
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "removed-version",
+      "assert_step": "removed-version-verdict",
+      "passed": true,
+      "command": "\"$B/capture\" \"$N\" read 0 '{\"name\":\"proof-coordinate\"}'",
+      "exit": 0,
+      "expected": "steps[\"removed-version\"].outputs.stdout.trim().startsWith(\"core-read output proof-coordinate None held=False repeat=False\\n\") && steps[\"removed-version\"].outputs.stdout.trim().endsWith(\"\\nproof-neighbor hold ok installed 1.0-1\\nfec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor\")",
+      "observed": [
+        "core-read output proof-coordinate None held=False repeat=False",
+        "proof-neighbor hold ok installed 1.0-1",
+        "fec0725da98253e4201218fb5922b6ba8d524b846bf33edf97fb15b6efab2429  /opt/package-proof/proof-neighbor"
+      ],
+      "result": {
+        "id": "e32da4f3-4811-4ed0-9e83-d3c6ebdfb86b",
+        "version": 1
+      },
+      "exchange": {
+        "order": {
+          "action": "package.read",
+          "node": "2",
+          "target": "2",
+          "operation": "read:2",
+          "nonce": "c69de5b910b06b582205e718b22ff86d",
+          "expires_ms": 1796138842241,
+          "input": {
+            "name": "proof-coordinate"
+          }
+        },
+        "wire_sha256": "9e008d80929686178d7edc2c4f1b42763c2679f924cacdfb68bf6201cafac71f",
+        "signed_wire": "eyJhY3Rpb24iOiJwYWNrYWdlLnJlYWQiLCJub2RlIjoiMiIsInRhcmdldCI6IjIiLCJvcGVyYXRpb24iOiJyZWFkOjIiLCJub25jZSI6ImM2OWRlNWI5MTBiMDZiNTgyMjA1ZTcxOGIyMmZmODZkIiwiZXhwaXJlc19tcyI6MTc5NjEzODg0MjI0MSwiaW5wdXQiOnsibmFtZSI6InByb29mLWNvb3JkaW5hdGUifX0=.m0E7Q2tlxVgLY3YxTW0C1WDapeg8OZSxyTPwvaxOol1Le5CwwsdJEd8/U/GMq3UNmOEsQsn4kA4jmwTzvTm2Cw==",
+        "fixture_public_key": "KWCLGxCDWn9A63pF3W8rvdw3izQc0CHY3yNqSZZPi/A=",
+        "stored_receipt": null,
+        "order_signature_verified": true,
+        "transport": "core-read",
+        "receipt": {
+          "operation": "read:2",
+          "action": "package.read",
+          "target": "2",
+          "status": "output",
+          "stdout": "{\"name\":\"proof-coordinate\",\"version\":null,\"held\":false}",
+          "repeat": false,
+          "node_clock_ms": 1796138838245
+        },
+        "result": {
+          "name": "proof-coordinate",
+          "version": null,
+          "held": false
+        }
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "verify-dpkg",
+      "assert_step": "verify-dpkg-verdict",
+      "passed": true,
+      "command": "set -eu\n\"$B/fx\" \"$N\" target dut dpkg --audit; \"$B/fx\" \"$N\" target ref dpkg --audit; \"$B/fx\" \"$N\" target dut apt-mark showhold; \"$B/fx\" \"$N\" target ref apt-mark showhold",
+      "exit": 0,
+      "expected": "steps[\"verify-dpkg\"].outputs.stdout.trim() == \"proof-neighbor\\nproof-neighbor\"",
+      "observed": [
+        "proof-neighbor",
+        "proof-neighbor"
+      ],
+      "result": {
+        "id": "99ce5fff-5ca4-4247-b8c2-6364bf60f037",
+        "version": 1
+      }
+    },
+    {
+      "job": "package",
+      "command_step": "same-end-state",
+      "assert_step": "same-end-state-verdict",
+      "passed": true,
+      "command": "set -eu\n\"$B/fx\" \"$N\" state dut; \"$B/fx\" \"$N\" state ref",
+      "exit": 0,
+      "expected": "steps[\"same-end-state\"].outputs.stdout.trim() == \"proof-neighbor hold ok installed 1.0-1\\nproof-neighbor hold ok installed 1.0-1\"",
+      "observed": [
+        "proof-neighbor hold ok installed 1.0-1",
+        "proof-neighbor hold ok installed 1.0-1"
+      ],
+      "result": {
+        "id": "b51234ce-7271-44a0-884a-357e072fc0a9",
+        "version": 1
+      }
+    },
+    {
+      "job": "cleanup",
+      "command_step": "down",
+      "assert_step": "cleaned",
+      "passed": true,
+      "command": "\"$B/fx\" \"$N\" down",
+      "exit": 0,
+      "expected": "steps.down.outputs.stdout.trim() == \"left=0\"",
+      "observed": [
+        "left=0"
+      ],
+      "result": {
+        "id": "2a0b8748-2be0-4274-b4c1-884b956b4341",
+        "version": 1
+      }
+    }
+  ],
+  "earlier_unsigned": {
+    "id": "37145833-f6f0-43a6-8f73-3fd6c72a7037",
+    "status": "succeeded",
+    "passed": 41,
+    "native_history_sha256": "3b55a670530aea9172d7fb0ec892138e6ea63e82cb6e8eeace4bc84e1d7ed41b"
+  }
+}

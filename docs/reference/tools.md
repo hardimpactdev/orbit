@@ -96,6 +96,8 @@ Run `orbit tool:converge --node=ID` on Linux or macOS to reconcile only the Node
 
 Linux full [`node:converge`](/cli/node/converge) includes all eligible Tools; role-only and base-only runs do not. Use `--tool-id=ID` on `tool:converge` to select specific memberships without resolving unrelated catalog entries. Convergence first publishes each [apt repository](#apt-repositories) its selected Tools reference, then reconciles the packages. Convergence runs Ansible from the Swamp control Node over pinned SSH. The phase deadline scales with the number of selected Tools, up to the execution limit. If the phase times out, Orbit retains completed Tool observations. Direct package installs, updates, and removals use native SSH with the same admission and package policy.
 
+The standalone APT executor capability takes an exact version from its caller. Tool workflows still resolve candidate versions and own repository configuration, Tool membership, and adoption. [Host primitives](/reference/executor#the-host-family)
+
 ## Where Tools run and Tool Managers
 
 Tools run on active SSH-managed Nodes with a WireGuard IP and pinned SSH host fingerprint (`tool.node_inactive` or `tool.node_unmanaged`, 409, otherwise). The managers are fixed in code:

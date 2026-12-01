@@ -131,6 +131,8 @@ The observer reads each Tool Manager's local state files directly without invoki
 
 The `apt` fact lists each `install ok installed` package and each `hold ok installed` package, a held one marked `"held": true`. The observer has no capability to read past file modes, so a `brew` formula appears only when others can read its Cellar folder; Orbit keeps the Linux prefix [readable](/reference/tools#readable-homebrew-prefix).
 
+The standalone executor’s `package.read` uses the same dpkg status fields for one exact package name and reports a null version for absence. [Host primitives](/reference/executor#the-host-family)
+
 Each `brew` formula lists every Cellar folder in `versions`, since Homebrew keeps an old version after an upgrade until `brew cleanup`. When `opt/<formula>` links to `../Cellar/<formula>/<version>` and that version is in the list, the formula also carries it as `linked`:
 
 ```json
