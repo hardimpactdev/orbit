@@ -479,7 +479,8 @@ It reads the package with `dpkg-query --show`, one row per installed architectur
 | `present` at that version | That version, held or not | `0` |
 | `present` at another version, held | The held version | `package.held`. No `apt-get` and no `dpkg` |
 | `present`, not held, pin missing from `apt-cache madison` | Anything, or nothing | `package.unavailable`. The installed package stays, and no other package is removed |
-| `present`, not held, pin listed | Nothing, or another version | `apt-get install` of `<package>=<version>`, then a read-back |
+| `present`, not held, pin listed, and the transaction would install or upgrade another package | Nothing, or another version | `package.transaction`. The install does not run |
+| `present`, not held, pin listed, and the transaction names only that package | Nothing, or another version | `apt-get install` of `<package>=<version>`, then a read-back |
 | `absent` | Nothing, configuration files included | `0`. A repeat removal is this row |
 | `absent`, held | The held version | `package.held`, before `dpkg` runs |
 | `absent`, not held | The package | `dpkg --remove -- <package>`, then a read-back |
@@ -492,10 +493,13 @@ The commands are fixed. Each starts with `/usr/bin/env` and `LC_ALL=C`. A query 
 | --- | --- | --- |
 | `dpkg-query` | `--show`, the format above, `--`, the package | 30 s |
 | `apt-cache` | `madison`, `--`, the package | 30 s |
+| `apt-get` | `--simulate` before `install`, with the arguments of the next row | 900 s |
 | `apt-get` | `-o DPkg::Lock::Timeout=300`, `-o Dpkg::Options::=--force-confdef`, `-o Dpkg::Options::=--force-confold`, `install`, `--yes`, `--no-install-recommends`, `--no-remove`, `--allow-downgrades`, `--`, `<package>=<version>` | 900 s |
 | `dpkg` | `--remove`, `--`, the package | 120 s |
 
-`--no-remove` makes `apt-get` refuse an install that would remove another package. The removal names only the one package. The install's 900 s covers the 300 s dpkg lock wait.
+`--no-remove` makes `apt-get` refuse an install that would remove another package. It still allows another install or upgrade. The removal names only the one package. The install's 900 s covers the 300 s dpkg lock wait.
+
+`apt-get --simulate` runs that install argument list before the host changes. Its `Inst` lines are the full transaction for the exact pin: one line for each package it would install or upgrade, and an upgrade line names the installed version in brackets. A line for any other package answers `package.transaction` and the install does not run. The install that follows uses the same argument list without `--simulate`. A removal line in that transaction answers `package.transaction` too. The simulation's 900 s covers the same 300 s dpkg lock wait.
 
 A package `dpkg-query` reports as `hold ok installed` is the hold `apt-mark hold` sets. At the asked version a present order is already done, so it answers `0` and leaves the hold. At any other version the hold blocks the change, which is the same refusal a Tool converge makes for a held package, and the primitive answers `package.held`. A removal of a held package answers `package.held` before `dpkg --remove`, because dpkg does not remove a held package. The primitive leaves the hold as the Node set it.
 
