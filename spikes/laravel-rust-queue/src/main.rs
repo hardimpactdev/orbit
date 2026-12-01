@@ -416,6 +416,14 @@ fn main() -> ExitCode {
     let http_port: u16 = var("SPIKE_HTTP_PORT", "18400").parse().unwrap_or(18400);
     let command = std::env::args().nth(1);
     let worker = command.as_deref() == Some("engine:worker");
+    let serving = command.as_deref() == Some("serve");
+    let activity_socket = std::env::var_os("SPIKE_ACTIVITY_SOCKET");
+    let firewall_socket = std::env::var_os("SPIKE_FIREWALL_SOCKET");
+    if serving && activity_socket.is_some() && firewall_socket.is_some() {
+        eprintln!("configure one family socket per serve process");
+        return ExitCode::FAILURE;
+    }
+    let private_activity = serving && activity_socket.is_some();
     let app = Application::configure()
         // laravel-rust reads Laravel's variable names (LOG_CHANNEL, DB_*, REDIS_*, QUEUE_CONNECTION) with its own
         // allowed values, so the Gateway's environment (LOG_CHANNEL=single) stops it booting. Start from an empty
@@ -452,6 +460,13 @@ fn main() -> ExitCode {
                 });
                 return;
             }
+            if private_activity {
+                routing.api(|route| {
+                    route.get("/v1/activities", activity_list::from_gateway);
+                    route.get("/v1/activities/{activity}", activity_http::from_gateway);
+                });
+                return;
+            }
             routing.api(|route| {
                 route.get("/v1/activities", activity_list::list);
                 route.get("/v1/activities/{activity}", activity_http::show);
@@ -485,9 +500,7 @@ fn main() -> ExitCode {
         }
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), false);
     }
-    if command.as_deref() == Some("serve")
-        && let Some(path) = std::env::var_os("SPIKE_FIREWALL_SOCKET")
-    {
+    if serving && let Some(path) = activity_socket.or(firewall_socket) {
         return firewall_ingress::serve(app.try_create().map_err(std::io::Error::other), std::path::Path::new(&path), true);
     }
     app.run()

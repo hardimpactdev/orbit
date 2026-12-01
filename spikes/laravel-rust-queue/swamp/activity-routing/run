@@ -1,0 +1,90 @@
+#!/bin/bash
+# Called by the native workflow inside its private bundle as the disposable web service owner.
+set -euo pipefail
+umask 077
+bundle=$(cd "$(dirname "$0")" && pwd)
+cd "$bundle"
+sha256sum --quiet -c inputs.sha256
+D=$(mktemp -d /tmp/activity-route.XXXXXXXX)
+pids=()
+cleanup() {
+    local rc=$?
+    local children=()
+    if test -f "$D/fpm.pid"; then mapfile -t children < <(pgrep -P "$(cat "$D/fpm.pid")" || true); fi
+    for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+    for pid in "${pids[@]}"; do wait "$pid" || true; done
+    for pid in "${children[@]}"; do test ! -d "/proc/$pid" || { echo "FPM worker $pid remains" >&2; exit 1; }; done
+    if pgrep -f -- "$D" >/dev/null; then echo "fixture processes remain" >&2; exit 1; fi
+    if (( rc != 0 )); then tail -n 8 "$D"/*.log >&2 || true; fi
+    rm -rf -- "$D"
+    test ! -e "$D"
+    echo "fixture removed; processes=0"
+    exit "$rc"
+}
+trap cleanup EXIT
+export D
+mkdir -p "$D"/{cache,storage/logs,storage/framework/views,storage/framework/cache/data,storage/framework/sessions,cli-home}
+export ORBIT_HOME="$D/home" XDG_DATA_HOME="$D/data" XDG_CONFIG_HOME="$D/config" XDG_CACHE_HOME="$D/xdg-cache"
+export APP_ENV=testing APP_DEBUG=false DB_CONNECTION=sqlite DB_DATABASE="$D/gateway.sqlite"
+export APP_CONFIG_CACHE="$D/cache/config.php" APP_PACKAGES_CACHE="$D/cache/packages.php" APP_SERVICES_CACHE="$D/cache/services.php" APP_ROUTES_CACHE="$D/cache/routes.php" APP_EVENTS_CACHE="$D/cache/events.php"
+export LOG_CHANNEL=stderr CACHE_STORE=file ORBIT_GATEWAY_QUEUE_DRIVER=database ORBIT_DOCUMENT_CLEANUP_RUNTIME="$D/documents" LARAVEL_STORAGE_PATH="$D/storage"
+APP_KEY="base64:$(openssl rand -base64 32)"
+export APP_KEY
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+export APP_URL="https://127.0.0.1:$port"
+ln -s "$bundle/stock/apps/gateway" "$D/gateway"
+touch "$DB_DATABASE"
+php "$D/gateway/artisan" migrate --force -q
+for fixture in fixtures.sql list-fixtures.sql; do sqlite3 -bail "$DB_DATABASE" < "$fixture"; done
+sqlite3 -bail "$DB_DATABASE" <<'SQL'
+update nodes set wireguard_ip='127.0.0.1' where id=1;
+update activity_log set subject_type='App\Models\Process', subject_id=9 where id=3;
+insert into operations (id,kind,target_type,target_id,node_id,input,state,status,triggered_by,created_at,updated_at)
+values (10,'tasks.check','task_group',110,1,'{}','{}','succeeded','cli','2026-12-01 06:00:00','2026-12-01 06:00:00');
+SQL
+openssldir="$D/tls"
+mkdir "$openssldir"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=activity-test -addext 'subjectAltName=IP:127.0.0.1' -keyout "$openssldir/key" -out "$openssldir/cert" 2>/dev/null
+printf '{"active_gateway":"activity","gateways":{"activity":{"url":"%s","ca_path":"%s/cert"}}}' "$APP_URL" "$openssldir" >"$D/cli-home/config.json"
+cat >"$D/fpm.conf" <<FPM
+[global]
+pid=$D/fpm.pid
+error_log=$D/fpm.log
+[activity]
+listen=$D/fpm.sock
+pm=static
+pm.max_children=2
+clear_env=no
+catch_workers_output=yes
+access.log=$D/fpm-access.log
+access.format="%f %m %r %s"
+FPM
+cat >"$D/Caddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+$APP_URL {
+    bind 127.0.0.1
+    tls $openssldir/cert $openssldir/key
+    root * $D/gateway/public
+    php_fastcgi unix/$D/fpm.sock {
+        resolve_root_symlink
+    }
+}
+CADDY
+php "$D/gateway/artisan" config:cache -q
+SPIKE_ACTIVITY_SOCKET="$D/activity.sock" SPIKE_TRACE_FAMILY_INGRESS=1 SPIKE_NATIVE_DB="$D/native.sqlite" ./rust-gateway serve > "$D/rust.log" 2>&1 &
+pids+=($!)
+SPIKE_FIREWALL_SOCKET="$D/firewall.sock" SPIKE_TRACE_FAMILY_INGRESS=1 SPIKE_NATIVE_DB="$D/firewall-native.sqlite" ./rust-gateway serve > "$D/firewall.log" 2>&1 &
+pids+=($!)
+php-fpm8.5 -F -y "$D/fpm.conf" > "$D/fpm.out" 2>&1 &
+pids+=($!)
+caddy run --config "$D/Caddyfile" > "$D/caddy.log" 2>&1 &
+pids+=($!)
+for i in {1..100}; do
+    if test -S "$D/activity.sock" && test -S "$D/firewall.sock" && curl --silent --fail --noproxy '*' --cacert "$openssldir/cert" "$APP_URL/up" >/dev/null; then break; fi
+    sleep .1
+done
+python3 probe.py

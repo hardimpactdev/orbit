@@ -109,24 +109,51 @@ async fn show_inner(peer: SocketAddr, activity: String, request_id: &str) -> lar
         Err(denied) => return Ok(denied),
     };
 
+    let Some(row) = find_activity(activity).await? else {
+        return Ok(missing_activity());
+    };
+    if let Some(denied) = gateway_access(&consumer).await? {
+        return Ok(denied);
+    }
+    Ok(show_activity(&row, request_id))
+}
+
+fn missing_activity() -> Answer {
+    error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({}))
+}
+
+fn show_activity(row: &ActivityRow, request_id: &str) -> Answer {
+    (StatusCode::OK, json!({"data": activity_data(row), "meta": {"request_id": request_id}}), None)
+}
+
+/// The private Activity listener accepts only requests already authorized and audited by PHP.
+pub async fn from_gateway(Path(activity): Path<String>, headers: HeaderMap) -> Response {
+    let request_id = request_id(&headers);
+    let result = find_activity(activity).await.map(|row| match row {
+        Some(row) => show_activity(&row, &request_id),
+        None => missing_activity(),
+    });
+    gateway_response("activity:show", &request_id, result)
+}
+
+pub fn gateway_response(command: &str, request_id: &str, result: laravel::Result<Answer>) -> Response {
+    let (status, body, _) = result.unwrap_or_else(|e| {
+        tracing::error!(error = %e, command, "Activity read failed");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "gateway.unhandled", "The gateway could not complete the request.", json!({}))
+    });
+    respond(status, request_id, body)
+}
+
+async fn find_activity(activity: String) -> laravel::Result<Option<ActivityRow>> {
     // Implicit binding: Activity::where('id', $value)->first(), so a non-numeric value simply finds nothing.
-    let found = gateway_db()?
+    gateway_db()?
         .query(
             "select id, request_id, command, caller_node_id, target_node_id, caller_ip, status, duration_ms, exit_code,
                     error_code, subject_type, subject_id, properties, created_at from activity_log where id = ? limit 1",
         )
         .bind(activity)
         .select_one_as::<ActivityRow>()
-        .await?;
-    let Some(row) = found else {
-        return Ok(error(StatusCode::NOT_FOUND, "http.404", "Resource not found.", json!({})));
-    };
-
-    if let Some(denied) = gateway_access(&consumer).await? {
-        return Ok(denied);
-    }
-
-    Ok((StatusCode::OK, json!({"data": activity_data(&row), "meta": {"request_id": request_id}}), None))
+        .await
 }
 
 /// RequireActiveWireGuardPeer: the active Node at the peer address, or the 403 answer.
@@ -225,7 +252,7 @@ pub fn activity_data(row: &ActivityRow) -> Value {
         Some("App\\Models\\Node") => json!("node"),
         Some("App\\Models\\Project") => json!("project"),
         Some("instance") => json!("instance"),
-        Some("App\\Models\\OrbitProcess") => json!("process"),
+        Some("App\\Models\\Process") => json!("process"),
         Some("App\\Models\\FirewallRule") => json!("firewall_rule"),
         Some("App\\Models\\Tool") => json!("tool"),
         _ => Value::Null,
