@@ -36,7 +36,7 @@ Every parent task has a `mode` of `automatic` or `manual`:
 - Proof tasks always stay `manual`.
 - Operators and agents can switch a task's mode at any time through the API, CLI (`orbit task:create --mode`, `orbit task:update --mode`), or MCP.
 - The Tasks board in the web app displays the task mode read-only and offers no toggle.
-- Task agent settings (`implementer` and `reviewer` provider, model, and effort) remain switchable at all times, regardless of mode.
+- Task `mode` does not lock agent settings. Each role's agent settings (`implementer` and `reviewer` provider, model, and effort) stay switchable under the existing per-role thread lock: changeable until that role has its first thread in the task copy, after which updates to that role return `409 tasks.agent_settings_locked`.
 
 ### Per-Node capacity limits and admission lock
 
@@ -53,7 +53,7 @@ The Gateway exposes `POST /api/v1/tasks/drive/claim` in `apps/gateway/routes/api
 
 - Under the Node's admission lock, the endpoint checks remaining capacity and atomically claims the oldest waiting `automatic` task targeting that Node.
 - Claiming transitions the task into `running` and hands it into copy provisioning so no second claim or manual start can race it.
-- No background driver runs yet; `ORB-6771` will call this endpoint on its driving loop once enabled.
+- `automatic` marks a task eligible for FIFO claim; no background driver runs yet, so until `ORB-6771` lands, existing start workflows (`orbit task:start`) still apply.
 
 ### Resume visibility
 
@@ -64,7 +64,7 @@ When a `todo` task already has a healthy task copy and a subtask resumes, the Ga
 The end-to-end driver splits into three coordinated slices:
 
 1. **Foundation (`ORB-6767`, this slice):** `automatic` and `manual` task mode, per-Node capacity cap (`beast: 12`), shared admission lock, `POST /api/v1/tasks/drive/claim`, resume visibility, and read-only board display.
-2. **Approval and merge queue (`ORB-6769`):** Approval commits and merge queue handoff (`orbit task:pr:merge`).
+2. **Approval and merge queue (`ORB-6769`):** Approval commits and merge queue handoff via the Gateway `task:pr-merge` operation (API/MCP, documented in `docs/cli/task/pr-merge.mdx` from `ORB-6769`).
 3. **Background driver (`ORB-6771`):** Automated driving loop that claims waiting `automatic` tasks and advances them through turns, checks, review, and merge.
 
 ## Rejected alternatives

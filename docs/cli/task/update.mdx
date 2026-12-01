@@ -16,7 +16,7 @@ orbit task:update [task] [--title=TEXT] [--brief=TEXT] [--status=STATUS] [--mode
 | `--title=TEXT` | New title. |
 | `--brief=TEXT` | New brief. Moving `backlog` -> `todo` enforces the [todo brief contract](/reference/tasks#todo-brief-contract) (`**Problem:**`, `**Expected outcome:**`, `**Guardrails:**` with list items, optional `**Proof:**`, subtask `**Slice:**`, no unresolved `<Owner:` markers). Updating a `todo` subtask outside `backlog` enforces a non-empty `**Slice:**` section and no `<Owner:` markers. |
 | `--status=STATUS` | `backlog` or `todo`; an external group also accepts its current status or an allowed active status move. Moving `backlog` -> `todo` enforces shape (prefer standalone PRs; never 1 subtask), brief structure, and `command`-or-`Proof` verification. Backlog responses return inline `todo_readiness`. |
-| `--mode=MODE` | `automatic` or `manual`: switch how Orbit drives the task ([ADR 0276](/decisions/0276-drive-every-task-from-todo-to-merged-by-itself)). Switchable at any time via the API, CLI, or MCP. |
+| `--mode=MODE` | `automatic` or `manual` ([ADR 0276](/decisions/0276-drive-every-task-from-todo-to-merged-by-itself)). `automatic` marks the task eligible for FIFO claim (`POST /api/v1/tasks/drive/claim`); until the background driver (`ORB-6771`) lands, existing start workflows still apply. Switchable at any time via the API, CLI, or MCP. |
 | `--preview` | Keep the sandbox running during review. It can change while the task is in `backlog`, waiting, or active. |
 | `--no-preview` | Let the sandbox park during review. Do not combine it with `--preview`. |
 | `--position=N` | A subtask's new position, starting at 1. |
@@ -41,7 +41,7 @@ orbit task:update 5354 --deliverables=deliverables.json --reason="The tools test
 
 In a task copy, the current subtask's deliverables change once after each failed handoff check, with `--reason`. Task activity records the old list, the new list, the reason and the check. The next handoff check runs the new list.
 
-A role's agent values change until the role has its first thread in the task copy; after that, its thread keeps the values it started with.
+A role's agent values change until the role has its first thread in the task copy; after that, its thread keeps the values it started with and updates to that role return `409 tasks.agent_settings_locked`. Switching `--mode` does not lock agent settings.
 
 In a terminal, the task list includes active tasks for a status update. Title and brief selection still uses `backlog` and `todo`. Without a change option, the CLI prompts for a new title. A `--json` or `-n` call without a change option fails with `tasks.update_required`.
 
