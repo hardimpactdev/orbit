@@ -207,17 +207,18 @@ pub fn mysql_grant_ensure(
         &parsed.password_file,
         &parsed.catalog,
     )?;
+    let target = grant_database(&args, &password, &database)?;
     let columns = PRIVILEGES
         .iter()
         .map(|(_, column)| *column)
         .collect::<Vec<_>>()
         .join(", ");
-    let query = format!("SELECT {columns} FROM mysql.db WHERE User = '{role}' AND Host = '%' AND Db = '{database}';\n");
+    let query = format!("SELECT {columns} FROM mysql.db WHERE User = '{role}' AND Host = '%' AND Db = '{target}';\n");
     let held = read_privileges(&args, &password, &query)?;
     if held == wanted {
         return Ok(0);
     }
-    apply_grant(&args, &password, &database, &role, &held, &wanted)?;
+    apply_grant(&args, &password, &target, &role, &held, &wanted)?;
     if read_privileges(&args, &password, &query)? != wanted {
         return Err(Failure::new(DIVERGED, "the grant read back differs"));
     }
@@ -289,10 +290,69 @@ fn read_privileges(args: &[String], password: &str, query: &str) -> Result<Vec<S
     Ok(held)
 }
 
+/// Formats `database` as a literal `MySQL` grant target and `mysql.db.Db` key for the server's `partial_revokes` mode.
+fn grant_database(args: &[String], password: &str, database: &str) -> Result<String, Failure> {
+    if !database.contains(['_', '%']) || read_partial_revokes(args, password)? {
+        Ok(database.to_owned())
+    } else {
+        Ok(escape_grant_database(database))
+    }
+}
+
+/// Reads whether the server treats `_` and `%` literally in database-level grants.
+/// Servers without `partial_revokes` return no rows and interpret wildcards.
+fn read_partial_revokes(args: &[String], password: &str) -> Result<bool, Failure> {
+    let text = run_sql(
+        "mysql",
+        "MYSQL_PWD",
+        args,
+        password,
+        "SHOW GLOBAL VARIABLES WHERE Variable_name = 'partial_revokes';\n",
+        FAILED,
+    )?;
+    match rows(&text)?.as_slice() {
+        [] => Ok(false),
+        [row] => match row.split('\t').collect::<Vec<_>>().as_slice() {
+            [variable, value] if variable.eq_ignore_ascii_case("partial_revokes") => {
+                if value.eq_ignore_ascii_case("ON") || *value == "1" {
+                    Ok(true)
+                } else if value.eq_ignore_ascii_case("OFF") || *value == "0" {
+                    Ok(false)
+                } else {
+                    Err(Failure::new(
+                        FAILED,
+                        "the partial_revokes setting cannot be read",
+                    ))
+                }
+            }
+            _ => Err(Failure::new(
+                FAILED,
+                "the partial_revokes setting cannot be read",
+            )),
+        },
+        _ => Err(Failure::new(
+            FAILED,
+            "the partial_revokes setting cannot be read",
+        )),
+    }
+}
+
+/// Escapes `MySQL` database-grant wildcards so `_` and `%` match only themselves when `partial_revokes` is `OFF`.
+pub(crate) fn escape_grant_database(database: &str) -> String {
+    let mut escaped = String::with_capacity(database.len());
+    for ch in database.chars() {
+        if matches!(ch, '_' | '%') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 fn apply_grant(
     args: &[String],
     password: &str,
-    database: &str,
+    target: &str,
     role: &str,
     held: &[String],
     wanted: &[String],
@@ -309,14 +369,14 @@ fn apply_grant(
         .collect();
     if !revoke.is_empty() {
         let statement = format!(
-            "REVOKE {} ON `{database}`.* FROM '{role}'@'%';\n",
+            "REVOKE {} ON `{target}`.* FROM '{role}'@'%';\n",
             revoke.join(", ")
         );
         run_sql("mysql", "MYSQL_PWD", args, password, &statement, FAILED)?;
     }
     if !grant.is_empty() {
         let statement = format!(
-            "GRANT {} ON `{database}`.* TO '{role}'@'%';\n",
+            "GRANT {} ON `{target}`.* TO '{role}'@'%';\n",
             grant.join(", ")
         );
         run_sql("mysql", "MYSQL_PWD", args, password, &statement, FAILED)?;
