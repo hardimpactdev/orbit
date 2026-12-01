@@ -161,8 +161,14 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `json.ensure` | Keys of one JSON file, each present with a value or absent | Built | The JSON merges of `instance.prepare` |
 | `machine.boot.read` | The kernel boot id of the machine the executor runs on | Built; [its contract](#the-machine-boot-id) | The boot-id read of `fleet.reboot` |
 | `machine.reboot` | One reboot of that machine, once for the order that names the marker file | Built; [its contract](#the-machine-boot-id) | The reboot of `fleet.reboot` |
+| `mysql.database.ensure` | One MySQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
+| `mysql.grant.ensure` | One privilege set of one MySQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `mysql.role.ensure` | One MySQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `package.ensure` | One Debian package at one exact version, or absent | Built; [its contract](#one-debian-package) | The pinned apt install and removal of `tool.install`, `tool.update`, `tool.remove` and `tool.converge` |
 | `posix.acl.ensure` | One entry of the access or default list of one path, or of one folder tree with `scope: tree` (feature `posix.acl.tree`), its hard-linked files with `hard_links: change` (feature `posix.acl.tree_hard_links`) | Built | The `setfacl` calls of `route.publish_site` |
+| `postgres.database.ensure` | One PostgreSQL database, present or absent | Built | The database of `database.create` and `database.destroy` |
+| `postgres.grant.ensure` | One privilege set of one PostgreSQL role on one database, present or absent | Built | The grants of `database.create` and `database_user.create` |
+| `postgres.role.ensure` | One PostgreSQL role, present or absent | Built | The owner of `database.create` and `database_user.create` |
 | `proof.noop` | Nothing: it proves the order path | Built | |
 | `sleep` | The frozen state of one container | Built; [stays one call each](#primitives-that-span-more-than-one-file-or-call) | |
 | `systemd.unit.ensure` | One unit: enabled, running or stopped | Built | `process.ensure_state` for units, `schedule.ensure_timer`, the pool units of `route.publish_site`, the unit starts of `instance.t3` and `instance.fleet_ready` |
@@ -388,8 +394,14 @@ Each targets the Node; `file.ensure`, `file.read` and `account.read` may instead
 | `json.ensure` | Path, owner and mode, and `keys`: each a `pointer` with `state` `present` and a `value`, or `absent` | Sets or removes each key, writes a changed file as `file.ensure` does, and reads it back. See below. |
 | `machine.boot.read` | No fields | Reads `/proc/sys/kernel/random/boot_id` and answers `{"boot_id"}`. Changes nothing. See [The machine boot id](#the-machine-boot-id). |
 | `machine.reboot` | `marker`, one absolute path | Writes the order's nonce and the current boot id, syncs that file, then runs `/usr/bin/systemctl reboot` once for the order. See [The machine boot id](#the-machine-boot-id). |
+| `mysql.database.ensure` | `host`, `port`, `user`, `password_file`, `catalog`, `database`, `state` `present` or `absent` | Creates or drops that one database and reads it back. See [Databases](#databases). |
+| `mysql.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
+| `mysql.role.ensure` | The session fields, `role`, `state` `present` or `absent` | Creates, unlocks or drops that account at host `%` and reads it back. See [Databases](#databases). |
 | `package.ensure` | `package`, and `state` `present` with one `version` or `absent` | Reads the installed version with `dpkg-query`, installs or removes only that package, and reads it back. See [One Debian package](#one-debian-package). |
 | `posix.acl.ensure` | One absolute path; exactly one of `user` and `group`; `rwx` permissions, where `X` is search on folders and executables; `default`; `optional`; `scope` `path` (the default) or `tree`; `mask` `widen` (the default), `keep` or `recalculate`; and, with `tree` only, `mask` `keep`, `owner`, `walk` `{special_files}` and `hard_links` `skip` or `change` (see the features below) | Reads each list through the path's own descriptor and sets the entry only where it or the mask differs. With `path`, nothing below the path changes. Answers `{changes, skipped_mounts, skipped_hard_links}`; `tree` adds `{skipped_links, skipped_special_files, skipped_foreign_owner, skipped_inaccessible, skipped_unreachable, skipped}`. |
+| `postgres.database.ensure` | The session fields, `database`, `state`, and `owner` when `present` | Creates the database, changes its owner, or drops it, and reads it back. See [Databases](#databases). |
+| `postgres.grant.ensure` | The session fields, `database`, `role`, `state`, and for `present` a `privileges` list | Grants or revokes that privilege set and reads it back. See [Databases](#databases). |
+| `postgres.role.ensure` | The session fields, `role`, `state` `present` or `absent` | Creates the role, corrects its rights, or drops it, and reads it back. See [Databases](#databases). |
 | `ca.trust.ensure` | A `<name>.crt`, exactly one PEM certificate and its owner and mode, or `absent` | Places a certificate that openssl reads in `/usr/local/share/ca-certificates/` and runs the plain updater after a change |
 | `systemd.unit.ensure` | Unit, `enabled`, `state` `running` or `stopped`, and `budget_ms` from 1 s to 300 s; with `strict` (features `systemd.unit.strict` and `systemd.unit.strict_parity`) also `report`, `final_stop` and an absent `state`, and `at` (feature `systemd.unit.ensure_at`, [Row 2 options](#row-2-options)) | Reads the unit with `systemctl show`, changes only what differs, reads it back; an unreadable unit fails. See below for `strict`. |
 | `systemd.unit.read` | Plain `unit`, `budget_ms` from 1 s to 300 s for each call, and optionally `replay: "first"` and `at` (feature `systemd.unit.read_at`) | Reads the unit and changes nothing; answers `{"load_state", "active_state", "unit_file_state", "invocation_id"}` (`output`) |
@@ -554,6 +566,30 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `host.input_invalid` | The read's input is not `{}`, or the reboot's input is not `{"marker"}` with one absolute path, or the nonce is not 32 lowercase hex digits. Nothing is read or written. |
 | `machine.boot_read_failed` | The boot id file is missing, a link, a folder, or not one UUID line |
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
+#### Databases
+
+`mysql.database.ensure`, `mysql.role.ensure` and `mysql.grant.ensure` each converge one MySQL object. `postgres.database.ensure`, `postgres.role.ensure` and `postgres.grant.ensure` do the same for PostgreSQL. The object is present or absent. Each action is receipt-fenced and targets the Node. The Gateway names the object and the session that reaches the server. The executor runs `mysql` or `psql` with a fixed argument list.
+
+The session is `host`, `port`, `user`, `password_file` and `catalog`. `host` is a host name or address of at most 253 bytes and does not start with `-`. `port` is from 1 to 65535. `user`, `catalog`, and every database, role and owner are one unquoted identifier: a letter or `_`, then letters, digits or `_`. A MySQL name holds at most 64 bytes and a PostgreSQL name at most 63. Any other name, a second field, or an unknown field fails `host.input_invalid` before a client starts.
+
+The password file is an absolute path. The executor opens it without following a link, reads at most 4096 bytes, and drops one trailing newline. It passes those bytes as `MYSQL_PWD` or `PGPASSWORD` and clears the rest of the environment except `PATH`. The password stays out of the argument list, the receipt, the result and the log. A missing file, a link, an empty file, or anything other than a plain file fails `mysql.password_unreadable` or `postgres.password_unreadable`.
+
+`mysql` runs as `mysql --no-defaults --skip-commands --skip-system-command --protocol=TCP --host <host> --port <port> --user <user> --database <catalog> --batch --skip-column-names`. `psql` runs as `psql --no-psqlrc --host <host> --port <port> --username <user> --dbname <catalog> --no-align --tuples-only --quiet --set=ON_ERROR_STOP=1`. The statement is the client's standard input. Each call is limited to 30 seconds. `--skip-commands` and `--skip-system-command` keep MySQL from running client commands, and `--no-psqlrc` keeps psql from reading a startup file. The statements are fixed in Rust.
+
+| Action | Present | Absent |
+| --- | --- | --- |
+| `mysql.database.ensure` | The named database exists | The named database is gone |
+| `mysql.role.ensure` | The account role at host `%` exists and is unlocked | That account is gone |
+| `mysql.grant.ensure` | The role holds exactly the named privileges on that database | The role holds none of the managed privileges on that database |
+| `postgres.database.ensure` | The named database exists and `owner` owns it | The named database is gone |
+| `postgres.role.ensure` | The role can log in, and it is not a superuser and cannot create databases, create roles or replicate | The role is gone |
+| `postgres.grant.ensure` | The role holds exactly the named database privileges | The role holds none of `CONNECT`, `CREATE` and `TEMPORARY` on that database |
+
+A MySQL grant names a non-empty subset of `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `REFERENCES`, `INDEX`, `ALTER`, `CREATE TEMPORARY TABLES`, `LOCK TABLES`, `EXECUTE`, `CREATE VIEW`, `SHOW VIEW`, `CREATE ROUTINE`, `ALTER ROUTINE`, `EVENT` and `TRIGGER`, with no duplicates. A PostgreSQL grant names a non-empty subset of `CONNECT`, `CREATE` and `TEMPORARY`. An absent grant names no privilege list. The read compares the held set with the named set, grants what is missing, revokes what is extra, and reads the set again.
+
+A statement names one database, one role, or one role on one database. A neighboring database or role stays as it was. A new role gets no password, so credential issuance stays with the Gateway. A database create does not create its owner, and a grant does not create the role or the database. A client that fails answers `mysql.ensure_failed` or `postgres.ensure_failed`. A read-back that differs answers `mysql.not_converged` or `postgres.not_converged`. The detail stays in the log.
+
+A repeat that already holds the state runs the read and answers 0. Each action meets the [five conditions](#what-a-primitive-may-be): one database, one role, or one privilege set on one database for one role; a name that describes that object; every host, port, user, path and name from the Gateway; a read, a change only where the object differs, and a read-back; and a client and statements fixed in Rust.
 
 #### Inside an instance
 
