@@ -1,0 +1,37 @@
+sequenceDiagram
+  %% status: draft
+  %% command: instance:setup
+  %% kind: instance.run_steps
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=ingress tone=blue
+  %% lane R icon=gateway pill=worker tone=purple
+  %% lane N icon=server pill=target tone=amber
+  participant CLI as CLI / MCP<br/>HTTP clients
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>admission · worker
+  participant N as app-dev Node<br/>runner blocked
+  CLI->>GW: Run Project setup
+  %%> POST /api/v1/instances/{instance}/setup accepts an active development checkout. PHP keeps peer authentication and access to the owning Node.
+  GW->>R: Admit immutable list
+  %%> Capture the ordered Project list and its configuration and command digests, the non-root execution account, safe checkout directory, optional seed metadata and per-member timeouts. Persist the target lock and Rust owner with one Operation.
+  R-->>GW: Committed Operation
+  %%> Return the admitted setup Operation without command text in its public data.
+  GW-->>CLI: HTTP 202<br/>Operation ID
+  %%> The existing Operation poll reports progress and terminal result.
+  R->>R: Revalidate admitted plan
+  %%> Re-resolve Project, Node and checkout. Check configuration and step digests, exact account, environment and seed. Resolve the Gateway-owned named commands only as stock does.
+  R->>R: Require setup runner<br/>blocked at spike pin
+  %%> Stock project steps are authorized programs. The typed signed executor action registry has no contract to run these programs and the primitive rules forbid a command or script in an order. An approved execution boundary for this existing feature is required before Rust can dispatch.
+  loop Ordered Project steps
+    R->>N: Run one admitted member<br/>future runner contract
+    %%> Rust would drive one bounded invocation as the captured account in the checkout, with the stock Instance and seed metadata. Suppress stdout and redact stderr. This row is an unimplemented contract, not an available NATS action.
+    N-->>R: Confirm member outcome
+    %%> Require one correlated result per executed member before advancing. Preserve the first failure outcome and timeout/missing-program distinction. Later members consume earlier effects and cannot run in parallel.
+  end
+  R->>R: Project setup result
+  %%> Finish only after the ordered list has succeeded, with the stock no-op flag for an empty list. Keep the existing setup state and error projection.
+  CLI->>GW: Read Operation
+  %%> Poll the ordinary authorized Operation endpoint.
+  GW-->>CLI: Succeeded<br/>setup outcome
+  %%> Return the outcome with the existing envelope and scoped diagnostics.
