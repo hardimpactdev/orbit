@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -63,9 +64,9 @@ def write(path, data, uid, gid, mode):
 
 
 def resolved(path, target):
-    """A link target as the absolute path it names from the link's folder, without following any link: a relative and an absolute
-    form of the same file are equal."""
-    return os.path.normpath(os.path.join(os.path.dirname(path), target))
+    """A link target as the absolute path it names from the directory that actually contains the link, without following the
+    target itself: a relative and an absolute form of the same file are equal."""
+    return os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(path)), target))
 
 
 def held_target(path):
@@ -110,18 +111,23 @@ def installed(package):
 
 
 def folder_held(value):
-    """Whether the folder holds exactly these files with this content, its `.skills` folder and no link: a seed run then leaves it
-    as it is."""
+    """Whether the folder holds exactly these files with this content, its `.skills` folder, readable files, traversable
+    directories and no link: a seed run then leaves it as it is."""
     base = value["path"]
     if os.path.islink(base) or not os.path.isdir(base) or not os.path.isdir(base + "/.skills"):
         return False
     held = {}
     for top, dirs, names in os.walk(base):
+        if (stat.S_IMODE(os.lstat(top).st_mode) & 0o555) != 0o555:
+            return False
         for name in dirs + names:
             if os.path.islink(os.path.join(top, name)):
                 return False
         for name in names:
             full = os.path.join(top, name)
+            st = os.lstat(full)
+            if not stat.S_ISREG(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o444) != 0o444:
+                return False
             held[os.path.relpath(full, base)] = open(full, "rb").read()
     return held == {entry["path"]: entry["content"].encode() for entry in value["files"]}
 

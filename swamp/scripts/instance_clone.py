@@ -487,9 +487,9 @@ def main():
         code, _, kind = result.stdout.strip().partition(" ")
         if code == "404":
             return None
-        if result.returncode or code != "200":
+        if result.returncode or code != "200" or not kind:
             raise RuntimeError(refused)
-        return kind or "unknown"
+        return kind
 
     def file_read(path, refused):
         """A regular file of the copy with its owner and mode, from the files API, or None when it is missing. The headers go to stderr,
@@ -1019,9 +1019,39 @@ def main():
                                         + "&path=" + urllib.parse.quote(item["link"])], check=False)
                             if held.returncode:
                                 raise RuntimeError("instance.clone_trust_unavailable")
-                            here = os.path.dirname(item["link"])
-                            if os.path.normpath(os.path.join(here, held.stdout.rstrip("\n"))) == os.path.normpath(os.path.join(here, item["target"])):
+                            held_target = held.stdout.rstrip("\n")
+                            if held_target == item["target"]:
                                 continue
+                            if held_target.startswith("/") and item["target"].startswith("/"):
+                                if os.path.normpath(held_target) == os.path.normpath(item["target"]):
+                                    continue
+                            else:
+                                # Resolve parent symlinks so relative targets are compared from the directory that actually contains the link.
+                                cur = "/"
+                                pending = [p for p in os.path.dirname(item["link"]).split("/") if p and p != "."]
+                                hops = 0
+                                while pending:
+                                    part = pending.pop(0)
+                                    if part == "..":
+                                        cur = os.path.dirname(cur)
+                                        continue
+                                    nxt = os.path.join(cur, part)
+                                    if file_type(nxt, "instance.clone_trust_unavailable") == "symlink":
+                                        hops += 1
+                                        if hops > 40:
+                                            raise RuntimeError("instance.clone_trust_unavailable")
+                                        sym = run(["incus", "query", "--raw", "/1.0/instances/" + name + "/files?project=" + urllib.parse.quote(container["project"])
+                                                   + "&path=" + urllib.parse.quote(nxt)], check=False)
+                                        if sym.returncode:
+                                            raise RuntimeError("instance.clone_trust_unavailable")
+                                        sym_target = sym.stdout.rstrip("\n")
+                                        if sym_target.startswith("/"):
+                                            cur = "/"
+                                        pending = [p for p in sym_target.split("/") if p and p != "."] + pending
+                                    else:
+                                        cur = nxt
+                                if os.path.normpath(os.path.join(cur, held_target)) == os.path.normpath(os.path.join(cur, item["target"])):
+                                    continue
                         change(project + ["file", "create", "--type=symlink", "--force", name + item["link"], item["target"]])
                         continue
                     if "entry" in item:

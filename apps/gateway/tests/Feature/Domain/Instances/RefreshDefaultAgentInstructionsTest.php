@@ -2,10 +2,16 @@
 
 declare(strict_types=1);
 
+use App\Actions\Instances\StartDevelopmentInstanceCreateAction;
+use App\Data\Instances\CreateInstanceData;
 use App\Domain\Extensions\ExtensionStore;
+use App\Domain\Instances\Deployment\ContainerDeployOutcome;
+use App\Domain\Instances\Deployment\InstanceDeployProjection;
+use App\Domain\Instances\DevelopmentInstanceCreateAdmission;
 use App\Domain\Instances\InstanceAgentInstructions;
 use App\Domain\Instances\InstancePlacement;
 use App\Domain\Instances\InstanceRuntimePowerState;
+use App\Domain\Instances\InstanceState;
 use App\Domain\Instances\PhpSymbolIndexRefresh;
 use App\Domain\Instances\Power\InstanceSleep;
 use App\Domain\Instances\Power\InstanceWake;
@@ -14,6 +20,7 @@ use App\Domain\Proof\ProofSeeds;
 use App\Domain\Shared\ResourceOperationException;
 use App\Jobs\Instances\RefreshDefaultAgentInstructions;
 use App\Models\Instance;
+use App\Models\InstanceDeployment;
 use App\Models\InstanceRuntime;
 use App\Models\Operation;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -22,6 +29,7 @@ use Orbit\Extensions\Documents\Actions\DocumentTreeAction;
 use Orbit\Extensions\Documents\Models\ProjectDocumentEntry;
 use Orbit\Extensions\Documents\Models\ProjectDocumentUpload;
 use Orbit\Extensions\Documents\Models\ProjectDocumentVersion;
+use Tests\Support\SeededAgentDigest;
 
 require_once __DIR__.'/AgentInstructionsHelpers.php';
 
@@ -216,4 +224,103 @@ it('refreshes a nested-fleet default\'s seed too, under the seed hold that its p
         ->and(ProofSeeds::SeedWriters)->toContain(PhpSymbolIndexRefresh::Kind);
     // An index run on that default stays refused: only the deployment and the instruction refresh take its seed.
     expect(fn () => app(PhpSymbolIndexRefresh::class)->start($default->refresh(), null, null))->toThrow(ResourceOperationException::class);
+});
+
+it('checks the source default digest on a failed create retry before cloning', function (): void {
+    $default = instructedDefault();
+    $default->runtime()->firstOrFail()->forceFill(['seed_agent_digest' => 'old-digest'])->saveQuietly();
+    $reserved = Instance::query()->create([
+        'project_id' => $default->project_id, 'node_id' => $default->node_id, 'name' => 'retry-copy',
+        'source_layout' => $default->source_layout, 'checkout_path' => '/srv/workspace',
+        'status' => InstanceState::Reserved, 'first_setup_pending' => true,
+    ]);
+    InstanceRuntime::query()->create([
+        'instance_id' => $reserved->id, 'node_id' => $default->node_id, 'incus_project' => 'orbit-instances',
+        'container_name' => 'instance-'.$reserved->id, 'bridge_address' => '10.253.0.99',
+        'runtime_version' => '1', 'agent_version' => '1', 'power_state' => InstanceRuntimePowerState::Stopped,
+        'clone_source_instance_id' => $default->id, 'idmap_size' => 101000000,
+    ]);
+    instructedDocument($this, $default->project_id, 'agent/AGENTS.md', "Changed.\n");
+    Queue::fake();
+
+    $data = new CreateInstanceData(projectId: $default->project_id, nodeId: $default->node_id, name: 'retry-copy', root: null, domain: null, branch: null);
+    expect(fn () => app(StartDevelopmentInstanceCreateAction::class)->execute($data, 'operator', null))
+        ->toThrow(ResourceOperationException::class, 'bringing its seed to the current agent instructions');
+});
+
+it('allows a verified last-good seed when wanted is null, but refuses an unknown digest', function (): void {
+    $default = instructedDefault();
+    $admission = app(DevelopmentInstanceCreateAdmission::class);
+
+    $default->runtime()->firstOrFail()->forceFill(['seed_agent_digest' => 'verified-digest'])->saveQuietly();
+    $admission->assertAgentSeed($default->refresh(), null);
+    expect(true)->toBeTrue();
+
+    $default->runtime()->firstOrFail()->forceFill(['seed_agent_digest' => null])->saveQuietly();
+    Queue::fake();
+    expect(fn () => $admission->assertAgentSeed($default->refresh(), null))
+        ->toThrow(ResourceOperationException::class, 'bringing its seed to the current agent instructions');
+    expect(Queue::pushed(RefreshDefaultAgentInstructions::class))->toHaveCount(0);
+});
+
+it('records a promoted seed digest from a successful container deployment', function (): void {
+    SeededAgentDigest::$enabled = false;
+    try {
+        $default = instructedDefault();
+        $runtime = $default->runtime()->firstOrFail();
+        $runtime->forceFill(['seed_taken_at' => now()->subMinutes(10), 'seed_agent_digest' => 'digest-a'])->saveQuietly();
+        $history = InstanceDeployment::query()->create([
+            'instance_id' => $default->id, 'project_id' => $default->project_id, 'node_id' => $default->node_id,
+            'branch' => 'main', 'status' => 'running', 'started_at' => now()->subMinute(),
+        ]);
+        $operation = Operation::query()->create([
+            'kind' => 'instance.deploy', 'target_type' => 'instance', 'target_id' => $default->id,
+            'node_id' => $default->node_id, 'status' => OperationStatus::Running,
+            'started_at' => now()->subMinute(),
+            'state' => ['swamp_run_id' => 'deploy-run'],
+            'input' => ['deployment' => ['variant' => 'container', 'home' => '/srv/workspace', 'container' => ['processes' => []], 'history_id' => $history->id]],
+        ]);
+        app(InstanceDeployProjection::class)->apply($operation, [
+            'run_id' => 'deploy-run', 'status' => 'succeeded',
+            'started_at' => now()->subMinute()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+            'result' => ['steps' => [ContainerDeployOutcome::ResultStep => ['stdout' => json_encode([
+                'commit' => str_repeat('d', 40), 'seed_promoted' => true, 'seed_agent_digest' => 'digest-b',
+            ], JSON_THROW_ON_ERROR)]]],
+        ]);
+
+        expect($runtime->refresh()->seed_agent_digest)->toBe('digest-b')
+            ->and($runtime->seed_taken_at)->not->toBeNull();
+    } finally {
+        SeededAgentDigest::$enabled = true;
+    }
+});
+
+it('records a promoted seed digest even when a refresh or deployment fails after promotion', function (): void {
+    $default = instructedDefault();
+    $runtime = $default->runtime()->firstOrFail();
+    $runtime->forceFill(['seed_taken_at' => now()->subMinutes(10), 'seed_agent_digest' => 'digest-a'])->saveQuietly();
+
+    $refresh = Operation::query()->create([
+        'kind' => PhpSymbolIndexRefresh::Kind, 'target_type' => 'instance', 'target_id' => $default->id,
+        'node_id' => $default->node_id, 'status' => OperationStatus::Running,
+        'started_at' => now()->subMinute(), 'state' => ['swamp_run_id' => 'fail-refresh'], 'input' => [],
+    ]);
+    app(PhpSymbolIndexRefresh::class)->apply($refresh, [
+        'run_id' => 'fail-refresh', 'status' => 'failed',
+        'started_at' => now()->subMinute()->toIso8601String(), 'finished_at' => now()->toIso8601String(),
+        'result' => ['seed_promoted' => true, 'seed_agent_digest' => 'digest-b'],
+    ]);
+    expect($runtime->refresh()->seed_agent_digest)->toBe('digest-b');
+
+    [, $failedDeployPayload] = ContainerDeployOutcome::from([
+        'status' => 'failed',
+        'result' => [
+            'summary' => ['failed_steps' => ['Seed the container']],
+            'steps' => [ContainerDeployOutcome::ResultStep => ['stdout' => json_encode([
+                'seed_promoted' => true, 'seed_agent_digest' => 'digest-c',
+            ], JSON_THROW_ON_ERROR)]],
+        ],
+    ]);
+    expect($failedDeployPayload['seed_promoted'])->toBeTrue()
+        ->and($failedDeployPayload['seed_agent_digest'])->toBe('digest-c');
 });

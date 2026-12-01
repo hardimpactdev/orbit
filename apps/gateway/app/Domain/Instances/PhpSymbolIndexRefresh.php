@@ -93,10 +93,9 @@ final readonly class PhpSymbolIndexRefresh implements DirectOperationProjection
     public function apply(Operation $operation, array $data): Operation
     {
         $result = is_array($data['result'] ?? null) ? $data['result'] : [];
-        // A run that promoted a seed: the runtime records its time and the agent digest its manifest holds.
-        if (($data['status'] ?? null) === 'succeeded') {
-            RefreshDefaultAgentInstructions::recordSeed($operation, $result, takenAt: true);
-        }
+        // A run that promoted a seed: the runtime records its time and the agent digest its manifest holds,
+        // even when a later step fails after promotion.
+        RefreshDefaultAgentInstructions::recordSeed($operation, $result, takenAt: true);
 
         return app(DirectOperation::class)->project($operation,
             [...$data, 'error_code' => $result['error_code'] ?? $data['error_code'] ?? null], $result);

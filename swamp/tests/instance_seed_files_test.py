@@ -162,6 +162,54 @@ class SeedFilesTest(unittest.TestCase):
 
         self.assertEqual(seed.certificates(pem + pem), [digest('AAAABBBB')])
 
+    def test_folder_held_rejects_unreadable_file_and_untraversable_skill_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root) / 'agent'
+            skill = base / '.skills' / 'demo'
+            skill.mkdir(parents=True)
+            agents = base / 'AGENTS.md'
+            agents.write_text('hello\n')
+            item = {'path': str(base), 'files': [{'path': 'AGENTS.md', 'content': 'hello\n'}]}
+
+            os.chmod(base, 0o755)
+            os.chmod(base / '.skills', 0o755)
+            os.chmod(skill, 0o755)
+            os.chmod(agents, 0o644)
+            self.assertTrue(seed.folder_held(item))
+
+            os.chmod(agents, 0o600)
+            self.assertFalse(seed.folder_held(item))
+            os.chmod(agents, 0o644)
+
+            os.chmod(skill, 0o700)
+            self.assertFalse(seed.folder_held(item))
+            os.chmod(skill, 0o755)
+
+    def test_link_comparison_uses_real_parent_directory_when_parent_is_a_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / 'home'
+            real_claude = home / '.config' / 'claude'
+            agent_dir = home / '.config' / 'orbit' / 'agent'
+            real_claude.mkdir(parents=True)
+            agent_dir.mkdir(parents=True)
+            (agent_dir / 'AGENTS.md').write_text('hello\n')
+            os.symlink(str(real_claude), str(home / '.claude'))
+
+            link_path = str(home / '.claude' / 'CLAUDE.md')
+            target = str(agent_dir / 'AGENTS.md')
+
+            # Relative target valid from ~/.config/claude (real parent) is kept untouched.
+            os.symlink('../orbit/agent/AGENTS.md', link_path)
+            before = os.lstat(link_path).st_ino
+            seed.link(link_path, target)
+            self.assertEqual(os.lstat(link_path).st_ino, before)
+
+            # Relative target that only looks right lexically from ~/.claude is dangling and must be replaced.
+            os.unlink(link_path)
+            os.symlink('../.config/orbit/agent/AGENTS.md', link_path)
+            seed.link(link_path, target)
+            self.assertEqual(os.readlink(link_path), target)
+
 
 if __name__ == '__main__':
     unittest.main()

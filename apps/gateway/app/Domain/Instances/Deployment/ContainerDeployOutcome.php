@@ -95,6 +95,12 @@ final readonly class ContainerDeployOutcome
         if ($refresh !== null) {
             $payload['fleet_refresh'] = $refresh;
         }
+        // The promoted seed's agent digest, read from its own manifest in the play (RefreshDefaultAgentInstructions::recordSeed),
+        // recorded even when a later step (such as restarting Processes) fails after promotion.
+        if (($file['seed_promoted'] ?? null) === true) {
+            $payload['seed_promoted'] = true;
+            $payload['seed_agent_digest'] = is_string($file['seed_agent_digest'] ?? null) ? $file['seed_agent_digest'] : null;
+        }
         $status = ValidatedData::nullableString($data['status'] ?? null);
         if ($status === 'succeeded') {
             $payload['commit'] = is_string($file['commit'] ?? null) ? $file['commit'] : null;
@@ -103,11 +109,6 @@ final readonly class ContainerDeployOutcome
                 if (is_bool($file[$fact] ?? null)) {
                     $payload[$fact] = $file[$fact];
                 }
-            }
-            // The promoted seed's agent digest, read from its own manifest in the play (RefreshDefaultAgentInstructions::recordSeed).
-            if (($file['seed_promoted'] ?? null) === true) {
-                $payload['seed_promoted'] = true;
-                $payload['seed_agent_digest'] = is_string($file['seed_agent_digest'] ?? null) ? $file['seed_agent_digest'] : null;
             }
             // The probe found the checkout already past the commit: the run kept it as it was and changed nothing, so `commit` is the
             // checkout's HEAD, which the probe read.

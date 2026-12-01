@@ -382,6 +382,9 @@ final readonly class StartDevelopmentInstanceCreateAction
         if ($instance instanceof Instance) {
             $runtime = $instance->runtime()->first();
             $source = $runtime?->clone_source_instance_id === null ? null : Instance::query()->findOrFail($runtime->clone_source_instance_id);
+            if ($runtime !== null && $source instanceof Instance && $instance->status !== InstanceState::Active) {
+                $this->admission->readyDefault($project, $source, $agentDigest);
+            }
 
             return [$runtime !== null, $source];
         }
