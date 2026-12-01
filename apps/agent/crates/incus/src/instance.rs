@@ -263,7 +263,7 @@ pub(crate) fn admitted(key: &str, value: &str) -> bool {
 }
 
 /// A positive whole number without a leading zero, at most nine digits.
-fn count(value: &str) -> bool {
+pub(crate) fn count(value: &str) -> bool {
     !value.is_empty() && value.len() <= 9 && !value.starts_with('0') && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
