@@ -2,7 +2,8 @@
 //!
 //! `GET` answers the document. `POST` to a collection stores the body at `<collection>/<name><query>`. `PUT` and `PATCH`
 //! replace the keys they carry, under the `ETag` of the last read, and `PATCH` merges a `config` object (an empty value
-//! removes that key). `DELETE` removes the document. A write whose `If-Match` is not the current `ETag` answers 412 and
+//! removes that key). A network `PATCH` that omits `description` clears it, as Incus does when `networkPatch` delegates
+//! to `networkPut`. `DELETE` removes the document. A write whose `If-Match` is not the current `ETag` answers 412 and
 //! changes nothing.
 
 use std::collections::BTreeMap;
@@ -225,6 +226,10 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     object.entry("description").or_insert_with(|| json!(""));
     object.entry("config").or_insert_with(|| json!({}));
     object.entry("used_by").or_insert_with(|| json!([]));
+    // A network created through the API is managed. Incus sets that; the request does not carry it.
+    if collection == "/1.0/networks" {
+        object.entry("managed").or_insert(json!(true));
+    }
     state.docs.insert(
         key,
         Doc {
@@ -271,6 +276,10 @@ fn write(
         }
         object.insert(key.clone(), value.clone());
     }
+    // `networkPut` merges config the request omits, then stores the request's description, which is empty when omitted.
+    if method == "PATCH" && body.get("description").is_none() && network_document(target) {
+        object.insert("description".to_owned(), json!(""));
+    }
     state.docs.insert(
         target.to_owned(),
         Doc {
@@ -280,6 +289,15 @@ fn write(
         },
     );
     (200, stored, Some(tag(version)))
+}
+
+/// One network document, not the collection and not a sub-resource such as leases.
+fn network_document(target: &str) -> bool {
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    matches!(
+        path.strip_prefix("/1.0/networks/"),
+        Some(name) if !name.is_empty() && !name.contains('/')
+    )
 }
 
 fn tag(version: u32) -> String {
