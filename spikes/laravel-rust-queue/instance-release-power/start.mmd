@@ -3,6 +3,7 @@ sequenceDiagram
   %% Existing (draft): docs/cli/instance/start.mmd @ 37817be0428ab212add9db0330199daadb86c9f5
   %% Existing (draft): docs/cli/instance/container/start-engine.mmd @ ce403f211d095b772e35e4d310939027e11320ed
   %% Review and proposed native case: start-review.md
+  %% R1 chart: b5dce408a7d9b7a250b364faef9910499f93dbf9 at 9099e4097eb7befe50bad760c6e2f06466477324
   %% status: draft
   %% command: instance:wake
   %% kind: instance.start
@@ -27,33 +28,61 @@ sequenceDiagram
   %%> 5. In launch_children.wake_operation_id store id, key and owned. Validate Node, Instance, accepted kind and triggering caller. Mark owned child's conn_launch_owner; a later join marks wake_shared. Wait for this child's terminal status.
   GW->>EN: Deliver durable start
   %%> 6. Rust selects and persists the whole executable plan against Node actions, optional features, target kinds and a tunnel-ready seed before the first order. Stock queues operation-instance-start.
-  EN->>N: Read the guarded copy
-  %%> 7. Signed incus.instance.read (expanded state/config, NICs and devices), pool and named volume reads can overlap. Rust validates exact nested allowlist, root size, egress guards, own inner disk, storage and placement.
-  N-->>GW: Return guard facts
-  %%> 8. Keep first acceptable identities and correlate all reads. Missing or foreign volume, unsafe device or network refuses before boot.
-  GW->>EN: Resolve boot or resume
-  %%> 9. Stopped managed boot discards scoped power state first. Running skips discard. A frozen clone owing fleet work resumes on the admitted owner; failed wake/container_stopped can hand back to verified boot, same child.
-  EN->>N: Prepare and boot the copy
-  %%> 10. Sign discard where required; await its receipt before boot. Converge allowed autostart and swap keys, root, presented hostname and recorded server drop-in before boot. Start only this verified copy. Converge app account, names and proxy environment where required.
-  N-->>GW: Return ordered receipts
-  %%> 11. Each guard, path and state mutation has its own durable step or a documented existing executor action. Recheck Incus Running. Loss of an issued lifecycle result retains its fence.
-  GW->>EN: Release post-boot work
-  %%> 12. Club key requires a running copy and the admitted target; use the approved secret path into /run. Require delivery outcome before fleet readiness. Determine enabled boot units from the guest.
-  EN->>N: Deliver key and read units
-  %%> 13. Use instance.club_key on the copy's Node-part and observe its outcome, never the material. Enumerate boot-enabled Process units; wait for FrankenPHP and each applicable unit to be active with empty Job. An active-only answer is insufficient.
-  N-->>GW: Return readiness facts
-  %%> 14. Bound each unit observation and poll separately. The key and boot-unit reads can overlap only after shared guest setup and where the targets are disjoint.
-  GW->>EN: Open the app gate
-  %%> 15. After the boot units answer, remove this Instance's marker with file.ensure absent. Await that receipt before the inner fleet phase. Later fleet failure leaves the marker removed.
-  EN->>N: Check and start guests
-  %%> 16. Reuse the instance.fleet composition inside the start plan. Read all three guests through the verified inner Incus socket; only after all reads start stopped guests independently. These steps belong to the start.
-  EN->>N: Verify the fleet tunnel
-  %%> 17. After guest receipts, read wants link and unit marker independently; observe tunnel unit, restart a failed run once and re-read. Probe Doctor until healthy, then GET Nodes. Rust checks the admitted list is online under the fleet deadline.
+  Note over EN: Gate the recorded child<br/>Stopped nested case blocked at pin
+  %%> 7. After the parent records the owned wake slot, require all scoped actions and optional inputs on its exact Node, the Club key path, the tunnel-ready seed, preboot guards and both bounded readiness reads. At this pin stop before discard, config changes, boot, key delivery or marker removal. Zero Node orders.
+  opt only with the complete child plan
+  EN->>N: Read outer copy
+  %%> 8. incus.instance.read on the recorded project/name. Observe state, local/expanded config and effective devices. Bind the nested allowlist, root and egress checks to this copy.
+  EN->>N: Read the storage pool
+  %%> 9. Check the admitted pool. This read can overlap the outer copy and volume observations.
+  EN->>N: Read each admitted volume
+  %%> 10. One read per named volume. Verify the inner disk belongs to this copy before any lifecycle change.
+  EN->>N: Discard scoped power state
+  %%> 11. For the selected physically stopped, managed boot issue discard.fenced for this child and await its receipt. A running copy skips discard. A frozen clone owing fleet work requires the admitted resume branch. Only container_stopped hands it back to verified boot on the same child.
+  Note over EN,N: Preboot config blocked<br/>Guard each admitted key at pin
+  %%> 12. Compare boot.autostart and limits.memory.swap with effective config. Change each differing admitted key separately. Only grow a qualifying smaller root and recheck all effective NIC guards. The existing start input cannot express this guarded sequence.
+  Note over EN,N: Prepare the presented name
+  %%> 13. For a stopped clone without pending templates, read /etc/hostname, /etc/machine-info and /etc/hosts separately. Render the desired names and write each changed file. Preserve an absent hosts file.
+  Note over EN,N: Preboot drop-in blocked<br/>Guard stopped guest write at pin
+  %%> 14. For an already-booted stopped clone with no pending Incus template, push the recorded 20-orbit-server.conf when supplied, with parent, owner 0:0 and admitted mode. The full stopped-guest guard and write must precede boot.
+  EN->>N: Boot the verified copy
+  %%> 15. Start the admitted Incus copy only after all applicable writes settle. Account, names and proxy environment converge as required. Count any separate path or account changes under their own scoped contract.
+  EN->>N: Verify outer Running
+  %%> 16. Read actual state after boot and bind it to this child. An unknown issued lifecycle result keeps the fence.
+  EN->>N: Deliver the Club key
+  %%> 17. Use instance.club_key for the admitted Node-part and the verified guest tmpfs. Record the delivery outcome without recording the key.
+  Note over EN,N: Enumeration blocked at pin<br/>Read boot-enabled Process units
+  %%> 18. One Node-bounded guest directory enumeration of orbit-process-*.service under multi-user.target.wants (10 s stock). Intersect installed boot links with admitted definitions. A new or disabled Process may have a definition without a boot link.
+  Note over EN,N: Job read blocked at pin<br/>Poll active state AND empty Job
+  %%> 19. One bounded guest show per applicable unit per attempt, including FrankenPHP. Require ActiveState=active and Job= in the same response. A queued restart can still report active. Stock gives each read 5 s with bounded retries.
+  EN->>N: Remove the asleep marker
+  %%> 20. Only after unit readiness, remove this Instance’s marker. Wait for the receipt before starting the fleet phase. Later fleet failure leaves the marker removed.
+  EN->>N: Read each inner guest
+  %%> 21. Three incus.instance.read calls through the verified inner socket, one per expected guest. Wait for all three reads before starting any guest.
+  EN->>N: Start each stopped guest
+  %%> 22. One incus.instance.ensure per stopped guest. Starts can overlap and share the fleet deadline. These steps belong to the recorded start child.
+  EN->>N: Read the tunnel wants link
+  %%> 23. One bounded guest file.read. Independent of reading the unit file.
+  EN->>N: Read the tunnel unit file
+  %%> 24. A separate bounded guest file.read validates the seed marker. A seed lacking the tunnel needs its own complete bring-up plan.
+  EN->>N: Read the tunnel unit state
+  %%> 25. Poll guest systemd.unit.read for active or failed under the fleet deadline.
+  opt failed tunnel run
+  EN->>N: Restart the tunnel once
+  %%> 26. One guest systemd.unit.restart with reset_failed.
+  EN->>N: Re-read the tunnel state
+  %%> 27. Require a usable run before probing Doctor.
+  end
+  EN->>N: Probe Doctor
+  %%> 28. One POST through the guest network per attempt until healthy under the common deadline.
+  EN->>N: Read expected Nodes
+  %%> 29. A separate GET returns Nodes. Rust checks the admitted names and online states locally.
   N-->>GW: Store final observations
-  %%> 18. Consume link/unit/Doctor/Nodes and any restart receipts on the same child. Keep elapsed fleet time and key outcome. A missing tunnel unit on an unsupported seed needs a different complete plan at admission.
+  %%> 30. Consume link/unit/Doctor/Nodes and any restart receipts on the same child. Keep elapsed fleet time and key outcome. A missing tunnel unit on an unsupported seed needs a different complete plan at admission.
   GW->>EN: Deliver fleet result
-  %%> 19. Decide success from the bound child steps, with failure code and bounded redacted detail. The fleet verdict is a Gateway step with no Node call.
+  %%> 31. Decide success from the bound child steps, with failure code and bounded redacted detail. The fleet verdict is a Gateway step with no Node call.
   Note over EN: Project the child
-  %%> 20. Record power_state=running only on success, nested_fleet_club_key and fleet_seconds when measured. Set fleet_ready_at, clear pending or record fleet_failed_at/error on failure. Release the Instance hold after known terminal work.
+  %%> 32. Record power_state=running only on success, nested_fleet_club_key and fleet_seconds when measured. Set fleet_ready_at, clear pending or record fleet_failed_at/error on failure. Release the Instance hold after known terminal work.
   GW-->>CL: Resume the same launch
-  %%> 21. Parent verifies exact slot and child result before workspace readiness and later launch stages. Start success is independently visible under the child's Operation ID.
+  %%> 33. Parent verifies exact slot and child result before workspace readiness and later launch stages. Start success is independently visible under the child's Operation ID.
+  end
