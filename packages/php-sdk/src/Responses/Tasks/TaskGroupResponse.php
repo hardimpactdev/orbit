@@ -63,6 +63,8 @@ final readonly class TaskGroupResponse implements TaskRecordResponse
         public ?int $issue = null,
         /** The work of a task with no subtask: its deliverables, latest check and implementer; null for a task with subtasks (docs/reference/tasks.md#a-task-with-no-subtask). */
         public ?SubtaskResponse $work = null,
+        /** Inline readiness for moving a `backlog` group to `todo`; null once the group leaves `backlog`. */
+        public ?TaskTodoReadinessResponse $todoReadiness = null,
     ) {}
 
     /** @param array<string, mixed> $data */
@@ -118,6 +120,7 @@ final readonly class TaskGroupResponse implements TaskRecordResponse
             publication: TaskPublicationResponse::fromGatewayData($data['publication'] ?? null, $requestId),
             issue: TaskFields::nullableInt($data, 'issue'),
             work: ($data['work'] ?? null) === null ? null : self::subtasks([$data['work']], $requestId)[0],
+            todoReadiness: TaskTodoReadinessResponse::fromGatewayData($data['todo_readiness'] ?? null, $requestId),
         );
     }
 
@@ -189,6 +192,7 @@ final readonly class TaskGroupResponse implements TaskRecordResponse
             'last_activity_at' => $this->lastActivityAt,
             'preview_url' => $this->previewUrl,
             ...($this->reviewAndMerge === null ? [] : ['review_and_merge' => $this->reviewAndMerge->toArray()]),
+            ...($this->todoReadiness === null ? [] : ['todo_readiness' => $this->todoReadiness->toArray()]),
             'request_id' => $this->requestId,
         ];
     }

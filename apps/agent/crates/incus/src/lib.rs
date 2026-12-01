@@ -6,6 +6,7 @@
 //! - [`instance_read`] (`incus.instance.read`): the state, configuration and snapshots of one Incus instance, and with
 //!   `expanded` its type, `ephemeral` and expanded disk devices, read only.
 //! - [`acl_ensure`] (`incus.acl.ensure`): one network ACL in one project, or its absence.
+//! - [`acl_read`] (`incus.acl.read`): one network ACL's project, description, configuration, rules, users and `ETag`, or its absence, read only.
 //! - [`device_ensure`] (`incus.device.ensure`): one device key of one instance, or its absence.
 //! - [`volume_ensure`] (`incus.volume.ensure`): one custom storage volume copied from a source volume or snapshot, or its absence.
 //! - [`volume_list`] (`incus.volume.list`): the type and name of each storage volume of one pool in one project, read only.
@@ -18,11 +19,14 @@
 //! inside that folder, so no link under it reaches a socket outside it.
 
 mod acl;
+mod acl_read;
 mod api;
 mod device;
 mod exec;
 #[cfg(test)]
 mod exec_tests;
+#[cfg(test)]
+mod fake;
 mod instance;
 mod list;
 mod pool;
@@ -48,6 +52,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use acl::acl_ensure;
+pub use acl_read::{acl_read, AclRead, AclRule};
 pub use api::NodeSystem;
 pub use device::device_ensure;
 pub use exec::{plain_path, Executed, Inner};
@@ -191,5 +196,7 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         (9, "incus.instance.read", &["incus.instance.read_devices"]),
         // `incus.volume.ensure` takes `take_from` on `present`: a missing volume is first renamed from that one of the same source.
         (9, "incus.volume.ensure", &["incus.volume.ensure_take"]),
+        // `incus.acl.ensure` takes `etag` on `present`: the `PUT`'s `If-Match`. A delete takes none.
+        (9, "incus.acl.ensure", &["incus.acl.ensure_etag"]),
     ]
 }

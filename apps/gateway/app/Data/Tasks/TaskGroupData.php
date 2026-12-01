@@ -8,6 +8,7 @@ use App\Domain\Compute\VmPower;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\AssistanceKind;
 use App\Domain\Tasks\TaskAgent;
+use App\Domain\Tasks\TaskBriefContract;
 use App\Domain\Tasks\TaskGroupActivity;
 use App\Domain\Tasks\TaskGroupStatus;
 use App\Domain\Tasks\TaskOrchestration;
@@ -108,6 +109,8 @@ final class TaskGroupData extends Data
         public ?string $prOpenedAt = null,
         /** When a production deploy first carried the merge commit; null until then (docs/reference/tasks.md#task-insights). */
         public ?string $deployedAt = null,
+        /** Inline readiness for moving a `backlog` group to `todo`; null once the group leaves `backlog`. */
+        public ?TaskTodoReadinessData $todoReadiness = null,
     ) {}
 
     /** @return array<string, mixed> */
@@ -229,6 +232,7 @@ final class TaskGroupData extends Data
             escalations: (int) ($group->escalations ?? 0),
             subtasks: TaskData::fromModels($group->tasks->reject(static fn (Task $task): bool => $task->type === TaskType::Work)->values()),
             work: ($work = $group->tasks->first(static fn (Task $task): bool => $task->type === TaskType::Work)) instanceof Task ? TaskData::fromModel($work) : null,
+            todoReadiness: $status === TaskGroupStatus::Backlog ? TaskBriefContract::readinessForModel($group) : null,
         );
     }
 

@@ -11,7 +11,11 @@ import {
     batchEvidence,
     BatchEvidenceSchema,
 } from "../../_lib/service_detection.ts";
-import { scheduleKey, scheduleReceipt } from "../../_lib/project_schedule.ts";
+import {
+    matchesScheduleBrief,
+    scheduleKey,
+    scheduleReceipt,
+} from "../../_lib/project_schedule.ts";
 
 export const Snapshot = z.object({
     id: z.number().int().positive(),
@@ -81,20 +85,32 @@ export const behavior = {
                     "routine",
                     new Date(args.admitted_at),
                 );
+                const matchesThisSchedule = (
+                    group: Record<string, unknown>,
+                ) => group.project_id === project.projectId &&
+                    matchesScheduleBrief(
+                        group.brief,
+                        desired.key,
+                        String(desired.request.brief),
+                    );
                 // An earlier attempt needs no record here: the Gateway admits one project.* task at a time and reuses
                 // the group whose brief carries this key, so a retry can never create a second group.
                 const blocked = args.groups.some((group) =>
                     group.project_id === project.projectId &&
-                    group.brief !== desired.request.brief &&
+                    !matchesThisSchedule(group) &&
                     (!["completed", "cancelled", "failed"].includes(
                         String(group.status),
                     ) || group.taskable_id != null)
+                );
+                const completed = args.groups.some((group) =>
+                    matchesThisSchedule(group) &&
+                    String(group.status) === "completed"
                 );
                 return await output(ctx, {
                     result: {
                         project_id: project.projectId,
                         key: desired.key,
-                        requests: blocked ? [] : [{
+                        requests: blocked || completed ? [] : [{
                             action: "create_group",
                             project_id: project.projectId,
                             key: desired.key,

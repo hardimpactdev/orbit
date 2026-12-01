@@ -216,8 +216,14 @@ final readonly class ProjectMaintenanceProjection implements DirectOperationProj
                 throw new ResourceOperationException('operation.result_invalid', 'Unknown Project maintenance admission.', 422);
             }
             $input = ValidatedData::object($request['input']);
+            $brief = ValidatedData::string($input['brief']);
+            $scheduleMarker = is_string($request['key'] ?? null) && $request['key'] !== ''
+                ? 'Swamp schedule: '.$request['key']
+                : null;
             $existing = Task::topLevel()->where('project_id', $operation->target_id)
-                ->where('orchestration', 'external')->where('brief', ValidatedData::string($input['brief']))->orderBy('id')->get();
+                ->where('orchestration', 'external')->orderBy('id')->get()
+                ->filter(static fn (Task $candidate): bool => self::matchesScheduleBrief($candidate->brief, $brief, $scheduleMarker))
+                ->values();
             if ($existing->count() > 1) {
                 throw new ResourceOperationException('project.maintenance_ambiguous', 'This schedule has more than one matching group.', 409);
             }
@@ -246,7 +252,7 @@ final readonly class ProjectMaintenanceProjection implements DirectOperationProj
                 // The task leaves backlog by the rule every task meets, whether this run created it or reuses it. A refused task stays
                 // in backlog, is not admitted, and asks for a person with the refusal's instruction (docs/reference/projects.md#maintenance).
                 try {
-                    UpdateTaskGroupAction::leavesBacklog($group->tasks()->get());
+                    UpdateTaskGroupAction::leavesBacklog($group->brief, $group->tasks()->get());
                 } catch (ResourceOperationException $exception) {
                     // A later refusal replaces an earlier one with its current instruction; any other request stays.
                     TaskAssistance::apply($group, AssistanceKind::Failure, reason: self::BacklogRefusal.$exception->errorCode.'. '.$exception->getMessage(),
@@ -290,6 +296,20 @@ final readonly class ProjectMaintenanceProjection implements DirectOperationProj
                 TaskAssistance::apply($group, AssistanceKind::Failure, reason: 'Maintenance provision admission refused: '.$exception->errorCode);
             }
         }
+    }
+
+    /** Matches an admitted maintenance group by exact brief or its stable Swamp schedule line across brief upgrades. */
+    private static function matchesScheduleBrief(string $candidateBrief, string $requestedBrief, ?string $scheduleMarker): bool
+    {
+        if ($candidateBrief === $requestedBrief) {
+            return true;
+        }
+        if ($scheduleMarker === null) {
+            return false;
+        }
+        $lines = preg_split('/\r?\n/', $candidateBrief);
+
+        return is_array($lines) && in_array($scheduleMarker, $lines, true);
     }
 
     /** Ended work releases maintenance capacity only after its PR and assistance settle. */

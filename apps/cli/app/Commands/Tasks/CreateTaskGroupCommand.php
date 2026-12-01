@@ -28,11 +28,11 @@ final class CreateTaskGroupCommand extends TaskCommand
         {title? : Short name of the feature}
         {--project= : Numeric Project ID}
         {--parent= : Numeric parent Task ID}
-        {--deliverables= : JSON file with typed deliverables of a subtask, or of a task with no subtask}
-        {--brief= : Goal and acceptance}
-        {--status= : backlog (default) or todo}
+        {--deliverables= : JSON file with typed deliverables of a standalone task or subtask; todo tasks need a command deliverable unless the group brief has a Proof section}
+        {--brief= : Structured brief (for todo: **Problem:**, **Expected outcome:**, **Guardrails:** with list items; optional **Proof:**; subtask **Slice:**)}
+        {--status= : backlog (default; returns todo_readiness) or todo (enforces brief and verification contract)}
         {--orchestration= : external (default; Swamp executes task groups)}
-        {--subtasks= : JSON file with an ordered array of objects that each hold a title, a brief, and optional deliverables}
+        {--subtasks= : JSON file with an ordered array of objects (prefer standalone tasks; never 1 subtask), each holding title, brief (with **Slice:** for todo), and optional deliverables}
         {--preview : Keep the sandbox running during review}
         {--current-recipe : Wait for the current machine recipe image; never start from a fallback image}
         {--review= : manual (default; Nick approves the head) or automatic (a fresh reviewer passes the head)}
@@ -48,6 +48,27 @@ final class CreateTaskGroupCommand extends TaskCommand
 
     #[\Override]
     protected $description = 'Create a task or subtask.';
+
+    #[\Override]
+    protected $help = <<<'HELP'
+Prefer small, complete standalone tasks (one PR, own --deliverables, no subtasks) over subtasks; never move a task with 1 subtask to todo (use 0 or 2+). Backlog creates are unrestricted and return inline todo_readiness.
+
+Todo brief contract (bold **Heading:** or Markdown ## Heading, case-insensitive, no unresolved <Owner: markers):
+
+  **Problem:**
+  - What is broken or needed, with concrete evidence.
+
+  **Expected outcome:**
+  - Observable result when done.
+
+  **Guardrails:**
+  - Decided: key choice. Must hold: invariant. Accepted limits / Out of scope: bounds.
+
+  **Proof:** (optional; only when no `command` deliverable is possible)
+  - Manual verification steps.
+
+Include at least one `command` deliverable on a standalone task (or on every subtask when using 2+ subtasks) unless **Proof:** has list items. Each subtask brief needs a non-empty **Slice:** section.
+HELP;
 
     public function handle(GatewayConfigRepository $repository, GatewayConnectorFactory $connectors): int
     {
@@ -176,7 +197,7 @@ final class CreateTaskGroupCommand extends TaskCommand
             return null;
         }
 
-        $refusal = 'The subtasks file must hold a JSON array of at most '.self::MAX_SUBTASKS.' objects, each with a title and a brief, and optionally a deliverables array of at most '.self::DELIVERABLES_MAX.' objects with string fields.';
+        $refusal = 'The subtasks file must hold a JSON array of at most '.self::MAX_SUBTASKS.' objects, each with a title and a brief, and optionally a deliverables array of objects with string fields.';
         $contents = $path !== '' && is_file($path) && is_readable($path) ? file_get_contents($path) : false;
 
         if ($contents === false) {

@@ -1303,15 +1303,20 @@ final readonly class DocsImpact
         $controllerActions = [];
         if (str_contains($path, '/Controllers/Api/')) {
             $controllerActions[$basename] = [];
-        } elseif (str_contains($path, '/Requests/')) {
+        } elseif (str_contains($path, '/Requests/') && ! str_starts_with($path, 'packages/php-sdk/src/Requests/')) {
+            $requestNames = $this->referencingGatewayRequestNames($basename);
             foreach ($this->git(['ls-files', '-z', 'apps/gateway/app/Http/Controllers/Api']) as $controllerPath) {
                 $controllerSource = $this->sourceForPath($controllerPath, null) ?? '';
-                if (! str_contains($controllerSource, $basename)) {
-                    continue;
+                $matched = [];
+                foreach ($requestNames as $requestName) {
+                    if (! str_contains($controllerSource, $requestName)) {
+                        continue;
+                    }
+                    preg_match_all('/function\s+([A-Za-z][A-Za-z0-9_]*)\s*\([^)]*\b'.preg_quote($requestName, '/').'\b[^)]*\)/s', $controllerSource, $methods);
+                    $matched = [...$matched, ...$methods[1]];
                 }
-                preg_match_all('/function\s+([A-Za-z][A-Za-z0-9_]*)\s*\([^)]*\b'.preg_quote($basename, '/').'\b[^)]*\)/s', $controllerSource, $methods);
-                if ($methods[1] !== []) {
-                    $controllerActions[pathinfo($controllerPath, PATHINFO_FILENAME)] = $methods[1];
+                if ($matched !== []) {
+                    $controllerActions[pathinfo($controllerPath, PATHINFO_FILENAME)] = array_values(array_unique($matched));
                 }
             }
         }
@@ -1375,6 +1380,38 @@ final readonly class DocsImpact
         }
 
         return array_values(array_unique($keys));
+    }
+
+    /** @return list<string> */
+    private function referencingGatewayRequestNames(string $basename): array
+    {
+        $requestSources = [];
+        foreach ($this->git(['ls-files', '-z', 'apps/gateway/app/Http/Requests']) as $requestPath) {
+            $requestSources[pathinfo($requestPath, PATHINFO_FILENAME)] = $this->sourceForPath($requestPath, null) ?? '';
+        }
+
+        $names = [$basename => true];
+        $changed = true;
+        while ($changed) {
+            $changed = false;
+            foreach ($requestSources as $candidate => $candidateSource) {
+                if (isset($names[$candidate])) {
+                    continue;
+                }
+                foreach (array_keys($names) as $known) {
+                    if (! str_contains($candidateSource, $known)) {
+                        continue;
+                    }
+                    if (preg_match('/\b'.preg_quote($known, '/').'\b/', $candidateSource) === 1) {
+                        $names[$candidate] = true;
+                        $changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return array_keys($names);
     }
 
     /** @return list<array{path: string, methods: list<string>, controller: ?string, action: ?string}> */

@@ -3,12 +3,18 @@
 //!
 //! The file is read into a tree of its own that keeps every scalar's text, so a number is never rounded and a key never
 //! moves: a rewrite changes only the keys the order names and the layout.
+//!
+//! With `at`, the file is inside one verified local container, edited through its init's root ([`crate::guest`]), with a
+//! numeric owner `{uid, gid, mode}` inside the instance as `file.ensure` takes. Those are namespace ids: the instance id
+//! map turns them into the host ids `fchown` sets. The same keys, counts and validation apply, and the Node path is not written.
 
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::at;
 use crate::fs;
-use crate::{absolute, invalid, parse, sha256, Failure, Owner, System, DIGEST};
+use crate::guest;
+use crate::{absolute, invalid, parse, sha256, Failure, Ids, Owner, System, DIGEST};
 
 /// The deepest nesting of objects and arrays the reader takes, the top object included. A write that would pass it
 /// refuses, so a file this primitive wrote always reads again.
@@ -16,10 +22,10 @@ const DEPTH: usize = 128;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input {
+struct Input<O = Owner> {
     path: String,
     /// The owner and mode the file must have, also when this order makes it.
-    owner: Owner,
+    owner: O,
     /// Each key's desired state, in order.
     keys: Vec<Key>,
     /// When set, a live file must still hold this digest, or already the result, else nothing changes.
@@ -73,23 +79,24 @@ struct Member {
 /// guarded file that changed or is missing, and `json.ensure_failed` for a link or other
 /// non-file at the path and any failed read, write or read-back. Every refusal comes before the first write.
 pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
-    let input: Input = parse(input)?;
-    if !absolute(&input.path) || !input.owner.valid() || input.keys.is_empty() || input.from_sha256.as_ref().is_some_and(|digest| !DIGEST.is_match(digest)) {
+    let (body, at) = at::take(input)?;
+    if let Some(at) = at {
+        if !at::objects(input, &[&["owner"]]) {
+            return Err(invalid("owner is an object"));
+        }
+        let input: Input<at::Ids> = parse(&body)?;
+        let Some(mode) = input.owner.bits() else {
+            return Err(invalid("json"));
+        };
+        let pointers = validate(&input.path, &input.keys, input.from_sha256.as_deref())?;
+        let ids = Ids { uid: input.owner.uid, gid: input.owner.gid, mode };
+        return json_at(system, &input, ids, &pointers, &at);
+    }
+    let input: Input = parse(&body)?;
+    if !input.owner.valid() {
         return Err(invalid("json"));
     }
-    if !input.keys.iter().all(|key| match key {
-        Key::Present { value, .. } => exact(value),
-        Key::Absent { .. } => true,
-    }) {
-        return Err(Failure::new("json.number_inexact", format!("{}: a number the order decoder may have rounded", input.path)));
-    }
-    let pointers = input.keys.iter().map(|key| tokens(key.pointer()).ok_or_else(|| invalid("key pointer"))).collect::<Result<Vec<_>, _>>()?;
-    // A key named twice, or inside another named key, has no one desired state.
-    for (index, one) in pointers.iter().enumerate() {
-        if pointers[index + 1..].iter().any(|other| one.starts_with(other) || other.starts_with(one)) {
-            return Err(invalid("a key named twice or inside another"));
-        }
-    }
+    let pointers = validate(&input.path, &input.keys, input.from_sha256.as_deref())?;
     let failed = |detail: String| Failure::new("json.ensure_failed", detail);
     let ids = input.owner.ids(system, "json.ensure_failed")?;
     let dest = system.path(&input.path);
@@ -145,6 +152,110 @@ pub fn json_ensure(system: &impl System, input: &serde_json::Value) -> Result<u3
         _ => return Err(failed(format!("{} read-back", input.path))),
     }
     Ok(changes.max(1))
+}
+
+/// Checks the path, keys, guard digest and JSON Pointers before any lookup or write.
+fn validate(path: &str, keys: &[Key], from_sha256: Option<&str>) -> Result<Vec<Vec<String>>, Failure> {
+    if !absolute(path) || keys.is_empty() || from_sha256.is_some_and(|digest| !DIGEST.is_match(digest)) {
+        return Err(invalid("json"));
+    }
+    if !keys.iter().all(|key| match key {
+        Key::Present { value, .. } => exact(value),
+        Key::Absent { .. } => true,
+    }) {
+        return Err(Failure::new("json.number_inexact", format!("{path}: a number the order decoder may have rounded")));
+    }
+    let pointers = keys.iter().map(|key| tokens(key.pointer()).ok_or_else(|| invalid("key pointer"))).collect::<Result<Vec<_>, _>>()?;
+    // A key named twice, or inside another named key, has no one desired state.
+    for (index, one) in pointers.iter().enumerate() {
+        if pointers[index + 1..].iter().any(|other| one.starts_with(other) || other.starts_with(one)) {
+            return Err(invalid("a key named twice or inside another"));
+        }
+    }
+    Ok(pointers)
+}
+
+/// The file inside the container. `guest_ids` are the order's namespace owner, translated to host ids through the init's
+/// `/proc/<pid>/uid_map` and `gid_map` so `fchown` and read-back act in the executor's user namespace. The entry's type,
+/// link count and access list come from the guest inode before a byte is staged. The Node path is not used, and the Node's
+/// name service is not asked.
+fn json_at(system: &impl System, input: &Input<at::Ids>, guest_ids: Ids, pointers: &[Vec<String>], at: &at::At) -> Result<u32, Failure> {
+    let failed = |detail: String| Failure::new("json.ensure_failed", detail);
+    let guest = at.guest(system).map_err(failed)?;
+    let ids = guest.host_ids(guest_ids).map_err(failed)?;
+    let place = guest.place(system, &input.path, guest::EDIT_BOUND).map_err(failed)?;
+    let located = match place {
+        None => None,
+        Some(place) => match place.entry {
+            guest::Entry::Other(kind) => return Err(failed(format!("{} is a {kind}, not a plain file", input.path))),
+            guest::Entry::File(file) if file.links > 1 => return Err(Failure::new("json.hard_linked", format!("{} has more than one name", input.path))),
+            guest::Entry::File(file) => Some((place.folder, place.leaf, Some(file))),
+            guest::Entry::Absent => Some((place.folder, place.leaf, None)),
+        },
+    };
+    let held = located.as_ref().and_then(|(_, _, file)| file.as_ref());
+    let conflict = || Failure::new("owned_revision_conflict", format!("{} changed outside this render", input.path));
+    let rendered = render_keys(&input.path, &input.keys, pointers, held.map(|file| file.bytes.as_slice()))?;
+    if input.from_sha256.is_some() && held.is_none() {
+        return Err(conflict());
+    }
+    let Some((bytes, changes)) = rendered else {
+        return Ok(0);
+    };
+    if let Some(from) = &input.from_sha256 {
+        if held.is_some_and(|file| file.bytes != bytes && sha256(&file.bytes) != *from) {
+            return Err(conflict());
+        }
+    }
+    if held.is_some_and(|file| file.bytes == bytes && Ids { uid: file.uid, gid: file.gid, mode: file.mode } == ids) {
+        return Ok(0);
+    }
+    let Some((folder, leaf, held)) = located else {
+        return Err(failed(format!("the parent of {} is not a folder", input.path)));
+    };
+    at.still(system, &guest).map_err(failed)?;
+    let expected_acl = match guest::replace_entry(system, &folder, &leaf, &bytes, ids, held.as_ref(), guest::EDIT_BOUND).map_err(failed)? {
+        guest::Swap::Conflict => return Err(conflict()),
+        guest::Swap::Replaced(acl) => acl,
+    };
+    match guest::read_entry(system, &folder, &leaf, guest::EDIT_BOUND).map_err(failed)? {
+        guest::Entry::File(after)
+            if after.bytes == bytes && Ids { uid: after.uid, gid: after.gid, mode: after.mode } == ids && after.links == 1 && after.acl == expected_acl => {}
+        _ => return Err(failed(format!("{} read-back", input.path))),
+    }
+    at.still(system, &guest).map_err(failed)?;
+    Ok(changes.max(1))
+}
+
+/// The bytes to store, and how many keys changed. `None` when the file is missing and every named key is already absent.
+fn render_keys(path: &str, keys: &[Key], pointers: &[Vec<String>], current: Option<&[u8]>) -> Result<Option<(Vec<u8>, u32)>, Failure> {
+    let file_invalid = |detail: &str| Failure::new("json.file_invalid", format!("{path}: {detail}"));
+    let mut members = match current {
+        Some(bytes) => match read(bytes).map_err(|detail| file_invalid(&detail))? {
+            Node::Object(members) => members,
+            _ => return Err(file_invalid("not a JSON object")),
+        },
+        None => Vec::new(),
+    };
+    let mut changes = 0;
+    for (key, pointer) in keys.iter().zip(pointers) {
+        let conflict = || Failure::new("json.path_conflict", format!("{path} {} passes a value that is not an object", key.pointer()));
+        changes += u32::from(converge(&mut members, pointer, key).map_err(|()| conflict())?);
+    }
+    let document = Node::Object(members);
+    if depth(&document) > DEPTH {
+        return Err(Failure::new("json.too_deep", format!("{path} would nest deeper than {DEPTH}")));
+    }
+    Ok(match (current, changes) {
+        (None, 0) => None,
+        (Some(bytes), 0) => Some((bytes.to_vec(), 0)),
+        _ => {
+            let mut text = String::new();
+            write(&document, 0, &mut text);
+            text.push('\n');
+            Some((text.into_bytes(), changes))
+        }
+    })
 }
 
 /// Whether every number in a value is one the order decoder kept exactly: an integer it read as `i64` or `u64`. It

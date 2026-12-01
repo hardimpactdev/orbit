@@ -21,6 +21,9 @@ pub enum ParseIdError {
     /// The identifier holds a byte outside `[A-Za-z0-9._:-]`.
     #[error("identifier holds a character outside [A-Za-z0-9._:-]")]
     BadCharacter,
+    /// An environment ID must contain 1 to 255 non-whitespace characters.
+    #[error("invalid environment ID")]
+    BadEnvironment,
     /// The nonce is not 32 lowercase hex digits.
     #[error("nonce is not 32 lowercase hex digits")]
     BadNonce,
@@ -42,8 +45,19 @@ fn check_id(raw: &str) -> Result<(), ParseIdError> {
     Ok(())
 }
 
+// Registration uses Laravel max:255 (characters) and a byte-mode PCRE whitespace class.
+fn check_environment(raw: &str) -> Result<(), ParseIdError> {
+    if raw.is_empty()
+        || raw.chars().count() > 255
+        || raw.bytes().any(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+    {
+        return Err(ParseIdError::BadEnvironment);
+    }
+    Ok(())
+}
+
 macro_rules! id_type {
-    ($(#[$doc:meta])* $name:ident) => {
+    ($(#[$doc:meta])* $name:ident, $validate:ident) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
         #[serde(try_from = "String", into = "String")]
@@ -60,7 +74,7 @@ macro_rules! id_type {
             type Err = ParseIdError;
 
             fn from_str(raw: &str) -> Result<Self, Self::Err> {
-                check_id(raw)?;
+                $validate(raw)?;
                 Ok(Self(raw.to_owned()))
             }
         }
@@ -69,7 +83,7 @@ macro_rules! id_type {
             type Error = ParseIdError;
 
             fn try_from(raw: String) -> Result<Self, Self::Error> {
-                check_id(&raw)?;
+                $validate(&raw)?;
                 Ok(Self(raw))
             }
         }
@@ -90,15 +104,24 @@ macro_rules! id_type {
 
 id_type!(
     /// The id of a Node, as the Gateway records it.
-    NodeId
+    NodeId,
+    check_id
 );
 id_type!(
     /// The id of an order's target, such as an Instance.
-    TargetId
+    TargetId,
+    check_id
 );
 id_type!(
     /// The id of the Orbit Operation an order belongs to.
-    OperationId
+    OperationId,
+    check_id
+);
+
+id_type!(
+    /// A Conn environment.
+    EnvironmentId,
+    check_environment
 );
 
 /// 128 random bits that make each signed order unique.
@@ -115,7 +138,7 @@ impl FromStr for Nonce {
             return Err(ParseIdError::BadNonce);
         }
         let mut out = [0_u8; 16];
-        for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
             *slot = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
         }
         Ok(Self(out))
@@ -169,6 +192,15 @@ mod tests {
             "op-1:x_y.z".parse::<OperationId>().map(|id| id.to_string()),
             Ok("op-1:x_y.z".to_owned())
         );
+    }
+
+    #[test]
+    fn environment_ids_follow_the_gateway_registration_limits() {
+        assert!("é".repeat(255).parse::<EnvironmentId>().is_ok());
+        assert!("é".repeat(256).parse::<EnvironmentId>().is_err());
+        for value in ["", "a b", "a\tb", "a\u{b}b"] {
+            assert!(value.parse::<EnvironmentId>().is_err());
+        }
     }
 
     #[test]

@@ -73,7 +73,7 @@ final class CreateTaskGroupRequest extends FormRequest
             'subtasks.*.title' => ['required', 'string', 'max:160'],
             'subtasks.*.brief' => ['required', 'string', 'max:8000'],
             'subtasks.*.topology' => ['sometimes', 'array', 'list'],
-            'subtasks.*.deliverables' => ['sometimes', 'array', 'list', 'max:5', new DistinctDeliverableIds],
+            'subtasks.*.deliverables' => ['sometimes', 'array', 'list', new DistinctDeliverableIds],
             'subtasks.*.deliverables.*' => ['required', 'array:id,type,description,path,change,command,directory,fails_on_base,paths'],
             'subtasks.*.deliverables.*.id' => ['required', 'string', 'max:64', 'regex:/\A[a-z0-9]+(?:-[a-z0-9]+)*\z/'],
             'subtasks.*.deliverables.*.type' => ['required', 'string', Rule::enum(TaskDeliverableType::class)],

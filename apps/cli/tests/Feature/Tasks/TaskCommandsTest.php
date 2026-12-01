@@ -1197,3 +1197,61 @@ it('prints the refusal of the removed task VMs for task:start, with its code in 
     expect(Artisan::call('task:start', ['task' => '4121', '--json' => true]))->toBe(1)
         ->and(json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['error'])->toMatchArray(['code' => 'tasks.vm_runtime_removed', 'message' => $message]);
 });
+
+it('accepts more than 5 deliverables on task:create and task:update', function (): void {
+    $path = $this->orbitHome.'/many-deliverables.json';
+    is_dir($this->orbitHome) || mkdir($this->orbitHome, 0700, true);
+    $eight = array_map(static fn (int $n): array => [
+        'id' => 'check-'.$n,
+        'type' => 'command',
+        'description' => 'Check '.$n.' passes.',
+        'command' => 'echo ok-'.$n,
+    ], range(1, 8));
+    file_put_contents($path, json_encode($eight, JSON_THROW_ON_ERROR));
+
+    $mock = MockClient::global([
+        ...gateway_fixture_mock('tasks/task-create/no-subtask'),
+        ...gateway_fixture_mock('tasks/task-update/updated'),
+    ]);
+
+    expect(Artisan::call('task:create', ['title' => 'Many', '--project' => '1', '--brief' => 'Brief', '--deliverables' => $path, '--json' => true]))->toBe(0)
+        ->and(Artisan::call('task:update', ['task' => '1', '--deliverables' => $path, '--json' => true]))->toBe(0);
+
+    $mock->assertSent(static fn (Request $request): bool => $request instanceof CreateTaskRequest
+        && count(json_decode((string) $request->body(), true, flags: JSON_THROW_ON_ERROR)['deliverables']) === 8);
+    $mock->assertSent(static fn (Request $request): bool => $request instanceof UpdateTaskRequest
+        && count(json_decode((string) $request->body(), true, flags: JSON_THROW_ON_ERROR)['deliverables']) === 8);
+});
+
+it('renders inline todo_readiness and preserves brief contract refusal details in CLI output', function (): void {
+    $reply = json_decode(gateway_fixture('tasks/task-show/default')['body'], true, flags: JSON_THROW_ON_ERROR);
+    $reply['data']['todo_readiness'] = [
+        'ready' => false,
+        'issues' => [['code' => 'tasks.brief_invalid', 'message' => 'Group brief is missing required section: Problem.']],
+    ];
+    MockClient::global([ShowTaskRequest::class => MockResponse::make($reply)]);
+
+    expect(Artisan::call('task:show', ['task' => '1']))->toBe(0);
+    expect(Artisan::output())->toContain('Todo readiness')->toContain('not ready')->toContain('tasks.brief_invalid');
+
+    MockClient::destroyGlobal();
+    MockClient::global([
+        ...gateway_fixture_mock(),
+        CreateTaskRequest::class => MockResponse::make([
+            'error' => [
+                'code' => 'tasks.brief_invalid',
+                'message' => 'The task brief does not meet the todo brief contract.',
+                'details' => [
+                    'issues' => ['Group brief is missing required section: Problem.'],
+                    'required_template' => '**Problem:** - What is broken.',
+                ],
+            ],
+        ], 422, ['Content-Type' => 'application/json']),
+    ]);
+
+    expect(Artisan::call('task:create', ['title' => 'Bad', '--project' => '1', '--brief' => 'Plain', '--status' => 'todo', '--json' => true]))->toBe(1);
+    $error = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['error'];
+    expect($error['code'])->toBe('tasks.brief_invalid')
+        ->and($error['details']['issues'])->toBe(['Group brief is missing required section: Problem.'])
+        ->and($error['details']['required_template'])->toBe('**Problem:** - What is broken.');
+});

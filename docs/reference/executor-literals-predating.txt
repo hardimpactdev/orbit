@@ -4,11 +4,6 @@
 apps/agent/crates/executor-core/src/server.rs .orbit-executor-bind.{} 1
 apps/agent/crates/executor-core/src/server.rs /run/orbit-executor.sock 1
 apps/agent/crates/executor/src/bus.rs /etc/orbit/executor/nats.json 1
-apps/agent/crates/executor/src/bus.rs _INBOX.node-{node} 1
-apps/agent/crates/executor/src/bus.rs node-{node} 2
-apps/agent/crates/executor/src/bus.rs node-{node}: 1
-apps/agent/crates/executor/src/bus.rs orbit.node.{}.reads 1
-apps/agent/crates/executor/src/bus.rs orbit.receipts.{} 1
 apps/agent/crates/executor/src/bus.rs /var/lib/orbit/executor/blobs 1
 apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/enabled 1
 apps/agent/crates/executor/src/lib.rs /etc/orbit/executor/gateway.pub 1

@@ -155,11 +155,22 @@ Deno.test("queued one-task work keeps its identity: a receipt or a group from be
         const key = plan.baseline
             ? "baseline"
             : `${plan.synced_tag}-${plan.tag}`;
-        const brief = `Swamp Horizon sync: ${project.repository}:${key}\n\n${
+        const brief = [
+            `Swamp Horizon sync: ${project.repository}:${key}`,
+            "",
+            "**Problem:**",
             plan.baseline
-                ? "Record the one-time parity baseline before upstream detection."
-                : `Implement every candidate from laravel/horizon ${plan.synced_tag} to ${plan.tag} in order. Only the last task advances synced_tag.`
-        }\n\nPull requests wait for Nick. Never merge.`;
+                ? "- Record the one-time parity baseline before upstream detection."
+                : `- Implement every candidate from laravel/horizon ${plan.synced_tag} to ${plan.tag} in order.`,
+            "",
+            "**Expected outcome:**",
+            plan.baseline
+                ? "- Commit and verify the parity baseline ledger."
+                : `- Implement and verify every candidate for ${plan.tag}; only the last task advances synced_tag.`,
+            "",
+            "**Guardrails:**",
+            "- Pull requests wait for Nick. Never merge.",
+        ].join("\n");
         for (const state of ["created", "uncertain"] as const) {
             const s = setup();
             if (state === "uncertain") {
@@ -196,6 +207,113 @@ Deno.test("queued one-task work keeps its identity: a receipt or a group from be
             456,
         );
         assertEquals(s.posts.length, 0);
+    }
+});
+Deno.test("legacy pre-contract Horizon receipts and groups reconcile without throwing or duplicating", async () => {
+    const legacySingleBrief = (plan: ReturnType<typeof taskPlan>) =>
+        plan.baseline
+            ? [
+                `In ${project.repository}, create ${project.ledger} before running upstream detection.`,
+                "Choose the latest stable laravel/horizon tag whose implemented surface passes compatibility tests.",
+                `Swamp candidate: ${plan.tasks[0].key}`,
+            ].join("\n\n")
+            : [
+                `Repository: ${project.repository}. Upstream: laravel/horizon ${plan.synced_tag} → ${plan.tag}.`,
+                `Swamp candidate: ${plan.tasks[0].key}`,
+            ].join("\n\n");
+    for (
+        const plan of [
+            baselinePlan(project),
+            taskPlan({
+                ...detection,
+                candidates: detection.candidates.slice(0, 1),
+            }, project),
+            taskPlan(detection, project),
+        ]
+    ) {
+        const key = plan.baseline
+            ? "baseline"
+            : `${plan.synced_tag}-${plan.tag}`;
+        const legacyBrief =
+            `Swamp Horizon sync: ${project.repository}:${key}\n\n${
+                plan.baseline
+                    ? "Record the one-time parity baseline before upstream detection."
+                    : `Implement every candidate from laravel/horizon ${plan.synced_tag} to ${plan.tag} in order. Only the last task advances synced_tag.`
+            }\n\nPull requests wait for Nick. Never merge.`;
+
+        // 1. Existing legacy "created" receipt returns cleanly without throwing or reposting.
+        {
+            const s = setup();
+            await s.deps.save({
+                key,
+                projectId: 123,
+                brief: legacyBrief,
+                state: "created",
+                groupId: 456,
+            });
+            const result = await enqueue(plan, 123, project.repository, s.deps);
+            assertEquals(result?.groupId, 456);
+            assertEquals(result?.state, "created");
+            assertEquals(s.posts.length, 0);
+        }
+
+        // 2. Existing legacy "uncertain" receipt reconciles against existing legacy groups.
+        const legacyGroupBriefs = plan.tasks.length === 1
+            ? [legacyBrief, legacySingleBrief(plan)]
+            : [legacyBrief];
+        for (const groupBrief of legacyGroupBriefs) {
+            const s = setup();
+            s.groups.push({
+                id: 456,
+                project_id: 123,
+                orchestration: "external",
+                brief: groupBrief,
+            });
+            await s.deps.save({
+                key,
+                projectId: 123,
+                brief: legacyBrief,
+                state: "uncertain",
+                groupId: null,
+            });
+            const result = await enqueue(plan, 123, project.repository, s.deps);
+            assertEquals(result?.groupId, 456);
+            assertEquals(result?.state, "created");
+            assertEquals(s.posts.length, 0);
+        }
+
+        // 3. No receipt, existing legacy group on the Gateway is adopted without duplicating.
+        for (const groupBrief of legacyGroupBriefs) {
+            const s = setup();
+            s.groups.push({
+                id: 456,
+                project_id: 123,
+                orchestration: "external",
+                brief: groupBrief,
+            });
+            const result = await enqueue(plan, 123, project.repository, s.deps);
+            assertEquals(result?.groupId, 456);
+            assertEquals(result?.state, "created");
+            assertEquals(s.posts.length, 0);
+        }
+
+        // A genuinely different receipt brief still stops for reconciliation.
+        {
+            const s = setup();
+            await s.deps.save({
+                key,
+                projectId: 123,
+                brief: "Unrelated Horizon queue brief",
+                state: "created",
+                groupId: 456,
+            });
+            await assertRejects(
+                () => enqueue(plan, 123, project.repository, s.deps),
+                Error,
+                "Horizon queue intent differs",
+            );
+            assertEquals(s.posts.length, 0);
+        }
     }
 });
 Deno.test("lost create reply is adopted by exact brief and never posted twice", async () => {

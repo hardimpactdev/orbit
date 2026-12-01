@@ -46,61 +46,13 @@ pub struct DoneKey {
     pub target: TargetId,
 }
 
-/// How an action ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum Outcome {
-    /// The action finished.
-    Done,
-    /// Sleep completed and measured the actual container state after reclaim.
-    Slept {
-        /// Public sleep measurements, retained for a repeated delivery.
-        receipt: serde_json::Value,
-    },
-    /// The action finished, but part of its work was cut short: a wake whose container runs again without every recorded
-    /// page restored.
-    Partial {
-        /// Why the work was cut short.
-        code: String,
-    },
-    /// The action failed with a stable code.
-    Failed {
-        /// The failure's code.
-        code: String,
-        /// Bounded public diagnostics for actions that provide them.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-    /// A desired-state primitive converged its resource and checked it (ADR 0271). A journal holding this outcome
-    /// needs an executor that knows it: roll back only to a release that has the firewall family.
-    Applied {
-        /// How many changes it made; 0 means the resource was already right.
-        changes: u32,
-    },
-    /// A primitive answered public text the Gateway reads, such as a certificate request (ADR 0271). Never a secret: the
-    /// journal keeps it for a repeated delivery. A journal holding this outcome needs an executor that has the route family.
-    Output {
-        /// The answer.
-        stdout: String,
-    },
-}
+pub use orbit_relay::machine::Outcome;
 
-impl Outcome {
-    /// A failure with no public diagnostic.
-    pub fn failed(code: impl Into<String>) -> Self {
-        Self::Failed {
-            code: code.into(),
-            detail: None,
-        }
-    }
-
-    /// Whether this outcome settles the order's step, so a later order for the step gets it. An order that expired before it
-    /// ran settles neither a fenced action nor a read: a read is in the journal only to keep the first answer of a read that
-    /// ran (`Replay::First`), so a fresh order for the step reads.
-    pub(crate) fn ends_operation(&self, action: Action) -> bool {
-        !(action.receipt_fenced() || action.read_only()) || !matches!(self, Self::Failed { code, .. } if code == ORDER_EXPIRED)
-    }
+/// Whether this outcome settles the order's step, so a later order for the step gets it. An order that expired before it
+/// ran settles neither a fenced action nor a read: a read is in the journal only to keep the first answer of a read that
+/// ran (`Replay::First`), so a fresh order for the step reads.
+pub(crate) fn ends_operation(outcome: &Outcome, action: Action) -> bool {
+    !(action.receipt_fenced() || action.read_only()) || !matches!(outcome, Outcome::Failed { code, .. } if code == ORDER_EXPIRED)
 }
 
 /// An order the journal recorded as open whose key has no result yet: crash recovery finishes it.
@@ -245,7 +197,7 @@ impl Live {
             } => {
                 self.open.remove(nonce);
                 self.notes.remove(nonce);
-                if outcome.ends_operation(key.action) {
+                if ends_operation(outcome, key.action) {
                     self.done.insert(key.clone(), (*nonce, outcome.clone(), *at_ms));
                 }
             }
