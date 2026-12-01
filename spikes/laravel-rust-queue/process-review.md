@@ -49,6 +49,11 @@ The two isolated Conn owners launched from approval commit `93d2fd3d9c`. Both Co
 
 The shared owner will publish the full source commit, executable SHA-256, staged source pins and launch contract in `/tmp/process-control-4225.4eid9wb2/ready.json`. Each proof keeps separate fixtures, run identities and evidence. The earlier [PHP Start worker-routing control](swamp/worker-routing/probe.py) used 200 ms polling and did not capture the approved case's independent MainPID and InvocationID assertions. It remains evidence for the shared worker contract.
 
+
+### Stop stock partial
+
+Native run `33ccff0c-bc16-4143-9095-887cef222de0` (`ps-stock05`) failed in `stop / correlate`. The collector expected `Open → Done`; the pinned executor journal recorded `Seen → Open → Done` under one nonce for `2:converge`, with strict `final_stop=true` and an applied result with two changes. The public Stop POST returned HTTP 202. The first terminal public poll reported `succeeded`, `ready=true`, and `state=inactive` after 4,042 ms at the approved 2 s cadence. Independent SSH observed the loaded unit change from active/enabled with a running PID to inactive/disabled with MainPID 0. Cleanup reported `left=0 unit=not-found`. Native credit remains pending on the corrected collector run. [Native verdict](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9/spikes/laravel-rust-queue/swamp/process-stop/evidence/ps-stock05/run.json) · [Collector result](/home/agent/.t3/userdata/worktrees/workspace/t3-0454a0f0-5160a656ca12b4e9/spikes/laravel-rust-queue/swamp/process-stop/evidence/ps-stock05/stop-correlate-result.json)
+
 The lifecycle owner worktree is `/home/agent/.t3/userdata/worktrees/workspace/t3-d1ccbcd9-68afb8e8acd0503f`. Paths below are relative to its `spikes/laravel-rust-queue/process-lifecycle/`. First and intermediate drafts are in the same branch history.
 
 | Raw source and review prefix | Commit | Raw blob | Review blob |
