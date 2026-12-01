@@ -66,16 +66,18 @@ final readonly class TaskTurnProjection implements DirectOperationProjection, Di
             $effective = null;
             if ($result !== []) {
                 $rawObservedModel = is_string($result['model'] ?? null) && $result['model'] !== '' ? $result['model'] : null;
+                $observedThoughtLevel = is_string($result['thought_level'] ?? null) && $result['thought_level'] !== '' ? $result['thought_level'] : null;
                 $turnInput = is_array($operation->input['turn'] ?? null) ? $operation->input['turn'] : [];
                 $launchedOptions = ($result['launched'] ?? null) === true
                     ? (($result['replaced_thread'] ?? null) === true
                         ? ($turnInput['expected_options'] ?? null)
                         : (is_string($turnInput['provider'] ?? null) && $turnInput['provider'] !== '' ? ($turnInput['options'] ?? null) : null))
                     : null;
+                $observedOptions = $observedThoughtLevel !== null ? ['thought_level' => $observedThoughtLevel] : $launchedOptions;
                 $observed = TaskAgent::observedSettings(
                     is_string($result['provider_instance'] ?? null) ? $result['provider_instance'] : null,
                     $rawObservedModel,
-                    $launchedOptions,
+                    $observedOptions,
                 );
                 $effective = $observed;
                 if ($effective === null && ($result['launched'] ?? null) === true && is_string($turnInput['provider'] ?? null) && $turnInput['provider'] !== '') {

@@ -146,6 +146,7 @@ export const Turn = z.object({
     // The thread's provider instance and model as T3 shows them; the Gateway records the ones the thread started with instead.
     provider_instance: z.string().nullable(),
     model: z.string().nullable(),
+    thought_level: z.string().nullable().optional(),
     // What the agent asked, in its own words and options: set when the turn ends at a question.
     questions: z.array(AskedQuestion),
     // The earlier turns whose run this turn's phase found over, with a reviewer's detach undone.
@@ -237,6 +238,9 @@ function shapeRun(evidence: Evidence): Turn {
     const halted = evidence.stop?.stop_exit === 0 ? parse(Halted, evidence.stop.stop) : null;
     const cutEnded = halted?.over === true;
     const listed = evidence.read?.list_exit === 0 ? evidence.read : null;
+    const shownThread = shown?.thread as Record<string, unknown> | undefined;
+    const shownOptions = (shownThread?.options ?? (shownThread?.modelSelection as Record<string, unknown> | undefined)?.options) as Record<string, unknown> | undefined;
+    const thoughtLevel = typeof shownOptions?.thought_level === "string" && shownOptions.thought_level !== "" ? shownOptions.thought_level : null;
     const base = {
         ended: over(evidence, started?.status, listed, cutEnded),
         // The thread the turn targeted stays named when the last read failed: a later turn settles that thread by its ID.
@@ -248,6 +252,7 @@ function shapeRun(evidence: Evidence): Turn {
         launched: evidence.launched && (started?.runId ?? null) !== null,
         provider_instance: shown?.thread.providerInstanceId ?? null,
         model: shown?.thread.model ?? null,
+        ...(thoughtLevel !== null ? { thought_level: thoughtLevel } : {}),
         questions: [],
         settled: evidence.settle?.settled ?? [],
         spent: [],

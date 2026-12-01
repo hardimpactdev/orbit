@@ -546,9 +546,16 @@ final readonly class TaskTurn
             $turnInput = is_array($turn->input['turn'] ?? null) ? $turn->input['turn'] : [];
             if (is_string($turn->result['observed_model'] ?? null) && $turn->result['observed_model'] !== '') {
                 $observedModel = $turn->result['observed_model'];
-                $observedOptions = $turnInput['options'] ?? null;
-                if (($turn->result['replaced_thread'] ?? null) === true && ($turn->result['launched'] ?? null) === true) {
-                    $observedOptions = $turnInput['expected_options'] ?? $observedOptions;
+                $observedThoughtLevel = is_string($turn->result['thought_level'] ?? null) && $turn->result['thought_level'] !== ''
+                    ? $turn->result['thought_level']
+                    : null;
+                $observedOptions = null;
+                if ($observedThoughtLevel !== null) {
+                    $observedOptions = ['thought_level' => $observedThoughtLevel];
+                } elseif (($turn->result['launched'] ?? null) === true) {
+                    $observedOptions = ($turn->result['replaced_thread'] ?? null) === true
+                        ? ($turnInput['expected_options'] ?? $turnInput['options'] ?? null)
+                        : ($turnInput['options'] ?? null);
                 }
                 $isTieredObservation = str_contains($observedModel, '-') && (TaskAgent::observedSettings(InstanceContainer::AntigravityInstance, $observedModel)['effort'] ?? null) !== null;
                 $hasThoughtLevel = is_array($observedOptions) && is_string($observedOptions['thought_level'] ?? null);
