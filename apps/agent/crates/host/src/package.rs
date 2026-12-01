@@ -1,5 +1,6 @@
 //! `package.ensure`: one Debian package at one exact version, or absent. It reads the installed version with `dpkg-query`,
-//! installs or removes only that package with a fixed `apt-get` or `dpkg` argv, and reads it back.
+//! installs or removes only that package with a fixed `apt-get` or `dpkg` argv, and reads it back. The install runs only
+//! when `apt-get --simulate` of that same argument list would install or upgrade no other package.
 //!
 //! A package `dpkg-query` reports as `hold ok installed` is installed. At the asked version a present order changes
 //! nothing. At any other version, or when the order asks for absence, it fails `package.held` and runs no `apt-get` and no
@@ -13,7 +14,7 @@ use crate::{invalid, parse, strings, Failure, System};
 
 /// How long a `dpkg-query` or `apt-cache` read may take.
 const QUERY: Duration = Duration::from_secs(30);
-/// How long `apt-get install` may take. It covers `DPkg::Lock::Timeout=300`.
+/// How long `apt-get install` may take. It covers `DPkg::Lock::Timeout=300`. The simulation uses the same limit.
 const INSTALL_SECONDS: u32 = 900;
 /// How long `dpkg --remove` may take.
 const REMOVE_SECONDS: u32 = 120;
@@ -51,15 +52,17 @@ struct Installed {
 /// Converges one Debian package to the order's exact version, or to absent, and answers how many changes it made.
 ///
 /// The input is `{"package", "state": "present", "version"}` or `{"package", "state": "absent"}`. A repeat answers `0`.
-/// An unavailable pin answers `package.unavailable` and leaves the installed package. A read-back that is not the pin
-/// answers `package.version_mismatch` and removes nothing.
+/// An unavailable pin answers `package.unavailable` and leaves the installed package. A transaction that would install
+/// or upgrade another package answers `package.transaction` before the install. A read-back that is not the pin answers
+/// `package.version_mismatch` and removes nothing.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for an input outside its shape, including a command or an argument list; `package.held` for a
 /// held package that is not already at the asked version, or for a removal of a held package; `package.unavailable` for
-/// a pin `apt-cache madison` does not list; `package.version_mismatch` for a read-back that is not the pin; and
-/// `package.ensure_failed` for a read, a change or a removal's read-back that fails.
+/// a pin `apt-cache madison` does not list; `package.transaction` for a simulated transaction that would install or
+/// upgrade another package; `package.version_mismatch` for a read-back that is not the pin; and `package.ensure_failed`
+/// for a read, a change or a removal's read-back that fails.
 pub fn package_ensure(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     if !input.is_object() {
         return Err(invalid("input"));
@@ -247,8 +250,20 @@ fn pin_available(system: &impl System, package: &str, version: &str) -> Result<b
 }
 
 fn install(system: &impl System, package: &str, version: &str) -> Result<(), Failure> {
+    let stdout = system
+        .run_clean(
+            Duration::from_secs(u64::from(INSTALL_SECONDS)),
+            &apt_argv(package, version, Apt::Simulate),
+        )
+        .map_err(|detail| {
+            Failure::new(
+                "package.ensure_failed",
+                format!("apt-get --simulate: {detail}"),
+            )
+        })?;
+    transaction(&stdout, package, version)?;
     system
-        .change(INSTALL_SECONDS, &install_argv(package, version))
+        .change(INSTALL_SECONDS, &apt_argv(package, version, Apt::Install))
         .map_err(|detail| {
             Failure::new(
                 "package.ensure_failed",
@@ -256,6 +271,59 @@ fn install(system: &impl System, package: &str, version: &str) -> Result<(), Fai
             )
         })?;
     Ok(())
+}
+
+/// Refuses a simulated transaction that would install or upgrade any package but the pin, before the host changes.
+fn transaction(stdout: &str, package: &str, version: &str) -> Result<(), Failure> {
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("Inst ") {
+            if let Some(other) = other_inst(rest, package)? {
+                return Err(Failure::new(
+                    "package.transaction",
+                    format!("{package}={version} would {other}"),
+                ));
+            }
+        } else if let Some(rest) = line.strip_prefix("Remv ") {
+            let name = plan_name(rest)?;
+            return Err(Failure::new(
+                "package.transaction",
+                format!("{package}={version} would remove {name}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `upgrade <name>` or `install <name>` when this `Inst` line is not the requested package.
+fn other_inst(rest: &str, package: &str) -> Result<Option<String>, Failure> {
+    let mut tokens = rest.split_whitespace();
+    let Some(token) = tokens.next() else {
+        return Err(Failure::new(
+            "package.ensure_failed",
+            "apt-get --simulate Inst",
+        ));
+    };
+    let name = plan_name(token)?.to_owned();
+    if name == package {
+        return Ok(None);
+    }
+    let verb = match tokens.next() {
+        Some(token) if token.starts_with('[') && token.ends_with(']') => "upgrade",
+        _ => "install",
+    };
+    Ok(Some(format!("{verb} {name}")))
+}
+
+/// The package in an `Inst` or `Remv` token, without an architecture qualifier.
+fn plan_name(token: &str) -> Result<&str, Failure> {
+    match token.split_once(':') {
+        Some((name, arch)) if !name.is_empty() && !arch.is_empty() => Ok(name),
+        Some(_) => Err(Failure::new(
+            "package.ensure_failed",
+            "apt-get --simulate package",
+        )),
+        None => Ok(token),
+    }
 }
 
 fn remove(system: &impl System, package: &str) -> Result<(), Failure> {
@@ -290,9 +358,16 @@ fn madison_argv(package: &str) -> Vec<String> {
     ])
 }
 
-fn install_argv(package: &str, version: &str) -> Vec<String> {
+/// Whether this `apt-get` call simulates the transaction or applies it. The argument list is otherwise the same.
+#[derive(Clone, Copy)]
+enum Apt {
+    Simulate,
+    Install,
+}
+
+fn apt_argv(package: &str, version: &str, mode: Apt) -> Vec<String> {
     let pin = format!("{package}={version}");
-    strings(&[
+    let mut argv = strings(&[
         "/usr/bin/env",
         "LC_ALL=C",
         "DEBIAN_FRONTEND=noninteractive",
@@ -303,14 +378,20 @@ fn install_argv(package: &str, version: &str) -> Vec<String> {
         "Dpkg::Options::=--force-confdef",
         "-o",
         "Dpkg::Options::=--force-confold",
+    ]);
+    if matches!(mode, Apt::Simulate) {
+        argv.push("--simulate".to_owned());
+    }
+    argv.extend(strings(&[
         "install",
         "--yes",
         "--no-install-recommends",
         "--no-remove",
         "--allow-downgrades",
         "--",
-        &pin,
-    ])
+    ]));
+    argv.push(pin);
+    argv
 }
 
 fn remove_argv(package: &str) -> Vec<String> {
