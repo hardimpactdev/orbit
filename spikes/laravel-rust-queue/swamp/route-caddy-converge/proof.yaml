@@ -1,0 +1,86 @@
+id: 79ad6bd4-bf05-4d70-ab92-60fb640a675a
+name: route-caddy-converge-publish
+version: 1
+description: Drive a real Gateway Artisan Caddy build and observe the guarded A-to-B publication.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^cc-(php|rust)-[a-z0-9]{1,14}$'}
+    owner: {type: string, enum: [php, rust]}
+  required: [fixture, owner]
+jobs:
+- name: setup
+  steps:
+  - name: launch
+    task:
+      <<: &command {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "cc-launch-" + inputs.fixture }}'
+      inputs:
+        env: &environ {N: '${{ inputs.fixture }}', O: '${{ inputs.owner }}'}
+        run: '/home/orbit/route-caddy-4225.I7mw73gg/run-step "$N" "$O" setup'
+- name: publication
+  dependsOn: [{job: setup, condition: &ok {type: succeeded}}]
+  steps:
+  - name: arrange
+    task:
+      <<: *command
+      behaviorName: '${{ "cc-arrange-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/route-caddy-4225.I7mw73gg/run-step "$N" "$O" before'}
+  - name: precondition
+    dependsOn: [{step: arrange, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.arrange.outputs.stdout.contains("https=200 address=10.233.0.2 redirects=0 tls_verify=0") && steps.arrange.outputs.stdout.contains("regular=true catalog=B live=A revision=changed")'
+      message: The changed regular Caddyfile must still serve A over trusted HTTPS.
+  - name: submit_and_poll
+    dependsOn: [{step: precondition, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "cc-act-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/route-caddy-4225.I7mw73gg/run-step "$N" "$O" act'}
+  - name: published
+    dependsOn: [{step: submit_and_poll, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.submit_and_poll.outputs.stdout.contains("Caddy publication submitted for Node [cc-target]. Operation [") && steps.submit_and_poll.outputs.stdout.contains("terminal=succeeded ready=true result=published version=")'
+      message: The actual Artisan submission must reach its public published terminal state.
+  - name: verify_disk_reload_and_https
+    dependsOn: [{step: published, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "cc-after-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/route-caddy-4225.I7mw73gg/run-step "$N" "$O" after'}
+  - name: backend_b
+    dependsOn: [{step: verify_disk_reload_and_https, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.verify_disk_reload_and_https.outputs.stdout.contains("https=200 address=10.233.0.2 redirects=0 tls_verify=0") && steps.verify_disk_reload_and_https.outputs.stdout.contains("marker=B") && steps.verify_disk_reload_and_https.outputs.stdout.contains("metadata=root:caddy:0640 digest=expected inode=promoted reload=observed")'
+      message: The validated regular file must be promoted and reloaded, and trusted HTTPS must serve B.
+  - name: collect_dispatches
+    dependsOn: [{step: backend_b, condition: *ok}]
+    task:
+      <<: *command
+      behaviorName: '${{ "cc-orders-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/route-caddy-4225.I7mw73gg/run-step "$N" "$O" count'}
+  - name: dispatch_boundary
+    dependsOn: [{step: collect_dispatches, condition: *ok}]
+    task:
+      type: assert
+      expr: 'inputs.owner == "php" ? steps.collect_dispatches.outputs.stdout.contains("stock_node_dispatches=5 ssh=4 cfgmgmt=1") : steps.collect_dispatches.outputs.stdout.contains("signed_orders=4 authenticated_receipts=4 stored_starts=1")'
+      message: Each owner must meet its own Node dispatch boundary.
+- name: cleanup
+  dependsOn:
+  - {job: setup, condition: &finished {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: publication, condition: *finished}
+  steps:
+  - name: teardown
+    task:
+      <<: *command
+      behaviorName: '${{ "cc-down-" + inputs.fixture }}'
+      inputs: {env: *environ, run: '/home/orbit/route-caddy-4225.I7mw73gg/run-step "$N" "$O" cleanup'}
+  - name: cleaned
+    dependsOn: [{step: teardown, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.teardown.outputs.stdout.trim() == "left=0"'
+      message: The disposable fixture must be gone.

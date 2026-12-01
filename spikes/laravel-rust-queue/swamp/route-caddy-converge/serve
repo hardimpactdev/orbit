@@ -1,0 +1,42 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+export PATH="/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/bin:/usr/sbin:$PATH"
+export LD_LIBRARY_PATH="/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+D=$1 B=$2
+export SWAMP_CONFIG_DIR=/home/orbit/.config/swamp SWAMP_API_KEY_FILE=/home/orbit/.config/swamp/api-key
+export SWAMP_NO_TELEMETRY=1 SWAMP_NO_UPDATE_CHECK=1 SWAMP_NO_INBOX_NOTICE=1
+export SWAMP_HOME="$D/swamp-home"
+mkdir -p "$SWAMP_HOME" "$D/worker-home"
+cp -a --reflink=auto /home/orbit/.swamp/{deno,deno-cache} "$SWAMP_HOME/"
+swamp repo init "$D/serve-repo" --no-vault --tool none --json >/dev/null
+cd "$D/serve-repo"
+mkdir -p extensions/models/{orbit,ssh,cfgmgmt}
+cp "$B/stock/swamp/extensions/behaviors/operations/routes/caddy-input.ts" extensions/models/orbit/
+for extension in ssh cfgmgmt; do
+    cp -a "/home/orbit/orbit/swamp/.swamp/pulled-extensions/@swamp/$extension/models/." "extensions/models/$extension/"
+done
+cp "$B/stock/swamp/workflows/workflow-operation-route-caddy.yaml" workflows/
+printf 'trustedCollectives: [swamp, nckrtl]\n' >> .swamp.yaml
+swamp access token mint gateway --principal user:caddy-fixture --duration 1h --json >/dev/null
+swamp access token reveal gateway --yes --json | jq -er '.token // .credential // .value' >"$D/keys/gateway-token"
+swamp worker token create worker --duration 1h --json | jq -er '.token' >"$D/keys/enroll-token"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=swamp.orbit -addext 'subjectAltName=DNS:swamp.orbit' -keyout "$D/keys/swamp-key" -out "$D/keys/swamp-cert" 2>/dev/null
+setsid swamp serve --repo-dir "$PWD" --host 127.0.0.1 --port 19090 --no-schedule --remote-only --auth-mode token --admins user:caddy-fixture --trusted-hosts swamp.orbit --trust-proxy </dev/null >"$D/serve.log" 2>&1 &
+for _ in {1..120}; do curl -fsS --noproxy '*' http://127.0.0.1:19090/ready >/dev/null 2>&1 && break; sleep .25; done
+curl -fsS --noproxy '*' http://127.0.0.1:19090/ready >/dev/null
+cat >"$D/SwampCaddyfile" <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    persist_config off
+}
+https://swamp.orbit {
+    bind 10.233.0.1
+    tls $D/keys/swamp-cert $D/keys/swamp-key
+    reverse_proxy 127.0.0.1:19090
+}
+CADDY
+setsid caddy run --adapter caddyfile --config "$D/SwampCaddyfile" >"$D/swamp-caddy.log" 2>&1 </dev/null &
+cd "$D/worker-home"
+setsid swamp worker connect ws://127.0.0.1:19090 --token-file="$D/keys/enroll-token" --server-token-file="$D/keys/gateway-token" --cache-dir="$D/worker-home/cache" --label role=swamp --concurrency 1 >"$D/swamp-worker.log" 2>&1 </dev/null &
