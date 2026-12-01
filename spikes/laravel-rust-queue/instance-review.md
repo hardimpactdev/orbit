@@ -24,7 +24,7 @@ Chart preparation on Beast `gateway-rust-spike` 4225 starts from `2a8fecfcc3090e
 | Release and power | `instance.server_switch` | InstancePower | Server-switch API; Swamp |
 | Environment and host support | `instance.env_import` | Instances | Environment import API; Swamp |
 | Environment and host support | `instance.sync_environment` | Instances | Environment sync API; Swamp including production environment sync branch |
-| Environment and host support | `instance.connection_environment` | Instances | Internal connection environment convergence; Swamp |
+| Environment and host support | `instance.connection_environment` | Instances | Ordinary `env:sync` selects this kind for a container runtime; Swamp |
 | Environment and host support | `instance.mail_update` | InstanceMail | Instance mail API; Swamp |
 | Environment and host support | `instance.node_service_detach` | Instances | Node service target API; Swamp |
 | Environment and host support | `instance.php_index` | Instances | Internal PHP symbol indexing refresh; Swamp |
