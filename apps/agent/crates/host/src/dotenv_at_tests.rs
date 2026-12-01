@@ -40,6 +40,25 @@ struct Guest {
     block_attribute: Cell<bool>,
     /// `xattr` answers a value larger than the output bound.
     inflate: Cell<bool>,
+    /// During this archive, replace the pulled path with another file of the same bytes and this owner, then put the
+    /// original inode back before the pull returns. `(archive index, uid, gid, mode)`.
+    forge: Cell<Option<(usize, u32, u32, u32)>>,
+    /// On the first `set_xattr`, replace the staged sibling and leave that new inode there.
+    swap_staged: Cell<bool>,
+}
+
+/// Puts the original inode back at `path` when dropped, after the pull has copied the forged file.
+struct Forged {
+    path: PathBuf,
+    saved: PathBuf,
+}
+
+impl Drop for Forged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        std::fs::hard_link(&self.saved, &self.path).expect("restore the verified inode");
+        std::fs::remove_file(&self.saved).expect("drop the saved link");
+    }
 }
 
 /// What replaces `/app/.env` when [`Guest::swap`] says so. The new entry has the same owner and mode as the file the
@@ -76,6 +95,8 @@ impl Guest {
             archives_seen: Cell::new(0),
             block_attribute: Cell::new(false),
             inflate: Cell::new(false),
+            forge: Cell::new(None),
+            swap_staged: Cell::new(false),
         };
         for process in ["self", PID] {
             for kind in ["mnt", "uts"] {
@@ -125,6 +146,30 @@ impl Guest {
             Swap::Fifo => self.fifo("/app/.env", 1000, 1000, 0o640),
             Swap::Kept => self.file("/app/.env", b"KEPT=1\n", 1000, 1000, 0o640),
         }
+    }
+
+    /// Replaces the staged sibling of `/app/.env` with a new regular file and leaves that inode at the staged name.
+    fn replace_staged(&self) {
+        let staged = std::fs::read_dir(self.guest("/app"))
+            .expect("app")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.file_name().and_then(|name| name.to_str()) != Some(".env"))
+            .expect("the staged sibling");
+        std::fs::remove_file(&staged).expect("unlink the staged name");
+        std::fs::write(&staged, b"SWAPPED=1\n").expect("the swapped inode");
+        self.own(&staged, 2000, 2750, 0o640);
+    }
+
+    /// Puts another inode at `path` for the pull, then puts the original inode back when the guard drops.
+    fn forge_inode(&self, path: &str, uid: u32, gid: u32, mode: u32) -> Forged {
+        let full = self.guest(path);
+        let bytes = std::fs::read(&full).expect("the archived bytes");
+        let saved = full.with_file_name(".owner-saved");
+        std::fs::hard_link(&full, &saved).expect("save the inode");
+        std::fs::remove_file(&full).expect("unlink the archive name");
+        std::fs::write(&full, bytes).expect("the forged file");
+        self.own(&full, uid, gid, mode);
+        Forged { path: full, saved }
     }
 
     fn attribute(&self, path: &str, name: &str) -> Option<Vec<u8>> {
@@ -302,6 +347,9 @@ impl System for Guest {
     }
 
     fn set_xattr(&self, fd: std::os::fd::BorrowedFd<'_>, name: &str, value: Option<&[u8]>) -> std::io::Result<()> {
+        if self.swap_staged.replace(false) {
+            self.replace_staged();
+        }
         if self.block_attribute.get() {
             return Err(std::io::Error::from_raw_os_error(1));
         }
@@ -450,6 +498,12 @@ impl Guest {
         let local = PathBuf::from(argv.get(7).map(String::as_str).unwrap_or_default());
         let seen = self.archives_seen.get();
         self.archives_seen.set(seen + 1);
+        let _forged = if self.forge.get().is_some_and(|(at, ..)| at == seen) {
+            let (_, uid, gid, mode) = self.forge.take().expect("the forge is set");
+            Some(self.forge_inode(&guest_path, uid, gid, mode))
+        } else {
+            None
+        };
         if self.swap.get().is_some_and(|(at, _)| at == seen) {
             let kind = self.swap.take().expect("the swap is set").1;
             self.replace_env(kind);
@@ -842,6 +896,69 @@ fn a_fifo_swapped_in_at_the_read_is_not_the_verified_inode() {
         guest.bodies.borrow().as_slice(),
         [b"KEEP=1\nAPP_URL=next\n".to_vec()],
         "the staged bytes are the verified inode, not the fifo"
+    );
+    assert_eq!(guest.names("/app"), [".env".to_owned()]);
+}
+
+#[test]
+fn an_owner_link_swapped_during_the_pull_leaves_the_file() {
+    let guest = Guest::new();
+    // `u` is 2000. The file belongs to 1000. A pull that reports 2000 would make the order edit a file it must not.
+    guest.file("/app/.env", b"APP_URL=old\n", 1000, 1000, 0o640);
+    let before = guest.snap("/app/.env");
+    guest.forge.set(Some((0, 2000, 2000, 0o640)));
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("forged")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    let after = guest.snap("/app/.env");
+    assert_eq!(after.bytes, before.bytes);
+    assert_eq!(
+        (after.ino, after.mode, after.uid, after.gid),
+        (before.ino, before.mode, before.uid, before.gid)
+    );
+    assert!(
+        pushes(&guest).is_empty(),
+        "the forged owner is not a reason to write"
+    );
+    assert_eq!(guest.names("/app"), [".env".to_owned()]);
+}
+
+#[test]
+fn a_staged_inode_swapped_before_publication_leaves_the_file() {
+    let guest = Guest::new();
+    guest.file("/app/.env", b"APP_URL=old\n", 2000, 2750, 0o640);
+    let before = guest.snap("/app/.env");
+    guest.set_attribute("/app/.env", "user.kept", b"kept");
+    guest.swap_staged.set(true);
+    assert_eq!(
+        dotenv_ensure(&guest, &order("u", &[("APP_URL", "next")]))
+            .expect_err("staged")
+            .code,
+        "dotenv.ensure_failed"
+    );
+    let after = guest.snap("/app/.env");
+    assert_eq!(after.bytes, before.bytes);
+    assert_eq!(
+        (after.ino, after.mode, after.modified, after.uid, after.gid),
+        (
+            before.ino,
+            before.mode,
+            before.modified,
+            before.uid,
+            before.gid
+        )
+    );
+    assert_eq!(
+        guest.attribute("/app/.env", "user.kept").as_deref(),
+        Some(b"kept".as_slice())
+    );
+    assert_eq!(
+        pushes(&guest).len(),
+        1,
+        "the copy is staged before its name changes"
     );
     assert_eq!(guest.names("/app"), [".env".to_owned()]);
 }
