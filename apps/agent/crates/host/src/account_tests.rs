@@ -612,6 +612,33 @@ fn account_ensure_reads_the_account_again_after_an_assigned_group_renumber() {
 }
 
 #[test]
+fn account_ensure_refuses_to_renumber_an_assigned_group_with_supplementary_members() {
+    let db = Db::new();
+    db.write("group", &["root:x:0:", "www-data:x:33:", "env:x:2001:www-data"]);
+    let before = (db.lines("passwd"), db.lines("group"));
+    let order = json!({"state": "present", "user": "app", "group": "env", "gid": 2002, "home": "/srv/app", "shell": "/bin/bash", "assign": true, "allow_id_change": true});
+    assert_eq!(code(&db, &order), "account.group_in_use");
+    assert_eq!((db.lines("passwd"), db.lines("group")), before);
+    assert!(db.changed.borrow().is_empty());
+
+    // Even when the account itself is listed, another supplementary member still blocks renumbering.
+    let db = Db::new();
+    db.write("passwd", &["root:x:0:0:root:/root:/bin/bash", "www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin", "app:x:2001:2001::/srv/app:/bin/bash"]);
+    db.write("group", &["root:x:0:", "www-data:x:33:", "env:x:2001:app,www-data"]);
+    let before = (db.lines("passwd"), db.lines("group"));
+    assert_eq!(code(&db, &order), "account.group_in_use");
+    assert_eq!((db.lines("passwd"), db.lines("group")), before);
+    assert!(db.changed.borrow().is_empty());
+
+    // Without other members, the assigned order renumbers the group and creates the account.
+    let db = Db::new();
+    db.write("group", &["root:x:0:", "www-data:x:33:", "env:x:2001:"]);
+    assert_eq!(account_ensure(&db, &order).expect("renumbered and created"), 2);
+    assert_eq!(db.changed.borrow()[0], strings(&["/usr/sbin/groupmod", "--gid", "2002", "--", "env"]));
+    assert!(db.lines("group").contains(&"env:x:2002:".to_owned()));
+}
+
+#[test]
 fn account_ensure_keeps_an_existing_group_id_when_the_order_omits_it() {
     let db = Db::new();
     db.write("group", &["root:x:0:", "www-data:x:33:", "app:x:2001:"]);

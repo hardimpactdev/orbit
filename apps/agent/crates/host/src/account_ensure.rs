@@ -293,8 +293,8 @@ fn refuse_assigned(system: &impl System, input: &Present, held: Option<u32>, had
         if local_group(system, &input.group).map_err(failed)? != Some(held_gid) {
             return Err(refuse("account.not_local", "the group's /etc/group record does not match"));
         }
-        if others(system, &input.user, held_gid).map_err(failed)? {
-            return Err(refuse("account.group_in_use", "another account's primary group is the group"));
+        if others(system, &input.user, held_gid).map_err(failed)? || members(system, &input.user, &input.group).map_err(failed)? {
+            return Err(refuse("account.group_in_use", "another account uses the group"));
         }
         if gid_holder(system, gid).map_err(|failure| named(&failure, &input.user))?.is_some() {
             return Err(refuse("account.id_taken", "another group holds the gid"));
