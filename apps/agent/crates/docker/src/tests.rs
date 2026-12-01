@@ -22,6 +22,8 @@ struct Container {
     volumes: Vec<String>,
     mounts: Vec<HeldMount>,
     env: Vec<String>,
+    /// Bytes of the writable layer. A stop, a start or a rename keeps them; a delete drops them.
+    layer: String,
 }
 
 #[derive(Clone)]
@@ -34,7 +36,11 @@ struct HeldMount {
 
 struct HeldImage {
     name: String,
-    digest: String,
+    /// The local image id. On the classic store this is the config digest, which can differ from the manifest digest.
+    /// The map key is `name@manifest`.
+    id: String,
+    /// Destinations the image declares with `VOLUME`.
+    volumes: Vec<String>,
 }
 
 /// One named volume the fake holds. `reported` is the `Name` inspect returns, which differs from the key when the
@@ -67,6 +73,10 @@ struct State {
     reads_left: Option<u32>,
     /// A start, stop or restart that Docker fails with a 500.
     refuse_changes: bool,
+    /// How many container creates Docker answers 500, storing nothing.
+    fail_creates: u32,
+    /// How many starts Docker answers 500, leaving the container as it is.
+    fail_starts: u32,
     /// How long Docker takes to answer each request, in order; a request past the list answers at once.
     delays: Vec<std::time::Duration>,
     /// The status each next read finds, in order, as a container that settles after a restart; a read past the list finds
@@ -114,6 +124,7 @@ impl Fake {
                 volumes: Vec::new(),
                 mounts: Vec::new(),
                 env: Vec::new(),
+                layer: String::new(),
             },
         );
     }
@@ -276,12 +287,22 @@ fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&s
     state.requests.push(format!("{method} {target}"));
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == "/containers/json" {
-        let wanted = volume_filter(query);
+        if let Some(wanted) = volume_filter(query) {
+            let found: Vec<Value> = state
+                .containers
+                .iter()
+                .filter(|(_, container)| container.volumes.iter().any(|volume| volume == &wanted))
+                .map(|(name, _)| json!({"Names": [format!("/{name}")]}))
+                .collect();
+            return (200, Some(json!(found)));
+        }
+        // Without `all=1` Docker lists running containers only, so a stopped container is invisible.
+        let all = query.split('&').any(|part| part == "all=1");
         let found: Vec<Value> = state
             .containers
             .iter()
-            .filter(|(_, container)| wanted.as_ref().is_some_and(|name| container.volumes.iter().any(|volume| volume == name)))
-            .map(|(name, _)| json!({"Names": [format!("/{name}")]}))
+            .filter(|(_, container)| all || container.status == "running")
+            .map(|(name, container)| json!({"Id": container.id, "Names": [format!("/{name}")], "ImageID": container.image, "State": container.status}))
             .collect();
         return (200, Some(json!(found)));
     }
@@ -319,6 +340,10 @@ fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&s
             }
             (200, Some(container_body(state, &name)))
         }
+        ("POST", "start") if state.fail_starts > 0 => {
+            state.fail_starts -= 1;
+            (500, Some(json!({"message": "start refused"})))
+        }
         ("POST", "start" | "stop" | "restart") if state.refuse_changes => (500, Some(json!({"message": "refused"}))),
         // As Docker: a paused container refuses a start; a running or restarting one answers a start 304, as does a stop of a
         // container that does not run. A stop ends a paused or restarting container too.
@@ -345,6 +370,7 @@ fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&s
             }
             (204, None)
         }
+        ("POST", "rename") => rename_container(state, &name, query),
         ("DELETE", "") => {
             if state.containers[&name].status == "running" && !query.contains("force=true") {
                 return (409, Some(json!({"message": "running"})));
@@ -398,20 +424,40 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
+fn rename_container(state: &mut State, name: &str, query: &str) -> (u16, Option<Value>) {
+    let Some(new_name) = query_param(query, "name").filter(|name| !name.is_empty()) else {
+        return (400, Some(json!({"message": "name"})));
+    };
+    if state.containers.contains_key(&new_name) {
+        return (409, Some(json!({"message": "name in use"})));
+    }
+    let container = state.containers.remove(name).expect("found");
+    state.containers.insert(new_name, container);
+    (204, None)
+}
+
 fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<Value>) {
+    if state.fail_creates > 0 {
+        state.fail_creates -= 1;
+        return (500, Some(json!({"message": "create refused"})));
+    }
     let name = query_param(query, "name").unwrap_or_default();
     if name.is_empty() || state.containers.contains_key(&name) {
         return (409, Some(json!({"message": "name"})));
     }
     let spec: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    let image = spec.get("Image").and_then(Value::as_str).unwrap_or("").to_owned();
+    let requested = spec.get("Image").and_then(Value::as_str).unwrap_or("").to_owned();
+    // A bare digest is the local image id on the classic store, never the manifest digest.
+    let Some((image, declared)) = lookup_image(state, &requested).map(|image| (image.id.clone(), image.volumes.clone())) else {
+        return (404, Some(json!({"message": "No such image"})));
+    };
     let mounts = spec.pointer("/HostConfig/Mounts").and_then(Value::as_array).cloned().unwrap_or_default();
     let env = spec
         .get("Env")
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
-    let held = mounts
+    let mut held: Vec<HeldMount> = mounts
         .iter()
         .filter_map(|mount| {
             Some(HeldMount {
@@ -422,9 +468,18 @@ fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<
             })
         })
         .collect();
-    state.create_bodies.push(body.to_owned());
     state.runs += 1;
-    let id = format!("made{:04}", state.runs);
+    let runs = state.runs;
+    for dest in declared {
+        if held.iter().any(|mount| mount.target == dest) {
+            continue;
+        }
+        let anon = format!("anon{runs:04}");
+        state.named_volumes.insert(anon.clone(), KeptVolume { reported: anon.clone(), data: String::new() });
+        held.push(HeldMount { kind: "volume".to_owned(), source: anon, target: dest, read_only: false });
+    }
+    state.create_bodies.push(body.to_owned());
+    let id = format!("made{runs:04}");
     state.containers.insert(
         name,
         Container {
@@ -437,6 +492,7 @@ fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<
             volumes: Vec::new(),
             mounts: held,
             env,
+            layer: String::new(),
         },
     );
     (201, Some(json!({"Id": id})))
@@ -453,30 +509,80 @@ fn image_route(state: &mut State, method: &str, rest: &str, query: &str) -> (u16
             return (400, Some(json!({"message": "fromImage"})));
         }
         state.images.retain(|_, image| image.name != name);
-        state.images.insert(format!("{name}@{digest}"), HeldImage { name, digest: digest.clone() });
+        state.images.insert(format!("{name}@{digest}"), HeldImage { name, id: digest.clone(), volumes: Vec::new() });
         return (200, Some(json!({"status": "Pull complete", "id": digest})));
+    }
+    if method == "GET" && rest == "/json" {
+        return (200, Some(image_list(state)));
     }
     let raw = rest.trim_start_matches('/');
     let (raw, inspect) = raw.strip_suffix("/json").map_or((raw, false), |raw| (raw, true));
     let reference = percent_decode(raw);
     if method == "GET" && inspect {
-        let Some(image) = state.images.get(&reference) else {
+        let Some(image) = lookup_image(state, &reference) else {
             return (404, Some(json!({"message": "No such image"})));
         };
-        return (200, Some(json!({"Id": image.digest, "RepoDigests": [format!("{}@{}", image.name, image.digest)]})));
+        return (200, Some(image_inspect(state, image)));
     }
     if method == "DELETE" && !inspect {
-        let Some(image) = state.images.get(&reference).map(|image| (image.name.clone(), image.digest.clone())) else {
-            return (404, Some(json!({"message": "No such image"})));
-        };
-        let used = state.containers.values().any(|container| container.image == image.1 || container.image == image.0);
-        if used {
-            return (409, Some(json!({"message": "in use"})));
-        }
-        state.images.remove(&reference);
-        return (200, Some(json!([{"Deleted": reference}])));
+        return delete_image(state, &reference);
     }
     (400, None)
+}
+
+/// A repository reference is that key. A bare digest is the local image id, as on the classic store.
+fn lookup_image<'state>(state: &'state State, reference: &str) -> Option<&'state HeldImage> {
+    if let Some(found) = state.images.get(reference) {
+        return Some(found);
+    }
+    if reference.starts_with("sha256:") {
+        return state.images.values().find(|image| image.id == reference);
+    }
+    None
+}
+
+fn image_list(state: &State) -> Value {
+    let mut ids = Vec::new();
+    for image in state.images.values() {
+        if !ids.contains(&image.id) {
+            ids.push(image.id.clone());
+        }
+    }
+    json!(ids
+        .into_iter()
+        .map(|id| {
+            let digests: Vec<&String> = state.images.iter().filter(|(_, image)| image.id == id).map(|(reference, _)| reference).collect();
+            json!({"Id": id, "RepoDigests": digests, "RepoTags": []})
+        })
+        .collect::<Vec<_>>())
+}
+
+fn image_inspect(state: &State, image: &HeldImage) -> Value {
+    let digests: Vec<&String> = state.images.iter().filter(|(_, found)| found.id == image.id).map(|(reference, _)| reference).collect();
+    let mut volumes = serde_json::Map::new();
+    for path in &image.volumes {
+        volumes.insert(path.clone(), json!({}));
+    }
+    json!({"Id": image.id, "RepoDigests": digests, "Config": {"Volumes": if volumes.is_empty() { Value::Null } else { Value::Object(volumes) }}})
+}
+
+/// Classic store: deleting one of several repository references untags only that reference and does not ask whether a
+/// container uses the image. The conflict is checked only for the last reference.
+fn delete_image(state: &mut State, reference: &str) -> (u16, Option<Value>) {
+    let Some(id) = lookup_image(state, reference).map(|image| image.id.clone()) else {
+        return (404, Some(json!({"message": "No such image"})));
+    };
+    let refs: Vec<String> = state.images.iter().filter(|(_, image)| image.id == id).map(|(key, _)| key.clone()).collect();
+    if state.images.contains_key(reference) && refs.len() > 1 {
+        state.images.remove(reference);
+        return (200, Some(json!([{"Untagged": reference}])));
+    }
+    let used = state.containers.values().any(|container| container.image == id);
+    if used {
+        return (409, Some(json!({"message": "in use"})));
+    }
+    state.images.retain(|_, image| image.id != id);
+    (200, Some(json!([{"Deleted": id}])))
 }
 
 fn volume_route(state: &mut State, method: &str, rest: &str, content_type: Option<&str>, body: &str) -> (u16, Option<Value>) {
@@ -1445,6 +1551,8 @@ fn volume_create_rejects_missing_json_content_type_and_client_sends_it() {
 
 const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OTHER_DIGEST: &str = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+/// A config digest that is not the manifest digest.
+const CONFIG: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn image_code(order: &Value) -> Result<u32, &'static str> {
     image_ensure(order).map_err(|failure| failure.code)
@@ -1460,6 +1568,13 @@ fn image_order(fake: &Fake, state: &str) -> Value {
 
 fn create_order(fake: &Fake, state: &str) -> Value {
     json!({"socket": fake.socket, "name": "web-1", "state": state, "image": DIGEST, "timeout_seconds": 3, "create": true})
+}
+
+fn hold_image(fake: &Fake, name: &str, digest: &str, id: &str, volumes: &[&str]) {
+    fake.state.lock().expect("state").images.insert(
+        format!("{name}@{digest}"),
+        HeldImage { name: name.to_owned(), id: id.to_owned(), volumes: volumes.iter().map(|path| (*path).to_owned()).collect() },
+    );
 }
 
 fn pulls(fake: &Fake) -> Vec<String> {
@@ -1513,6 +1628,7 @@ fn a_failed_pull_is_a_typed_error() {
 #[test]
 fn create_makes_a_container_once_and_a_repeat_creates_nothing() {
     let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
     assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
     assert_eq!(fake.state.lock().expect("state").containers["web-1"].status, "running");
     assert_eq!(fake.state.lock().expect("state").containers["web-1"].image, DIGEST);
@@ -1521,6 +1637,7 @@ fn create_makes_a_container_once_and_a_repeat_creates_nothing() {
     assert_eq!(creates(&fake).len(), 1);
 
     let stopped = Fake::new();
+    hold_image(&stopped, "redis", DIGEST, DIGEST, &[]);
     assert_eq!(ensure_code(&create_order(&stopped, "stopped")), Ok(1));
     assert_eq!(stopped.state.lock().expect("state").containers["web-1"].status, "created");
     assert!(stopped.changing().iter().all(|request| !request.contains("/start")));
@@ -1531,6 +1648,7 @@ fn create_makes_a_container_once_and_a_repeat_creates_nothing() {
 #[test]
 fn drift_replaces_the_container_once() {
     let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
     assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
     fake.change("web-1", |container| container.image = OTHER_DIGEST.to_owned());
     assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
@@ -1581,6 +1699,7 @@ fn an_env_file_of_the_wrong_mode_fails_without_copying_its_bytes() {
 #[test]
 fn env_values_reach_docker_and_stay_out_of_the_result() {
     let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
     let dir = tempfile::tempdir().expect("a scratch folder");
     let path = dir.path().join("env");
     std::fs::write(&path, "# kept\n\nTOKEN=super-secret-value\n").expect("env");
@@ -1599,6 +1718,141 @@ fn env_values_reach_docker_and_stay_out_of_the_result() {
     again["env"] = json!(path.display().to_string());
     assert_eq!(ensure_code(&again), Ok(1));
     assert_eq!(fake.state.lock().expect("state").containers["web-1"].env, ["TOKEN=super-secret-value"]);
+}
+
+#[test]
+fn absent_refuses_an_in_use_image_with_two_repository_references() {
+    let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, CONFIG, &[]);
+    hold_image(&fake, "cache", DIGEST, CONFIG, &[]);
+    fake.with("web-1", "abc123", "exited");
+    fake.change("web-1", |container| container.image = CONFIG.to_owned());
+    assert_eq!(image_code(&image_order(&fake, "absent")), Err("docker.image_in_use"));
+    let state = fake.state.lock().expect("state");
+    assert!(state.images.contains_key(&format!("redis@{DIGEST}")));
+    assert!(state.images.contains_key(&format!("cache@{DIGEST}")));
+    assert!(state.requests.iter().all(|request| !request.starts_with("DELETE /images/")));
+    assert_eq!(state.containers["web-1"].status, "exited");
+}
+
+#[test]
+fn create_uses_the_local_image_id_when_the_manifest_digest_differs() {
+    let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, CONFIG, &[]);
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
+    let id = {
+        let state = fake.state.lock().expect("state");
+        let container = &state.containers["web-1"];
+        assert_eq!(container.image, CONFIG);
+        let body = &state.create_bodies[0];
+        assert!(body.contains(CONFIG), "{body}");
+        assert!(!body.contains(&format!("\"Image\":\"{DIGEST}\"")), "{body}");
+        container.id.clone()
+    };
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(0));
+    assert_eq!(creates(&fake).len(), 1);
+    assert_eq!(fake.state.lock().expect("state").containers["web-1"].id, id);
+}
+
+#[test]
+fn a_volume_image_keeps_its_container_and_its_data() {
+    let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &["/var/lib/pg"]);
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
+    let (id, volume) = {
+        let state = fake.state.lock().expect("state");
+        let container = &state.containers["web-1"];
+        let volume = container.mounts.iter().find(|mount| mount.target == "/var/lib/pg").expect("the anonymous volume").source.clone();
+        (container.id.clone(), volume)
+    };
+    fake.state.lock().expect("state").named_volumes.get_mut(&volume).expect("volume").data = "kept-rows".to_owned();
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(0));
+    let state = fake.state.lock().expect("state");
+    let container = &state.containers["web-1"];
+    assert_eq!(container.id, id);
+    assert_eq!(container.mounts.iter().find(|mount| mount.target == "/var/lib/pg").expect("mount").source, volume);
+    assert_eq!(state.named_volumes[&volume].data, "kept-rows");
+    assert_eq!(state.create_bodies.len(), 1);
+}
+
+#[test]
+fn a_pull_error_keeps_a_secret_out_of_the_log_and_the_receipt() {
+    let fake = Fake::new();
+    let secret = "synthetic-secret-token";
+    fake.state.lock().expect("state").pull_error = Some(format!("https://user:{secret}@registry.example/v2/redis/manifests/{DIGEST}"));
+    let failure = image_ensure(&image_order(&fake, "present")).expect_err("a pull error");
+    let log_line = format!("docker.image.ensure op failed: {} {}", failure.code, failure.detail);
+    let receipt = format!("{{\"code\":\"{}\"}}", failure.code);
+    assert_eq!(failure.code, "docker.pull_failed");
+    assert_eq!(failure.detail, "the pull failed");
+    assert!(!log_line.contains(secret), "{log_line}");
+    assert!(!receipt.contains(secret), "{receipt}");
+    assert!(!format!("{failure:?}").contains(secret));
+    assert!(fake.state.lock().expect("state").images.is_empty());
+}
+
+fn rotate_env_file(path: &str) {
+    // A different inode: writing the open file would change the descriptor's bytes too.
+    let replacement = format!("{path}.next");
+    std::fs::write(&replacement, "TOKEN=rotated-secret\n").expect("rotate");
+    std::fs::set_permissions(&replacement, std::os::unix::fs::PermissionsExt::from_mode(0o644)).expect("mode");
+    std::fs::rename(&replacement, path).expect("replace");
+}
+
+#[test]
+fn an_env_file_rotated_after_validation_is_not_the_file_that_is_sent() {
+    let fake = Fake::new();
+    hold_image(&fake, "redis", DIGEST, DIGEST, &[]);
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let path = dir.path().join("env");
+    std::fs::write(&path, "TOKEN=kept-value\n").expect("env");
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).expect("mode");
+    super::create::on_env_validated(rotate_env_file);
+    let mut order = create_order(&fake, "stopped");
+    order["env"] = json!(path.display().to_string());
+    assert_eq!(ensure_code(&order), Ok(1));
+    assert!(super::create::env_was_rotated());
+    let body = fake.state.lock().expect("state").create_bodies[0].clone();
+    assert!(body.contains("TOKEN=kept-value"), "{body}");
+    assert!(!body.contains("rotated-secret"), "{body}");
+    assert_eq!(fake.state.lock().expect("state").containers["web-1"].env, ["TOKEN=kept-value"]);
+}
+
+fn running_with_layer(fake: &Fake) {
+    hold_image(fake, "redis", DIGEST, DIGEST, &[]);
+    fake.with("web-1", "abc123", "running");
+    fake.change("web-1", |container| {
+        container.image = OTHER_DIGEST.to_owned();
+        container.layer = "existing-state".to_owned();
+    });
+}
+
+#[test]
+fn a_failed_create_keeps_the_running_container_and_its_layer() {
+    let fake = Fake::new();
+    running_with_layer(&fake);
+    fake.state.lock().expect("state").fail_creates = 1;
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Err("docker.api_failed"));
+    let state = fake.state.lock().expect("state");
+    assert_eq!(state.containers.len(), 1);
+    assert_eq!(state.containers["web-1"].id, "abc123");
+    assert_eq!(state.containers["web-1"].status, "running");
+    assert_eq!(state.containers["web-1"].layer, "existing-state");
+    assert!(state.requests.iter().all(|request| !request.starts_with("DELETE")));
+}
+
+#[test]
+fn a_failed_start_keeps_the_running_container_and_its_layer() {
+    let fake = Fake::new();
+    running_with_layer(&fake);
+    fake.state.lock().expect("state").fail_starts = 1;
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Err("docker.api_failed"));
+    let state = fake.state.lock().expect("state");
+    assert_eq!(state.containers.len(), 1);
+    assert_eq!(state.containers["web-1"].id, "abc123");
+    assert_eq!(state.containers["web-1"].status, "running");
+    assert_eq!(state.containers["web-1"].layer, "existing-state");
+    assert!(state.requests.iter().all(|request| !request.contains("DELETE /containers/abc123")));
 }
 
 #[test]
