@@ -11,7 +11,7 @@ flate2 = "1"
 orbit-executor-core = { path = "../executor-core" }
 orbit-executor-incus = { path = "../incus" }
 regex = "1"
-rustix = { version = "1", features = ["fs", "system", "thread"] }
+rustix = { version = "1", features = ["fs", "process", "system", "thread"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
