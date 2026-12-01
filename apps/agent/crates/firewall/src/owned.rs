@@ -4,7 +4,7 @@
 //! The primitive writes and deletes one shape: an `allow` (plain or `route`) or a `deny` that is not a `route` rule, with
 //! exact interfaces, one address, one canonical CIDR or `any` on each side, `tcp` or `udp`, one destination port and the
 //! exact comment. A `position` places that one rule at ufw's logical number. The `ufw insert` argument is the stored
-//! position `set_rule` walks: an expanded profile counts once in the logical number and once per tuple in that position.
+//! position `set_rule` walks, and only a number `get_rules_count` admits before that walk.
 //! It reads ufw's own records, the `### tuple ###` lines of
 //! `/etc/ufw/user.rules` and `/etc/ufw/user6.rules`, which exist whether or not the
 //! firewall is active and keep each family and each comment (hex-encoded, so read whole) apart. A record belongs to the rule
@@ -568,13 +568,43 @@ fn lands(stored: &[Record], position: u32, within: usize) -> bool {
     numbered_at(&placed, &marker) == u32::try_from(within).ok()
 }
 
+/// The number `ufw insert` shows for a within-family stored `position`. IPv6 numbers follow the logical IPv4 count.
+fn shown_insert(family: IpFamily, position: u32, v4: usize) -> Option<u32> {
+    match family {
+        IpFamily::Four => Some(position),
+        IpFamily::Six => u32::try_from(v4).ok()?.checked_add(position),
+    }
+}
+
+/// Whether ufw 0.36.2's frontend admits `shown` before it calls `set_rule`. `get_rules_count` is the logical count.
+/// A position past the IPv4 count plus the IPv6 count is refused. An IPv4 position past the IPv4 count is refused too:
+/// with IPv6 off that count is zero, and with IPv6 on the frontend checks the IPv4 count on its own.
+fn frontend_admits(family: IpFamily, shown: u32, rest: &[Record]) -> bool {
+    let Ok(v4) = u32::try_from(family_count(rest, IpFamily::Four)) else {
+        return false;
+    };
+    let Ok(v6) = u32::try_from(family_count(rest, IpFamily::Six)) else {
+        return false;
+    };
+    let Some(total) = v4.checked_add(v6) else {
+        return false;
+    };
+    if shown == 0 || shown > total {
+        return false;
+    }
+    match family {
+        IpFamily::Four => shown <= v4,
+        IpFamily::Six => shown > v4,
+    }
+}
+
 /// Where a new record of `family` goes among `rest`, which does not yet hold it. `None` appends. `Some` is the stored
-/// position `ufw insert` passes to ufw 0.36.2's `set_rule`: an expanded profile's extra tuples move it past the logical
-/// number. A position outside that family's span, or a logical place that walk cannot reach, refuses.
+/// position `ufw insert` passes to ufw 0.36.2's `set_rule`, when the frontend's `get_rules_count` admits that number.
+/// An expanded profile's extra tuples move the stored position past the logical number. A position outside that
+/// family's span, a place that walk cannot reach, or a stored position the frontend refuses, refuses.
 ///
 /// `ufw status numbered` lists every IPv4 rule, then every IPv6 rule, and an expanded application profile is one number.
-/// The next place after a family's own rules is an append, which lands at the end of that family. A v6 number is the
-/// logical IPv4 count plus the stored position in the IPv6 rules, which is the number `ufw insert` shows.
+/// The next place after a family's own rules is an append, which lands at the end of that family.
 fn insertion(family: IpFamily, position: u32, rest: &[Record]) -> Result<Option<u32>, Failure> {
     let v4 = family_count(rest, IpFamily::Four);
     let v6 = family_count(rest, IpFamily::Six);
@@ -594,24 +624,18 @@ fn insertion(family: IpFamily, position: u32, rest: &[Record]) -> Result<Option<
         IpFamily::Four => target,
         IpFamily::Six => target - v4,
     };
-    let preferred = u32::try_from(within).map_err(|_| Failure::from(BAD))?;
-    let backend = if lands(&stored, preferred, within) {
-        preferred
-    } else {
-        (1..=stored.len())
-            .find_map(|pos| u32::try_from(pos).ok().filter(|pos| lands(&stored, *pos, within)))
-            .ok_or(Failure::from(BAD))?
-    };
-    let shown = match family {
-        IpFamily::Four => backend,
-        IpFamily::Six => u32::try_from(v4).map_err(|_| Failure::from(BAD))? + backend,
-    };
-    Ok(Some(shown))
+    let limit = u32::try_from(stored.len()).map_err(|_| Failure::from(BAD))?;
+    (1..=limit)
+        .filter(|pos| lands(&stored, *pos, within))
+        .find_map(|pos| shown_insert(family, pos, v4).filter(|shown| frontend_admits(family, *shown, rest)))
+        .ok_or(Failure::from(BAD))
+        .map(Some)
 }
 
 /// Places one present rule at the position the order names. A rule already at that logical number is left alone. A rule
-/// elsewhere is deleted by its specification and inserted at the stored position. If the insert fails after the delete,
-/// the previous place is written back and the records are read again. A restored order that differs is
+/// elsewhere is deleted by its specification and inserted at the admitted stored position. The delete runs only when
+/// the previous place is also a position the frontend would admit on the list without the rule. If the insert fails
+/// after the delete, that place is written back and the records are read again. A restored order that differs is
 /// `firewall.verify_failed`.
 fn place(ufw: &impl Ufw, tuple: &Tuple, managed: &[IpFamily], before: &[Record]) -> Result<u32, Failure> {
     let position = tuple.position.ok_or(Failure::from(BAD))?;
@@ -629,13 +653,13 @@ fn place(ufw: &impl Ufw, tuple: &Tuple, managed: &[IpFamily], before: &[Record])
         rest.remove(found);
     }
     let insert = insertion(family, position, &rest)?;
+    // Both places are checked against the list the commands will see, before the delete.
+    let restore = match owned {
+        Some(_) => Some(insertion(family, numbered_at(before, &wanted).ok_or(Failure::from(BAD))?, &rest)?),
+        None => None,
+    };
     let mut made = 0;
-    if owned.is_some() {
-        let Some(previous) = numbered_at(before, &wanted) else {
-            return Err(Failure::from(BAD));
-        };
-        // A place `set_rule` cannot reach still gets the logical number, so the read-back can see where it landed.
-        let restore = insertion(family, previous, &rest).unwrap_or(Some(previous));
+    if let Some(restore) = restore {
         ufw.apply(&delete_args(tuple, family))?;
         made += 1;
         if let Err(failure) = ufw.apply(&add_args(tuple, family, insert)) {

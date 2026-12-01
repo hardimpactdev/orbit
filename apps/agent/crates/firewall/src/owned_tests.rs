@@ -804,7 +804,7 @@ fn stored_landing(lines: &[String], position: u32) -> Option<usize> {
     Some(lines.len())
 }
 
-/// ufw 0.36.2's in-memory rule list. `apply` inserts with `set_rule`'s stored positions and writes nothing else.
+/// ufw 0.36.2's in-memory rule list. `apply` admits an insert with the frontend's logical count, then uses `set_rule`.
 struct RuleTable {
     v4: RefCell<Vec<String>>,
     active: Cell<bool>,
@@ -812,6 +812,8 @@ struct RuleTable {
     calls: Cell<usize>,
     /// Fail the nth `apply` and leave the list as it was.
     fail_at: Cell<Option<usize>>,
+    /// After the nth successful `apply`, swap the first and last records.
+    distort_at: Cell<Option<usize>>,
 }
 
 impl RuleTable {
@@ -822,6 +824,7 @@ impl RuleTable {
             applied: RefCell::new(Vec::new()),
             calls: Cell::new(0),
             fail_at: Cell::new(None),
+            distort_at: Cell::new(None),
         }
     }
 
@@ -867,8 +870,14 @@ impl RuleTable {
         );
         if let Some(position) = Live::token(args, "insert") {
             let position: u32 = position.parse().map_err(|_| Failure { code: "firewall.apply_failed", detail: position.to_owned() })?;
-            let index = stored_landing(&self.v4.borrow(), position)
+            let rules = self.v4.borrow();
+            // ufw's frontend calls `get_rules_count` before `set_rule` and refuses a position past that logical count.
+            let admitted = u32::try_from(logical_count(&rules)).is_ok_and(|count| (1..=count).contains(&position));
+            let index = admitted
+                .then(|| stored_landing(&rules, position))
+                .flatten()
                 .ok_or_else(|| Failure { code: "firewall.apply_failed", detail: format!("insert {position}") })?;
+            drop(rules);
             self.v4.borrow_mut().insert(index, line);
             return Ok(());
         }
@@ -901,8 +910,52 @@ impl Ufw for RuleTable {
         if self.fail_at.get() == Some(call) {
             return Err(Failure { code: "firewall.apply_failed", detail: "refused".to_owned() });
         }
-        self.mutate(args)
+        self.mutate(args)?;
+        if self.distort_at.get() == Some(call) {
+            let mut rules = self.v4.borrow_mut();
+            if let (Some(first), Some(last)) = (rules.first().cloned(), rules.last().cloned()) {
+                let end = rules.len() - 1;
+                rules[0] = last;
+                rules[end] = first;
+            }
+        }
+        Ok(())
     }
+}
+
+/// How many logical rules `get_rules_count` reports. A later tuple with a seen application key does not count.
+fn logical_count(lines: &[String]) -> usize {
+    let mut seen = Vec::new();
+    lines.iter().filter(|line| claims_logical(line, &mut seen)).count()
+}
+
+fn claims_logical(line: &str, seen: &mut Vec<String>) -> bool {
+    let Some(part) = parts(line) else {
+        return false;
+    };
+    let Some(key) = app_key(&part) else {
+        return true;
+    };
+    if seen.contains(&key) {
+        return false;
+    }
+    seen.push(key);
+    true
+}
+
+/// The application key `get_app_tuple` shares across one profile, or `None` for a plain rule.
+fn app_key(part: &Parts) -> Option<String> {
+    if part.dapp.is_empty() && part.sapp.is_empty() {
+        return None;
+    }
+    let body = if part.dapp.is_empty() {
+        format!("{} {} {} {}", part.port, part.destination, part.sapp, part.source)
+    } else if part.sapp.is_empty() {
+        format!("{} {} any {}", part.dapp, part.destination, part.source)
+    } else {
+        format!("{} {} {} {}", part.dapp, part.destination, part.sapp, part.source)
+    };
+    Some(format!("{body} {}", part.iface.replace('!', " ")))
 }
 
 #[test]
@@ -939,31 +992,48 @@ fn an_expanded_app_profile_ahead_of_the_owned_rule_is_one_number() {
 
 #[test]
 fn a_middle_insert_after_an_expanded_profile_uses_the_stored_position() {
-    // Two stored tuples, then two ordinary rules. Logical place 3 is stored position 4: `insert 3` lands at logical 2.
+    // Two stored tuples, then three ordinary rules: four logical rules. Logical place 3 is stored position 4.
     let web80 = "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
     let web443 = "### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
     let earlier = v4_line("allow", "22", "any", "acme:earlier");
-    let later = v4_line("deny", "25", "any", "acme:later");
-    let ufw = RuleTable::new(&[web80, web443, earlier.as_str(), later.as_str()]);
+    let middle = v4_line("deny", "25", "any", "acme:middle");
+    let later = v4_line("deny", "53", "any", "acme:later");
+    let ufw = RuleTable::new(&[web80, web443, earlier.as_str(), middle.as_str(), later.as_str()]);
     assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 3, "present")), Ok(1));
     assert_eq!(
         *ufw.applied.borrow(),
         ["insert 4 allow in on wg0 from 10.44.0.128/25 to 10.44.0.3 port 8318 proto tcp comment acme:guard"]
     );
-    assert_eq!(ufw.ports(), ["80", "443", "22", "8318", "25"]);
+    assert_eq!(ufw.ports(), ["80", "443", "22", "8318", "25", "53"]);
     ufw.applied.borrow_mut().clear();
     assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 3, "present")), Ok(0));
     assert!(ufw.applied.borrow().is_empty(), "a rule already at its number is left alone");
 }
 
 #[test]
+fn a_stored_position_past_the_logical_count_refuses_before_any_write() {
+    // Two stored tuples, then two ordinary rules: three logical rules and no IPv6 rules. `get_rules_count` is 3.
+    // Stored position 4 would land at logical place 3, and the frontend refuses 4 before `set_rule`.
+    let web80 = "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let web443 = "### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let earlier = v4_line("allow", "22", "any", "acme:earlier");
+    let later = v4_line("deny", "25", "any", "acme:later");
+    let ufw = RuleTable::new(&[web80, web443, earlier.as_str(), later.as_str()]);
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 3, "present")), Err(Failure::from("firewall.input_invalid")));
+    assert!(ufw.applied.borrow().is_empty());
+    assert_eq!(ufw.ports(), ["80", "443", "22", "25"]);
+}
+
+#[test]
 fn a_failed_move_after_an_expanded_profile_restores_the_original_order() {
+    // After the delete the logical count is 4, so the restore at stored position 4 is a number the frontend admits.
     let web80 = "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
     let web443 = "### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
     let earlier = v4_line("allow", "22", "any", "acme:earlier");
     let owned = v4_line("allow", "8318", "10.44.0.128/25", "acme:guard");
     let later = v4_line("deny", "25", "any", "acme:later");
-    let ufw = RuleTable::new(&[web80, web443, earlier.as_str(), owned.as_str(), later.as_str()]);
+    let tail = v4_line("deny", "53", "any", "acme:tail");
+    let ufw = RuleTable::new(&[web80, web443, earlier.as_str(), owned.as_str(), later.as_str(), tail.as_str()]);
     let original = ufw.ports();
     ufw.fail_at.set(Some(2));
     assert_eq!(
@@ -978,21 +1048,45 @@ fn a_failed_move_after_an_expanded_profile_restores_the_original_order() {
 }
 
 #[test]
-fn a_failed_move_fails_when_the_compensating_insert_lands_elsewhere() {
+fn a_move_whose_restore_the_frontend_refuses_does_not_delete() {
+    // After the delete the logical count is 3, so restoring logical place 3 at stored position 4 is refused.
+    let web80 = "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let web443 = "### tuple ### allow tcp 443 0.0.0.0/0 any 0.0.0.0/0 Apache%20Full - in";
+    let earlier = v4_line("allow", "22", "any", "acme:earlier");
+    let owned = v4_line("allow", "8318", "10.44.0.128/25", "acme:guard");
+    let later = v4_line("deny", "25", "any", "acme:later");
+    let ufw = RuleTable::new(&[web80, web443, earlier.as_str(), owned.as_str(), later.as_str()]);
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")), Err(Failure::from("firewall.input_invalid")));
+    assert!(ufw.applied.borrow().is_empty());
+    assert_eq!(ufw.ports(), ["80", "443", "22", "8318", "25"]);
+}
+
+#[test]
+fn a_move_whose_previous_place_set_rule_cannot_reach_refuses_before_any_write() {
     // Two source-application rules share `set_rule`'s key and differ by port, so no stored position is logical place 2.
     let first = "### tuple ### allow tcp 80 10.44.0.3 any 0.0.0.0/0 - Apache%20Full in_wg0";
     let second = "### tuple ### allow tcp 443 10.44.0.3 any 0.0.0.0/0 - Apache%20Full in_wg0";
     let owned = v4_line("allow", "8318", "10.44.0.128/25", "acme:guard");
     let tail = v4_line("deny", "22", "any", "acme:later");
     let ufw = RuleTable::new(&[first, owned.as_str(), second, tail.as_str()]);
-    let original = ufw.ports();
+    assert_eq!(ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")), Err(Failure::from("firewall.input_invalid")));
+    assert!(ufw.applied.borrow().is_empty());
+    assert_eq!(ufw.ports(), ["80", "8318", "443", "22"]);
+}
+
+#[test]
+fn a_restored_order_that_differs_fails_verification() {
+    let earlier = v4_line("allow", "22", "any", "acme:earlier");
+    let owned = v4_line("allow", "8318", "10.44.0.128/25", "acme:guard");
+    let later = v4_line("deny", "25", "any", "acme:later");
+    let ufw = RuleTable::new(&[earlier.as_str(), owned.as_str(), later.as_str()]);
     ufw.fail_at.set(Some(2));
+    ufw.distort_at.set(Some(3));
     assert_eq!(
         ensure_rule(&ufw, &guard("allow", "10.44.0.128/25", "acme:guard", 1, "present")).map_err(|failure| failure.code),
         Err("firewall.verify_failed")
     );
-    assert_eq!(ufw.ports(), ["80", "443", "8318", "22"]);
-    assert_ne!(ufw.ports(), original);
+    assert_ne!(ufw.ports(), ["22", "8318", "25"]);
 }
 
 #[test]

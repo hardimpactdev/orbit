@@ -344,17 +344,25 @@ The order names the interface, the CIDR, the action and the position. The primit
 
 `ufw status numbered` lists every IPv4 rule, then every IPv6 rule. An application profile that expands to several protocol and port tuples is one number, the way ufw's `get_rules_count` counts stored tuples. A position names that number, so a rule from and to anywhere, which has one record per family, takes no position. Position `1` on an empty family appends, which is where ufw places the first rule of that family.
 
-A later place among the family's rules is `ufw insert`. The number is the stored position ufw 0.36.2's `set_rule` walks, and the read-back checks the logical number. Each extra stored tuple of an expanded profile adds one to that stored position. With a two-tuple profile and then two ordinary rules, logical place 3 is `insert 4`.
+A later place among the family's rules is `ufw insert`. The number is the stored position ufw 0.36.2's `set_rule` walks, and the read-back checks the logical number. Each extra stored tuple of an expanded profile adds one to that stored position.
 
-The backend inserts when its counter reaches that number. It steps past a later tuple that repeats the application key of destination, source and application names. `insert 3` in that list lands at logical place 2. The next place after a family's rules appends, at the end of that family. A rule already at its logical number is left alone.
+The frontend calls `get_rules_count` before `set_rule`. It refuses a position past the logical IPv4 count plus the logical IPv6 count. With IPv6 in use, an IPv4 position past the IPv4 count is refused as well. A stored position the frontend refuses is not sent.
+
+With a two-tuple profile and then two ordinary rules, the list has three logical rules. Logical place 3 needs stored position 4, and the frontend refuses 4. That place is `firewall.input_invalid` before any change. `insert 3` in that list lands at logical place 2.
+
+With a two-tuple profile and then three ordinary rules, the logical count is 4. Logical place 3 is `insert 4`, which the frontend admits. The backend steps past a later tuple that repeats the application key of destination, source and application names.
+
+The next place after a family's rules appends, at the end of that family. A rule already at its logical number is left alone.
 
 An appended IPv4 rule lands at the end of the IPv4 rules, ahead of the IPv6 rules. An appended IPv6 rule lands at the end. The IPv6 numbers follow the logical IPv4 count, which skips a repeated application tuple. A repeat changes nothing.
 
-A rule at another number is deleted by its specification and inserted at the stored position. The read-back checks the logical number. An absent rule is deleted by its specification wherever it sits, and the delete names that rule only. A failed `ufw` change stops. Every rule the order does not name stays where it was.
+A rule at another number is deleted by its specification and inserted at that admitted position. The read-back checks the logical number. The delete runs only when the previous place is also a position the frontend would admit on the list without the rule. An unreachable new place or an unreachable restore refuses `firewall.input_invalid` before the delete.
 
-When the insert fails after that delete, the primitive inserts the previous place again and reads the records back. The previous place uses that same stored position. When the records match the original order, the original failure is returned. When they differ, the result is `firewall.verify_failed`.
+An absent rule is deleted by its specification wherever it sits, and the delete names that rule only. A failed `ufw` change stops. Every rule the order does not name stays where it was.
 
-A logical place `set_rule` cannot reach refuses `firewall.input_invalid` before any change. Two application rules that share a destination, source and application name, and differ by port, leave the place between them unreachable.
+When the insert fails after that delete, the primitive inserts the previous place again and reads the records back. When the records match the original order, the original failure is returned. When they differ, the result is `firewall.verify_failed`.
+
+A logical place `set_rule` cannot reach refuses `firewall.input_invalid` before any change, and so does a place the frontend would not admit. Two application rules that share a destination, source and application name, and differ by port, leave the place between them unreachable.
 
 #### Records the exact form reads
 
