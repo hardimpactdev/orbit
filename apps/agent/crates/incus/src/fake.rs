@@ -33,11 +33,15 @@ struct Doc {
     version: u32,
     /// When false, a `GET` answers no `ETag`, as a malformed Incus.
     etag: bool,
+    /// When set, the next `GET` answers this once, then the stored body.
+    next_get: Option<Value>,
 }
 
 struct State {
     docs: BTreeMap<String, Doc>,
     calls: Vec<Call>,
+    /// A body the `GET` after the next successful write of that target answers once.
+    staged_read: BTreeMap<String, Value>,
 }
 
 /// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
@@ -56,6 +60,7 @@ impl Fake {
         let state = Arc::new(Mutex::new(State {
             docs: BTreeMap::new(),
             calls: Vec::new(),
+            staged_read: BTreeMap::new(),
         }));
         let shared = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -79,7 +84,15 @@ impl Fake {
 
     /// Stores `body` at `target`, as a document Incus already holds. Its `ETag` is `"t1"`.
     pub(crate) fn insert(&self, target: &str, body: Value) {
-        self.state.lock().expect("state").docs.insert(target.to_owned(), Doc { body, version: 1, etag: true });
+        self.state.lock().expect("state").docs.insert(
+            target.to_owned(),
+            Doc {
+                body,
+                version: 1,
+                etag: true,
+                next_get: None,
+            },
+        );
     }
 
     /// Replaces the document and bumps its `ETag`, as a writer other than this order.
@@ -92,8 +105,18 @@ impl Fake {
                 body,
                 version,
                 etag: true,
+                next_get: None,
             },
         );
+    }
+
+    /// After the next successful `PUT` or `PATCH` of `target`, one `GET` answers `body` and stores nothing of it.
+    pub(crate) fn answer_after_write(&self, target: &str, body: Value) {
+        self.state
+            .lock()
+            .expect("state")
+            .staged_read
+            .insert(target.to_owned(), body);
     }
 
     /// The next `GET` of `target` answers no `ETag`.
@@ -191,10 +214,14 @@ fn answer(
     if_match: Option<&str>,
 ) -> (u16, Value, Option<String>) {
     match method {
-        "GET" => state.docs.get(target).map_or_else(not_found, |doc| {
+        "GET" => {
+            let Some(doc) = state.docs.get_mut(target) else {
+                return not_found();
+            };
             let etag = doc.etag.then(|| tag(doc.version));
-            (200, doc.body.clone(), etag)
-        }),
+            let body = doc.next_get.take().unwrap_or_else(|| doc.body.clone());
+            (200, body, etag)
+        }
         "DELETE" => state
             .docs
             .remove(target)
@@ -244,6 +271,7 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
             body: stored.clone(),
             version: 1,
             etag: true,
+            next_get: None,
         },
     );
     (200, stored, None)
@@ -288,12 +316,14 @@ fn write(
     if method == "PATCH" && body.get("description").is_none() && network_document(target) {
         object.insert("description".to_owned(), json!(""));
     }
+    let next_get = state.staged_read.remove(target);
     state.docs.insert(
         target.to_owned(),
         Doc {
             body: stored.clone(),
             version,
             etag: true,
+            next_get,
         },
     );
     (200, stored, Some(tag(version)))
