@@ -761,7 +761,7 @@ fn mount_by_id(id: u64, mounts: &[Mount]) -> Result<&Mount, Failure> {
 }
 
 /// One archive file packed from `source`. `sha256` is the digest of that file, `entries` how many
-/// files, directories and links it carries, and `changes` is 0 when the file already held those bytes.
+/// files, directories and links it carries, and `changes` is 0 when that file already holds the bytes and the full mode.
 ///
 /// The source directory and the archive parent are opened and held. Disjointness is proved on
 /// those handles before the scratch file is created. Listing and publication use the handles, so
@@ -1057,7 +1057,7 @@ fn require_dir(path: &Path, name: &str) -> Result<(), Failure> {
 fn list_tree(root: &OwnedFd) -> Result<Vec<Listed>, Failure> {
     let mut listed = Vec::new();
     let mut bytes = 0u64;
-    list_dir(root, Path::new(""), &mut listed, &mut bytes)?;
+    list_dir(root, Path::new(""), &mut listed, &mut bytes, 0)?;
     Ok(listed)
 }
 
@@ -1066,15 +1066,14 @@ fn list_dir(
     rel: &Path,
     listed: &mut Vec<Listed>,
     bytes: &mut u64,
+    pending: usize,
 ) -> Result<(), Failure> {
-    for name in entry_names(dir, rel)? {
-        let child = child_of(rel, &name)?;
-        if listed.len() >= MAX_ENTRIES {
-            return Err(refused("the archive has too many entries"));
-        }
-        let stat = rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+    let names = entry_names(dir, rel, listed.len() + pending)?;
+    for (index, name) in names.iter().enumerate() {
+        let child = child_of(rel, name)?;
+        let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|error| pack_failed(format!("{}: {error}", child.display())))?;
-        let kind = classify_listed(dir, &name, &child, &stat)?;
+        let kind = classify_listed(dir, name, &child, &stat)?;
         let id = Identity::from_stat(&stat)?;
         if matches!(kind, ListedKind::File) {
             account(bytes, id.len)?;
@@ -1093,30 +1092,50 @@ fn list_dir(
         if descend {
             let child_dir = rustix::fs::openat(
                 dir,
-                &name,
+                name,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             )
             .map_err(|error| pack_failed(format!("{}: {error}", child.display())))?;
-            list_dir(&child_dir, &child, listed, bytes)?;
+            let waiting = names.len() - index - 1;
+            list_dir(&child_dir, &child, listed, bytes, waiting)?;
         }
     }
     Ok(())
 }
 
-fn entry_names(dir: &OwnedFd, rel: &Path) -> Result<Vec<OsString>, Failure> {
+/// Names in `dir`, sorted. `already` is the entries already chosen plus names still waiting in
+/// outer directories. The next name past the budget is refused before the rest of the directory
+/// is read.
+fn entry_names(dir: &OwnedFd, rel: &Path, already: usize) -> Result<Vec<OsString>, Failure> {
     let mut names = Vec::new();
+    let limit = entry_limit();
     let mut entries =
         Dir::read_from(dir).map_err(|error| pack_failed(format!("{}: {error}", rel.display())))?;
     while let Some(entry) = entries.read() {
         let entry = entry.map_err(|error| pack_failed(error.to_string()))?;
         let bytes = entry.file_name().to_bytes();
-        if bytes != b"." && bytes != b".." {
-            names.push(OsStr::from_bytes(bytes).to_os_string());
+        if bytes == b"." || bytes == b".." {
+            continue;
         }
+        #[cfg(test)]
+        NAMES_READ.with(|cell| cell.set(cell.get().saturating_add(1)));
+        if already + names.len() >= limit {
+            return Err(refused("the archive has too many entries"));
+        }
+        names.push(OsStr::from_bytes(bytes).to_os_string());
     }
     names.sort();
     Ok(names)
+}
+
+fn entry_limit() -> usize {
+    #[cfg(test)]
+    {
+        ENTRY_BUDGET.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    MAX_ENTRIES
 }
 
 fn child_of(rel: &Path, name: &OsStr) -> Result<PathBuf, Failure> {
@@ -1407,8 +1426,11 @@ fn place_archive(
     let dir = &checked.archive;
     if let Some(mut existing) = open_archive_file(dir, &checked.archive_name)? {
         let held = hash_file(&mut existing).map_err(|error| pack_failed(error.to_string()))?;
-        if held == digest {
-            set_mode_fd(&existing, mode)?;
+        let exact = rustix::fs::fstat(&existing)
+            .map_err(|error| pack_failed(error.to_string()))?
+            .st_mode
+            & COMPARE_MODE;
+        if held == digest && exact == mode {
             rustix::fs::unlinkat(dir, &scratch.name, AtFlags::empty())
                 .map_err(|error| pack_failed(error.to_string()))?;
             return Ok(0);
@@ -1496,7 +1518,7 @@ fn open_listed(root: &OwnedFd, rel: &Path) -> Result<File, Failure> {
 
 fn set_mode_fd(file: &File, mode: u32) -> Result<(), Failure> {
     let held = rustix::fs::fstat(file).map_err(|error| pack_failed(error.to_string()))?;
-    if held.st_mode & MODE_BITS != mode {
+    if held.st_mode & COMPARE_MODE != mode {
         rustix::fs::fchmod(file, Mode::from_raw_mode(mode))
             .map_err(|error| pack_failed(error.to_string()))?;
     }
@@ -2563,8 +2585,37 @@ thread_local! {
     static SWAP_ACQUIRE: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
     static MOVE_PARENT: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
     static MOVE_ANCESTOR: RefCell<Option<AncestorShift>> = const { RefCell::new(None) };
+    static ENTRY_BUDGET: Cell<usize> = const { Cell::new(MAX_ENTRIES) };
+    static NAMES_READ: Cell<usize> = const { Cell::new(0) };
     static DRIFT: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
     static REPLACE: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+/// Lowers the pack entry budget for one test. Dropping it restores the real cap.
+#[cfg(test)]
+pub(crate) struct EntryBudget;
+
+#[cfg(test)]
+impl EntryBudget {
+    /// Count at most `limit` names, including names still waiting in outer directories.
+    pub(crate) fn limit(limit: usize) -> Self {
+        ENTRY_BUDGET.with(|cell| cell.set(limit));
+        NAMES_READ.with(|cell| cell.set(0));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for EntryBudget {
+    fn drop(&mut self) {
+        ENTRY_BUDGET.with(|cell| cell.set(MAX_ENTRIES));
+        NAMES_READ.with(|cell| cell.set(0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn names_read() -> usize {
+    NAMES_READ.with(Cell::get)
 }
 
 #[cfg(test)]

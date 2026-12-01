@@ -1559,3 +1559,88 @@ fn path_ancestors(path: &Path) -> Vec<(u64, u64)> {
     }
     ids
 }
+
+#[test]
+fn an_over_limit_directory_is_refused_before_its_names_are_collected() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree/a")).expect("tree");
+    for index in 0..10 {
+        write_file(&root, &format!("/work/tree/a/f{index}"), b"x");
+    }
+    write_file(&root, "/work/tree/m", b"m");
+    write_file(&root, "/work/tree/z", b"z");
+    let _budget = super::EntryBudget::limit(4);
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let failure = archive_pack(&root, &input).expect_err("budget");
+    assert_eq!(failure.code, "archive.entry_refused");
+    assert_eq!(super::names_read(), 5);
+    assert!(!root.path("/work/out.tar").exists());
+}
+
+#[test]
+fn a_mode_only_change_replaces_the_archive_inode() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    write_file(&root, "/work/tree/file", b"one\n");
+    let first = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0600"
+    });
+    let packed = archive_pack(&root, &first).expect("pack");
+    assert_eq!(packed.changes, 1);
+    let before = inode(&root, "/work/out.tar");
+    let next = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let changed = archive_pack(&root, &next).expect("mode");
+    assert_eq!(changed.changes, 1);
+    assert_eq!(changed.sha256, packed.sha256);
+    assert_eq!(mode(&root, "/work/out.tar"), 0o644);
+    let replaced = inode(&root, "/work/out.tar");
+    assert_ne!(replaced, before);
+    let repeat = archive_pack(&root, &next).expect("repeat");
+    assert_eq!(repeat.changes, 0);
+    assert_eq!(inode(&root, "/work/out.tar"), replaced);
+}
+
+#[test]
+fn a_hard_link_keeps_its_mode_when_the_archive_mode_differs() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/tree")).expect("tree");
+    write_file(&root, "/work/tree/file", b"one\n");
+    let input = json!({
+        "source": "/work/tree",
+        "archive": "/work/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    archive_pack(&root, &input).expect("pack");
+    fs::set_permissions(
+        root.path("/work/out.tar"),
+        fs::Permissions::from_mode(0o4644),
+    )
+    .expect("setuid");
+    fs::hard_link(root.path("/work/out.tar"), root.path("/work/also.tar")).expect("link");
+    let linked = inode(&root, "/work/also.tar");
+    assert_eq!(full_mode(&root, "/work/also.tar"), 0o4644);
+    let again = archive_pack(&root, &input).expect("replace");
+    assert_eq!(again.changes, 1);
+    assert_eq!(full_mode(&root, "/work/out.tar"), 0o644);
+    assert_ne!(inode(&root, "/work/out.tar"), linked);
+    assert_eq!(inode(&root, "/work/also.tar"), linked);
+    assert_eq!(full_mode(&root, "/work/also.tar"), 0o4644);
+    let repeat = archive_pack(&root, &input).expect("repeat");
+    assert_eq!(repeat.changes, 0);
+    assert_eq!(inode(&root, "/work/also.tar"), linked);
+    assert_eq!(full_mode(&root, "/work/also.tar"), 0o4644);
+}
