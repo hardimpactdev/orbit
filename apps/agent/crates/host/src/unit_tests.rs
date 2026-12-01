@@ -45,6 +45,17 @@ struct Units {
     reload_sticks: Cell<bool>,
     /// `InvocationID` of the one unit. `try-restart` of an active unit replaces it.
     invocation: RefCell<String>,
+    /// After this many `InvocationID` reads, the invocation becomes the new value. The read that hits the count still
+    /// answers the previous one.
+    replace_invocation: Cell<Option<(&'static str, usize)>>,
+    /// `reset-failed` exits 0 and leaves `ActiveState=failed`.
+    reset_sticks: Cell<bool>,
+    /// Unit ids `show '*'` returns, when set. `None` keeps the single unnamed block.
+    star: RefCell<Option<Vec<String>>>,
+    /// Ids `daemon-reload` adds to [`Self::star`].
+    learn: RefCell<Vec<String>>,
+    /// Each `show '*'` answer, in order.
+    shown: RefCell<Vec<String>>,
 }
 
 impl Units {
@@ -71,6 +82,11 @@ impl Units {
             reload_fails: Cell::new(false),
             reload_sticks: Cell::new(false),
             invocation: RefCell::new("before".to_owned()),
+            replace_invocation: Cell::new(None),
+            reset_sticks: Cell::new(false),
+            star: RefCell::new(None),
+            learn: RefCell::new(Vec::new()),
+            shown: RefCell::new(Vec::new()),
         }
     }
 
@@ -81,6 +97,37 @@ impl Units {
 
     fn omitted(&self, property: &str) -> bool {
         self.omit.borrow().iter().any(|(name, after)| *name == property && self.reads.get() > *after)
+    }
+
+    /// `show '*'` when the test names the units already in memory. `None` keeps the single-unit show.
+    fn star_show(&self, argv: &[String]) -> Option<String> {
+        if !argv.iter().any(|arg| arg == "*") {
+            return None;
+        }
+        let ids = self.star.borrow().clone()?;
+        let need = *self.need_reload.borrow();
+        let mut text = String::new();
+        for id in ids {
+            text.push_str("Id=");
+            text.push_str(&id);
+            text.push('\n');
+            text.push_str("NeedDaemonReload=");
+            text.push_str(need);
+            text.push_str("\n\n");
+        }
+        self.shown.borrow_mut().push(text.clone());
+        Some(text)
+    }
+
+    /// Units `daemon-reload` makes visible to the next `show '*'`.
+    fn loaded_units(&self) {
+        if let Some(ids) = self.star.borrow_mut().as_mut() {
+            for id in self.learn.borrow().iter() {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+        }
     }
 
     fn answer(&self, argv: &[String]) -> Result<String, String> {
@@ -97,6 +144,9 @@ impl Units {
                 self.reads.set(self.reads.get() + 1);
                 if self.fail_reads_after.get().is_some_and(|after| self.reads.get() > after) {
                     return Err("Failed to connect to bus".to_owned());
+                }
+                if let Some(text) = self.star_show(argv) {
+                    return Ok(text);
                 }
                 let active = *self.active.borrow();
                 let sub = match active {
@@ -124,6 +174,11 @@ impl Units {
                     text.push_str("InvocationID=");
                     text.push_str(&self.invocation.borrow());
                     text.push('\n');
+                    if let Some((next, after)) = self.replace_invocation.get() {
+                        if self.reads.get() >= after {
+                            *self.invocation.borrow_mut() = next.to_owned();
+                        }
+                    }
                 }
                 if asked("NeedDaemonReload") {
                     text.push_str("NeedDaemonReload=");
@@ -139,10 +194,11 @@ impl Units {
                 if !self.reload_sticks.get() {
                     *self.need_reload.borrow_mut() = "no";
                 }
+                self.loaded_units();
                 Ok(String::new())
             }
             "reset-failed" => {
-                if *self.active.borrow() == "failed" {
+                if *self.active.borrow() == "failed" && !self.reset_sticks.get() {
                     *self.active.borrow_mut() = "inactive";
                 }
                 Ok(String::new())
@@ -221,6 +277,12 @@ impl System for Units {
 
     fn blob(&self, _sha256: &str) -> Result<Vec<u8>, String> {
         Err("no blobs".to_owned())
+    }
+
+    fn root_ids(&self) -> (u32, u32) {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata("/proc/self").expect("proc");
+        (meta.uid(), meta.gid())
     }
 
     fn now(&self) -> std::time::Instant {
@@ -577,6 +639,17 @@ fn try_restart_restarts_the_pinned_run_once() {
 }
 
 #[test]
+fn try_restart_fails_when_the_invocation_changes_before_the_command() {
+    let units = Units::new("loaded", "active", "enabled");
+    // The first read still sees `before`. The run is replaced before `try-restart`.
+    units.replace_invocation.set(Some(("replaced", 1)));
+    let input = json!({"unit": "web.service", "enabled": true, "budget_ms": 5000, "try_restart": true, "from_invocation": "before"});
+    assert_eq!(code(&units, &input), "unit.state_mismatch");
+    assert_eq!(units.changes(), Vec::<String>::new(), "the replacement is not restarted");
+    assert_eq!(*units.invocation.borrow(), "replaced");
+}
+
+#[test]
 fn the_manager_reloads_once_and_a_repeat_does_not() {
     let units = Units::new("loaded", "active", "enabled");
     *units.need_reload.borrow_mut() = "yes";
@@ -607,9 +680,93 @@ fn the_manager_refuses_a_reload_that_does_not_converge_and_a_bad_order() {
         json!({"reloaded": true, "budget_ms": 999}),
         json!({"budget_ms": 5000}),
         json!({"reloaded": null, "budget_ms": 5000}),
+        json!({"reloaded": true, "budget_ms": 5000, "files": null}),
+        json!({"reloaded": true, "budget_ms": 5000, "files": {"nonce": "short", "marker": "/run/reload-nonce", "units": ["web.service"]}}),
+        json!({"reloaded": true, "budget_ms": 5000, "files": {"nonce": "0123456789abcdef0123456789abcdef", "marker": "run/reload-nonce", "units": ["web.service"]}}),
+        json!({"reloaded": true, "budget_ms": 5000, "files": {"nonce": "0123456789abcdef0123456789abcdef", "marker": "/run/reload-nonce", "units": []}}),
     ] {
         let units = Units::new("loaded", "active", "enabled");
         assert_eq!(manager_ensure(&units, &input).expect_err("refused").code, "host.input_invalid", "{input}");
         assert_eq!(units.calls.borrow().len(), 0, "{input}");
     }
+}
+
+const NONCE: &str = "0123456789abcdef0123456789abcdef";
+const OTHER_NONCE: &str = "fedcba9876543210fedcba9876543210";
+
+fn files_order(nonce: &str, units: &[&str]) -> Value {
+    json!({"reloaded": true, "budget_ms": 5000, "files": {"nonce": nonce, "marker": "/run/reload-nonce", "units": units}})
+}
+
+fn with_marker(units: &Units) {
+    std::fs::create_dir_all(units.root.path().join("run")).expect("marker folder");
+}
+
+#[test]
+fn the_manager_reloads_once_for_a_new_unit_the_show_omits() {
+    let units = Units::new("loaded", "inactive", "disabled");
+    with_marker(&units);
+    // `other.service` is already in memory and answers `no`. The new service and timer are not in the show.
+    *units.star.borrow_mut() = Some(vec!["other.service".to_owned()]);
+    *units.learn.borrow_mut() = vec!["web.service".to_owned(), "web.timer".to_owned()];
+    let input = files_order(NONCE, &["web.service", "web.timer"]);
+    assert_eq!(manager_ensure(&units, &input), Ok(1));
+    assert_eq!(units.changes(), ["daemon-reload"]);
+    assert!(units.shown.borrow()[0].contains("Id=other.service"), "the initial show lists only units in memory");
+    assert!(!units.shown.borrow()[0].contains("web.service") && !units.shown.borrow()[0].contains("web.timer"));
+    assert_eq!(std::fs::read(units.root.path().join("run/reload-nonce")).expect("marker"), format!("{NONCE}\n").into_bytes());
+    // The same nonce is recorded. A repeat answers 0 and does not reload again.
+    assert_eq!(manager_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), ["daemon-reload"]);
+    assert_eq!(starts(&units), Vec::<String>::new());
+}
+
+#[test]
+fn the_manager_does_not_reload_again_when_the_new_unit_stays_absent() {
+    let units = Units::new("loaded", "inactive", "disabled");
+    with_marker(&units);
+    *units.star.borrow_mut() = Some(vec!["other.service".to_owned()]);
+    let input = files_order(NONCE, &["web.service", "web.timer"]);
+    assert_eq!(manager_ensure(&units, &input), Ok(1));
+    assert!(!units.shown.borrow()[0].contains("web.service"));
+    // The show still omits the new units. The recorded nonce answers 0.
+    assert_eq!(manager_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), ["daemon-reload"]);
+    // A different nonce is a new file change, so the reload runs again.
+    assert_eq!(manager_ensure(&units, &files_order(OTHER_NONCE, &["web.service", "web.timer"])), Ok(1));
+    assert_eq!(units.changes(), ["daemon-reload", "daemon-reload"]);
+    // Without `files`, the same gap answers 0 and does not reload.
+    let units = Units::new("loaded", "inactive", "disabled");
+    *units.star.borrow_mut() = Some(vec!["other.service".to_owned()]);
+    assert_eq!(manager_ensure(&units, &json!({"reloaded": true, "budget_ms": 5000})), Ok(0));
+    assert_eq!(units.changes(), Vec::<String>::new());
+}
+
+#[test]
+fn the_manager_does_not_reload_when_the_named_units_are_already_loaded() {
+    let units = Units::new("loaded", "inactive", "disabled");
+    with_marker(&units);
+    *units.star.borrow_mut() = Some(vec!["web.service".to_owned(), "web.timer".to_owned()]);
+    let input = files_order(NONCE, &["web.service", "web.timer"]);
+    assert_eq!(manager_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), Vec::<String>::new());
+    assert_eq!(manager_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), Vec::<String>::new());
+}
+
+#[test]
+fn strict_reset_failed_refuses_a_unit_that_stays_failed() {
+    // Boot policy only: `state` is omitted. The reset command exits 0 and the unit is still `failed`.
+    let units = Units::new("loaded", "failed", "disabled");
+    units.reset_sticks.set(true);
+    let input = strict(&json!({"enabled": false, "reset_failed": true}));
+    assert_eq!(code(&units, &input), "unit.state_mismatch");
+    assert_eq!(units.changes(), ["reset-failed"]);
+    assert_eq!(starts(&units), Vec::<String>::new());
+    // The same order, when the reset does clear `failed`, answers 1 and a repeat answers 0.
+    let units = Units::new("loaded", "failed", "disabled");
+    assert_eq!(unit_ensure(&units, &input), Ok(1));
+    assert_eq!(units.changes(), ["reset-failed"]);
+    assert_eq!(unit_ensure(&units, &input), Ok(0));
+    assert_eq!(units.changes(), ["reset-failed"]);
 }
