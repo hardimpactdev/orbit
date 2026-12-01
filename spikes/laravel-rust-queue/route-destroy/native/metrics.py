@@ -15,6 +15,7 @@ engine = state["engine"]
 journal = {s["name"]: s for s in steps}
 observed = [json.loads(line) for line in (directory / "tap.log").read_text().splitlines()]
 orders = [o for o in observed if o["channel"] == "orders" and o["operation"].startswith(f"{operation}:")]
+receipts = [r for r in observed if r["channel"] == "receipts" and str(r["operation"]).startswith(f"{operation}:")]
 reads = [o for o in observed if o["channel"] == "reads" and engine["started_ms"] <= o["at_ms"] <= engine["finished_ms"]]
 accepted = int((directory / "accepted-ms").read_text())
 gap = min(o["at_ms"] for o in orders if o["operation"].startswith(f"{operation}:withdraw-")) - max(
@@ -23,7 +24,7 @@ bound = engine.get("owner", "php")
 print(json.dumps({"operation": operation, "owner": bound, "run": state["swamp_run_id"], "accepted_ms": accepted,
                   "finished_ms": engine["finished_ms"], "elapsed_ms": engine["finished_ms"]-accepted,
                   "dns_to_withdraw_ms": gap, "orders": orders, "signed_order_count": len(orders),
-                  "signed_core_reads": reads, "steps": steps}, separators=(",", ":")))
+                  "signed_core_reads": reads, "receipts": receipts, "steps": steps}, separators=(",", ":")))
 admitted = json.loads((directory / "admission").read_text())["data"]
 terminal = json.loads((directory / "poll").read_text())["data"]
 assert admitted["id"] == terminal["id"] == operation and admitted["target_id"] == terminal["result"]["route_id"]
@@ -38,5 +39,9 @@ for step in steps:
     if step["node_id"]:
         signed = [o for o in orders if o["operation"] == f"{operation}:{step['name']}"]
         assert len(signed) == step["sends"] and all(o["action"] == step["action"] for o in signed)
+        if signed:
+            expected = "output" if step["action"] in ("file.read", "account.read") else "applied"
+            assert any(r["operation"] == signed[0]["operation"] and r["status"] == expected and
+                       r["subject"] == f"orbit.receipts.{step['node_id']}" for r in receipts)
 assert len(orders) == sum(s["sends"] for s in steps if s["node_id"])
 print("measurement_verified=true")

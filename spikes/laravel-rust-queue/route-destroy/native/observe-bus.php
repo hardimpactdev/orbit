@@ -17,6 +17,12 @@ foreach (['orders', 'reads'] as $channel) {
             'path'=>$order['input']['path'] ?? null,'range'=>$order['input']['content'] ?? null,'at_ms'=>(int) floor(microtime(true)*1000)]).PHP_EOL;
     });
 }
+$client->subscribe('orbit.receipts.*', function (Payload $message) {
+    $line = json_decode($message->body, true, flags: JSON_THROW_ON_ERROR)['line'];
+    echo json_encode(['channel'=>'receipts', 'subject'=>$message->subject,
+        ...array_intersect_key($line, array_flip(['operation','node','action','status','changes','code'])),
+        'at_ms'=>(int) floor(microtime(true)*1000)]).PHP_EOL;
+});
 $client->ping();
 touch("$dir/observer-ready");
 while (true) {
