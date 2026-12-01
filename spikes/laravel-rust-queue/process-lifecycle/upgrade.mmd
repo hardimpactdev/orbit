@@ -1,56 +1,92 @@
 sequenceDiagram
+  %% Proposed signed executor steps for process.upgrade. Blocked notes identify missing contracts at the pin.
+  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
+  %% First author chart: c3b3fdf0e9a56a7f9ea437e4e74daa9f40211039 · blob 83718a4bd070c7b39871db6d91809579190939c3
   %% status: draft
   %% command: process:upgrade
   %% kind: process.upgrade
-  %% PHP and chart reference: 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4
   autonumber
-  %% lane C icon=terminal pill=caller tone=gray
-  %% lane G icon=gateway pill=admit tone=blue
-  %% lane H icon=globe pill=source tone=gray
-  %% lane S icon=workflow pill=run tone=green
-  %% lane N icon=server pill=target tone=amber
-  participant C as Caller<br/>ordinary PHP API
-  participant G as Gateway<br/>selected handler
-  participant H as GitHub<br/>release API
-  participant S as Swamp<br/>serve and worker
-  participant N as Node<br/>host systemd
-  C->>G: Request a new version<br/>POST /processes/{id}/upgrade
-  %%> Under /api/v1, request a version different from the one recorded on a desired-running host systemd Process with an admitted artifact and stable folder/current/binary layout.
-  Note over G: Check release eligibility<br/>artifact · version · placement
-  %%> Normalize the version, check the artifact, desired state, folder and start eligibility. A recorded same-version request has its own locked unchanged result and skips GitHub and Swamp.
-  G->>H: Resolve the archive<br/>one tag GET on this path
-  %%> Outside the lock, GET /repos/{repository}/releases/tags/v{version}. One published matching asset has the expected release URL and sha256 digest. A missing v-tag adds a bare-tag lookup. A checksums manifest adds a separate download.
-  Note over G: Bind the resolved release<br/>fresh snapshot · idle fence
-  %%> Reload the Process and artifact, confirm command, source, recorded version and folder still match, check no open Operation and capture host placement. Persist artifact ID, SHA-256, URL, previous version, unit and argv along with the process:<id> lock.
-  G-->>C: Accept the Operation<br/>HTTP 202 · data.id
-  %%> Return OperationData and meta.request_id after commit. The admission enqueues StartAdmittedSwampRun. The reply does not wait for host work.
-  G->>S: Start the upgrade<br/>operation-process-upgrade
-  %%> Submit one native run with validated upgrade and SSH input. A generic unit restart primitive covers only one dependency in this release workflow.
-  Note over S: Write the run input<br/>ansible-input.write
-  %%> One local behavior writes intent.json and resolves playbook assets. Each following tagged play addresses the same pinned Node. Each arrow is one distinct ansible-playbook invocation.
-  S->>N: Read the installed release<br/>read · 30 s ceiling
-  %%> Validate folder and releases are real directories, the relative current points to a real version, and any existing requested version has the matching marker. Save before, owner and group for the next phases.
-  S->>N: Download the release<br/>download · 120 s ceiling
-  %%> For this fresh version, stage the admitted asset on the Node and verify its SHA-256. One archive download inside this play is separate from the Gateway tag lookup.
-  S->>N: Unpack the release<br/>unpack · 60 s ceiling
-  %%> Unpack in staging and write the checked digest marker. The running unit still follows the old link.
-  S->>N: Check the binary<br/>check · 30 s ceiling
-  %%> Verify the executable and its configured version output. Publish the checked unpacked directory under releases/<version> in this phase.
-  S->>N: Switch current<br/>switch · 30 s ceiling
-  %%> Persist the rollback-failed default result. Atomically rename the relative link over current and verify the link target.
-  S->>N: Restart the Process<br/>restart · 60 s ceiling
-  %%> Restart this systemd unit against the selected release.
-  S->>N: Verify it runs<br/>verify · 45 s ceiling
-  %%> Two systemctl show reads and a ten-second stability interval run within this play. Require active both times with unchanged NRestarts, then write the passed result.
-  S->>N: Keep the previous release<br/>keep · 30 s ceiling
-  %%> Keep new, before, recorded previous and referenced releases. Prune other eligible version directories and report the removed names. Pruning is best effort. The rollback play is skipped on this path.
-  Note over S: Read the public result<br/>one result shell
-  %%> After the rollback gate settles, cat result.json into upgrade/result. A failed switch, restart or verify invokes the rollback play and verifies restoration before reporting rolled_back.
-  Note over S: Remove the run folder<br/>one cleanup shell
-  %%> Cleanup waits for result, also on failure. The captured result remains in run history.
-  S-->>G: Read terminal history<br/>upgrade / result
-  %%> Read the matched run status plus the result capture. On success PHP takes before and the bounded pruned list from the capture, and after from the admitted version.
-  Note over G: Record the new artifact<br/>before · after · upgraded · pruned
-  %%> Update the matching artifact version and SHA-256, and set previous_version to before when distinct. Pre-switch failure leaves the Process as it was. A failed restoration can leave it failed.
-  C->>G: Read the Operation<br/>GET /api/v1/operations/{id}
-  %%> Poll until terminal using the admitted ID. Observational HTTP requests are counted separately from runtime invocations.
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant R as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CLI->>GW: Request Process upgrade<br/>POST /processes/{id}/upgrade
+  %%> Command:
+  %%> - Under /api/v1, request a different version for a desired-running host systemd Process with a recorded artifact and stable release layout.
+  GW->>R: Forward the upgrade<br/>private Process handler
+  %%> Inputs:
+  %%> - The ordinary PHP endpoint checks the calling peer and Node access. The proposed private handler receives the authorized request, caller and request identity.
+  Note over R: Candidate blocked at pin<br/>executor capability check
+  %%> Requirements:
+  %%> - Layout discovery, archive installation, binary validation, restart-count verification and safe pruning require host facts or actions outside the pinned catalogue.
+  %%> - The following frame is the required design. Candidate selection and dispatch stay blocked before mutation. The stock reference runs separately.
+  opt Required candidate plan once all gaps are covered
+  Note over R: Resolve one release tag<br/>one GitHub GET outside lock
+  %%> Inputs:
+  %%> - Check artifact, desired state, layout and start eligibility. A recorded same-version request revalidates under lock and settles unchanged without a lookup or host work.
+  %%> - For the different-version fixture, one published v-tag supplies the expected asset URL and SHA-256. A missing v-tag or separate checksum manifest adds a request only on its respective branch.
+  Note over R: Revalidate under lock<br/>process:<id> · release snapshot
+  %%> Requirements:
+  %%> - Re-read desired state, artifact, source, argv, recorded version and folder under the Process lock. Require idle host placement and bind the resolved URL and digest without another tag lookup.
+  Note over R: Bind intent and worker<br/>queued Operation · executor steps
+  %%> What it does:
+  %%> - Capture the artifact ID, previous version, destination, unit and argv. Keep the Process lifecycle state through admission.
+  %%> - Commit the Operation with its executor plan and Rust worker ownership before publishing its durable start.
+  R-->>GW: Return the admission<br/>committed Operation ID
+  %%> Result:
+  %%> - PHP can return this Operation through its ordinary response contract.
+  GW-->>CLI: Accept the Operation<br/>HTTP 202 · data.id
+  %%> Result:
+  %%> - Return the admitted ID and meta.request_id while the worker performs the bound steps.
+  GW->>R: Deliver the start<br/>PHP durable subscriber
+  %%> What it does:
+  %%> - Route the start to the private worker recorded on the Operation. Each Node arrow is a signed order on ORDERS. The Node verifies it and publishes a receipt on RECEIPTS. PHP delivers each receipt to Rust, which matches Operation, step and Node before advancing.
+  R->>N: Inspect release paths<br/>file.read
+  %%> On the Node:
+  %%> - Read metadata of the named folder and releases directory, current link and any existing requested version and digest marker. Reject a wrong type or mismatched marker before mutation.
+  Note over R: Blocked: read layout<br/>link text · directory entries
+  %%> Required capability:
+  %%> - file.read can identify a symlink but cannot return its text or enumerate links in releases. The worker must derive before from the observed relative current target, check the real store and exclude links and unexpected targets before staging.
+  Note over R: Blocked: download archive<br/>pinned URL · SHA-256
+  %%> Required capability:
+  %%> - For the fresh version, stage the admitted asset on the Node, with digest verification and the stock retry bounds. http.probe checks an HTTP expectation. It has no archive-to-path output. file.ensure accepts a blob or existing local file.
+  Note over R: Blocked: unpack archive<br/>stage files · owner and group
+  %%> Required capability:
+  %%> - Preserve safe staging, extracted bytes, ownership and the checked digest marker. The signed catalogue has no archive extraction action. Reuse an existing checked version only under the stock marker rules.
+  Note over R: Blocked: check and publish<br/>version argv · no-clobber rename
+  %%> Required capability:
+  %%> - Read executable mode and require the version output from the admitted binary and argv as the folder owner within ten seconds. file.read cannot run the check and file.ensure cannot publish the checked directory with a no-clobber rename. Remove staging on success or failure.
+  Note over R: Arm rollback result<br/>before · process.rollback_failed
+  %%> What it does:
+  %%> - Persist the conservative failure outcome before moving current. Only verified restoration may replace it with a rolled-back result.
+  R->>N: Switch current atomically<br/>file.ensure
+  %%> On the Node:
+  %%> - Use state=link, path=<folder>/current, target=releases/<version> and the observed owner and group. The host primitive atomically renames a temporary relative link over current.
+  Note over R: Blocked: read back link<br/>assert exact relative target
+  %%> Required capability:
+  %%> - The switch also requires a fresh read of the relative link text. A file.ensure change count or file.read type=symlink cannot prove that text.
+  R->>N: Restart the Process<br/>systemd.unit.restart
+  %%> On the Node:
+  %%> - Bind one named host-unit restart with budget_ms. The order journals its attempt and checks for a new active invocation. This receipt covers the restart phase only.
+  Note over R: Blocked: verify stability<br/>two NRestarts reads · 10 s
+  %%> Required capability:
+  %%> - The worker needs ActiveState=active twice ten seconds apart and identical NRestarts. systemd.unit.read returns load_state, active_state, unit_file_state and invocation_id. It omits NRestarts. A new invocation at restart cannot supply either counter.
+  Note over R: Blocked: prune releases<br/>enumerate and protect references
+  %%> Required capability:
+  %%> - Keep the new, before, previous, current and every referenced release. The catalogue cannot enumerate directory entries and read link targets to compute the eligible set. Only then can file.ensure absent with recursive=true remove each selected directory. Report only successful removals.
+  opt Switch, restart or stability check failed
+  Note over R: Restore and verify before<br/>link · restart · stability reads
+  %%> What it does:
+  %%> - Restore the observed relative link and restart with the same signed actions. Link read-back and both NRestarts observations remain blocked. Report process.upgrade_rolled_back only after verified restoration. Otherwise retain process.rollback_failed.
+  end
+  Note over R: Project the release result<br/>before · after · upgraded · pruned
+  %%> Result:
+  %%> - On success, update the matching artifact version, digest and previous_version. Pre-switch failure leaves the Process intact. Failed restoration can leave it failed.
+  CLI->>GW: Read the Operation<br/>GET /api/v1/operations/{id}
+  %%> Result:
+  %%> - Poll the committed Process Operation ID through ordinary PHP ingress. Terminal success requires every applicable verification above.
+  end
