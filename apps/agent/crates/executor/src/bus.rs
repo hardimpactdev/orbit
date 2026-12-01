@@ -730,6 +730,7 @@ mod tests {
             "systemd.unit.ensure_at",
             "file.read_filesystem",
             "file.read_sealed",
+            "file.read_entries",
             "hostname.ensure_at",
             "systemd.unit.restart_at_nested",
         ]),

@@ -409,6 +409,10 @@ On the Node, `file.read` runs no command. With `at`, the Node runs `incus file p
 
 It opens the path with `O_PATH | O_NOFOLLOW` and reads owner, group, mode and type from that descriptor, so a link answers `symlink` with the link's own owner, never the file it names.
 
+`entries` (feature `file.read_entries`) is `{"limit"}` with `limit` from 1 to 64, and it is sent alone: not with `content`, `at`, `filesystem` or `seal_to`. The path is confined: absolute, with no empty, `.` or `..` component, each component at most 255 bytes and the path at most 4096.
+
+A symlink answers `listing` `{"state": "target", "target"}`, the stored text from `readlink`, and the path it names is not opened. A target longer than 4096 bytes answers `{"state": "truncated"}`. A directory answers `{"state": "names", "names", "truncated"}`: its own names, `.` and `..` left out, sorted, at most `limit`. `truncated` is true when the directory holds more or the scan passes 4096 names. A name is never joined onto the path. A plain file answers `{"state": "absent"}`. A missing path still answers `{"state": "absent"}` for the read. An older executor refuses `entries`.
+
 On the Node, a plain file opens again for its bytes with `O_NOATIME`, so the read leaves the access time as it was, and must still be the same file by device and inode. The kernel grants `O_NOATIME` to the file's owner or a holder of `CAP_FOWNER`, which the executor has as root. Any other caller fails `file.read_failed`, never a plain open, so a read never writes. It answers content only when asked, by range. A read that fails, such as a folder it cannot enter or a file it cannot open, answers `file.read_failed`, never absent.
 
 `file.read` takes an optional `content: {"offset", "length"}`: `offset` a byte position from 0, `length` from 1 to 32768 bytes. An executor with the host family reports the `file.read_content` feature, and the Gateway sends `content` only to a Node that reports it; an older executor refuses it with `host.input_invalid`. It is read by name only, so a positional order holds the path alone as before. A `length` of 0 or above 32768, a missing or extra field, `null`, a list or any other value refuses `host.input_invalid` before the path opens.
@@ -1070,6 +1074,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.ensure_at` | `systemd.unit.ensure` | `at` with `strict`: the unit inside one running Incus instance, with `daemon-reload` there on `NeedDaemonReload=yes` |
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
+| `file.read_entries` | `file.read` | `entries: {limit}`: the stored symlink target or a directory's names, bounded |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 
