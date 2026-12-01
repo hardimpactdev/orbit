@@ -25,6 +25,7 @@ function group(id: number, status: TaskGroup["status"]): TaskGroup {
         last_activity_at: null,
         deployed_at: null,
         pr_opened_at: null,
+        todo_readiness: null,
         preview_url: null,
         project: "example-project",
         project_code: "EXA",
