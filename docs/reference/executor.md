@@ -416,7 +416,9 @@ It opens the path with `O_PATH | O_NOFOLLOW` and reads owner, group, mode and ty
 
 `entries` (feature `file.read_entries`) is `{"limit"}` with `limit` from 1 to 64, and it is sent alone: not with `content`, `at`, `filesystem` or `seal_to`. The path is confined: absolute, with no empty, `.` or `..` component, each component at most 255 bytes and the path at most 4096.
 
-A symlink answers `listing` `{"state": "target", "target"}`, the stored text from `readlink`, and the path it names is not opened. A target longer than 4096 bytes answers `{"state": "truncated"}`. A directory answers `{"state": "names", "names", "truncated"}`: its own names, `.` and `..` left out, sorted, at most `limit`. `truncated` is true when the directory holds more or the scan passes 4096 names. A name is never joined onto the path. A plain file answers `{"state": "absent"}`. A missing path still answers `{"state": "absent"}` for the read. An older executor refuses `entries`.
+A symlink answers `listing` `{"state": "target", "target"}`. The stored text comes from `readlinkat` on the open descriptor with an empty path, so a replaced name cannot supply a different target, and the path it names is not opened. A target longer than 4096 bytes answers `{"state": "truncated"}`. A directory answers `{"state": "names", "names", "truncated"}`: its own names, `.` and `..` left out, sorted, at most `limit`. A name is never joined onto the path. A plain file answers `{"state": "absent"}`. A missing path still answers `{"state": "absent"}` for the read. An older executor refuses `entries`.
+
+The directory opens with `O_NOATIME`, so the listing leaves the access time unchanged. `entries` may also name `after`, the last name a previous answer returned. The next answer starts at the following sorted name. `after` on a symlink or a plain file is `host.input_invalid`. Names also stop before the encoded answer, escapes included, would pass the relay bound, and `truncated` is then true. A scan that passes 4096 names cannot be finished with `after`. A truncated listing is not the whole directory, so pruning sends `after` and reads again, and it stops when the scan itself was cut.
 
 On the Node, a plain file opens again for its bytes with `O_NOATIME`, so the read leaves the access time as it was, and must still be the same file by device and inode. The kernel grants `O_NOATIME` to the file's owner or a holder of `CAP_FOWNER`, which the executor has as root. Any other caller fails `file.read_failed`, never a plain open, so a read never writes. It answers content only when asked, by range. A read that fails, such as a folder it cannot enter or a file it cannot open, answers `file.read_failed`, never absent.
 
@@ -1156,7 +1158,7 @@ An executor with the `host` family reports these features (`orbit_executor_host:
 | `systemd.unit.ensure_try_restart` | `systemd.unit.ensure` | `try_restart` with `from_invocation`: one pinned run is restarted, and a stopped unit stays stopped |
 | `file.read_filesystem` | `file.read` | `filesystem: true`: the file system type of the path (`fstatfs`), also with `at` |
 | `file.read_sealed` | `file.read` | `seal_to` with `content`: the range sealed to an X25519 key, never in clear |
-| `file.read_entries` | `file.read` | `entries: {limit}`: the stored symlink target or a directory's names, bounded |
+| `file.read_entries` | `file.read` | `entries: {limit, after}`: a symlink target or directory names, continued with `after` |
 | `hostname.ensure_at` | `hostname.ensure` | `at`: one running Incus instance's `/etc/hostname` and its kernel name in its init's UTS namespace |
 | `systemd.unit.restart_at_nested` | `systemd.unit.restart` | `at: {instance, socket_root, socket}`: a unit of an instance of an inner Incus, through its exec API |
 
