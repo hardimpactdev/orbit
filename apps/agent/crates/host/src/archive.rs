@@ -1,11 +1,9 @@
-//! `archive.unpack`: one directory made from one local archive. The archive's bytes must hash to the
-//! order's digest before anything is written. Entries are staged beside the destination and moved
-//! in with one rename, so a failure leaves the previous tree where it was.
-//!
-//! `file.ensure` places the archive bytes and, later, a link. This primitive does not download and
-//! does not switch a current link.
+//! `archive.unpack`: one directory made from one local archive. The archive is copied to a private
+//! snapshot and hashed as it is copied. The manifest and the extraction read only that snapshot.
+//! The previous tree stays until the new tree has been read back and the parent directory is synced.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek as _, Write};
 use std::os::unix::ffi::OsStrExt as _;
@@ -20,9 +18,12 @@ use crate::{absolute, invalid, parse, Failure, System, DIGEST};
 
 /// `ELOOP` from an `O_NOFOLLOW` open.
 const LOOP: i32 = 40;
-/// Permission bits kept from an archive entry. Setuid, setgid and sticky are cleared.
+/// Permission bits stored from an archive entry. Setuid, setgid and sticky are cleared on write.
 const MODE_BITS: u32 = 0o777;
-/// Mode of a directory this primitive creates, including one the archive does not name.
+/// Mode bits compared on disk, including setuid, setgid and sticky.
+const COMPARE_MODE: u32 = 0o7777;
+/// Mode of a directory this primitive creates, including the destination root and any directory the
+/// archive does not name.
 const DIR_MODE: u32 = 0o755;
 /// The stage directory is private until the rename.
 const STAGE_MODE: u32 = 0o700;
@@ -30,6 +31,8 @@ const STAGE_MODE: u32 = 0o700;
 const MAX_ENTRIES: usize = 1_000_000;
 /// How many entry bytes one archive may expand to: 8 GiB.
 const MAX_BYTES: u64 = 8 << 30;
+/// Symlink hops followed inside one archive. The next hop is `ELOOP` on Linux.
+const MAX_LINKS: usize = 40;
 const CHUNK: usize = 8 * 1024;
 
 #[derive(Debug, Deserialize)]
@@ -68,18 +71,9 @@ enum Body {
 /// What a path in the destination must hold for the archive to be there already.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
-    File {
-        mode: u32,
-        sha256: String,
-    },
-    Dir {
-        mode: u32,
-    },
-    Symlink {
-        target: PathBuf,
-    },
-    /// A socket, device or fifo. It never matches an archive entry, so the tree is replaced.
-    Other,
+    File { mode: u32, sha256: String },
+    Dir { mode: u32 },
+    Symlink { target: PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +92,55 @@ enum Place {
     Create,
     /// The destination is a different tree: one exchange, then the previous tree is removed.
     Exchange,
+}
+
+/// The archive bytes this call will read. The file is private to this call and is unlinked before
+/// the digest is checked, so later reads cannot observe a replacement of the caller's path.
+struct Snapshot {
+    path: PathBuf,
+    file: File,
+    digest: String,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Snapshot {
+    /// Copies `archive` into a new file beside `dest`, hashing the bytes that are written.
+    fn capture(archive: &Path, dest: &Path) -> Result<Self, Failure> {
+        let mut source = open_archive(archive)?;
+        let (path, file) = scratch(dest, "snapshot", |path| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(NOFOLLOW)
+                .mode(0o600)
+                .open(path)
+        })
+        .map_err(|error| failed(error.to_string()))?;
+        let mut snapshot = Self {
+            path,
+            file,
+            digest: String::new(),
+        };
+        snapshot.digest = copy_hashed(&mut source, &mut snapshot.file)
+            .map_err(|error| failed(error.to_string()))?;
+        snapshot
+            .file
+            .sync_all()
+            .map_err(|error| failed(error.to_string()))?;
+        snapshot
+            .file
+            .seek(io::SeekFrom::Start(0))
+            .map_err(|error| failed(error.to_string()))?;
+        fs::remove_file(&snapshot.path).map_err(|error| failed(error.to_string()))?;
+        drop(source);
+        Ok(snapshot)
+    }
 }
 
 /// A directory beside the destination. Dropping it armed removes the stage, never the destination.
@@ -133,97 +176,125 @@ impl Drop for Stage {
 /// Unpacks one local archive into `destination` and answers how many changes it made: `1` when the
 /// staged tree is renamed into place, `0` when the directory already holds that tree.
 ///
-/// The archive is a file on the host. Its bytes must hash to `sha256` before anything is written.
-/// `format` is `tar` or `tar.gz`. An entry that escapes the destination, an absolute path, and a
-/// link that points outside are refused, and the previous tree stays.
+/// The archive is copied to a private snapshot and hashed as it is copied. Listing and extraction
+/// read only that snapshot. An entry that escapes the destination, an absolute path, and a symlink
+/// chain that resolves outside are refused, and the previous tree stays.
 ///
 /// # Errors
 ///
 /// `host.input_invalid` for an input outside the admitted shape, `archive.digest_mismatch` when the
-/// file's hash differs, `archive.entry_refused` for an entry that is not a safe file, directory or
-/// link inside the destination, and `archive.unpack_failed` for a failed read, write or read-back.
+/// snapshot's hash differs, `archive.entry_refused` for an entry that is not a safe file, directory
+/// or link inside the destination, `archive.unpack_failed` for a failed read, write or read-back
+/// before the commit point, `archive.restore_failed` when the previous tree cannot be restored, and
+/// `archive.cleanup_failed` when removing the previous tree fails after the commit.
 pub fn archive_unpack(system: &impl System, input: &serde_json::Value) -> Result<u32, Failure> {
     let input: Input = parse(input)?;
     if !absolute(&input.archive) || !absolute(&input.destination) || !DIGEST.is_match(&input.sha256)
     {
         return Err(invalid("archive"));
     }
-    if input.archive == input.destination
-        || nested(&input.archive, &input.destination)
-        || nested(&input.destination, &input.archive)
-    {
-        return Err(invalid("the archive and the destination overlap"));
-    }
-    let archive = system.path(&input.archive);
-    let dest = system.path(&input.destination);
-    let mut file = open_archive(&archive)?;
-    let identity = file_identity(&file)?;
-    let digest = hash_file(&mut file).map_err(|error| failed(error.to_string()))?;
-    if digest != input.sha256 {
+    let (archive, dest) = distinct(
+        &system.path(&input.archive),
+        &system.path(&input.destination),
+    )?;
+    let mut snapshot = Snapshot::capture(&archive, &dest)?;
+    if snapshot.digest != input.sha256 {
         return Err(Failure::new(
             "archive.digest_mismatch",
-            format!("the archive hashes to {digest}, not {}", input.sha256),
+            format!(
+                "the archive hashes to {}, not {}",
+                snapshot.digest, input.sha256
+            ),
         ));
     }
-    // The hash and the entry scan are separate reads. A file that changes between them is refused
-    // before the stage exists, so a bad or swapped archive writes nothing.
-    let want = finish(read_entries(&mut file, input.format, None)?)?;
-    same_bytes(&mut file, &digest, identity)?;
-    let place = match fs::symlink_metadata(&dest) {
-        Ok(meta) if meta.is_dir() => {
-            if disk(&dest)? == want {
-                return Ok(0);
-            }
-            Place::Exchange
-        }
-        Ok(_) => return Err(failed("the destination is not a directory")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Place::Create,
-        Err(error) => return Err(failed(error.to_string())),
-    };
-    let parent = dest
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .ok_or_else(|| failed("the destination has no parent"))?;
-    match fs::symlink_metadata(parent) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(failed("the parent of the destination is not a directory")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(failed("the parent of the destination is missing"))
-        }
-        Err(error) => return Err(failed(error.to_string())),
+    #[cfg(test)]
+    note_snapshot()?;
+    let want = manifest(&mut snapshot.file, input.format)?;
+    match disposition(&dest, &want)? {
+        None => Ok(0),
+        Some(place) => install(
+            system,
+            &dest,
+            place,
+            &mut snapshot.file,
+            input.format,
+            &want,
+        ),
     }
-    let mut stage = Stage::create(&dest)?;
-    let written = finish(read_entries(&mut file, input.format, Some(&stage.path))?)?;
-    if written != want {
-        return Err(failed("the archive changed while it was staged"));
-    }
-    same_bytes(&mut file, &digest, identity)?;
-    if disk(&stage.path)? != want {
-        return Err(failed("the stage does not match the archive"));
-    }
-    fs::set_permissions(&stage.path, fs::Permissions::from_mode(DIR_MODE))
-        .map_err(|error| failed(error.to_string()))?;
-    sync_tree(&stage.path)?;
-    commit(&stage.path, &dest, place)?;
-    stage.disarm();
-    // After an exchange the previous tree sits at the stage path. The destination already holds the
-    // new tree, so removing the previous one cannot roll that tree back.
-    if fs::symlink_metadata(&stage.path).is_ok() {
-        fs::remove_dir_all(&stage.path)
-            .map_err(|error| failed(format!("the previous tree could not be removed: {error}")))?;
-    }
-    system
-        .sync_dir(parent)
-        .map_err(|error| failed(error.to_string()))?;
-    if disk(&dest)? != want {
-        return Err(failed("the destination read-back differs"));
-    }
-    Ok(1)
 }
 
-fn nested(path: &str, parent: &str) -> bool {
-    path.strip_prefix(parent)
-        .is_some_and(|rest| rest.starts_with('/'))
+/// The anchored archive and destination, or `host.input_invalid` when one location contains the other.
+fn distinct(archive: &Path, dest: &Path) -> Result<(PathBuf, PathBuf), Failure> {
+    let archive = anchor(archive)?;
+    let dest = anchor(dest)?;
+    if overlaps(&archive, &dest)? {
+        return Err(invalid("the archive and the destination overlap"));
+    }
+    Ok((archive, dest))
+}
+
+/// The path with its parent resolved. The final component is not followed.
+fn anchor(path: &Path) -> Result<PathBuf, Failure> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| failed("the path has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| failed("the path has no name"))?;
+    let resolved = match fs::canonicalize(parent) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(failed("a parent directory is missing"))
+        }
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    Ok(resolved.join(name))
+}
+
+/// Whether the anchored paths are the same location, one path contains the other, or a directory
+/// inode of one is an ancestor of the other.
+fn overlaps(archive: &Path, dest: &Path) -> Result<bool, Failure> {
+    if archive.starts_with(dest) || dest.starts_with(archive) {
+        return Ok(true);
+    }
+    if let Some(id) = directory_id(dest)? {
+        if ancestor_ids(archive)?.contains(&id) {
+            return Ok(true);
+        }
+    }
+    if let Some(id) = directory_id(archive)? {
+        if ancestor_ids(dest)?.contains(&id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn directory_id(path: &Path) -> Result<Option<(u64, u64)>, Failure> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(Some((meta.dev(), meta.ino()))),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failed(error.to_string())),
+    }
+}
+
+fn ancestor_ids(path: &Path) -> Result<Vec<(u64, u64)>, Failure> {
+    let mut ids = Vec::new();
+    let mut current = path.parent().map(Path::to_path_buf);
+    while let Some(dir) = current {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let meta = fs::symlink_metadata(&dir).map_err(|error| failed(error.to_string()))?;
+        if !meta.is_dir() {
+            return Err(failed(format!("{} is not a directory", dir.display())));
+        }
+        ids.push((meta.dev(), meta.ino()));
+        current = dir.parent().map(Path::to_path_buf);
+    }
+    Ok(ids)
 }
 
 fn open_archive(path: &Path) -> Result<File, Failure> {
@@ -249,32 +320,18 @@ fn open_archive(path: &Path) -> Result<File, Failure> {
         })
 }
 
-fn file_identity(file: &File) -> Result<(u64, u64, u64), Failure> {
-    let meta = file.metadata().map_err(|error| failed(error.to_string()))?;
-    Ok((meta.dev(), meta.ino(), meta.len()))
-}
-
-fn hash_file(file: &mut File) -> io::Result<String> {
-    file.seek(io::SeekFrom::Start(0))?;
+fn copy_hashed(source: &mut File, dest: &mut File) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; CHUNK];
     loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
+        let count = source.read(&mut buf)?;
+        if count == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        hasher.update(&buf[..count]);
+        dest.write_all(&buf[..count])?;
     }
     Ok(hex(&hasher.finalize()))
-}
-
-/// The file still holds the digest that was checked, on the same inode.
-fn same_bytes(file: &mut File, digest: &str, identity: (u64, u64, u64)) -> Result<(), Failure> {
-    let again = hash_file(file).map_err(|error| failed(error.to_string()))?;
-    if again != digest || file_identity(file)? != identity {
-        return Err(failed("the archive changed while it was read"));
-    }
-    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -285,6 +342,167 @@ fn hex(bytes: &[u8]) -> String {
             let _ = write!(text, "{byte:02x}");
             text
         })
+}
+
+fn manifest(file: &mut File, format: Format) -> Result<BTreeMap<PathBuf, Node>, Failure> {
+    let want = finish(read_entries(file, format, None)?)?;
+    validate_links(&want)?;
+    Ok(want)
+}
+
+/// `None` when `dest` already holds `want`. `Some` is how a differing or absent destination is replaced.
+fn disposition(dest: &Path, want: &BTreeMap<PathBuf, Node>) -> Result<Option<Place>, Failure> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_dir() => {
+            if agrees(dest, want)? {
+                Ok(None)
+            } else {
+                Ok(Some(Place::Exchange))
+            }
+        }
+        Ok(_) => Err(failed("the destination is not a directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some(Place::Create)),
+        Err(error) => Err(failed(error.to_string())),
+    }
+}
+
+fn install(
+    system: &impl System,
+    dest: &Path,
+    place: Place,
+    file: &mut File,
+    format: Format,
+    want: &BTreeMap<PathBuf, Node>,
+) -> Result<u32, Failure> {
+    let parent = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| failed("the destination has no parent"))?;
+    let mut stage = Stage::create(dest)?;
+    let written = finish(read_entries(file, format, Some(&stage.path))?)?;
+    if written != *want {
+        return Err(failed("the snapshot did not yield the same manifest"));
+    }
+    fs::set_permissions(&stage.path, fs::Permissions::from_mode(DIR_MODE))
+        .map_err(|error| failed(error.to_string()))?;
+    if !agrees(&stage.path, want)? {
+        return Err(failed("the stage does not match the archive"));
+    }
+    sync_tree(&stage.path)?;
+    publish(&stage.path, dest, place)?;
+    if let Err(error) = confirm(system, parent, dest, want) {
+        return Err(restore_after(
+            system,
+            parent,
+            &stage.path,
+            dest,
+            place,
+            error,
+        ));
+    }
+    // Commit point. The destination holds the new tree, the read-back matched, and the parent
+    // directory is synced. The previous tree, when there was one, still sits at the stage path.
+    // A failure past this point is cleanup of that previous tree, not a failed unpack.
+    stage.disarm();
+    if place == Place::Exchange {
+        remove_previous(system, parent, &stage.path)?;
+    }
+    Ok(1)
+}
+
+fn confirm(
+    system: &impl System,
+    parent: &Path,
+    dest: &Path,
+    want: &BTreeMap<PathBuf, Node>,
+) -> Result<(), Failure> {
+    #[cfg(test)]
+    if fault_is(Fault::BeforeCommit) {
+        return Err(failed("the read-back was interrupted"));
+    }
+    if !agrees(dest, want)? {
+        return Err(failed("the destination read-back differs"));
+    }
+    system
+        .sync_dir(parent)
+        .map_err(|error| failed(error.to_string()))
+}
+
+fn restore_after(
+    system: &impl System,
+    parent: &Path,
+    stage: &Path,
+    dest: &Path,
+    place: Place,
+    error: Failure,
+) -> Failure {
+    match undo(system, parent, stage, dest, place) {
+        Ok(()) => error,
+        Err(restore) => Failure::new(
+            "archive.restore_failed",
+            format!("{}; {}", error.detail, restore.detail),
+        ),
+    }
+}
+
+fn publish(stage: &Path, dest: &Path, place: Place) -> Result<(), Failure> {
+    match place {
+        Place::Create => {
+            fs::rename(stage, dest).map_err(|error| failed(format!("rename: {error}")))
+        }
+        Place::Exchange => exchange(stage, dest),
+    }
+}
+
+fn undo(
+    system: &impl System,
+    parent: &Path,
+    stage: &Path,
+    dest: &Path,
+    place: Place,
+) -> Result<(), Failure> {
+    match place {
+        Place::Create => {
+            fs::remove_dir_all(dest).map_err(|error| failed(format!("restore: {error}")))?;
+        }
+        Place::Exchange => exchange(stage, dest)?,
+    }
+    system
+        .sync_dir(parent)
+        .map_err(|error| failed(format!("restore: {error}")))
+}
+
+fn exchange(left: &Path, right: &Path) -> Result<(), Failure> {
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        left,
+        rustix::fs::CWD,
+        right,
+        rustix::fs::RenameFlags::EXCHANGE,
+    )
+    .map_err(|error| failed(format!("exchange: {error}")))
+}
+
+fn remove_previous(system: &impl System, parent: &Path, path: &Path) -> Result<(), Failure> {
+    #[cfg(test)]
+    if fault_is(Fault::Cleanup) {
+        return Err(Failure::new(
+            "archive.cleanup_failed",
+            "the previous tree could not be removed: the cleanup was interrupted",
+        ));
+    }
+    fs::remove_dir_all(path).map_err(|error| {
+        Failure::new(
+            "archive.cleanup_failed",
+            format!("the previous tree could not be removed: {error}"),
+        )
+    })?;
+    system.sync_dir(parent).map_err(|error| {
+        Failure::new(
+            "archive.cleanup_failed",
+            format!("the previous tree was removed but the parent could not be synced: {error}"),
+        )
+    })
 }
 
 fn read_entries(
@@ -452,7 +670,12 @@ fn materialize(
                 .link
                 .clone()
                 .ok_or_else(|| refused(format!("{} is a link without a target", path.display())))?;
-            link_inside(path, &target)?;
+            if target.as_os_str().is_empty() {
+                return Err(refused(format!(
+                    "{} is a link with an empty target",
+                    path.display()
+                )));
+            }
             if let Some(stage) = stage {
                 write_symlink(stage, path, &target)?;
                 note_write!();
@@ -552,53 +775,79 @@ fn relative(path: &Path) -> Result<Option<PathBuf>, Failure> {
     Ok(Some(clean))
 }
 
-/// A symlink target stays inside the destination when it is relative and `..` never climbs out.
-fn link_inside(entry: &Path, target: &Path) -> Result<(), Failure> {
-    if target.as_os_str().is_empty() {
-        return Err(refused(format!(
-            "{} is a link with an empty target",
-            entry.display()
-        )));
+/// Resolves every symlink through the manifest. A chain that leaves the root, or that follows more
+/// than [`MAX_LINKS`] links, is refused. The check runs before any stage exists.
+fn validate_links(map: &BTreeMap<PathBuf, Node>) -> Result<(), Failure> {
+    for (path, node) in map {
+        if matches!(node, Node::Symlink { .. }) {
+            let mut stack = Vec::new();
+            let mut hops = 0usize;
+            follow(map, path, &mut stack, &mut hops, path)?;
+        }
     }
-    let mut depth = entry.parent().map_or(0, |parent| {
-        parent
-            .components()
-            .filter(|component| matches!(component, Component::Normal(_)))
-            .count()
-    });
-    for component in target.components() {
+    Ok(())
+}
+
+fn follow(
+    map: &BTreeMap<PathBuf, Node>,
+    path: &Path,
+    stack: &mut Vec<OsString>,
+    hops: &mut usize,
+    entry: &Path,
+) -> Result<(), Failure> {
+    for component in path.components() {
         match component {
-            Component::Normal(part) => {
-                let bytes = part.as_bytes();
-                if bytes.is_empty()
-                    || bytes.len() > 255
-                    || bytes.contains(&b'\n')
-                    || bytes.contains(&0)
-                {
-                    return Err(refused(format!(
-                        "{} has a link target that is not a plain name",
-                        entry.display()
-                    )));
+            Component::Normal(name) => {
+                plain_name(name, entry)?;
+                stack.push(name.to_os_string());
+                let current = joined(stack);
+                if let Some(Node::Symlink { target }) = map.get(&current) {
+                    *hops += 1;
+                    if *hops > MAX_LINKS {
+                        return Err(refused(format!(
+                            "{} has a symlink chain longer than {MAX_LINKS}",
+                            entry.display()
+                        )));
+                    }
+                    stack.pop();
+                    follow(map, target, stack, hops, entry)?;
                 }
-                depth += 1;
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                if depth == 0 {
+                if stack.pop().is_none() {
                     return Err(refused(format!(
                         "{} points outside the destination",
                         entry.display()
                     )));
                 }
-                depth -= 1;
             }
             Component::RootDir | Component::Prefix(_) => {
                 return Err(refused(format!(
                     "{} has an absolute link target",
                     entry.display()
-                )))
+                )));
             }
         }
+    }
+    Ok(())
+}
+
+fn joined(stack: &[OsString]) -> PathBuf {
+    let mut path = PathBuf::new();
+    for name in stack {
+        path.push(name);
+    }
+    path
+}
+
+fn plain_name(name: &OsStr, entry: &Path) -> Result<(), Failure> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 255 || bytes.contains(&b'\n') || bytes.contains(&0) {
+        return Err(refused(format!(
+            "{} has a link target that is not a plain name",
+            entry.display()
+        )));
     }
     Ok(())
 }
@@ -737,6 +986,8 @@ fn finish(items: Vec<Raw>) -> Result<BTreeMap<PathBuf, Node>, Failure> {
             parent = dir.parent();
         }
     }
+    // One containment rule, after every entry is known: each parent must be a directory.
+    // Scanning earlier paths for each file is quadratic even for a flat directory.
     for path in map.keys() {
         let mut parent = path.parent();
         while let Some(dir) = parent {
@@ -762,72 +1013,115 @@ fn place(map: &mut BTreeMap<PathBuf, Node>, path: PathBuf, node: Node) -> Result
     if map.contains_key(&path) {
         return Err(refused(format!("{} is named twice", path.display())));
     }
-    let mut parent = path.parent();
-    while let Some(dir) = parent {
-        if dir.as_os_str().is_empty() {
-            break;
-        }
-        if let Some(existing) = map.get(dir) {
-            if !matches!(existing, Node::Dir { .. }) {
-                return Err(refused(format!(
-                    "{} is inside a file or a link",
-                    path.display()
-                )));
-            }
-        }
-        parent = dir.parent();
-    }
-    if !matches!(node, Node::Dir { .. })
-        && map
-            .keys()
-            .any(|other| other.starts_with(&path) && other != &path)
-    {
-        return Err(refused(format!(
-            "{} has children and is not a directory",
-            path.display()
-        )));
-    }
     map.insert(path, node);
     Ok(())
 }
 
-fn disk(root: &Path) -> Result<BTreeMap<PathBuf, Node>, Failure> {
-    let mut map = BTreeMap::new();
-    walk(root, Path::new(""), &mut map)?;
-    Ok(map)
+/// The owner of every file, directory and symlink this primitive installs.
+fn installed_owner() -> (u32, u32) {
+    (
+        rustix::process::geteuid().as_raw(),
+        rustix::process::getegid().as_raw(),
+    )
 }
 
-fn walk(dir: &Path, prefix: &Path, map: &mut BTreeMap<PathBuf, Node>) -> Result<(), Failure> {
+/// Whether `root` holds `want`, including the root directory. The walk stops at the first
+/// difference and does not read a file once its name, type, owner or mode already differs.
+fn agrees(root: &Path, want: &BTreeMap<PathBuf, Node>) -> Result<bool, Failure> {
+    let owner = installed_owner();
+    let meta = fs::symlink_metadata(root).map_err(|error| failed(error.to_string()))?;
+    if !meta.is_dir() || (meta.uid(), meta.gid()) != owner || meta.mode() & COMPARE_MODE != DIR_MODE
+    {
+        return Ok(false);
+    }
+    let kids = child_index(want);
+    walk_agree(root, Path::new(""), want, &kids, owner)
+}
+
+fn child_index(nodes: &BTreeMap<PathBuf, Node>) -> BTreeMap<PathBuf, BTreeSet<OsString>> {
+    let mut kids: BTreeMap<PathBuf, BTreeSet<OsString>> = BTreeMap::new();
+    for path in nodes.keys() {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let parent = path.parent().unwrap_or(Path::new(""));
+        kids.entry(parent.to_path_buf())
+            .or_default()
+            .insert(name.to_os_string());
+    }
+    kids
+}
+
+fn walk_agree(
+    dir: &Path,
+    prefix: &Path,
+    want: &BTreeMap<PathBuf, Node>,
+    kids: &BTreeMap<PathBuf, BTreeSet<OsString>>,
+    owner: (u32, u32),
+) -> Result<bool, Failure> {
+    let mut seen = BTreeSet::new();
     let listed =
         fs::read_dir(dir).map_err(|error| failed(format!("{}: {error}", dir.display())))?;
     for entry in listed {
         let entry = entry.map_err(|error| failed(error.to_string()))?;
         let name = entry.file_name();
-        let rel = if prefix.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            prefix.join(&name)
-        };
-        let path = dir.join(&name);
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
-        let mode = meta.mode() & MODE_BITS;
-        let node = if meta.file_type().is_symlink() {
-            let target = fs::read_link(&path)
-                .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
-            Node::Symlink { target }
-        } else if meta.is_dir() {
-            walk(&path, &rel, map)?;
-            Node::Dir { mode }
-        } else if meta.is_file() {
-            let sha256 = hash_path(&path)?;
-            Node::File { mode, sha256 }
-        } else {
-            Node::Other
-        };
-        map.insert(rel, node);
+        let expected = kids.get(prefix);
+        if !expected.is_some_and(|names| names.contains(&name)) {
+            return Ok(false);
+        }
+        seen.insert(name.clone());
+        let rel = child_path(prefix, &name);
+        if !entry_agrees(&dir.join(&name), &rel, want, kids, owner)? {
+            return Ok(false);
+        }
     }
-    Ok(())
+    let expected_len = kids.get(prefix).map_or(0, BTreeSet::len);
+    Ok(seen.len() == expected_len)
+}
+
+fn child_path(prefix: &Path, name: &OsStr) -> PathBuf {
+    if prefix.as_os_str().is_empty() {
+        PathBuf::from(name)
+    } else {
+        prefix.join(name)
+    }
+}
+
+fn entry_agrees(
+    path: &Path,
+    rel: &Path,
+    want: &BTreeMap<PathBuf, Node>,
+    kids: &BTreeMap<PathBuf, BTreeSet<OsString>>,
+    owner: (u32, u32),
+) -> Result<bool, Failure> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
+    let Some(node) = want.get(rel) else {
+        return Ok(false);
+    };
+    let same_owner = (meta.uid(), meta.gid()) == owner;
+    match node {
+        Node::Dir { mode } => {
+            if !meta.is_dir() || !same_owner || meta.mode() & COMPARE_MODE != *mode {
+                return Ok(false);
+            }
+            walk_agree(path, rel, want, kids, owner)
+        }
+        Node::File { mode, sha256 } => {
+            if !meta.is_file() || !same_owner || meta.mode() & COMPARE_MODE != *mode {
+                return Ok(false);
+            }
+            Ok(&hash_path(path)? == sha256)
+        }
+        Node::Symlink { target } => {
+            if !meta.file_type().is_symlink() || !same_owner {
+                return Ok(false);
+            }
+            let got = fs::read_link(path)
+                .map_err(|error| failed(format!("{}: {error}", rel.display())))?;
+            Ok(&got == target)
+        }
+    }
 }
 
 fn hash_path(path: &Path) -> Result<String, Failure> {
@@ -837,6 +1131,20 @@ fn hash_path(path: &Path) -> Result<String, Failure> {
         .open(path)
         .map_err(|error| failed(format!("{}: {error}", path.display())))?;
     hash_file(&mut file).map_err(|error| failed(format!("{}: {error}", path.display())))
+}
+
+fn hash_file(file: &mut File) -> io::Result<String> {
+    file.seek(io::SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; CHUNK];
+    loop {
+        let count = file.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buf[..count]);
+    }
+    Ok(hex(&hasher.finalize()))
 }
 
 fn sync_tree(dir: &Path) -> Result<(), Failure> {
@@ -856,22 +1164,6 @@ fn sync_tree(dir: &Path) -> Result<(), Failure> {
         .map_err(|error| failed(error.to_string()))
 }
 
-fn commit(stage: &Path, dest: &Path, place: Place) -> Result<(), Failure> {
-    match place {
-        Place::Create => {
-            fs::rename(stage, dest).map_err(|error| failed(format!("rename: {error}")))
-        }
-        Place::Exchange => rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            stage,
-            rustix::fs::CWD,
-            dest,
-            rustix::fs::RenameFlags::EXCHANGE,
-        )
-        .map_err(|error| failed(format!("exchange: {error}"))),
-    }
-}
-
 fn failed(detail: impl Into<String>) -> Failure {
     Failure::new("archive.unpack_failed", detail)
 }
@@ -881,21 +1173,83 @@ fn refused(detail: impl Into<String>) -> Failure {
 }
 
 #[cfg(test)]
-thread_local! {
-    static FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+use std::cell::{Cell, RefCell};
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    Stage(usize),
+    BeforeCommit,
+    Cleanup,
 }
 
-/// Stops a staging write after some entries, as a crash during the stage. The destination is not renamed.
+#[cfg(test)]
+thread_local! {
+    static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+    static WRITTEN: Cell<usize> = const { Cell::new(0) };
+    static SWAP: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fault_is(fault: Fault) -> bool {
+    FAULT.with(|cell| cell.get() == Some(fault))
+}
+
+#[cfg(test)]
+fn tripped(written: usize) -> bool {
+    FAULT.with(|cell| matches!(cell.get(), Some(Fault::Stage(after)) if after == written))
+}
+
+/// Replaces the caller's archive after the snapshot is sealed, so a test can show that later reads
+/// do not use that path.
+#[cfg(test)]
+fn note_snapshot() -> Result<(), Failure> {
+    let replacement = SWAP.with(|slot| slot.borrow().clone());
+    if let Some((path, bytes)) = replacement {
+        fs::write(path, bytes).map_err(|error| failed(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Builds a flat file manifest. The containment check has to stay linear in the file count.
+#[cfg(test)]
+fn finish_files(count: usize) -> Result<(), Failure> {
+    let digest = "ab".repeat(32);
+    let mut items = Vec::with_capacity(count);
+    for index in 0..count {
+        items.push(Raw {
+            path: PathBuf::from(format!("f{index:06}")),
+            body: Body::File {
+                mode: 0o644,
+                sha256: digest.clone(),
+            },
+        });
+    }
+    finish(items).map(|_| ())
+}
+
+/// Stops `archive.unpack` at one point. Dropping the guard clears the stop.
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct Interrupt;
 
 #[cfg(test)]
 impl Interrupt {
-    /// Fail once `entries` have been written into the stage.
+    /// Fail once `entries` have been written into the stage, before the destination is renamed.
     pub(crate) fn after(entries: usize) -> Self {
-        FAIL_AFTER.with(|cell| cell.set(Some(entries)));
+        FAULT.with(|cell| cell.set(Some(Fault::Stage(entries))));
+        Self
+    }
+
+    /// Fail after the destination name points at the new tree, before read-back and the parent sync.
+    pub(crate) fn before_commit() -> Self {
+        FAULT.with(|cell| cell.set(Some(Fault::BeforeCommit)));
+        Self
+    }
+
+    /// Fail while removing the previous tree, after read-back and the parent sync.
+    pub(crate) fn during_cleanup() -> Self {
+        FAULT.with(|cell| cell.set(Some(Fault::Cleanup)));
         Self
     }
 }
@@ -903,13 +1257,29 @@ impl Interrupt {
 #[cfg(test)]
 impl Drop for Interrupt {
     fn drop(&mut self) {
-        FAIL_AFTER.with(|cell| cell.set(None));
+        FAULT.with(|cell| cell.set(None));
+    }
+}
+
+/// After the snapshot is sealed, replace the archive path with `bytes`.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct SwapArchive;
+
+#[cfg(test)]
+impl SwapArchive {
+    /// Arm the replacement of `path` once the snapshot has been hashed and unlinked.
+    pub(crate) fn after_snapshot(path: &Path, bytes: &[u8]) -> Self {
+        SWAP.with(|slot| *slot.borrow_mut() = Some((path.to_path_buf(), bytes.to_vec())));
+        Self
     }
 }
 
 #[cfg(test)]
-fn tripped(written: usize) -> bool {
-    FAIL_AFTER.with(|cell| cell.get() == Some(written))
+impl Drop for SwapArchive {
+    fn drop(&mut self) {
+        SWAP.with(|slot| *slot.borrow_mut() = None);
+    }
 }
 
 #[cfg(test)]

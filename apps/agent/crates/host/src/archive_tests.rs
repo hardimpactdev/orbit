@@ -1,11 +1,12 @@
 use std::fs;
 use std::io::{self, Write as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{lchown, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{archive_unpack, Interrupt};
+use super::{archive_unpack, Interrupt, SwapArchive};
 use crate::{sha256, Failure, System};
 
 /// A scratch root. Archive unpack runs no command and reads no blob.
@@ -80,6 +81,52 @@ fn order(archive: &str, digest: &str, destination: &str, format: &str) -> Value 
 
 fn code(result: Result<u32, Failure>) -> String {
     result.expect_err("a refusal").code.to_owned()
+}
+
+fn full_mode(root: &Root, path: &str) -> u32 {
+    fs::symlink_metadata(root.path(path)).expect("meta").mode() & 0o7777
+}
+
+fn hidden(root: &Root, path: &str) -> Vec<String> {
+    names(root, path)
+        .into_iter()
+        .filter(|name| name.starts_with('.'))
+        .collect()
+}
+
+fn other_gid() -> u32 {
+    let current = rustix::process::getegid().as_raw();
+    let status = fs::read_to_string("/proc/self/status").expect("status");
+    let groups = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Groups:"))
+        .expect("groups");
+    groups
+        .split_whitespace()
+        .map(|text| text.parse::<u32>().expect("gid"))
+        .find(|gid| *gid != current)
+        .expect("a second group")
+}
+
+fn link_member(builder: &mut tar::Builder<&mut Vec<u8>>, path: &str, target: &str) {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_path(path).expect("path");
+    header.set_link_name(target).expect("link");
+    header.set_size(0);
+    header.set_mode(0o777);
+    header.set_cksum();
+    builder.append(&header, io::empty()).expect("symlink");
+}
+
+fn dir_member(builder: &mut tar::Builder<&mut Vec<u8>>, path: &str, mode: u32) {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_path(path).expect("path");
+    header.set_size(0);
+    header.set_mode(mode);
+    header.set_cksum();
+    builder.append(&header, io::empty()).expect("dir");
 }
 
 /// A release-shaped archive: a directory, a file, a symlink back inside, and a hard link.
@@ -382,4 +429,300 @@ fn a_refused_input_writes_nothing() {
         );
     }
     assert_eq!(names(&root, "/work/dest"), vec!["keep".to_owned()]);
+}
+
+#[test]
+fn the_manifest_is_read_from_the_snapshot_after_the_archive_changes() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let swapped = ustar("other.txt", b'0', "", b"swapped\n");
+    let _guard = SwapArchive::after_snapshot(&root.path("/work/release.tar"), &swapped);
+    let input = order("/work/release.tar", &digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &input).expect("snapshot"), 1);
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+    assert!(!root.path("/work/dest/other.txt").exists());
+    assert_eq!(
+        fs::read(root.path("/work/release.tar")).expect("archive"),
+        swapped
+    );
+    assert_eq!(hidden(&root, "/work"), Vec::<String>::new());
+}
+
+#[test]
+fn an_archive_inside_the_destination_through_an_alias_is_refused() {
+    for (archive, destination) in [
+        ("/work/current/app/pkg.tar", "/work/releases/app"),
+        ("/work/releases/app/pkg.tar", "/work/current/app"),
+    ] {
+        let root = root();
+        fs::create_dir_all(root.path("/work/releases/app")).expect("dest");
+        fs::write(root.path("/work/releases/app/keep"), b"stay").expect("keep");
+        let (bytes, digest) = release("tar");
+        fs::write(root.path("/work/releases/app/pkg.tar"), &bytes).expect("archive");
+        std::os::unix::fs::symlink("releases", root.path("/work/current")).expect("alias");
+        let input = order(archive, &digest, destination, "tar");
+        assert_eq!(
+            code(archive_unpack(&root, &input)),
+            "host.input_invalid",
+            "{archive} -> {destination}"
+        );
+        assert_eq!(
+            fs::read(root.path("/work/releases/app/pkg.tar")).expect("archive"),
+            bytes,
+            "{archive}"
+        );
+        assert_eq!(
+            fs::read(root.path("/work/releases/app/keep")).expect("keep"),
+            b"stay",
+            "{archive}"
+        );
+        assert_eq!(
+            names(&root, "/work/releases/app"),
+            vec!["keep".to_owned(), "pkg.tar".to_owned()],
+            "{archive}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_drift_does_not_block_replacement() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let input = order("/work/release.tar", &digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &input).expect("first"), 1);
+    let secret = root.path("/work/dest/secret");
+    fs::write(&secret, b"do not read").expect("secret");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).expect("mode");
+    assert_eq!(archive_unpack(&root, &input).expect("replace"), 1);
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+    assert!(!secret.exists());
+}
+
+#[test]
+fn an_unreadable_expected_file_is_replaced_from_its_mode() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let again = order("/work/release.tar", &digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &again).expect("first"), 1);
+    fs::set_permissions(
+        root.path("/work/dest/file"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .expect("mode");
+    assert_eq!(archive_unpack(&root, &again).expect("replace"), 1);
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+    assert_eq!(full_mode(&root, "/work/dest/file"), 0o644);
+}
+
+#[test]
+fn a_failed_read_back_restores_the_previous_tree() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest")).expect("dest");
+    write_file(&root, "/work/dest/keep", b"stay");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let directory = inode(&root, "/work/dest");
+    let file = inode(&root, "/work/dest/keep");
+    let _guard = Interrupt::before_commit();
+    let input = order("/work/release.tar", &digest, "/work/dest", "tar");
+    assert_eq!(code(archive_unpack(&root, &input)), "archive.unpack_failed");
+    assert_eq!(inode(&root, "/work/dest"), directory);
+    assert_eq!(inode(&root, "/work/dest/keep"), file);
+    assert_eq!(text(&root, "/work/dest/keep"), "stay");
+    assert!(!root.path("/work/dest/file").exists());
+    assert_eq!(hidden(&root, "/work"), Vec::<String>::new());
+}
+
+#[test]
+fn a_failed_read_back_on_create_removes_the_new_tree() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let _guard = Interrupt::before_commit();
+    let create = order("/work/release.tar", &digest, "/work/dest", "tar");
+    assert_eq!(
+        code(archive_unpack(&root, &create)),
+        "archive.unpack_failed"
+    );
+    assert!(!root.path("/work/dest").exists());
+    assert_eq!(hidden(&root, "/work"), Vec::<String>::new());
+}
+
+#[test]
+fn cleanup_after_commit_is_reported_separately() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest")).expect("dest");
+    write_file(&root, "/work/dest/keep", b"stay");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let _guard = Interrupt::during_cleanup();
+    let input = order("/work/release.tar", &digest, "/work/dest", "tar");
+    assert_eq!(
+        code(archive_unpack(&root, &input)),
+        "archive.cleanup_failed"
+    );
+    assert_eq!(text(&root, "/work/dest/file"), "one\n");
+    assert!(!root.path("/work/dest/keep").exists());
+    let left = hidden(&root, "/work");
+    assert_eq!(
+        left.len(),
+        1,
+        "the previous tree stays beside the destination"
+    );
+    assert_eq!(
+        fs::read_to_string(root.path("/work").join(&left[0]).join("keep")).expect("keep"),
+        "stay"
+    );
+}
+
+#[test]
+fn a_symlink_chain_is_resolved_inside_the_manifest() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest")).expect("dest");
+    write_file(&root, "/work/dest/keep", b"stay");
+    let mut raw = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut raw);
+        dir_member(&mut builder, "sub", 0o755);
+        link_member(&mut builder, "sub/foo", "..");
+        link_member(&mut builder, "link", "sub/foo/../../outside");
+        builder.finish().expect("finish");
+    }
+    write_file(&root, "/work/escape.tar", &raw);
+    let digest = sha256(&raw);
+    let input = order("/work/escape.tar", &digest, "/work/dest", "tar");
+    assert_eq!(code(archive_unpack(&root, &input)), "archive.entry_refused");
+    assert_eq!(text(&root, "/work/dest/keep"), "stay");
+    assert!(!root.path("/work/dest/link").exists());
+
+    let mut cycle = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut cycle);
+        link_member(&mut builder, "a", "b");
+        link_member(&mut builder, "b", "a");
+        builder.finish().expect("finish");
+    }
+    write_file(&root, "/work/cycle.tar", &cycle);
+    let cycle_digest = sha256(&cycle);
+    let cycled = order("/work/cycle.tar", &cycle_digest, "/work/dest", "tar");
+    assert_eq!(
+        code(archive_unpack(&root, &cycled)),
+        "archive.entry_refused"
+    );
+    assert_eq!(names(&root, "/work/dest"), vec!["keep".to_owned()]);
+}
+
+#[test]
+fn a_symlink_chain_that_stays_inside_is_unpacked() {
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let mut inside = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut inside);
+        append_file(&mut builder, "file", b"in\n", 0o644);
+        dir_member(&mut builder, "sub", 0o755);
+        link_member(&mut builder, "sub/foo", "..");
+        link_member(&mut builder, "link", "sub/foo/file");
+        builder.finish().expect("finish");
+    }
+    write_file(&root, "/work/inside.tar", &inside);
+    let inside_digest = sha256(&inside);
+    let admitted = order("/work/inside.tar", &inside_digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &admitted).expect("inside"), 1);
+    assert_eq!(text(&root, "/work/dest/file"), "in\n");
+    assert_eq!(
+        fs::read_link(root.path("/work/dest/link")).expect("link"),
+        Path::new("sub/foo/file")
+    );
+    assert_eq!(
+        fs::read_link(root.path("/work/dest/sub/foo")).expect("foo"),
+        Path::new("..")
+    );
+}
+
+#[test]
+fn a_flat_manifest_is_checked_without_scanning_every_earlier_path() {
+    let started = Instant::now();
+    super::finish_files(40_000).expect("flat manifest");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "a flat manifest took {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_file_that_contains_a_child_path_is_refused() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/dest")).expect("dest");
+    write_file(&root, "/work/dest/keep", b"stay");
+    let mut bytes = ustar("file", b'0', "", b"x");
+    bytes.truncate(bytes.len() - 1024);
+    bytes.extend_from_slice(&ustar("file/child", b'0', "", b"y"));
+    write_file(&root, "/work/bad.tar", &bytes);
+    let digest = sha256(&bytes);
+    let input = order("/work/bad.tar", &digest, "/work/dest", "tar");
+    assert_eq!(code(archive_unpack(&root, &input)), "archive.entry_refused");
+    assert_eq!(text(&root, "/work/dest/keep"), "stay");
+    assert_eq!(names(&root, "/work/dest"), vec!["keep".to_owned()]);
+}
+
+#[test]
+fn replay_requires_the_installed_owner_and_full_mode() {
+    let gid = rustix::process::getegid().as_raw();
+    let root = root();
+    fs::create_dir_all(root.path("/work")).expect("parent");
+    let (bytes, digest) = release("tar");
+    write_file(&root, "/work/release.tar", &bytes);
+    let input = order("/work/release.tar", &digest, "/work/dest", "tar");
+    assert_eq!(archive_unpack(&root, &input).expect("first"), 1);
+
+    fs::set_permissions(
+        root.path("/work/dest/file"),
+        fs::Permissions::from_mode(0o4644),
+    )
+    .expect("setuid");
+    assert_eq!(archive_unpack(&root, &input).expect("setuid"), 1);
+    assert_eq!(full_mode(&root, "/work/dest/file"), 0o644);
+    assert_eq!(archive_unpack(&root, &input).expect("setuid repeat"), 0);
+
+    fs::set_permissions(root.path("/work/dest"), fs::Permissions::from_mode(0o700)).expect("root");
+    assert_eq!(archive_unpack(&root, &input).expect("root mode"), 1);
+    assert_eq!(full_mode(&root, "/work/dest"), 0o755);
+    assert_eq!(archive_unpack(&root, &input).expect("root repeat"), 0);
+
+    let uid = fs::symlink_metadata(root.path("/work/dest/file"))
+        .expect("meta")
+        .uid();
+    lchown(root.path("/work/dest/file"), Some(uid), Some(other_gid())).expect("chgrp");
+    assert_ne!(
+        fs::symlink_metadata(root.path("/work/dest/file"))
+            .expect("meta")
+            .gid(),
+        gid
+    );
+    assert_eq!(archive_unpack(&root, &input).expect("owner"), 1);
+    assert_eq!(
+        fs::symlink_metadata(root.path("/work/dest/file"))
+            .expect("meta")
+            .gid(),
+        gid
+    );
+    assert_eq!(archive_unpack(&root, &input).expect("owner repeat"), 0);
+
+    lchown(root.path("/work/dest/sub/up"), Some(uid), Some(other_gid())).expect("link");
+    assert_eq!(archive_unpack(&root, &input).expect("link owner"), 1);
+    assert_eq!(
+        fs::symlink_metadata(root.path("/work/dest/sub/up"))
+            .expect("link")
+            .gid(),
+        gid
+    );
 }
