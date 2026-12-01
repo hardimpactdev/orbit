@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::read::encode;
-use crate::{connect, input, not_converged, resource, Failure, State};
+use crate::{connect, input, not_converged, resource, Failure, State, NAME};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,12 +23,15 @@ struct Input {
 
 /// Create one instance snapshot, or delete that snapshot.
 ///
-/// Present creates it when it is missing. An existing snapshot whose `stateful` flag differs fails before a write. Absent
-/// deletes only this snapshot. A repeat answers 0.
+/// Present creates it when it is missing. An existing snapshot whose `stateful` flag differs fails before a write.
+/// A matching record is accepted only after an in-flight create of that snapshot has finished and the record remains.
+/// Absent deletes only this snapshot. A parent with an effective dependent disk is refused before either change.
+/// A repeat answers 0.
 ///
 /// # Errors
 ///
-/// `incus.input_invalid`, `incus.snapshot_conflict`, `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
+/// `incus.input_invalid`, `incus.instance_missing`, `incus.device_dependent`, `incus.snapshot_conflict`,
+/// `incus.operation_timeout`, `incus.api_failed` or `incus.not_converged`.
 pub fn snapshot_ensure(raw: &Value) -> Result<u32, Failure> {
     let input: Input = input(raw)?;
     if !resource(&input.name) || !stateful_ok(&input) {
@@ -42,12 +45,9 @@ pub fn snapshot_ensure(raw: &Value) -> Result<u32, Failure> {
         input.timeout_ms,
         &[&input.project, &input.instance],
     )?;
-    let path = format!(
-        "/1.0/instances/{}/snapshots/{}?project={}",
-        input.instance,
-        encode(&input.name),
-        input.project
-    );
+    // Incus unescapes this segment twice (the router, then `QueryUnescape`), so one encoding of a literal `%` is a
+    // different name. `release%candidate1` goes as `release%2525candidate1`.
+    let path = snapshot_path(&input);
     let found = client.get(&path)?;
     match input.state {
         State::Absent => remove(&client, &path, &input, found),
@@ -62,6 +62,22 @@ fn stateful_ok(input: &Input) -> bool {
     }
 }
 
+fn snapshot_path(input: &Input) -> String {
+    format!(
+        "/1.0/instances/{}/snapshots/{}?project={}",
+        input.instance,
+        encode(&encode(&input.name)),
+        input.project
+    )
+}
+
+fn collection(input: &Input) -> String {
+    format!(
+        "/1.0/instances/{}/snapshots?project={}",
+        input.instance, input.project
+    )
+}
+
 fn remove(
     client: &crate::NodeSystem,
     path: &str,
@@ -72,6 +88,8 @@ fn remove(
         return Ok(0);
     };
     owned(&snapshot, &input.name)?;
+    // A delete of this snapshot also deletes the matching snapshot of each effective dependent disk.
+    refuse_dependent(client, input)?;
     client.change("DELETE", path, None, None)?;
     match client.get(path)? {
         None => Ok(1),
@@ -86,28 +104,37 @@ fn apply(
     found: Option<(Value, Option<String>)>,
 ) -> Result<u32, Failure> {
     let stateful = input.stateful.expect("present carries stateful");
-    let change = match found {
-        None => client.change(
-            "POST",
-            &format!(
-                "/1.0/instances/{}/snapshots?project={}",
-                input.instance, input.project
-            ),
-            Some(&json!({ "name": input.name, "stateful": stateful })),
-            None,
-        ),
-        Some((snapshot, _)) => {
+    if let Some((snapshot, _)) = found {
+        owned(&snapshot, &input.name)?;
+        if flag(&snapshot)? != stateful {
+            return Err(Failure::new(
+                "incus.snapshot_conflict",
+                "the snapshot's stateful flag differs",
+            ));
+        }
+        // Incus writes the snapshot record before the storage operation and removes it if that fails. A matching GET
+        // during that window is not the snapshot converged.
+        settle_create(client, input)?;
+        if let Some((snapshot, _)) = client.get(path)? {
             owned(&snapshot, &input.name)?;
-            if flag(&snapshot)? != stateful {
-                return Err(Failure::new(
+            return if flag(&snapshot)? == stateful {
+                Ok(0)
+            } else {
+                Err(Failure::new(
                     "incus.snapshot_conflict",
                     "the snapshot's stateful flag differs",
-                ));
-            }
-            return Ok(0);
+                ))
+            };
         }
-    };
-    change?;
+    }
+    // A create of this snapshot also creates a snapshot of each effective dependent disk.
+    refuse_dependent(client, input)?;
+    client.change(
+        "POST",
+        &collection(input),
+        Some(&json!({ "name": input.name, "stateful": stateful })),
+        None,
+    )?;
     match client.get(path)? {
         Some((snapshot, _))
             if owned(&snapshot, &input.name).is_ok() && flag(&snapshot)? == stateful =>
@@ -116,6 +143,135 @@ fn apply(
         }
         _ => Err(not_converged(&input.name)),
     }
+}
+
+/// Waits for each running create of this snapshot. A failed operation is not a converged snapshot.
+fn settle_create(client: &crate::NodeSystem, input: &Input) -> Result<(), Failure> {
+    let path = format!("/1.0/operations?project={}&recursion=1", input.project);
+    let (operations, _) = client
+        .get(&path)?
+        .ok_or_else(|| Failure::new("incus.api_failed", "no operations list"))?;
+    let running = match operations.get("running") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(running)) => running,
+        Some(_) => {
+            return Err(Failure::new(
+                "incus.api_failed",
+                "operations running is not a list",
+            ))
+        }
+    };
+    for operation in running {
+        if !creates_this(operation, &input.instance, &input.name) {
+            continue;
+        }
+        let id = operation
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| NAME.is_match(id))
+            .ok_or_else(|| {
+                Failure::new("incus.api_failed", "a snapshot create has no operation id")
+            })?;
+        client.wait(&format!("/1.0/operations/{id}"))?;
+    }
+    Ok(())
+}
+
+/// Whether `operation` is Incus's `Snapshotting instance` for this snapshot. The resource URL carries the raw name.
+fn creates_this(operation: &Value, instance: &str, name: &str) -> bool {
+    operation.get("description").and_then(Value::as_str) == Some("Snapshotting instance")
+        && operation
+            .pointer("/resources/instances_snapshots")
+            .and_then(Value::as_array)
+            .is_some_and(|urls| {
+                urls.iter()
+                    .any(|url| snapshot_resource(url, instance, name))
+            })
+}
+
+fn snapshot_resource(url: &Value, instance: &str, name: &str) -> bool {
+    let Some(url) = url.as_str() else {
+        return false;
+    };
+    let path = url.split_once('?').map_or(url, |(path, _)| path);
+    let prefix = format!("/1.0/instances/{instance}/snapshots/");
+    path.strip_prefix(&prefix) == Some(name)
+}
+
+/// Refuses a create or delete that would also change a custom-volume snapshot.
+///
+/// Incus cascades both to each expanded disk with a pool, a path other than `/`, and `dependent` not false or empty.
+/// That includes a disk the instance inherits from a profile, which is absent from its own devices.
+fn refuse_dependent(client: &crate::NodeSystem, input: &Input) -> Result<(), Failure> {
+    let path = format!(
+        "/1.0/instances/{}?project={}",
+        input.instance, input.project
+    );
+    let Some((instance, _)) = client.get(&path)? else {
+        return Err(Failure::new(
+            "incus.instance_missing",
+            format!("{} in {}", input.instance, input.project),
+        ));
+    };
+    if instance.get("name").and_then(Value::as_str) != Some(input.instance.as_str()) {
+        return Err(Failure::new(
+            "incus.api_failed",
+            "the instance answer names another instance",
+        ));
+    }
+    let devices = instance
+        .get("expanded_devices")
+        .ok_or_else(|| Failure::new("incus.api_failed", "the instance has no expanded devices"))?;
+    let devices = devices
+        .as_object()
+        .ok_or_else(|| Failure::new("incus.api_failed", "expanded devices are not an object"))?;
+    if dependent_disk(devices)? {
+        return Err(Failure::new(
+            "incus.device_dependent",
+            "an expanded disk is dependent, so this snapshot would change its volume",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether any expanded device is a dependent custom volume, as `ForEachDependentDiskType` selects them.
+fn dependent_disk(devices: &serde_json::Map<String, Value>) -> Result<bool, Failure> {
+    for device in devices.values() {
+        let device = device.as_object().ok_or_else(|| {
+            Failure::new("incus.api_failed", "an expanded device is not an object")
+        })?;
+        let field = |key: &str| -> Result<Option<&str>, Failure> {
+            match device.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(value)) => Ok(Some(value)),
+                Some(_) => Err(Failure::new(
+                    "incus.api_failed",
+                    "an expanded device field is not a string",
+                )),
+            }
+        };
+        let kind = field("type")?;
+        let pool = field("pool")?;
+        let mount = field("path")?;
+        let dependent = field("dependent")?;
+        if kind == Some("disk")
+            && pool.is_some_and(|pool| !pool.is_empty())
+            && mount != Some("/")
+            && dependent.is_some_and(|value| !false_or_empty(value))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Incus reads an empty value, or `false`, `0`, `no` or `off`, as not dependent.
+fn false_or_empty(value: &str) -> bool {
+    value.is_empty()
+        || matches!(
+            value.to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        )
 }
 
 fn owned(snapshot: &Value, name: &str) -> Result<(), Failure> {
@@ -162,19 +318,46 @@ mod tests {
     fn path() -> String {
         format!(
             "/1.0/instances/app/snapshots/{}?project=default",
-            encode(NAME)
+            encode(&encode(NAME))
         )
+    }
+
+    fn parent(fake: &Fake, expanded: &Value) {
+        fake.insert(
+            "/1.0/instances/app?project=default",
+            json!({
+                "name": "app",
+                "devices": {"root": {"type": "disk", "path": "/", "pool": "default"}},
+                "expanded_devices": expanded
+            }),
+        );
+    }
+
+    fn root_disk() -> Value {
+        json!({"root": {"type": "disk", "path": "/", "pool": "default"}})
+    }
+
+    fn quiet(fake: &Fake) {
+        fake.insert(
+            "/1.0/operations?project=default&recursion=1",
+            json!({"running": []}),
+        );
     }
 
     #[test]
     fn a_missing_snapshot_is_created_and_a_repeat_only_reads() {
         let fake = Fake::new();
+        parent(&fake, &root_disk());
+        quiet(&fake);
         let body = order(&fake.socket(), "present", Some(false));
         assert_eq!(snapshot_ensure(&body).expect("create"), 1);
         assert_eq!(snapshot_ensure(&body).expect("again"), 0);
-        let methods: Vec<_> = fake.calls().into_iter().map(|call| call.method).collect();
-        assert_eq!(methods, ["GET", "POST", "GET", "GET"]);
+        let calls = fake.calls();
+        assert_eq!(calls[0].target, path());
+        let methods: Vec<_> = calls.into_iter().map(|call| call.method).collect();
+        assert_eq!(methods, ["GET", "GET", "POST", "GET", "GET", "GET", "GET"]);
         assert_eq!(fake.doc(&path()).expect("stored")["stateful"], false);
+        assert_eq!(fake.doc(&path()).expect("stored")["name"], NAME);
     }
 
     #[test]
@@ -183,7 +366,7 @@ mod tests {
         fake.insert(&path(), json!({ "name": NAME, "stateful": true }));
         let other = format!(
             "/1.0/instances/app/snapshots/{}?project=default",
-            encode("keep")
+            encode(&encode("keep"))
         );
         fake.insert(&other, json!({ "name": "keep", "stateful": false }));
         let error =
@@ -198,10 +381,11 @@ mod tests {
     fn absence_deletes_only_that_snapshot_and_a_bad_name_writes_nothing() {
         let fake = Fake::new();
         let socket = fake.socket();
+        parent(&fake, &root_disk());
         fake.insert(&path(), json!({ "name": NAME, "stateful": false }));
         let other = format!(
             "/1.0/instances/app/snapshots/{}?project=default",
-            encode("keep")
+            encode(&encode("keep"))
         );
         fake.insert(&other, json!({ "name": "keep" }));
         assert_eq!(
@@ -232,5 +416,157 @@ mod tests {
             "incus.input_invalid"
         );
         assert_eq!(fake.calls().len(), calls);
+    }
+
+    #[test]
+    fn a_root_or_non_dependent_disk_still_creates() {
+        let fake = Fake::new();
+        parent(
+            &fake,
+            &json!({
+                "root": {"type": "disk", "path": "/", "pool": "default", "dependent": "yes"},
+                "extra": {"type": "disk", "path": "/extra", "pool": "pool1", "source": "extra", "dependent": "false"}
+            }),
+        );
+        assert_eq!(
+            snapshot_ensure(&order(&fake.socket(), "present", Some(false))).expect("create"),
+            1
+        );
+        assert!(fake.calls().iter().any(|call| call.method == "POST"));
+    }
+
+    #[test]
+    fn an_inherited_dependent_disk_is_refused_before_create_or_delete() {
+        let fake = Fake::new();
+        let socket = fake.socket();
+        // `data` is only on the expanded devices: the instance inherits it from a profile.
+        parent(
+            &fake,
+            &json!({
+                "root": {"type": "disk", "path": "/", "pool": "default", "dependent": "true"},
+                "extra": {"type": "disk", "path": "/extra", "pool": "pool1", "source": "extra"},
+                "data": {"type": "disk", "path": "/srv", "pool": "pool1", "source": "inner", "dependent": "true"}
+            }),
+        );
+        let error = snapshot_ensure(&order(&socket, "present", Some(false))).expect_err("create");
+        assert_eq!(error.code, "incus.device_dependent");
+        assert!(fake.doc(&path()).is_none());
+        fake.insert(&path(), json!({ "name": NAME, "stateful": false }));
+        let error = snapshot_ensure(&order(&socket, "absent", None)).expect_err("delete");
+        assert_eq!(error.code, "incus.device_dependent");
+        assert_eq!(fake.doc(&path()).expect("kept")["name"], NAME);
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+    }
+
+    #[test]
+    fn a_running_create_is_settled_before_it_counts_as_present() {
+        let fake = Fake::new();
+        fake.insert(&path(), json!({ "name": NAME, "stateful": false }));
+        fake.insert(
+            "/1.0/operations?project=default&recursion=1",
+            json!({"running": [
+                {"id": "op9", "description": "Snapshotting instance", "resources": {"instances_snapshots": ["/1.0/instances/app/snapshots/keep"]}},
+                {"id": "op1", "description": "Snapshotting instance", "resources": {"instances_snapshots": [format!("/1.0/instances/app/snapshots/{NAME}")]}}
+            ]}),
+        );
+        fake.insert(
+            "/1.0/operations/op1/wait",
+            json!({"status_code": 200, "status": "Success", "err": ""}),
+        );
+        assert_eq!(
+            snapshot_ensure(&order(&fake.socket(), "present", Some(false))).expect("settled"),
+            0
+        );
+        let targets: Vec<_> = fake
+            .calls()
+            .iter()
+            .map(|call| call.target.clone())
+            .collect();
+        let wait_at = targets
+            .iter()
+            .position(|target| target.contains("/wait"))
+            .expect("a wait");
+        let last_snap = targets
+            .iter()
+            .rposition(|target| target.contains("/snapshots/"))
+            .expect("a read-back");
+        assert!(wait_at < last_snap, "{targets:?}");
+        assert!(
+            targets[wait_at].starts_with("/1.0/operations/op1/wait"),
+            "{}",
+            targets[wait_at]
+        );
+        assert!(fake.calls().iter().all(|call| call.method != "POST"));
+    }
+
+    #[test]
+    fn a_running_create_that_fails_is_not_converged() {
+        let fake = Fake::new();
+        fake.insert(&path(), json!({ "name": NAME, "stateful": false }));
+        fake.insert(
+            "/1.0/operations?project=default&recursion=1",
+            json!({"running": [
+                {"id": "op9", "description": "Snapshotting instance", "resources": {"instances_snapshots": ["/1.0/instances/app/snapshots/keep"]}},
+                {"id": "op8", "description": "Deleting snapshot", "resources": {"instances_snapshots": [format!("/1.0/instances/app/snapshots/{NAME}")]}},
+                {"id": "op1", "description": "Snapshotting instance", "resources": {"instances_snapshots": [format!("/1.0/instances/app/snapshots/{NAME}")]}}
+            ]}),
+        );
+        fake.insert(
+            "/1.0/operations/op1/wait",
+            json!({"status_code": 400, "status": "Failure", "err": "snapshot failed"}),
+        );
+        let error =
+            snapshot_ensure(&order(&fake.socket(), "present", Some(false))).expect_err("failed");
+        assert_eq!(error.code, "incus.api_failed");
+        let waits: Vec<_> = fake
+            .calls()
+            .iter()
+            .filter(|call| call.target.contains("/wait"))
+            .map(|call| call.target.clone())
+            .collect();
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert!(
+            waits[0].starts_with("/1.0/operations/op1/wait"),
+            "{}",
+            waits[0]
+        );
+        assert!(fake.calls().iter().all(|call| call.method != "POST"));
+    }
+
+    #[test]
+    fn a_percent_in_the_name_is_addressed_twice_and_stored_decoded() {
+        let fake = Fake::new();
+        parent(&fake, &root_disk());
+        quiet(&fake);
+        let name = "release%candidate1";
+        let mut body = order(&fake.socket(), "present", Some(false));
+        body["name"] = json!(name);
+        assert_eq!(snapshot_ensure(&body).expect("create"), 1);
+        let wire = format!(
+            "/1.0/instances/app/snapshots/{}?project=default",
+            encode(&encode(name))
+        );
+        let once = format!(
+            "/1.0/instances/app/snapshots/{}?project=default",
+            encode(name)
+        );
+        assert_eq!(fake.doc(&wire).expect("stored")["name"], name);
+        assert!(
+            fake.doc(&once).is_none(),
+            "a single encoding is a different name"
+        );
+        let calls = fake.calls();
+        let post = calls
+            .iter()
+            .find(|call| call.method == "POST")
+            .expect("create");
+        assert_eq!(post.body["name"], name);
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.method == "GET" && call.target == wire),
+            "{calls:?}"
+        );
+        assert_eq!(snapshot_ensure(&body).expect("again"), 0);
     }
 }
