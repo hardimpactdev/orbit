@@ -143,6 +143,56 @@ Deno.test("routine returns the captured Project's weekly backlog request", async
     assertEquals(result.requests[0].input.status, "backlog");
 });
 
+Deno.test("routine skips emitting a second request when this week's pre-upgrade routine task already completed", async () => {
+    const { context, getWrittenResources } = createModelTestContext();
+    const legacyBrief =
+        "Update dependencies within current constraints. Use this project's private Swamp extension configuration and shared maintenance extensions. Preserve version constraints and release-age policy.\n\nSwamp schedule: 32-routine-2026-10-26";
+    await behavior.methods.routine.execute({
+        ...intent(),
+        groups: [{
+            id: 41,
+            project_id: 32,
+            status: "completed",
+            orchestration: "external",
+            brief: legacyBrief,
+            taskable_id: null,
+        }],
+    }, { ...context, queryData: () => Promise.resolve([]) });
+    const result = getWrittenResources()[0].data.result as {
+        project_id: number;
+        key: string;
+        requests: unknown[];
+        blocked: string[];
+    };
+    assertEquals(result.key, "32-routine-2026-10-26");
+    assertEquals(result.requests, []);
+    assertEquals(result.blocked, []);
+});
+
+Deno.test("routine still recognizes an in-progress pre-upgrade group for the same week by schedule key", async () => {
+    const { context, getWrittenResources } = createModelTestContext();
+    const legacyBrief =
+        "Update dependencies within current constraints. Use this project's private Swamp extension configuration and shared maintenance extensions. Preserve version constraints and release-age policy.\n\nSwamp schedule: 32-routine-2026-10-26";
+    await behavior.methods.routine.execute({
+        ...intent(),
+        groups: [{
+            id: 42,
+            project_id: 32,
+            status: "running",
+            orchestration: "external",
+            brief: legacyBrief,
+            taskable_id: 745,
+        }],
+    }, { ...context, queryData: () => Promise.resolve([]) });
+    const result = getWrittenResources()[0].data.result as {
+        requests: { action: string; key: string }[];
+        blocked: string[];
+    };
+    assertEquals(result.blocked, []);
+    assertEquals(result.requests.length, 1);
+    assertEquals(result.requests[0].key, "32-routine-2026-10-26");
+});
+
 Deno.test("observe maps a bounded PR reading to its captured group", async () => {
     const { context, getWrittenResources } = createModelTestContext();
     const url = "https://github.com/nckrtl/launch/pull/17";

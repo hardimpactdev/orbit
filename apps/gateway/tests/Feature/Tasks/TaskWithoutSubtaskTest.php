@@ -488,3 +488,32 @@ it('refreshes a maintenance refusal with the current error on each run, and keep
     expect($group->refresh()->assistance_reason)->toBe('Another failure.')
         ->and($group->status->value)->toBe('backlog');
 });
+
+// A completed pre-upgrade weekly routine task carries the same Swamp schedule key under the legacy brief format; admission
+// matches it by schedule key so weekly maintenance does not create or start a second task for the same week.
+it('reuses a completed pre-upgrade weekly routine task by schedule key instead of running twice', function (): void {
+    $project = maintenanceSolo();
+    $key = $project->id.'-routine-2026-11-16';
+    $legacyBrief = "Update dependencies within current constraints. Use this project's private Swamp extension configuration and shared maintenance extensions. Preserve version constraints and release-age policy.\n\nSwamp schedule: {$key}";
+    $completed = Task::topLevel()->create([
+        'project_id' => $project->id,
+        'title' => 'Update dependencies within current constraints',
+        'brief' => $legacyBrief,
+        'status' => 'completed',
+        'orchestration' => 'external',
+        'implementer_model' => 'claude-opus-5-5',
+        'reviewer_model' => 'claude-opus-5-5',
+    ]);
+    $creates = Operation::query()->where('kind', 'instance.create')->count();
+
+    maintenanceRoutine($project, [
+        'brief' => "**Problem:**\n- Project dependencies need routine updates within their declared constraints.\n\n**Expected outcome:**\n- Apply eligible within-constraint updates, passing the project check.\n\n**Guardrails:**\n- Preserve version constraints and release-age policy.\n\nSwamp schedule: {$key}",
+        'deliverables' => maintenanceDeliverables(),
+    ]);
+
+    expect(Task::topLevel()->where('project_id', $project->id)->count())->toBe(1)
+        ->and(Task::topLevel()->where('project_id', $project->id)->sole()->id)->toBe($completed->id)
+        ->and($completed->refresh()->status->value)->toBe('completed')
+        ->and(Operation::query()->where('kind', 'instance.create')->count())->toBe($creates)
+        ->and(Operation::query()->where('kind', 'project.routine')->sole()->result['admitted_group_ids'])->toBe([$completed->id]);
+});

@@ -21,6 +21,23 @@ export const ScheduleReceiptSchema = z.object({
     supersededBy: z.string().optional(),
 }).strict();
 export type ScheduleReceipt = z.infer<typeof ScheduleReceiptSchema>;
+/** Standalone schedule marker line written into every maintenance task brief. */
+export function scheduleMarker(key: string): string {
+    return `Swamp schedule: ${key}`;
+}
+
+/** Matches a maintenance group brief by exact text or its stable Swamp schedule line across brief upgrades. */
+export function matchesScheduleBrief(
+    brief: unknown,
+    key: string,
+    expectedBrief?: string,
+): boolean {
+    if (typeof brief !== "string") return false;
+    if (expectedBrief !== undefined && brief === expectedBrief) return true;
+    const marker = scheduleMarker(key);
+    return brief.split(/\r?\n/).includes(marker);
+}
+
 /** Weekly slots use Monday UTC; scheduled and manual invocation share a receipt. */
 export function scheduleKey(
     project: number,
@@ -115,7 +132,7 @@ export function scheduleReceipt(
             ]
             : []),
         "",
-        `Swamp schedule: ${key}`,
+        scheduleMarker(key),
     ].join("\n");
     return {
         key,
@@ -211,7 +228,7 @@ export async function batchReceipt(
         `Targets: ${findings.targets.length}`,
         `Blocked findings retained: ${findings.blocked.length}`,
         `Check: ${project.check}`,
-        `Swamp schedule: ${key}`,
+        scheduleMarker(key),
     ].join("\n");
     return {
         key,
