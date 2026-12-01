@@ -101,7 +101,7 @@ as the spike's proof. That reference is now stale, and changing it needs a chart
 | `firewall:allow`: `POST /api/v1/nodes/{node}/firewall-rules/allow`, MCP `firewall-allow`, CLI `orbit firewall:allow` | yes | HTTP and MCP, 21 native cases. The CLI is not exercised: it calls the API, and in production that is PHP |
 | `firewall:deny`: `POST …/firewall-rules/deny`, MCP `firewall-deny`, CLI | yes | not built. Chart proposed, draft (`8c9aeda534`) |
 | `firewall:remove`: `POST …/firewall-rules/remove`, MCP `firewall-remove`, CLI | yes | not built. Chart proposed, draft (`9d7f79b3f7`) |
-| `firewall:list`: `GET /api/v1/firewall-rules` with `--node`, `--managed` and `--live` (the last ufw observation); grant-scoped to the caller's Nodes, ordered, with drift; MCP `firewall-list`, CLI | yes, chart `list.mmd` reviewed | not built. The proofs read `firewall_rules` in SQLite |
+| `firewall:list`: `GET /api/v1/firewall-rules` with `node`, `managed` and `live` (the last ufw report and the agent's state), grant-scoped, ordered as UFW checks the rules, with drift; MCP `firewall-list`, CLI | yes. Reviewed chart blob `f6abb00e…` | not built. Draft chart and 23 planned cases (`scenarios-list.yaml`, 0/23) await Nick's review. The proofs so far read `firewall_rules` in SQLite |
 | `operation:show` | yes | yes (earlier slice), with parity probes |
 
 The native workflows call only `fixture/fx` and the Rust Gateway inside the fixture. The production Swamp workflow
@@ -111,7 +111,7 @@ Read and list needs across the family:
 - one recorded-rule reader per Node (port, source, protocol, action, status, label), grant-scoped and ordered, which
   serves list, remove's match and deny's checks;
 - the Node's desired managed rules, for `--managed`, remove's `retain` and the protected-port guard;
-- the last ufw observation and drift, for `--live`;
+- the last ufw observation and drift, for `--live`, and the agent's state from the Gateway's AgentStateView cache;
 - the role port catalog, the `vpn.port` setting and `public_ssh_port`;
 - `operation:show`, which exists.
 

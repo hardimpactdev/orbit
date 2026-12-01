@@ -1,6 +1,7 @@
 sequenceDiagram
-  %% Target design: Nick 2026-11-05. firewall:list is the one read of firewall rules; it absorbs the three API reads that only the web app and MCP used (fleet list, managed list, live list) as flags. It reads Gateway state only: no Swamp run, no SSH (R1).
-  %% status: reviewed
+  %% Target design: Nick 2026-11-05 (reviewed revision, blob f6abb00e09effe92314ebc088b567eb9a5e4cf3d at d6351f88a2); this draft tightens it for the Rust spike. firewall:list is the one read of firewall rules: Gateway state only, the agents' last UFW reports included. No Operation, no bus call, no queue, no Swamp run, no request to an agent or Node (R1).
+  %% Rust spike: spikes/laravel-rust-queue serves no firewall:list yet; everything for the spike here is proposed, and its native Swamp proof cases are planned in spikes/laravel-rust-queue/swamp/scenarios-list.yaml. PHP (apps/gateway) serves this read today.
+  %% status: draft
   %% command: firewall:list
   %% kind: firewall.list
   autonumber
@@ -13,61 +14,61 @@ sequenceDiagram
   loop every 60 s, sent on change
     A->>GW: Report ufw<br/>with observed_at
     %%> What it does:
-    %%> - the agent reads the UFW rules files on its 60 s host tick and sends them only when they changed, plus a full resend every 10 minutes; it does not listen for file changes
+    %%> - the agent reads its UFW rules files on its 60 s host tick and sends them only when they changed, plus a full resend every 10 minutes (`POST /api/v1/agent/facts`, fact kind `ufw`)
     %%> - so a new rule can take up to 60 s to show in `--live`
     %%> Result:
-    %%> - the Gateway stores the latest `ufw` fact per Node; the agent heartbeat says whether the fact is current
+    %%> - the Gateway keeps the latest `ufw` fact per Node; the agent's state (online, offline since, not seen, unknown) says whether it is current
+    %%> Why it is here:
+    %%> - it is not part of the read: the read uses whatever the agent last sent and never asks it again
   end
   CLI->>GW: List the rules<br/>firewall:list
   %%> Command:
   %%> - `orbit firewall:list [--node=ID] [--managed] [--live] [--json]`
+  %%> - API `GET /api/v1/firewall-rules?node=&managed=&live=`; MCP tool `firewall-list` with the same three inputs
   %%> Input:
-  %%> - without flags: the operator rules of every Node the caller may address, in one response (replaces the fleet list `GET /firewall-rules`)
+  %%> - without `--node`: every Node the caller may address, in one response
   %%> Refuses:
-  %%> - `firewall.node_id_invalid`: a `--node` that is not a positive integer
-  %%> - `node_access.required`: a Node the calling Node has no access grant to
-  Note over GW: Read the recorded rules<br/>per Node, in UFW order
+  %%> - `peer.identity_unknown` (403): the caller is not an active Node
+  %%> - `node_access.required` (403): the caller has no access grant at all, or none to the Node in `--node`
+  %%> - `firewall.node_id_invalid` (422): `--node` is not a positive integer
+  %%> - `http.404`: no Node has that ID
+  %%> - `validation.failed` (422): `managed` or `live` is not a boolean
+  Note over GW: Scope Nodes, read rules<br/>grants · UFW order
   %%> What it does:
-  %%> - reads the operator rules Orbit recorded: port, protocol, source, action, label, status
-  %%> - in the order UFW checks them, so the first matching row wins
+  %%> - scopes the read: the one Node in `--node`, or every Node the caller may address (all Nodes for the Gateway's own Node), ordered by Node ID
+  %%> - reads each Node's recorded operator rules: port, protocol, source, action, label, status, and a failed rule's `failed_step` and `error_code`
+  %%> - orders them as UFW checks them: a narrower overlapping rule above a broader one, otherwise in creation order
   %%> - never reads the Node; works while the Node is unreachable
-  opt --node=ID
-    %% path: node
-    Note over GW: One Node only<br/>the per-Node list
-    %%> What it does:
-    %%> - the rules of that one Node, as `firewall:list --node=ID` today
-  end
+  %%> Read boundary:
+  %%> - changes no rule, Operation or fact; a failed read, or the sampled successful one, leaves its own activity row
   opt --managed
     %% path: managed
     Note over GW: Add Orbit's own rules<br/>orbit: · locked rows
     %%> What it does:
-    %%> - adds the `orbit:` rules Orbit intends on each Node: WireGuard member trust, public SSH recovery while no active role closed it, each active role's rules, the Metrics rules; each names its role
-    %%> - shown as locked rows; no command changes them (replaces `GET /nodes/{node}/managed-firewall-rules`)
+    %%> - adds the `orbit:` rules Orbit intends on each Node, from the catalog its converge applies: the Instance bridge, WireGuard member trust, public SSH recovery while no active role closed it, each active role, the task VM image peers on a task VM host, and Metrics; each names its role
+    %%> - shown as locked rows; no command changes them
   end
   opt --live
     %% path: live
-    Note over GW: Compare with the agent<br/>exact · drift · missing
+    Note over GW: Compare with last report<br/>exact · drift · missing
     %%> What it does:
-    %%> - matches the agent's last `ufw` fact against the intended rules: each live rule is `exact`, `drift` or `unmanaged`, and an intended rule the Node lacks is `missing` (replaces `GET /nodes/{node}/live-firewall-rules`)
+    %%> - matches each Node's last `ufw` fact against the intended rules: each rule is `exact`, `drift`, `missing` or `unverifiable`; a live line nothing explains is `unmanaged`
     %%> - exact tuples win before label-based drift; a label reused on another live line cannot make an exact operator rule drift
-    %%> - shows the backend status (`active`, `inactive`, `absent`) and the fact's `observed_at`
-    %%> - `unverifiable` until the agent reports UFW, or for a rule Orbit cannot compare
-    %%> - with `--managed`, the managed rules are matched too
+    %%> - shows the backend status (`active`, `inactive`, `absent`, or `unverifiable` without a usable report or on a non-Linux Node) and the fact's `observed_at`
+    %%> - an inactive or absent UFW counts every rule as `missing`
+    %%> - with `--managed`, the managed rules are matched too, and `orbit:` lines nothing explains are listed
     %%> - exit 0 even with drift: this is a list; Doctor is the check that fails on drift
   end
   alt agents online, or no --live
     %% path: agents-online
     GW-->>CLI: Rules<br/>table or JSON
     %%> Result:
-    %%> - columns PORT, PROTOCOL, SOURCE, ACTION, LABEL, STATUS; with `--live` also MATCH; with several Nodes also NODE
-    %%> - a failed rule has the failed Operation's `failed_step` and `error_code` in JSON, including a native change that fails before verification; a retry clears both fields while provisioning
+    %%> - JSON: per Node `node_id`, `node`, `rules`; `managed` with `--managed`; `agent` and `live` (`backend_status`, `observed_at`, `possibly_outdated`, `unmatched`) with `--live`
+    %%> - table columns PORT, PROTOCOL, SOURCE, ACTION, LABEL, STATUS; with `--live` also MATCH; with several Nodes also NODE; `No firewall rules.` when empty
   else --live and an agent offline
     %% path: agent-offline
     GW-->>CLI: Rules<br/>some possibly outdated
     %%> Result:
-    %%> - per Node: a Node whose agent is silent gets the line "agent offline since <time>", and its live matches are marked "possibly outdated", as Doctor does; the other Nodes show as normal
+    %%> - per Node: a Node whose agent is silent gets the line "agent offline since <time>", and `live.possibly_outdated` is true for it; the other Nodes show as normal
     %%> - exit 0
   end
-  %%> Not built:
-  %%> - the flags and the Node-less default; today the CLI has only `--node`, and the three other reads exist only as API endpoints
-  %%> - one API read with the same options; the web app moves to it, and the three endpoints go
