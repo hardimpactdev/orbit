@@ -30,7 +30,7 @@ use orbit_executor_core::ufw::RuleInput;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::route_engine::{self, Outputs, Step, StepOutput};
+use crate::{process_control, route_engine::{self, Outputs, Step, StepOutput}};
 
 use crate::activity_http::gateway_db;
 
@@ -56,7 +56,7 @@ pub fn now_ms() -> i64 {
     laravel::time::Timestamp::now().as_millisecond()
 }
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     laravel::time::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S").to_string()
 }
 
@@ -208,6 +208,7 @@ struct StepRow {
     budget_ms: i64,
     resend_ms: i64,
     first_sent_ms: Option<i64>,
+    first_order_expires_ms: Option<i64>,
     resend_at_ms: Option<i64>,
     done_ms: Option<i64>,
     output: Option<String>,
@@ -221,7 +222,7 @@ async fn operation(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel
 }
 
 async fn steps(tx: &mut laravel::db::AnyTransaction<'_>, id: i64) -> laravel::Result<Vec<StepRow>> {
-    tx.query("select id, name, node_id, action, target, after, status, sends, budget_ms, resend_ms, first_sent_ms, resend_at_ms, done_ms, output,
+    tx.query("select id, name, node_id, action, target, after, status, sends, budget_ms, resend_ms, first_sent_ms, first_order_expires_ms, resend_at_ms, done_ms, output,
               error_code from operation_engine_steps where operation_id = ? order by id")
         .bind(id)
         .select_as::<StepRow>()
@@ -235,7 +236,7 @@ fn state_of(row: &OpRow) -> Value {
 /// Engine::owns: the run this engine bound.
 fn owns(row: &OpRow) -> bool {
     let state = state_of(row);
-    (matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove") || route_engine::for_kind(&row.kind))
+    (matches!(row.kind.as_str(), "firewall.allow" | "firewall.deny" | "firewall.remove") || route_engine::for_kind(&row.kind) || process_control::for_kind(&row.kind))
         && state["engine"]["owner"] == "rust"
         && state["swamp_run_id"] == format!("engine-{}", row.id)
 }
@@ -383,6 +384,15 @@ async fn reserve_ready_steps(tx: &mut laravel::db::AnyTransaction<'_>, row: &OpR
         if !ready && !overdue {
             continue;
         }
+        if process_control::for_kind(&row.kind) {
+            if row.cancel_requested_at.is_some() && step.first_order_expires_ms.is_none() {
+                continue;
+            }
+            if !process_control::within_replay_window(step.first_order_expires_ms, now + EXPIRES_AFTER_MS as i64) {
+                step_update(tx, step.id, "resend_at_ms = null", vec![]).await?;
+                continue;
+            }
+        }
         let route_input = if let Some(plan) = plan.filter(|_| step.node_id > 0) {
             match route_engine::host_input(&row.kind, plan, &spec, &outputs) {
                 Ok(None) => {
@@ -440,6 +450,7 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             return finish(id).await;
         }
         let now = now_ms();
+        let process = process_control::for_kind(&row.kind);
         if row.status == "queued" {
             // The durable plan and run ID already exist. Record when the worker actually begins,
             // takes responsibility for dispatch, and starts the bound engine plan, as PHP does.
@@ -449,12 +460,12 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             change(&mut tx, id, false, "state = ?", vec![state.clone()]).await?;
         }
         for step in steps(&mut tx, id).await? {
-            if step.status == "sent" && step.first_sent_ms.is_some_and(|first| now - first > step.budget_ms) {
+            if !process && step.status == "sent" && step.first_sent_ms.is_some_and(|first| now - first > step.budget_ms) {
                 step_update(&mut tx, step.id, "status = 'failed', done_ms = ?, error_code = 'engine.step_budget_exceeded'", vec![json!(now)]).await?;
             }
         }
         let failed = steps(&mut tx, id).await?.iter().any(|s| s.status == "failed");
-        if !failed && row.cancel_requested_at.is_none() {
+        if !failed && (row.cancel_requested_at.is_none() || process) {
             sends = reserve_ready_steps(&mut tx, &row, deadline, now).await?;
         }
         let all = steps(&mut tx, id).await?;
@@ -462,7 +473,7 @@ pub async fn advance(id: i64, deadline: bool) -> laravel::Result<()> {
             Some("failed")
         } else if all.iter().all(|s| s.status == "done") {
             Some("succeeded")
-        } else if row.cancel_requested_at.is_some() {
+        } else if row.cancel_requested_at.is_some() && !(process && all.iter().any(|s| s.status == "sent" && s.first_order_expires_ms.is_some())) {
             Some("cancelled")
         } else {
             None
@@ -505,6 +516,10 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
     let mut invalid = false;
     for Dispatch { step, route_input } in sends {
         let step = &step;
+        if process_control::for_kind(&kind) {
+            invalid |= send_process(id, step, &kind, &input).await?;
+            continue;
+        }
         if let Some(plan) = route_engine::plan(&kind, &input).filter(|_| step.node_id == 0) {
             let spec = step.spec()?;
             if kind == "route.update" && step.action == "route.cutover" {
@@ -565,6 +580,47 @@ async fn send(id: i64, sends: Vec<Dispatch>) -> laravel::Result<bool> {
         }
     }
     Ok(invalid)
+}
+
+/// Keep the fence on an uncertain publish. The scheduled deadline can reissue the same step
+/// with a fresh nonce and the executor can replay the committed outcome from its journal.
+async fn send_process(id: i64, step: &StepRow, kind: &str, intent: &Value) -> laravel::Result<bool> {
+    let input = match process_control::order_input(kind, intent) {
+        Ok(input) => input,
+        Err(_) => {
+            let _writer = WRITER.lock().await;
+            let updated = gateway_db()?.query("update operation_engine_steps set status='failed', done_ms=?, error_code='engine.order_invalid'
+                where id=? and status='sent' and sends=? and first_order_expires_ms is null")
+                .bind(now_ms()).bind(step.id).bind(step.sends).statement().await?;
+            return Ok(updated.rows_affected() != 0);
+        }
+    };
+    schedule_deadline(id, &step.name, step.sends, step.resend_at_ms.unwrap_or_default()).await?;
+    let (wire, nonce, expires) = sign(id, step, input)?;
+    ensure_node(step.node_id).await?;
+    {
+        let _writer = WRITER.lock().await;
+        let mut tx = gateway_db()?.begin().await?;
+        claim(&mut tx, id).await?;
+        let expires = expires as i64;
+        let lock = format!("process:{}", step.target.split_once(":process-").map_or("", |(_, process)| process));
+        if now_ms() >= expires || !process_control::within_replay_window(step.first_order_expires_ms, expires) {
+            return Ok(false);
+        }
+        let claimed = tx.query("update operation_engine_steps set first_order_expires_ms=coalesce(first_order_expires_ms,?), updated_at=?
+            where id=? and status='sent' and sends=? and resend_at_ms is not null
+            and exists (select 1 from operations where id=? and lock_key=? and status='running'
+                and json_extract(state,'$.engine.finished_ms') is null
+                and (cancel_requested_at is null or operation_engine_steps.first_order_expires_ms is not null))")
+            .bind(expires).bind(now()).bind(step.id).bind(step.sends).bind(id).bind(lock).statement().await?;
+        if claimed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        tx.commit().await?;
+    }
+    publish(format!("orbit.node.{}.orders", step.node_id), headers(&[("Nats-Msg-Id", nonce.clone())]), wire.into_bytes()).await?;
+    tracing::info!(operation = id, step = %step.name, nonce, expires_ms = expires, sends = step.sends, "order published");
+    Ok(false)
 }
 
 async fn route_cutover(id: i64, step: &StepRow, intent: &Value) -> laravel::Result<()> {
@@ -661,6 +717,7 @@ fn sign(id: i64, step: &StepRow, input: impl serde::Serialize) -> laravel::Resul
 /// Signed point read on the Node's authenticated core NATS read subject, separate from ORDERS.
 pub(crate) async fn request_file(operation: i64, node: i64, input: Value) -> laravel::Result<Option<Value>> {
     let step = StepRow {
+        first_order_expires_ms: None,
         id: 0, name: "guard-read".into(), node_id: node, action: "file.read".into(), target: node.to_string(),
         after: "[]".into(), status: "sent".into(), sends: 1, budget_ms: 4_000, resend_ms: 4_000,
         first_sent_ms: None, resend_at_ms: None, done_ms: None, output: None, error_code: None,
@@ -714,7 +771,27 @@ pub async fn on_receipt(node: i64, line: Line) -> laravel::Result<()> {
                 return Ok(());
             }
         }
-        record(&mut tx, &step, &line).await?;
+        if process_control::for_kind(&row.kind) {
+            if step.first_order_expires_ms.is_none() {
+                return Ok(());
+            }
+            if matches!(step.status.as_str(), "done" | "failed") {
+                step_update(&mut tx, step.id, "late = late + 1", vec![]).await?;
+            } else {
+                match process_control::fenced_receipt(&line, &operation_step, &step.action, &step.target) {
+                    process_control::Receipt::Applied(changes) => {
+                        step_update(&mut tx, step.id, "status='done', done_ms=?, output=?", vec![json!(now_ms()), json!(changes.to_string())]).await?;
+                    }
+                    process_control::Receipt::Failed(code) => {
+                        let code = bounded_receipt_code(code);
+                        step_update(&mut tx, step.id, "status='failed', done_ms=?, error_code=?", vec![json!(now_ms()), json!(code)]).await?;
+                    }
+                    process_control::Receipt::Ignore => return Ok(()),
+                }
+            }
+        } else {
+            record(&mut tx, &step, &line).await?;
+        }
         tx.commit().await?;
     }
     crash("crash-after-receipt-commit");
@@ -729,10 +806,7 @@ async fn record(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, line: 
     let now = json!(now_ms());
     let expired = orbit_executor_core::executor::ORDER_EXPIRED;
     let failed = |code: &str| {
-        let code = if code.is_empty() { "executor.failed" } else { code };
-        // mb_strcut($code, 0, 128)
-        let code: String = code.chars().scan(0, |bytes, c| { *bytes += c.len_utf8(); (*bytes <= 128).then_some(c) }).collect();
-        ("status = 'failed', done_ms = ?, error_code = ?", vec![now.clone(), json!(code)])
+        ("status = 'failed', done_ms = ?, error_code = ?", vec![now.clone(), json!(bounded_receipt_code(code))])
     };
     let (sets, binds) = match line {
         // A redelivered order's replay carries the first order's result once it exists: that result is the step's.
@@ -759,6 +833,12 @@ async fn record(tx: &mut laravel::db::AnyTransaction<'_>, step: &StepRow, line: 
     step_update(tx, step.id, sets, binds).await
 }
 
+fn bounded_receipt_code(code: &str) -> String {
+    let code = if code.is_empty() { "executor.failed" } else { code };
+    // mb_strcut($code, 0, 128)
+    code.chars().scan(0, |bytes, c| { *bytes += c.len_utf8(); (*bytes <= 128).then_some(c) }).collect()
+}
+
 /// FirewallEngineFlow::finish, then FirewallIntentProjection::apply: the terminal Operation and its rule, once.
 async fn finish(id: i64) -> laravel::Result<()> {
     let _writer = WRITER.lock().await;
@@ -769,7 +849,8 @@ async fn finish(id: i64) -> laravel::Result<()> {
     if !owns(&row) {
         return Err(fail("engine.owner_mismatch"));
     }
-    if TERMINAL.contains(&row.status.as_str()) {
+    if TERMINAL.contains(&row.status.as_str()) || process_control::for_kind(&row.kind) {
+        // The PHP subscriber applies the existing Process projection to the outcome committed above.
         return Ok(());
     }
     let all = steps(&mut tx, id).await?;
@@ -1117,7 +1198,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_a_marked_firewall_operation_bound_to_its_own_run_can_advance() {
+    fn only_a_marked_operation_bound_to_its_own_run_can_advance() {
         let mut row = OpRow { id: 8, kind: "firewall.allow".into(), input: "{}".into(), state: None,
             status: "running".into(), current_step: None, cancel_requested_at: None };
         assert!(!owns(&row));
@@ -1126,11 +1207,11 @@ mod tests {
         row.state = Some(json!({"swamp_run_id":"engine-18","engine":{"owner":"rust"}}).to_string());
         assert!(!owns(&row), "another run");
         row.state = Some(json!({"swamp_run_id":"engine-8","engine":{"owner":"rust"}}).to_string());
-        for kind in ["firewall.allow", "firewall.deny", "firewall.remove"] {
+        for kind in ["firewall.allow", "firewall.deny", "firewall.remove", "process.start", "process.stop"] {
             row.kind = kind.into();
             assert!(owns(&row));
         }
-        row.kind = "process.start".into();
+        row.kind = "process.restart".into();
         assert!(!owns(&row), "unported kind");
     }
 
@@ -1141,7 +1222,7 @@ mod tests {
             let db = DatabaseManager::new(&Database::default(), ".")
                 .connect(ConnectionConfig::new("sqlite::memory:"))?;
             let mut tx = db.begin().await?;
-            tx.query("create table operation_engine_steps (id integer primary key, operation_id integer,
+            tx.query("create table operation_engine_steps (id integer primary key, operation_id integer, first_order_expires_ms integer,
                 name text, node_id integer, action text, target text, after text, status text, sends integer,
                 budget_ms integer, resend_ms integer, first_sent_ms integer, resend_at_ms integer,
                 done_ms integer, output text, error_code text, updated_at text)").statement().await?;

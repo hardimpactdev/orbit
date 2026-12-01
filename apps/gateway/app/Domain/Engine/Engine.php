@@ -89,6 +89,8 @@ final readonly class Engine
         $operation = $event['operation'] ?? null;
         if (is_int($operation) && $operation > 0) {
             if ($this->rustWorker->deliverIfOwned($operation, 'event', ['subject' => $subject, 'operation' => $operation])) {
+                $this->projectRustProcess($operation);
+
                 return;
             }
             $this->advance($operation, $subject === 'orbit.engine.deadline');
@@ -109,6 +111,8 @@ final readonly class Engine
         }
         $operationId = (int) $match[1];
         if ($this->rustWorker->deliverIfOwned($operationId, 'receipt', ['node' => $node, 'line' => $line])) {
+            $this->projectRustProcess($operationId);
+
             return;
         }
         $repeat = null;
@@ -137,6 +141,21 @@ final readonly class Engine
             }
         }
         $this->advance($operationId);
+    }
+
+    /**
+     * The selected worker settles the graph and records when it ended. Apply the shared Process
+     * projection before acknowledging the delivery, including the runtime status and broadcasts.
+     */
+    private function projectRustProcess(int $operationId): void
+    {
+        $operation = Operation::query()->whereKey($operationId)->whereIn('kind', ['process.start', 'process.stop'])->first();
+        if ($operation === null || $operation->status->terminal() || ! self::owns($operation) || ! RustEngineWorker::owns($operation)
+            || ($operation->state['engine']['finished_ms'] ?? null) === null) {
+            return;
+        }
+
+        $this->finish($operation, $this->kinds->definition($operation->kind));
     }
 
     /**
