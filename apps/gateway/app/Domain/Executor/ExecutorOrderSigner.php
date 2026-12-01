@@ -71,6 +71,7 @@ final readonly class ExecutorOrderSigner
         'posix.acl.ensure',
         'proof.noop',
         'sleep',
+        'systemd.manager.ensure',
         'systemd.unit.ensure',
         'systemd.unit.read',
         'systemd.unit.restart',

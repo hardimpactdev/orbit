@@ -289,6 +289,8 @@ actions! {
     ProofNoop = "proof.noop", Proof, Node;
     /// Hibernate the entire Instance container.
     Sleep = "sleep", Power, Instance;
+    /// Converge the systemd manager so it has loaded its unit files (ADR 0271 N3). Its target is the Node.
+    SystemdManagerEnsure = "systemd.manager.ensure", Host, Node, fenced;
     /// Converge one systemd unit to enabled or disabled, running or stopped (ADR 0271 N3). Its target is the Node.
     SystemdUnitEnsure = "systemd.unit.ensure", Host, Node, fenced;
     /// Read one systemd unit's load, active and boot state and its run's `InvocationID` (ADR 0271 N3). Read-only. Its target

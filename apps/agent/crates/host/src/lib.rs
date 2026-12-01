@@ -19,7 +19,9 @@
 //! - [`acl_ensure`] (`posix.acl.ensure`): one entry of the access or default list of one path, or of one folder tree.
 //! - [`trust_ensure`] (`ca.trust.ensure`): one certificate in the system trust store.
 //! - [`hostname_ensure`] (`hostname.ensure`): the host name of this machine, in the kernel and in `/etc/hostname`.
-//! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped.
+//! - [`manager_ensure`] (`systemd.manager.ensure`): the systemd manager has loaded its unit files.
+//! - [`unit_ensure`] (`systemd.unit.ensure`): one unit, enabled and running or stopped. `reset_failed` clears a failed unit
+//!   and does not start it. `try_restart` restarts one pinned run and leaves a stopped unit stopped.
 //! - [`unit_read`] (`systemd.unit.read`): the load, active and boot state of one unit and its run's `InvocationID`, read only,
 //!   on the Node or inside one running Incus instance on it.
 //! - [`unit_restart`] (`systemd.unit.restart`) and [`unit_signal`] (`systemd.unit.signal`): one run of one unit, restarted
@@ -111,7 +113,7 @@ pub use line::line_ensure;
 pub use probe::{body_output, probe, Probed, MAX_BODY as PROBE_MAX_BODY};
 pub use read::{file_read, Content, Read};
 pub use trust::trust_ensure;
-pub use unit::{unit_ensure, unit_ensure_answer, Ensured};
+pub use unit::{manager_ensure, unit_ensure, unit_ensure_answer, Ensured};
 pub use unit_once::{unit_restart, unit_signal};
 pub use unit_parity::{unit_read, Attempt};
 
@@ -653,6 +655,10 @@ pub fn features() -> &'static [(u8, &'static str, &'static [&'static str])] {
         // `systemd.unit.ensure` takes `at` with `strict`: the unit inside one running Incus instance, through `incus exec`, with
         // `daemon-reload` there when systemd reports `NeedDaemonReload=yes` for it.
         (5, "systemd.unit.ensure", &["systemd.unit.ensure_at"]),
+        // `systemd.unit.ensure` takes `reset_failed`: a failed unit is cleared and not started, including one systemd has not loaded.
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_reset_failed"]),
+        // `systemd.unit.ensure` takes `try_restart` and `from_invocation`: one pinned run is restarted, and a stopped unit stays stopped.
+        (5, "systemd.unit.ensure", &["systemd.unit.ensure_try_restart"]),
         // `file.read` takes `filesystem: true`: the type of the file system that holds the path (`fstatfs`), also inside one
         // running Incus instance under its init's root.
         (5, "file.read", &["file.read_filesystem"]),
