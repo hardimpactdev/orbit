@@ -88,8 +88,9 @@ impl Fake {
     /// holds the network. A body that already names one, such as `default` for a shared bridge, keeps it.
     pub(crate) fn insert(&self, target: &str, mut body: Value) {
         stamp_network_project(target, &mut body);
+        let target = canonical_target(target);
         self.state.lock().expect("state").docs.insert(
-            target.to_owned(),
+            target,
             Doc {
                 body,
                 version: 1,
@@ -101,10 +102,11 @@ impl Fake {
 
     /// Replaces the document and bumps its `ETag`, as a writer other than this order.
     pub(crate) fn revise(&self, target: &str, body: Value) {
+        let target = canonical_target(target);
         let mut state = self.state.lock().expect("state");
-        let version = state.docs.get(target).map_or(1, |doc| doc.version + 1);
+        let version = state.docs.get(&target).map_or(1, |doc| doc.version + 1);
         state.docs.insert(
-            target.to_owned(),
+            target,
             Doc {
                 body,
                 version,
@@ -120,23 +122,25 @@ impl Fake {
             .lock()
             .expect("state")
             .staged_read
-            .insert(target.to_owned(), body);
+            .insert(canonical_target(target), body);
     }
 
     /// The next `GET` of `target` answers no `ETag`.
     pub(crate) fn hide_etag(&self, target: &str) {
-        if let Some(doc) = self.state.lock().expect("state").docs.get_mut(target) {
+        let target = canonical_target(target);
+        if let Some(doc) = self.state.lock().expect("state").docs.get_mut(&target) {
             doc.etag = false;
         }
     }
 
     /// The document at `target`, after the primitive ran.
     pub(crate) fn doc(&self, target: &str) -> Option<Value> {
+        let target = canonical_target(target);
         self.state
             .lock()
             .expect("state")
             .docs
-            .get(target)
+            .get(&target)
             .map(|doc| doc.body.clone())
     }
 
@@ -219,7 +223,8 @@ fn answer(
 ) -> (u16, Value, Option<String>) {
     match method {
         "GET" => {
-            let Some(doc) = state.docs.get_mut(target) else {
+            let key = resolve_get_key(&state.docs, target);
+            let Some(doc) = state.docs.get_mut(&key) else {
                 return not_found();
             };
             let etag = doc.etag.then(|| tag(doc.version));
@@ -228,7 +233,7 @@ fn answer(
         }
         "DELETE" => state
             .docs
-            .remove(target)
+            .remove(&canonical_target(target))
             .map_or_else(not_found, |_| (200, Value::Null, None)),
         "POST" => create(state, target, body),
         "PUT" | "PATCH" => write(state, method, target, body, if_match),
@@ -248,7 +253,14 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
     } else {
         format!("?{raw_query}")
     };
-    let key = format!("{collection}/{}{query}", encode(name));
+    // An instance snapshot is stored under the JSON name. The path key is that name encoded twice:
+    // Incus unescapes the snapshot segment twice, and the encoded URL is not the snapshot's name.
+    let encoded = if instance_snapshot_collection(collection) {
+        encode(&encode(name))
+    } else {
+        encode(name)
+    };
+    let key = format!("{collection}/{encoded}{query}");
     if state.docs.contains_key(&key) {
         return (409, json!({"error": "already exists"}), None);
     }
@@ -292,7 +304,8 @@ fn write(
     body: &Value,
     if_match: Option<&str>,
 ) -> (u16, Value, Option<String>) {
-    let Some(doc) = state.docs.get(target) else {
+    let target = canonical_target(target);
+    let Some(doc) = state.docs.get(&target) else {
         return not_found();
     };
     if if_match != Some(tag(doc.version).as_str()) {
@@ -321,12 +334,12 @@ fn write(
         object.insert(key.clone(), value.clone());
     }
     // `networkPut` merges config the request omits, then stores the request's description, which is empty when omitted.
-    if method == "PATCH" && body.get("description").is_none() && network_document(target) {
+    if method == "PATCH" && body.get("description").is_none() && network_document(&target) {
         object.insert("description".to_owned(), json!(""));
     }
-    let next_get = state.staged_read.remove(target);
+    let next_get = state.staged_read.remove(&target);
     state.docs.insert(
-        target.to_owned(),
+        target,
         Doc {
             body: stored.clone(),
             version,
@@ -345,7 +358,9 @@ fn stamp_network_project(target: &str, body: &mut Value) {
     let Some(object) = body.as_object_mut() else {
         return;
     };
-    object.entry("project").or_insert_with(|| Value::String(project.to_owned()));
+    object
+        .entry("project")
+        .or_insert_with(|| Value::String(project.to_owned()));
 }
 
 /// The `project` query of one network document, when it names a project.
@@ -371,6 +386,99 @@ fn network_document(target: &str) -> bool {
 
 fn tag(version: u32) -> String {
     format!("\"t{version}\"")
+}
+
+/// The document key for `target`. An instance snapshot path is the name Incus keeps, encoded twice: the handler
+/// unescapes the segment twice, so a stored key is never the encoded URL treated as the name.
+fn canonical_target(target: &str) -> String {
+    let (path, query) = split_query(target);
+    let Some(segment) = snapshot_segment(path) else {
+        return target.to_owned();
+    };
+    let Some(name) = unescape_snapshot(segment) else {
+        return target.to_owned();
+    };
+    let mut key = path[..path.len() - segment.len()].to_owned();
+    key.push_str(&encode(&encode(&name)));
+    if let Some(query) = query {
+        key.push('?');
+        key.push_str(query);
+    }
+    key
+}
+
+/// A `GET` of an operation wait names the seconds left in the query. The operation itself is the path without it.
+fn resolve_get_key(docs: &BTreeMap<String, Doc>, target: &str) -> String {
+    let canonical = canonical_target(target);
+    if docs.contains_key(&canonical) {
+        return canonical;
+    }
+    let path = split_query(&canonical).0;
+    if path.starts_with("/1.0/operations/") && path.ends_with("/wait") && docs.contains_key(path) {
+        return path.to_owned();
+    }
+    canonical
+}
+
+fn split_query(target: &str) -> (&str, Option<&str>) {
+    target
+        .split_once('?')
+        .map_or((target, None), |(path, query)| (path, Some(query)))
+}
+
+/// `/1.0/instances/<instance>/snapshots/<segment>`, the segment of one snapshot and not the collection.
+fn snapshot_segment(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/1.0/instances/")?;
+    let (instance, after) = rest.split_once('/')?;
+    let segment = after.strip_prefix("snapshots/")?;
+    (!instance.is_empty()
+        && !instance.contains('/')
+        && !segment.is_empty()
+        && !segment.contains('/'))
+    .then_some(segment)
+}
+
+/// `/1.0/instances/<instance>/snapshots`, the collection a snapshot create posts to.
+fn instance_snapshot_collection(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/1.0/instances/") else {
+        return false;
+    };
+    let Some((instance, after)) = rest.split_once('/') else {
+        return false;
+    };
+    !instance.is_empty() && !instance.contains('/') && after == "snapshots"
+}
+
+/// Incus 7.0.2's snapshot handler: `PathUnescape`, then `QueryUnescape` (`+` becomes a space only on the second).
+fn unescape_snapshot(segment: &str) -> Option<String> {
+    let once = percent_decode(segment)?;
+    query_unescape(&once)
+}
+
+/// Percent-decodes one path segment, as `PathUnescape` does. A literal `+` stays.
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hex = bytes
+                .get(index + 1..index + 3)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))?;
+            let hex = std::str::from_utf8(hex).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// `QueryUnescape`: a literal `+` is a space, then the percent escapes are decoded.
+fn query_unescape(input: &str) -> Option<String> {
+    percent_decode(&input.replace('+', " "))
 }
 
 fn not_found() -> (u16, Value, Option<String>) {
