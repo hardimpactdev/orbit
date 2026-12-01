@@ -566,12 +566,18 @@ fn mysql_wildcard_matches(pattern: &str, schema: &str) -> bool {
     step(pattern.as_bytes(), schema.as_bytes())
 }
 
+#[derive(Clone, Copy)]
+enum GrantMatch {
+    Literal,
+    Wildcard,
+}
+
 /// Evaluates the privileges `role` holds on `database` from `mysql.db` rows in `state`.
 fn effective_mysql_privileges(
     state: &Value,
     role: &str,
     database: &str,
-    partial_revokes: bool,
+    matching: GrantMatch,
 ) -> Vec<String> {
     let mut granted = BTreeSet::new();
     let Some(entries) = state["mysql_grants"].as_object() else {
@@ -584,10 +590,9 @@ fn effective_mysql_privileges(
         if entry_role != role {
             continue;
         }
-        let matches = if partial_revokes {
-            pattern == database
-        } else {
-            mysql_wildcard_matches(pattern, database)
+        let matches = match matching {
+            GrantMatch::Literal => pattern == database,
+            GrantMatch::Wildcard => mysql_wildcard_matches(pattern, database),
         };
         if matches {
             if let Some(items) = value.as_array() {
@@ -627,11 +632,11 @@ fn mysql_escapes_grant_wildcards_for_underscore_database_and_leaves_neighbor_unt
 
     let state = world.state();
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app_db", false),
+        effective_mysql_privileges(&state, "app", "app_db", GrantMatch::Wildcard),
         vec!["INSERT", "SELECT"]
     );
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app1db", false),
+        effective_mysql_privileges(&state, "app", "app1db", GrantMatch::Wildcard),
         vec!["DELETE", "SELECT"]
     );
 
@@ -644,11 +649,11 @@ fn mysql_escapes_grant_wildcards_for_underscore_database_and_leaves_neighbor_unt
 
     let state = world.state();
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app_db", false),
+        effective_mysql_privileges(&state, "app", "app_db", GrantMatch::Wildcard),
         vec!["SELECT"]
     );
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app1db", false),
+        effective_mysql_privileges(&state, "app", "app1db", GrantMatch::Wildcard),
         vec!["DELETE", "SELECT"]
     );
 
@@ -661,9 +666,12 @@ fn mysql_escapes_grant_wildcards_for_underscore_database_and_leaves_neighbor_unt
     );
 
     let state = world.state();
-    assert!(effective_mysql_privileges(&state, "app", "app_db", false).is_empty());
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app1db", false),
+        effective_mysql_privileges(&state, "app", "app_db", GrantMatch::Wildcard),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app1db", GrantMatch::Wildcard),
         vec!["DELETE", "SELECT"]
     );
 
@@ -702,11 +710,11 @@ fn mysql_uses_literal_grant_target_when_partial_revokes_is_on() {
 
     let state = world.state();
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app_db", true),
+        effective_mysql_privileges(&state, "app", "app_db", GrantMatch::Literal),
         vec!["INSERT", "SELECT"]
     );
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app1db", true),
+        effective_mysql_privileges(&state, "app", "app1db", GrantMatch::Literal),
         vec!["DELETE", "SELECT"]
     );
 
@@ -719,9 +727,12 @@ fn mysql_uses_literal_grant_target_when_partial_revokes_is_on() {
     );
 
     let state = world.state();
-    assert!(effective_mysql_privileges(&state, "app", "app_db", true).is_empty());
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app1db", true),
+        effective_mysql_privileges(&state, "app", "app_db", GrantMatch::Literal),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app1db", GrantMatch::Literal),
         vec!["DELETE", "SELECT"]
     );
 
@@ -754,11 +765,11 @@ fn mysql_escapes_grant_wildcards_when_partial_revokes_variable_is_absent() {
 
     let state = world.state();
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app_db", false),
+        effective_mysql_privileges(&state, "app", "app_db", GrantMatch::Wildcard),
         vec!["SELECT"]
     );
     assert_eq!(
-        effective_mysql_privileges(&state, "app", "app1db", false),
+        effective_mysql_privileges(&state, "app", "app1db", GrantMatch::Wildcard),
         vec!["DELETE"]
     );
     let calls = world.calls();
