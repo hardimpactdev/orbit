@@ -1,4 +1,4 @@
-//! `incus.config.ensure`: set selected keys of one instance's configuration, and nothing else.
+//! `incus.config.ensure`: set the given keys of one instance and do not clear omitted keys.
 
 use std::collections::BTreeMap;
 
@@ -19,11 +19,11 @@ struct Input {
     timeout_ms: u64,
 }
 
-/// Set the selected configuration keys of one instance that already exists.
+/// Set the given configuration keys of one instance that already exists.
 ///
-/// A key that already holds its value is left alone. A repeat that finds every key right changes nothing. An empty
-/// value is invalid and never removes a key. This never creates, starts or stops the instance, and a `PATCH` sets only
-/// the given keys.
+/// This sets those keys and does not clear omitted keys. A key that already holds its value is left
+/// alone. A repeat that finds every key right changes nothing. An empty value is invalid.
+/// This never creates, starts or stops the instance, and a `PATCH` sets only the given keys.
 ///
 /// # Errors
 ///
