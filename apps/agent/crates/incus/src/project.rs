@@ -55,7 +55,9 @@ struct ReadInput {
 
 /// Converge selected configuration keys of one project, or remove the project when nothing uses it.
 ///
-/// A key named in `unset` is removed. A repeat that finds every key right changes nothing.
+/// A present update sends `PUT` with the description from the read and the complete configuration that will be
+/// stored: the keys already stored, the order's keys written over them, and each `unset` key removed. A repeat
+/// that finds every requested key right changes nothing. This project's own default profile does not count as a user.
 ///
 /// # Errors
 ///
@@ -106,7 +108,7 @@ fn wanted(input: &EnsureInput) -> bool {
 
 fn admitted(key: &str, value: &str) -> bool {
     let flag = matches!(value, "true" | "false");
-    let choice = matches!(value, "allow" | "block" | "managed" | "deny");
+    // Incus 7.0.2 validates each restriction key on its own. `deny` is not a value of any of them.
     match key {
         "features.images"
         | "features.profiles"
@@ -114,12 +116,12 @@ fn admitted(key: &str, value: &str) -> bool {
         | "features.storage.volumes"
         | "restricted" => flag,
         "restricted.containers.privilege" => matches!(value, "unprivileged" | "isolated" | "allow"),
-        "restricted.devices.disk"
-        | "restricted.devices.proxy"
+        "restricted.devices.disk" => matches!(value, "allow" | "block" | "managed"),
+        "restricted.containers.interception" => matches!(value, "allow" | "block" | "full"),
+        "restricted.devices.proxy"
         | "restricted.snapshots"
         | "restricted.containers.nesting"
-        | "restricted.containers.interception"
-        | "restricted.containers.lowlevel" => choice,
+        | "restricted.containers.lowlevel" => matches!(value, "allow" | "block"),
         "restricted.networks.access" => value.split(',').all(|name| NAME.is_match(name)),
         "limits.virtual-machines" => value == "0" || count(value),
         _ => false,
@@ -136,7 +138,7 @@ fn remove(
         return Ok(0);
     };
     owned(&project, &input.name)?;
-    if users(&project)? {
+    if users(&project, &input.name)? {
         return Err(Failure::new(
             "incus.project_in_use",
             format!("{} is in use", input.name),
@@ -168,9 +170,12 @@ fn apply(
                 return Ok(0);
             }
             client.change(
-                "PATCH",
+                "PUT",
                 path,
-                Some(&json!({ "config": patch(input) })),
+                Some(&json!({
+                    "description": description_of(&project)?,
+                    "config": complete(&project, input)?,
+                })),
                 etag.as_deref(),
             )
         }
@@ -182,12 +187,34 @@ fn apply(
     }
 }
 
-fn patch(input: &EnsureInput) -> BTreeMap<String, String> {
-    let mut config = input.config.clone();
-    for key in &input.unset {
-        config.insert(key.clone(), String::new());
+/// The description a `PUT` carries. Incus stores an empty description when the body omits it.
+fn description_of(project: &Value) -> Result<String, Failure> {
+    match project.get("description") {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(_) => Err(Failure::new(
+            "incus.api_failed",
+            "description is not a string",
+        )),
     }
-    config
+}
+
+/// The configuration Incus will store: the map from this GET, the order's keys written over it, and each
+/// unset key removed. Incus 7.0.2 persists the decoded map of the write, so a key left out of the body is deleted.
+fn complete(project: &Value, input: &EnsureInput) -> Result<BTreeMap<String, String>, Failure> {
+    let mut config = match project.get("config") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(value) => string_map(value).ok_or_else(|| {
+            Failure::new("incus.api_failed", "a config value that is not a string")
+        })?,
+    };
+    for (key, value) in &input.config {
+        config.insert(key.clone(), value.clone());
+    }
+    for key in &input.unset {
+        config.remove(key);
+    }
+    Ok(config)
 }
 
 fn holds(project: &Value, input: &EnsureInput) -> bool {
@@ -212,11 +239,27 @@ fn owned(project: &Value, name: &str) -> Result<(), Failure> {
     }
 }
 
-fn users(project: &Value) -> Result<bool, Failure> {
+fn users(project: &Value, name: &str) -> Result<bool, Failure> {
+    // Incus `projectIsEmpty` ignores exactly this project's default profile. `features.profiles=true` creates
+    // that profile, and deleting the project is what removes it.
+    let profile = default_profile(name);
     match project.get("used_by") {
         None | Some(Value::Null) => Ok(false),
-        Some(Value::Array(users)) => Ok(!users.is_empty()),
+        Some(Value::Array(users)) => Ok(users
+            .iter()
+            .any(|user| user.as_str() != Some(profile.as_str()))),
         Some(_) => Err(Failure::new("incus.api_failed", "used_by is not a list")),
+    }
+}
+
+/// The URL Incus records for this project's automatic default profile.
+///
+/// `URL::Project` adds `?project=` only when the name is not `default`. Names this action admits need no escaping.
+fn default_profile(name: &str) -> String {
+    if name == "default" {
+        "/1.0/profiles/default".to_owned()
+    } else {
+        format!("/1.0/profiles/default?project={name}")
     }
 }
 
@@ -310,9 +353,12 @@ mod tests {
             &config(),
             &json!(["restricted.devices.disk.paths"]),
         );
-        assert_eq!(project_ensure(&body).expect("patch"), 1);
-        assert_eq!(fake.calls()[1].method, "PATCH");
+        assert_eq!(project_ensure(&body).expect("put"), 1);
+        assert_eq!(fake.calls()[1].method, "PUT");
         assert_eq!(fake.calls()[1].if_match.as_deref(), Some("\"t1\""));
+        assert!(fake.calls()[1].body["config"]
+            .get("restricted.devices.disk.paths")
+            .is_none());
         assert!(fake.doc("/1.0/projects/inst").expect("doc")["config"]
             .get("restricted.devices.disk.paths")
             .is_none());
@@ -324,7 +370,7 @@ mod tests {
         assert_eq!(
             fake.calls()
                 .iter()
-                .filter(|call| call.method == "PATCH")
+                .filter(|call| call.method == "PUT")
                 .count(),
             1
         );
@@ -384,5 +430,180 @@ mod tests {
         assert_eq!(project_ensure(&absent).expect("delete"), 1);
         assert_eq!(project_ensure(&absent).expect("again"), 0);
         assert!(fake.doc("/1.0/projects/inst").is_none());
+    }
+
+    #[test]
+    fn a_one_key_change_puts_the_config_that_will_be_stored() {
+        let fake = Fake::new();
+        fake.insert(
+            "/1.0/projects/inst",
+            json!({
+                "name": "inst",
+                "description": "container host",
+                "config": {
+                    "features.images": "true",
+                    "restricted": "true",
+                    "restricted.snapshots": "block",
+                    "restricted.devices.disk": "managed",
+                    "limits.cpu": "2"
+                },
+                "used_by": []
+            }),
+        );
+        let body = order(
+            &fake.socket(),
+            "present",
+            &json!({ "features.images": "false" }),
+            &json!([]),
+        );
+        assert_eq!(project_ensure(&body).expect("put"), 1);
+        let put = &fake.calls()[1];
+        assert_eq!(put.method, "PUT");
+        assert_eq!(put.if_match.as_deref(), Some("\"t1\""));
+        assert_eq!(put.body["description"], "container host");
+        let sent = put.body["config"].as_object().expect("config");
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent["features.images"], "false");
+        assert_eq!(sent["restricted.snapshots"], "block");
+        assert_eq!(sent["restricted.devices.disk"], "managed");
+        assert_eq!(sent["limits.cpu"], "2");
+        let stored = fake.doc("/1.0/projects/inst").expect("stored");
+        assert_eq!(stored["description"], "container host");
+        assert_eq!(stored["config"]["restricted.snapshots"], "block");
+        assert_eq!(stored["config"]["limits.cpu"], "2");
+        assert_eq!(stored["config"]["features.images"], "false");
+        assert_eq!(project_ensure(&body).expect("again"), 0);
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| call.method == "PUT")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_projects_own_default_profile_does_not_block_removal() {
+        let fake = Fake::new();
+        let socket = fake.socket();
+        let absent = order(&socket, "absent", &json!({}), &json!([]));
+        fake.insert(
+            "/1.0/projects/inst",
+            json!({
+                "name": "inst",
+                "description": "",
+                "config": { "features.profiles": "true" },
+                "used_by": ["/1.0/profiles/default?project=inst"]
+            }),
+        );
+        assert_eq!(project_ensure(&absent).expect("own default profile"), 1);
+        assert!(fake.doc("/1.0/projects/inst").is_none());
+
+        for used_by in [
+            json!(["/1.0/profiles/default?project=inst", "/1.0/instances/app"]),
+            json!(["/1.0/profiles/apps?project=inst"]),
+            json!(["/1.0/profiles/default?project=other"]),
+            json!(["/1.0/profiles/default"]),
+        ] {
+            fake.insert(
+                "/1.0/projects/inst",
+                json!({
+                    "name": "inst",
+                    "description": "",
+                    "config": { "features.profiles": "true" },
+                    "used_by": used_by
+                }),
+            );
+            assert_eq!(
+                project_ensure(&absent).expect_err("other user").code,
+                "incus.project_in_use"
+            );
+            assert!(fake.doc("/1.0/projects/inst").is_some());
+        }
+
+        fake.insert(
+            "/1.0/projects/default",
+            json!({
+                "name": "default",
+                "description": "",
+                "config": { "features.profiles": "true" },
+                "used_by": ["/1.0/profiles/default"]
+            }),
+        );
+        let default_project = json!({
+            "socket": socket,
+            "name": "default",
+            "state": "absent",
+            "timeout_ms": 5000
+        });
+        assert_eq!(
+            project_ensure(&default_project).expect("default project"),
+            1
+        );
+        fake.insert(
+            "/1.0/projects/default",
+            json!({
+                "name": "default",
+                "description": "",
+                "config": { "features.profiles": "true" },
+                "used_by": ["/1.0/profiles/default?project=default"]
+            }),
+        );
+        assert_eq!(
+            project_ensure(&default_project)
+                .expect_err("queried default")
+                .code,
+            "incus.project_in_use"
+        );
+        assert_eq!(
+            fake.calls()
+                .iter()
+                .filter(|call| call.method == "DELETE")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_restriction_value_outside_its_key_sends_nothing() {
+        let fake = Fake::new();
+        let socket = fake.socket();
+        for (key, value) in [
+            ("restricted.snapshots", "deny"),
+            ("restricted.snapshots", "managed"),
+            ("restricted.devices.disk", "deny"),
+            ("restricted.devices.proxy", "managed"),
+            ("restricted.containers.nesting", "deny"),
+            ("restricted.containers.interception", "managed"),
+            ("restricted.containers.lowlevel", "full"),
+            ("restricted.containers.privilege", "block"),
+        ] {
+            let body = order(&socket, "present", &json!({ key: value }), &json!([]));
+            assert_eq!(
+                project_ensure(&body).expect_err("value").code,
+                "incus.input_invalid",
+                "{key}={value}"
+            );
+        }
+        assert!(fake.calls().is_empty(), "an invalid value sends no request");
+
+        let admitted = order(
+            &socket,
+            "present",
+            &json!({
+                "restricted.devices.disk": "managed",
+                "restricted.snapshots": "block",
+                "restricted.containers.interception": "full"
+            }),
+            &json!([]),
+        );
+        assert_eq!(project_ensure(&admitted).expect("per-key values"), 1);
+        let stored = fake.doc("/1.0/projects/inst").expect("created");
+        assert_eq!(stored["config"]["restricted.devices.disk"], "managed");
+        assert_eq!(stored["config"]["restricted.snapshots"], "block");
+        assert_eq!(
+            stored["config"]["restricted.containers.interception"],
+            "full"
+        );
     }
 }
