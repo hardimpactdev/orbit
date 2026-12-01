@@ -1,0 +1,50 @@
+sequenceDiagram
+  %% Proposed Rust operation. Stock PHP/docs 0517c52bf0120bfbaa7bc8259ae76aa00abf86a4; spike 2a8fecfcc3090e996cd60df88af48b29e6522399.
+  %% Existing (draft): docs/cli/instance/wake.mmd @ 8378639e77b9273a92b03fd8e6b26418e0603afd
+  %% Review and proposed native case: wake-review.md
+  %% status: draft
+  %% command: instance:wake
+  %% kind: instance.wake
+  autonumber
+  %% lane CL icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane N icon=server pill=executor tone=amber
+  participant CL as Caller<br/>CLI · MCP
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant N as Target Node<br/>executor
+  CL->>GW: Wake the Instance
+  %%> 1. POST /api/v1/instances/{id}/wake under peer and Instance-owning Node access. The Caddy activation route checks InstanceHost and holds a visit. ConnLaunchInstances enters admitDeferred as a coordinator.
+  GW->>EN: Select the power path
+  %%> 2. Read runtime and last qualifying frozen sleep, exclude a later discard/observed nested stop. A kept-fleet clone without such a freeze or owing fleet_start_pending takes instance.start instead. A nested default that no sleep froze refuses.
+  Note over EN: Start or join the wake
+  %%> 3. Replay by kind and fingerprint. Under the Instance lock require development runtime and active lifecycle with no open Process work. Join an open wake, mark a Conn-owned one shared when joined. Capture container, marker, web bounds and pending server switch.
+  EN-->>GW: Return Operation
+  %%> 4. Bind the single versioned Operation, worker and instance:<id> hold; inherit the producing sleep's power owner. A deferred server switch requires the full wake path before fast power selection.
+  GW-->>CL: 202 Accepted
+  %%> 5. CLI/MCP follows the Operation. Caddy holds a development visit up to 30 s, then returns same-origin 307 on readiness or 503 text. A Conn launch tracks its child.
+  GW->>EN: Deliver durable start
+  %%> 6. Keep issuer, expiry and action attached to the Operation. A later receipt cannot settle another wake. Stock managed power publishes after admission.
+  EN->>N: Resume the frozen Instance<br/>signed wake · ORDERS
+  %%> 7. One wake order for the recorded Node and Instance. With web set, send its ready_seconds; no_web is a different admitted shape. Node establishes the target identity before consuming the saved plan.
+  Note over N: Restore and unfreeze
+  %%> 8. Validate the plan against boot, init and mappings. Restore bounded pages while frozen, report full, partial or skipped work, unfreeze, then close only limits this sleep opened. Already running skips restore. Stopped discards the obsolete plan.
+  Note over N: Prove the app is ready
+  %%> 9. For normal web wake probe the app before removing its asleep marker. A resume-only lifecycle order leaves readiness and marker to its start/deploy owner. This is executor-local work on the ordinary path.
+  N-->>GW: Store the wake receipt
+  %%> 10. Return done/partial with restore facts, or the exact refusal/failure. Missing result retains the issued fence until reconciled. A lost publish acknowledgement is not proof of absence.
+  GW->>EN: Check the result
+  %%> 11. Correlate and consume once. Only failed wake / instance.container_stopped hands the same managed Operation to boot. A partial restore with ready web can succeed.
+  opt stopped or deferred switch
+  EN->>N: Boot or apply the switch
+  %%> 12. Same wake ID. Rust plans the guard, stopped boot or thaw, owed drop-in/import, boot units, web readiness, marker and recorded server check. Sign resource steps individually. A stopped nested fleet refuses. Worker selection cannot change after publication.
+  N-->>GW: Return phase receipts
+  %%> 13. Require each outstanding receipt and final web/server observations. A stopped handoff alone cannot prove started. Keep the failed wake evidence with its boot outcome.
+  GW->>EN: Settle dependent steps
+  %%> 14. Persist phase output in order. Never issue boot from a timeout, uncertain publication or arbitrary failed wake.
+  end
+  Note over EN: Record running and finish
+  %%> 15. Update runtime and Operation once, then dispatch lifecycle notices after commit. On the native workflow instance.t3_unready can leave runtime running after web serves. Keep actual wake facts on failure.
+  CL->>GW: Read wake and runtime
+  %%> 16. Poll public Operation. Verify marker removal and first trusted HTTP response on the already-published Route.
