@@ -1,0 +1,91 @@
+#!/bin/bash
+set -euo pipefail
+B=/home/orbit/sup-proof N=$1 phase=$2
+[[ $N =~ ^wr-sup[a-z0-9-]{0,10}$ ]]
+D=$B/runs/$N
+inside() { "$B/fx" in "$N" -- "$@"; }
+target() { "$B/fx" target "$N" -- "$@"; }
+queue() { inside python3 "$B/rehearsal/queue-check.py" "$D" "$1"; }
+svc() { inside "$B/rehearsal/services" "$D" "$B" "$1"; }
+probe() { inside python3 "$B/probe.py" "$D" "$1"; }
+case $phase in
+    setup)
+        "$B/fx" up "$N"
+        inside "$B/control" "$D" "$B" init
+        probe setup
+        svc info
+        cd "$B"
+        /lib/systemd/systemd --version | head -n 1
+        valkey-server --version
+        php --version | head -n 1
+        sha256sum /lib/systemd/systemd /usr/bin/{valkey-server,php8.5}
+        cat source
+        sha256sum rust-gateway repo/workflows/workflow-supervisor.yaml rehearsal/{prepare.py,run-step,manager,services,entry,queue-check.py} worker-routing/{control,manager,probe.py} control probe.py routing/start fx fixture/{holder.sh,target.sh,fx} engine-unit
+        cd "$B/php/apps/gateway"
+        sha256sum public/index.php app/Infrastructure/Gateway/GatewayQueueRedis.php config/{queue,horizon}.php app/Domain/Engine/Engine.php
+        if [[ -f database/migrations/2027_04_02_000000_create_rust_firewall_notices.php ]]; then
+            sha256sum database/migrations/2027_04_02_000000_create_rust_firewall_notices.php app/Infrastructure/Engine/RustFirewallNotices.php
+            [[ $(sqlite3 "$D/gateway.sqlite" "select count(*) from sqlite_schema where name='rust_firewall_notices' and type='table'") == 1 ]]
+        fi
+        cd /home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
+        sha256sum orbit-agent nats-server gateway.sqlite
+        ;;
+    outage)
+        svc stop
+        probe admit
+        inside "$B/control" "$D" "$B" php
+        svc drain
+        probe queued-php
+        queue before
+        svc cycle-valkey
+        queue after
+        svc horizon
+        probe php
+        [[ $(target cat /run/proof-service-starts) == running ]]
+        queue process
+        ;;
+    recover)
+        target pkill -STOP -x orbit-agent
+        svc resume
+        probe sent
+        # The worker left a live Unix socket before the crash. The next process must
+        # rebind it and finish the same Operation, with no service start command.
+        svc info > "$D/before-kill"
+        svc kill
+        target pkill -CONT -x orbit-agent
+        probe settled
+        svc info > "$D/after-kill"
+        python3 - "$D" <<'PY'
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+def worker(path):
+    for unit in path.read_text().strip().split("\n\n"):
+        fields = dict(line.split("=", 1) for line in unit.splitlines())
+        if fields["Id"] == "proof-worker.service":
+            return fields
+    raise ValueError(path)
+initial, final = worker(d / "before-kill"), worker(d / "after-kill")
+assert initial["MainPID"] != final["MainPID"] and final["MainPID"] != "0"
+assert final["ActiveState"] == "active" and int(final["NRestarts"]) == int(initial["NRestarts"]) + 1
+print(json.dumps({"systemd_restarted_worker": True, "before": initial, "after": final}))
+PY
+        ;;
+    rollback)
+        svc stop
+        probe remove
+        [[ $(target cat /run/proof-service-starts) == running ]]
+        rules=$(target ufw status numbered)
+        [[ $rules != *8443* ]]
+        echo "$rules"
+        queue remove
+        ;;
+    cleanup)
+        result=$("$B/fx" down "$N")
+        [[ $result == "down $N left=0" ]]
+        sudo -n rm -rf --one-file-system -- "$D"
+        [[ ! -e $D && ! -d /sys/fs/cgroup/system.slice/orbit-$N.scope ]]
+        echo "$result"
+        ;;
+    *) exit 2;;
+esac

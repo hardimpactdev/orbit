@@ -1,0 +1,58 @@
+#!/bin/bash
+set -euo pipefail
+D=$1 B=$2 cmd=$3
+[[ $B == /home/orbit/sup-proof && $D == "$B"/runs/wr-sup* ]]
+cd "$B/php/apps/gateway"
+manager=$(cat "$D/system.pid")
+svc() {
+    sudo -n nsenter --target "$manager" --mount --pid --cgroup --root --wdns=/ -- bash -ec '
+        [[ $(cat /proc/1/comm) == systemd && -s /etc/orbit/supervisor-proof/proof.target ]]
+        exec systemctl "$@"
+    ' _ "$@"
+}
+unit=proof-worker.service
+case $cmd in
+    start)
+        umask 077
+        mkdir "$D/valkey"
+        openssl rand -hex 32 > "$D/keys/queue"
+        cat > "$D/valkey.conf" <<CONF
+bind 127.0.0.1
+port 16379
+dir $D/valkey
+appendonly yes
+maxmemory-policy noeviction
+aclfile $D/valkey.acl
+CONF
+        openssl rand -hex 32 > "$D/keys/queue-admin"
+        # docs/reference/gateway-queue.md, ACL users, and ValkeyAcl::file().
+        php -r '$admin=hash("sha256",trim(file_get_contents($argv[1]))); $queue=hash("sha256",trim(file_get_contents($argv[2]))); echo "user default on #$admin ~* &* +@all\nuser gateway-queue on #$queue ~orbit-gateway:* ~orbit-gateway-horizon:* resetchannels -@all +@connection +@transaction +@keyspace +@string +@list +@hash +@set +@sortedset +eval +time -@admin -@dangerous -function -script\n";' "$D/keys/queue-admin" "$D/keys/queue" > "$D/valkey.acl"
+        php -r 'require "vendor/autoload.php"; $app=require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); App\Models\DatabaseConnection::create(["slug"=>"supervisor-local","driver"=>"redis","host"=>"127.0.0.1","port"=>16379,"username"=>"gateway-queue","password"=>trim(file_get_contents($argv[1]))]);' "$D/keys/queue"
+        svc start proof-valkey.service proof-engine.service
+        # The base worker controller also checks this exact stock startup line.
+        ln -s engine.log "$D/consumer.log"
+        svc start proof-horizon.service "$unit"
+        for _ in {1..150}; do
+            if [[ -S $D/worker/worker.sock ]] && php artisan horizon:status --no-ansi 2>/dev/null | grep -q running; then exit 0; fi
+            sleep .1
+        done
+        svc show -p ActiveState -p Result proof-horizon.service "$unit"
+        exit 1;;
+    stop) svc stop "$unit";;
+    drain) svc stop proof-horizon.service;;
+    horizon) svc start proof-horizon.service;;
+    cycle-valkey)
+        previous=$(svc show -P MainPID proof-valkey.service)
+        svc restart proof-valkey.service
+        current=$(svc show -P MainPID proof-valkey.service)
+        [[ $previous != 0 && $current != 0 && $previous != "$current" ]]
+        for _ in {1..100}; do
+            if VALKEYCLI_AUTH=$(cat "$D/keys/queue") valkey-cli --no-auth-warning -p 16379 --user gateway-queue ping 2>/dev/null | grep -q PONG; then break; fi
+            sleep .1
+        done
+        echo "valkey_restart_pid=$previous->$current";;
+    resume) svc start "$unit";;
+    kill) svc kill --kill-whom=main --signal=KILL "$unit";;
+    info) svc show -p Id -p ActiveState -p SubState -p MainPID -p NRestarts -p Type -p User -p Restart -p RestartUSec proof-engine.service proof-horizon.service "$unit" proof-valkey.service;;
+    *) exit 2;;
+esac

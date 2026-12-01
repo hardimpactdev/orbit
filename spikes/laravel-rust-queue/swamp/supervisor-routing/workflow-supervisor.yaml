@@ -1,0 +1,80 @@
+id: 012a1514-eae0-435b-a825-380003e68f78
+name: gateway-supervisor-routing
+version: 1
+description: Rehearse a PHP/Rust worker handover with Gateway Horizon, private Valkey and automatic systemd recovery.
+inputs:
+  type: object
+  properties:
+    fixture: {type: string, pattern: '^wr-sup[a-z0-9-]{0,10}$'}
+  required: [fixture]
+jobs:
+- name: supervision
+  steps:
+  - name: launch
+    task:
+      <<: &cmd {type: behavior, behaviorType: command/shell, methodName: execute}
+      behaviorName: '${{ "sup-launch-" + inputs.fixture }}'
+      inputs:
+        env: &env {N: '${{ inputs.fixture }}'}
+        run: '/home/orbit/sup-proof/rehearsal/run-step "$N" setup'
+  - name: ready
+    dependsOn: [{step: launch, condition: &ok {type: succeeded}}]
+    task:
+      type: assert
+      expr: 'steps.launch.outputs.stdout.contains("Type=notify") && steps.launch.outputs.stdout.contains("proof-horizon.service") && steps.launch.outputs.stdout.contains(''"one_php_subscriber": true'')'
+      message: Private systemd must start Horizon and the ready-notifying PHP bus engine.
+      severity: high
+  - name: outage
+    dependsOn: [{step: ready, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "sup-outage-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/sup-proof/rehearsal/run-step "$N" outage'}
+  - name: independent
+    dependsOn: [{step: outage, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.outage.outputs.stdout.contains("systemd.unit.ensure") && steps.outage.outputs.stdout.contains("maxmemory-policy=noeviction") && steps.outage.outputs.stdout.contains(''"num_ack_pending": 1'') && steps.outage.outputs.stdout.contains("operation-starts")'
+      message: The PHP start must succeed through the Redis-backed worker pool while Rust is unavailable.
+      severity: high
+  - name: crash
+    dependsOn: [{step: independent, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "sup-crash-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/sup-proof/rehearsal/run-step "$N" recover'}
+  - name: recovered
+    dependsOn: [{step: crash, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.crash.outputs.stdout.contains(''"systemd_restarted_worker": true'') && steps.crash.outputs.stdout.contains(''"after_http": ["200", 0]'') && steps.crash.outputs.stdout.contains(''"operations": 2'')'
+      message: Automatic restart must resume the same Rust admission with one applied effect.
+      severity: high
+  - name: rollback
+    dependsOn: [{step: recovered, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "sup-rollback-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/sup-proof/rehearsal/run-step "$N" rollback'}
+  - name: removed
+    dependsOn: [{step: rollback, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.rollback.outputs.stdout.contains(''"operations": 3'') && steps.rollback.outputs.stdout.contains(''"after_remove_http": ["000", 28]'') && steps.rollback.outputs.stdout.contains("sqlite_jobs=0")'
+      message: PHP must remove the rule during rollback while the Rust worker remains stopped.
+      severity: high
+- name: cleanup
+  dependsOn: [{job: supervision, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}]
+  steps:
+  - name: down
+    task:
+      <<: *cmd
+      behaviorName: '${{ "sup-down-" + inputs.fixture }}'
+      inputs: {env: *env, run: '/home/orbit/sup-proof/rehearsal/run-step "$N" cleanup'}
+  - name: clean
+    dependsOn: [{step: down, condition: *ok}]
+    task:
+      type: assert
+      expr: 'steps.down.outputs.stdout.trim() == "down " + inputs.fixture + " left=0"'
+      message: Check private namespace, scope and fixture cleanup.
+      severity: high

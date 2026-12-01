@@ -21,6 +21,10 @@ PHP's `orbit:engine-consume` serves the Node authentication callout and subscrib
 
 For a marked Operation, PHP sends the start, deadline or receipt to Rust over the private worker socket. PHP takes the Node ID from the authenticated receipt subject. Rust checks the bound Operation and matches a receipt to the step and its Node. PHP acknowledges the message on HTTP 204. A lost connection or unconfirmed reply leaves the message available for redelivery. A receipt the worker explicitly identifies as malformed is terminated. PHP's scheduled reconciliation can nudge a stalled Operation, and its global run budget still applies. [Spike settings](/reference/gateway-environment#firewall-routing-in-the-development-spike)
 
+In the same development topology, Rust records firewall and Operation notices in `rust_firewall_notices` in the transaction that changes the records. The existing PHP engine consumer drains those snapshots in commit order through the Gateway broadcaster, including while the Rust worker is offline. The dashboard subscribes through ordinary Gateway discovery and private-channel authorization. Operation updates carry the committed sequence. A successful removal carries the deleted rule's ID and tuple.
+
+Install the candidate's notice-table migration before enabling the shared worker. The consumer claims a notice before sending it. A crash during delivery or an unavailable Reverb can lose a live update. The public Operation poll still reads the committed database state.
+
 ## Which kinds run on the engine
 
 For Operations started through `StartSwampRun`, `EngineKinds::routes()` chooses the engine when all of these hold:

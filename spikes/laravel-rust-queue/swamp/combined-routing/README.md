@@ -21,22 +21,4 @@ The Activity run used two Rust listeners, a single PHP front door and one SQLite
 
 On the candidate, Gateway Pest passed 409 tests with 1,386 assertions, CLI Pest passed 72 with 311 and Rust passed 60 tests. Scoped Pint and PHPStan, release Clippy and documentation lint passed. The repository task check stopped at CI planning because `spikes/` is unregistered.
 
-The next firewall release gate is live dashboard updates. PHP broadcasts firewall and Operation changes when a websocket role is active. Rust currently persists the records for polling. The candidate also needs coverage for targets that require PHP's Swamp execution path and a rehearsal under the intended service supervisor and queue configuration.
-
-## Repeat on 4225
-
-Check out the pinned candidate on 4225. Run the two stage scripts from the checkout root. The first builds the release and creates a new native repository. The second stages the same binary and PHP tree for both firewall runs. It rewrites only the workflow bundle paths.
-
-```bash
-s=spikes/laravel-rust-queue/swamp
-"$s/activity-routing/stage" HEAD /tmp/paired-gateway-build
-"$s/combined-routing/stage-firewall"
-```
-
-As the nested repository owner `orbit`, use the existing Swamp identity in `/home/orbit/activity-proof-4225/repo`. Run each workflow with a fresh fixture name.
-
-```bash
-swamp workflow run activity-family-ingress --json
-swamp workflow run fw-family-ingress --input fixture=fw-routing-repeat-pair --json
-swamp workflow run fw-worker-routing --input fixture=wr-repeat-pair --json
-```
+The subsequent [dashboard proof](../dashboard-routing/dashboard-evidence.json) compares stock PHP and both ownership settings using a real authorized subscriber. The [supervisor and queue rehearsal](../supervisor-routing/README.md) follows the same candidate through worker and queue restarts. These later proofs pin their own source and binaries.
