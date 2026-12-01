@@ -654,7 +654,7 @@ The commands are fixed in Rust. The order carries no script, no `nft` argument a
 
 The script is one transaction for the named table: it creates the table, deletes it, and writes its sets and chains. It never contains `flush ruleset`.
 
-So `nft.table.ensure` meets the [five conditions](#what-a-primitive-may-be): one inet nftables table, no Orbit name or path, every set, chain and rule from the Gateway, desired state with a read-back, and typed input with no command or script from the order. `nft.counter.read` meets them for the counters of that same table, and it only reads.
+So `nft.table.ensure` meets the [five conditions](#what-a-primitive-may-be). It is one inet nftables table. The name holds no Orbit path. The Gateway sends every set, chain and rule. It reads, replaces the table only where it differs, and reads it back. The script is fixed in Rust. `nft.counter.read` meets the same conditions for the counters of that table, and it only reads.
 
 #### Inside an instance
 
