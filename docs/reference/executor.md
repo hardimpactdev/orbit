@@ -129,7 +129,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `account.ensure` | One local user account and its primary group: present with a uid, gid, home and shell, or absent | Built; [its contract](#the-host-family) | The app-account step of `instance.start` |
 | `account.read` | The uid, primary group and home of one account on the Node or in one Incus instance (`at`), read only; never a password or shadow data | Built | The account home and group that `route.publish_site` resolves on the Node (`NodeConvergeInput::GroupToken`, `HomeToken`); a Route flow records them and renders from them; the copy's agent gid in `instance.sync_base` |
 | `ca.trust.ensure` | One certificate in a trust store | Built | The trust steps of `route.publish_site` and `instance.prepare` |
-| `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | The service cgroup a restart reads before it proceeds |
+| `cgroup.busy.read` | Whether one cgroup path has a live member process, read only: busy, idle or absent | Built | Partial. A restart still needs the main PID, allowed workers, terminals and a readable child-cgroup layout. |
 | `config.apply` | One set of configuration files that share a lock | Built | `dns.publish_records`; the Caddy and PHP-FPM parts of `route.publish_site` and `route.withdraw_site` |
 | `conn.pairing.issue` | One pairing link of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
 | `conn.project.ensure` | One project of a Conn Server | Built ([contract](#the-conn-server-primitives)) | `instance.t3`, whose T3 names go with it |
@@ -572,6 +572,12 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `user.tty.read` | Exactly one of `{"session"}` (1 to 4194304) and `{"tty"}` (`pts/<n>`, `tty<n>`, `ttyS<n>`, `tty` or `console`) | `active` for a process that still has that session or controlling terminal on a second read; `idle` for none; `absent` when `/proc` cannot be read |
 
 Any other input answers `host.input_invalid` before a descriptor opens. A read that cannot finish answers `cgroup.busy.read_failed`, `tcp.listen.read_failed` or `user.tty.read_failed`.
+
+The cgroup path compared with a process is the mounted subtree's root joined to the path under the mount point. Mountinfo field 4 is that root and field 5 is the mount point. A subtree bind therefore stays busy while a member is still in the mounted cgroup.
+
+`user.tty.read` reads the session and terminal from the process stat file as bytes. The comm name need not be UTF-8, so one such byte does not drop a live session. A process that disappears during the read is idle. A stat that is unreadable or larger than the read bound fails `user.tty.read_failed`.
+
+`cgroup.busy.read` is only a partial reading of the service cgroup a restart checks. The service's main PID alone answers busy. A direct `cgroup.procs` can be empty while a child cgroup holds members, and that answers idle. Before this result can decide a restart, the caller still has to separate that main PID and its allowed workers from a terminal or a command, and refuse a child-cgroup layout it cannot read.
 
 Each meets the [five conditions](#what-a-primitive-may-be). It is one cgroup, the listeners of one address or one port, or one session or one tty. The name holds no Orbit path. The Gateway sends every path and number. The read changes nothing. The action runs no command from the order.
 

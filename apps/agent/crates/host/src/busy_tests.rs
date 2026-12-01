@@ -27,6 +27,10 @@ impl Scratch {
     }
 
     fn file(&self, path: &str, content: &str) {
+        self.bytes(path, content.as_bytes());
+    }
+
+    fn bytes(&self, path: &str, content: &[u8]) {
         let dest = self.path(path);
         fs::create_dir_all(dest.parent().expect("parent")).expect("dir");
         fs::write(&dest, content).expect("write");
@@ -135,6 +139,35 @@ fn a_cgroup_member_that_has_disappeared_is_idle() {
         cgroup_busy_read(&scratch, &cgroup_input()).expect("read"),
         CgroupBusy::Idle,
         "a listed pid with no process is not busy"
+    );
+}
+
+#[test]
+fn a_member_under_a_subtree_bind_is_busy() {
+    let scratch = Scratch::new();
+    scratch.file(
+        "proc/7/mountinfo",
+        "36 25 0:30 /system.slice/web.service /run/service rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw\n",
+    );
+    member(&scratch, 42, 42, 0, "/system.slice/web.service");
+    scratch.file("/run/service/cgroup.procs", "42\n");
+    assert_eq!(
+        cgroup_busy_read(&scratch, &json!({"path": "/run/service"})).expect("root"),
+        CgroupBusy::Busy,
+        "the mount root is the cgroup path, not the mount point"
+    );
+    member(&scratch, 42, 42, 0, "/system.slice/web.service/extra");
+    scratch.file("/run/service/extra/cgroup.procs", "42\n");
+    assert_eq!(
+        cgroup_busy_read(&scratch, &json!({"path": "/run/service/extra"})).expect("child"),
+        CgroupBusy::Busy,
+        "a path under the bind keeps the mounted subtree root"
+    );
+    member(&scratch, 42, 42, 0, "/system.slice/other.service");
+    assert_eq!(
+        cgroup_busy_read(&scratch, &json!({"path": "/run/service"})).expect("moved"),
+        CgroupBusy::Idle,
+        "a member outside the mounted subtree has moved"
     );
 }
 
@@ -278,6 +311,56 @@ fn an_active_session_or_tty_is_reported() {
         answer
     );
     no_secret(&answer);
+}
+
+#[test]
+fn a_non_utf8_comm_keeps_the_session() {
+    let scratch = Scratch::new();
+    let tty = encode_tty(136, 0);
+    let mut stat = b"42 (na".to_vec();
+    stat.push(0xff);
+    stat.extend(format!(")me) S 1 42 7 {tty} 42\n").into_bytes());
+    scratch.bytes("proc/42/stat", &stat);
+    scratch.file("proc/42/cmdline", SECRET_CMDLINE);
+    assert_eq!(
+        user_tty_read(&scratch, &json!({"session": 7})).expect("session"),
+        TtyActivity::Active,
+        "a non-UTF-8 comm keeps the numeric session"
+    );
+    assert_eq!(
+        user_tty_read(&scratch, &json!({"tty": "pts/0"})).expect("tty"),
+        TtyActivity::Active,
+        "a non-UTF-8 comm keeps the numeric terminal"
+    );
+    no_secret(&TtyActivity::Active);
+}
+
+#[test]
+fn an_oversized_stat_fails_the_read() {
+    let scratch = Scratch::new();
+    let mut stat = b"42 (".to_vec();
+    stat.extend(std::iter::repeat_n(b'a', 9 * 1024));
+    stat.extend(b") S 1 42 7 0 42\n");
+    scratch.bytes("proc/42/stat", &stat);
+    assert_eq!(
+        user_tty_read(&scratch, &json!({"session": 7}))
+            .expect_err("oversized")
+            .code,
+        "user.tty.read_failed"
+    );
+}
+
+#[test]
+fn an_unreadable_stat_fails_the_read() {
+    let scratch = Scratch::new();
+    scratch.file("proc/42/stat", "42 (name) not-a-stat\n");
+    assert_eq!(
+        user_tty_read(&scratch, &json!({"session": 7}))
+            .expect_err("unreadable")
+            .code,
+        "user.tty.read_failed",
+        "a stat that cannot be parsed is not a disappeared process"
+    );
 }
 
 #[test]
