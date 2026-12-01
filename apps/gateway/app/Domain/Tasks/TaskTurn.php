@@ -14,6 +14,7 @@ use App\Domain\Shared\ResourceOperationException;
 use App\Infrastructure\Swamp\SwampSshExecutionInput;
 use App\Models\Activity;
 use App\Models\AgentThread;
+use App\Models\InstanceRuntime;
 use App\Models\Operation;
 use App\Models\Task;
 use App\Models\TaskCheck;
@@ -82,9 +83,12 @@ final readonly class TaskTurn
     public function start(Task $group, TaskTurnData $data, string $caller, ?string $request): Operation
     {
         $routedModels = app(RoutedAgentClients::class)->offeredModels();
+        $prefetchedWorkspace = TaskInstanceWorkspace::forGroup($group);
+        $prefetchedRuntime = $prefetchedWorkspace?->instance->runtime()->with('node')->first();
+        $copyCatalog = $prefetchedRuntime instanceof InstanceRuntime ? InstanceContainer::copyCatalog($prefetchedRuntime) : null;
 
         return $this->operations->start($group, OperationKinds::TasksCopyTurn, $data->toArray(), static function (Task $group): void {},
-            $caller, $request, fn (Task $group): array => $this->capture($group, $data, $routedModels, $caller, $request));
+            $caller, $request, fn (Task $group): array => $this->capture($group, $data, $routedModels, $caller, $request, $copyCatalog));
     }
 
     /**
@@ -93,9 +97,10 @@ final readonly class TaskTurn
      * BEGIN IMMEDIATE: a completion and a turn admission on one group never interleave.
      *
      * @param  array<string, list<string>>|null  $routedModels
+     * @param  array{models: array<string, list<string>>|null, aliases: array<string, array<string, string>>}|null  $copyCatalog
      * @return array<string,mixed>
      */
-    public function capture(Task $group, TaskTurnData $data, ?array $routedModels = null, string $caller = 'unknown', ?string $requestId = null): array
+    public function capture(Task $group, TaskTurnData $data, ?array $routedModels = null, string $caller = 'unknown', ?string $requestId = null, ?array $copyCatalog = null): array
     {
         Task::topLevel()->whereKey($group->id)->lockForUpdate()->firstOrFail();
         $group->load('taskable', 'project');
@@ -165,7 +170,7 @@ final readonly class TaskTurn
             ? ['provider' => InstanceContainer::instanceProvider($previousThread->provider_instance) ?? 'unknown', 'model' => (string) $previousThread->model, 'effort' => (string) $previousThread->effort]
             : null;
         if (! $continuing) {
-            $agent = TaskAgent::forNewThread($group, $role, $copyRuntime, $routedModels);
+            $agent = TaskAgent::forNewThread($group, $role, $copyRuntime, $routedModels, $copyCatalog);
             $provider = $agent['instance'];
             $options = $agent['options'];
             $thread = AgentThread::query()->create([
@@ -176,7 +181,7 @@ final readonly class TaskTurn
         } elseif ($effortSwitched) {
             // Do not mutate the thread row at admission: TaskTurnProjection syncs it once the copy confirms the reconfiguration,
             // so a failed or interrupted reconfiguration retries at the requested effort on the next turn.
-            $agent = TaskAgent::forNewThread($group, $role, $copyRuntime, $routedModels);
+            $agent = TaskAgent::forNewThread($group, $role, $copyRuntime, $routedModels, $copyCatalog);
             $provider = $agent['instance'];
             $model = $agent['model'];
             $options = $agent['options'];

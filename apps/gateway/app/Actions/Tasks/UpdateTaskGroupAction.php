@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Actions\Tasks;
 
 use App\Data\Tasks\UpdateTaskGroupData;
+use App\Domain\Instances\InstanceContainer;
 use App\Domain\RoutedClients\RoutedAgentClients;
 use App\Domain\Shared\ResourceOperationException;
 use App\Domain\Tasks\TaskAgent;
@@ -17,6 +18,8 @@ use App\Domain\Tasks\TaskStatusMoves;
 use App\Domain\Tasks\TaskThreadRole;
 use App\Domain\Tasks\TaskType;
 use App\Models\Activity;
+use App\Models\Instance;
+use App\Models\InstanceRuntime;
 use App\Models\Node;
 use App\Models\Task;
 use Closure;
@@ -38,8 +41,10 @@ final readonly class UpdateTaskGroupAction
             self::leavesBacklog($group->tasks()->get());
         }
         $routedModels = $data->agents === [] ? null : app(RoutedAgentClients::class)->offeredModels();
+        $prefetchedRuntime = $data->agents === [] ? null : ($group->taskable instanceof Instance ? $group->taskable->runtime()->with('node')->first() : null);
+        $copyCatalog = $prefetchedRuntime instanceof InstanceRuntime ? InstanceContainer::copyCatalog($prefetchedRuntime) : null;
         // The row lock makes a status move and a scheduler claim exclusive: whichever commits second sees the other's status.
-        $updated = $this->execution->synchronized($group->id, fn (): Task => DB::transaction(static function () use ($group, $data, $actor, $requestId, $routedModels): Task {
+        $updated = $this->execution->synchronized($group->id, fn (): Task => DB::transaction(static function () use ($group, $data, $actor, $requestId, $routedModels, $copyCatalog): Task {
             $locked = Task::topLevel()->with(['tasks', 'project', 'taskable'])->lockForUpdate()->findOrFail($group->id);
 
             if (($data->title !== null || $data->brief !== null) && $locked->status !== TaskGroupStatus::Backlog) {
@@ -79,7 +84,7 @@ final readonly class UpdateTaskGroupAction
                 }
                 $locked->fill(TaskAgent::groupColumns($data->agents));
                 TaskAgent::assertGroupHonours($locked, $data->agents);
-                TaskAgent::assertGroupOffered($locked, $data->agents, TaskInstanceWorkspace::forGroup($locked)?->runtime, $routedModels);
+                TaskAgent::assertGroupOffered($locked, $data->agents, TaskInstanceWorkspace::forGroup($locked)?->runtime, $routedModels, $copyCatalog);
                 foreach (TaskThreadRole::cases() as $role) {
                     $columns = array_map(static fn (string $value): string => TaskAgent::groupColumn($role, $value), TaskAgent::Values);
                     if ($locked->isDirty($columns)) {

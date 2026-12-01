@@ -228,9 +228,10 @@ final readonly class TaskAgent
      * provider or model the AI router's authoritative snapshot does not offer (`$routedModels`).
      *
      * @param  array<string, list<string>>|null  $routedModels
+     * @param  array{models: array<string, list<string>>|null, aliases: array<string, array<string, string>>}|null  $copyCatalog
      * @return array{provider: string, instance: string, model: string, effort: string, options: array{thought_level: string}|list<array{id: string, value: string}>}
      */
-    public static function forNewThread(Task $group, TaskThreadRole $role, InstanceRuntime $runtime, ?array $routedModels = null): array
+    public static function forNewThread(Task $group, TaskThreadRole $role, InstanceRuntime $runtime, ?array $routedModels = null, ?array $copyCatalog = null): array
     {
         $resolved = self::resolve($group, $role);
         ['provider' => ['value' => $provider], 'model' => ['value' => $model], 'effort' => ['value' => $effort]] = $resolved;
@@ -239,8 +240,9 @@ final readonly class TaskAgent
             throw new ResourceOperationException('tasks.agent_unsupported', $refusal['message'], 422,
                 details: ['role' => $role->value, 'field' => $role->value.'_'.$refusal['value'], 'source' => $refusal['source']]);
         }
-        self::assertCopyOffers($role, $resolved, $runtime);
-        self::assertRouterOffers($role, $resolved, $routedModels, InstanceContainer::offeredModelAliases($runtime));
+        $catalog = $copyCatalog ?? InstanceContainer::copyCatalog($runtime);
+        self::assertCopyOffers($role, $resolved, $runtime, $catalog['models']);
+        self::assertRouterOffers($role, $resolved, $routedModels, $catalog['aliases']);
 
         return ['provider' => $provider, 'instance' => InstanceContainer::providerInstance($provider, $effort), 'model' => $model,
             'effort' => $effort, 'options' => InstanceContainer::providerOptions($provider, $effort)];
@@ -252,21 +254,21 @@ final readonly class TaskAgent
      *
      * @param  array<string, string|null>  $provided  keyed by field
      * @param  array<string, list<string>>|null  $routedModels
+     * @param  array{models: array<string, list<string>>|null, aliases: array<string, array<string, string>>}|null  $copyCatalog
      */
-    public static function assertGroupOffered(Task $group, array $provided, ?InstanceRuntime $runtime, ?array $routedModels): void
+    public static function assertGroupOffered(Task $group, array $provided, ?InstanceRuntime $runtime, ?array $routedModels, ?array $copyCatalog = null): void
     {
+        $catalog = $runtime instanceof InstanceRuntime ? ($copyCatalog ?? InstanceContainer::copyCatalog($runtime)) : null;
         foreach (TaskThreadRole::cases() as $role) {
             $changed = array_filter(self::Values, static fn (string $value): bool => array_key_exists($role->value.'_'.$value, $provided));
             if ($changed === []) {
                 continue;
             }
             $resolved = self::resolve($group, $role);
-            $manifestAliases = [];
             if ($runtime instanceof InstanceRuntime) {
-                self::assertCopyOffers($role, $resolved, $runtime);
-                $manifestAliases = InstanceContainer::offeredModelAliases($runtime);
+                self::assertCopyOffers($role, $resolved, $runtime, $catalog['models'] ?? null);
             }
-            self::assertRouterOffers($role, $resolved, $routedModels, $manifestAliases);
+            self::assertRouterOffers($role, $resolved, $routedModels, $catalog['aliases'] ?? []);
         }
     }
 
@@ -364,8 +366,9 @@ final readonly class TaskAgent
 
     /**
      * @param  array{provider: array{value: string, source: string}, model: array{value: string, source: string}, effort: array{value: string, source: string}}  $resolved
+     * @param  array<string, list<string>>|null  $manifestModels
      */
-    private static function assertCopyOffers(TaskThreadRole $role, array $resolved, InstanceRuntime $runtime): void
+    private static function assertCopyOffers(TaskThreadRole $role, array $resolved, InstanceRuntime $runtime, ?array $manifestModels): void
     {
         ['provider' => ['value' => $provider], 'model' => ['value' => $model], 'effort' => ['value' => $effort]] = $resolved;
         $offered = InstanceContainer::offered($runtime);
@@ -373,7 +376,6 @@ final readonly class TaskAgent
             throw new ResourceOperationException('tasks.copy_turn_unoffered', "The task copy's T3 offers no provider instance for {$provider} at {$effort} effort.", 422,
                 details: ['role' => $role->value, 'provider' => $resolved['provider'], 'effort' => $resolved['effort'], 'offered' => $offered]);
         }
-        $manifestModels = InstanceContainer::offeredModels($runtime);
         if ($provider === 'claude' && $manifestModels !== null && array_key_exists('claude', $manifestModels)
             && ! in_array($model, $manifestModels['claude'], true)) {
             throw new ResourceOperationException('tasks.copy_turn_model_unoffered', "The task copy's model catalog does not offer {$model} on {$provider} for the {$role->value}.", 422,

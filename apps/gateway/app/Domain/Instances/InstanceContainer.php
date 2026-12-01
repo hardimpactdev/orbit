@@ -787,19 +787,19 @@ final readonly class InstanceContainer
     }
 
     /**
-     * The model slugs the task copy's recorded `/home/agent/.t3/userdata/model-manifest.json` lists per provider, when present in
-     * its `instance.create` input; null when the copy has no recorded manifest.
+     * Reads the target copy's model manifest once and returns both its listed slugs/aliases and its alias-to-canonical-slug map.
      *
-     * @return array<string, list<string>>|null
+     * @return array{models: array<string, list<string>>|null, aliases: array<string, array<string, string>>}
      */
-    public static function offeredModels(InstanceRuntime $runtime): ?array
+    public static function copyCatalog(InstanceRuntime $runtime): array
     {
         $providers = self::manifestProviders($runtime);
         if (! is_array($providers)) {
-            return null;
+            return ['models' => null, 'aliases' => []];
         }
         $drivers = ['claude' => 'claudeAgent', 'codex' => 'codex', 'antigravity' => 'antigravity'];
         $offered = [];
+        $aliases = [];
         foreach ($drivers as $provider => $driver) {
             $models = Arr::get($providers, $driver.'.models');
             if (! is_array($models)) {
@@ -810,13 +810,17 @@ final readonly class InstanceContainer
                 if (! is_array($entry)) {
                     continue;
                 }
-                if (is_string($entry['slug'] ?? null) && $entry['slug'] !== '') {
-                    $slugs[] = $entry['slug'];
+                $slug = is_string($entry['slug'] ?? null) && $entry['slug'] !== '' ? $entry['slug'] : null;
+                if ($slug !== null) {
+                    $slugs[] = $slug;
                 }
                 if (is_array($entry['aliases'] ?? null)) {
                     foreach ($entry['aliases'] as $alias) {
                         if (is_string($alias) && $alias !== '') {
                             $slugs[] = $alias;
+                            if ($slug !== null) {
+                                $aliases[$provider][$alias] = $slug;
+                            }
                         }
                     }
                 }
@@ -827,7 +831,18 @@ final readonly class InstanceContainer
             }
         }
 
-        return $offered === [] ? null : $offered;
+        return ['models' => $offered === [] ? null : $offered, 'aliases' => $aliases];
+    }
+
+    /**
+     * The model slugs the task copy's recorded `/home/agent/.t3/userdata/model-manifest.json` lists per provider, when present in
+     * its `instance.create` input; null when the copy has no recorded manifest.
+     *
+     * @return array<string, list<string>>|null
+     */
+    public static function offeredModels(InstanceRuntime $runtime): ?array
+    {
+        return self::copyCatalog($runtime)['models'];
     }
 
     /**
@@ -837,30 +852,7 @@ final readonly class InstanceContainer
      */
     public static function offeredModelAliases(InstanceRuntime $runtime): array
     {
-        $providers = self::manifestProviders($runtime);
-        if (! is_array($providers)) {
-            return [];
-        }
-        $drivers = ['claude' => 'claudeAgent', 'codex' => 'codex', 'antigravity' => 'antigravity'];
-        $aliases = [];
-        foreach ($drivers as $provider => $driver) {
-            $models = Arr::get($providers, $driver.'.models');
-            if (! is_array($models)) {
-                continue;
-            }
-            foreach ($models as $entry) {
-                if (! is_array($entry) || ! is_string($entry['slug'] ?? null) || $entry['slug'] === '' || ! is_array($entry['aliases'] ?? null)) {
-                    continue;
-                }
-                foreach ($entry['aliases'] as $alias) {
-                    if (is_string($alias) && $alias !== '') {
-                        $aliases[$provider][$alias] = $entry['slug'];
-                    }
-                }
-            }
-        }
-
-        return $aliases;
+        return self::copyCatalog($runtime)['aliases'];
     }
 
     /**
