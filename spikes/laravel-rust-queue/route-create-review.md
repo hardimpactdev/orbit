@@ -20,3 +20,20 @@ The executor receives separate signed orders over NATS. Following the admitted p
 Source base `0517c52bf0120bfbaa7bc8259ae76aa00abf86a4`. The public chart at `c1b06bf3692f5db002117ec93eb15987db768f13` was marked **reviewed**, Git blob `f6923a5151bd66e3b231a54e40d52c4b9d85a3b2`. The public and engine charts at the source base carry **draft** labels. Their blobs are `019b9f614a5c6214c59a9ab4cc81355c3201ce72` and `14007d6f7ef872a7b9714785cb4e2a4c0bfa146f`, respectively. This view preserves the historical decision and uses the pinned PHP engine’s current execution order. [Public chart](../../docs/cli/route/create.mmd) · [Engine chart](../../docs/cli/route/engine/create.mmd) · [PHP success projection](../../apps/gateway/app/Domain/Routes/NativeRouteConvergenceProjection.php)
 
 The first Rust review sketch is preserved at commit `0e364ffac2990dc6201a3f4072f1e3255496a0c2`, document blob `96d3fd6bacd66ef1dc410a0167f594ec67304b0c`. Both proposals await chart review.
+
+## Nick's Caddy Converge and Target Set decisions
+
+Nick explicitly approved both designs below for isolated implementation and separate native Swamp PHP comparisons on Beast 4225. The chart and brief pins remain the reviewed source.
+
+| Operation | Revision | Commit | Chart blob | Brief blob |
+|---|---|---|---|---|
+| `route.caddy_converge` | R1 | `87ab37ea09be705e00f0a7cdd9766e9787e81abc` | [fe655ff1c2624d12f2812d4a51b9be8249f05a5f](/home/agent/.t3/userdata/worktrees/workspace/t3-7c03cd3a-b6622f8663044aec/spikes/laravel-rust-queue/route-caddy-converge/caddy-converge.mmd) | [98e00286dc0f4f36fd5eccd5d52d71930465ec70](/home/agent/.t3/userdata/worktrees/workspace/t3-7c03cd3a-b6622f8663044aec/spikes/laravel-rust-queue/route-caddy-converge/review.md) |
+| `route.target_set` | R2 | `cdf48875bbe3b78cf920a070e5556b876df8ce60` | [00b84b583eecde3762699bcccbe9901600d731e2](/home/agent/.t3/userdata/worktrees/workspace/t3-2c11b494-1b9200515beb566b/spikes/laravel-rust-queue/route-target-set/target-set.mmd) | [3de4a50ac94935bd1398cbc21f1e0e30b3866813](/home/agent/.t3/userdata/worktrees/workspace/t3-2c11b494-1b9200515beb566b/spikes/laravel-rust-queue/route-target-set-review.md) |
+
+Target Set R1 remains superseded at commit `431bfedfb2bac3bcf4302553154b1210ec0bca6c`, chart blob `c71881c1d0eccb51777382019a523067dd13770b` and brief blob `d4bc5a01ebe64a187ceaaa5651115666bf7e89fc`. Its reviews remain in that history. Both new native comparisons await execution.
+
+### Shared Caddy publication dependency
+
+The checked-out executor and upstream main `3727df106cd8d6056ad61ac657777cf690c1dc3a` lack a compatible Caddy action. At upstream main, `config_apply` calls the staged `validate_sudoers` at line 213, writes live files, then runs the remaining validators at line 237. #4452 staged validation covers sudoers. The open PR and active-owner checks found no Caddy publication owner. [Spike config apply](../../apps/agent/crates/host/src/config.rs) · [Upstream source](https://github.com/hardimpactdev/orbit/blob/3727df106cd8d6056ad61ac657777cf690c1dc3a/apps/agent/crates/host/src/config.rs#L213)
+
+The Caddy Converge implementation owner owns the experimental shared capability and common Route build integration. Both variants guard the revision under the publication lock, stage a sibling with final `root:caddy 0640` metadata, validate as caddy before any live replacement, reload after publication, keep the validated file on reload failure, and verify live state after reload. Manual Converge promotes the exact validated candidate. Target Set can retain a matching regular inode and reloads in either case. Feature eligibility precedes effects. The existing `config.apply` contract and stock PHP are the references for their respective paths.
