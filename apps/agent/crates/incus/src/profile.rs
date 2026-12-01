@@ -217,7 +217,7 @@ fn apply(
     let body = json!({ "description": input.description, "config": input.config, "devices": input.devices });
     let change = match found {
         None => {
-            let mut create = body.clone();
+            let mut create = body;
             create["name"] = json!(input.name);
             client.change(
                 "POST",
@@ -340,7 +340,7 @@ mod tests {
         })
     }
 
-    fn ensure(socket: &str, state: &str, extra: Value) -> Value {
+    fn ensure(socket: &str, state: &str, extra: &Value) -> Value {
         let mut body = json!({
             "socket": socket, "project": "proj", "name": "default", "state": state, "timeout_ms": 5000
         });
@@ -358,7 +358,7 @@ mod tests {
         let body = ensure(
             &fake.socket(),
             "present",
-            json!({ "description": "runtime", "config": config(), "devices": device() }),
+            &json!({ "description": "runtime", "config": config(), "devices": device() }),
         );
         assert_eq!(profile_ensure(&body).expect("create"), 1);
         assert_eq!(profile_ensure(&body).expect("again"), 0);
@@ -385,7 +385,7 @@ mod tests {
         let body = ensure(
             &fake.socket(),
             "present",
-            json!({ "description": "runtime", "config": config(), "devices": device() }),
+            &json!({ "description": "runtime", "config": config(), "devices": device() }),
         );
         assert_eq!(profile_ensure(&body).expect("put"), 1);
         assert_eq!(fake.calls()[1].method, "PUT");
@@ -435,7 +435,7 @@ mod tests {
             json!({ "type": "disk", "path": "/", "pool": "default", "dependent": "true" }),
         ];
         for device in bad {
-            let body = ensure(&socket, "present", json!({ "devices": { "root": device } }));
+            let body = ensure(&socket, "present", &json!({ "devices": { "root": device } }));
             assert_eq!(
                 profile_ensure(&body).expect_err("device").code,
                 "incus.input_invalid"
@@ -444,7 +444,7 @@ mod tests {
         let body = ensure(
             &socket,
             "present",
-            json!({ "config": { "environment.PATH": "relative" } }),
+            &json!({ "config": { "environment.PATH": "relative" } }),
         );
         assert_eq!(
             profile_ensure(&body).expect_err("path").code,
@@ -456,7 +456,7 @@ mod tests {
             json!({ "name": "default", "description": "", "config": {}, "devices": {}, "used_by": ["/1.0/instances/app"] }),
         );
         assert_eq!(
-            profile_ensure(&ensure(&socket, "absent", json!({})))
+            profile_ensure(&ensure(&socket, "absent", &json!({})))
                 .expect_err("used")
                 .code,
             "incus.profile_in_use"
@@ -475,7 +475,7 @@ mod tests {
         let error = profile_ensure(&ensure(
             &socket,
             "present",
-            json!({ "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } } }),
+            &json!({ "devices": { "root": { "type": "disk", "path": "/", "pool": "default" } } }),
         ))
         .expect_err("name");
         assert_eq!(error.code, "incus.api_failed");
