@@ -72,6 +72,7 @@ mod unit;
 mod unit_once;
 mod unit_parity;
 mod postgres;
+mod snapshot;
 
 #[cfg(test)]
 mod machine_tests;
