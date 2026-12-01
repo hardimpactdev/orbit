@@ -46,10 +46,14 @@ async fn admit(peer: SocketAddr, node: &str, content: &[u8], key: Key, request_i
         Ok(data) => data,
         Err(details) => return Ok((error(StatusCode::UNPROCESSABLE_ENTITY, "validation.failed", "The request data is invalid.", details), None)),
     };
-    let refused = guard(&protected_ports(&prelude.target).await?, &data.port).map(|protected| {
-        error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.protected_port",
-            &format!("A deny on port {} would block Orbit's port {protected} on this Node.", data.port), json!({}))
-    });
+    // A catalog that PHP's guard would throw on is the refusal too, so store_rule still answers the Linux check first.
+    let refused = match protected_ports(&prelude.target).await? {
+        Ok(ports) => guard(&ports, &data.port).map(|protected| {
+            error(StatusCode::UNPROCESSABLE_ENTITY, "firewall.protected_port",
+                &format!("A deny on port {} would block Orbit's port {protected} on this Node.", data.port), json!({}))
+        }),
+        Err(thrown) => Some(thrown),
+    };
     firewall::store_rule(&prelude.target, &data, Kind::Deny, prelude.consumer, prelude.keyed.as_ref(), request_id, refused).await
 }
 
@@ -82,15 +86,19 @@ fn guard(protected: &[String], port: &str) -> Option<String> {
 
 /// FirewallProtectedPorts::entries' ports, in its order: SSH 22, the public (recovery) SSH port and the VPN port, then the
 /// target's managed desired rules and every role's owned rules (crate::firewall_desired::protected_entries).
-async fn protected_ports(node: &TargetNode) -> laravel::Result<Vec<String>> {
+/// Where PHP's catalog throws, the inner Err is its answer (an API error keeps its status and code, else 500).
+async fn protected_ports(node: &TargetNode) -> laravel::Result<Result<Vec<String>, Answer>> {
     let vpn_port = gateway_db()?
         .query("select value from settings where key = 'vpn.port' and is_secret = 0 order by scope_type = 'gateway' desc limit 1")
         .scalar::<String>()
         .await?
         .unwrap_or_else(|| "51820".to_owned());
     let mut ports = vec!["22".to_owned(), node.public_ssh_port.to_string(), vpn_port];
-    ports.extend(crate::firewall_desired::protected_entries(node.id).await?.into_iter().map(|entry| entry.port));
-    Ok(ports)
+    match crate::firewall_desired::protected_entries(node.id).await {
+        Ok(entries) => ports.extend(entries.into_iter().map(|entry| entry.port)),
+        Err(thrown) => return Ok(Err(thrown.answer())),
+    }
+    Ok(Ok(ports))
 }
 
 #[cfg(test)]

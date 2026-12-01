@@ -11,7 +11,7 @@ inputs:
   type: object
   properties:
     fixture: {type: string, pattern: '^deny-[a-z0-9-]{1,32}$', description: 'The fixture prefix; case N uses <fixture>-cN.'}
-    fx: {type: string, default: /home/orbit/fw-proof/fixture/fx, pattern: '^/.+/fixture/fx$'}
+    fx: {type: string, default: /home/orbit/fw-proof/bundles/b4263220df/fixture/fx, pattern: '^/.+/fixture/fx$'}
     # The Gateway build under proof; fx starts it in each fixture.
     gateway: {type: string, default: /home/orbit/fw-proof/owners/deny/orbit-gateway-laravel-rust-queue}
   required: [fixture]
@@ -254,10 +254,109 @@ jobs:
       message: 'deny-below-narrow-allow: deny ${{ steps["deny"].outputs.stdout.trim() }}; observed ${{ steps["observe"].outputs.stdout.trim() }}'
       severity: high
 
+# Not an approved case, never counted: why deny-below-narrow-allow's unrecorded broad allow cannot stay below the deny,
+# and the placement against a distinct covering broad allow. Step `ufw-tuple` runs stock ufw only: an allow 8443/tcp from
+# anywhere, then the executor's own argv for a deny of the same tuple (crate firewall rule_args), and prints ufw's answer.
+# Then, as the approved case but with the broad allow for any protocol (`ufw allow 8443`, a tuple of its own): the
+# recorded narrow allow, the deny 8443/tcp from any, rows, traffic and a negative.
+- name: deny-below-narrow-allow-variant-anyproto-broad-allow
+  dependsOn: [{job: host-before, condition: {type: succeeded}}, {job: deny-below-narrow-allow, condition: {type: always}}]
+  steps:
+  - name: up
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c10-up-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'eval "$LIB"; up; listen8080; "$FX" target "$FIXTURE" -- ufw allow 8080/tcp >/dev/null; printf " rows="; rows'
+        env: &c10
+          <<: *fx
+          FIXTURE: '${{ inputs.fixture + "-c10" }}'
+  - name: ufw-tuple
+    dependsOn: [{step: up, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c10-tuple-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          printf 'allow=%s|' "$("$FX" target "$FIXTURE" -- ufw allow 8443/tcp | paste -sd',')"
+          printf 'deny=%s|' "$("$FX" target "$FIXTURE" -- ufw insert 1 deny in proto tcp from any to any port 8443 | paste -sd',')"
+          printf 'rows8443=%s|' "$(rows | tr '|' '\n' | grep '^8443' | paste -sd',')"
+          "$FX" target "$FIXTURE" -- ufw --force delete deny in proto tcp from any to any port 8443 >/dev/null
+          printf 'restored=%s' "$([ "$(rows)" = "$BEFORE" ] && echo true || echo false)"
+        env:
+          <<: *c10
+          BEFORE: '${{ steps["up"].outputs.stdout.trim().split(" rows=")[1] }}'
+  - name: setup
+    dependsOn: [{step: ufw-tuple, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c10-setup-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          A=$(admit allow 2 "variant-allow-$FIXTURE" '{"port":"8443","protocol":"tcp","source":"10.231.0.1"}')
+          printf 'allow=%s ' "$(terminal "$(printf '%s' "$A" | cut -d' ' -f2)" | cut -d' ' -f1)"
+          "$FX" target "$FIXTURE" -- ufw allow 8443 >/dev/null
+          probes
+        env: *c10
+  - name: setup holds
+    dependsOn: [{step: setup, condition: {type: succeeded}}]
+    task: {type: assert, expr: 'steps["setup"].outputs.stdout.trim() == "allow=succeeded control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=200:0"', message: 'variant setup: ${{ steps["setup"].outputs.stdout.trim() }}', severity: high}
+  - name: deny
+    dependsOn: [{step: setup holds, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c10-deny-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: 'eval "$LIB"; admit deny 2 "variant-deny-$FIXTURE" ''{"port":"8443","protocol":"tcp"}'''
+        env: *c10
+  - name: observe
+    dependsOn: [{step: deny, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c10-observe-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"; OP=$(printf '%s' "$DENY" | cut -d' ' -f2)
+          printf 'terminal=%s\n' "$(terminal "$OP")"
+          printf 'traffic=%s\n' "$(probes)"
+          printf 'order=%s\n' "$(rows | tr '|' '\n' | grep -E '^8443[/ ]' | grep -v '(v6)' | paste -sd'|')"
+          printf 'bus=%s\n' "$(bus "$OP")"
+          "$FX" target "$FIXTURE" -- ufw delete allow proto tcp from 10.231.0.1 to any port 8443 >/dev/null
+          printf 'negative=port_gateway=%s' "$(p 10.231.0.1 8443)"
+        env:
+          <<: *c10
+          DENY: '${{ steps["deny"].outputs.stdout.trim() }}'
+  # The approved case's intent on a distinct broad allow: narrow allow, then the deny, then the broad allow; only the
+  # narrow source connects; without the narrow allow its source is blocked too.
+  - name: variant-anyproto-broad-allow
+    dependsOn: [{step: observe, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["deny"].outputs.stdout.trim().matches("^202 [0-9]+ queued firewall\\.deny$")
+        && steps["observe"].outputs.stdout.trim().split("\n")[0] == "terminal=succeeded {\"backend\":\"active\"} null null ensure-0:succeeded"
+        && steps["observe"].outputs.stdout.trim().split("\n")[1] == "traffic=control_gateway=200:0 control_app_prod=200:0 port_gateway=200:0 port_app_prod=000:28"
+        && steps["observe"].outputs.stdout.trim().split("\n")[2] == "order=8443/tcp ALLOW IN 10.231.0.1 # orbit|8443/tcp DENY IN Anywhere # orbit|8443 ALLOW IN Anywhere"
+        && steps["observe"].outputs.stdout.trim().split("\n")[4] == "negative=port_gateway=000:28"
+      message: 'variant (uncounted): ufw ${{ steps["ufw-tuple"].outputs.stdout.trim() }}; observed ${{ steps["observe"].outputs.stdout.trim() }}'
+      severity: high
+
 # deny-protected-port: every overlap with 22, the public SSH port 2222 or the VPN port 51820 is refused over HTTP and MCP,
 # before the busy lock (Node 5) and after the platform check (Node 3); nothing recorded, sent or changed.
 - name: deny-protected-port
-  dependsOn: [{job: host-before, condition: {type: succeeded}}, {job: deny-below-narrow-allow, condition: {type: always}}]
+  dependsOn: [{job: host-before, condition: {type: succeeded}}, {job: deny-below-narrow-allow-variant-anyproto-broad-allow, condition: {type: always}}]
   steps:
   - name: up
     task:
@@ -318,9 +417,12 @@ jobs:
       message: 'deny-protected-port: refusals ${{ steps["refusals"].outputs.stdout.trim() }}; after ${{ steps["after"].outputs.stdout.trim() }}'
       severity: high
 
-# deny-protected-role-port: with Node 2 holding the gateway role (managed desired 443 and 4222) and an ingress assignment
-# without a Cluster (no desired rules, but ownedByRole 80 and 443), a deny on each, or on a range covering one, is 422
-# firewall.protected_port over HTTP and MCP with nothing recorded or sent; the adjacent port 81 is admitted.
+# deny-protected-role-port, one source per port so that dropping either source fails exactly one assert.
+# R, role-owned only: Node 2 holds a `pending` gateway assignment (valid without a Cluster). FirewallProtectedPorts::entries
+# reads $node->roles()->get(), every status, and ownedByRole's default branch is forRole: Gateway owns 443
+# (orbit:gateway-https) and 4222 (orbit:gateway-nats while GatewayBus::enabled), NodeFirewallRuleCatalog::forRole.
+# NodeFirewallDesiredRules::forNode reads only active assignments, so neither port is desired (the provenance step shows the
+# desired rules). D, desired only (instanceHostInput orbit:instances-dhcp 67/udp), waits for firewall_desired's port of it.
 - name: deny-protected-role-port
   dependsOn: [{job: host-before, condition: {type: succeeded}}, {job: deny-protected-port, condition: {type: always}}]
   steps:
@@ -333,49 +435,123 @@ jobs:
       inputs:
         run: |-
           eval "$LIB"; up
-          sql "insert into node_roles (node_id, role, status, created_at, updated_at) values (2, 'gateway', 'active', '2026-12-01 00:00:00', '2026-12-01 00:00:00'), (2, 'ingress', 'active', '2026-12-01 00:00:00', '2026-12-01 00:00:00')"
-          printf ' roles=%s before=' "$(sql "select group_concat(role || ':' || ifnull(cluster_id, 'none'), ',') from (select * from node_roles where node_id = 2 order by id)")"
-          counts
+          sql "insert into node_roles (node_id, role, status, created_at, updated_at) values (2, 'gateway', 'pending', '2026-12-01 00:00:00', '2026-12-01 00:00:00')"
+          printf ' roles=%s' "$(sql "select group_concat(role || ':' || status, ',') from node_roles where node_id = 2")"
         env: &c5
           <<: *fx
           FIXTURE: '${{ inputs.fixture + "-c5" }}'
   - name: setup holds
     dependsOn: [{step: up, condition: {type: succeeded}}]
-    task: {type: assert, expr: 'steps["up"].outputs.stdout.trim().matches("^ready " + inputs.fixture + "-c5 roles=gateway:none,ingress:none before=ops=[0-9]+ rules=[0-9]+ steps=0 orders=0$")', message: 'deny-protected-role-port setup: ${{ steps["up"].outputs.stdout.trim() }}', severity: high}
-  - name: refusals
+    task: {type: assert, expr: 'steps["up"].outputs.stdout.trim() == "ready " + inputs.fixture + "-c5 roles=gateway:pending"', message: 'deny-protected-role-port setup: ${{ steps["up"].outputs.stdout.trim() }}', severity: high}
+  # Provenance: the target's desired rules (firewall:list --managed) as `comment:port`, and its role assignments.
+  - name: provenance
     dependsOn: [{step: setup holds, condition: {type: succeeded}}]
     task:
       type: behavior
       behaviorType: command/shell
-      behaviorName: '${{ "fwpd-c5-refusals-" + inputs.fixture }}'
+      behaviorName: '${{ "fwpd-c5-provenance-" + inputs.fixture }}'
       methodName: execute
       inputs:
         run: |-
-          eval "$LIB"; i=0
-          for body in '{"port":"443"}' '{"port":"80","protocol":"tcp","source":"10.231.1.1"}' '{"port":"4222"}' '{"port":"79:81"}' '{"port":"4220:4230","protocol":"udp"}'; do
+          eval "$LIB"
+          printf 'desired=%s roles=%s' "$("$FX" in "$FIXTURE" -- curl --noproxy '*' -sf 'http://127.0.0.1:18431/api/v1/firewall-rules?node=2&managed=1' | jq -r '[.data[0].managed[] | .name + ":" + .port] | join(",")')" \
+            "$(sql "select group_concat(role || ':' || status, ',') from node_roles where node_id = 2")"
+        env: *c5
+  - name: role-owned
+    dependsOn: [{step: provenance, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c5-owned-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        # One line per refusal (`<status> <code> <message>`, then `mcp <isError> <status> <code>`), whether the counts
+        # moved, then the adjacent port's admission and terminal status.
+        run: |-
+          eval "$LIB"; before=$(counts); i=0
+          for body in '{"port":"443"}' '{"port":"4222","protocol":"tcp","source":"10.231.1.1"}' '{"port":"440:450"}' '{"port":"4220:4230","protocol":"udp"}'; do
             i=$((i+1))
-            printf '%s\n' "$(refuse deny 2 "role-$i-$FIXTURE" "$body")"
+            printf '%s\n' "$(refuse deny 2 "role-owned-$i-$FIXTURE" "$body")"
             printf 'mcp %s\n' "$(mcp firewall-deny "$(printf '%s' "$body" | jq -c '{node: 2} + .')")"
           done
-          sleep 1; printf 'after=%s\n' "$(counts)"
-          A=$(admit deny 2 "role-adjacent-$FIXTURE" '{"port":"81","protocol":"tcp"}')
+          sleep 1; printf 'unchanged=%s\n' "$([ "$(counts)" = "$before" ] && echo true || echo false)"
+          A=$(admit deny 2 "role-owned-adjacent-$FIXTURE" '{"port":"444","protocol":"tcp"}')
           printf 'adjacent=%s %s' "$(printf '%s' "$A" | cut -d' ' -f1,3,4)" "$(terminal "$(printf '%s' "$A" | cut -d' ' -f2)" | cut -d' ' -f1)"
         env: *c5
-  - name: deny-protected-role-port
-    dependsOn: [{step: refusals, condition: {type: succeeded}}]
+  # R's own assert. The case's deciding assert, `deny-protected-role-port`, joins D's once D is ported.
+  - name: deny-protected-role-port R role-owned only
+    dependsOn: [{step: role-owned, condition: {type: succeeded}}]
     task:
       type: assert
       expr: >-
-        steps["refusals"].outputs.stdout.trim().split("\n") == [
+        steps["provenance"].outputs.stdout.trim() == "desired=orbit:public-ssh-recovery:2222,orbit:wireguard-members:any roles=gateway:pending"
+        && steps["role-owned"].outputs.stdout.trim().split("\n") == [
           "422 firewall.protected_port A deny on port 443 would block Orbit's port 443 on this Node.", "mcp true 422 firewall.protected_port",
-          "422 firewall.protected_port A deny on port 80 would block Orbit's port 80 on this Node.", "mcp true 422 firewall.protected_port",
           "422 firewall.protected_port A deny on port 4222 would block Orbit's port 4222 on this Node.", "mcp true 422 firewall.protected_port",
-          "422 firewall.protected_port A deny on port 79:81 would block Orbit's port 80 on this Node.", "mcp true 422 firewall.protected_port",
+          "422 firewall.protected_port A deny on port 440:450 would block Orbit's port 443 on this Node.", "mcp true 422 firewall.protected_port",
           "422 firewall.protected_port A deny on port 4220:4230 would block Orbit's port 4222 on this Node.", "mcp true 422 firewall.protected_port",
-          "after=" + steps["up"].outputs.stdout.trim().split(" before=")[1],
-          "adjacent=202 queued firewall.deny succeeded"]
-      message: 'deny-protected-role-port: ${{ steps["refusals"].outputs.stdout.trim() }}; before ${{ steps["up"].outputs.stdout.trim() }}'
+          "unchanged=true", "adjacent=202 queued firewall.deny succeeded"]
+      message: 'deny-protected-role-port R: provenance ${{ steps["provenance"].outputs.stdout.trim() }}; observed ${{ steps["role-owned"].outputs.stdout.trim() }}'
       severity: high
+  # D, desired only: the gateway assignment goes (its 443 would overlap the Instance own-site 443), and Node 2 becomes an
+  # Instance host: instance_bridge 10.253.1.0/24, settings instance_host, an app-dev row. NodeFirewallRuleCatalog::
+  # instanceHostInput then intends orbit:instances-dhcp 67/udp (dhcpInput), and no role owns 67: forRole(AppDev) is [] and
+  # ownedByRole's default branch is forRole.
+  - name: instance-host
+    dependsOn: [{step: role-owned, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c5-instance-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"
+          sql "delete from node_roles where node_id = 2 and role = 'gateway'"
+          sql "update nodes set instance_bridge = '10.253.1.0/24', settings = '{\"instance_host\":true}' where id = 2"
+          sql "insert into node_roles (node_id, role, status, created_at, updated_at) values (2, 'app-dev', 'pending', '2026-12-01 00:00:00', '2026-12-01 00:00:00')"
+          printf 'desired=%s roles=%s' "$("$FX" in "$FIXTURE" -- curl --noproxy '*' -sf 'http://127.0.0.1:18431/api/v1/firewall-rules?node=2&managed=1' | jq -r '[.data[0].managed[] | .name + ":" + .port + "/" + .protocol] | join(",")')" \
+            "$(sql "select group_concat(role || ':' || status, ',') from node_roles where node_id = 2")"
+        env: *c5
+  - name: desired-only
+    dependsOn: [{step: instance-host, condition: {type: succeeded}}]
+    task:
+      type: behavior
+      behaviorType: command/shell
+      behaviorName: '${{ "fwpd-c5-desired-" + inputs.fixture }}'
+      methodName: execute
+      inputs:
+        run: |-
+          eval "$LIB"; before=$(counts); i=0
+          for body in '{"port":"67","protocol":"udp"}' '{"port":"67","protocol":"tcp","source":"10.231.1.1"}' '{"port":"60:70"}'; do
+            i=$((i+1))
+            printf '%s\n' "$(refuse deny 2 "desired-$i-$FIXTURE" "$body")"
+            printf 'mcp %s\n' "$(mcp firewall-deny "$(printf '%s' "$body" | jq -c '{node: 2} + .')")"
+          done
+          sleep 1; printf 'unchanged=%s\n' "$([ "$(counts)" = "$before" ] && echo true || echo false)"
+          A=$(admit deny 2 "desired-adjacent-$FIXTURE" '{"port":"71","protocol":"udp"}')
+          printf 'adjacent=%s %s' "$(printf '%s' "$A" | cut -d' ' -f1,3,4)" "$(terminal "$(printf '%s' "$A" | cut -d' ' -f2)" | cut -d' ' -f1)"
+        env: *c5
+  - name: deny-protected-role-port D desired only
+    dependsOn: [{step: desired-only, condition: {type: succeeded}}]
+    task:
+      type: assert
+      expr: >-
+        steps["instance-host"].outputs.stdout.trim().contains("orbit:instances-dhcp:67/udp")
+        && steps["instance-host"].outputs.stdout.trim().endsWith(" roles=app-dev:pending")
+        && steps["desired-only"].outputs.stdout.trim().split("\n") == [
+          "422 firewall.protected_port A deny on port 67 would block Orbit's port 67 on this Node.", "mcp true 422 firewall.protected_port",
+          "422 firewall.protected_port A deny on port 67 would block Orbit's port 67 on this Node.", "mcp true 422 firewall.protected_port",
+          "422 firewall.protected_port A deny on port 60:70 would block Orbit's port 67 on this Node.", "mcp true 422 firewall.protected_port",
+          "unchanged=true", "adjacent=202 queued firewall.deny succeeded"]
+      message: 'deny-protected-role-port D: provenance ${{ steps["instance-host"].outputs.stdout.trim() }}; observed ${{ steps["desired-only"].outputs.stdout.trim() }}'
+      severity: high
+  - name: deny-protected-role-port
+    dependsOn:
+    - {step: deny-protected-role-port R role-owned only, condition: {type: succeeded}}
+    - {step: deny-protected-role-port D desired only, condition: {type: succeeded}}
+    task: {type: assert, expr: 'true', message: 'deny-protected-role-port: R and D each held', severity: high}
+
 
 # deny-repairs-recorded-drift: the fixture's recorded active deny 9000/tcp has no ufw row; a deny reuses the record and adds
 # both families; a repeat with a fresh key is a successful skip with zero changes and no row changed.
@@ -408,13 +584,13 @@ jobs:
           eval "$LIB"; R='{"port":"9000","protocol":"tcp"}'
           A=$(admit deny 2 "drift-1-$FIXTURE" "$R"); OP=$(printf '%s' "$A" | cut -d' ' -f2)
           printf 'first=%s %s\n' "$(printf '%s' "$A" | cut -d' ' -f1,3,4)" "$(terminal "$OP")"
-          printf 'first_bus=%s\n' "$(bus "$OP" | sed -E 's/ input=[^ ]*//')"
+          printf 'first_bus=%s\n' "$(bus "$OP" | sed -E 's/ input=.* receipts=/ receipts=/')"
           printf 'record=%s\n' "$(sql "select group_concat(id || ',' || status, ';') from firewall_rules where port = '9000'")"
           printf 'rows=%s\n' "$(rows | tr '|' '\n' | grep '^9000/' | paste -sd'|')"
           before=$(rows)
           B=$(admit deny 2 "drift-2-$FIXTURE" "$R"); OP2=$(printf '%s' "$B" | cut -d' ' -f2)
           printf 'second=%s %s\n' "$(printf '%s' "$B" | cut -d' ' -f1,3,4)" "$(terminal "$OP2")"
-          printf 'second_bus=%s\n' "$(bus "$OP2" | sed -E 's/ input=[^ ]*//')"
+          printf 'second_bus=%s\n' "$(bus "$OP2" | sed -E 's/ input=.* receipts=/ receipts=/')"
           printf 'second_rows_same=%s\n' "$([ "$(rows)" = "$before" ] && echo true || echo false)"
           printf 'distinct_ops=%s\n' "$([ "$OP" != "$OP2" ] && echo true || echo false)"
           n=$("$FX" target "$FIXTURE" -- ufw status numbered | grep -E '\] 9000/tcp +DENY IN +Anywhere *(#|$)' | sed -E 's/^\[ *([0-9]+)\].*/\1/')
@@ -604,6 +780,8 @@ jobs:
         run: |-
           eval "$LIB"; K=k-shared
           A=$(admit allow 2 "$K" '{"port":"8443","protocol":"tcp","source":"10.231.0.1"}')
+          # The allow ends first, so the deny meets the Node's lock free.
+          terminal "$(printf '%s' "$A" | cut -d' ' -f2)" >/dev/null
           D=$(admit deny 2 "$K" '{"port":"8080","protocol":"tcp","source":"10.231.1.1"}')
           R=$(admit deny 2 "$K" '{"port":"8080","protocol":"tcp","source":"10.231.1.1"}')
           a=$(printf '%s' "$A" | cut -d' ' -f2); d=$(printf '%s' "$D" | cut -d' ' -f2); r=$(printf '%s' "$R" | cut -d' ' -f2)
@@ -642,6 +820,7 @@ jobs:
   - {job: deny-failed-then-retry, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
   - {job: deny-conflict-with-allow, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
   - {job: deny-key-per-kind, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
+  - {job: deny-below-narrow-allow-variant-anyproto-broad-allow, condition: {type: or, conditions: [{type: succeeded}, {type: failed}, {type: skipped}]}}
   steps:
   - name: down
     task:
@@ -650,13 +829,13 @@ jobs:
       behaviorName: '${{ "fwpd-down-" + inputs.fixture }}'
       methodName: execute
       inputs:
-        run: 'for n in 1 2 3 4 5 6 7 8 9; do timeout 60 "$FX" down "$PREFIX-c$n"; printf "\n"; done'
+        run: 'for n in 1 2 3 4 5 6 7 8 9 10; do timeout 60 "$FX" down "$PREFIX-c$n"; printf "\n"; done'
         env:
           <<: *fx
           PREFIX: '${{ inputs.fixture }}'
   - name: nothing of the fixtures is left
     dependsOn: [{step: down, condition: {type: succeeded}}]
-    task: {type: assert, expr: 'steps["down"].outputs.stdout.trim().split("\n").all(l, l.endsWith(" left=0")) && steps["down"].outputs.stdout.trim().split("\n").size() == 9', message: 'processes of a fixture are left: ${{ steps["down"].outputs.stdout.trim() }}', severity: high}
+    task: {type: assert, expr: 'steps["down"].outputs.stdout.trim().split("\n").all(l, l.endsWith(" left=0")) && steps["down"].outputs.stdout.trim().split("\n").size() == 10', message: 'processes of a fixture are left: ${{ steps["down"].outputs.stdout.trim() }}', severity: high}
   - name: host firewall after
     dependsOn: [{step: down, condition: {type: succeeded}}]
     task:

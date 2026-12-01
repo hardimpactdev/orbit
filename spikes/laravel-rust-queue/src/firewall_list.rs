@@ -26,7 +26,7 @@ use laravel::axum::response::Response;
 use serde_json::{Map, Value, json};
 
 use crate::activity_http::{Answer, NodeRow, active_peer, allows_serving, error, gateway_db, request_id, respond};
-use crate::firewall_desired::{DesiredRule, desired_rules};
+use crate::firewall_desired::{DesiredError, DesiredRule, desired_rules};
 
 pub async fn list(ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     let request_id = request_id(&headers);
@@ -99,7 +99,11 @@ async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, reque
 
     let mut data = Vec::new();
     for node in nodes(&ids).await? {
-        data.push(for_node(&node, managed, live).await?);
+        match for_node(&node, managed, live).await {
+            Ok(entry) => data.push(entry),
+            // An exception of the desired catalog (crate::firewall_desired) answers as PHP renders it.
+            Err(e) => return Ok(e.answer()),
+        }
     }
     Ok((StatusCode::OK, json!({"data": data, "meta": {"request_id": request_id}}), None))
 }
@@ -221,7 +225,7 @@ struct FactRow {
     observed_at: String,
 }
 
-async fn for_node(node: &ListedNode, managed: bool, live: bool) -> laravel::Result<Value> {
+async fn for_node(node: &ListedNode, managed: bool, live: bool) -> Result<Value, DesiredError> {
     let recorded = gateway_db()?
         .query("select id, node_id, label, action, source, protocol, port, status, failed_step, error_code from firewall_rules where node_id = ?")
         .bind(node.id)
