@@ -189,6 +189,8 @@ actions! {
     DockerContainerRead = "docker.container.read", Docker, Node, read_only;
     /// Restart one Docker container at most once per order, through the Docker Engine API (ADR 0271 N3). Its target is the Node.
     DockerContainerRestart = "docker.container.restart", Docker, Node, fenced, once_per_order;
+    /// Converge one Docker image to a digest the order names, or remove it (ADR 0271 N3). Its target is the Node.
+    DockerImageEnsure = "docker.image.ensure", Docker, Node, fenced;
     /// Converge one named Docker volume: present, or absent when it is unused (ADR 0271 N3). Its target is the Node.
     DockerVolumeEnsure = "docker.volume.ensure", Docker, Node, fenced;
     /// Converge keys of one dotenv file (ADR 0271 N3). Its target is the Node.

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::{container_ensure, container_read, container_restart, volume_ensure, Attempt};
+use super::{container_ensure, container_read, container_restart, image_ensure, volume_ensure, Attempt};
 
 #[derive(Clone)]
 struct Container {
@@ -20,6 +20,21 @@ struct Container {
     /// The bytes of one label, to make an inspect as large as a container with large labels.
     label_bytes: usize,
     volumes: Vec<String>,
+    mounts: Vec<HeldMount>,
+    env: Vec<String>,
+}
+
+#[derive(Clone)]
+struct HeldMount {
+    kind: String,
+    source: String,
+    target: String,
+    read_only: bool,
+}
+
+struct HeldImage {
+    name: String,
+    digest: String,
 }
 
 /// One named volume the fake holds. `reported` is the `Name` inspect returns, which differs from the key when the
@@ -39,6 +54,12 @@ struct State {
     volumes: Vec<String>,
     /// Volumes addressed by `docker.volume.ensure`.
     named_volumes: BTreeMap<String, KeptVolume>,
+    /// Images addressed by `docker.image.ensure`, keyed by `name@digest`.
+    images: BTreeMap<String, HeldImage>,
+    /// When set, a pull answers this error in the stream and stores nothing.
+    pull_error: Option<String>,
+    /// The body of each container create, so a test can see an env value reached Docker and nowhere else.
+    create_bodies: Vec<String>,
     requests: Vec<String>,
     runs: u32,
     /// A restart that Docker accepts but that starts no new run.
@@ -94,6 +115,8 @@ impl Fake {
                 image: "redis:7".to_owned(),
                 label_bytes: 0,
                 volumes: Vec::new(),
+                mounts: Vec::new(),
+                env: Vec::new(),
             },
         );
     }
@@ -267,6 +290,30 @@ fn patch(found: &mut Value, pointer: &str, value: Option<Value>) {
     };
 }
 
+fn container_body(state: &State, name: &str) -> Value {
+    let found = &state.containers[name];
+    let mut env = vec!["PATH=/usr/bin".to_owned()];
+    env.extend(found.env.iter().cloned());
+    let mounts: Vec<Value> = found
+        .mounts
+        .iter()
+        .map(|mount| {
+            json!({
+                "Type": mount.kind,
+                "Name": if mount.kind == "volume" { mount.source.clone() } else { String::new() },
+                "Source": if mount.kind == "bind" { mount.source.clone() } else { format!("/var/lib/docker/volumes/{}/_data", mount.source) },
+                "Destination": mount.target,
+                "RW": !mount.read_only,
+            })
+        })
+        .collect();
+    json!({"Id": found.id, "Name": format!("/{name}"), "Image": found.image,
+        "State": {"Status": found.status, "StartedAt": found.started_at},
+        "HostConfig": {"AutoRemove": found.auto_remove},
+        "Mounts": mounts,
+        "Config": {"Image": found.image, "Env": env, "Labels": {"big": "x".repeat(found.label_bytes)}}})
+}
+
 fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&str>, body: &str) -> (u16, Option<Value>) {
     state.requests.push(format!("{method} {target}"));
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -282,6 +329,12 @@ fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&s
     }
     if let Some(rest) = path.strip_prefix("/volumes") {
         return volume_route(state, method, rest, content_type, body);
+    }
+    if path == "/containers/create" {
+        return create_container(state, query, body);
+    }
+    if let Some(rest) = path.strip_prefix("/images") {
+        return image_route(state, method, rest, query);
     }
     let rest = path.strip_prefix("/containers/").unwrap_or_default();
     let (reference, verb) = rest.split_once('/').unwrap_or((rest, ""));
@@ -306,13 +359,7 @@ fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&s
                 let status = state.statuses.remove(0);
                 state.containers.get_mut(&name).expect("found").status = status.to_owned();
             }
-            let found = &state.containers[&name];
-            (
-                200,
-                Some(json!({"Id": found.id, "Name": format!("/{name}"), "State": {"Status": found.status, "StartedAt": found.started_at},
-                    "HostConfig": {"AutoRemove": found.auto_remove},
-                    "Config": {"Image": found.image, "Labels": {"big": "x".repeat(found.label_bytes)}}})),
-            )
+            (200, Some(container_body(state, &name)))
         }
         ("POST", "start" | "stop" | "restart") if state.refuse_changes => (500, Some(json!({"message": "refused"}))),
         // As Docker: a paused container refuses a start; a running or restarting one answers a start 304, as does a stop of a
@@ -384,6 +431,94 @@ fn is_json_content_type(content_type: Option<&str>) -> bool {
     content_type
         .and_then(|value| value.split(';').next())
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|part| {
+        let (found, value) = part.split_once('=')?;
+        (found == key).then(|| percent_decode(value))
+    })
+}
+
+fn create_container(state: &mut State, query: &str, body: &str) -> (u16, Option<Value>) {
+    let name = query_param(query, "name").unwrap_or_default();
+    if name.is_empty() || state.containers.contains_key(&name) {
+        return (409, Some(json!({"message": "name"})));
+    }
+    let spec: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let image = spec.get("Image").and_then(Value::as_str).unwrap_or("").to_owned();
+    let mounts = spec.pointer("/HostConfig/Mounts").and_then(Value::as_array).cloned().unwrap_or_default();
+    let env = spec
+        .get("Env")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
+    let held = mounts
+        .iter()
+        .filter_map(|mount| {
+            Some(HeldMount {
+                kind: mount.get("Type")?.as_str()?.to_owned(),
+                source: mount.get("Source")?.as_str()?.to_owned(),
+                target: mount.get("Target")?.as_str()?.to_owned(),
+                read_only: mount.get("ReadOnly").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect();
+    state.create_bodies.push(body.to_owned());
+    state.runs += 1;
+    let id = format!("made{:04}", state.runs);
+    state.containers.insert(
+        name,
+        Container {
+            id: id.clone(),
+            status: "created".to_owned(),
+            started_at: "2026-11-28T10:00:00.5Z".to_owned(),
+            auto_remove: false,
+            image,
+            label_bytes: 0,
+            volumes: Vec::new(),
+            mounts: held,
+            env,
+        },
+    );
+    (201, Some(json!({"Id": id})))
+}
+
+fn image_route(state: &mut State, method: &str, rest: &str, query: &str) -> (u16, Option<Value>) {
+    if rest == "/create" && method == "POST" {
+        if let Some(message) = state.pull_error.clone() {
+            return (200, Some(json!({"error": message})));
+        }
+        let name = query_param(query, "fromImage").unwrap_or_default();
+        let digest = query_param(query, "tag").unwrap_or_default();
+        if name.is_empty() || digest.is_empty() {
+            return (400, Some(json!({"message": "fromImage"})));
+        }
+        state.images.retain(|_, image| image.name != name);
+        state.images.insert(format!("{name}@{digest}"), HeldImage { name, digest: digest.clone() });
+        return (200, Some(json!({"status": "Pull complete", "id": digest})));
+    }
+    let raw = rest.trim_start_matches('/');
+    let (raw, inspect) = raw.strip_suffix("/json").map_or((raw, false), |raw| (raw, true));
+    let reference = percent_decode(raw);
+    if method == "GET" && inspect {
+        let Some(image) = state.images.get(&reference) else {
+            return (404, Some(json!({"message": "No such image"})));
+        };
+        return (200, Some(json!({"Id": image.digest, "RepoDigests": [format!("{}@{}", image.name, image.digest)]})));
+    }
+    if method == "DELETE" && !inspect {
+        let Some(image) = state.images.get(&reference).map(|image| (image.name.clone(), image.digest.clone())) else {
+            return (404, Some(json!({"message": "No such image"})));
+        };
+        let used = state.containers.values().any(|container| container.image == image.1 || container.image == image.0);
+        if used {
+            return (409, Some(json!({"message": "in use"})));
+        }
+        state.images.remove(&reference);
+        return (200, Some(json!([{"Deleted": reference}])));
+    }
+    (400, None)
 }
 
 fn volume_route(state: &mut State, method: &str, rest: &str, content_type: Option<&str>, body: &str) -> (u16, Option<Value>) {
@@ -1421,4 +1556,161 @@ fn volume_create_rejects_missing_json_content_type_and_client_sends_it() {
 
     assert_eq!(volume_code(&fake.volume_order("present")), Ok(1));
     assert_eq!(fake.volume_data("data").as_deref(), Some(""));
+}
+
+const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const OTHER_DIGEST: &str = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+fn image_code(order: &Value) -> Result<u32, &'static str> {
+    image_ensure(order).map_err(|failure| failure.code)
+}
+
+fn ensure_code(order: &Value) -> Result<u32, &'static str> {
+    container_ensure(order).map_err(|failure| failure.code)
+}
+
+fn image_order(fake: &Fake, state: &str) -> Value {
+    json!({"socket": fake.socket, "name": "redis", "digest": DIGEST, "state": state, "timeout_seconds": 3})
+}
+
+fn create_order(fake: &Fake, state: &str) -> Value {
+    json!({"socket": fake.socket, "name": "web-1", "state": state, "image": DIGEST, "timeout_seconds": 3, "create": true})
+}
+
+fn pulls(fake: &Fake) -> Vec<String> {
+    fake.changing().into_iter().filter(|request| request.starts_with("POST /images/create")).collect()
+}
+
+fn creates(fake: &Fake) -> Vec<String> {
+    fake.changing().into_iter().filter(|request| request.starts_with("POST /containers/create")).collect()
+}
+
+#[test]
+fn an_image_is_pulled_once_and_a_missing_removal_is_zero() {
+    let fake = Fake::new();
+    assert_eq!(image_code(&image_order(&fake, "absent")), Ok(0));
+    assert_eq!(image_code(&image_order(&fake, "absent")), Ok(0));
+    assert_eq!(fake.changing(), Vec::<String>::new());
+
+    assert_eq!(image_code(&image_order(&fake, "present")), Ok(1));
+    assert_eq!(pulls(&fake).len(), 1);
+    assert!(pulls(&fake)[0].contains("fromImage=redis"));
+    assert!(pulls(&fake)[0].contains(&format!("tag={}", DIGEST.replace(':', "%3A"))));
+    assert_eq!(image_code(&image_order(&fake, "present")), Ok(0));
+    assert_eq!(pulls(&fake).len(), 1);
+
+    assert_eq!(image_code(&image_order(&fake, "absent")), Ok(1));
+    assert!(fake.state.lock().expect("state").images.is_empty());
+    let removed = fake.changing();
+    assert_eq!(image_code(&image_order(&fake, "absent")), Ok(0));
+    assert_eq!(fake.changing(), removed);
+}
+
+#[test]
+fn a_failed_pull_is_a_typed_error() {
+    let fake = Fake::new();
+    fake.state.lock().expect("state").pull_error = Some("manifest unknown".to_owned());
+    assert_eq!(image_code(&image_order(&fake, "present")), Err("docker.pull_failed"));
+    assert!(fake.state.lock().expect("state").images.is_empty());
+    assert_eq!(pulls(&fake).len(), 1);
+}
+
+#[test]
+fn create_makes_a_container_once_and_a_repeat_creates_nothing() {
+    let fake = Fake::new();
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
+    assert_eq!(fake.state.lock().expect("state").containers["web-1"].status, "running");
+    assert_eq!(fake.state.lock().expect("state").containers["web-1"].image, DIGEST);
+    assert_eq!(creates(&fake).len(), 1);
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(0));
+    assert_eq!(creates(&fake).len(), 1);
+
+    let stopped = Fake::new();
+    assert_eq!(ensure_code(&create_order(&stopped, "stopped")), Ok(1));
+    assert_eq!(stopped.state.lock().expect("state").containers["web-1"].status, "created");
+    assert!(stopped.changing().iter().all(|request| !request.contains("/start")));
+    assert_eq!(ensure_code(&create_order(&stopped, "stopped")), Ok(0));
+    assert_eq!(creates(&stopped).len(), 1);
+}
+
+#[test]
+fn drift_replaces_the_container_once() {
+    let fake = Fake::new();
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
+    fake.change("web-1", |container| container.image = OTHER_DIGEST.to_owned());
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
+    assert_eq!(fake.state.lock().expect("state").containers["web-1"].image, DIGEST);
+    assert_eq!(creates(&fake).len(), 2);
+    assert!(fake.changing().iter().any(|request| request.starts_with("DELETE /containers/")));
+    let replaced = creates(&fake);
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(0));
+    assert_eq!(creates(&fake), replaced);
+
+    fake.change("web-1", |container| {
+        container.mounts.push(HeldMount { kind: "volume".to_owned(), source: "data".to_owned(), target: "/data".to_owned(), read_only: false });
+    });
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(1));
+    assert!(fake.state.lock().expect("state").containers["web-1"].mounts.is_empty());
+    assert_eq!(ensure_code(&create_order(&fake, "running")), Ok(0));
+}
+
+#[test]
+fn a_bad_mount_fails_before_a_container_is_replaced() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    fake.change("web-1", |container| container.image = OTHER_DIGEST.to_owned());
+    let mut order = create_order(&fake, "running");
+    order["mounts"] = json!([{"type": "bind", "source": "/no/such/orbit-mount", "target": "/data"}]);
+    assert_eq!(ensure_code(&order), Err("docker.mount_invalid"));
+    assert_eq!(fake.requests(), Vec::<String>::new());
+    assert_eq!(fake.state.lock().expect("state").containers["web-1"].image, OTHER_DIGEST);
+    assert_eq!(fake.state.lock().expect("state").containers["web-1"].id, "abc123");
+}
+
+#[test]
+fn an_env_file_of_the_wrong_mode_fails_without_copying_its_bytes() {
+    let fake = Fake::new();
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let path = dir.path().join("env");
+    std::fs::write(&path, "TOKEN=super-secret-value\n").expect("env");
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).expect("mode");
+    let mut order = create_order(&fake, "running");
+    order["env"] = json!(path.display().to_string());
+    let failure = container_ensure(&order).expect_err("a loose env file");
+    assert_eq!(failure.code, "docker.input_invalid");
+    assert_eq!(failure.detail, "env");
+    assert!(!failure.detail.contains("super-secret-value"));
+    assert_eq!(fake.requests(), Vec::<String>::new());
+}
+
+#[test]
+fn env_values_reach_docker_and_stay_out_of_the_result() {
+    let fake = Fake::new();
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let path = dir.path().join("env");
+    std::fs::write(&path, "# kept\n\nTOKEN=super-secret-value\n").expect("env");
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).expect("mode");
+    let mut order = create_order(&fake, "running");
+    order["env"] = json!(path.display().to_string());
+    let result = container_ensure(&order);
+    assert_eq!(result.as_ref().map_err(|failure| failure.code), Ok(&1));
+    assert!(!format!("{result:?}").contains("super-secret-value"));
+    assert!(fake.state.lock().expect("state").create_bodies.iter().any(|body| body.contains("super-secret-value")));
+    assert_eq!(ensure_code(&order), Ok(0));
+    assert_eq!(creates(&fake).len(), 1);
+
+    fake.change("web-1", |container| container.env = vec!["TOKEN=other".to_owned()]);
+    let mut again = create_order(&fake, "running");
+    again["env"] = json!(path.display().to_string());
+    assert_eq!(ensure_code(&again), Ok(1));
+    assert_eq!(fake.state.lock().expect("state").containers["web-1"].env, ["TOKEN=super-secret-value"]);
+}
+
+#[test]
+fn an_image_without_create_or_parity_is_still_refused() {
+    let fake = Fake::new();
+    fake.with("web-1", "abc123", "running");
+    let order = json!({"socket": fake.socket, "name": "web-1", "state": "running", "timeout_seconds": 3, "image": DIGEST});
+    assert_eq!(ensure_code(&order), Err("docker.input_invalid"));
+    assert_eq!(fake.requests(), Vec::<String>::new());
 }

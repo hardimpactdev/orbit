@@ -137,6 +137,41 @@ impl NodeSystem {
         Ok((status, location))
     }
 
+    /// Pulls one image. Docker answers a stream of JSON objects; an object with `error` is a pull failure. The stream is
+    /// not copied into the receipt.
+    pub(crate) fn pull(&self, path: &str) -> Result<(), Failure> {
+        let fail = |detail: String| Failure::new("docker.pull_failed", detail);
+        let stream = self.send("POST", path, &[])?;
+        let mut body = std::io::BufReader::new(Within { stream, system: self }).take(MAX_INSPECT);
+        let head = Self::head(&mut body, "POST", path).map_err(|failure| fail(failure.detail))?;
+        let code = status(&head).map_err(|detail| fail(detail.to_owned()))?;
+        if code != 200 {
+            return Err(fail(format!("HTTP {code}")));
+        }
+        let mut values = serde_json::Deserializer::from_reader(&mut body).into_iter::<Value>();
+        let mut saw = false;
+        loop {
+            match values.next() {
+                Some(Ok(value)) => {
+                    saw = true;
+                    if let Some(message) = value.get("error").and_then(Value::as_str) {
+                        return Err(fail(message.chars().take(200).collect()));
+                    }
+                }
+                Some(Err(error)) if error.is_eof() && saw => break,
+                Some(Err(error)) => return Err(fail(format!("an answer that is not JSON: {error}"))),
+                None => break,
+            }
+        }
+        if !saw {
+            return Err(fail("an empty pull".to_owned()));
+        }
+        if self.remaining().is_none() {
+            return Err(Failure::new(TIMEOUT, format!("POST {path}: past the deadline")));
+        }
+        Ok(())
+    }
+
     /// Reads an answer's headers, up to and including the blank line that ends them, within the deadline.
     fn head(answer: &mut impl std::io::Read, method: &str, path: &str) -> Result<Vec<u8>, Failure> {
         let fail = |detail: &str| Failure::new(API_FAILED, format!("{method} {path}: {detail}"));
@@ -264,4 +299,18 @@ fn parse(raw: &[u8]) -> Result<Answer, String> {
             .map_err(|error| format!("HTTP {status}: an answer that is not JSON: {error}"))?
     };
     Ok(Answer { status, body })
+}
+
+/// Encodes `text` for one path segment or query value.
+pub(crate) fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(char::from(byte)),
+            _ => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
+            }
+        }
+    }
+    out
 }
