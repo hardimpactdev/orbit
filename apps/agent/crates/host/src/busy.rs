@@ -333,7 +333,7 @@ fn plain_number(text: &str, max: u32) -> bool {
     if text.is_empty() || (text.starts_with('0') && text != "0") {
         return false;
     }
-    text.parse::<u32>().ok().is_some_and(|number| number <= max)
+    text.parse::<u32>().is_ok_and(|number| number <= max)
 }
 
 fn open_root(system: &impl System, code: &'static str) -> Result<OwnedFd, Failure> {
@@ -578,7 +578,7 @@ fn matches_asked(asked: &Asked, local: &IpAddr, port: u16) -> bool {
 
 /// `/proc/net/tcp` prints each address little-endian, four bytes at a time. IPv4 is one word and IPv6 is four.
 fn decode_ip(hex: &str) -> Option<IpAddr> {
-    if hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
@@ -592,7 +592,7 @@ fn decode_ip(hex: &str) -> Option<IpAddr> {
         ))),
         16 => {
             let mut out = [0_u8; 16];
-            for (index, word) in bytes.chunks_exact(4).enumerate() {
+            for (index, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
                 let start = index * 4;
                 out[start] = word[3];
                 out[start + 1] = word[2];
