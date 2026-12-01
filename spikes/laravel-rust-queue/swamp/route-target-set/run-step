@@ -137,6 +137,8 @@ case $step in
         if [[ -d $D ]]; then
             mkdir -p "$evidence"
             if [[ -r "$D/keys/gateway.pub" ]]; then cp "$D/keys/gateway.pub" "$evidence/gateway-order-public-key"; fi
+            fx in "$NAME" -- curl --noproxy '*' -fsS --max-time 2 'http://127.0.0.1:18222/jsz?accounts=true&streams=true&consumers=true' \
+                >"$evidence/jetstream-deliveries.json" 2>"$evidence/jetstream-deliveries.err" || true
             if [[ -f $D/accepted.json || -f $evidence/accepted.json ]]; then
                 sqlite3 -json "$D/gateway.sqlite" "select * from operation_engine_steps where operation_id in (select id from operations where kind='route.target_set')" >"$evidence/steps.json"
             fi
