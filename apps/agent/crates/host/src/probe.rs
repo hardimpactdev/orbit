@@ -10,6 +10,7 @@
 //! `/1.0/instances/<name>/state`, read again after each read that would answer: a pid that changed or ended between the two
 //! reads may have named another process's namespace, so that answer is a miss.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -95,7 +96,8 @@ struct Request {
     status: Option<u16>,
     /// A PEM file of CAs curl trusts for this read. Hostname checking stays on.
     ca: Option<String>,
-    /// `host:port:address` for curl `--resolve`. The URL's host name is still checked.
+    /// `host:port:address` for curl `--resolve`. The host and port are the URL's destination.
+    /// The TLS host check stays on.
     resolve: Option<String>,
 }
 
@@ -253,7 +255,10 @@ impl Request {
                 .ca
                 .as_ref()
                 .is_none_or(|path| crate::absolute(path) && crate::bounded(path))
-            && self.resolve.as_ref().is_none_or(|spec| resolve_spec(spec))
+            && self
+                .resolve
+                .as_ref()
+                .is_none_or(|spec| resolve_matches(&self.url, spec))
     }
 
     fn met(&self, body: &[u8]) -> bool {
@@ -531,17 +536,277 @@ fn final_status(request: &Request, status: &[u8]) -> bool {
     }
 }
 
-/// `host:port:address` for `--resolve`: a host name, a port, and an IPv4 address or a bracketed IPv6 address.
-fn resolve_spec(spec: &str) -> bool {
-    let Some((host, rest)) = spec.split_once(':') else {
+/// Whether `spec` is a `--resolve` pin curl will use for `url`.
+///
+/// Curl ignores an entry whose host or port is not the connection it opens, then connects to the URL's own
+/// destination. The host is the one curl stores: a parsed IPv4 form is rewritten, a percent-encoded host is decoded,
+/// and the two names are compared without ASCII case. The port is the URL's port, or 80 for `http` and 443 for
+/// `https`. The address is one `Ipv4Addr`, or one `Ipv6Addr` inside brackets.
+fn resolve_matches(url: &str, spec: &str) -> bool {
+    let Some((host, port)) = resolve_pin(spec) else {
         return false;
     };
-    let Some((port, address)) = rest.split_once(':') else {
+    let Some(destination) = url_endpoint(url) else {
         return false;
     };
-    host_name(host)
-        && port.parse::<u16>().is_ok_and(|port| port > 0)
-        && (ipv4(address) || bracketed_ipv6(address))
+    port == destination.port && host.eq_ignore_ascii_case(&destination.host)
+}
+
+/// `host:port:address` once the address parses and the host is a name curl can look up.
+fn resolve_pin(spec: &str) -> Option<(String, u16)> {
+    let (host, rest) = spec.split_once(':')?;
+    let (port, address) = rest.split_once(':')?;
+    if !host_name(host) || !ip_address(address) {
+        return None;
+    }
+    let port = port.parse::<u16>().ok().filter(|port| *port > 0)?;
+    Some((host.to_owned(), port))
+}
+
+/// An IPv4 address, or an IPv6 address in one pair of brackets. Malformed bracketed text fails here.
+fn ip_address(address: &str) -> bool {
+    match address
+        .strip_prefix('[')
+        .and_then(|body| body.strip_suffix(']'))
+    {
+        Some(inner) => inner.parse::<Ipv6Addr>().is_ok(),
+        None => address.parse::<Ipv4Addr>().is_ok(),
+    }
+}
+
+/// The host and port curl connects to.
+struct Endpoint {
+    host: String,
+    port: u16,
+}
+
+/// The destination curl opens for `url`, in the form its `--resolve` table uses.
+fn url_endpoint(url: &str) -> Option<Endpoint> {
+    let (default_port, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (443, rest)
+    } else {
+        (80, url.strip_prefix("http://")?)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    // Curl takes the host after the first `@`.
+    let hostport = authority
+        .split_once('@')
+        .map_or(authority, |(_, host)| host);
+    if hostport.is_empty() {
+        return None;
+    }
+    let (host, port) = split_host_port(hostport, default_port)?;
+    Some(Endpoint {
+        host: curl_host(&host)?,
+        port,
+    })
+}
+
+/// The host text and the port that follows it. An empty port uses `default_port`, as curl does.
+fn split_host_port(hostport: &str, default_port: u16) -> Option<(String, u16)> {
+    if let Some(body) = hostport.strip_prefix('[') {
+        let (host, after) = body.split_once(']')?;
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            decimal_port(after.strip_prefix(':')?)?
+        };
+        return Some((host.to_owned(), port));
+    }
+    match hostport.split_once(':') {
+        Some((host, "")) => Some((host.to_owned(), default_port)),
+        Some((host, port)) => Some((host.to_owned(), decimal_port(port)?)),
+        None => Some((hostport.to_owned(), default_port)),
+    }
+}
+
+/// A decimal port, the whole string, from 0 to 65535. Leading zeros are decimal, as curl parses them.
+fn decimal_port(text: &str) -> Option<u16> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    u16::try_from(text.parse::<u32>().ok()?).ok()
+}
+
+/// The host curl stores. `None` when curl would reject the URL, so a pin cannot be shown to match.
+fn curl_host(host: &str) -> Option<String> {
+    if let Some(address) = ipv4_form(host) {
+        return Some(address);
+    }
+    let decoded = if host.contains('%') {
+        percent_decode(host)?
+    } else {
+        host.to_owned()
+    };
+    hostname_ok(&decoded).then_some(decoded)
+}
+
+/// Curl's IPv4 rewrite. `Some` is the dotted address it stores. `None` means it keeps the host text.
+///
+/// The parts are `strtoul` base 0: a leading `0` is octal and a leading `0x` is hex. An octet such as `08` stops the
+/// octal parse, so curl does not rewrite that host.
+fn ipv4_form(host: &str) -> Option<String> {
+    let bytes = host.as_bytes();
+    if bytes.first().is_none_or(|byte| *byte == b'[') {
+        return None;
+    }
+    let mut parts = [0u32; 4];
+    let mut count = 0usize;
+    let mut index = 0usize;
+    loop {
+        let (value, len) = curl_u32(&bytes[index..])?;
+        parts[count] = value;
+        index += len;
+        if index == bytes.len() {
+            break;
+        }
+        if bytes.get(index).copied() != Some(b'.') || count == 3 {
+            return None;
+        }
+        count += 1;
+        index += 1;
+    }
+    let octets = match count {
+        0 => [
+            parts[0] >> 24,
+            (parts[0] >> 16) & 0xff,
+            (parts[0] >> 8) & 0xff,
+            parts[0] & 0xff,
+        ],
+        1 if parts[0] <= 0xff && parts[1] <= 0x00ff_ffff => [
+            parts[0],
+            (parts[1] >> 16) & 0xff,
+            (parts[1] >> 8) & 0xff,
+            parts[1] & 0xff,
+        ],
+        2 if parts[0] <= 0xff && parts[1] <= 0xff && parts[2] <= 0xffff => {
+            [parts[0], parts[1], (parts[2] >> 8) & 0xff, parts[2] & 0xff]
+        }
+        3 if parts.iter().all(|part| *part <= 0xff) => parts,
+        _ => return None,
+    };
+    Some(format!(
+        "{}.{}.{}.{}",
+        octets[0], octets[1], octets[2], octets[3]
+    ))
+}
+
+/// One `strtoul(..., 0)` component that fits in `u32`. `None` when curl treats the host as a name instead.
+fn curl_u32(bytes: &[u8]) -> Option<(u32, usize)> {
+    let (value, len) = curl_u64(bytes)?;
+    Some((u32::try_from(value).ok()?, len))
+}
+
+/// `strtoul` base 0 over the leading number. A bare `0x` consumes only the `0`.
+fn curl_u64(bytes: &[u8]) -> Option<(u64, usize)> {
+    if bytes.first().is_none_or(|byte| !byte.is_ascii_digit()) {
+        return None;
+    }
+    if bytes.len() >= 2 && bytes[0] == b'0' && (bytes[1] == b'x' || bytes[1] == b'X') {
+        let hex_len = bytes[2..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_hexdigit())
+            .count();
+        if hex_len == 0 {
+            return Some((0, 1));
+        }
+        let text = std::str::from_utf8(&bytes[2..2 + hex_len]).ok()?;
+        return Some((u64::from_str_radix(text, 16).ok()?, 2 + hex_len));
+    }
+    if bytes[0] == b'0' {
+        let oct_len = bytes
+            .iter()
+            .take_while(|byte| (b'0'..=b'7').contains(byte))
+            .count();
+        let text = std::str::from_utf8(&bytes[..oct_len]).ok()?;
+        return Some((u64::from_str_radix(text, 8).ok()?, oct_len));
+    }
+    let dec_len = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    let text = std::str::from_utf8(&bytes[..dec_len]).ok()?;
+    Some((text.parse().ok()?, dec_len))
+}
+
+/// Curl's host check after percent-decoding: no empty name and none of the characters it rejects.
+fn hostname_ok(name: &str) -> bool {
+    !name.is_empty() && !name.bytes().any(forbidden_in_host)
+}
+
+/// The characters `hostname_check` rejects, including `:`.
+fn forbidden_in_host(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t'
+            | b'\n'
+            | b'\r'
+            | b'/'
+            | b':'
+            | b'#'
+            | b'?'
+            | b'!'
+            | b'@'
+            | b'{'
+            | b'}'
+            | b'['
+            | b']'
+            | b'\\'
+            | b'$'
+            | b'\''
+            | b'"'
+            | b'^'
+            | b'`'
+            | b'*'
+            | b'<'
+            | b'>'
+            | b'='
+            | b';'
+            | b','
+            | b'+'
+            | b'&'
+            | b'('
+            | b')'
+            | b'%'
+    )
+}
+
+/// Curl's URL decode of a host, rejecting a decoded control byte.
+fn percent_decode(host: &str) -> Option<String> {
+    let bytes = host.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && bytes[index + 1].is_ascii_hexdigit()
+            && bytes[index + 2].is_ascii_hexdigit()
+        {
+            let value = (hex_digit(bytes[index + 1]) << 4) | hex_digit(bytes[index + 2]);
+            if value < 0x20 {
+                return None;
+            }
+            out.push(value);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// One hex digit. The caller has already checked `is_ascii_hexdigit`.
+fn hex_digit(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    }
 }
 
 /// A DNS host name: labels of letters, digits and hyphens.
@@ -555,31 +820,6 @@ fn host_name(name: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
-}
-
-/// Four decimal octets, without a leading zero.
-fn ipv4(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('.').collect();
-    parts.len() == 4
-        && parts
-            .iter()
-            .all(|part| (part.len() == 1 || !part.starts_with('0')) && part.parse::<u8>().is_ok())
-}
-
-/// `[ipv6]`: hex digits and colons inside one pair of brackets.
-fn bracketed_ipv6(text: &str) -> bool {
-    let Some(inner) = text
-        .strip_prefix('[')
-        .and_then(|text| text.strip_suffix(']'))
-    else {
-        return false;
-    };
-    (2..=39).contains(&inner.len())
-        && inner.contains(':')
-        && !inner.contains(":::")
-        && inner
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b':')
 }
 
 /// curl's exit code when `--max-filesize` stops a transfer.

@@ -786,7 +786,7 @@ fn a_request_accepts_a_head_and_an_expected_status_with_a_trusted_ca_and_a_resol
         "method": "HEAD",
         "status": 403,
         "ca": "/etc/ssl/certs/ca.pem",
-        "resolve": "example.test:443:192.0.2.10"
+        "resolve": "10.0.0.2:443:192.0.2.10"
     });
     let script = Script::new(vec![answered(b"", "403")]);
     assert_eq!(probe(&script, &order), Ok(Probed { output: None }));
@@ -796,7 +796,7 @@ fn a_request_accepts_a_head_and_an_expected_status_with_a_trusted_ca_and_a_resol
             .any(|pair| pair[0] == flag && pair[1] == value)
     };
     assert!(holds("--cacert", "/etc/ssl/certs/ca.pem"));
-    assert!(holds("--resolve", "example.test:443:192.0.2.10"));
+    assert!(holds("--resolve", "10.0.0.2:443:192.0.2.10"));
     assert!(argv.iter().any(|part| part == "--head"));
     assert!(!argv
         .iter()
@@ -829,7 +829,8 @@ fn a_request_accepts_a_head_and_an_expected_status_with_a_trusted_ca_and_a_resol
     );
     // A bad address, a relative CA and an explicit null refuse before curl runs.
     for input in [
-        json!({"url": URL, "budget_ms": 600, "resolve": "example.test:443:not-an-address"}),
+        json!({"url": URL, "budget_ms": 600, "resolve": "10.0.0.2:443:not-an-address"}),
+        json!({"url": URL, "budget_ms": 600, "resolve": "10.0.0.2:443:[2001:db8::1::2]"}),
         json!({"url": URL, "budget_ms": 600, "ca": "ca.pem"}),
         json!({"url": URL, "budget_ms": 600, "status": null}),
         json!({"url": URL, "budget_ms": 600, "method": "HEAD", "body": "x"}),
@@ -847,9 +848,78 @@ fn a_request_accepts_a_head_and_an_expected_status_with_a_trusted_ca_and_a_resol
     assert_eq!(
         probe(
             &script,
-            &json!({"url": URL, "budget_ms": 600, "status": 403, "resolve": "example.test:443:[2001:db8::1]"})
+            &json!({"url": URL, "budget_ms": 600, "status": 403, "resolve": "10.0.0.2:443:[2001:db8::1]"})
         ),
         Ok(Probed { output: None })
     );
     assert!(!script.curls()[0].iter().any(|part| part == "--insecure"));
+}
+
+#[test]
+fn a_resolve_pin_runs_only_when_its_host_and_port_match_the_url() {
+    let runs = |url: &str, pin: &str| {
+        let script = Script::new(vec![ok("ok")]);
+        assert_eq!(
+            probe(
+                &script,
+                &json!({"url": url, "budget_ms": 600, "resolve": pin})
+            ),
+            Ok(Probed { output: None }),
+            "{url} {pin}"
+        );
+        assert!(
+            script.curls().iter().any(|argv| {
+                argv.windows(2)
+                    .any(|pair| pair[0] == "--resolve" && pair[1] == pin)
+                    && argv.iter().any(|part| part == "--fail")
+            }),
+            "{url} {pin}"
+        );
+    };
+    // The URL host `10.0.0.2` and https port 443. A different host or port never reaches curl.
+    runs(URL, "10.0.0.2:443:192.0.2.10");
+    runs("https://10.0.0.2:8443/health", "10.0.0.2:8443:192.0.2.10");
+    runs("http://example.test/health", "example.test:80:192.0.2.10");
+    runs("https://Example.Test/health", "example.test:443:192.0.2.10");
+    // Curl stores `10.0.0.02` as `10.0.0.2` (octal) and `2130706433` as `127.0.0.1`. `08` is not octal, so it stays.
+    runs("http://10.0.0.02/health", "10.0.0.2:80:192.0.2.10");
+    runs("http://10.0.0.08/health", "10.0.0.08:80:192.0.2.10");
+    runs("http://2130706433/health", "127.0.0.1:80:192.0.2.10");
+    runs("http://127.1/health", "127.0.0.1:80:192.0.2.10");
+    runs("http://0x7f.1/health", "127.0.0.1:80:192.0.2.10");
+    runs("http://example.test:/health", "example.test:80:192.0.2.10");
+    runs("http://ex%61mple.test/health", "example.test:80:192.0.2.10");
+    runs(
+        "http://user:pw@example.test/health",
+        "example.test:80:192.0.2.10",
+    );
+
+    let refuses = |url: &str, pin: &str| {
+        let script = Script::new(vec![ok("ok")]);
+        assert_eq!(
+            probe(
+                &script,
+                &json!({"url": url, "budget_ms": 600, "resolve": pin})
+            )
+            .expect_err("refused")
+            .code,
+            "host.input_invalid",
+            "{url} {pin}"
+        );
+        assert!(script.curls().is_empty(), "{url} {pin}");
+    };
+    refuses(URL, "example.test:443:192.0.2.10");
+    refuses(URL, "10.0.0.2:80:192.0.2.10");
+    refuses(URL, "10.0.0.2:8443:192.0.2.10");
+    refuses("https://10.0.0.2:8443/health", "10.0.0.2:443:192.0.2.10");
+    refuses(URL, "10.0.0.2:443:[2001:db8::1::2]");
+    refuses(URL, "10.0.0.2:443:[2001:db8:::1]");
+    refuses("http://10.0.0.02/health", "10.0.0.02:80:192.0.2.10");
+    refuses("http://10.0.0.08/health", "10.0.0.8:80:192.0.2.10");
+    refuses("http://2130706433/health", "2130706433:80:192.0.2.10");
+    refuses(
+        "http://ex%61mple.test/health",
+        "ex%61mple.test:80:192.0.2.10",
+    );
+    refuses("https://[2001:db8::1]/health", "2001:db8::1:443:192.0.2.10");
 }
