@@ -522,6 +522,200 @@ fn config_apply_never_writes_rejected_sudoers_to_the_live_path() {
     assert!(fs::read_dir(stopped.path("/recovery")).expect("recovery").next().is_none());
 }
 
+#[test]
+fn config_apply_checks_sudoers_includes_against_the_candidate_set() {
+    let mut fake = Fake::new();
+    lock_folder(&fake);
+    fake.write("/etc/sudoers.d/rule", b"old rule\n");
+    fake.write("/etc/sudoers.d/other", b"old other\n");
+    let rule = b"@include other\n";
+    let other = b"root ALL=(ALL) NOPASSWD: ALL\n";
+    let order = sudoers_files(&mut fake, &[SudoersFile { path: "/etc/sudoers.d/rule", bytes: rule, from: Some(b"old rule\n") }, SudoersFile { path: "/etc/sudoers.d/other", bytes: other, from: Some(b"old other\n") }], &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    let saw = std::rc::Rc::new(std::cell::Cell::new(false));
+    let flag = std::rc::Rc::clone(&saw);
+    *fake.on_run.borrow_mut() = Some(Box::new(move |argv| {
+        if argv.first().map(String::as_str) == Some("/usr/sbin/visudo") {
+            flag.set(true);
+            let staged = Path::new(&argv[3]);
+            assert_eq!(fs::read(staged).expect("staged rule"), b"@include other\n");
+            assert_eq!(fs::read(staged.parent().expect("dir").join("other")).expect("staged sibling"), b"root ALL=(ALL) NOPASSWD: ALL\n");
+        }
+    }));
+    assert_eq!(config_apply(&fake, &order), Ok(2));
+    assert!(saw.get(), "visudo ran on the staged rule");
+    assert_eq!(fake.read("/etc/sudoers.d/rule"), rule);
+    assert_eq!(fake.read("/etc/sudoers.d/other"), other);
+
+    // An absolute include names the other managed file. visudo is pointed at the staged copy; the sibling's proposed
+    // bytes are staged at the same relative place, which the mount shows at the absolute path.
+    let mut absolute = Fake::new();
+    lock_folder(&absolute);
+    absolute.write("/etc/sudoers.d/rule", b"old rule\n");
+    absolute.write("/etc/sudoers.d/other", b"old other\n");
+    let rule = b"@include /etc/sudoers.d/other\n";
+    let proposed = b"root ALL=(ALL) NOPASSWD: /bin/ls\n";
+    let during = std::rc::Rc::new(std::cell::Cell::new(false));
+    let during_flag = std::rc::Rc::clone(&during);
+    let live_rule = absolute.path("/etc/sudoers.d/rule");
+    let live_other = absolute.path("/etc/sudoers.d/other");
+    *absolute.on_run.borrow_mut() = Some(Box::new(move |argv| {
+        if argv.first().map(String::as_str) == Some("/usr/sbin/visudo") {
+            during_flag.set(true);
+            let staged = Path::new(&argv[3]);
+            assert_eq!(fs::read(staged).expect("staged rule"), b"@include /etc/sudoers.d/other\n");
+            assert_eq!(fs::read(staged.parent().expect("dir").join("other")).expect("staged other"), b"root ALL=(ALL) NOPASSWD: /bin/ls\n");
+            assert_eq!(fs::read(&live_rule).expect("live rule"), b"old rule\n");
+            assert_eq!(fs::read(&live_other).expect("live other"), b"old other\n");
+        }
+    }));
+    let order = sudoers_files(&mut absolute, &[SudoersFile { path: "/etc/sudoers.d/rule", bytes: rule, from: Some(b"old rule\n") }, SudoersFile { path: "/etc/sudoers.d/other", bytes: proposed, from: Some(b"old other\n") }], &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    assert_eq!(config_apply(&absolute, &order), Ok(2));
+    assert!(during.get());
+}
+
+#[test]
+fn config_apply_refuses_a_sudoers_include_outside_the_candidate_set() {
+    let mut escaped = Fake::new();
+    lock_folder(&escaped);
+    escaped.write("/etc/sudoers.d/rule", b"old rule\n");
+    for rule in [b"@include other\n".as_slice(), b"@include /etc/sudoers.d/other\n".as_slice(), b"#include /etc/passwd\n".as_slice(), b"@include \"unterminated\n".as_slice()] {
+        let order = sudoers_order(&mut escaped, rule, Some(b"old rule\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+        let failure = config_apply(&escaped, &order).expect_err("an include outside the candidate set");
+        assert_eq!(failure.code, "config.validate_failed", "{rule:?} -> {failure:?}");
+    }
+    assert_eq!(escaped.read("/etc/sudoers.d/rule"), b"old rule\n");
+    assert_eq!(escaped.ran("/usr/sbin/visudo"), 0, "an escaping include is refused before visudo");
+    assert_eq!(fs::metadata(escaped.path("/etc/sudoers.d/rule")).expect("meta").mode() & 0o7777, 0o640);
+
+    // A comment that mentions include is not a directive. `#include` with a leading blank is a comment too.
+    let mut comment = Fake::new();
+    lock_folder(&comment);
+    comment.write("/etc/sudoers.d/rule", b"old rule\n");
+    let text = b"# @include /etc/passwd\n  #include /etc/passwd\nroot ALL=(ALL) NOPASSWD: ALL\n";
+    let order = sudoers_order(&mut comment, text, Some(b"old rule\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    assert_eq!(config_apply(&comment, &order), Ok(1));
+    assert_eq!(comment.ran("/usr/sbin/visudo"), 1);
+
+    // `@includedir` reads every eligible file. One that the order does not name is outside the set.
+    let mut directory = Fake::new();
+    lock_folder(&directory);
+    directory.write("/etc/sudoers.d/rule", b"old rule\n");
+    directory.write("/etc/sudoers.d/extra", b"root ALL=(ALL) NOPASSWD: /bin/true\n");
+    let order = sudoers_order(&mut directory, b"@includedir /etc/sudoers.d\n", Some(b"old rule\n"), &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}));
+    let failure = config_apply(&directory, &order).expect_err("includedir reads extra");
+    assert_eq!(failure.code, "config.validate_failed");
+    assert!(failure.detail.contains("/etc/sudoers.d/extra"), "{}", failure.detail);
+    assert_eq!(directory.read("/etc/sudoers.d/extra"), b"root ALL=(ALL) NOPASSWD: /bin/true\n");
+    assert_eq!(directory.ran("/usr/sbin/visudo"), 0);
+
+    // The same directory is closed when every eligible file is in the order. A backup name is not eligible.
+    let mut closed = Fake::new();
+    lock_folder(&closed);
+    closed.write("/etc/sudoers.d/rule", b"old rule\n");
+    closed.write("/etc/sudoers.d/rule.bak", b"not sudoers\n");
+    closed.write("/etc/sudoers.d/other", b"old other\n");
+    let order = sudoers_files(
+        &mut closed,
+        &[
+            SudoersFile { path: "/etc/sudoers.d/rule", bytes: b"@includedir /etc/sudoers.d\n", from: Some(b"old rule\n") },
+            SudoersFile { path: "/etc/sudoers.d/other", bytes: b"root ALL=(ALL) NOPASSWD: ALL\n", from: Some(b"old other\n") },
+        ],
+        &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}),
+    );
+    assert_eq!(config_apply(&closed, &order), Ok(2));
+    assert_eq!(closed.ran("/usr/sbin/visudo"), 1);
+    assert_eq!(closed.read("/etc/sudoers.d/rule.bak"), b"not sudoers\n");
+
+    let host = short_host(&closed.hostname().expect("host"));
+    let named = format!("/etc/sudoers.d/other.{host}");
+    let mut expanded = Fake::new();
+    lock_folder(&expanded);
+    expanded.write("/etc/sudoers.d/rule", b"old rule\n");
+    expanded.write(&named, b"old other\n");
+    let order = sudoers_files(
+        &mut expanded,
+        &[
+            SudoersFile { path: "/etc/sudoers.d/rule", bytes: b"@include other.%h\n", from: Some(b"old rule\n") },
+            SudoersFile { path: &named, bytes: b"root ALL=(ALL) NOPASSWD: ALL\n", from: Some(b"old other\n") },
+        ],
+        &json!({"kind": "sudoers", "file": "/etc/sudoers.d/rule"}),
+    );
+    assert_eq!(config_apply(&expanded, &order), Ok(2), "percent-h names the managed sibling");
+}
+
+#[test]
+fn visudo_reads_the_staged_sibling_and_the_proposed_absolute_include() {
+    if !Path::new("/usr/sbin/visudo").is_file() {
+        return;
+    }
+    // visudo refuses a sudoers directory that is not owned by root. The executor runs as root. A
+    // non-root runner, including CI, re-enters this test through sudo, so the staged directory is
+    // root-owned and both the relative include and the absolute include still run.
+    let root_owned = rustix::process::geteuid().as_raw() == 0;
+    if !root_owned {
+        let output = std::process::Command::new("sudo")
+            .args(["-n", "--"])
+            .arg(std::env::current_exe().expect("the test executable"))
+            .arg("tests::visudo_reads_the_staged_sibling_and_the_proposed_absolute_include")
+            .arg("--exact")
+            .output()
+            .expect("sudo");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "visudo fixture as root: status {} {text} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let root = tempfile::tempdir().expect("root");
+    let stage = root.path().join("stage/sudoers.d");
+    fs::create_dir_all(&stage).expect("stage");
+    fs::write(stage.join("other"), b"root ALL=(ALL) NOPASSWD: /bin/ls\n").expect("other");
+    fs::write(stage.join("rule"), b"@include other\n").expect("rule");
+    let relative = config::run_visudo_mounted(30, &stage.join("rule"), &[]);
+    assert!(relative.is_ok(), "relative include beside -f: {relative:?}");
+
+    let live_dir = root.path().join("live/sudoers.d");
+    fs::create_dir_all(&live_dir).expect("live");
+    let live_other = live_dir.join("other");
+    fs::write(&live_other, b"root ALL=(ALL) NOPASSWD: /bin/old\n").expect("live other");
+    let layout = root.path().join("layout");
+    let staged_other = layout.join("live/sudoers.d/other");
+    fs::create_dir_all(staged_other.parent().expect("parent")).expect("upper");
+    fs::write(&staged_other, b"not sudoers\n").expect("staged other");
+    let staged_rule = layout.join("live/sudoers.d/rule");
+    fs::write(&staged_rule, format!("@include {}\n", live_other.display())).expect("staged rule");
+    let overlays = config::sudoers_overlays(root.path(), &layout, std::slice::from_ref(&live_other)).expect("overlays");
+    let rejected = config::run_visudo_mounted(30, &staged_rule, &overlays);
+    assert!(rejected.is_err(), "absolute include must read the proposed invalid file, not the live one");
+    assert_eq!(fs::read(&live_other).expect("unchanged"), b"root ALL=(ALL) NOPASSWD: /bin/old\n");
+
+    fs::write(&live_other, b"not sudoers\n").expect("live now invalid");
+    fs::write(&staged_other, b"root ALL=(ALL) NOPASSWD: /bin/new\n").expect("staged now valid");
+    let accepted = config::run_visudo_mounted(30, &staged_rule, &overlays);
+    assert!(accepted.is_ok(), "absolute include must read the proposed valid file: {accepted:?}");
+    assert_eq!(fs::read(&live_other).expect("still unchanged"), b"not sudoers\n");
+}
+
+struct SudoersFile<'a> {
+    path: &'a str,
+    bytes: &'a [u8],
+    from: Option<&'a [u8]>,
+}
+
+fn sudoers_files(fake: &mut Fake, files: &[SudoersFile<'_>], validator: &serde_json::Value) -> serde_json::Value {
+    let files = files.iter().map(|file| {
+        json!({"path": file.path, "content": fake.put(file.bytes), "from_sha256": file.from.map(sha256), "owner": {"user": "someone", "group": "someone", "mode": "0440"}})
+    }).collect::<Vec<_>>();
+    json!({"lock": "/tmp-lock/given.lock", "recovery_dir": "/recovery", "files": files, "validators": [validator]})
+}
+
+fn short_host(name: &str) -> String {
+    name.split('.').next().unwrap_or(name).replace('/', "_")
+}
+
 fn sudoers_order(fake: &mut Fake, desired: &[u8], from: Option<&[u8]>, validator: &serde_json::Value) -> serde_json::Value {
     let content = fake.put(desired);
     json!({
