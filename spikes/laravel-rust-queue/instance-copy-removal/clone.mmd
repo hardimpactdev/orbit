@@ -1,0 +1,67 @@
+sequenceDiagram
+  %% Optimized proposal for parent review. Stock PHP and executor pins are in the adjacent brief.
+  %% status: draft
+  %% command: instance:clone
+  %% kind: instance.clone
+  autonumber
+  %% lane CLI icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane EN icon=workflow pill=engine tone=purple
+  %% lane S icon=server pill=executor tone=amber
+  %% lane D icon=server pill=executor tone=purple
+  participant CLI as CLI / MCP<br/>orbit · MCP tools
+  participant GW as Gateway<br/>Laravel API
+  participant EN as Rust Gateway<br/>handler and worker
+  participant S as Source Node<br/>signed executor
+  participant D as Target Node<br/>signed executor
+  CLI->>GW: Clone the candidate<br/>instance:clone · preview name
+  %%> POST /api/v1/instances/{candidate}/clone with node_id, name and preview_name. Branch defaults to the candidate branch. The instance-clone MCP tool dispatches the same request.
+  GW->>EN: Forward authorized clone<br/>CandidateClone · two Nodes
+  %%> PHP authenticates the active peer and checks access to the candidate and proposed destination. Forward the caller, request and idempotency identity on the private handler socket.
+  Note over EN: Reserve the target home<br/>candidate → new Instance
+  %%> Require an active Linux candidate with recorded profile and valid branches, a non-nested Project and an active app-prod destination. Check the one Project home on that Node. A matching completed request returns its successful Operation. A conflicting immutable name, placement, branch, preview or SQLite path refuses.
+  Note over EN: Capture clone and preview<br/>members · Route holds
+  %%> In one admission transaction reserve the target, copy environment with production mode, capture Process and Schedule members, private same-Node pending preview and signing plan. Target the NEW Instance and destination Node. Version the root, hold its serving Node, retain waiting/promotion semantics and refresh the plan on promotion. Bind Rust as owner. Render privileged Git and environment inputs privately.
+  EN-->>GW: Return the Operation ID
+  %%> Return the committed admission to its PHP caller. A queued publication waits for its captured Nodes before dispatch.
+  GW-->>CLI: 202 Accepted<br/>data · meta.request_id
+  %%> The HTTP envelope or MCP poll hint identifies this Operation. Execution can start before the response reaches the caller.
+  GW->>EN: Deliver the durable start<br/>orbit.engine.start
+  %%> After commit the existing durable subscriber dispatches by stored worker owner. Rust reloads the bound plan. Gate the entire candidate on every participating Node’s reported actions and features before its first mutation.
+  Note over EN: Bind each signed order<br/>Node · action · target · step
+  %%> For each host call below, publish one expiring signed order to orbit.node.<node>.orders. The executor verifies the target and reports on orbit.receipts.<node>. PHP delivers the event to the stored Rust owner. Rust persists the matched Operation:step, Node, action, target and terminal output before advancing dependants or acknowledging. Preserve the journal identity across redelivery.
+  par Candidate identity
+  EN->>S: Read candidate Git state<br/>branch · HEAD · changes
+  %%> Read branch/commit and dirty state of the admitted checkout. On the container-default variant inspect its workspace and compare to the recorded seed. The source must have no dirty files or submodules.
+  and Independent source facts
+  EN->>S: Read origin and submodules<br/>host checkout
+  %%> Compare the normalized origin with the admitted repository. Inspect submodules separately. Join these read receipts before creating the destination account or changing its checkout.
+  end
+  EN->>D: Prepare account and home<br/>account · folders · layout marker
+  %%> Create the production account, home/releases and the root-owned layout/prepare marker for this target. Bind UID/GID selection and read actual layout before adopting an existing path. Assigned account/group support is a pin gap.
+  EN->>D: Fetch the selected branch<br/>repository · releases/initial
+  %%> Rust sequences initialization, origin check/configuration, short-lived credential placement, fetch and removal, ref selection, checkout, commit/profile read and application .env link. A retry must identify its own prepare marker. Each resource change needs its own order.
+  EN->>D: Render environment<br/>orbit-env · home .env
+  %%> Protect the home file and link the application to it. Inspect package/lock/version files independently where applicable. A Vite+ Project additionally needs tool selection, install and inventory verification under the admitted user.
+  opt SQLite explicitly selected on a host candidate
+  EN->>S: Snapshot the chosen file<br/>SQLite backup · admitted path
+  %%> Only the selected SQLite file is captured. Link its identity to the target-owned DB attachment and use a private artifact transport. This needs SQLite-specific support.
+  EN->>D: Install the snapshot<br/>home/database.sqlite
+  %%> Wait for the captured snapshot, install with the production account and verify the destination before member installation. Always attempt source snapshot cleanup after use.
+  end
+  EN->>D: Install captured members<br/>Processes and Schedules
+  %%> Compose each admitted production member under this clone ID. Publish and reload individual unit files and verify their specified state. Process members are installed without starting production work. Retain the Schedule installation contract and each indexed outcome.
+  opt Private preview on the clone Node
+  EN->>D: Prepare the Route leaf<br/>accounts · trust · CSR
+  %%> After member installation, read account and trust facts independently, join their checks and request a Node-local key/CSR per leaf. Reuse shared publication steps only for a matching production site plan.
+  D-->>EN: Deliver CSR receipt<br/>subscriber · Operation:step
+  %%> Correlate the Node receipt with the admitted leaf. Rust checks the CSR and signs with the Gateway CA. Only the certificate and required copies leave the signer.
+  EN->>D: Install and publish site<br/>leaf · pool · guarded Caddy
+  %%> Rust orders admitted access, pool, leaf, trust and Caddy changes and awaits each dependent receipt. Production placement and publication semantics require their own parity gate. The Node TLD already answers the hostname.
+  end
+  EN->>D: Verify the clone<br/>commit · protected environment
+  %%> Read and compare target HEAD with the fetched commit, home .env user/orbit-env/0640 and the release link resolving to that file. Probe trusted TLS for the preview from the Gateway. The checkout and candidate commits have separate result fields.
+  Note over EN: Activate Route then clone<br/>one terminal transaction
+  %%> Store ready, branch, commit, PHP/profile, candidate_commit, environment keys, Vite inventory and key-only warnings. Activate the preview before the Instance, complete member projections and release holds. Failure records its step/code on the reserved target and pending preview for the identical retry.
+  CLI->>GW: Read the Operation<br/>operation:show ID
+  %%> Poll the ordinary Operation endpoint for this ID. Read the resulting resource or absence as specified in the proposed case.
