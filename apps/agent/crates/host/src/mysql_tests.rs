@@ -1,5 +1,6 @@
 //! Fake `mysql` and `psql` binaries record argv and stdin and keep the named objects in a state file.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
@@ -7,7 +8,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Value};
 
-use crate::mysql::{mysql_database_ensure, mysql_grant_ensure, mysql_role_ensure};
+use crate::mysql::{
+    escape_grant_database, mysql_database_ensure, mysql_grant_ensure, mysql_role_ensure,
+};
 use crate::NodeSystem;
 
 static PATH_LOCK: Mutex<()> = Mutex::new(());
@@ -99,6 +102,11 @@ if program == "mysql":
             fail("role missing")
         del roles[name]
         save()
+        sys.exit(0)
+    if sql == "SHOW GLOBAL VARIABLES WHERE Variable_name = 'partial_revokes'":
+        mode = state.get("mysql_partial_revokes", "OFF")
+        if mode is not None:
+            sys.stdout.write("partial_revokes\t" + mode + "\n")
         sys.exit(0)
     found = re.fullmatch(r"SELECT .+ FROM mysql\.db WHERE User = '([^']*)' AND Host = '%' AND Db = '([^']*)'", sql)
     if found:
@@ -535,4 +543,226 @@ fn mysql_refuses_a_password_file_that_is_a_link_before_the_client_starts() {
     let error = mysql_database_ensure(&system, &order).expect_err("link");
     assert_eq!(error.code, "mysql.password_unreadable");
     assert!(world.calls().is_empty());
+}
+
+/// Matches a `mysql.db.Db` pattern against a schema name under `partial_revokes=OFF` wildcard semantics.
+fn mysql_wildcard_matches(pattern: &str, schema: &str) -> bool {
+    fn step(pattern: &[u8], schema: &[u8]) -> bool {
+        match pattern.first() {
+            None => schema.is_empty(),
+            Some(b'\\') => match (pattern.get(1), schema.first()) {
+                (Some(escaped), Some(actual)) if escaped == actual => {
+                    step(&pattern[2..], &schema[1..])
+                }
+                _ => false,
+            },
+            Some(b'_') => !schema.is_empty() && step(&pattern[1..], &schema[1..]),
+            Some(b'%') => {
+                step(&pattern[1..], schema) || (!schema.is_empty() && step(pattern, &schema[1..]))
+            }
+            Some(literal) => schema.first() == Some(literal) && step(&pattern[1..], &schema[1..]),
+        }
+    }
+    step(pattern.as_bytes(), schema.as_bytes())
+}
+
+/// Evaluates the privileges `role` holds on `database` from `mysql.db` rows in `state`.
+fn effective_mysql_privileges(
+    state: &Value,
+    role: &str,
+    database: &str,
+    partial_revokes: bool,
+) -> Vec<String> {
+    let mut granted = BTreeSet::new();
+    let Some(entries) = state["mysql_grants"].as_object() else {
+        return Vec::new();
+    };
+    for (key, value) in entries {
+        let Some((entry_role, pattern)) = key.split_once('|') else {
+            continue;
+        };
+        if entry_role != role {
+            continue;
+        }
+        let matches = if partial_revokes {
+            pattern == database
+        } else {
+            mysql_wildcard_matches(pattern, database)
+        };
+        if matches {
+            if let Some(items) = value.as_array() {
+                for item in items {
+                    if let Some(privilege) = item.as_str() {
+                        granted.insert(privilege.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    granted.into_iter().collect()
+}
+
+#[test]
+fn mysql_escape_grant_database_escapes_underscore_and_percent() {
+    assert_eq!(escape_grant_database("app"), "app");
+    assert_eq!(escape_grant_database("app_db"), r"app\_db");
+    assert_eq!(escape_grant_database("my_app_db"), r"my\_app\_db");
+    assert_eq!(escape_grant_database("app%db"), r"app\%db");
+    assert_eq!(escape_grant_database("a_b%c"), r"a\_b\%c");
+}
+
+#[test]
+fn mysql_escapes_grant_wildcards_for_underscore_database_and_leaves_neighbor_untouched() {
+    let world = world(&json!({
+        "mysql_databases": ["app_db", "app1db"],
+        "mysql_roles": {"app": "N"},
+        "mysql_grants": {"app|app1db": ["DELETE", "SELECT"]}
+    }));
+    let system = system();
+    let mut grant = mysql(&world, "app_db", "present");
+    grant["role"] = json!("app");
+    grant["privileges"] = json!(["INSERT", "SELECT"]);
+    assert_eq!(mysql_grant_ensure(&system, &grant).expect("grant"), 1);
+    assert_eq!(mysql_grant_ensure(&system, &grant).expect("replay"), 0);
+
+    let state = world.state();
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app_db", false),
+        vec!["INSERT", "SELECT"]
+    );
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app1db", false),
+        vec!["DELETE", "SELECT"]
+    );
+
+    grant["privileges"] = json!(["SELECT"]);
+    assert_eq!(mysql_grant_ensure(&system, &grant).expect("narrow"), 1);
+    assert_eq!(
+        mysql_grant_ensure(&system, &grant).expect("narrow replay"),
+        0
+    );
+
+    let state = world.state();
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app_db", false),
+        vec!["SELECT"]
+    );
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app1db", false),
+        vec!["DELETE", "SELECT"]
+    );
+
+    let mut revoke = mysql(&world, "app_db", "absent");
+    revoke["role"] = json!("app");
+    assert_eq!(mysql_grant_ensure(&system, &revoke).expect("revoke"), 1);
+    assert_eq!(
+        mysql_grant_ensure(&system, &revoke).expect("revoke replay"),
+        0
+    );
+
+    let state = world.state();
+    assert!(effective_mysql_privileges(&state, "app", "app_db", false).is_empty());
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app1db", false),
+        vec!["DELETE", "SELECT"]
+    );
+
+    let calls = world.calls();
+    assert!(calls
+        .iter()
+        .any(|call| call.stdin == "SHOW GLOBAL VARIABLES WHERE Variable_name = 'partial_revokes'"));
+    assert!(calls
+        .iter()
+        .any(|call| call.stdin == r"GRANT SELECT, INSERT ON `app\_db`.* TO 'app'@'%'"));
+    assert!(calls
+        .iter()
+        .any(|call| call.stdin == r"REVOKE INSERT ON `app\_db`.* FROM 'app'@'%'"));
+    assert!(calls
+        .iter()
+        .any(|call| call.stdin == r"REVOKE SELECT ON `app\_db`.* FROM 'app'@'%'"));
+    assert!(calls
+        .iter()
+        .all(|call| !call.stdin.contains("`app_db`") && !call.stdin.contains("app1db")));
+}
+
+#[test]
+fn mysql_uses_literal_grant_target_when_partial_revokes_is_on() {
+    let world = world(&json!({
+        "mysql_partial_revokes": "ON",
+        "mysql_databases": ["app_db", "app1db"],
+        "mysql_roles": {"app": "N"},
+        "mysql_grants": {"app|app1db": ["DELETE", "SELECT"]}
+    }));
+    let system = system();
+    let mut grant = mysql(&world, "app_db", "present");
+    grant["role"] = json!("app");
+    grant["privileges"] = json!(["INSERT", "SELECT"]);
+    assert_eq!(mysql_grant_ensure(&system, &grant).expect("grant"), 1);
+    assert_eq!(mysql_grant_ensure(&system, &grant).expect("replay"), 0);
+
+    let state = world.state();
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app_db", true),
+        vec!["INSERT", "SELECT"]
+    );
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app1db", true),
+        vec!["DELETE", "SELECT"]
+    );
+
+    let mut revoke = mysql(&world, "app_db", "absent");
+    revoke["role"] = json!("app");
+    assert_eq!(mysql_grant_ensure(&system, &revoke).expect("revoke"), 1);
+    assert_eq!(
+        mysql_grant_ensure(&system, &revoke).expect("revoke replay"),
+        0
+    );
+
+    let state = world.state();
+    assert!(effective_mysql_privileges(&state, "app", "app_db", true).is_empty());
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app1db", true),
+        vec!["DELETE", "SELECT"]
+    );
+
+    let calls = world.calls();
+    assert!(calls
+        .iter()
+        .any(|call| call.stdin == "GRANT SELECT, INSERT ON `app_db`.* TO 'app'@'%'"));
+    assert!(calls
+        .iter()
+        .any(|call| call.stdin == "REVOKE SELECT, INSERT ON `app_db`.* FROM 'app'@'%'"));
+    assert!(calls
+        .iter()
+        .all(|call| !call.stdin.contains(r"app\_db") && !call.stdin.contains("app1db")));
+}
+
+#[test]
+fn mysql_escapes_grant_wildcards_when_partial_revokes_variable_is_absent() {
+    let world = world(&json!({
+        "mysql_partial_revokes": null,
+        "mysql_databases": ["app_db", "app1db"],
+        "mysql_roles": {"app": "N"},
+        "mysql_grants": {"app|app1db": ["DELETE"]}
+    }));
+    let system = system();
+    let mut grant = mysql(&world, "app_db", "present");
+    grant["role"] = json!("app");
+    grant["privileges"] = json!(["SELECT"]);
+    assert_eq!(mysql_grant_ensure(&system, &grant).expect("grant"), 1);
+    assert_eq!(mysql_grant_ensure(&system, &grant).expect("replay"), 0);
+
+    let state = world.state();
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app_db", false),
+        vec!["SELECT"]
+    );
+    assert_eq!(
+        effective_mysql_privileges(&state, "app", "app1db", false),
+        vec!["DELETE"]
+    );
+    let calls = world.calls();
+    assert!(calls
+        .iter()
+        .any(|call| call.stdin == r"GRANT SELECT ON `app\_db`.* TO 'app'@'%'"));
 }
