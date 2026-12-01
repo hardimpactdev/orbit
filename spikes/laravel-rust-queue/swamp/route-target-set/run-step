@@ -33,7 +33,8 @@ https_fact() {
         -sS -H 'Cache-Control: no-cache, no-store' -H 'Pragma: no-cache' -H 'Connection: close' \
         -o "$evidence/observed-$leg_byte.bin" -w '%{http_code} %{remote_ip} %{num_redirects} %{ssl_verify_result}' \
         "https://$domain/$NAME.bin")
-    [[ $facts == "200 $addr 0 0" ]]
+    printf "%s\n" "$facts" >"$evidence/https-$leg_byte.facts"
+    [[ $facts == "200 $addr 0 0" ]] || { printf "unexpected HTTPS facts: %s\n" "$facts" >&2; return 1; }
     cmp "$evidence/expected-$leg_byte.bin" "$evidence/observed-$leg_byte.bin"
     printf 'https=200 address=%s redirects=0 tls_verify=0 marker=%s\n' "$addr" "$leg_byte"
     sha256sum "$evidence/observed-$leg_byte.bin"
@@ -51,26 +52,31 @@ case $step in
             mkdir -p /run/sshd
             chmod 0711 /home/orbit
             install -d -o orbit -g orbit -m 0755 /srv/target-r2/a/public /srv/target-r2/b/public
+            chmod 0755 /srv/target-r2 /srv/target-r2/a /srv/target-r2/b
             install -d -o caddy -g caddy -m 0750 /data/caddy/orbit/hibernation
-            mkdir -p /dev/shm/orbit/hibernation
+            chmod 0755 /data /data/caddy /data/caddy/orbit
+            install -d -m 0755 /dev/shm/orbit /dev/shm/orbit/hibernation
             touch /dev/shm/orbit/hibernation/app-instance-1.awake /dev/shm/orbit/hibernation/app-instance-2.awake
+            chmod 0644 /dev/shm/orbit/hibernation/app-instance-1.awake /dev/shm/orbit/hibernation/app-instance-2.awake
         ' <"$D/keys/fixture-ssh.pub"
         fx target "$NAME" -- sh -ec 'umask 077; cat >/run/proof-ssh-host; /usr/sbin/sshd -h /run/proof-ssh-host -o ListenAddress=10.231.0.2 -o PasswordAuthentication=no -o PermitRootLogin=no -o AllowUsers=orbit' <"$D/keys/host"
         for byte in a b; do
             printf 'Route Target Set R2\000checkout %s\r\n' "$byte" >"$evidence/expected-$byte.bin"
             fx target "$NAME" -- sh -ec 'install -o orbit -g orbit -m 0644 /dev/stdin "$1"' _ "/srv/target-r2/$byte/public/$NAME.bin" <"$evidence/expected-$byte.bin"
+            fx target "$NAME" -- sh -ec 'namei -l "$1"; runuser -u caddy -- sha256sum "$1"' _ "/srv/target-r2/$byte/public/$NAME.bin" >>"$evidence/marker-paths"
         done
+        cp "$D/prior.Caddyfile" "$evidence/prior.Caddyfile"
         # The fixture CA signs A's seed leaf here. The serving Node receives only its own leaf and the public root.
         certdir=$(sed -nE 's#^ +tls ([^ ]*)/cert\.pem .*#\1#p' "$D/prior.Caddyfile" | head -1)
         [[ $certdir =~ ^/etc/caddy/orbit-certificates/[a-zA-Z0-9./_-]+$ ]]
-        fx target "$NAME" -- sh -ec 'install -d -m 0750 -o root -g caddy "$1"; openssl req -new -nodes -newkey rsa:2048 -subj /CN=Orbit -keyout "$1/key.pem" 2>/dev/null; chown root:caddy "$1/key.pem"; chmod 0640 "$1/key.pem"' _ "$certdir" >"$D/a.csr"
+        fx target "$NAME" -- sh -ec 'if [ "${1##*/}" = current ]; then scope=${1%/*}; install -d -m 0750 -o root -g caddy "$scope/versions/0000000000000001"; ln -s versions/0000000000000001 "$1"; else install -d -m 0750 -o root -g caddy "$1"; fi; openssl req -new -nodes -newkey rsa:2048 -subj /CN=Orbit -keyout "$1/key.pem" 2>/dev/null; chown root:caddy "$1/key.pem"; chmod 0640 "$1/key.pem"' _ "$certdir" >"$D/a.csr"
         openssl x509 -req -in "$D/a.csr" -CA "$ca" -CAkey "$D/ca/root.key" -set_serial 31 -days 1 \
             -extfile <(echo "subjectAltName=DNS:$domain") -out "$D/a.pem" 2>/dev/null
         fx target "$NAME" -- sh -ec 'install -m 0644 /dev/stdin "$1/cert.pem"' _ "$certdir" <"$D/a.pem"
         fx target "$NAME" -- sh -ec 'install -m 0644 /dev/stdin /usr/local/share/ca-certificates/orbit-managed-root-ca.crt; update-ca-certificates --fresh >/dev/null' <"$ca"
-        fx target "$NAME" -- sh -ec 'cat >/etc/caddy/Caddyfile; systemctl reload caddy.service; systemctl is-active --quiet caddy.service' <"$D/prior.Caddyfile"
-        cp "$D/prior.Caddyfile" "$evidence/prior.Caddyfile"
+        fx target "$NAME" -- sh -ec 'cat >/etc/caddy/Caddyfile; runuser -u caddy -- caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile; systemctl reload caddy.service; systemctl is-active --quiet caddy.service' <"$D/prior.Caddyfile"
         fx target "$NAME" -- sh -ec 'sha256sum /proc/$(pidof orbit-agent)/exe /proc/$(pidof caddy)/exe' >"$evidence/running-node-binaries"
+        fx in "$NAME" -- sh -ec 'for item in "$1/nats.pid" "$1/worker.pid" "$1/swamp.pid" "$1/routing/fpm.pid"; do if [ -f "$item" ]; then sha256sum "/proc/$(cat "$item")/exe"; fi; done' _ "$D" >"$evidence/running-control-binaries"
         echo "fixture=$NAME selected=$leg"
         ;;
     before)
@@ -129,9 +135,12 @@ case $step in
             if [[ -f $D/accepted.json || -f $evidence/accepted.json ]]; then
                 sqlite3 -json "$D/gateway.sqlite" "select * from operation_engine_steps where operation_id in (select id from operations where kind='route.target_set')" >"$evidence/steps.json"
             fi
-            for log in consumer queue rust worker tap swamp swamp-observer routing/fpm-access routing/fpm routing/caddy target/executor target/manager holder dns; do
+            for log in consumer queue rust worker tap swamp swamp-worker swamp-observer reconcile-clock reconcile-queue routing/fpm-access routing/fpm routing/caddy target/executor target/manager holder dns; do
                 if [[ -f "$D/$log.log" ]]; then cp "$D/$log.log" "$evidence/${log//\//-}.log"; fi
             done
+        fi
+        if [[ -d $D ]]; then
+            fx target "$NAME" -- sh -c 'cat /data/caddy/orbit/hibernation/app-instance-?.log 2>/dev/null || true' >"$evidence/caddy-access.log" || true
         fi
         result=$(fx down "$NAME")
         printf '%s\n' "$result"

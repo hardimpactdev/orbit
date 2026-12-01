@@ -69,12 +69,30 @@ else
     export SWAMP_REPO_DIR="$B/php/swamp"
     launch swamp swamp serve --repo-dir "$SWAMP_REPO_DIR" --host 127.0.0.1 --port 443 --auth-mode none \
         --cert-file "$R/cert" --key-file "$R/key" --no-schedule --enable-internal-api
+    until curl --noproxy '*' -fsS --max-time 1 --cacert "$D/ca/root.pem" https://swamp.orbit/ready >/dev/null 2>&1; do
+        kill -0 "$(cat "$D/swamp.pid")"
+        sleep .2
+    done
+    swamp worker token create "$(basename "$D")" --duration 30m --server wss://swamp.orbit --ca-cert "$D/ca/root.pem" --json \
+        | jq -er .token >"$D/keys/worker-enrollment"
+    launch swamp-worker swamp worker connect wss://swamp.orbit --label role=swamp --concurrency 4 \
+        --ca-cert "$D/ca/root.pem" --token-file "$D/keys/worker-enrollment" --cache-dir "$D/swamp-worker-cache"
+    for _ in {1..100}; do
+        if swamp worker list --server wss://swamp.orbit --ca-cert "$D/ca/root.pem" --json \
+                | jq -e 'any(..|objects; .labels?.role?=="swamp" and (.status=="connected" or .status=="ready" or .status=="online"))' >/dev/null; then
+            break
+        fi
+        sleep .2
+    done
+    kill -0 "$(cat "$D/swamp-worker.pid")"
     launch swamp-observer php artisan orbit:agent-view
+    launch reconcile-clock php artisan schedule:work --no-interaction
+    launch reconcile-queue php artisan queue:work database --queue=operations-prompt,operations --sleep=1 --tries=1 --timeout=150
 fi
 for _ in {1..150}; do
     if grep -q 'consuming receipts' "$D/consumer.log" && grep -q 'nats bus waits for consumer node-2' "$D/target/executor.log" &&
         getent ahostsv4 checkout.target-r2.test | grep -q '10.231.0.2' &&
-        [[ $leg == rust || $(curl --noproxy '*' -sS --max-time 1 --cacert "$D/ca/root.pem" -o /dev/null -w '%{http_code}' https://swamp.orbit/) != 000 ]]; then
+        [[ $leg == rust || $(curl --noproxy '*' -sS --max-time 1 --cacert "$D/ca/root.pem" -o /dev/null -w '%{http_code}' https://swamp.orbit/ready 2>/dev/null) == 200 ]]; then
         php artisan orbit:caddy-build spike-fw-target --dry-run --no-ansi >"$D/prior.Caddyfile"
         echo 'ready: ordinary PHP ingress, private DNS and executor'
         exit 0
