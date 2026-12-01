@@ -288,6 +288,30 @@ The audit rows of the parity requests are identical (26 per side). Only the nest
 
 The `activity-show` behaviour for a missing id is unchanged. The list is not exposed through MCP yet.
 
+## MCP: the `activity-list` tool (`bin/mcp-list-probe.sh`)
+
+`/mcp` now serves two tools, `activity-show` and `activity-list`, from their PHP manifest entries.
+- **`activity-list`:** GET `/api/v1/activities`, query inputs `limit`, `request_id`, `before_id`, `status`, `command`, `caller_node_id`, `target_node_id`, confirmed in the real manifest. Rust builds the inner query with PHP `http_build_query` semantics: a present `null` is skipped, booleans become `1`/`0`, floats use PHP's string form, arrays and objects nest, RFC 1738 encoding. It runs the shared audited list operation (`activity_list::audited_query`).
+- **Bounds:** the query builder is bounded at `max_input_vars` / `max_input_nesting_level` as it recurses, and a bound error goes through the list's own checks and audit (a 422 `details.query` plus a failed audit row).
+- **`activity-show`:** still validates `activity` before dispatch, so an invalid show call never reaches the list.
+
+**Tested** (each side on its own copy of the list fixtures, 0 unexpected differences):
+- **Catalogue:** both entries byte-identical. Rust's catalogue is 2 tools; the show probe was updated and rerun.
+- **Discover, then show:** `activity-list {request_id: <origin>}` returns `[111, 110]` on both sides. Feeding 111 into `activity-show` returns the same row on both, with the origin's request id and `succeeded`.
+- **Correlation:** for the first list call of each caller (127.0.10.2, then 127.0.10.1), both sides returned an inner request id, and each equals that side's only new `activity:list` audit row.
+- **Matching results:** pages and their `before_id` boundary, three filters AND-ed, `limit` as `"2"` / `true` / `2.0` / `null`, an undeclared argument, an empty-object argument, no match, 422s for `limit` 0 / array / `false`+bad status, a non-UUID or object `request_id`, an array `status`, the 403 (`node_access.required` with details), and the outer HTTP 403 for an unknown peer.
+- **Invalid `activity-show {}`:** from 127.0.10.5, a caller with no list sample yet, so a mistaken list success would be its first sampled row. Rust refuses with `validation.failed` and writes **no** `activity:list` row. PHP returns 25 listed rows and writes an `activity:list` row (recorded divergence).
+- **Input bounds (recorded divergences):**
+  - 1001 elements: Rust answers 422 `details.query` through the list path with a failed audit row; PHP answers 422 because `status` must be a string.
+  - 65 nesting levels: Rust answers 422; PHP silently drops `status` and serves an **unfiltered** page.
+
+| verified `tools/call`, median / p95 (100 calls) | PHP (FrankenPHP + Octane) | laravel-rust |
+| --- | --- | --- |
+| list by origin `request_id` | 16.2 / 30.9 ms | 0.38 / 0.46 ms |
+| list page of 25 | 17.0 / 30.0 ms | 0.67 / 0.76 ms |
+| show the found attempt | 14.9 / 31.3 ms | 0.27 / 0.34 ms |
+| list 422 | 16.7 / 27.4 ms | 0.28 / 0.35 ms |
+
 ## Run
 
 ```bash
@@ -302,5 +326,6 @@ bin/mcp-reference.sh                                # record PHP's /mcp referenc
 bin/mcp-probe.sh 100                                # MCP activity-show, PHP vs Rust
 bin/e2e.sh 20                                       # end to end: PHP commit → both pipelines → MCP reads (~1 min)
 bin/list-probe.sh 200                               # activity:list parity, divergences, audit and timings
+bin/mcp-list-probe.sh 100                           # MCP activity-list and the discover-then-show chain
 bin/warm.sh                                         # warm edit loop (restores src/main.rs)
 ```

@@ -143,8 +143,21 @@ fn is_uuid(text: &str) -> bool {
 
 pub async fn list(ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
     let request_id = request_id(&headers);
-    let audit = crate::read_audit::Read::start("activity:list", &request_id, peer, "api/v1/activities".to_owned(), query.as_deref());
-    let (status, body, code) = match list_inner(peer, query.as_deref(), &request_id).await {
+    let (status, body) = audited(peer, &request_id, query.as_deref()).await;
+    respond(status, &request_id, body)
+}
+
+/// The list operation wrapped in the read audit, for the HTTP route.
+pub async fn audited(peer: SocketAddr, request_id: &str, query: Option<&str>) -> (StatusCode, Value) {
+    audited_query(peer, request_id, Ok(query)).await
+}
+
+/// The list operation wrapped in the read audit, for a query that is either given or already known to exceed an input
+/// bound (the MCP tool builds its query under the same bounds). Both answer through the same checks and audit.
+pub async fn audited_query(peer: SocketAddr, request_id: &str, query: Result<Option<&str>, String>) -> (StatusCode, Value) {
+    let audited_query = query.as_ref().ok().copied().flatten();
+    let audit = crate::read_audit::Read::start("activity:list", request_id, peer, "api/v1/activities".to_owned(), audited_query);
+    let (status, body, code) = match list_inner(peer, query, request_id).await {
         Ok(answer) => answer,
         Err(e) => {
             tracing::error!(error = %e, "activity:list failed");
@@ -152,10 +165,10 @@ pub async fn list(ConnectInfo(peer): ConnectInfo<SocketAddr>, RawQuery(query): R
         }
     };
     audit.finish(status.as_u16(), code).await;
-    respond(status, &request_id, body)
+    (status, body)
 }
 
-async fn list_inner(peer: SocketAddr, query: Option<&str>, request_id: &str) -> laravel::Result<Answer> {
+async fn list_inner(peer: SocketAddr, query: Result<Option<&str>, String>, request_id: &str) -> laravel::Result<Answer> {
     let consumer = match active_peer(peer).await? {
         Ok(consumer) => consumer,
         Err(denied) => return Ok(denied),
@@ -164,7 +177,7 @@ async fn list_inner(peer: SocketAddr, query: Option<&str>, request_id: &str) -> 
         return Ok(denied);
     }
 
-    let params = match parse_query(query) {
+    let params = match query.and_then(parse_query) {
         Ok(params) => params,
         Err(bound) => {
             // Explicit refusal at PHP's input bounds, where PHP silently drops the excess.
