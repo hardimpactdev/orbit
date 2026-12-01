@@ -23,7 +23,12 @@ jobs:
           test ! -e "$D"
           "$B/fx" up "$N"
           "$B/fx" in "$N" -- "$B/gateway" "$D" "$OWNER"
-          cat "$B/source.rev"
+          if test "$OWNER" = rust; then
+            cat "$B/candidate/source.rev"
+            stat -c '%a %U %n' "$D/sockets" "$D/sockets/route.sock" "$D/sockets/engine.sock"
+          else
+            cat "$B/source.rev"
+          fi
           A=/home/orbit/fw-proof/bundles/int-78bce7ff1212/artifacts
           sha256sum "$A/orbit-agent" "$A/nats-server" /home/orbit/fw-proof/worker-routing/rust-gateway "$(command -v php)" "$(command -v caddy)" "$(command -v swamp)"
           if test "$OWNER" = rust; then sha256sum "$B/rust-gateway"; fi
@@ -126,6 +131,23 @@ jobs:
       inputs:
         env: *env
         run: 'D=$("$B/fx" path "$N"); "$B/fx" in "$N" -- "$B/observe" "$D" orders'
+  - name: ownership
+    dependsOn: [{step: replacement, condition: *ok}]
+    task:
+      <<: *cmd
+      behaviorName: '${{ "ru-ownership-" + inputs.fixture }}'
+      inputs:
+        env: *env
+        run: |
+          set -eu
+          D=$("$B/fx" path "$N")
+          if test "$OWNER" = rust; then
+            grep -Fx 'family-ingress ["PATCH","/api/v1/routes/1","10.232.0.1",202]' "$D/rust-api.log"
+            test "$(grep -c '^family-ingress ' "$D/rust-api.log")" = 1
+          fi
+          grep -Fx 'PATCH /api/v1/routes/1 202' "$D/fpm-access.log"
+          grep -Fx 'GET /api/v1/operations/1 200' "$D/fpm-access.log" | tail -1
+          grep -Fx 'GET /api/v1/routes/2 200' "$D/fpm-access.log"
   - name: signed-orders
     dependsOn: [{step: counts, condition: *ok}]
     task:
@@ -153,10 +175,16 @@ jobs:
           test "$D" = "$B/runs/$N"
           dest="$B/history/$N"
           mkdir -m700 "$dest"
-          for f in holder.log dns.log target.log target/manager.log target/executor.log nats.log subscriber.log queue.log caddy.log php-fpm.log fpm.log storage/logs/laravel.log; do
+          for f in rust-api.log rust-worker.log fpm-access.log holder.log dns.log target.log target/manager.log target/executor.log nats.log subscriber.log queue.log caddy.log php-fpm.log fpm.log storage/logs/laravel.log; do
             if sudo -n test -f "$D/$f"; then sudo -n head -c 16384 "$D/$f" >"$dest/$(basename "$f")"; fi
           done
-          if test -f "$D/gateway.sqlite"; then python3 "$B/save-plan" "$D" "$dest"; fi
+          if test -f "$D/gateway.sqlite"; then
+            sqlite3 -header -csv "$D/gateway.sqlite" 'select name,node_id,action,status,sends,error_code,case when output="not needed" then output end as skipped_reason from operation_engine_steps order by id' >"$dest/steps.csv"
+            if test "$OWNER" = rust && test -f "$D/accepted.json"; then
+              "$B/fx" in "$N" -- "$B/observe" "$D" orders >"$dest/orders.json"
+            fi
+            if test "$OWNER" = php; then python3 "$B/save-plan" "$D" "$dest"; fi
+          fi
           result=$("$B/fx" down "$N")
           test "$result" = "down $N left=0"
           sudo -n rm -rf --one-file-system -- "$D"

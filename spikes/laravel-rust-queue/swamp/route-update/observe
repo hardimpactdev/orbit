@@ -58,7 +58,8 @@ elif command == 'terminal':
             raise ValueError((status, response))
         row = response['data']
         if row['status'] in ['succeeded','failed','cancelled','timed_out']:
-            print(json.dumps(dict(status=row['status'], result=row.get('result'), error=row.get('error_code'),
+            print(json.dumps(dict(http=status, kind=row['kind'], status=row['status'], result=row.get('result'),
+                                  failed_step=row.get('failed_step'), error=row.get('error_code'),
                                   elapsed_ms=(at-obs['at'])/1e6, poll_ms=100, operation=obs['id'])))
             break
         time.sleep(.1)
@@ -95,7 +96,10 @@ elif command == 'orders':
         else:
             receipts.append([step,body['status']])
     rows = db.execute('select name,action,sends from operation_engine_steps where operation_id=? and node_id>0 and sends>0 order by id',(operation,)).fetchall()
-    matched = collections.Counter((s,a) for s,a in orders)==collections.Counter({(r['name'],r['action']):r['sends'] for r in rows})
+    stored = collections.Counter({(r['name'],r['action']):r['sends'] for r in rows})
+    observed = collections.Counter(map(tuple, orders))
+    mismatch = [dict(step=step, action=action, stored=stored[step,action], observed=observed[step,action])
+                for step,action in (stored | observed) if stored[step,action] != observed[step,action]]
     print(json.dumps(dict(owner=owner or 'php', operation=operation, orders=orders, receipts=receipts,
-                          by_phase_action=[[p,a,c] for (p,a),c in sorted(counts.items())], total=len(orders), matched=matched,
+                          by_phase_action=[[p,a,c] for (p,a),c in sorted(counts.items())], total=len(orders), stored_sends=sum(stored.values()), mismatch=mismatch, matched=stored == observed,
                           receipts_complete=set(s for s,a in orders)==set(s for s,status in receipts))))
