@@ -75,7 +75,7 @@ launch consumer php artisan orbit:engine-consume
 launch queue php artisan queue:work gateway --queue=operation-starts --sleep=1 --tries=1 --timeout=150
 if [[ $leg == rust ]]; then
     launch worker "$B/rust-gateway" engine:worker
-    launch tap "$B/rust-gateway" bus:tap
+    launch tap env SPIKE_TAP_SIGNED_ORDERS=1 "$B/rust-gateway" bus:tap
 else
     mkdir -m 1777 "$D/swamp-tmp"
     sudo -n mount --bind "$D/swamp-tmp" /tmp

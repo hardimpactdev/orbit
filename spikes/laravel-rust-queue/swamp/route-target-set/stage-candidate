@@ -7,14 +7,17 @@ ready="$handoff/ready.json"
 B=/home/orbit/rt-set-r2
 module=spikes/laravel-rust-queue/src/route_target_set.rs
 read_json() { jq -er "$1 | strings | select(length > 0)" "$2"; }
-gateway_commit=$(read_json .gateway.commit "$ready")
-gateway_bin=$(read_json .gateway.path "$ready")
-gateway_sha=$(read_json .gateway.sha256 "$ready")
-executor_commit=$(read_json .executor.commit "$ready")
-executor_bin=$(read_json .executor.path "$ready")
-executor_sha=$(read_json .executor.sha256 "$ready")
+gateway_commit=$(read_json .gateway_source "$ready")
+gateway_bin=$(read_json .gateway_executable.path "$ready")
+gateway_sha=$(read_json .gateway_executable.sha256 "$ready")
+executor_commit=$(read_json .executor_source "$ready")
+executor_bin=$(read_json .executor_executable.path "$ready")
+executor_sha=$(read_json .executor_executable.sha256 "$ready")
 target=$(read_json .commit "$handoff/target-source.json")
 [[ $(jq -er .instance "$ready") == "$ORBIT_INSTANCE_ID" ]]
+[[ $(read_json .node "$ready") == "$ORBIT_NODE" ]]
+[[ $(read_json .target_source "$ready") == "$target" ]]
+[[ $(read_json .executor_executable.feature "$ready") == config.caddy_staged_publication ]]
 [[ $(git rev-parse "$gateway_commit:$module") == "$(git rev-parse "$target:$module")" ]]
 [[ $(sha256sum "$gateway_bin" | cut -d' ' -f1) == "$gateway_sha" ]]
 [[ $(sha256sum "$executor_bin" | cut -d' ' -f1) == "$executor_sha" ]]
