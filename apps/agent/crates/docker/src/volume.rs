@@ -66,7 +66,7 @@ fn present(docker: &NodeSystem, name: &str, found: Option<Inspected>) -> Result<
     }
     let body = serde_json::to_vec(&json!({"Name": name, "Driver": "local"}))
         .expect("a volume name is JSON");
-    match docker.request_with("POST", "/volumes/create", &body)? {
+    match docker.request_json("POST", "/volumes/create", &body)? {
         Answer { status: 201, .. } => {}
         other => return Err(unexpected("/volumes/create", &other)),
     }

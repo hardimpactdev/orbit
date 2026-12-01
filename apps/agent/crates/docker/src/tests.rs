@@ -168,6 +168,10 @@ fn serve(mut stream: UnixStream, state: &Arc<Mutex<State>>) {
     let length = head.lines().find_map(|line| {
         line.split_once(':').and_then(|(key, value)| key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()))
     }).flatten().unwrap_or(0);
+    let content_type = head.lines().skip(1).find_map(|line| {
+        line.split_once(':')
+            .and_then(|(key, value)| key.trim().eq_ignore_ascii_case("content-type").then(|| value.trim().to_owned()))
+    });
     let mut body_bytes = raw.split_off(head_end + 4);
     while body_bytes.len() < length {
         match stream.read(&mut buffer) {
@@ -182,7 +186,7 @@ fn serve(mut stream: UnixStream, state: &Arc<Mutex<State>>) {
     let (method, target) = (parts.next().unwrap_or_default().to_owned(), parts.next().unwrap_or_default().to_owned());
     let (status, body, delay, location) = {
         let mut state = state.lock().expect("state");
-        let (mut status, found) = answer(&mut state, &method, &target, &body_text);
+        let (mut status, found) = answer(&mut state, &method, &target, content_type.as_deref(), &body_text);
         let mut body = found.map(|mut found| {
             if target.ends_with("/json") {
                 for (pointer, value) in &state.patches {
@@ -221,7 +225,7 @@ fn patch(found: &mut Value, pointer: &str, value: Option<Value>) {
     };
 }
 
-fn answer(state: &mut State, method: &str, target: &str, body: &str) -> (u16, Option<Value>) {
+fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&str>, body: &str) -> (u16, Option<Value>) {
     state.requests.push(format!("{method} {target}"));
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == "/containers/json" {
@@ -235,7 +239,7 @@ fn answer(state: &mut State, method: &str, target: &str, body: &str) -> (u16, Op
         return (200, Some(json!(found)));
     }
     if let Some(rest) = path.strip_prefix("/volumes") {
-        return volume_route(state, method, rest, body);
+        return volume_route(state, method, rest, content_type, body);
     }
     let rest = path.strip_prefix("/containers/").unwrap_or_default();
     let (reference, verb) = rest.split_once('/').unwrap_or((rest, ""));
@@ -334,8 +338,17 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn volume_route(state: &mut State, method: &str, rest: &str, body: &str) -> (u16, Option<Value>) {
+fn is_json_content_type(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+}
+
+fn volume_route(state: &mut State, method: &str, rest: &str, content_type: Option<&str>, body: &str) -> (u16, Option<Value>) {
     if method == "POST" && rest == "/create" {
+        if !body.is_empty() && !is_json_content_type(content_type) {
+            return (400, Some(json!({"message": "unsupported Content-Type header: must be 'application/json'"})));
+        }
         let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         let Some(name) = parsed.get("Name").and_then(Value::as_str).filter(|name| !name.is_empty()) else {
             return (400, Some(json!({"message": "bad volume"})));
@@ -1273,4 +1286,24 @@ fn volume_input_is_typed() {
         assert_eq!(volume_code(&order), Err("docker.input_invalid"), "{order}");
         assert_eq!(fake.requests(), Vec::<String>::new(), "{order}");
     }
+}
+
+#[test]
+fn volume_create_rejects_missing_json_content_type_and_client_sends_it() {
+    let fake = Fake::new();
+    let payload = br#"{"Name":"raw","Driver":"local"}"#;
+    let mut raw = UnixStream::connect(&fake.socket).expect("connect to fake docker socket");
+    let request = format!(
+        "POST /volumes/create HTTP/1.0\r\nHost: docker\r\nContent-Length: {}\r\n\r\n",
+        payload.len()
+    );
+    raw.write_all(request.as_bytes()).expect("write request header");
+    raw.write_all(payload).expect("write request body");
+    let mut answer = String::new();
+    raw.read_to_string(&mut answer).expect("read answer");
+    assert!(answer.starts_with("HTTP/1.1 400 "), "{answer}");
+    assert_eq!(fake.volume_data("raw"), None);
+
+    assert_eq!(volume_code(&fake.volume_order("present")), Ok(1));
+    assert_eq!(fake.volume_data("data").as_deref(), Some(""));
 }
