@@ -29,6 +29,11 @@ The list chart and the PHP action’s docblock mention task-VM image-peer rules.
 
 The integrated release passed 56 Rust tests and release Clippy with warnings denied. The repository task check stopped at CI planning because `spikes/` is an unregistered source root. The [earlier allow coverage](evidence/coverage.md) describes the transition from the retired Bash runner. The [spike measurements](../README.md) describe their original binaries and workloads.
 
+## Work that can proceed in parallel
+
+- **Firewall release preparation.** Rehearse a release with its normal PHP workers, authenticated NATS and executor capabilities. The spike engine opens a plain NATS connection. Both implementations subscribe to the same named engine and receipt consumers. Prove that a PHP-owned asynchronous Operation completes alongside a Rust-owned firewall write, with one owner for each receipt and recovery event. Check which target Nodes need PHP's Swamp execution path. [Rust engine](../src/engine.rs) · [PHP engine bus](../../../apps/gateway/app/Infrastructure/Engine/EngineBus.php) · [Gateway setting and target limits](../../../docs/reference/gateway-environment.md#firewall-routing-in-the-development-spike)
+- **Next family candidate.** Activity has two public reads, `activity:list` and `activity:show`, and both have standalone Rust experiments. A family owner can compare the current PHP filters, redaction, paging, grants and read sampling against those handlers and prepare native cases on a separate fixture. To enable the family, prove both reads through the ordinary Gateway and assign a single owner for their Activity records. Activity is still served by PHP in the firewall experiment. [PHP routes](../../../apps/gateway/routes/api/activity.php) · [Earlier Activity probes](../README.md) · [Family migration guide](../../../docs/contributor-guide.md#port-a-gateway-family-to-rust)
+
 ## A fresh fixture
 `fixture/stage-artifacts.sh` copies everything a fixture needs into `artifacts/` (git-ignored) and records its digests in
 `artifacts/manifest.json`. Nothing comes from the retired scripts.
