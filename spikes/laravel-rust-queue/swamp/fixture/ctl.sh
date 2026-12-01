@@ -10,12 +10,17 @@ case $ACTION in
 ufw) in_target chroot "$M" ufw status numbered 2>/dev/null | grep -E '^Status|^\[' ;;
 ufw-disable) in_target chroot "$M" ufw disable >/dev/null 2>&1; echo "ok ufw-disable" ;;
 ufw-enable) in_target chroot "$M" ufw --force enable >/dev/null 2>&1; echo "ok ufw-enable" ;;
-# A ufw whose delete reports success and changes nothing, for remove's "rule still present after delete" case.
+# A ufw whose delete reports success and changes nothing, for remove's "rule still present after delete" case. The
+# target's overlay root is mounted only in the target's own mount namespace, so both act and observe through in_target;
+# each prints what it then observes there.
 ufw-sticky-delete)
-    [ -e "$M/usr/sbin/ufw.real" ] || mv "$M/usr/sbin/ufw" "$M/usr/sbin/ufw.real"
-    printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = delete ] && { echo "Rule deleted"; exit 0; }; done\nexec /usr/sbin/ufw.real "$@"\n' >"$M/usr/sbin/ufw"
-    chmod 0755 "$M/usr/sbin/ufw"; echo "ok ufw-sticky-delete" ;;
-ufw-sticky-delete-off) [ -e "$M/usr/sbin/ufw.real" ] && mv -f "$M/usr/sbin/ufw.real" "$M/usr/sbin/ufw"; echo "ok ufw-sticky-delete-off" ;;
+    in_target sh -c 'M=$1; [ -e "$M/usr/sbin/ufw.real" ] || mv "$M/usr/sbin/ufw" "$M/usr/sbin/ufw.real"
+        printf "#!/bin/sh\n# fx ufw-sticky-delete\nfor a in \"\$@\"; do [ \"\$a\" = delete ] && { echo \"Rule deleted\"; exit 0; }; done\nexec /usr/sbin/ufw.real \"\$@\"\n" >"$M/usr/sbin/ufw"
+        chmod 0755 "$M/usr/sbin/ufw"' _ "$M"
+    in_target sh -c 'grep -q "^# fx ufw-sticky-delete" "$1/usr/sbin/ufw" && [ -x "$1/usr/sbin/ufw.real" ] && echo "ok ufw-sticky-delete wrapper=installed" || echo "ufw-sticky-delete wrapper=absent"' _ "$M" ;;
+ufw-sticky-delete-off)
+    in_target sh -c '[ -e "$1/usr/sbin/ufw.real" ] && mv -f "$1/usr/sbin/ufw.real" "$1/usr/sbin/ufw"; true' _ "$M"
+    in_target sh -c '! grep -q "^# fx ufw-sticky-delete" "$1/usr/sbin/ufw" && [ ! -e "$1/usr/sbin/ufw.real" ] && echo "ok ufw-sticky-delete-off wrapper=removed" || echo "ufw-sticky-delete-off wrapper=present"' _ "$M" ;;
 restart-serve) stop_pid serve; start_serve "${1:-}" && echo "ok restart-serve" || echo "serve not listening" ;;
 restart-engine) stop_pid engine; start_engine engine "$E/engine.log" "${1:-}" "${2:-3000}" && echo "ok restart-engine" || echo "engine not ready" ;;
 start-engine2) start_engine engine2 "$E/engine2.log" "${1:-}" "${2:-3000}" && echo "ok start-engine2" || echo "engine2 not ready" ;;
