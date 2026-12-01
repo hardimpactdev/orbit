@@ -434,28 +434,33 @@ fn container_body(state: &State, name: &str) -> Value {
     body
 }
 
+/// `GET /containers/json`. A volume filter names the containers that mount it. Without `all=1` Docker
+/// lists running containers only, so a stopped container is invisible.
+fn list_containers(state: &State, query: &str) -> (u16, Option<Value>) {
+    if let Some(wanted) = volume_filter(query) {
+        let found: Vec<Value> = state
+            .containers
+            .iter()
+            .filter(|(_, container)| container.volumes.iter().any(|volume| volume == &wanted))
+            .map(|(name, _)| json!({"Names": [format!("/{name}")]}))
+            .collect();
+        return (200, Some(json!(found)));
+    }
+    let all = query.split('&').any(|part| part == "all=1");
+    let found: Vec<Value> = state
+        .containers
+        .iter()
+        .filter(|(_, container)| all || container.status == "running")
+        .map(|(name, container)| json!({"Id": container.id, "Names": [format!("/{name}")], "ImageID": container.image, "State": container.status}))
+        .collect();
+    (200, Some(json!(found)))
+}
+
 fn answer(state: &mut State, method: &str, target: &str, content_type: Option<&str>, body: &str) -> (u16, Option<Value>) {
     state.requests.push(format!("{method} {target}"));
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     if path == "/containers/json" {
-        if let Some(wanted) = volume_filter(query) {
-            let found: Vec<Value> = state
-                .containers
-                .iter()
-                .filter(|(_, container)| container.volumes.iter().any(|volume| volume == &wanted))
-                .map(|(name, _)| json!({"Names": [format!("/{name}")]}))
-                .collect();
-            return (200, Some(json!(found)));
-        }
-        // Without `all=1` Docker lists running containers only, so a stopped container is invisible.
-        let all = query.split('&').any(|part| part == "all=1");
-        let found: Vec<Value> = state
-            .containers
-            .iter()
-            .filter(|(_, container)| all || container.status == "running")
-            .map(|(name, container)| json!({"Id": container.id, "Names": [format!("/{name}")], "ImageID": container.image, "State": container.status}))
-            .collect();
-        return (200, Some(json!(found)));
+        return list_containers(state, query);
     }
     if let Some(rest) = path.strip_prefix("/volumes") {
         return volume_route(state, method, rest, content_type, body);
