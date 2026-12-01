@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{archive_pack, archive_unpack, Interrupt, SwapArchive};
+use super::{archive_pack, archive_unpack, Interrupt, SwapAncestor, SwapArchive};
 use crate::{sha256, Failure, System};
 
 /// A scratch root. Archive unpack runs no command and reads no blob.
@@ -1044,4 +1044,41 @@ fn a_pack_does_not_follow_a_link_out_of_the_directory() {
     let again = archive_pack(&root, &input).expect("repeat");
     assert_eq!(again.changes, 0);
     assert_eq!(again.sha256, packed.sha256);
+}
+
+#[test]
+fn the_published_archive_is_the_directory_that_was_checked() {
+    let root = root();
+    fs::create_dir_all(root.path("/work/live/tree")).expect("tree");
+    write_file(&root, "/work/live/tree/keep", b"yes");
+    fs::create_dir_all(root.path("/decoy/live/tree")).expect("decoy");
+    write_file(&root, "/decoy/live/tree/keep", b"NO");
+    let checked = inode(&root, "/work/live");
+    let _guard = SwapAncestor::after_open(
+        &root.path("/work"),
+        &root.path("/parked"),
+        &root.path("/decoy"),
+    );
+    let input = json!({
+        "source": "/work/live/tree",
+        "archive": "/work/live/out.tar",
+        "format": "tar",
+        "mode": "0644"
+    });
+    let packed = archive_pack(&root, &input).expect("pack");
+    assert_eq!(packed.changes, 1);
+    assert_eq!(packed.entries, 1);
+    let published = root.path("/parked/live/out.tar");
+    assert!(
+        published.is_file(),
+        "the archive is in the checked directory"
+    );
+    assert_eq!(inode(&root, "/parked/live"), checked);
+    assert!(!root.path("/decoy/live/out.tar").exists());
+    assert!(!root.path("/work/live/out.tar").exists());
+    let bytes = fs::read(&published).expect("archive");
+    assert_eq!(sha256(&bytes), packed.sha256);
+    assert!(bytes.windows(3).any(|window| window == b"yes"));
+    assert!(!bytes.windows(2).any(|window| window == b"NO"));
+    assert_eq!(mode(&root, "/parked/live/out.tar"), 0o644);
 }

@@ -614,6 +614,8 @@ So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is
 
 `archive.pack` writes one archive file from one directory. The input is `{"source", "archive", "format", "mode"}`. `source` and `archive` are absolute paths. `format` is `tar` or `tar.gz`. `mode` is four octal digits from `0000` to `0777`. The archive must not sit inside the source. This primitive does not copy the file to another machine, and it does not check a remote identity. The directory is the one the order names: a checkout's git exclusions stay in the Operation.
 
+The overlap check resolves the source directory and the archive parent, and it refuses when those locations overlap. The pack then opens those two directories and holds the handles. Listing, the scratch file and publication use the handles. A later change to an ancestor leaves the pack on those handles, and the published file stays in the directory that was checked.
+
 It walks the directory without following a link. Names at each level are sorted, and a directory is written before its children. A later name of the same file is a hard link to the first. Owners and times are cleared. Permission bits are the file's own, masked to `0777`. A socket, a fifo or a device is refused. The archive is written beside its final name and moved into place only when its bytes differ.
 
 | Answer | When |
