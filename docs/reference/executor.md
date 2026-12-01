@@ -796,7 +796,9 @@ It joins the host family and the Gateway's signable actions. No flow sends it ye
 
 The input is an object `{"link", "servers", "domains", "default_route"}`. `link` is an interface name of 1 to 15 bytes. It starts with a letter or digit, holds only letters, digits, `_`, `.`, `:` and `-`, and is not all digits. `servers` holds up to 8 IP addresses, in order, with no duplicate. `domains` holds up to 512 routing domains, in order, with no duplicate. Each domain is `~.` or `~` plus a lower-case DNS name of at most 253 bytes. `default_route` is a boolean. Any other shape, an array included, refuses `host.input_invalid` before a command runs.
 
-The read and the change use three fixed commands, each with the link as its own argument: `resolvectl dns`, `resolvectl domain` and `resolvectl default-route`. A line `Link <index> (<name>): <values>` names one link, and the words after the colon are the values. The primitive takes the line whose name is the order's link and ignores every other line, including `Global:` and every other link. Servers match as IP addresses, so `2001:db8::1` and `2001:0db8::1` are the same server. Domains match as text, in order. The flag is `yes` or `no`.
+The read and the change use three fixed commands, each with the link as its own argument: `resolvectl dns`, `resolvectl domain` and `resolvectl default-route`. A line `Link <index> (<name>): <values>` names one link, and the words after the colon are the values. The primitive takes the line whose name is the order's link and ignores every other line, including `Global:` and every other link. Servers match as plain IP addresses, so `2001:db8::1` and `2001:0db8::1` are the same server. Domains match as text, in order. The flag is `yes` or `no`.
+
+A server `resolvectl` prints with a port, a TLS server name or an interface index is a different endpoint. The primitive replaces that endpoint with the requested plain address.
 
 A setting that already matches is left alone. A setting that differs is replaced by one command:
 
@@ -808,7 +810,7 @@ A setting that already matches is left alone. A setting that differs is replaced
 
 The empty argument is fixed in the Rust code. It is how resolvectl clears a list. The order carries no command and no shell string. Each call has a 10 s limit. A change runs in a clean environment whose `PATH` is `/usr/sbin:/usr/bin:/sbin:/bin`.
 
-A command that fails stops the order. No later command runs, and no argument names another link. The three settings are read back. A read-back that differs fails `resolved.not_converged`. A command that cannot run, a link the output does not name, a link named twice, or a value that is not an address or `yes` or `no` fails `resolved.ensure_failed`. A retry changes only what still differs.
+A command that fails stops the order. No later command runs, and no argument names another link. The three settings are read back. A read-back that differs fails `resolved.not_converged`. A command that cannot run, a link the output does not name, a link named twice, a server that is not a plain or extended address, or a flag that is not `yes` or `no`, fails `resolved.ensure_failed`. A retry changes only what still differs.
 
 It meets the [five conditions](#what-a-primitive-may-be):
 
