@@ -558,26 +558,28 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 | `machine.reboot_failed` | The reboot cannot read the boot id, cannot write, sync, or read back the marker, or `/usr/bin/systemctl reboot` fails |
 #### An archive
 
-`archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing. The archive and the destination must not be the same path, and neither may sit inside the other.
+`archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing. The executor resolves each parent directory and refuses when the archive and the destination are the same location or one lies inside the other.
 
 The archive is a file `file.ensure` has already placed, from a blob or from `source_path`. This primitive takes no URL and downloads nothing. A release that fetches on the Node still uses `file.ensure` for the bytes, and a later `file.ensure` for the activation link. An https source on this primitive would be a second fetch, and the download would have to be removed afterwards. A local path expresses both, so the order carries a path.
 
-It opens the archive without following a link and hashes the whole file before any write. It hashes the file again after it has read the entries, and again after it has staged them. A file that changes between those reads answers `archive.unpack_failed`. The destination's parent must already be a directory.
+It opens the archive without following a link and copies the bytes to a private snapshot, hashing them as it copies. The digest is checked against that snapshot. The manifest and the extraction read only the snapshot. The destination's parent must already be a directory.
 
 | Answer | When |
 | --- | --- |
-| `0` | The destination already holds the archive's tree, so the directory is not replaced |
+| `0` | The destination, root included, already has this owner, mode and tree, so nothing is replaced |
 | `1` | The staged tree was renamed into place |
-| `host.input_invalid` | The input is outside the admitted shape, or the archive and the destination overlap |
-| `archive.digest_mismatch` | The file's hash differs. Nothing is written |
-| `archive.entry_refused` | An entry is not a safe file, directory or link inside the destination. Nothing is written |
-| `archive.unpack_failed` | A read, a write, a read-back or a changed archive fails. A symlink, or anything but a directory, at the destination is left as it is |
+| `host.input_invalid` | The input is outside the admitted shape, or the resolved locations overlap |
+| `archive.digest_mismatch` | The snapshot hash differs and nothing is written |
+| `archive.entry_refused` | An entry is not a safe file, directory or link inside the destination |
+| `archive.unpack_failed` | A read, write or read-back fails before commit and the previous tree is restored. Anything other than a directory at the destination is left as it is |
+| `archive.restore_failed` | The previous tree could not be restored after that failure |
+| `archive.cleanup_failed` | The new tree is committed and removing the previous tree failed |
 
-The first pass accepts only regular files, directories, symlinks and hard links. An absolute path, a `..` component, a link whose target leaves the destination, a hard link that is not a regular file in the archive, a duplicate path, a device, a fifo or a sparse entry is refused. A path of `.` is the destination itself and is skipped. Pax and GNU long-name headers are metadata. An archive of more than 1,000,000 entries, or more than 8 GiB of entry bytes, is refused.
+Only regular files, directories, symlinks and hard links are accepted. An absolute path, a `..` component, a hard link that is not a regular file in the archive, a duplicate path, a device, a fifo or a sparse entry is refused. A symlink is resolved through the archive's other symlinks for at most 40 hops, and a chain that leaves the destination is refused. A path of `.` is the destination itself and is skipped. Pax and GNU long-name headers are metadata. More than 1,000,000 entries, or more than 8 GiB of entry bytes, is refused.
 
-A file matches by its permission bits and its SHA-256. A directory matches by its permission bits. A symlink matches by its target bytes. A hard link matches as the file it names. Bits above `0777` are cleared, so setuid, setgid and sticky do not count. Owners stay the executor's. A directory the archive does not name is mode `0755`.
+Comparison walks the destination against that manifest and stops at the first difference, so an unrelated file is not read. A file matches by its SHA-256, the executor's ownership and its full mode, with setuid, setgid and sticky clear. A directory matches by the executor's ownership and its full mode. The destination root is owned by the executor and is mode `0755`. A symlink matches by its target and the executor's ownership. A hard link matches as the file it names. A directory the archive does not name is mode `0755`.
 
-A tree that differs is built in a private directory beside the destination. The archive is read again, the stage is checked against the same manifest, the stage's mode is set to `0755`, and one rename moves it into place. When the destination is absent, that rename is the only change of the name. When the destination is a different directory, the two directories exchange names and the previous tree is then removed. A failure before that rename removes only the stage, so the previous tree stays.
+A tree that differs is built beside the destination from the snapshot. The stage is checked against the same manifest, its mode is set to `0755`, and one rename moves it into place. When the destination is absent, that rename is the only change of the name. When the destination is a different directory, the two directories exchange names. The previous tree is kept until the destination reads back and the parent directory is synced. A failure before that commit restores the previous tree. Removing the previous tree after the commit is `archive.cleanup_failed`, and the new tree stays.
 
 So `archive.unpack` meets the [five conditions](#what-a-primitive-may-be). It is one destination directory. The name holds no Orbit path. The order sends the paths, the digest and the format. It reads the tree, changes it only where it differs, and reads it back. The format is a named field, and the primitive runs no command.
 
