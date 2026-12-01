@@ -151,7 +151,7 @@ The catalogue is the full set of primitives that the Operations on the engine ne
 | `hostname.ensure` | The host name of the machine the executor runs on: the kernel's and `/etc/hostname` | Built; [its contract](#the-host-name) | The host name steps of `instance.start` and `instance.names` |
 | `http.probe` | One HTTP answer, read with a bounded wait and a typed expectation, on the Node or in one Incus instance's network namespace (feature `http.probe.at`) | Built | The Caddy read-back of `route.withdraw_site`; the readiness waits of `instance.t3` and `instance.fleet_ready` |
 | `incus.acl.ensure` | One network ACL | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
-| `incus.acl.read` | One network ACL: its description, configuration, rules and users, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
+| `incus.acl.read` | One network ACL: its owner, description, configuration, rules, users and ETag, or its absence, read only | Built; [its contract](#incusaclread) | The read a flow takes before it writes that ACL |
 | `incus.device.ensure` | One device of one Incus instance | Built; [the incus family](#the-incus-family) | The rest of `instance.clone`, `instance.copy_volume`, `instance.spare_volume`, their removal in `instance.destroy` |
 | `incus.instance.ensure` | One Incus instance: copied from a snapshot, running, stopped or absent. Features: a forced stop from `Frozen` (`incus.instance.stop_frozen`), a socket inside a root (`incus.socket_root`), `config` (`incus.instance.ensure_config`), [the id-map shift](#the-id-map-shift) (`incus.instance.unshift`) | Built; [its contract](#the-incus-family) | The copy in `instance.clone`, `instance.start`, `instance.stop`, the removal in `instance.destroy`, the guest starts of `instance.fleet_ready` |
 | `incus.instance.read` | The state, configuration and snapshots of one Incus instance, read only; with `expanded` (feature `incus.instance.read_expanded`) its type, `ephemeral` and expanded disks; with `ready` (`incus.instance.read_ready`) after Incus is ready; with `devices` (`incus.instance.read_devices`); also inside a root (`incus.socket_root`) | Built; [its contract](#the-incus-family) | The seed choice of `instance.clone`; the machine id read of `instance.prepare` |
@@ -1681,7 +1681,7 @@ Each speaks the Incus REST API over its unix socket and runs no command. The soc
 
 | Primitive | Input | Work |
 | --- | --- | --- |
-| `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket`; `present` also takes `description`, `config` (string map) and `ingress` and `egress` rules | Reads `/1.0/network-acls/<name>`. Creates it, or replaces description, configuration and rules with `PUT` under the `ETag` it read, only when one differs. `absent` deletes it only when `used_by` is empty, else `incus.acl_in_use`. |
+| `incus.acl.ensure` | `project`, `name`, `state` `present` or `absent`, `timeout_ms`, optional `socket` and `etag`; `present` also takes `description`, `config` and rules | Creates the ACL, or replaces a differing description, configuration or rules with `PUT` under the given `ETag`, else its own read. `absent` deletes an unused ACL, else `incus.acl_in_use`. |
 | `incus.device.ensure` | `project`, `instance`, `device` (the device key), `state`, `timeout_ms`, optional `socket`; `present` takes `config`, a string map with a `type` | Reads the instance's own devices and writes them back with `PUT` under the `ETag` it read, with only that key set or removed |
 | `incus.volume.ensure` | `project`, `pool`, `name` (a custom volume), `state`, `timeout_ms`, optional `socket`; `present` takes `source` and optional `config` and `take_from`; `absent` takes optional `with_snapshots` | `present` copies the source without its snapshots and sets each given key that differs; `absent` deletes exactly that custom volume when nothing uses it and, without `with_snapshots`, it holds no snapshot or backup |
 
@@ -1752,15 +1752,19 @@ They meet the [five conditions](#what-a-primitive-may-be). Each acts on one Incu
 
 `incus.acl.read` takes `project`, `name`, `timeout_ms` (1000 to 600000) and optionally `socket`, checked as `incus.acl.ensure` checks them. An unknown field fails `incus.input_invalid` before any request. It never writes and runs outside the journal.
 
-It sends one `GET /1.0/network-acls/<name>?project=<project>`. A 404 answers `{"state": "absent"}`. Incus also answers 404 for a project it does not hold, which reads the same. Otherwise it answers `{"state": "present", "description", "config", "ingress", "egress", "used_by"}`.
+It sends one `GET /1.0/network-acls/<name>?project=<project>`. A 404 answers `{"state": "absent"}`. Incus also answers 404 for a project it does not hold, which reads the same. A present ACL answers `{"state": "present", "project", "description", "config", "ingress", "egress", "used_by", "etag"}`.
+
+`project` is the project on the ACL Incus returned. It is a non-empty string and must equal the requested project, the same check as `name`. Incus serves an ACL from `default` when `features.networks` is off. A request for another project then fails `incus.api_failed`. A shared ACL is read by its effective project. `etag` is that answer's `ETag`. A present ACL with none fails `incus.api_failed`.
 
 `config` is the ACL's configuration as a map of strings. `ingress` and `egress` list the rules in Incus's order. Each rule carries every field `incus.acl.ensure` compares (`action`, `state`, `description`, `source`, `destination`, `protocol`, `source_port`, `destination_port`, `icmp_type`, `icmp_code`), and a field Incus left unset reads as `""`. `used_by` lists Incus's URLs of the resources that use the ACL. Incus answers `null` for none, which reads as `[]`.
 
-An answer for another name, without a string description, with a configuration or rule field that is not a string, or with a `used_by` that is not a list of strings, fails `incus.api_failed`. Any other Incus error fails the same way. The answer is bounded at 60 KiB like the other reads.
+An answer for another name or project, without a string description, with a configuration or rule field that is not a string, or with a `used_by` that is not a list of strings, fails `incus.api_failed`. Any other Incus error fails the same way. The answer is bounded at 60 KiB like the other reads.
 
 The read is how a flow learns the rules it does not own. `instance.connection_environment` adds connection rules and reconciles the descriptions it owns. `instance.node_service_detach` replaces the rules whose description starts with its own prefix. The bridge writer adds and removes endpoint rules on one ACL. Each of those steps reads one ACL, decides the full desired rules in the Gateway, and writes them with `incus.acl.ensure`.
 
-The bridge writer also keeps host files and reads Docker's DNAT table. Those are not Incus resources, and no primitive holds them. A withdrawal that asks whether any other ACL still admits an endpoint reads each ACL the Gateway already names. There is no list of every ACL.
+`incus.acl.ensure` takes optional `etag` (feature `incus.acl.ensure_etag`). The Gateway sends the `ETag` from this read. The `PUT` and a delete use it as `If-Match`. A live `ETag` that differs fails `incus.acl_changed` and writes nothing, so the caller reads again and plans again. Without `etag`, the `PUT` uses the `ETag` of ensure's own read. An earlier executor refuses the unknown field. The feature has no version gate.
+
+The bridge writer also keeps host files and reads Docker's DNAT table. Those are not Incus resources, and no primitive holds them. Withdrawal discovery is an open migration step. It still lists every live ACL whose name is `instance-` and a number, including a leftover the Gateway does not know. `incus.acl.read` is not that inventory. Checking only names the Gateway knows can remove a shared bridge rule while another live ACL still admits the endpoint. That live list stays until a replacement is proved.
 
 It meets the [five conditions](#what-a-primitive-may-be): one network ACL, no Orbit name, the project and name from the Gateway, read only, and one fixed request.
 
@@ -1859,6 +1863,7 @@ An executor with the `incus` family reports these features (`orbit_executor_incu
 | `incus.instance.ensure_config` | `incus.instance.ensure` | `config` with `source` |
 | `incus.instance.read_devices` | `incus.instance.read` | `devices: true` |
 | `incus.volume.ensure_take` | `incus.volume.ensure` | `take_from` on `present` |
+| `incus.acl.ensure_etag` | `incus.acl.ensure` | `etag` on a present or absent write |
 
 ### The docker family
 

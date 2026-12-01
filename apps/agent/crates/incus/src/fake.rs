@@ -30,6 +30,8 @@ pub(crate) struct Call {
 struct Doc {
     body: Value,
     version: u32,
+    /// When false, a `GET` answers no `ETag`, as a malformed Incus.
+    etag: bool,
 }
 
 struct State {
@@ -76,11 +78,28 @@ impl Fake {
 
     /// Stores `body` at `target`, as a document Incus already holds. Its `ETag` is `"t1"`.
     pub(crate) fn insert(&self, target: &str, body: Value) {
-        self.state
-            .lock()
-            .expect("state")
-            .docs
-            .insert(target.to_owned(), Doc { body, version: 1 });
+        self.state.lock().expect("state").docs.insert(target.to_owned(), Doc { body, version: 1, etag: true });
+    }
+
+    /// Replaces the document and bumps its `ETag`, as a writer other than this order.
+    pub(crate) fn revise(&self, target: &str, body: Value) {
+        let mut state = self.state.lock().expect("state");
+        let version = state.docs.get(target).map_or(1, |doc| doc.version + 1);
+        state.docs.insert(
+            target.to_owned(),
+            Doc {
+                body,
+                version,
+                etag: true,
+            },
+        );
+    }
+
+    /// The next `GET` of `target` answers no `ETag`.
+    pub(crate) fn hide_etag(&self, target: &str) {
+        if let Some(doc) = self.state.lock().expect("state").docs.get_mut(target) {
+            doc.etag = false;
+        }
     }
 
     /// The document at `target`, after the primitive ran.
@@ -172,7 +191,8 @@ fn answer(
 ) -> (u16, Value, Option<String>) {
     match method {
         "GET" => state.docs.get(target).map_or_else(not_found, |doc| {
-            (200, doc.body.clone(), Some(tag(doc.version)))
+            let etag = doc.etag.then(|| tag(doc.version));
+            (200, doc.body.clone(), etag)
         }),
         "DELETE" => state
             .docs
@@ -210,6 +230,7 @@ fn create(state: &mut State, target: &str, body: &Value) -> (u16, Value, Option<
         Doc {
             body: stored.clone(),
             version: 1,
+            etag: true,
         },
     );
     (200, stored, None)
@@ -255,6 +276,7 @@ fn write(
         Doc {
             body: stored.clone(),
             version,
+            etag: true,
         },
     );
     (200, stored, Some(tag(version)))

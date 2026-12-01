@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::acl::etag_token;
 use crate::api::API_FAILED;
 use crate::{connect, input, Failure};
 
@@ -17,6 +18,8 @@ pub enum AclRead {
     Absent,
     /// The ACL as Incus holds it.
     Present {
+        /// The project that owns it. Incus must report the requested project; a shared ACL from `default` is refused.
+        project: String,
         /// Its description.
         description: String,
         /// Its configuration, as a map of strings.
@@ -27,6 +30,8 @@ pub enum AclRead {
         egress: Vec<AclRule>,
         /// The URL of each resource that uses it, as Incus answers them.
         used_by: Vec<String>,
+        /// The `ETag` of this GET. `incus.acl.ensure` sends it back as the write's `If-Match`.
+        etag: String,
     },
 }
 
@@ -71,7 +76,8 @@ struct Input {
 /// # Errors
 ///
 /// `incus.input_invalid` for an input outside the admitted shape; `incus.api_failed` for an Incus error other than a
-/// missing ACL, or an answer for another name or without the fields read; `incus.operation_timeout` past the deadline.
+/// missing ACL, or an answer for another name or project, without an `ETag`, or without the fields read;
+/// `incus.operation_timeout` past the deadline.
 pub fn acl_read(raw: &Value) -> Result<AclRead, Failure> {
     let input: Input = input(raw)?;
     let client = connect(
@@ -80,13 +86,26 @@ pub fn acl_read(raw: &Value) -> Result<AclRead, Failure> {
         &[&input.project, &input.name],
     )?;
     let url = format!("/1.0/network-acls/{}?project={}", input.name, input.project);
-    let Some((acl, _)) = client.get(&url)? else {
+    let Some((acl, etag)) = client.get(&url)? else {
         return Ok(AclRead::Absent);
     };
     let malformed = |what: &str| Failure::new(API_FAILED, format!("{url}: {what}"));
     if acl["name"] != input.name.as_str() {
         return Err(malformed("another ACL's name"));
     }
+    // Incus fills this from the project that holds the ACL. With `features.networks` off that is `default`, so a
+    // same-name ACL from `default` must not be reported as the requested project's.
+    let project = match acl["project"].as_str() {
+        Some(project) if !project.is_empty() => project.to_owned(),
+        _ => return Err(malformed("no project")),
+    };
+    if project != input.project {
+        return Err(malformed("another project's ACL"));
+    }
+    let etag = match etag {
+        Some(etag) if etag_token(&etag) => etag,
+        _ => return Err(malformed("no ETag")),
+    };
     let description = acl["description"]
         .as_str()
         .ok_or_else(|| malformed("no description"))?
@@ -110,11 +129,13 @@ pub fn acl_read(raw: &Value) -> Result<AclRead, Failure> {
             .ok_or_else(|| malformed("a used_by that is not a list of strings"))?,
     };
     Ok(AclRead::Present {
+        project,
         description,
         config,
         ingress,
         egress,
         used_by,
+        etag,
     })
 }
 
@@ -156,6 +177,7 @@ mod tests {
     use serde_json::json;
 
     use super::acl_read;
+    use crate::acl_ensure;
     use crate::fake::Fake;
     use crate::Failure;
 
@@ -170,6 +192,7 @@ mod tests {
     fn stored() -> serde_json::Value {
         json!({
             "name": "a1",
+            "project": "p1",
             "description": "boundary",
             "config": {"user.note": "kept"},
             "ingress": [{"action": "allow", "state": "enabled", "source": "10.0.0.1/32"}],
@@ -204,15 +227,19 @@ mod tests {
         fake.insert("/1.0/network-acls/a1?project=p1", stored());
         let read = code(acl_read(&order(&fake))).expect("the read");
         let super::AclRead::Present {
+            project,
             description,
             config,
             ingress,
             egress,
             used_by,
+            etag,
         } = read
         else {
             panic!("present")
         };
+        assert_eq!(project, "p1", "the receipt names the owning project");
+        assert_eq!(etag, "\"t1\"", "the receipt returns the GET's ETag");
         assert_eq!(description, "boundary");
         assert_eq!(config.get("user.note").map(String::as_str), Some("kept"));
         assert_eq!(ingress.len(), 1);
@@ -279,5 +306,203 @@ mod tests {
             json!({"socket": fake.socket(), "project": "p1", "name": "../a1", "timeout_ms": 2000});
         assert_eq!(code(acl_read(&order)).err(), Some("incus.input_invalid"));
         assert_eq!(fake.calls(), Vec::new());
+    }
+
+    #[test]
+    fn a_same_name_acl_from_another_project_fails_and_is_not_relabelled() {
+        let fake = Fake::new();
+        let target = "/1.0/network-acls/a1?project=p1";
+        let mut acl = stored();
+        acl["project"] = json!("default");
+        fake.insert(target, acl);
+        assert_eq!(
+            code(acl_read(&order(&fake))).err(),
+            Some("incus.api_failed"),
+            "a default-project ACL is not this project's"
+        );
+        assert_eq!(fake.doc(target).expect("untouched")["project"], "default");
+    }
+
+    #[test]
+    fn an_answer_without_a_project_or_an_etag_fails() {
+        let fake = Fake::new();
+        let target = "/1.0/network-acls/a1?project=p1";
+        for project in [json!(null), json!(1), json!("")] {
+            let mut acl = stored();
+            acl["project"] = project;
+            fake.insert(target, acl);
+            assert_eq!(
+                code(acl_read(&order(&fake))).err(),
+                Some("incus.api_failed")
+            );
+        }
+        fake.insert(target, stored());
+        fake.hide_etag(target);
+        assert_eq!(
+            code(acl_read(&order(&fake))).err(),
+            Some("incus.api_failed"),
+            "a present ACL with no ETag cannot precondition a write"
+        );
+        assert!(fake.calls().iter().all(|call| call.method == "GET"));
+    }
+
+    fn endpoint(port: &str, description: &str) -> serde_json::Value {
+        json!({
+            "action": "allow",
+            "state": "enabled",
+            "description": description,
+            "destination": "10.1.0.1/32",
+            "protocol": "tcp",
+            "destination_port": port
+        })
+    }
+
+    fn document(egress: serde_json::Value) -> serde_json::Value {
+        let mut acl = json!({
+            "name": "a1",
+            "project": "p1",
+            "description": "",
+            "config": {},
+            "ingress": [],
+            "egress": [],
+            "used_by": []
+        });
+        acl["egress"] = egress;
+        acl
+    }
+
+    fn ensure_order(fake: &Fake, etag: &str, egress: serde_json::Value) -> serde_json::Value {
+        let mut order = json!({
+            "socket": fake.socket(),
+            "project": "p1",
+            "name": "a1",
+            "state": "present",
+            "timeout_ms": 2000,
+            "etag": etag,
+            "description": "",
+            "egress": []
+        });
+        order["egress"] = egress;
+        order
+    }
+
+    fn ports(doc: &serde_json::Value) -> Vec<String> {
+        doc["egress"]
+            .as_array()
+            .expect("egress")
+            .iter()
+            .map(|rule| {
+                rule["destination_port"]
+                    .as_str()
+                    .expect("a port")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_concurrent_edit_rejects_the_planned_etag_until_a_fresh_read_plans_again() {
+        let fake = Fake::new();
+        let target = "/1.0/network-acls/a1?project=p1";
+        fake.insert(target, document(json!([endpoint("443", "kept")])));
+        let super::AclRead::Present { etag, .. } =
+            code(acl_read(&order(&fake))).expect("the planning read")
+        else {
+            panic!("present")
+        };
+        assert_eq!(etag, "\"t1\"");
+        fake.revise(
+            target,
+            document(json!([
+                endpoint("443", "kept"),
+                endpoint("80", "concurrent")
+            ])),
+        );
+        let stale = ensure_order(
+            &fake,
+            &etag,
+            json!([endpoint("443", "kept"), endpoint("22", "added")]),
+        );
+        let before = fake.calls().len();
+        assert_eq!(
+            code(acl_ensure(&stale)).err(),
+            Some("incus.acl_changed"),
+            "ensure does not write under a newer ETag"
+        );
+        assert!(
+            fake.calls()[before..]
+                .iter()
+                .all(|call| call.method == "GET"),
+            "a mismatch writes nothing"
+        );
+        assert_eq!(
+            ports(&fake.doc(target).expect("kept")),
+            vec!["443".to_owned(), "80".to_owned()]
+        );
+
+        let super::AclRead::Present {
+            etag: fresh,
+            egress,
+            ..
+        } = code(acl_read(&order(&fake))).expect("the fresh read")
+        else {
+            panic!("present")
+        };
+        assert_eq!(fresh, "\"t2\"");
+        assert!(
+            egress.iter().any(|rule| rule.destination_port == "80"),
+            "the fresh read sees the concurrent rule"
+        );
+        let planned = ensure_order(
+            &fake,
+            &fresh,
+            json!([
+                endpoint("443", "kept"),
+                endpoint("80", "concurrent"),
+                endpoint("22", "added")
+            ]),
+        );
+        assert_eq!(code(acl_ensure(&planned)).ok(), Some(1));
+        assert_eq!(
+            ports(&fake.doc(target).expect("planned")),
+            vec!["443".to_owned(), "80".to_owned(), "22".to_owned()]
+        );
+        let calls = fake.calls();
+        let put = calls
+            .iter()
+            .find(|call| call.method == "PUT")
+            .expect("one put");
+        assert_eq!(
+            put.if_match.as_deref(),
+            Some(fresh.as_str()),
+            "the PUT uses the fresh read's ETag"
+        );
+    }
+
+    #[test]
+    fn a_stale_etag_does_not_delete_and_a_bad_etag_sends_nothing() {
+        let fake = Fake::new();
+        let target = "/1.0/network-acls/a1?project=p1";
+        fake.insert(target, document(json!([])));
+        fake.revise(target, document(json!([endpoint("80", "concurrent")])));
+        let stale = json!({
+            "socket": fake.socket(),
+            "project": "p1",
+            "name": "a1",
+            "state": "absent",
+            "timeout_ms": 2000,
+            "etag": "\"t1\""
+        });
+        assert_eq!(code(acl_ensure(&stale)).err(), Some("incus.acl_changed"));
+        assert_eq!(
+            ports(&fake.doc(target).expect("not deleted")),
+            vec!["80".to_owned()]
+        );
+        let mut bad = stale;
+        bad["etag"] = json!("\"t2\"\r\nX: y");
+        bad["state"] = json!("present");
+        let before = fake.calls().len();
+        assert_eq!(code(acl_ensure(&bad)).err(), Some("incus.input_invalid"));
+        assert_eq!(fake.calls().len(), before, "a bad etag sends no request");
     }
 }
