@@ -5,13 +5,17 @@ declare(strict_types=1);
 use App\Domain\Operations\OperationRequestFingerprint;
 use App\Http\Requests\Operations\StartsOperation;
 use App\Infrastructure\AgentCommands\AgentDelivery;
+use App\Infrastructure\Engine\RustFirewallStarts;
+use App\Jobs\Operations\StartAdmittedSwampRun;
 use App\Models\Activity;
 use App\Models\FirewallRule;
 use App\Models\Node;
 use App\Models\Operation;
 use Illuminate\Foundation\Testing\LazilyRefreshDatabase;
 use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 
 uses(LazilyRefreshDatabase::class);
@@ -148,4 +152,20 @@ it('only sends the trusted Gateway SSH capture or its public error to the privat
     $wire = Http::recorded()->first()[0]->header('X-Orbit-Firewall-Swamp')[0];
     $captured = json_decode(base64_decode($wire, true), true, flags: JSON_THROW_ON_ERROR);
     expect($captured['status'])->toBe(503)->and($captured['error']['code'])->toBe('swamp.ssh_target_unavailable');
+});
+
+it('keeps the original Swamp start durable when the PHP queue rejects the enqueue', function (): void {
+    $operation = Operation::query()->create(['kind' => 'firewall.allow', 'target_type' => 'node_firewall',
+        'target_id' => $this->target->id, 'node_id' => $this->target->id, 'input' => [], 'status' => 'queued', 'triggered_by' => 'operator']);
+    $starts = DB::table('rust_firewall_starts');
+    $starts->insert(['operation_id' => $operation->id]);
+    Bus::shouldReceive('dispatch')->once()->andThrow(new RuntimeException('queue offline'));
+    expect(fn () => app(RustFirewallStarts::class)->dispatch())->toThrow(RuntimeException::class, 'queue offline');
+    expect($starts->value('operation_id'))->toBe($operation->id);
+    Bus::fake();
+    app(RustFirewallStarts::class)->dispatch();
+    app(RustFirewallStarts::class)->dispatch();
+    Bus::assertDispatched(StartAdmittedSwampRun::class, fn ($job): bool => $job->operationId === $operation->id);
+    Bus::assertDispatchedTimes(StartAdmittedSwampRun::class, 1);
+    expect($starts->count())->toBe(0);
 });

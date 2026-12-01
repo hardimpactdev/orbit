@@ -1,5 +1,20 @@
 # Firewall and Activity on one Rust Gateway release
 
+## Final integrated candidate
+
+On Beast 4225, source `be997979c9c6b164b1b9840517463c44d27993cb` produced release binary `01676ba5af0e25c0040711b827dfc0707ad00b2499658b4c007a3fcafcfdbbda`. Seven native Swamp runs passed against this binary. Stock references used their own PHP releases. [Run index, cases, hashes and check results](final-evidence.json)
+
+| Check | Result |
+| --- | --- |
+| [Live dashboard and polling](../dashboard-routing/integrated-evidence.json) | Stock PHP, candidate PHP and candidate Rust each sent the same ten frames per allow or remove. Queued and terminal retries reused the ID and added zero frames. Polling still showed the running step during the allow receipt outage. |
+| [Target without the firewall executor action](../legacy-routing/README.md) | Rust admitted one Operation, retained its start through a consumer outage and delivered the ID to PHP's existing queue. The original SSH workflow opened and closed port 8443. Both owners produced zero executor orders on this target. |
+| [Supervisor and queue](../supervisor-routing/integrated-evidence.json) | Horizon completed the same PHP job after Valkey restarted. Systemd restarted Rust after its single allow order. Rollback let PHP close the port. |
+| [Combined public and worker regressions](final-evidence.json) | 67 Activity observations, four mixed family selections, all four firewall actions through HTTP, direct and search MCP, and CLI, plus independent PHP work during Rust worker recovery. |
+
+The tests ran with ordinary PHP ingress, private data and one disposable target at a time. They cover the subscribed event contract, executor and SSH paths, and recovery under the fixture's supervisor and queue. Installed release activation, continuous load, and multi-node failover still need their own evidence. The repository task check stops at the CI planner because it has no entry for the `spikes/` source root.
+
+## Earlier combined release
+
 On Beast instance 4225, the ordinary PHP Gateway served a streamed MCP batch containing `firewall-list` and `activity-show`. Both calls returned the same data in all four configurations. The comparison normalized generated request UUIDs. Separate listener logs identified the backend for each call. Every batch left the single seeded Operation intact. [Case observations](activity-observations.json)
 
 | Activity | Firewall | Private Rust listener that received a request |

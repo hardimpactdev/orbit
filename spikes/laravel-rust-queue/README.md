@@ -687,7 +687,7 @@ No like-for-like PHP run exists. The PHP engine needs its nkey and auth-callout 
   need `SELECT … FOR UPDATE`.
 - **No idempotency on start:** a start event is never deduplicated past 120 s. The compare-and-set makes the late copy
   harmless.
-- **No Swamp fallback:** an unrouted kind fails `spike.swamp_fallback_unavailable`.
+- **Standalone fixture:** an unrouted kind fails `spike.swamp_fallback_unavailable`. The later [shared Gateway rehearsal](swamp/legacy-routing/README.md) runs the existing Swamp workflow for an executor-ineligible firewall target.
 - **Protected entries:** only 22, the public SSH port and the VPN port; managed and role rules are not included.
 - **Idempotency gaps:** no key aliases, and no top-level JSON inspector.
 - **Engine scope:** only this kind's single step. There are no failure, optional, wait, receipt-bound or cancel paths.

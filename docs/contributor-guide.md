@@ -100,6 +100,8 @@ For a write family, choose the worker when the Operation and its steps are commi
 
 Prove a PHP-owned background write and a Rust-owned write against the same authenticated bus. Stop the Rust worker with work outstanding. Check that PHP progresses, the Rust delivery stays on the bus, and restarting the worker finishes the original Operation with one target effect. Switch the public route back and retry a keyed write. Before releasing the worker, verify that its Operations have drained. A production rehearsal must use the release's service identities, supervisor, sockets, database and eligible Nodes.
 
+For families that publish dashboard events, attach an authorized subscriber before admission. Compare the public payload, channels, IDs and sequence with stock PHP, including during replay and recovery. Check public polling separately. Where PHP also has a native workflow for targets missing an executor action, exercise a target that actually reports that capability gap and trace the queued Operation to its target effect.
+
 ## 3. Implement and verify
 
 Keep project-specific implementation details in each project's `AGENTS.md` (mirrored via `CLAUDE.md`) and `.agents/skills` (symlinked at `.claude/skills`).
