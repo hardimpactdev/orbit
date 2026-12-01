@@ -790,6 +790,7 @@ mod tests {
             "incus.instance.ensure_config",
             "incus.instance.read_devices",
             "incus.volume.ensure_take",
+            "incus.acl.ensure_etag",
         ]),
         ("proof", &[
         ]),

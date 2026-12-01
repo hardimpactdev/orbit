@@ -445,7 +445,14 @@ def admits_endpoint(acl, endpoint):
 
 
 def withdrawal_endpoints(container, endpoint, acl, run, bridge_state):
-    """Keep applied bridge records; only the detached tuple may be withdrawn."""
+    """Keep applied bridge records while this ACL or another live instance ACL still admits the endpoint.
+
+    Open migration step. The query below is the withdrawal inventory: every live ACL named instance-<digits>,
+    including a leftover the Gateway does not know. incus.acl.read is not this inventory. Checking only
+    Gateway-known names can remove a shared bridge rule while another live ACL still admits the endpoint.
+    Keep this list until a replacement is proved.
+    """
+    # Open migration step: live instance ACL inventory, including leftovers the Gateway does not name.
     inventories = json.loads(run(['incus', 'query', '--', '/1.0/network-acls?project=default&recursion=1']))
     retained = admits_endpoint(acl, endpoint) or any(
         re.fullmatch(r'instance-[0-9]+', other.get('name', '')) and other['name'] != container['acl']

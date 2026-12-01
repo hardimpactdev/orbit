@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use crate::{connect, input, not_converged, plain, Failure, State, NAME};
+use crate::api::{Answer, API_FAILED};
+use crate::{connect, input, not_converged, plain, Failure, NodeSystem, State, NAME};
 
 /// The fields of one ACL rule, as Incus keeps them: each a string, empty when unset.
-const RULE_FIELDS: [&str; 10] = [
+pub(crate) const RULE_FIELDS: [&str; 10] = [
     "action",
     "state",
     "description",
@@ -30,6 +31,8 @@ struct Input {
     name: String,
     state: State,
     timeout_ms: u64,
+    #[serde(default)]
+    etag: Option<String>,
     #[serde(default)]
     description: String,
     #[serde(default)]
@@ -65,12 +68,15 @@ struct Rule {
 
 /// Ensures one network ACL.
 ///
-/// Present: creates the ACL, or replaces its description, configuration and rules when any differs, under the `ETag` it
-/// read. Absent: deletes it only when nothing uses it. Answers the number of changes, 0 on a repeat.
+/// Present: creates the ACL, or replaces its description, configuration and rules when any differs. The `PUT` uses the
+/// order's `etag` when the Gateway sends the one its read planned from, and the `ETag` of this call's own read otherwise.
+/// A live `ETag` that is not the order's fails `incus.acl_changed` and writes nothing. Absent deletes an unused ACL.
+/// `etag` applies to the `PUT` only. A delete is not conditional on Incus 7.0.2, so an order that sets `etag` and
+/// deletes fails `incus.input_invalid` before any request. Answers the number of changes, 0 on a repeat.
 ///
 /// # Errors
 ///
-/// `incus.input_invalid`, `incus.acl_in_use`, `incus.operation_timeout`, `incus.api_failed` or
+/// `incus.input_invalid`, `incus.acl_in_use`, `incus.acl_changed`, `incus.operation_timeout`, `incus.api_failed` or
 /// `incus.not_converged`.
 pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
     let input: Input = input(raw)?;
@@ -106,6 +112,16 @@ pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
             "absent takes no description, config or rules",
         ));
     }
+    // Incus 7.0.2's DELETE never checks If-Match, so an etag here would promise a condition the backend cannot keep.
+    if input.state == State::Absent && input.etag.is_some() {
+        return Err(Failure::new("incus.input_invalid", "absent takes no etag"));
+    }
+    if input.etag.as_ref().is_some_and(|etag| !etag_token(etag)) {
+        return Err(Failure::new(
+            "incus.input_invalid",
+            "etag is empty or not a header token",
+        ));
+    }
     let client = connect(
         input.socket.as_deref(),
         input.timeout_ms,
@@ -125,7 +141,7 @@ pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
                     format!("{} is used by {}", input.name, acl["used_by"]),
                 ));
             }
-            client.change("DELETE", &path, None, None)?;
+            write(&client, "DELETE", &path, None, None)?;
             match client.get(&path)? {
                 None => Ok(1),
                 Some(_) => Err(not_converged(&input.name)),
@@ -134,8 +150,17 @@ pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
         State::Present => {
             let desired = desired(&input);
             let change = match &found {
-                Some((acl, _)) if same(acl, &desired) => return Ok(0),
-                Some((_, etag)) => client.change("PUT", &path, Some(&desired), etag.as_deref()),
+                Some((acl, etag)) => {
+                    if !same_version(input.etag.as_deref(), etag.as_deref()) {
+                        return Err(changed(&path));
+                    }
+                    if same(acl, &desired) {
+                        return Ok(0);
+                    }
+                    let held = input.etag.as_deref().or(etag.as_deref());
+                    write(&client, "PUT", &path, Some(&desired), held)
+                }
+                None if input.etag.is_some() => return Err(changed(&path)),
                 None => {
                     let mut create = desired.clone();
                     create["name"] = json!(input.name);
@@ -154,6 +179,48 @@ pub fn acl_ensure(raw: &Value) -> Result<u32, Failure> {
             }
         }
     }
+}
+
+/// Whether `found` is still the version the order named. No order `etag` keeps this call's own read.
+fn same_version(expected: Option<&str>, found: Option<&str>) -> bool {
+    expected.is_none_or(|wanted| found == Some(wanted))
+}
+
+/// The ACL changed since the read the order planned from. The caller writes nothing.
+fn changed(path: &str) -> Failure {
+    Failure::new(
+        "incus.acl_changed",
+        format!("{path} is not the version the order read"),
+    )
+}
+
+/// One write under `If-Match` when `etag` is set. A 412 is `incus.acl_changed` and leaves the ACL as it is.
+fn write(
+    client: &NodeSystem,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    etag: Option<&str>,
+) -> Result<(), Failure> {
+    match client.send(method, path, body, etag)? {
+        (Answer::Sync(_), _) => Ok(()),
+        (Answer::Async(operation), _) => client.wait(&operation),
+        (Answer::Error(412, error), _) => Err(Failure::new(
+            "incus.acl_changed",
+            format!("{method} {path}: {error}"),
+        )),
+        (Answer::Error(code, error), _) => Err(Failure::new(
+            API_FAILED,
+            format!("{method} {path}: {code} {error}"),
+        )),
+    }
+}
+
+/// An `ETag` safe to send back as one header value: printable ASCII, no control character, bounded.
+pub(crate) fn etag_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value.bytes().all(|byte| (0x20..0x7f).contains(&byte))
 }
 
 fn desired(input: &Input) -> Value {

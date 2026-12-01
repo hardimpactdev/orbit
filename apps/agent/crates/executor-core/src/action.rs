@@ -229,6 +229,9 @@ actions! {
     HttpProbe = "http.probe", Host, Node, read_only;
     /// One network ACL in one Incus project, with its rules, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusAclEnsure = "incus.acl.ensure", Incus, Node, fenced;
+    /// Read one network ACL's description, configuration, rules and users through the Incus API (ADR 0271 N3). Read-only.
+    /// Its target is the Node, because the ACL may not exist.
+    IncusAclRead = "incus.acl.read", Incus, Node, read_only;
     /// One device key of one Incus instance, or absent, through the Incus API (ADR 0271 N3). Its target is the Node.
     IncusDeviceEnsure = "incus.device.ensure", Incus, Node, fenced;
     /// Converge one Incus instance: copied from a snapshot, running, stopped or absent, through the Incus API over its unix
