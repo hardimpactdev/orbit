@@ -599,11 +599,11 @@ A refused input runs no reboot command. The same is true when the boot id cannot
 
 `archive.unpack` makes one directory from one local archive. The input is `{"archive", "sha256", "destination", "format"}`. `archive` and `destination` are absolute paths. `sha256` is 64 lower-case hex digits. `format` is `tar` or `tar.gz`. Any other shape, an unknown field included, fails `host.input_invalid` and writes nothing.
 
-The executor resolves each parent directory. It refuses when the archive and the destination are the same location or one lies inside the other, including when a bind mount of a descendant hides that root from the path walk. A mount whose source is not visible cannot be proved disjoint, so the executor refuses before it writes.
+The executor opens the archive file and the destination parent, and proves those descriptors disjoint. It refuses when the two are the same location or one lies inside the other, including a bind of a descendant and a mount on the archive file. A mount whose source is not visible cannot be proved disjoint, so the executor refuses before it writes. Staging and publication use that same parent. When the parent changes before publication, the unpack publishes into the opened directory, not the new parent, and the original source entry stays.
 
 The archive is a file `file.ensure` has already placed, from a blob or from `source_path`. This primitive takes no URL and downloads nothing. A release that fetches on the Node still uses `file.ensure` for the bytes, and a later `file.ensure` for the activation link. An https source on this primitive would be a second fetch, and the download would have to be removed afterwards. A local path expresses both, so the order carries a path.
 
-It opens the archive without following a link and copies the bytes to a private snapshot, hashing them as it copies. The digest is checked against that snapshot. The manifest and the extraction read only the snapshot. The destination's parent must already be a directory.
+The opened archive is copied to a private snapshot, hashing the bytes as they are copied. The digest is checked against that snapshot. The manifest and the extraction read only the snapshot. The destination's parent must already be a directory.
 
 | Answer | When |
 | --- | --- |
@@ -620,7 +620,7 @@ Only regular files, directories, symlinks and hard links are accepted. An absolu
 
 The walk stops at the first difference. A file matches by its length, its SHA-256, the executor's ownership and its full mode, with setuid, setgid and sticky clear. A different length is not hashed, and the opened file is read only up to that length. A directory matches by the executor's ownership and its full mode. The destination root is owned by the executor and is mode `0755`. A symlink matches by its target and the executor's ownership. A hard link matches as the file it names. A directory the archive does not name is mode `0755`.
 
-A tree that differs is built beside the destination from the snapshot. The stage is checked against the same manifest, its mode is set to `0755`, and one rename moves it into place. When the destination is absent, that rename is the only change of the name. When the destination is a different directory, the two directories exchange names.
+A tree that differs is built in the opened parent from the snapshot. The stage is checked against the same manifest, its mode is set to `0755`, and one rename in that parent moves it into place. When the destination is absent, that rename is the only change of the name. When the destination is a different directory, the two directories exchange names in that parent.
 
 The previous tree is kept until the destination reads back and the parent directory is synced. A failure before that commit restores the previous tree. If the exchange that puts it back fails, that recovery copy stays beside the destination and the result is `archive.restore_failed`. Removing the previous tree after the commit is `archive.cleanup_failed`, and the new tree stays.
 
