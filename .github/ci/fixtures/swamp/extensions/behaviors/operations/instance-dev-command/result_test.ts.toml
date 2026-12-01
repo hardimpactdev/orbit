@@ -26,9 +26,10 @@ cases = [
   "the fleet phase's result file gives its own code, detail and drift lines to the completion's receipt",
   "a clone's Route publication never decides its create: published, failed with the Route warning, or absent without a Route",
   "a ready create's finish removes its run folder; a failed create keeps it for the container stop and the cleanup step",
+  "create_result forwards seed_promoted and seed_agent_digest from result.json for ordinary and nested-fleet defaults",
 ]
 file = "swamp/extensions/behaviors/operations/instance-dev-command/result_test.ts"
-cost = 26
+cost = 27
 inputs = ["swamp/extensions/behaviors/operations/instance-dev-command/result.ts", "swamp/extensions/behaviors/operations/instance-dev-command/assets.ts", "swamp/extensions/behaviors/operations/instance-dev-command/manifest.yaml", "swamp/workflows/workflow-operation-instance-create.yaml"]
 [case_costs]
 "create returns only the commit when every step finished" = 1
@@ -57,3 +58,4 @@ inputs = ["swamp/extensions/behaviors/operations/instance-dev-command/result.ts"
 "the fleet phase's result file gives its own code, detail and drift lines to the completion's receipt" = 1
 "a clone's Route publication never decides its create: published, failed with the Route warning, or absent without a Route" = 1
 "a ready create's finish removes its run folder; a failed create keeps it for the container stop and the cleanup step" = 1
+"create_result forwards seed_promoted and seed_agent_digest from result.json for ordinary and nested-fleet defaults" = 1
